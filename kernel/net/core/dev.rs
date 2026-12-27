@@ -67,7 +67,19 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
 use crate::task::sched::cpu_has_scheduler;
 
-use crate::net::uapi::{ETH_P_IP, ETH_P_IPV6};
+use crate::net::uapi::{ETH_P_IP, ETH_P_IPV6, IFNAMSIZ};
+
+/// Validate a network interface name (Linux `dev_valid_name`): non-empty,
+/// shorter than `IFNAMSIZ`, not `"."` or `".."`, and containing no `'/'`,
+/// `':'`, or ASCII whitespace.
+pub fn dev_valid_name(name: &str) -> bool {
+    if name.is_empty() || name.len() >= IFNAMSIZ || name == "." || name == ".." {
+        return false;
+    }
+    !name
+        .bytes()
+        .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
+}
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
 pub const NAPI_POLL_WEIGHT: usize = 64;

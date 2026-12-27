@@ -554,7 +554,7 @@ pub(super) fn dellink(
 /// Extract and validate `IFLA_ADDRESS` for link creation, or generate a random
 /// locally-administered unicast Ethernet MAC address.
 fn parse_create_mac(a: &Attrs<'_>) -> Result<[u8; 6], KernelError> {
-    use crate::net::vdev::{eth_hw_addr_random, is_valid_ether_addr};
+    use crate::net::ethernet::{eth_hw_addr_random, is_valid_ether_addr};
     let Some(b) = a.get(IFLA_ADDRESS) else {
         return Ok(eth_hw_addr_random());
     };
@@ -755,7 +755,7 @@ fn create_veth(
     let mac = parse_create_mac(a)?;
     let peer_mac = match &peer_attrs {
         Some(pa) => parse_create_mac(pa)?,
-        None => crate::net::vdev::eth_hw_addr_random(),
+        None => crate::net::ethernet::eth_hw_addr_random(),
     };
 
     // Create, register, and configure the peer first (Linux `veth_newlink`).

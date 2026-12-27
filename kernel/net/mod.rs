@@ -26,7 +26,7 @@
 //! Device core (core/dev.rs: netif_receive_skb, NAPI, softnet/N threads)
 //!         |
 //!         v
-//! Device Driver (modules/net/{virtio_net,e1000,e1000e,r8169}; loopback in net/netns.rs)
+//! Device Driver (modules/net/{virtio_net,e1000,e1000e,r8169}; loopback/dummy/veth in net/vdev.rs)
 //! ```
 //!
 //! Receive processing never runs in interrupt context: driver ISRs only

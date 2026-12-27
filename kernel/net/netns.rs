@@ -22,7 +22,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::SpinRwLock;
 use crate::task::workqueue::{Work, Workqueue};
 
-use crate::net::device::{DevList, LinkInfo, NetDevice, NetDeviceOps};
+use crate::net::device::{DevList, NetDevice};
 use crate::net::inet::fib::Fib;
 use crate::net::inet::port::PortRange;
 use crate::net::netlink::NlNet;
@@ -274,12 +274,7 @@ impl NetNamespace {
     /// device, or ENOMEM (Linux copy_net_ns -> setup_net)
     pub fn create(user_ns: &Arc<UserNamespace>) -> Result<NetRef, KernelError> {
         // The device first: nothing to undo but itself
-        let lo = NetDevice::try_new_arc(
-            alloc::string::String::from("lo"),
-            [0; 6],
-            LinkInfo::LOOPBACK,
-            try_arc(LoopbackOps)?,
-        )?;
+        let lo = crate::net::vdev::new_loopback()?;
         let nodes = tree::Nodes::new()?;
         let common = NsCommon::new(inum::Inum::alloc()?);
         let ns = Self::fresh_arc(common, user_ns.clone())?;
@@ -303,12 +298,7 @@ impl NetNamespace {
             init_user_ns().clone(),
         )
         .expect("init_net: no memory at boot");
-        let lo = NetDevice::new_arc_nofail(
-            alloc::string::String::from("lo"),
-            [0; 6],
-            LinkInfo::LOOPBACK,
-            arc_nofail(LoopbackOps),
-        );
+        let lo = crate::net::vdev::new_loopback_nofail();
         Self::attach(ns, lo, tree::Nodes::nofail())
     }
 
@@ -433,7 +423,7 @@ impl NetNamespace {
     /// `%d`, or expands to a name of length `>= IFNAMSIZ`; returns `EEXIST` if
     /// a literal name is already in use in this namespace.
     pub fn dev_get_valid_name(&self, name: &str) -> Result<alloc::string::String, KernelError> {
-        use crate::net::vdev::dev_valid_name;
+        use crate::net::core::dev::dev_valid_name;
 
         if !dev_valid_name(name) {
             return Err(KernelError::InvalidArgument);
@@ -584,57 +574,6 @@ impl NetNamespace {
         let gone = self.devices.remove_first(|d| core::ptr::eq(d, dev));
         self.dev_base_seq_inc();
         drop(gone);
-    }
-}
-
-// Loopback Device Implementation
-
-/// Loopback device operations
-struct LoopbackOps;
-
-impl NetDeviceOps for LoopbackOps {
-    /// Linux loopback_xmit: the frame comes straight back as received,
-    /// through this CPU's backlog (never processed synchronously, so the
-    /// transmit path never re-enters the receive path)
-    fn xmit(&self, mut skb: alloc::boxed::Box<crate::net::skb::SkBuff>) -> Result<(), KernelError> {
-        // Linux loopback_xmit: skb_orphan (a TX ring frame completes)
-        skb.orphan();
-        // Linux: skb->len once eth_type_trans took the Ethernet header off
-        let len = skb.len().saturating_sub(crate::net::ethernet::ETH_HLEN);
-        let dev = skb.dev.clone().ok_or(KernelError::NoDevice)?;
-        // Sent and received, or neither (Linux dev_lstats_add)
-        if crate::net::core::dev::netif_rx(skb) {
-            dev.stats.tx_sent(1, len as u64);
-            dev.stats.rx_packet(len);
-        }
-        Ok(())
-    }
-
-    fn features(&self) -> u64 {
-        use crate::net::core::features;
-        features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
-    }
-
-    fn fixed_features(&self) -> u64 {
-        use crate::net::core::features;
-        // Linux gen_lo_setup: hw_features is NETIF_F_GSO_SOFTWARE
-        features::SG | features::HW_CSUM | features::RXCSUM
-    }
-
-    fn mtu(&self) -> u32 {
-        65536 // Loopback has large MTU
-    }
-
-    fn max_mtu(&self) -> u32 {
-        0 // no limit (Linux loopback leaves max_mtu 0)
-    }
-
-    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
-        crate::net::vdev::eth_mac_addr(mac)
-    }
-
-    fn tso_max_size(&self) -> u32 {
-        crate::net::device::gso::GSO_MAX_SIZE
     }
 }
 
