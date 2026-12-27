@@ -4,8 +4,8 @@
 //! The Bootstrap Processor (BSP) uses INIT-SIPI-SIPI to wake each AP, which then
 //! executes a trampoline to transition from real mode to long mode.
 
+use super::apic::lapic::LocalApic;
 use super::cpu;
-use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
 use super::percpu;
 use crate::arch::HwCpuId;
@@ -51,7 +51,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     // Enable LAPIC on BSP; prefer MADT I/O APIC routing when present, falling
     // back to legacy 8259 PIC virtual-wire mode otherwise.
     lapic.enable();
-    if super::ioapic::init(bsp_apic_id) {
+    if super::apic::ioapic::init(bsp_apic_id) {
         super::pic::disable_all();
     } else {
         lapic.enable_pic_virtual_wire();
@@ -221,7 +221,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     super::syscall::init();
 
     // Enable local APIC for this AP, in the mode the BSP chose
-    let lapic = super::lapic::LocalApic::get();
+    let lapic = super::apic::lapic::LocalApic::get();
     lapic.setup_mode();
     lapic.enable();
 

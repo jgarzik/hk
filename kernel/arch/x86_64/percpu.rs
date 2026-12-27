@@ -141,7 +141,7 @@ pub fn current_cpu() -> &'static ArchPerCpu {
 /// Initialize per-CPU data for the BSP (CPU 0) at the very start of `_start`,
 /// immediately after `cpu::init_gdt()`, before any lock, printk, or interrupt.
 pub fn init_bsp_early() {
-    let apic_id = super::lapic::current_apic_id();
+    let apic_id = super::apic::lapic::current_apic_id();
     let percpu = get_percpu(0);
     percpu.self_ptr.store(percpu.as_ptr(), Ordering::Relaxed);
     percpu.apic_id.store(apic_id, Ordering::Relaxed);

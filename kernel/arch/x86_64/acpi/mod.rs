@@ -230,7 +230,7 @@ pub fn parse_acpi() -> Result<AcpiInfo, KernelError> {
         pnp_devices = pnp::parse_pnp(&slices);
     }
 
-    super::ioapic::record_acpi_tables(&info.ioapics, &info.isos, prt_entries);
+    super::apic::ioapic::record_acpi_tables(&info.ioapics, &info.isos, prt_entries);
     pnp::record_devices(pnp_devices);
 
     Ok(info)

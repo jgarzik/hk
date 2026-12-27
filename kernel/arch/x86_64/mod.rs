@@ -5,6 +5,7 @@
 //! VGA text console)
 
 pub mod acpi;
+pub mod apic;
 pub mod barrier;
 pub mod context;
 pub mod cpu;
@@ -13,14 +14,11 @@ pub mod entry;
 pub mod fpu;
 pub mod interrupts;
 pub mod io;
-pub mod ioapic;
 pub mod ioremap;
-pub mod ipi;
 pub mod irq;
 pub mod irq_stack;
 pub mod irqflags;
 pub mod kmap;
-pub mod lapic;
 pub mod module;
 pub mod msr;
 pub mod multiboot2;
@@ -301,7 +299,7 @@ impl PlatformOps for X86_64Arch {
     }
 
     fn current_hw_cpu_id() -> HwCpuId {
-        HwCpuId::from(lapic::current_apic_id())
+        HwCpuId::from(apic::lapic::current_apic_id())
     }
 
     fn irq_init() {
@@ -312,7 +310,7 @@ impl PlatformOps for X86_64Arch {
                 .unwrap_or_else(|e| panic!("cannot map the local APIC: {e:?}"));
         // SAFETY: the LAPIC MMIO page just mapped, on the BSP, once
         unsafe {
-            lapic::LocalApic::init(ic_virt as u64);
+            apic::lapic::LocalApic::init(ic_virt as u64);
         }
     }
 }
@@ -325,11 +323,11 @@ impl SmpOps for X86_64Arch {
 
 impl TimekeeperOps for X86_64Arch {
     fn timer_init(interval_ms: u32) -> u32 {
-        lapic::calibrate_and_start_timer(interrupts::LAPIC_TIMER_VECTOR, interval_ms)
+        apic::lapic::calibrate_and_start_timer(interrupts::LAPIC_TIMER_VECTOR, interval_ms)
     }
 
     fn timer_start_ap(interval_ms: u32) {
-        lapic::start_timer_on_ap(interrupts::LAPIC_TIMER_VECTOR, interval_ms);
+        apic::lapic::start_timer_on_ap(interrupts::LAPIC_TIMER_VECTOR, interval_ms);
     }
 
     fn clock_freq() -> Option<u64> {

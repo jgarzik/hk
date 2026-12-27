@@ -27,7 +27,7 @@
 
 use core::sync::atomic::{AtomicU16, Ordering};
 
-use super::ioapic::{self, NR_GSI};
+use super::apic::ioapic::{self, NR_GSI};
 use super::{X86_64Arch, pic};
 use crate::arch::IrqChipOps;
 use crate::irq::{ChipInfo, MsiMsg};

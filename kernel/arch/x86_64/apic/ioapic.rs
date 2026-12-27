@@ -18,8 +18,8 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use super::acpi::prt::{self, PrtEntry};
-use super::acpi::{IoApicInfo, IsoInfo};
+use super::super::acpi::prt::{self, PrtEntry};
+use super::super::acpi::{IoApicInfo, IsoInfo};
 use crate::hw::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;

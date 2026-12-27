@@ -180,7 +180,7 @@ pub use aarch64::uapi;
 // Program this CPU's next timer interrupt, ns from now (the one-shot
 // clock event device: LAPIC timer count / CNTP_CVAL)
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::lapic::set_next_event as clockevent_next;
+pub use x86_64::apic::lapic::set_next_event as clockevent_next;
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::timer::set_next_event as clockevent_next;
@@ -428,7 +428,7 @@ pub mod tlb {
 
 // IPIs behind smp
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::ipi;
+pub use x86_64::apic::ipi;
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::ipi;

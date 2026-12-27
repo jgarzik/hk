@@ -1,10 +1,10 @@
 //! x86-64 IPIs for `smp` (Linux arch/x86/kernel/smp.c)
 
-use super::interrupts::{CALL_FUNCTION_VECTOR, IRQ_WORK_VECTOR, RESCHEDULE_VECTOR};
+use super::super::interrupts::{CALL_FUNCTION_VECTOR, IRQ_WORK_VECTOR, RESCHEDULE_VECTOR};
 
 /// APIC id of logical CPU `cpu`
 fn apic_id(cpu: u32) -> u32 {
-    super::percpu::get_percpu(cpu)
+    super::super::percpu::get_percpu(cpu)
         .apic_id
         .load(core::sync::atomic::Ordering::Relaxed)
 }

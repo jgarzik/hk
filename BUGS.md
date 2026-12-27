@@ -1398,12 +1398,12 @@ skips its `/proc/self/mem` writes when the open fails.
 
 ## x86 interrupt and PCI window gaps
 
-**Location**: `arch/x86_64/ioapic.rs`, `arch/x86_64/mod.rs` (`pci_mmio`)
+**Location**: `arch/x86_64/apic/ioapic.rs`, `arch/x86_64/mod.rs` (`pci_mmio`)
 
 - Every I/O APIC line goes to the boot CPU (no affinity, no irqbalance
   interface: no /proc/irq/N/smp_affinity).
 - MSI cannot name an APIC id above 255 (no interrupt remapping).
-- x2APIC mode (`arch/x86_64/lapic.rs`) runs only under KVM, where the
+- x2APIC mode (`arch/x86_64/apic/lapic.rs`) runs only under KVM, where the
   boot test covers it. Untested: x2APIC that firmware enabled on bare
   metal, which `choose_x2apic` switches back to xAPIC (`x2apic_disable`)
   or keeps when firmware locked it (`x2apic_locked`). Not done: KVM's

@@ -6,9 +6,9 @@ use ::core::mem::size_of;
 use ::core::sync::atomic::{AtomicU64, Ordering};
 
 use super::PtRegs;
+use super::apic::lapic;
 use super::cpu::KERNEL_CODE_SELECTOR;
 use super::entry;
-use super::lapic;
 use super::pic;
 use crate::arch::UserFrame;
 use crate::mm::vma::fault::{Access, VmFault};
@@ -357,10 +357,10 @@ fn handle_interrupt(vector: u64) {
         v if v == u64::from(CALL_FUNCTION_VECTOR) => handle_call_function(),
         v if v == u64::from(RESCHEDULE_VECTOR) => handle_reschedule(),
         v if v == u64::from(lapic::ERROR_APIC_VECTOR) => handle_apic_error(),
-        v if v >= u64::from(super::ioapic::FIRST_IOAPIC_VECTOR)
+        v if v >= u64::from(super::apic::ioapic::FIRST_IOAPIC_VECTOR)
             && v < u64::from(super::irq::FIRST_DEV_VECTOR) =>
         {
-            handle_ioapic_irq((v - u64::from(super::ioapic::FIRST_IOAPIC_VECTOR)) as u32);
+            handle_ioapic_irq((v - u64::from(super::apic::ioapic::FIRST_IOAPIC_VECTOR)) as u32);
         }
         // Vectors are below 256: `as u8` keeps them
         v => match super::irq::vector_irq(v as u8) {

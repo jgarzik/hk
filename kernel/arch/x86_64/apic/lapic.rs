@@ -327,9 +327,9 @@ impl LocalApic {
     fn sample(&self) -> (u64, u32) {
         let mut best = (u64::MAX, 0, 0);
         for _ in 0..5 {
-            let t1 = super::tsc::read_tsc();
+            let t1 = super::super::tsc::read_tsc();
             let gone = u32::MAX - self.timer_current();
-            let t2 = super::tsc::read_tsc();
+            let t2 = super::super::tsc::read_tsc();
             let width = t2.wrapping_sub(t1);
             if width < best.0 {
                 best = (width, t2, gone);
@@ -352,12 +352,12 @@ impl LocalApic {
         // Down from the top
         self.write(LAPIC_TIMER_INIT, u32::MAX);
         let (t1, c1) = self.sample();
-        super::tsc::delay_ms(CALIBRATION_MS);
+        super::super::tsc::delay_ms(CALIBRATION_MS);
         let (t2, c2) = self.sample();
         // Stop the timer
         self.write(LAPIC_TIMER_INIT, 0);
         let gone = c2.saturating_sub(c1);
-        let per_ms = ticks_per_ms(gone, t2.wrapping_sub(t1), super::tsc::hz());
+        let per_ms = ticks_per_ms(gone, t2.wrapping_sub(t1), super::super::tsc::hz());
         assert!(per_ms > 0, "LAPIC timer does not count");
         per_ms
     }
@@ -386,7 +386,7 @@ const ARCH_CAP_XAPIC_DISABLE: u64 = 1 << 21;
 const IA32_XAPIC_DISABLE_STATUS: u32 = 0xbd;
 const LEGACY_XAPIC_DISABLED: u64 = 1;
 
-use super::msr::{cpuid, rdmsr, wrmsr};
+use super::super::msr::{cpuid, rdmsr, wrmsr};
 use crate::hw::mmio::IoMem;
 
 /// Running under KVM (Linux kvm_para_available): the hypervisor bit,
