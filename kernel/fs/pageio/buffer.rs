@@ -59,7 +59,7 @@ use crate::block::bio::{Bio, BioOp, SECTOR_SHIFT, bio_io_error};
 use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::{FolioLock, LockedFolio, zero_frame_racy};
+use crate::mm::alloc::folio::{FolioLock, LockedFolio, zero_frame_racy};
 use crate::mm::cache::filemap::{self, AddressSpace};
 use crate::mm::{PAGE_SIZE, offset_in_page};
 use crate::sync::IrqSpinlock;
@@ -331,7 +331,7 @@ impl BufferHead {
         // SAFETY: the page is held by the ring (type invariant) while
         // the buffer lives; the range lies in the buffer, inside the page
         unsafe {
-            crate::mm::alloc::page::copy_from_frame_racy(
+            crate::mm::alloc::folio::copy_from_frame_racy(
                 dst,
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
@@ -344,7 +344,7 @@ impl BufferHead {
         assert!(off.checked_add(src.len()).is_some_and(|e| e <= self.size()));
         // SAFETY: as `read_data`; page-cache data, not kernel memory
         unsafe {
-            crate::mm::alloc::page::copy_to_frame_racy(
+            crate::mm::alloc::folio::copy_to_frame_racy(
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
                 src,
@@ -575,7 +575,7 @@ pub(crate) fn folio_end_read(phys: u64, uptodate: bool) {
     if uptodate {
         filemap::set_uptodate(phys);
     }
-    crate::mm::alloc::page::unlock_page(PhysAddr::new(phys));
+    crate::mm::alloc::folio::unlock_page(PhysAddr::new(phys));
 }
 
 /// The locked page `phys` goes under writeback (Linux

@@ -2500,7 +2500,7 @@ pub struct Zone {
   reference under it (get_page_unless_zero); reclaim deletes a page
   from it by freezing its count (expected -> 0) under it, so no lookup
   revives a page being freed. Slot counts change after it is dropped.
-- Page lock (`page::lock_page`, PG_locked + the hashed page wait
+- Page lock (`folio::lock_page`, PG_locked + the hashed page wait
   queues; sleeping): held while a page enters or leaves the swap cache
   and across its swap read (a racing fault waits for the read), and by
   reclaim from unmap to free (trylock: reclaim never sleeps on it).

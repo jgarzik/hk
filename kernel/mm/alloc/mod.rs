@@ -5,6 +5,7 @@
 //! page fragments, VM statistics, and allocation fault injection.
 
 pub mod fault_inject;
+pub mod folio;
 pub(crate) mod frame_alloc;
 pub(crate) mod heap;
 pub mod memblock;

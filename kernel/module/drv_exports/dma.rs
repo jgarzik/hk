@@ -106,7 +106,7 @@ pub extern "C" fn hk_dma_alloc_frame(gfp_atomic: bool) -> u64 {
     let gfp = if gfp_atomic { Gfp::ATOMIC } else { Gfp::KERNEL };
     crate::FRAME_ALLOCATOR
         .alloc_frame_gfp(gfp)
-        .map_or(0, crate::mm::alloc::page::OwnedFrame::into_raw_u64)
+        .map_or(0, crate::mm::alloc::folio::OwnedFrame::into_raw_u64)
 }
 export_symbol!(hk_dma_alloc_frame);
 
@@ -119,7 +119,7 @@ pub unsafe extern "C" fn hk_dma_free_frame(phys: u64) {
     if phys != 0 {
         // SAFETY: caller contract guarantees `phys` is a live frame returned
         // by `hk_dma_alloc_frame` not yet freed, with no remaining aliases.
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(phys) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(phys) });
     }
 }
 export_symbol!(hk_dma_free_frame);

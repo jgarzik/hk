@@ -412,7 +412,7 @@ unsafe fn unmap_page(va: u64) -> Option<u64> {
 }
 
 /// A zeroed page-table frame
-fn alloc_table() -> Result<crate::mm::alloc::page::OwnedFrame, KernelError> {
+fn alloc_table() -> Result<crate::mm::alloc::folio::OwnedFrame, KernelError> {
     crate::FRAME_ALLOCATOR
         .alloc_zeroed_frame()
         .ok_or(KernelError::OutOfMemory)

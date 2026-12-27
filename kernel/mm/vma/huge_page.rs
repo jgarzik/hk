@@ -114,7 +114,7 @@ pub fn free_deposits(table: u64) {
         v = ptp.take_deposit_next();
         // SAFETY: `pt` was a deposited page-table frame detached from its
         // PMD deposit list and is no longer referenced anywhere.
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pt) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(pt) });
     }
 }
 
@@ -141,7 +141,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelErro
     // The table deposited when the 2MB page was mapped: a split never
     // fails for memory (Linux __split_huge_pmd). Without one, one is
     // allocated with no spin lock held (the allocation may reclaim)
-    let mut spare: Option<crate::mm::alloc::page::OwnedFrame> = None;
+    let mut spare: Option<crate::mm::alloc::folio::OwnedFrame> = None;
     let (l, pt) = loop {
         let l = crate::mm::pgtable::ptl::pt_lock(mm);
         if !pmd.huge() {
@@ -151,7 +151,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelErro
         if let Some(pt) = withdraw(&pmd, &l).or_else(|| {
             spare
                 .take()
-                .map(crate::mm::alloc::page::OwnedFrame::into_raw_u64)
+                .map(crate::mm::alloc::folio::OwnedFrame::into_raw_u64)
         }) {
             break (l, pt);
         }
@@ -233,7 +233,7 @@ pub fn take_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
         drop(l);
         // SAFETY: `pt` was withdrawn from this cleared huge PMD's deposit list
         // and was never installed into a page table.
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pt) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(pt) });
     }
     Some(paging::pte_addr(old) & !HUGE_PAGE_MASK)
 }

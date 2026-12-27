@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **mm: `mm/alloc/page.rs` mixes many concerns** (C5). It holds `Page`
-  and `PageFlags`, the typed views, the page lock (`PageGuard`,
-  `lock_page`), the `OwnedFrame`/`Folio`/`LockedFolio` handles,
-  `clear_page`/`copy_page`, section and vmemmap init and a test harness.
-  Split into `page.rs` (struct, flags, views), `folio.rs` (handles,
-  lock) and `sparse.rs` (sections, vmemmap).
 - **mm: `mm/vma/syscall.rs` bundles many syscall families** (C5). It
   implements mmap, munmap, brk, mlock*, mprotect, msync and mremap,
   while `mm/vma/mprotect.rs` and `mm/vma/mremap.rs` hold only the
@@ -1641,8 +1635,8 @@ layout (file splits and moves), C6 redesign.
   exports subtree grouped by subsystem; `fs_dio.rs` to `fs/`.
 - **tree-wide: large inline test modules** (C5). `net/udp/mod.rs`,
   `fs/inode.rs`, `fs/libfs.rs`, `io/io_uring/mod.rs`,
-  `gfx/core.rs`, `mm/reclaim/vmscan.rs`, `mm/pgtable/walker.rs` and
-  `mm/alloc/page.rs` hold large inline tests; `mm/alloc/page_alloc/`
+  `gfx/core.rs`, `mm/reclaim/vmscan.rs` and `mm/pgtable/walker.rs`
+  hold large inline tests; `mm/alloc/page_alloc/`
   exists for `tests.rs` alone; net tests each redefine `stmt`, `jmp` and
   `net_with_lo`. Extract to `tests` children; share builders.
 - **tree-wide: pub items used only in their own file** (C5). The crate

@@ -13,7 +13,7 @@
 //! nodes). A lookup takes its page reference under it with
 //! get_page_unless_zero, so it never revives a page reclaim froze
 //! (refcount 0) to delete it. Adding and deleting a page happen with the
-//! page locked (`page::lock_page`); the slot count (`SwapInfo.map`) is
+//! page locked (`folio::lock_page`); the slot count (`SwapInfo.map`) is
 //! updated after the cache lock is dropped, never under it.
 
 use alloc::sync::Arc;
@@ -24,7 +24,8 @@ use super::swapfile::{
     SwapInfo, get_swap_device, swap_count, swap_read_page, swapcache_clear, swapcache_prepare,
 };
 use crate::FRAME_ALLOCATOR;
-use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags, PageGuard};
+use crate::mm::alloc::folio::{Folio, LockedFolio, PageGuard};
+use crate::mm::alloc::page::PageFlags;
 use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::vma::fault::VmFault;
 use crate::util::error::KernelError;

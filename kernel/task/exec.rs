@@ -346,7 +346,7 @@ fn map_frame(
     mm: &Mm,
     tables: PgTables<'_>,
     va: u64,
-    frame: crate::mm::alloc::page::OwnedFrame,
+    frame: crate::mm::alloc::folio::OwnedFrame,
     prot: Prot,
 ) -> KernelResult<()> {
     let phys = frame.phys_u64();
@@ -802,7 +802,7 @@ fn fill_page(
     image: &FileImage<'_>,
     base: u64,
     va: u64,
-) -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
+) -> KernelResult<crate::mm::alloc::folio::OwnedFrame> {
     let mut frame = user_frame()?;
     let page = frame.as_bytes_mut();
     page.fill(0);
@@ -936,7 +936,7 @@ impl crate::task::binfmt_elf::ElfSource for FileImage<'_> {
 /// (`mm::vma::fault::alloc_user_charged`; Linux brings these pages in
 /// by faults on the new mm, whose owner is the caller), ENOMEM if
 /// either fails
-fn user_frame() -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
+fn user_frame() -> KernelResult<crate::mm::alloc::folio::OwnedFrame> {
     crate::mm::vma::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon)
         .ok_or(KernelError::OutOfMemory)
 }

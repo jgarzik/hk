@@ -29,7 +29,7 @@ use crate::fs::pageio::buffer::{
     folio_start_writeback, folio_wait_writeback, guard_bio_eod_folio, ring,
 };
 use crate::mm::PAGE_SIZE;
-use crate::mm::alloc::page::FolioLock;
+use crate::mm::alloc::folio::FolioLock;
 use crate::mm::cache::filemap;
 use crate::util::error::KernelError;
 

@@ -8,7 +8,8 @@ use super::filemap::{
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
 use crate::mm::PAGE_SIZE;
-use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags};
+use crate::mm::alloc::folio::{Folio, LockedFolio};
+use crate::mm::alloc::page::PageFlags;
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
 

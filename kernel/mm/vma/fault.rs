@@ -167,7 +167,7 @@ pub fn insert_driver_pages(
 /// A frame for user data: below the low watermark it wakes kswapd0 and
 /// reclaims on the slowpath down to min (Linux GFP_HIGHUSER_MOVABLE)
 #[track_caller]
-fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
+fn alloc_user() -> Option<crate::mm::alloc::folio::OwnedFrame> {
     FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::HIGHUSER_MOVABLE)
 }
 
@@ -176,7 +176,7 @@ fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
 #[track_caller]
 pub(crate) fn alloc_user_charged(
     kind: crate::mm::memcontrol::ChargeKind,
-) -> Option<crate::mm::alloc::page::OwnedFrame> {
+) -> Option<crate::mm::alloc::folio::OwnedFrame> {
     let frame = alloc_user()?;
     if crate::mm::memcontrol::try_charge_current(frame.phys_u64(), 1, kind).is_err() {
         return None;
@@ -492,7 +492,7 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
 /// must be mapped read-only (write-protect).
 struct FaultPage {
     phys: u64,
-    guard: Option<crate::mm::alloc::page::PageGuard>,
+    guard: Option<crate::mm::alloc::folio::PageGuard>,
     wp: bool,
 }
 
@@ -615,7 +615,7 @@ fn file_page(
     if let Some(ref new) = copy {
         let _copy_lock = folio.lock();
         // SAFETY: the new frame is ours; the cache folio is locked and referenced
-        unsafe { crate::mm::alloc::page::copy_page(new.phys(), folio.phys()) };
+        unsafe { crate::mm::alloc::folio::copy_page(new.phys(), folio.phys()) };
         paging::sync_page(new.phys_u64(), exec);
     }
     drop(folio);
@@ -718,7 +718,7 @@ fn map_swap_page(
     mm: &Mm,
     ptep: Pte<'_>,
     pte: u64,
-    locked: crate::mm::alloc::page::LockedFolio,
+    locked: crate::mm::alloc::folio::LockedFolio,
     addr: u64,
     area: &Area,
     access: Access,
@@ -821,7 +821,7 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
         // SAFETY: `phys` is a live page-cache frame from a shared mapping PTE
         // and we just acquired one reference via `incref`.
         let folio =
-            unsafe { crate::mm::alloc::page::Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
+            unsafe { crate::mm::alloc::folio::Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
         let guard = folio.lock();
         let r = wp_locked(mm, ptep, pte, addr, area, &mut None);
         let updated = matches!(r, Ok(true));
@@ -861,7 +861,7 @@ fn wp_locked(
     pte: u64,
     addr: u64,
     area: &Area,
-    spare: &mut Option<crate::mm::alloc::page::OwnedFrame>,
+    spare: &mut Option<crate::mm::alloc::folio::OwnedFrame>,
 ) -> Result<bool, VmFault> {
     let t = ptep.lock();
     if t.get(addr) != pte {
@@ -900,7 +900,7 @@ fn wp_locked(
     let new_phys = new.phys_u64();
     // `old` stays mapped (and referenced) until the PTE is switched
     // SAFETY: the new frame is ours; `old` stays mapped and referenced
-    unsafe { crate::mm::alloc::page::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
+    unsafe { crate::mm::alloc::folio::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
     paging::sync_page(new_phys, paging::pte_exec(pte));
     let entry = own((pte & !paging::PTE_ADDR_MASK) | new_phys);
     if !replace_pte(mm, &t, addr, pte, entry) {
@@ -927,7 +927,7 @@ fn wp_locked(
 fn reuse_swap_page(phys: u64) {
     let pa = crate::mm::PhysAddr::new(phys);
     let cached = crate::mm::alloc::sparse::phys_to_page(pa).is_some_and(|p| p.is_swapcache());
-    if cached && let Some(_guard) = crate::mm::alloc::page::PageGuard::try_lock(pa) {
+    if cached && let Some(_guard) = crate::mm::alloc::folio::PageGuard::try_lock(pa) {
         crate::mm::reclaim::swap::swap_state::try_free_swap(phys);
     }
 }

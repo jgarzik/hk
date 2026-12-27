@@ -521,7 +521,7 @@ pub fn submit_bio_wait(
 // Synchronous I/O helpers (bounce through frames)
 
 /// Frames of a bounce buffer, freed on drop
-struct Bounce(Vec<crate::mm::alloc::page::OwnedFrame>);
+struct Bounce(Vec<crate::mm::alloc::folio::OwnedFrame>);
 
 impl Bounce {
     fn new(len: usize) -> Result<Self, KernelError> {

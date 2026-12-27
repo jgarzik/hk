@@ -260,7 +260,7 @@ fn set_ist(cpu: u32, tops: [u64; IST_COUNT]) {
 pub fn alloc_ist(cpu: u32) -> bool {
     const IST_STACK_ORDER: u32 = (IST_STACK_SIZE / PAGE_SIZE as usize).trailing_zeros();
     const { assert!(IST_STACK_SIZE == (PAGE_SIZE as usize) << IST_STACK_ORDER) };
-    let mut stacks: [Option<crate::mm::alloc::page::OwnedFrame>; IST_COUNT] =
+    let mut stacks: [Option<crate::mm::alloc::folio::OwnedFrame>; IST_COUNT] =
         [const { None }; IST_COUNT];
     for slot in &mut stacks {
         let Some(mut frame) = crate::FRAME_ALLOCATOR

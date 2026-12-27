@@ -8,7 +8,7 @@
 //! Everything here is IRQ-safe (per-CPU lists with interrupts off, the
 //! zone lock an `IrqSpinlock` leaf).
 
-use crate::mm::alloc::page::{Folio, OwnedFrame};
+use crate::mm::alloc::folio::{Folio, OwnedFrame};
 use crate::mm::alloc::page_alloc::{Gfp, Pcp, Wmark, Zone};
 use crate::mm::alloc::pgdat::{Pgdat, ZoneType};
 use crate::mm::{PAGE_SHIFT, PAGE_SIZE, PhysAddr};

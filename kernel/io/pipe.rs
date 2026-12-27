@@ -163,11 +163,11 @@ pub mod pipe_buf_flags {
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
 /// the buffers that hold it (tee, splice), freed with the last
 pub struct PipePage {
-    frame: crate::mm::alloc::page::OwnedFrame,
+    frame: crate::mm::alloc::folio::OwnedFrame,
 }
 
 impl PipePage {
-    pub fn new(frame: crate::mm::alloc::page::OwnedFrame) -> Self {
+    pub fn new(frame: crate::mm::alloc::folio::OwnedFrame) -> Self {
         Self { frame }
     }
 

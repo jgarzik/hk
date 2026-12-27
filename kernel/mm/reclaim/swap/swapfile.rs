@@ -881,7 +881,7 @@ fn read_header(inode: &Inode, hdr: &mut [u8]) -> Result<(), KernelError> {
     assert!(hdr.len() <= PAGE_SIZE as usize);
     // SAFETY: a page-cache folio our reference keeps allocated; `hdr`
     // is at most a page
-    unsafe { crate::mm::alloc::page::copy_from_frame_racy(hdr, folio.phys(), 0) };
+    unsafe { crate::mm::alloc::folio::copy_from_frame_racy(hdr, folio.phys(), 0) };
     Ok(())
 }
 

@@ -49,7 +49,7 @@ pub fn page_to_pfn(pg: &Page) -> Pfn {
 #[inline]
 pub fn phys_to_page(phys: PhysAddr) -> Option<&'static Page> {
     #[cfg(test)]
-    if let Some(pg) = super::page::test_mem::phys_to_page(phys) {
+    if let Some(pg) = super::folio::test_mem::phys_to_page(phys) {
         return Some(pg);
     }
     let pfn = phys.pfn();

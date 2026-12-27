@@ -12,7 +12,7 @@
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
 use crate::arch::{CurrentArch, IoremapOps};
 use crate::mm::PAGE_SIZE;
-use crate::mm::alloc::page::OwnedFrame;
+use crate::mm::alloc::folio::OwnedFrame;
 use crate::mm::alloc::vmalloc::LazyVmap;
 use crate::mm::pgtable::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;

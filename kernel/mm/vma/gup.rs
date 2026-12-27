@@ -102,7 +102,7 @@ impl<'a> PinnedWriteSegs<'a> {
         );
         // SAFETY: type invariant guarantees `s.phys` is a live writable pinned
         // frame, and `[s.off + at, s.off + at + len)` is within the frame.
-        unsafe { crate::mm::alloc::page::zero_frame_racy(s.phys, s.off as usize + at, len) };
+        unsafe { crate::mm::alloc::folio::zero_frame_racy(s.phys, s.off as usize + at, len) };
     }
 }
 

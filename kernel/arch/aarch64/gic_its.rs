@@ -380,7 +380,7 @@ static ITS_LOCK: IrqSpinlock<ItsState> = IrqSpinlock::new(ItsState::new());
 
 /// Allocate zeroed physically contiguous memory of `order` pages (`4096 << order`
 /// bytes, aligned to its size) and clean its dcache lines to PoC.
-fn alloc_zeroed_table(order: u32) -> Option<crate::mm::alloc::page::OwnedFrame> {
+fn alloc_zeroed_table(order: u32) -> Option<crate::mm::alloc::folio::OwnedFrame> {
     let mut frame = crate::FRAME_ALLOCATOR.alloc_order(order, Gfp::KERNEL)?;
     frame.clear();
     let va = phys_to_virt(frame.phys_u64());
@@ -394,7 +394,7 @@ fn alloc_zeroed_table(order: u32) -> Option<crate::mm::alloc::page::OwnedFrame> 
 fn setup_baser(
     regs: &IoMem,
     idx: usize,
-) -> Option<(u64, usize, crate::mm::alloc::page::OwnedFrame)> {
+) -> Option<(u64, usize, crate::mm::alloc::folio::OwnedFrame)> {
     let off = GITS_BASER + idx * 8;
     let orig = regs.read64(off);
     let ty = (orig >> 56) & 0x7;
@@ -432,7 +432,7 @@ fn setup_baser(
 /// Clear all programmed `GITS_BASERn` slots and free their allocations.
 fn rollback_basers(
     regs: &IoMem,
-    basers: &mut [Option<(usize, crate::mm::alloc::page::OwnedFrame)>],
+    basers: &mut [Option<(usize, crate::mm::alloc::folio::OwnedFrame)>],
 ) {
     for slot in basers {
         if let Some((idx, frame)) = slot.take() {
@@ -474,7 +474,7 @@ pub fn init(nr_cpus: u32) {
     let pta = typer & GITS_TYPER_PTA != 0;
 
     // Allocate and program Device and Collection tables.
-    let mut basers: [Option<(usize, crate::mm::alloc::page::OwnedFrame)>; GITS_BASER_COUNT] =
+    let mut basers: [Option<(usize, crate::mm::alloc::folio::OwnedFrame)>; GITS_BASER_COUNT] =
         [const { None }; GITS_BASER_COUNT];
     let mut baser_cnt = 0usize;
     let mut max_dev_cap = 0usize;
@@ -512,7 +512,7 @@ pub fn init(nr_cpus: u32) {
     cache_clean_range(phys_to_virt(prop_phys), PROP_SIZE);
 
     let cpu_count = (nr_cpus as usize).min(NR_CPUS);
-    let mut pend_tables: [Option<crate::mm::alloc::page::OwnedFrame>; NR_CPUS] =
+    let mut pend_tables: [Option<crate::mm::alloc::folio::OwnedFrame>; NR_CPUS] =
         [const { None }; NR_CPUS];
     for (cpu, slot) in pend_tables[..cpu_count].iter_mut().enumerate() {
         let Some(pend) = alloc_zeroed_table(PEND_ORDER) else {

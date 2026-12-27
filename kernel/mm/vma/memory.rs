@@ -295,7 +295,7 @@ struct CopyRange<'a> {
     cow: bool,
     wp: bool,
     /// A page for the next pinned page's copy
-    spare: Option<crate::mm::alloc::page::OwnedFrame>,
+    spare: Option<crate::mm::alloc::folio::OwnedFrame>,
 }
 
 impl PteWalk for CopyRange<'_> {
@@ -369,7 +369,7 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     // copy from some moment of the I/O, using volatile word loads so
     // concurrent DMA writes do not trigger Rust `&[u8]` aliasing UB.
     unsafe {
-        crate::mm::alloc::page::copy_page_racy(
+        crate::mm::alloc::folio::copy_page_racy(
             crate::mm::PhysAddr::new(new),
             crate::mm::PhysAddr::new(old),
         )

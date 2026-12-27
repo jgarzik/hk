@@ -34,7 +34,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pgdat::{NR_ZONES, ZoneType};
-use crate::mm::alloc::page::{Page, PageFlags, frame_virt_ptr};
+use crate::mm::alloc::folio::frame_virt_ptr;
+use crate::mm::alloc::page::{Page, PageFlags};
 use crate::mm::{PAGE_SHIFT, PhysAddr};
 use crate::sync::IrqSpinlock;
 

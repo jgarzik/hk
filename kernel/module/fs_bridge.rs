@@ -519,7 +519,7 @@ impl Aops for ModAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::alloc::page::FolioLock<'_>,
+        page: crate::mm::alloc::folio::FolioLock<'_>,
         index: u64,
     ) -> Result<(), KernelError> {
         let fs = fs_of_inode(inode).ok_or(KernelError::Io)?;
@@ -547,7 +547,7 @@ impl Aops for ModAops {
     fn writepage(
         &self,
         inode: &Inode,
-        page: &crate::mm::alloc::page::FolioLock<'_>,
+        page: &crate::mm::alloc::folio::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         mpage::mpage_write_folio(inode, page, mod_get_block_trampoline)
@@ -558,7 +558,7 @@ impl Aops for ModAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::folio::LockedFolio, KernelError> {
         let fs = fs_of_inode(inode).ok_or(KernelError::Io)?;
         if let Some(pre) = fs.ops.pre_write {
             errno_to_result(pre(core::ptr::from_ref(inode).cast::<HkInode>(), pos, len))?;
@@ -582,7 +582,7 @@ impl Aops for ModAops {
         pos: u64,
         len: usize,
         copied: usize,
-        page: crate::mm::alloc::page::LockedFolio,
+        page: crate::mm::alloc::folio::LockedFolio,
     ) -> usize {
         let written = buffer::generic_write_end(inode, pos, len, copied, page);
         if let Some(fs) = fs_of_inode(inode) {
@@ -599,7 +599,7 @@ impl Aops for ModAops {
     fn invalidate_folio(
         &self,
         m: &AddressSpace,
-        page: &crate::mm::alloc::page::FolioLock<'_>,
+        page: &crate::mm::alloc::folio::FolioLock<'_>,
         offset: usize,
         length: usize,
     ) {

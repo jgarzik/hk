@@ -57,7 +57,7 @@ impl Aops for RamfsAops {
     fn read_folio(
         &self,
         _inode: &Inode,
-        page: crate::mm::alloc::page::FolioLock<'_>,
+        page: crate::mm::alloc::folio::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         page.zero_all();
@@ -106,7 +106,7 @@ impl Aops for TmpfsAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::alloc::page::FolioLock<'_>,
+        page: crate::mm::alloc::folio::FolioLock<'_>,
         index: u64,
     ) -> Result<(), KernelError> {
         RAMFS_AOPS.read_folio(inode, page, index)
@@ -117,7 +117,7 @@ impl Aops for TmpfsAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::folio::LockedFolio, KernelError> {
         use crate::mm::cache::memfd::{F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_WRITE};
         let sl = seals(inode);
         if sl & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0

@@ -601,7 +601,7 @@ pub trait UserPteOps: Sized {
     unsafe fn free_table_frame(phys: u64) {
         // SAFETY: the frame `alloc_table_frame` gave out as a raw
         // address, the caller's alone again (its contract)
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(phys) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(phys) });
     }
 
     /// Free any page tables deposited for 2MB splits on the PMD table `phys`.

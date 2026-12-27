@@ -32,7 +32,8 @@ use super::truncate::truncate_final;
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::mm::alloc::page::{Folio, FolioLock, LockedFolio, Page, PageFlags, PageGuard};
+use crate::mm::alloc::folio::{Folio, FolioLock, LockedFolio, PageGuard};
+use crate::mm::alloc::page::{Page, PageFlags};
 use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::mm::vma::anon_vma::IMmap;
@@ -769,7 +770,7 @@ fn filemap_read_folio(inode: &Inode, page: LockedFolio, index: u64) -> Result<Fo
     let (folio, r) =
         page.consume_lock(|lock| inode.i_mapping().aops().read_folio(inode, lock, index));
     r?;
-    crate::mm::alloc::page::wait_on_page_locked(folio.phys());
+    crate::mm::alloc::folio::wait_on_page_locked(folio.phys());
     if uptodate(folio.phys_u64()) {
         Ok(folio)
     } else {
@@ -810,7 +811,7 @@ fn read_page_major(inode: &Inode, index: u64, major: &mut bool) -> Result<Folio,
                 // filemap_update_page: folio_put_wait_locked with the
                 // invalidate_lock dropped)
                 drop(inv);
-                crate::mm::alloc::page::wait_on_page_locked(folio.phys());
+                crate::mm::alloc::folio::wait_on_page_locked(folio.phys());
                 drop(folio);
                 continue;
             }

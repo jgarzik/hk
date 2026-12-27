@@ -85,7 +85,7 @@ pub(super) fn page_wait_table_hash() -> TestResult {
 /// Verify that a failed `PageGuard::try_lock` leaves an already-held page lock
 /// intact and that both `lock` and `try_lock` unlock on guard drop.
 pub(super) fn page_guard_try_lock() -> TestResult {
-    use crate::mm::alloc::page::PageGuard;
+    use crate::mm::alloc::folio::PageGuard;
     use crate::mm::alloc::sparse::phys_to_page;
 
     let frame = crate::FRAME_ALLOCATOR

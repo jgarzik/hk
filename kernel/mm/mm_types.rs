@@ -294,7 +294,7 @@ impl Drop for Mm {
     fn drop(&mut self) {
         // SAFETY: `self.pgd` is the top-level root table exclusively owned by
         // this `Mm` with all child user tables already torn down.
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(self.pgd) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(self.pgd) });
     }
 }
 
@@ -335,7 +335,7 @@ impl MmRef {
         mm.map(MmRef).inspect_err(|_| {
             // SAFETY: no `Mm` was made, so the fresh table the caller
             // handed over is still referenced by nothing: free it
-            drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pgd) });
+            drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(pgd) });
         })
     }
 
@@ -446,7 +446,7 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
     let Ok(guard) = parent.mmap_write_killable() else {
         // SAFETY: the child mm was never built so `pgd` is still exclusively
         // ours to free with no child tables or CPU mappings.
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pgd) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(pgd) });
         return Err(KernelError::Interrupted);
     };
     let header = guard.dup_header();

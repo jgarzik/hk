@@ -391,7 +391,7 @@ impl Lruvec {
 /// Isolation by zone, on lists of its own. With no RAM above 4GB every page is
 /// taken whatever the zone.
 pub fn selftest() -> crate::selftest::TestResult {
-    use crate::mm::alloc::page::Folio;
+    use crate::mm::alloc::folio::Folio;
     use crate::mm::alloc::page_alloc::Gfp;
     const L: Lru = Lru::InactiveFile;
     let v = Lruvec::new();
