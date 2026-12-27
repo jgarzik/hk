@@ -1,7 +1,6 @@
 //! Character device (`fs/chardev.rs`) exports for loadable `.ko` modules.
 
 use alloc::sync::Arc;
-use core::any::Any;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
@@ -52,10 +51,6 @@ struct ModCharFileOps;
 static MOD_CHAR_FILE_OPS: ModCharFileOps = ModCharFileOps;
 
 impl FileOps for ModCharFileOps {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let cdev = file
             .cdev_as::<ModCharDev>()

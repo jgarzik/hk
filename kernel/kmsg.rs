@@ -793,10 +793,6 @@ pub struct KmsgFileOps;
 pub static KMSG_FILE_OPS: KmsgFileOps = KmsgFileOps;
 
 impl crate::fs::FileOps for KmsgFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, file: &crate::fs::File) -> Result<(), KernelError> {
         // Linux devkmsg_open: reading needs syslog READ_ALL rights
         if file.get_flags() & crate::fs::flags::O_ACCMODE != crate::fs::flags::O_WRONLY

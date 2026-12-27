@@ -499,10 +499,6 @@ pub(super) static PDE_DIR_IOPS: PdeDirIops = PdeDirIops;
 pub(super) struct PdeDirFops;
 
 impl FileOps for PdeDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,
@@ -622,10 +618,6 @@ pub(super) static PDE_FILE_IOPS: PdeFileIops = PdeFileIops;
 pub(super) struct PdeFileFops;
 
 impl FileOps for PdeFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// PDE files fail `mmap` with `EIO` (Linux `pde_mmap`).
     fn mmap(
         &self,

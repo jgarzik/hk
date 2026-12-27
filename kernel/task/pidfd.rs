@@ -88,10 +88,6 @@ pub struct PidfdFileOps;
 static PIDFD_FOPS: PidfdFileOps = PidfdFileOps;
 
 impl FileOps for PidfdFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }

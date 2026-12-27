@@ -542,10 +542,6 @@ impl KernfsFops {
 }
 
 impl FileOps for KernfsFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// Linux kernfs_fop_open: EACCES when the mode refuses the access
     /// (even for root)
     fn open(&self, file: &File) -> Result<(), KernelError> {

@@ -116,10 +116,6 @@ pub(super) static NET_DIR_IOPS: NetDirIops = NetDirIops;
 pub(super) struct NetDirFops;
 
 impl FileOps for NetDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,
@@ -175,10 +171,6 @@ static NET_FILE_IOPS: NetFileIops = NetFileIops;
 struct NetFileFops;
 
 impl FileOps for NetFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// PDE/net files fail `mmap` with `EIO` (Linux `pde_mmap`).
     fn mmap(
         &self,

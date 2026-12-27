@@ -24,10 +24,6 @@ pub struct BpfMapFileOps;
 static BPF_MAP_FOPS: BpfMapFileOps = BpfMapFileOps;
 
 impl FileOps for BpfMapFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }
@@ -76,10 +72,6 @@ pub struct BpfProgFileOps;
 static BPF_PROG_FOPS: BpfProgFileOps = BpfProgFileOps;
 
 impl FileOps for BpfProgFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }

@@ -1016,10 +1016,6 @@ pub struct RamfsFileOps {
 }
 
 impl FileOps for RamfsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// A tmpfs regular file (Linux shmem_file_open sets
     /// FMODE_CAN_ODIRECT; shmem_dir_operations and ramfs have no such
     /// open, ramfs_aops no ->direct_IO). No poll.

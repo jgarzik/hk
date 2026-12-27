@@ -22,10 +22,9 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::Ordering;
 
-use crate::fs::dentry::LookupBits;
 use crate::fs::file::{File, FileOps, RwFlags, flags as fflags, nowait_rw};
 use crate::fs::inode::{
-    Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, setattr_copy, setattr_prepare,
+    Iattr, Inode, InodeMode, InodeOps, InodeRef, setattr_copy, setattr_prepare,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
@@ -207,10 +206,6 @@ pub const SOCK_MODE: u16 = 0o777;
 struct SockInodeOps;
 
 impl InodeOps for SockInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     /// Linux sockfs_setattr; the socket learns the mode, as it has no
     /// way back to its inode
     fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
@@ -369,10 +364,6 @@ pub fn sock_sendmsg(
 }
 
 impl FileOps for SockFile {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     /// recv(fd, buf, len, 0), the protocol copying straight into `to`
     /// (Linux sock_read_iter)
     fn read_iter(

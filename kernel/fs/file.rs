@@ -459,11 +459,18 @@ pub fn nowait_rw(file: &File, at: Option<u64>, flags: RwFlags) -> Result<bool, K
     Ok(flags.nowait() || file.get_flags() & self::flags::O_NONBLOCK != 0)
 }
 
-/// File operations trait - filesystem-specific behavior for open files
-pub trait FileOps: Send + Sync {
-    /// Returns self as Any for downcasting to concrete types
-    fn as_any(&self) -> &dyn core::any::Any;
+/// Directory `read_iter` returning `EISDIR` (Linux `generic_read_dir`).
+pub fn generic_read_dir(
+    _file: &File,
+    _to: &mut IovDest<'_>,
+    _at: Option<u64>,
+    _flags: RwFlags,
+) -> Result<usize, KernelError> {
+    Err(KernelError::IsDirectory)
+}
 
+/// File operations trait - filesystem-specific behavior for open files
+pub trait FileOps: core::any::Any + Send + Sync {
     /// Called once when the file is opened, before the descriptor
     /// exists (Linux f_op->open): may refuse the open or set
     /// `file.private`
@@ -473,7 +480,8 @@ pub trait FileOps: Send + Sync {
 
     /// Read into `to` at `at`, or at the file position (advancing it)
     /// when None (Linux f_op->read_iter). Data already copied wins over
-    /// a later error. Default: EINVAL from read(2) (no read), ESPIPE
+    /// a later error. Default: `EISDIR` for directories (Linux
+    /// `generic_read_dir`), `EINVAL` from read(2) (no read), `ESPIPE`
     /// positioned.
     fn read_iter(
         &self,
@@ -482,7 +490,10 @@ pub trait FileOps: Send + Sync {
         at: Option<u64>,
         flags: RwFlags,
     ) -> Result<usize, KernelError> {
-        let _ = (file, to);
+        if file.is_dir() {
+            return generic_read_dir(file, to, at, flags);
+        }
+        let _ = to;
         no_rw(at, flags)
     }
 
@@ -1758,11 +1769,7 @@ pub fn generic_write_sync(
 /// empty_fops): none, as no I/O reaches it
 pub struct EmptyFileOps;
 
-impl FileOps for EmptyFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
+impl FileOps for EmptyFileOps {}
 
 pub static EMPTY_FOPS: EmptyFileOps = EmptyFileOps;
 
@@ -1771,10 +1778,6 @@ pub static EMPTY_FOPS: EmptyFileOps = EmptyFileOps;
 pub struct NoOpenFileOps;
 
 impl FileOps for NoOpenFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, _file: &File) -> Result<(), KernelError> {
         Err(KernelError::NoDeviceOrAddress)
     }
@@ -1855,10 +1858,6 @@ impl CharDevFileOps {
 }
 
 impl FileOps for CharDevFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         Self::dev(file)?.open(file)
     }
@@ -1969,19 +1968,11 @@ mod tests {
     use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS, Timespec};
 
     struct DefaultFops;
-    impl FileOps for DefaultFops {
-        fn as_any(&self) -> &dyn core::any::Any {
-            self
-        }
-    }
+    impl FileOps for DefaultFops {}
     static DEFAULT_FOPS: DefaultFops = DefaultFops;
 
     struct PollableFops;
     impl FileOps for PollableFops {
-        fn as_any(&self) -> &dyn core::any::Any {
-            self
-        }
-
         fn f_mode(&self, _file: &File) -> FMode {
             FMode::CAN_POLL
         }
@@ -2022,21 +2013,20 @@ mod tests {
     #[test]
     fn inode_i_fop_dispatch_without_sb_file_ops() {
         let custom = test_inode(10, InodeMode::regular(0o644), Some(&POLLABLE_FOPS));
-        assert!(custom.i_fop().as_any().is::<PollableFops>());
+        assert!((custom.i_fop() as &dyn core::any::Any).is::<PollableFops>());
 
         let default_reg = test_inode(11, InodeMode::regular(0o644), None);
-        assert!(default_reg.i_fop().as_any().is::<NoOpenFileOps>());
+        assert!((default_reg.i_fop() as &dyn core::any::Any).is::<NoOpenFileOps>());
 
         let fifo = test_inode(12, InodeMode::fifo(0o600), None);
-        assert!(fifo.i_fop().as_any().is::<crate::io::pipe::FifoFileOps>());
+        assert!((fifo.i_fop() as &dyn core::any::Any).is::<crate::io::pipe::FifoFileOps>());
 
         let chr = test_inode(13, InodeMode::chardev(0o600), None);
-        assert!(chr.i_fop().as_any().is::<CharDevFileOps>());
+        assert!((chr.i_fop() as &dyn core::any::Any).is::<CharDevFileOps>());
 
         let blk = test_inode(14, InodeMode::blockdev(0o600), None);
         assert!(
-            blk.i_fop()
-                .as_any()
+            (blk.i_fop() as &dyn core::any::Any)
                 .is::<crate::fs::pageio::blkdev_ops::BlockFileOps>()
         );
     }

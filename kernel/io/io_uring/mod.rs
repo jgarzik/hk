@@ -1097,10 +1097,6 @@ unsafe impl crate::fs::DriverPages for IoRingPages {
 }
 
 impl FileOps for IoUringFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }
@@ -1196,7 +1192,7 @@ fn reg_file(f: Option<FileRef>) -> KernelResult<FileRef> {
 
 /// `f` is an io_uring (Linux io_is_uring_fops)
 pub fn is_uring(f: &File) -> bool {
-    f.f_op.as_any().is::<IoUringFileOps>()
+    (f.f_op as &dyn core::any::Any).is::<IoUringFileOps>()
 }
 
 // Syscalls
@@ -1376,10 +1372,6 @@ mod tests {
     static MOCK_POLL_FOPS: MockPollFops = MockPollFops;
 
     impl FileOps for MockPollFops {
-        fn as_any(&self) -> &dyn core::any::Any {
-            self
-        }
-
         fn f_mode(&self, _file: &File) -> crate::fs::FMode {
             crate::fs::FMode::CAN_POLL
         }

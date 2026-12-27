@@ -947,10 +947,6 @@ impl FileOps for PipeReadFileOps {
         false
     }
 
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }
@@ -1030,10 +1026,6 @@ impl FileOps for PipeWriteFileOps {
 
     fn positional(&self, _file: &File) -> bool {
         false
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
     }
 
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
@@ -1150,10 +1142,6 @@ fn wait_for_partner(pipe: &Pipe, counter: &AtomicU32, seen: u32) -> Result<(), K
 }
 
 impl FileOps for FifoFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }

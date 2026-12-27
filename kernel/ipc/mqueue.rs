@@ -38,7 +38,6 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::fs::dentry::Dentry;
@@ -500,10 +499,6 @@ fn mq_of(file: &File) -> Option<&MqFile> {
 }
 
 impl FileOps for MqFileOps {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn can_splice_read(&self, _file: &File) -> bool {
         false
     }

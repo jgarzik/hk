@@ -88,23 +88,19 @@ static NULLFS_INODE_OPS: NullfsInodeOps = NullfsInodeOps;
 struct NullfsFileOps;
 
 impl FileOps for NullfsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// A directory (Linux generic_read_dir); the file is empty (Linux
     /// nullfs_file_read_iter)
     fn read_iter(
         &self,
         file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        flags: RwFlags,
     ) -> Result<usize, KernelError> {
         if is_file(file) {
             return Ok(0);
         }
-        Err(KernelError::IsDirectory)
+        crate::fs::file::generic_read_dir(file, to, at, flags)
     }
 
     /// No write op for the directory; the file takes everything and
@@ -151,10 +147,6 @@ fn is_file(file: &File) -> bool {
 struct NullfsFileInodeOps;
 
 impl InodeOps for NullfsFileInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
     /// Linux nullfs_file_setattr: ATTR_MODE / ATTR_UID / ATTR_GID are EPERM;
     /// times may still be updated.
     fn setattr(&self, inode: &crate::fs::inode::InodeRef, attr: &Iattr) -> Result<(), KernelError> {

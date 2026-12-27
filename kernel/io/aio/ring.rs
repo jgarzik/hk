@@ -122,10 +122,6 @@ unsafe impl crate::fs::DriverPages for AioRing {
 }
 
 impl FileOps for AioRingOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }

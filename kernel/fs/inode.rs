@@ -271,10 +271,12 @@ pub trait InodeOps: Send + Sync {
     /// autofs indirect mounts, `LookupBits::CREATE` / `LookupBits::RENAME_TARGET`).
     fn lookup(
         &self,
-        dir: &Inode,
-        name: &[u8],
-        flags: super::dentry::LookupBits,
-    ) -> Result<Found, KernelError>;
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: super::dentry::LookupBits,
+    ) -> Result<Found, KernelError> {
+        Err(KernelError::NotDirectory)
+    }
 
     /// A directory that is permanently empty (Linux is_empty_dir_inode:
     /// make_empty_dir_inode's operations), so a mount on it hides
@@ -1919,19 +1921,10 @@ impl Drop for InodeLockShared<'_> {
     }
 }
 
-/// Null inode ops - returns errors for all operations
+/// Null inode ops - uses default error implementations for all operations
 pub struct NullInodeOps;
 
-impl InodeOps for NullInodeOps {
-    fn lookup(
-        &self,
-        _dir: &Inode,
-        _name: &[u8],
-        _flags: super::dentry::LookupBits,
-    ) -> Result<Found, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-}
+impl InodeOps for NullInodeOps {}
 
 /// Static null inode ops instance
 pub static NULL_INODE_OPS: NullInodeOps = NullInodeOps;
@@ -2504,16 +2497,7 @@ mod tests {
 
     struct TestOps;
 
-    impl InodeOps for TestOps {
-        fn lookup(
-            &self,
-            _dir: &Inode,
-            _name: &[u8],
-            _flags: super::super::dentry::LookupBits,
-        ) -> Result<Found, KernelError> {
-            Err(KernelError::NotFound)
-        }
-    }
+    impl InodeOps for TestOps {}
 
     static TEST_OPS: TestOps = TestOps;
 
@@ -2525,15 +2509,6 @@ mod tests {
     struct CountOps;
 
     impl InodeOps for CountOps {
-        fn lookup(
-            &self,
-            _dir: &Inode,
-            _name: &[u8],
-            _flags: super::super::dentry::LookupBits,
-        ) -> Result<Found, KernelError> {
-            Err(KernelError::NotFound)
-        }
-
         fn evict_inode(&self, inode: &Inode) {
             assert!(inode.state() & I_FREEING != 0);
             assert!(inode.igrab().is_none(), "igrab of a freeing inode");

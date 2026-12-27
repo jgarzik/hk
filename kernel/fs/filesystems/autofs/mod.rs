@@ -11,7 +11,6 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
@@ -634,10 +633,6 @@ impl InodeOps for AutofsInodeOps {
 struct AutofsFileOps;
 
 impl FileOps for AutofsFileOps {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::NotFound)?;
         let entries: Vec<(Vec<u8>, u64, FileType)> = with_dir_children(&inode, |children| {

@@ -520,15 +520,6 @@ pub fn bdev_inode(dev: DevId, size: u64) -> Result<InodeRef, KernelError> {
 struct BdevInodeOps;
 
 impl crate::fs::inode::InodeOps for BdevInodeOps {
-    fn lookup(
-        &self,
-        _dir: &Inode,
-        _name: &[u8],
-        _flags: crate::fs::dentry::LookupBits,
-    ) -> Result<crate::fs::inode::Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
     fn maps_cache(&self) -> bool {
         true
     }
@@ -667,10 +658,6 @@ fn nowait_ok(file: &File, flags: RwFlags) -> Result<(), KernelError> {
 }
 
 impl FileOps for BlockFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// No poll (Linux def_blk_fops); O_DIRECT, async DIO, and iopoll always supported.
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         use crate::fs::FMode;

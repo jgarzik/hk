@@ -147,10 +147,6 @@ fn mnt_ns_adjoined_fd(
 pub struct NsFileOps;
 
 impl FileOps for NsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }
@@ -313,15 +309,6 @@ impl NsInode {
 struct NsInodeOps;
 
 impl InodeOps for NsInodeOps {
-    fn lookup(
-        &self,
-        _dir: &Inode,
-        _name: &[u8],
-        _flags: crate::fs::dentry::LookupBits,
-    ) -> Result<crate::fs::inode::Found, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     fn evict_inode(&self, inode: &Inode) {
         let ns = inode.data::<NsInode>().and_then(|n| n.0.lock().take());
         drop(ns);
@@ -343,7 +330,7 @@ pub fn get_proc_ns(inode: &Inode) -> Option<NsRef> {
 
 /// `file` is a namespace file (Linux proc_ns_file: its f_op)
 pub fn proc_ns_file(file: &File) -> bool {
-    file.f_op.as_any().is::<NsFileOps>()
+    (file.f_op as &dyn core::any::Any).is::<NsFileOps>()
 }
 
 /// `d` is an nsfs dentry (Linux d_op == &ns_dentry_operations)

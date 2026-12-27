@@ -901,10 +901,6 @@ static PID_BASE_IOPS: PidBaseIops = PidBaseIops;
 struct PidBaseFops;
 
 impl FileOps for PidBaseFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,
@@ -981,10 +977,6 @@ static PID_FILE_IOPS: PidFileIops = PidFileIops;
 struct PidFileFops;
 
 impl FileOps for PidFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn f_mode(&self, file: &File) -> crate::fs::FMode {
         file.get_inode()
             .and_then(|i| pid_file_entry(&i).ok().map(|(_, ops)| ops))
@@ -1117,10 +1109,6 @@ static PID_NS_DIR_IOPS: PidNsDirIops = PidNsDirIops;
 struct PidNsDirFops;
 
 impl FileOps for PidNsDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,
@@ -1272,10 +1260,6 @@ static PID_FD_DIR_IOPS: PidFdDirIops = PidFdDirIops;
 struct PidFdDirFops;
 
 impl FileOps for PidFdDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,
@@ -1408,10 +1392,6 @@ static PID_FDINFO_DIR_IOPS: PidFdinfoDirIops = PidFdinfoDirIops;
 struct PidFdinfoDirFops;
 
 impl FileOps for PidFdinfoDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,
@@ -1460,10 +1440,6 @@ static PID_FDINFO_FILE_IOPS: PidFdinfoFileIops = PidFdinfoFileIops;
 struct PidFdinfoFileFops;
 
 impl FileOps for PidFdinfoFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let sf = try_arc(SeqFile::new())?;
         file.private.call_once(|| sf);
@@ -1581,10 +1557,6 @@ static PID_TASK_DIR_IOPS: PidTaskDirIops = PidTaskDirIops;
 struct PidTaskDirFops;
 
 impl FileOps for PidTaskDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,

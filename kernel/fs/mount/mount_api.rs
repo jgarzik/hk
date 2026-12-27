@@ -11,7 +11,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use core::any::Any;
 
 use super::pnode::Prop;
 use crate::fs::file::{EMPTY_FOPS, File, FileOps, RwFlags, flags as fflags};
@@ -275,10 +274,6 @@ struct FsContextFile {
 struct FsContextFileOps;
 
 impl FileOps for FsContextFileOps {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }

@@ -111,7 +111,7 @@ pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usiz
 /// The pipe behind `file`, a pipe end or a FIFO (Linux get_pipe_info);
 /// callers check the file's direction on the same `File` they looked up
 fn pipe_of_file(file: &File) -> Option<Arc<Pipe>> {
-    let ops = file.f_op.as_any();
+    let ops: &dyn core::any::Any = file.f_op;
     // A FIFO is a pipe too (Linux get_pipe_info)
     if ops.is::<crate::io::pipe::FifoFileOps>() {
         return file

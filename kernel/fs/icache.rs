@@ -330,15 +330,6 @@ mod tests {
     struct DyingOps;
 
     impl InodeOps for DyingOps {
-        fn lookup(
-            &self,
-            _dir: &Inode,
-            _name: &[u8],
-            _flags: crate::fs::dentry::LookupBits,
-        ) -> Result<crate::fs::inode::Found, KernelError> {
-            Err(KernelError::NotFound)
-        }
-
         fn evict_inode(&self, inode: &Inode) {
             assert!(inode.state() & istate::I_FREEING != 0);
             let sb = inode.sb_ptr();

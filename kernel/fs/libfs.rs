@@ -414,10 +414,6 @@ fn simple_fops(file: &File) -> Option<Arc<dyn SimpleFileOps>> {
 pub struct SimpleFileFops;
 
 impl FileOps for SimpleFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         match simple_fops(file) {
             Some(f) => f.open(file.is_writable(), file.get_flags()),

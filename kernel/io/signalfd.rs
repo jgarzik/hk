@@ -306,10 +306,6 @@ pub struct SignalfdFileOps;
 static SIGNALFD_FOPS: SignalfdFileOps = SignalfdFileOps;
 
 impl FileOps for SignalfdFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         crate::fs::file::noop_llseek(file, offset, whence)
     }

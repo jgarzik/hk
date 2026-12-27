@@ -32,7 +32,7 @@ use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
 use crate::fs::inode::{Inode, InodeMode, InodeOps};
-use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::fs::iov_iter::IovSource;
 use crate::fs::libfs;
 use crate::fs::mount::MountRef;
 use crate::fs::namei::{LookupFlags, Start, path_lookup};
@@ -330,10 +330,6 @@ impl InodeOps for DevptsInodeOps {
 struct DevptsFileOps;
 
 impl FileOps for DevptsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         libfs::dcache_dir_open(file)
     }
@@ -345,16 +341,6 @@ impl FileOps for DevptsFileOps {
 
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         libfs::dcache_dir_lseek(file, offset, whence)
-    }
-
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
     }
 
     fn write_iter(

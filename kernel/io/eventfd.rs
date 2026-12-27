@@ -190,10 +190,6 @@ pub struct EventfdFileOps;
 static EVENTFD_FOPS: EventfdFileOps = EventfdFileOps;
 
 impl FileOps for EventfdFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         crate::fs::file::noop_llseek(file, offset, whence)
     }

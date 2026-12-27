@@ -399,10 +399,6 @@ pub(super) static SYSCTL_DIR_IOPS: SysctlDirIops = SysctlDirIops;
 pub(super) struct SysctlDirFops;
 
 impl FileOps for SysctlDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn read_iter(
         &self,
         _file: &File,
@@ -476,10 +472,6 @@ pub(super) static SYSCTL_FILE_IOPS: SysctlFileIops = SysctlFileIops;
 pub(super) struct SysctlFileFops;
 
 impl FileOps for SysctlFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }

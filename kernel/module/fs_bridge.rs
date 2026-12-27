@@ -1188,10 +1188,6 @@ struct ModFileOps;
 static MOD_FILE_OPS: ModFileOps = ModFileOps;
 
 impl FileOps for ModFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn f_mode(&self, file: &File) -> crate::fs::FMode {
         if let Some(inode) = file.get_inode()
             && inode.mode().is_file()
