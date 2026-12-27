@@ -639,9 +639,13 @@ fn wake_key_case(t: &mut crate::harness::T, a: i32, b: i32, ev: i16, select: boo
     if pid == 0 {
         hk_syscall::sys_exit(wait_ev(a, ev, select));
     }
+    // Wait until the child is both marked sleeping and has switched out once:
+    // set_current_state(Interruptible) becomes visible in /proc/<pid>/stat
+    // before __schedule() increments nvcsw, so sampling before that switch
+    // counts the initial sleep as a spurious wakeup.
     let mut asleep = false;
     for _ in 0..500 {
-        asleep = stat_state(pid) == b'S';
+        asleep = stat_state(pid) == b'S' && nvcsw(pid) > 0;
         if asleep {
             break;
         }
