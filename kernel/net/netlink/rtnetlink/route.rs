@@ -17,7 +17,7 @@ use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::NhKind;
 use crate::net::inet::route;
 use crate::net::inet6::rtnetlink as inet6_rtnl;
-use crate::net::netlink::attr::{Attrs, Hdr, Msg, NlBuf, align, attr_size, msg_size, nlmsg_new};
+use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, align, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
 use crate::net::rtnl;
@@ -702,7 +702,7 @@ pub(super) fn getroute(
             reply(sk, v);
             return Ok(());
         }
-        reply(sk, fill_rt(&rt, tb, src, &k, iif, h.seq, sk.portid()));
+        reply(sk, build_rt(&rt, tb, src, &k, iif, h.seq, sk.portid())?);
         return Ok(());
     }
     if rtm.flags & RTM_F_FIB_MATCH != 0 {
@@ -730,13 +730,15 @@ pub(super) fn getroute(
     }
     let rt = route::output_key(net, dst, src, oif, &k)?;
     let table = lookup_table(rtm.flags, rt.table);
-    reply(sk, fill_rt(&rt, table, src, &k, 0, h.seq, sk.portid()));
+    reply(sk, build_rt(&rt, table, src, &k, 0, h.seq, sk.portid())?);
     Ok(())
 }
 
-/// `RTM_NEWROUTE` answer for a route lookup with the flow `k`, its
-/// mark and uid echoed (Linux `rt_fill_info` and its `fl4`).
-fn fill_rt(
+/// Worst-case size of one `RTM_NEWROUTE` answer from [`fill_rt`].
+const RT_FILL_SIZE: usize = msg_size(RTMSG_LEN) + 9 * attr_size(4) + attr_size(32);
+
+/// Build a standalone `RTM_NEWROUTE` answer into a preallocated `NlBuf`.
+fn build_rt(
     rt: &route::Rtable,
     table: u32,
     src: Ipv4Addr,
@@ -744,10 +746,28 @@ fn fill_rt(
     iif: u32,
     seq: u32,
     pid: u32,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, KernelError> {
+    let mut v = nlmsg_new(RT_FILL_SIZE)?;
+    let mut nb = NlBuf::new(&mut v, RT_FILL_SIZE);
+    fill_rt(&mut nb, rt, table, src, k, iif, seq, pid)?;
+    Ok(v)
+}
+
+/// `RTM_NEWROUTE` answer for a route lookup with the flow `k`, its
+/// mark and uid echoed (Linux `rt_fill_info` and its `fl4`).
+#[expect(clippy::too_many_arguments, reason = "mirrors Linux rt_fill_info")]
+fn fill_rt(
+    nb: &mut NlBuf<'_>,
+    rt: &route::Rtable,
+    table: u32,
+    src: Ipv4Addr,
+    k: &route::OutKey,
+    iif: u32,
+    seq: u32,
+    pid: u32,
+) -> Result<(), KernelError> {
     let (mark, uid) = (k.mark, k.uid);
     let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
-    let mut m = Msg::new(RTM_NEWROUTE, 0, seq, pid);
     let mut hd = [0u8; RTMSG_LEN];
     hd[0] = AF_INET as u8;
     hd[1] = 32;
@@ -756,28 +776,31 @@ fn fill_rt(
     hd[4] = u8::try_from(table).unwrap_or(RT_TABLE_COMPAT);
     hd[7] = rt.rtype as u8;
     hd[8..12].copy_from_slice(&RTM_F_CLONED.to_ne_bytes());
-    m.put(&hd)
-        .u32(RTA_TABLE, table)
-        .attr(RTA_DST, &rt.daddr.to_be_bytes());
-    if !src.is_unspecified() {
-        m.attr(RTA_SRC, &src.to_be_bytes());
-    }
-    m.u32(RTA_OIF, rt.dev.ifindex());
-    if iif == 0 && !rt.saddr.is_unspecified() && rt.saddr != src {
-        m.attr(RTA_PREFSRC, &rt.saddr.to_be_bytes());
-    }
-    if let Some(g) = rt.gateway {
-        m.attr(RTA_GATEWAY, &g.to_be_bytes());
-    }
-    if mark != 0 {
-        m.u32(RTA_MARK, mark);
-    }
-    if uid != INVALID_UID {
-        m.u32(RTA_UID, uid);
-    }
-    if iif != 0 {
-        m.u32(RTA_IIF, iif);
-    }
-    m.attr(RTA_CACHEINFO, &[0u8; 32]);
-    m.finish()
+    let m = nb.msg_put(RTM_NEWROUTE, 0, seq, pid, &hd)?;
+    let r = (|| -> Result<(), KernelError> {
+        nb.put_u32(RTA_TABLE, table)?;
+        nb.put(RTA_DST, &rt.daddr.to_be_bytes())?;
+        if !src.is_unspecified() {
+            nb.put(RTA_SRC, &src.to_be_bytes())?;
+        }
+        nb.put_u32(RTA_OIF, rt.dev.ifindex())?;
+        if iif == 0 && !rt.saddr.is_unspecified() && rt.saddr != src {
+            nb.put(RTA_PREFSRC, &rt.saddr.to_be_bytes())?;
+        }
+        if let Some(g) = rt.gateway {
+            nb.put(RTA_GATEWAY, &g.to_be_bytes())?;
+        }
+        if mark != 0 {
+            nb.put_u32(RTA_MARK, mark)?;
+        }
+        if uid != INVALID_UID {
+            nb.put_u32(RTA_UID, uid)?;
+        }
+        if iif != 0 {
+            nb.put_u32(RTA_IIF, iif)?;
+        }
+        nb.put(RTA_CACHEINFO, &[0u8; 32])?;
+        Ok(())
+    })();
+    nb.msg_close(m, r)
 }

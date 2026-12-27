@@ -13,7 +13,9 @@ use crate::net::NetNamespace;
 use crate::net::NetRef;
 use crate::net::device::{NetDevice, addr_assign};
 use crate::net::inet::devconf;
-use crate::net::netlink::attr::{Attrs, Hdr, Msg, NlBuf, align, header};
+use crate::net::netlink::attr::{
+    Attrs, Hdr, NLA_F_NESTED, NLA_HDRLEN, NlBuf, align, attr_size, header, msg_size, nlmsg_new,
+};
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
 use crate::net::rtnl::{self, RtnlGuard};
@@ -152,7 +154,7 @@ impl DumpCursor for LinkCursor {
         let devs = devs.iter().filter(|d| self.filter.matches(d));
         let devs = devs.map(|d| ([d.ifindex(), 0, 0, 0], d));
         ctx.take(nb, devs, |nb, d| {
-            nb.put_raw(&fill_link(d, RTM_NEWLINK, f, seq, pid, 0))
+            fill_link(nb, d, RTM_NEWLINK, f, seq, pid, 0)
         })
     }
 }
@@ -304,7 +306,10 @@ pub(super) fn getlink(
     let dev = link_dev(sk.net(), &ifm, &a)?.ok_or(KernelError::NoDevice)?;
     // A carrier reported is one that frames are sent on
     crate::net::core::link_watch::sync_dev(&r, &dev);
-    reply(sk, fill_link(&dev, RTM_NEWLINK, 0, h.seq, sk.portid(), 0));
+    reply(
+        sk,
+        build_link_msg(&dev, RTM_NEWLINK, h.seq, sk.portid(), 0)?,
+    );
     Ok(())
 }
 
@@ -682,8 +687,9 @@ fn configure_created_link(
         }
         rtnl::change_flags(r, dev, f)?;
     }
-    let data = fill_link(dev, RTM_NEWLINK, 0, nl.seq, nl.portid, !0);
-    rtnl_notify(net, data, RTNLGRP_LINK, nl);
+    if let Ok(data) = build_link_msg(dev, RTM_NEWLINK, nl.seq, nl.portid, !0) {
+        rtnl_notify(net, data, RTNLGRP_LINK, nl);
+    }
     rtnl::flags_changed(r, net, dev, old);
     Ok(())
 }
@@ -1101,10 +1107,50 @@ fn setlink_xdp(b: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// `RTM_NEWLINK` message for `dev` (Linux `rtnl_fill_ifinfo` subset).
-fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, change: u32) -> Vec<u8> {
+/// Worst-case size of one `RTM_NEWLINK`/`RTM_DELLINK` message for `dev`
+/// (Linux `if_nlmsg_size`).
+fn if_nlmsg_size(dev: &NetDevice) -> usize {
+    msg_size(IFINFOMSG_LEN)
+        + attr_size(dev.name().len() + 1)
+        + 18 * attr_size(4)
+        + 4 * attr_size(1)
+        + attr_size("noqueue".len() + 1)
+        + 3 * attr_size(ETH_ALEN)
+        + attr_size(200)
+        + attr_size(96)
+        + dev.ifalias().map_or(0, |al| attr_size(al.len() + 1))
+        + dev
+            .link_kind()
+            .map_or(0, |k| NLA_HDRLEN + attr_size(k.len() + 1))
+}
+
+/// Build a standalone `RTM_NEWLINK`/`RTM_DELLINK` message for `dev` into a
+/// preallocated `NlBuf`.
+fn build_link_msg(
+    dev: &NetDevice,
+    ty: u16,
+    seq: u32,
+    pid: u32,
+    change: u32,
+) -> Result<Vec<u8>, KernelError> {
+    let sz = if_nlmsg_size(dev);
+    let mut v = nlmsg_new(sz)?;
+    let mut nb = NlBuf::new(&mut v, sz);
+    fill_link(&mut nb, dev, ty, 0, seq, pid, change)?;
+    Ok(v)
+}
+
+/// `RTM_NEWLINK` message for `dev` into `nb` (Linux `rtnl_fill_ifinfo` subset).
+fn fill_link(
+    nb: &mut NlBuf<'_>,
+    dev: &NetDevice,
+    ty: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    change: u32,
+) -> Result<(), KernelError> {
     use crate::net::device::gso;
-    let mut m = Msg::new(ty, flags, seq, pid);
     let mut h = [0u8; IFINFOMSG_LEN];
     h[0] = AF_UNSPEC as u8;
     h[2..4].copy_from_slice(&dev.link().dev_type.to_ne_bytes());
@@ -1112,51 +1158,54 @@ fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, change: u
     h[8..12].copy_from_slice(&dev.get_flags().to_ne_bytes());
     h[12..16].copy_from_slice(&change.to_ne_bytes());
     let (min_mtu, max_mtu) = dev.mtu_range();
-    m.put(&h)
-        .str(IFLA_IFNAME, &dev.name())
-        .u32(IFLA_TXQLEN, dev.txqlen())
-        .u8(IFLA_OPERSTATE, dev.operstate())
-        .u8(IFLA_LINKMODE, dev.link_mode())
-        .u32(IFLA_MTU, dev.mtu())
-        .u32(IFLA_MIN_MTU, min_mtu)
-        .u32(IFLA_MAX_MTU, max_mtu)
-        .u32(IFLA_GROUP, dev.group())
-        .u32(IFLA_PROMISCUITY, dev.promiscuity())
-        .u32(IFLA_ALLMULTI, dev.allmulti())
-        .u32(IFLA_NUM_TX_QUEUES, 1)
-        .u32(IFLA_GSO_MAX_SEGS, dev.gso(gso::GSO_MAX_SEGS_I))
-        .u32(IFLA_GSO_MAX_SIZE, dev.gso(gso::GSO_MAX_SIZE_I))
-        .u32(IFLA_GRO_MAX_SIZE, dev.gso(gso::GRO_MAX_SIZE_I))
-        .u32(IFLA_GSO_IPV4_MAX_SIZE, dev.gso(gso::GSO_IPV4_MAX_SIZE_I))
-        .u32(IFLA_GRO_IPV4_MAX_SIZE, dev.gso(gso::GRO_IPV4_MAX_SIZE_I))
-        .u32(IFLA_TSO_MAX_SIZE, dev.tso_max().0)
-        .u32(IFLA_TSO_MAX_SEGS, dev.tso_max().1)
-        .u32(IFLA_NUM_RX_QUEUES, 1)
-        .u8(IFLA_CARRIER, u8::from(dev.carrier_ok()))
-        .str(IFLA_QDISC, "noqueue")
-        .u32(IFLA_CARRIER_CHANGES, dev.carrier_changes())
-        .u8(IFLA_PROTO_DOWN, 0)
-        .attr(IFLA_ADDRESS, &dev.mac())
-        .attr(IFLA_BROADCAST, &dev.broadcast())
-        .attr(IFLA_STATS64, &stats64(dev))
-        .attr(IFLA_STATS, &stats32(dev));
-    if let Some(al) = dev.ifalias() {
-        m.str(IFLA_IFALIAS, &al);
-    }
-    let iflink = dev.iflink();
-    if iflink != dev.ifindex() {
-        m.u32(IFLA_LINK, iflink);
-    }
-    if let Some(kind) = dev.link_kind() {
-        let off = m.nest_start(IFLA_LINKINFO);
-        m.str(IFLA_INFO_KIND, kind);
-        let _ = m.nest_end(off);
-    }
-    let perm = dev.perm_mac();
-    if perm != [0; ETH_ALEN] {
-        m.attr(IFLA_PERM_ADDRESS, &perm);
-    }
-    m.finish()
+    let m = nb.msg_put(ty, flags, seq, pid, &h)?;
+    let r = (|| -> Result<(), KernelError> {
+        nb.put_str(IFLA_IFNAME, &dev.name())?;
+        nb.put_u32(IFLA_TXQLEN, dev.txqlen())?;
+        nb.put_u8(IFLA_OPERSTATE, dev.operstate())?;
+        nb.put_u8(IFLA_LINKMODE, dev.link_mode())?;
+        nb.put_u32(IFLA_MTU, dev.mtu())?;
+        nb.put_u32(IFLA_MIN_MTU, min_mtu)?;
+        nb.put_u32(IFLA_MAX_MTU, max_mtu)?;
+        nb.put_u32(IFLA_GROUP, dev.group())?;
+        nb.put_u32(IFLA_PROMISCUITY, dev.promiscuity())?;
+        nb.put_u32(IFLA_ALLMULTI, dev.allmulti())?;
+        nb.put_u32(IFLA_NUM_TX_QUEUES, 1)?;
+        nb.put_u32(IFLA_GSO_MAX_SEGS, dev.gso(gso::GSO_MAX_SEGS_I))?;
+        nb.put_u32(IFLA_GSO_MAX_SIZE, dev.gso(gso::GSO_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_GRO_MAX_SIZE, dev.gso(gso::GRO_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_GSO_IPV4_MAX_SIZE, dev.gso(gso::GSO_IPV4_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_GRO_IPV4_MAX_SIZE, dev.gso(gso::GRO_IPV4_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_TSO_MAX_SIZE, dev.tso_max().0)?;
+        nb.put_u32(IFLA_TSO_MAX_SEGS, dev.tso_max().1)?;
+        nb.put_u32(IFLA_NUM_RX_QUEUES, 1)?;
+        nb.put_u8(IFLA_CARRIER, u8::from(dev.carrier_ok()))?;
+        nb.put_str(IFLA_QDISC, "noqueue")?;
+        nb.put_u32(IFLA_CARRIER_CHANGES, dev.carrier_changes())?;
+        nb.put_u8(IFLA_PROTO_DOWN, 0)?;
+        nb.put(IFLA_ADDRESS, &dev.mac())?;
+        nb.put(IFLA_BROADCAST, &dev.broadcast())?;
+        nb.put(IFLA_STATS64, &stats64(dev))?;
+        nb.put(IFLA_STATS, &stats32(dev))?;
+        if let Some(al) = dev.ifalias() {
+            nb.put_str(IFLA_IFALIAS, &al)?;
+        }
+        let iflink = dev.iflink();
+        if iflink != dev.ifindex() {
+            nb.put_u32(IFLA_LINK, iflink)?;
+        }
+        if let Some(kind) = dev.link_kind() {
+            let off = nb.nest_start(IFLA_LINKINFO | NLA_F_NESTED)?;
+            nb.put_str(IFLA_INFO_KIND, kind)?;
+            nb.nest_end(off)?;
+        }
+        let perm = dev.perm_mac();
+        if perm != [0; ETH_ALEN] {
+            nb.put(IFLA_PERM_ADDRESS, &perm)?;
+        }
+        Ok(())
+    })();
+    nb.msg_close(m, r)
 }
 
 /// Counters in `struct rtnl_link_stats64` order (25 x u64).
@@ -1171,31 +1220,35 @@ fn stats_vals(dev: &NetDevice) -> [u64; 25] {
     v
 }
 
-fn stats64(dev: &NetDevice) -> Vec<u8> {
-    stats_vals(dev)
-        .iter()
-        .flat_map(|v| v.to_ne_bytes())
-        .collect()
+fn stats64(dev: &NetDevice) -> [u8; 200] {
+    let mut out = [0u8; 200];
+    for (i, v) in stats_vals(dev).into_iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_ne_bytes());
+    }
+    out
 }
 
 /// `struct rtnl_link_stats` (24 x u32).
-fn stats32(dev: &NetDevice) -> Vec<u8> {
-    stats_vals(dev)[..24]
-        .iter()
-        .flat_map(|&v| (v as u32).to_ne_bytes())
-        .collect()
+fn stats32(dev: &NetDevice) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    for (i, v) in stats_vals(dev).into_iter().take(24).enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&(v as u32).to_ne_bytes());
+    }
+    out
 }
 
 /// Announce a link change to `RTNLGRP_LINK`, `change` the flags that
 /// changed (Linux `rtmsg_ifinfo` with no request: never echoed).
 pub fn notify_link(net: &NetNamespace, dev: &NetDevice, change: u32) {
-    let data = fill_link(dev, RTM_NEWLINK, 0, 0, 0, change);
-    rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    if let Ok(data) = build_link_msg(dev, RTM_NEWLINK, 0, 0, change) {
+        rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    }
 }
 
 /// `RTM_DELLINK` for an unregistered device (Linux
 /// `unregister_netdevice_many_notify`'s `rtmsg_ifinfo`, change ~0).
 pub fn notify_dellink(net: &NetNamespace, dev: &NetDevice) {
-    let data = fill_link(dev, RTM_DELLINK, 0, 0, 0, !0);
-    rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    if let Ok(data) = build_link_msg(dev, RTM_DELLINK, 0, 0, !0) {
+        rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    }
 }

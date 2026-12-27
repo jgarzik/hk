@@ -1560,11 +1560,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: netlink builder `attr::Msg` allocates infallibly** (C4).
-  `attr::Msg` (`net/netlink/attr.rs`) grows a `Vec` with no failure path
-  beside `NlBuf` with `nlmsg_new` (preallocated, EMSGSIZE). Its users:
-  `net/ethtool/netlink.rs`, the RTM_NEWLINK fill in `rtnetlink/link.rs`,
-  `fill_rt` in `rtnetlink/route.rs`. Convert them; delete `Msg`.
 - **net: neighbour tables share one global `TBL_LOCK`** (C4). ARP and ND
   share `TBL_LOCK` (`net/core/neigh.rs`; Linux tbl->lock per table) with
   no justification; `neigh.rs` docs and the order diagrams of
