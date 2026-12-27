@@ -923,8 +923,15 @@ fn worker_thread_fn(wq: &'static Workqueue) {
         };
         wq.wait.wait_event_timeout(
             || {
+                // Check stop outside `wq.inner`: `kthread_should_stop()` locks
+                // `Task.kthread` (Spinlock, IRQs enabled), which must not nest
+                // under `Workqueue.inner` (WaitQueue.head -> Workqueue.inner
+                // runs from poll wakeups and IRQs).
+                if kthread_should_stop() {
+                    return true;
+                }
                 let i = wq.inner.lock();
-                i.has_work || i.delayed_gen != seen_gen || kthread_should_stop()
+                i.has_work || i.delayed_gen != seen_gen
             },
             timeout,
         );
