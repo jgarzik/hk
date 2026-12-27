@@ -1264,6 +1264,32 @@ pub fn dump_req(p: &[u8], strict: bool) -> Result<(), (KernelError, Option<&'sta
     }
 }
 
+/// Netdev lifecycle subscriber for IPv4 + IPv6 policy routing rules
+/// (Linux `fib_rules_event`).
+pub fn fib_rules_netdev_event(
+    _rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::Register => attach_dev(net, dev),
+        NetdevEvent::Unregister => detach_dev(net, dev),
+        NetdevEvent::ChangeName => {
+            detach_dev(net, dev);
+            attach_dev(net, dev);
+        }
+        NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

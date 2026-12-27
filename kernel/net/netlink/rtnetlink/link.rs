@@ -1217,3 +1217,31 @@ pub fn notify_dellink(net: &NetNamespace, dev: &NetDevice) {
         rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
     }
 }
+
+/// Netdev lifecycle subscriber for `rtnetlink` link announcements
+/// (Linux `rtnetlink_event`).
+pub fn rtnetlink_netdev_event(
+    _rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {
+            notify_link(net, dev, 0);
+        }
+        // Register/Up/Down/Unregister/ChangeFlags emit their link messages at
+        // the call sites with the exact `ifi_change` mask or `NlInfo` (and
+        // todo-wait `Unregister` rebroadcasts must not re-emit `RTM_DELLINK`).
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeFlags { .. } => {}
+    }
+}

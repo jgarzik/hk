@@ -1653,6 +1653,31 @@ pub fn fib_inetaddr_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
     }
 }
 
+/// Netdev lifecycle subscriber for IPv4 FIB path MTU synchronization
+/// (Linux `fib_netdev_event`).
+pub fn fib_netdev_event(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::ChangeMtu { old_mtu } => fib_sync_mtu(rtnl, net, dev, old_mtu),
+        // Up/Down/Unregister IPv4 route updates run in `inetdev_event`
+        // together with address installation and `fib_disable_ip`.
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

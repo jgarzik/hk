@@ -73,7 +73,6 @@ use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::net::core::skb::{SkBuff, SkbHead, SkbQueue};
 use crate::net::core::skb_data::View;
 use crate::net::ethernet::{self, PktType};
-use crate::net::inet::ifaddr;
 use crate::net::netlink::rtnetlink;
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -751,9 +750,9 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     if skb.pkt_type == PktType::Loopback {
         // It starts at its network header, and no tap takes it (Linux
         // packet_rcv drops PACKET_LOOPBACK)
-        return match skb.protocol {
-            ethernet::EtherType::Ipv6 => crate::net::inet6::ipv6::ipv6_rcv(skb),
-            _ => crate::net::inet::ipv4::ip_rcv(skb),
+        return match ptype_lookup(skb.protocol.to_be()) {
+            Some(handler) => handler(skb),
+            None => dev.stats.inc_rx_nohandler(),
         };
     }
     let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
@@ -987,7 +986,7 @@ pub(crate) fn change_flags(
 /// Network device lifecycle and state-change events dispatched under RTNL
 /// (Linux `enum netdev_cmd`: `NETDEV_*`).
 ///
-/// Every subscriber in [`SUBSCRIBERS`] matches this enum exhaustively (no `_`
+/// Every registered subscriber matches this enum exhaustively (no `_`
 /// wildcard arm), so adding a new event forces an explicit decision at every
 /// subsystem (IPv4, IPv6, ARP, ND, FIB, nexthop, AF_PACKET, FIB rules,
 /// rtnetlink).
@@ -1021,281 +1020,75 @@ pub enum NetdevEvent {
     ChangeFeatures,
 }
 
-/// A netdev lifecycle subscriber (Linux notifier_block.notifier_call)
-type NetdevNotify = fn(&RtnlGuard, &NetNamespace, &Arc<NetDevice>, NetdevEvent);
+/// A netdev lifecycle subscriber (Linux `notifier_block.notifier_call`).
+pub type NetdevNotify = fn(&RtnlGuard, &NetNamespace, &Arc<NetDevice>, NetdevEvent);
 
-/// Single static ordered subscriber list (Linux `netdev_chain`, without heap
-/// allocation or dynamic registration).
-///
-/// Order matters:
-/// 1. `inet_dev` / `inet6_dev` initialize or tear down per-device address,
-///    devconf, netconf, and core route/neighbour state first.
-/// 2. `arp` / `ndisc` handle address, `IFF_NOARP`, and carrier transitions
-///    symmetrically across IPv4 and IPv6 neighbour tables.
-/// 3. `fib4` / `nexthop` synchronize path MTUs and flush carrier-down nexthops.
-/// 4. `packet` updates AF_PACKET hooks and bindings.
-/// 5. `fib_rules` attaches/detaches IPv4 + IPv6 policy routing rules by ifname.
-/// 6. `rtnetlink` announces link updates after internal state has settled.
-static SUBSCRIBERS: &[NetdevNotify] = &[
-    inet_dev_event,
-    inet6_dev_event,
-    arp_event,
-    ndisc_event,
-    fib4_event,
-    nexthop_event,
-    packet_event,
-    fib_rules_event,
-    rtnetlink_event,
-];
+/// A per-netns teardown subscriber invoked under RTNL during [`netns_exit`]
+/// after all namespace devices have been unregistered or moved back to `init_net`.
+pub type NetnsExitNotify = fn(&RtnlGuard, &Arc<NetNamespace>);
 
-/// Dispatch `event` for `dev` in `net` to every subscriber in [`SUBSCRIBERS`]
-/// in deterministic order (Linux `call_netdevice_notifiers`, RTNL held).
+/// Ordered netdev lifecycle subscriber chain (Linux `netdev_chain`, fixed
+/// capacity, zero heap allocation). Copied out under a brief read lock before
+/// fan-out under `RTNL`.
+static NOTIFIERS: SpinRwLock<[Option<NetdevNotify>; 16]> = SpinRwLock::new([None; 16]);
+
+/// Ordered netns-exit cleanup subscribers (fixed capacity, zero heap
+/// allocation).
+static NETNS_EXIT_NOTIFIERS: SpinRwLock<[Option<NetnsExitNotify>; 8]> = SpinRwLock::new([None; 8]);
+
+/// Register a netdev lifecycle subscriber in registration order (idempotent by
+/// function pointer; Linux `register_netdevice_notifier`).
+pub fn register_netdevice_notifier(f: NetdevNotify) {
+    let mut g = NOTIFIERS.write();
+    let addr = f as usize;
+    for slot in g.iter() {
+        if let Some(existing) = slot
+            && (*existing as usize) == addr
+        {
+            return;
+        }
+    }
+    for slot in g.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(f);
+            return;
+        }
+    }
+    panic!("net::core::dev: NOTIFIERS registry full");
+}
+
+/// Register a per-netns teardown cleanup callback (idempotent by function
+/// pointer).
+pub fn register_netns_exit_notifier(f: NetnsExitNotify) {
+    let mut g = NETNS_EXIT_NOTIFIERS.write();
+    let addr = f as usize;
+    for slot in g.iter() {
+        if let Some(existing) = slot
+            && (*existing as usize) == addr
+        {
+            return;
+        }
+    }
+    for slot in g.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(f);
+            return;
+        }
+    }
+    panic!("net::core::dev: NETNS_EXIT_NOTIFIERS registry full");
+}
+
+/// Dispatch `event` for `dev` in `net` to every registered subscriber in
+/// deterministic order (Linux `call_netdevice_notifiers`, RTNL held).
 pub fn call_netdevice_notifiers(
     rtnl: &RtnlGuard,
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     event: NetdevEvent,
 ) {
-    for notify in SUBSCRIBERS {
+    let list = *NOTIFIERS.read();
+    for notify in list.into_iter().flatten() {
         notify(rtnl, net, dev, event);
-    }
-}
-
-fn inet_dev_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
-    match event {
-        NetdevEvent::Register => {
-            dev.in_dev().init(net, &dev.name());
-            crate::net::inet::netconf::notify_new(net, dev);
-        }
-        NetdevEvent::Up => ifaddr::inetdev_up(rtnl, net, dev),
-        NetdevEvent::Down => ifaddr::inetdev_down(rtnl, net, dev),
-        NetdevEvent::Unregister => ifaddr::inetdev_destroy(rtnl, net, dev),
-        NetdevEvent::ChangeMtu { old_mtu: _ } => ifaddr::inetdev_changemtu(rtnl, net, dev),
-        NetdevEvent::ChangeAddr => {
-            if dev.is_up() {
-                ifaddr::arp_notify(rtnl, net, dev);
-            }
-        }
-        NetdevEvent::ChangeName => ifaddr::inetdev_changename(rtnl, net, dev),
-        NetdevEvent::ChangeFlags { .. }
-        | NetdevEvent::ChangeCarrier
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn inet6_dev_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
-    match event {
-        NetdevEvent::Register => {
-            dev.in6_dev().init(net, dev.mtu(), &dev.name());
-            crate::net::inet6::ndisc::ra_init(dev);
-            crate::net::inet6::rtnetlink::notify_netconf6_new(net, dev);
-        }
-        NetdevEvent::Up => crate::net::inet6::ifaddr::inet6dev_up(rtnl, net, dev),
-        NetdevEvent::Down => crate::net::inet6::ifaddr::inet6dev_down(rtnl, net, dev),
-        NetdevEvent::Unregister => crate::net::inet6::ifaddr::inet6dev_destroy(rtnl, net, dev),
-        NetdevEvent::ChangeMtu { old_mtu: _ } => {
-            crate::net::inet6::ifaddr::inet6dev_changemtu(rtnl, net, dev);
-        }
-        NetdevEvent::ChangeName => {
-            crate::net::inet6::ifaddr::inet6dev_changename(rtnl, net, dev);
-        }
-        NetdevEvent::ChangeAddr
-        | NetdevEvent::ChangeFlags { .. }
-        | NetdevEvent::ChangeCarrier
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn arp_event(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
-    match event {
-        NetdevEvent::ChangeAddr => {
-            if let Some(tbl) = crate::net::inet::arp::arp_tbl_get() {
-                tbl.changeaddr(dev);
-            }
-        }
-        NetdevEvent::ChangeFlags {
-            old_flags,
-            new_flags,
-        } => {
-            if dev.is_up()
-                && (old_flags ^ new_flags) & flags::IFF_NOARP != 0
-                && let Some(tbl) = crate::net::inet::arp::arp_tbl_get()
-            {
-                tbl.changeaddr(dev);
-            }
-        }
-        NetdevEvent::ChangeCarrier => {
-            if !dev.carrier_ok()
-                && crate::net::inet::devconf::andconf(
-                    net,
-                    &dev.in_dev().cnf,
-                    crate::net::inet::devconf::ci::ARP_EVICT_NOCARRIER,
-                )
-                && let Some(tbl) = crate::net::inet::arp::arp_tbl_get()
-            {
-                tbl.carrier_down(dev);
-            }
-        }
-        // Down and Unregister flush ARP entries inside `fib::fib_disable_ip`
-        // (invoked by `inet_dev_event`).
-        NetdevEvent::Register
-        | NetdevEvent::Up
-        | NetdevEvent::Down
-        | NetdevEvent::Unregister
-        | NetdevEvent::ChangeMtu { .. }
-        | NetdevEvent::ChangeName
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn ndisc_event(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
-    match event {
-        NetdevEvent::ChangeAddr => {
-            if let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get() {
-                tbl6.changeaddr(dev);
-            }
-        }
-        NetdevEvent::ChangeFlags {
-            old_flags,
-            new_flags,
-        } => {
-            if dev.is_up()
-                && (old_flags ^ new_flags) & flags::IFF_NOARP != 0
-                && let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get()
-            {
-                tbl6.changeaddr(dev);
-            }
-        }
-        NetdevEvent::ChangeCarrier => {
-            if !dev.carrier_ok()
-                && net
-                    .devconf6_all
-                    .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
-                    != 0
-                && dev
-                    .in6_dev()
-                    .cnf
-                    .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
-                    != 0
-                && let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get()
-            {
-                tbl6.carrier_down(dev);
-            }
-        }
-        // Down and Unregister flush ND entries inside `inet6dev_down` /
-        // `inet6dev_destroy` (invoked by `inet6_dev_event` and `disable_ipv6`).
-        NetdevEvent::Register
-        | NetdevEvent::Up
-        | NetdevEvent::Down
-        | NetdevEvent::Unregister
-        | NetdevEvent::ChangeMtu { .. }
-        | NetdevEvent::ChangeName
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn fib4_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
-    match event {
-        NetdevEvent::ChangeMtu { old_mtu } => {
-            crate::net::inet::fib::fib_sync_mtu(rtnl, net, dev, old_mtu);
-        }
-        // Up/Down/Unregister IPv4 route updates run in `inet_dev_event`
-        // together with address installation and `fib_disable_ip`.
-        NetdevEvent::Register
-        | NetdevEvent::Up
-        | NetdevEvent::Down
-        | NetdevEvent::Unregister
-        | NetdevEvent::ChangeAddr
-        | NetdevEvent::ChangeName
-        | NetdevEvent::ChangeFlags { .. }
-        | NetdevEvent::ChangeCarrier
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn nexthop_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
-    match event {
-        NetdevEvent::ChangeMtu { old_mtu } => {
-            crate::net::inet::nexthop::nexthop_sync_mtu(rtnl, net, dev, old_mtu);
-        }
-        NetdevEvent::ChangeCarrier => {
-            if dev.get_flags() & (flags::IFF_RUNNING | flags::IFF_LOWER_UP) == 0 {
-                crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, false);
-            }
-        }
-        // Down and Unregister flush nexthops in `inet_dev_event` together with
-        // IPv4 route teardown.
-        NetdevEvent::Register
-        | NetdevEvent::Up
-        | NetdevEvent::Down
-        | NetdevEvent::Unregister
-        | NetdevEvent::ChangeAddr
-        | NetdevEvent::ChangeName
-        | NetdevEvent::ChangeFlags { .. }
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn packet_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, event: NetdevEvent) {
-    match event {
-        NetdevEvent::Up => crate::net::packet::netdev_up(net, dev),
-        NetdevEvent::Down => crate::net::packet::netdev_down(net, dev),
-        NetdevEvent::Unregister => crate::net::packet::netdev_unregister(rtnl, net, dev),
-        NetdevEvent::Register
-        | NetdevEvent::ChangeMtu { .. }
-        | NetdevEvent::ChangeAddr
-        | NetdevEvent::ChangeName
-        | NetdevEvent::ChangeFlags { .. }
-        | NetdevEvent::ChangeCarrier
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn fib_rules_event(
-    _rtnl: &RtnlGuard,
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    event: NetdevEvent,
-) {
-    match event {
-        NetdevEvent::Register => crate::net::core::fib_rules::attach_dev(net, dev),
-        NetdevEvent::Unregister => crate::net::core::fib_rules::detach_dev(net, dev),
-        NetdevEvent::ChangeName => {
-            crate::net::core::fib_rules::detach_dev(net, dev);
-            crate::net::core::fib_rules::attach_dev(net, dev);
-        }
-        NetdevEvent::Up
-        | NetdevEvent::Down
-        | NetdevEvent::ChangeMtu { .. }
-        | NetdevEvent::ChangeAddr
-        | NetdevEvent::ChangeFlags { .. }
-        | NetdevEvent::ChangeCarrier
-        | NetdevEvent::ChangeFeatures => {}
-    }
-}
-
-fn rtnetlink_event(
-    _rtnl: &RtnlGuard,
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    event: NetdevEvent,
-) {
-    match event {
-        NetdevEvent::ChangeMtu { .. }
-        | NetdevEvent::ChangeAddr
-        | NetdevEvent::ChangeName
-        | NetdevEvent::ChangeCarrier
-        | NetdevEvent::ChangeFeatures => {
-            rtnetlink::notify_link(net, dev, 0);
-        }
-        // Register/Up/Down/Unregister/ChangeFlags emit their link messages at
-        // the call sites with the exact `ifi_change` mask or `NlInfo` (and
-        // todo-wait `Unregister` rebroadcasts must not re-emit `RTM_DELLINK`).
-        NetdevEvent::Register
-        | NetdevEvent::Up
-        | NetdevEvent::Down
-        | NetdevEvent::Unregister
-        | NetdevEvent::ChangeFlags { .. } => {}
     }
 }
 
@@ -1523,13 +1316,10 @@ pub fn netns_exit(net: &Arc<NetNamespace>) {
         }
         unregister_netdevice(&r, &dev);
     }
-    // Device-less proxy entries go with their namespace (Linux keeps
-    // them until the table is cleared: a leak)
-    if let Some(tbl) = crate::net::inet::arp::arp_tbl_get() {
-        tbl.phash.net_exit(net.id);
-    }
-    if let Some(tbl6) = crate::net::inet6::ndisc::nd_tbl_get() {
-        tbl6.phash.net_exit(net.id);
+    // Per-family namespace cleanup (e.g. device-less proxy entries).
+    let exits = *NETNS_EXIT_NOTIFIERS.read();
+    for cb in exits.into_iter().flatten() {
+        cb(&r, net);
     }
     drop(r);
 }

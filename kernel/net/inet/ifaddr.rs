@@ -1110,6 +1110,36 @@ fn check_lifetimes() {
     drop(r);
 }
 
+/// Netdev lifecycle subscriber for IPv4 `InDevice` state (Linux
+/// `inetdev_event`).
+pub fn inetdev_event(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::Register => {
+            dev.in_dev().init(net, &dev.name());
+            crate::net::inet::netconf::notify_new(net, dev);
+        }
+        NetdevEvent::Up => inetdev_up(rtnl, net, dev),
+        NetdevEvent::Down => inetdev_down(rtnl, net, dev),
+        NetdevEvent::Unregister => inetdev_destroy(rtnl, net, dev),
+        NetdevEvent::ChangeMtu { old_mtu: _ } => inetdev_changemtu(rtnl, net, dev),
+        NetdevEvent::ChangeAddr => {
+            if dev.is_up() {
+                arp_notify(rtnl, net, dev);
+            }
+        }
+        NetdevEvent::ChangeName => inetdev_changename(rtnl, net, dev),
+        NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

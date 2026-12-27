@@ -625,6 +625,8 @@ static CLEANUP_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
 /// Initialize the initial network namespace (`init_net`) and teardown work
 /// (Linux `net_ns_init`; boot, before any device or namespace can be created).
 pub fn net_ns_init() {
+    #[cfg(test)]
+    crate::net::register_builtin_notifiers();
     CLEANUP_WORK.call_once(|| arc_nofail(IrqSpinlock::new(Work::new(cleanup_net))));
     INIT_NET_NS.call_once(NetNamespace::new_init);
 }

@@ -583,6 +583,63 @@ pub fn output(
     tbl.output(&n, skb)
 }
 
+/// Netdev lifecycle subscriber for the IPv4 ARP table (Linux `arp_netdev_event`).
+pub fn arp_netdev_event(
+    _rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    use crate::net::core::device::flags;
+    match event {
+        NetdevEvent::ChangeAddr => {
+            if let Some(tbl) = arp_tbl_get() {
+                tbl.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeFlags {
+            old_flags,
+            new_flags,
+        } => {
+            if dev.is_up()
+                && (old_flags ^ new_flags) & flags::IFF_NOARP != 0
+                && let Some(tbl) = arp_tbl_get()
+            {
+                tbl.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeCarrier => {
+            if !dev.carrier_ok()
+                && crate::net::inet::devconf::andconf(
+                    net,
+                    &dev.in_dev().cnf,
+                    crate::net::inet::devconf::ci::ARP_EVICT_NOCARRIER,
+                )
+                && let Some(tbl) = arp_tbl_get()
+            {
+                tbl.carrier_down(dev);
+            }
+        }
+        // Down and Unregister flush ARP entries inside `fib::fib_disable_ip`
+        // (invoked by `inetdev_event`).
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
+/// Remove device-less proxy ARP entries belonging to `net` on netns exit.
+pub fn arp_netns_exit(_rtnl: &crate::net::core::rtnl::RtnlGuard, net: &Arc<NetNamespace>) {
+    if let Some(tbl) = arp_tbl_get() {
+        tbl.phash.net_exit(net.id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

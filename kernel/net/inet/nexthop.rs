@@ -697,3 +697,32 @@ pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
         remove_nexthop(rtnl, net, &nh, NlInfo::default());
     }
 }
+
+/// Netdev lifecycle subscriber for nexthop objects (Linux `nh_netdev_event`).
+pub fn nh_netdev_event(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    use crate::net::core::device::flags;
+    match event {
+        NetdevEvent::ChangeMtu { old_mtu } => nexthop_sync_mtu(rtnl, net, dev, old_mtu),
+        NetdevEvent::ChangeCarrier => {
+            if dev.get_flags() & (flags::IFF_RUNNING | flags::IFF_LOWER_UP) == 0 {
+                nexthop_flush_dev(rtnl, net, dev, false);
+            }
+        }
+        // Down and Unregister flush nexthops in `inetdev_event` together with
+        // IPv4 route teardown.
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}

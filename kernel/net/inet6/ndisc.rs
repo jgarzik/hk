@@ -1061,6 +1061,68 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
     }
 }
 
+/// Netdev lifecycle subscriber for the IPv6 Neighbour Discovery table
+/// (Linux `ndisc_netdev_event`).
+pub fn ndisc_netdev_event(
+    _rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    use crate::net::core::device::flags;
+    match event {
+        NetdevEvent::ChangeAddr => {
+            if let Some(tbl6) = nd_tbl_get() {
+                tbl6.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeFlags {
+            old_flags,
+            new_flags,
+        } => {
+            if dev.is_up()
+                && (old_flags ^ new_flags) & flags::IFF_NOARP != 0
+                && let Some(tbl6) = nd_tbl_get()
+            {
+                tbl6.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeCarrier => {
+            if !dev.carrier_ok()
+                && net
+                    .devconf6_all
+                    .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
+                    != 0
+                && dev
+                    .in6_dev()
+                    .cnf
+                    .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
+                    != 0
+                && let Some(tbl6) = nd_tbl_get()
+            {
+                tbl6.carrier_down(dev);
+            }
+        }
+        // Down and Unregister flush ND entries inside `inet6dev_down` /
+        // `inet6dev_destroy` (invoked by `inet6dev_event` and `disable_ipv6`).
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
+/// Remove device-less proxy NDP entries belonging to `net` on netns exit.
+pub fn ndisc_netns_exit(_rtnl: &crate::net::core::rtnl::RtnlGuard, net: &Arc<NetNamespace>) {
+    if let Some(tbl6) = nd_tbl_get() {
+        tbl6.phash.net_exit(net.id);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

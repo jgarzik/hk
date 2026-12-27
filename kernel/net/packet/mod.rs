@@ -833,3 +833,25 @@ impl ProtoOps for PacketSock {
         rcv::deliver(self, m, &f, flags)
     }
 }
+
+/// Netdev lifecycle subscriber for `AF_PACKET` sockets (Linux `packet_notifier`).
+pub fn packet_netdev_event(
+    rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &crate::net::NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::Up => netdev_up(net, dev),
+        NetdevEvent::Down => netdev_down(net, dev),
+        NetdevEvent::Unregister => netdev_unregister(rtnl, net, dev),
+        NetdevEvent::Register
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}

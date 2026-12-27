@@ -1026,6 +1026,33 @@ fn score_candidate(
     }
 }
 
+/// Netdev lifecycle subscriber for IPv6 `Inet6Dev` state (Linux
+/// `addrconf_notify`).
+pub fn inet6dev_event(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::Register => {
+            dev.in6_dev().init(net, dev.mtu(), &dev.name());
+            crate::net::inet6::ndisc::ra_init(dev);
+            crate::net::inet6::rtnetlink::notify_netconf6_new(net, dev);
+        }
+        NetdevEvent::Up => inet6dev_up(rtnl, net, dev),
+        NetdevEvent::Down => inet6dev_down(rtnl, net, dev),
+        NetdevEvent::Unregister => inet6dev_destroy(rtnl, net, dev),
+        NetdevEvent::ChangeMtu { old_mtu: _ } => inet6dev_changemtu(rtnl, net, dev),
+        NetdevEvent::ChangeName => inet6dev_changename(rtnl, net, dev),
+        NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

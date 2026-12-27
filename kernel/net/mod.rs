@@ -89,6 +89,26 @@ pub fn start_threads() {
     tcp::mem::start();
 }
 
+/// Register all built-in netdev and netns-exit lifecycle subscribers in
+/// deterministic Linux `netdev_chain` order (idempotent; also invoked by
+/// `net_ns_init` in host unit tests).
+pub(crate) fn register_builtin_notifiers() {
+    static REGISTERED: spin::Once<()> = spin::Once::new();
+    REGISTERED.call_once(|| {
+        core::dev::register_netdevice_notifier(inet::ifaddr::inetdev_event);
+        core::dev::register_netdevice_notifier(inet6::ifaddr::inet6dev_event);
+        core::dev::register_netdevice_notifier(inet::arp::arp_netdev_event);
+        core::dev::register_netdevice_notifier(inet6::ndisc::ndisc_netdev_event);
+        core::dev::register_netdevice_notifier(inet::fib::fib_netdev_event);
+        core::dev::register_netdevice_notifier(inet::nexthop::nh_netdev_event);
+        core::dev::register_netdevice_notifier(packet::packet_netdev_event);
+        core::dev::register_netdevice_notifier(core::fib_rules::fib_rules_netdev_event);
+        core::dev::register_netdevice_notifier(netlink::rtnetlink::rtnetlink_netdev_event);
+        core::dev::register_netns_exit_notifier(inet::arp::arp_netns_exit);
+        core::dev::register_netns_exit_notifier(inet6::ndisc::ndisc_netns_exit);
+    });
+}
+
 /// Initialize the network subsystem
 pub fn init() {
     core::dev::net_dev_init();
@@ -97,6 +117,7 @@ pub fn init() {
     inet::sysctl::init();
     inet6::sysctl::init();
     unix::sysctl_init();
+    register_builtin_notifiers();
     netlink::init();
     core::link_watch::init();
     core::netns::net_ns_init();

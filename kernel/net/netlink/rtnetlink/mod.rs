@@ -60,7 +60,7 @@ pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
 pub const RTNLGRP_NEXTHOP: u32 = 32;
 
 pub use addr::notify_addr;
-pub use link::{notify_dellink, notify_link};
+pub use link::{notify_dellink, notify_link, rtnetlink_netdev_event};
 pub use nexthop::notify_nexthop;
 pub use route::notify_route;
 
