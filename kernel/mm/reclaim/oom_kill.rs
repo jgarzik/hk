@@ -268,8 +268,10 @@ trait OomOps {
 
     fn totalpages(&self, scope: &Self::Scope) -> u64;
     fn is_system_scope(&self, scope: &Self::Scope) -> bool;
-    fn current(&self) -> Option<Self::TaskHandle>;
-    fn current_is_noio(&self, cur: &Self::TaskHandle) -> bool;
+    /// If the current task is already dying and will free its memory, queue it
+    /// for the OOM reaper, mark it as an OOM victim, and return `true`.
+    fn current_will_free_mem_and_mark(&mut self) -> bool;
+    fn current_is_noio(&self) -> bool;
     fn with_memalloc<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R;
     fn find_victim(
         &self,
@@ -584,14 +586,19 @@ impl OomOps for KernelOomOps {
     }
 
     #[inline]
-    fn current(&self) -> Option<Self::TaskHandle> {
-        let cur = crate::task::current::current();
-        Some(crate::task::tasklist::task_ref(&cur))
+    fn current_will_free_mem_and_mark(&mut self) -> bool {
+        let me = crate::task::current::current();
+        if let Some(mm) = task_will_free_mem(&me) {
+            queue_oom_reaper(&me, &mm);
+            mark_oom_victim(&me, mm);
+            return true;
+        }
+        false
     }
 
     #[inline]
-    fn current_is_noio(&self, cur: &Self::TaskHandle) -> bool {
-        cur.has_flag(crate::task::pf::MEMALLOC_NOIO)
+    fn current_is_noio(&self) -> bool {
+        crate::task::current::current().has_flag(crate::task::pf::MEMALLOC_NOIO)
     }
 
     #[inline]
@@ -809,18 +816,14 @@ fn oom_kill_process<O: OomOps>(ops: &mut O, victim: &O::TaskHandle, scope: &O::S
 /// is the global init, which is not killed: the address space is then
 /// not reaped. A PID namespace's init is killed like any other process.
 fn kill_sharers<O: OomOps>(ops: &mut O, victim: &O::TaskHandle, mm: &O::Mm) -> bool {
-    let mut can_reap = true;
     loop {
         match ops.next_sharer(victim, mm) {
-            SharerScan::Done {
-                can_reap: scan_reap,
-            } => return can_reap && scan_reap,
+            SharerScan::Done { can_reap } => return can_reap,
             SharerScan::Found(p) => {
                 // Not exiting after all: it keeps the memory, and the walk
                 // would find it again
                 if !ops.kill_sharer(&p) {
-                    can_reap = false;
-                    return can_reap;
+                    return false;
                 }
             }
         }
@@ -840,15 +843,11 @@ pub enum OomResult {
 
 /// Core Linux `out_of_memory` policy, parameterized over [`OomOps`].
 fn out_of_memory_with<O: OomOps>(ops: &mut O, scope: &O::Scope) -> OomResult {
-    if let Some(me) = ops.current() {
-        if let Some(mm) = ops.task_will_free_mem(&me) {
-            ops.queue_oom_reaper(&me, &mm);
-            ops.mark_oom_victim(&me, mm);
-            return OomResult::InProgress;
-        }
-        if ops.is_system_scope(scope) && ops.current_is_noio(&me) {
-            return OomResult::InProgress;
-        }
+    if ops.current_will_free_mem_and_mark() {
+        return OomResult::InProgress;
+    }
+    if ops.is_system_scope(scope) && ops.current_is_noio() {
+        return OomResult::InProgress;
     }
 
     // Under PF_MEMALLOC, so the kill's signal queue entry and log
@@ -1021,12 +1020,20 @@ mod tests {
             matches!(scope, MockScope::System)
         }
 
-        fn current(&self) -> Option<Self::TaskHandle> {
-            (self.current_idx < self.tasks.len()).then_some(self.current_idx)
+        fn current_will_free_mem_and_mark(&mut self) -> bool {
+            let Some(me) = (self.current_idx < self.tasks.len()).then_some(self.current_idx) else {
+                return false;
+            };
+            if let Some(mm) = self.task_will_free_mem(&me) {
+                self.queue_oom_reaper(&me, &mm);
+                self.mark_oom_victim(&me, mm);
+                return true;
+            }
+            false
         }
 
-        fn current_is_noio(&self, cur: &Self::TaskHandle) -> bool {
-            self.tasks[*cur].noio
+        fn current_is_noio(&self) -> bool {
+            self.tasks.get(self.current_idx).is_some_and(|t| t.noio)
         }
 
         fn with_memalloc<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {

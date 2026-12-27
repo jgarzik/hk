@@ -444,7 +444,7 @@ fn zone_ops_reports_bad_pages_and_free_hooks() {
             };
             self.bad.push((pfn, tag));
         }
-        fn on_page_freed(&mut self, pfn: u64) {
+        fn on_page_freed(&mut self, pfn: u64, _sections: bool) {
             self.freed.push(pfn);
         }
         fn on_kswapd_reset(&mut self) {
@@ -454,6 +454,7 @@ fn zone_ops_reports_bad_pages_and_free_hooks() {
 
     let t = node(0, 64);
     t.n.free_range(0, 64);
+    t.z().setup_pcp();
     let p = t.n.alloc_pages(0, Gfp::KERNEL).unwrap();
     let mut ops = MockZoneOps {
         bad: Vec::new(),
@@ -464,12 +465,14 @@ fn zone_ops_reports_bad_pages_and_free_hooks() {
     // Freeing a referenced page via free_frozen reports bad_page without releasing.
     t.z().free_frozen_with(p, &mut ops);
     assert_eq!(ops.bad, alloc::vec![(p, "frozen")]);
+    assert!(ops.freed.is_empty());
     assert_eq!(ops.kswapd_resets, 0);
 
-    // Normal free invokes on_kswapd_reset; second free is caught as a double free.
+    // Normal free invokes on_page_freed and on_kswapd_reset; second free (while
+    // on PCP, refcount == 0) is caught as a double free.
     t.z().free_pages_with(p, 0, &mut ops);
+    assert_eq!(ops.freed, alloc::vec![p]);
     assert_eq!(ops.kswapd_resets, 1);
     t.z().free_pages_with(p, 0, &mut ops);
-    assert_eq!(ops.bad.len(), 2);
-    assert_eq!(ops.bad[1].0, p);
+    assert_eq!(ops.bad, alloc::vec![(p, "frozen"), (p, "double")]);
 }

@@ -611,8 +611,8 @@ impl Zone {
         // No allocator lock is held yet: a page leaves the LRU (Linux
         // __page_cache_release), a released mapping may free an AnonVma
         // (slab)
-        if order == 0 && self.span().sections {
-            ops.on_page_freed(pfn);
+        if order == 0 {
+            ops.on_page_freed(pfn, self.span().sections);
         }
         // Uncharge memcg before returning frames to the buddy/pcp lists
         // (no allocator lock held; IRQ-safe lock-free atomic decrement).
@@ -906,7 +906,7 @@ impl Zone {
 /// (matching `vmscan::ReclaimOps` and `pgdat::PgdatOps`).
 trait ZoneOps {
     fn on_bad_page(&mut self, pfn: u64, why: &str);
-    fn on_page_freed(&mut self, pfn: u64);
+    fn on_page_freed(&mut self, pfn: u64, sections: bool);
     fn on_kswapd_reset(&mut self);
 }
 
@@ -923,11 +923,13 @@ impl ZoneOps for KernelZoneOps {
     }
 
     #[inline]
-    fn on_page_freed(&mut self, pfn: u64) {
+    fn on_page_freed(&mut self, pfn: u64, sections: bool) {
         #[cfg(not(test))]
-        crate::mm::reclaim::lru::page_freed(pfn);
+        if sections {
+            crate::mm::reclaim::lru::page_freed(pfn);
+        }
         #[cfg(test)]
-        let _ = pfn;
+        let _ = (pfn, sections);
     }
 
     #[inline]

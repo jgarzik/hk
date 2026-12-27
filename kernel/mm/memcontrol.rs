@@ -1292,8 +1292,12 @@ mod tests {
                 if let Some(st) = self.memcg.as_ref().filter(|s| s.slot_id == slot)
                     && nr > 0
                 {
-                    st.current
-                        .fetch_sub((nr * PAGE_SIZE) as i64, Ordering::AcqRel);
+                    let bytes = (nr * PAGE_SIZE) as i64;
+                    let mut cur: Option<&MemoryState> = Some(st);
+                    while let Some(c) = cur {
+                        c.current.fetch_sub(bytes, Ordering::AcqRel);
+                        cur = c.parent.as_deref();
+                    }
                 }
                 self.flushed.push((slot, nr, deltas));
             }

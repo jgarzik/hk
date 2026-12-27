@@ -610,11 +610,11 @@ fn build_poll_arm(
 
 fn register_poll_target(
     arm: &Arc<PollArm>,
+    consumer: Arc<dyn PollConsumer>,
     target_ring: Option<Arc<IoRing>>,
     events: u32,
     regs: &mut Vec<PollReg>,
 ) -> KernelResult<u32> {
-    let consumer: Arc<dyn PollConsumer> = try_arc(UringPollConsumer(Arc::downgrade(arm)))?;
     let (ready, sink_err) = match &arm.target {
         PollTarget::Ring { wq, .. } => {
             let mut err = None;
@@ -721,8 +721,13 @@ pub(super) fn issue_poll_add_with_tail(
         Err(e) => return done(Err(e)),
     };
 
+    let consumer: Arc<dyn PollConsumer> = match try_arc(UringPollConsumer(Arc::downgrade(&arm))) {
+        Ok(c) => c,
+        Err(e) => return done(Err(e)),
+    };
+
     let mut regs_guard = arm.regs.lock();
-    let ready = match register_poll_target(&arm, target_ring, events, &mut regs_guard) {
+    let ready = match register_poll_target(&arm, consumer, target_ring, events, &mut regs_guard) {
         Ok(r) => r,
         Err(e) => {
             let _ = arm.disarm_with_guard(regs_guard, false);

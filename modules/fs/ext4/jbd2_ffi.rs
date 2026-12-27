@@ -28,7 +28,7 @@ pub struct Journal {
     raw: AtomicPtr<HkJbd2Journal>,
 }
 
-// SAFETY: `Jbd2Journal` serializes all access internally with its kernel `SleepMutex`.
+// SAFETY: `HkJbd2Journal` serializes all access internally with its kernel `SleepMutex`.
 unsafe impl Send for Journal {}
 // SAFETY: same internal serialization.
 unsafe impl Sync for Journal {}

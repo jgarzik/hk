@@ -496,9 +496,11 @@ impl Inet6 {
                 }
             }
             IPV6_DONTFRAG => self.set_flag(ip6f::DONTFRAG, val != 0),
-            IPV6_MULTICAST_LOOP | IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF => {
-                self.set_mcast_opt(sk, opt, int()?, stream)?;
+            IPV6_MULTICAST_LOOP => self.set_mcast_opt(sk, opt, int()?)?,
+            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF if stream => {
+                return Err(KernelError::NoProtocolOption);
             }
+            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF => self.set_mcast_opt(sk, opt, int()?)?,
             IPV6_UNICAST_HOPS => {
                 let h = ranged(int()?, -1, 255)?;
                 self.hop_limit.store(h, Ordering::Release);
@@ -528,18 +530,9 @@ impl Inet6 {
         Ok(())
     }
 
-    fn set_mcast_opt(
-        &self,
-        sk: &Sock,
-        opt: i32,
-        val: i32,
-        stream: bool,
-    ) -> Result<(), KernelError> {
+    fn set_mcast_opt(&self, sk: &Sock, opt: i32, val: i32) -> Result<(), KernelError> {
         match opt {
             IPV6_MULTICAST_LOOP => self.set_flag(ip6f::MC_LOOP, ranged(val, 0, 1)? != 0),
-            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF if stream => {
-                return Err(KernelError::NoProtocolOption);
-            }
             IPV6_MULTICAST_HOPS => self
                 .mcast_hops
                 .store(ranged(val, -1, 255)?, Ordering::Release),

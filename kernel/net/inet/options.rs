@@ -90,8 +90,7 @@ pub struct Rcv<'a> {
     pub spec_dst: &'a dyn Fn() -> Ipv4Addr,
 }
 
-/// Compile options in `h` (an IP header, options from byte 20, `optlen`
-/// bytes of them) for a received packet (`rcv`) or a sender (None;
+/// Compile IPOPT_LSRR / IPOPT_SSRR source-route option at offset `i`.
 fn compile_srr(
     h: &mut [u8],
     i: usize,
@@ -243,6 +242,8 @@ fn compile_ts(
     Ok(())
 }
 
+/// Compile options in `h` (an IP header, options from byte 20, `optlen`
+/// bytes of them) for a received packet (`rcv`) or a sender (None;
 /// `cap_raw`: the sender holds CAP_NET_RAW). `addr_type` classifies an
 /// address in the namespace. The offset of the bad byte on error
 /// (Linux __ip_options_compile's pp_ptr - iph).

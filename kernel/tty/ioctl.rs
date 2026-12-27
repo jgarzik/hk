@@ -172,6 +172,33 @@ fn hw(tty: &Tty) -> Result<(), KernelError> {
 /// Linux `tty_mode_ioctl`: termios, locked termios, and soft-carrier ioctls
 /// (resolved to the slave on a Unix98 pty master).
 fn tty_mode_ioctl(tty: &Tty, cmd: u32, arg: u64) -> Option<Result<i64, KernelError>> {
+    if !matches!(
+        cmd,
+        TCGETS
+            | TCGETS2
+            | TCGETA
+            | TCSETS
+            | TCSETSW
+            | TCSETSF
+            | TCSETS2
+            | TCSETSW2
+            | TCSETSF2
+            | TCSETA
+            | TCSETAW
+            | TCSETAF
+            | TIOCGLCKTRMIOS
+            | TIOCSLCKTRMIOS
+            | TIOCGSOFTCAR
+            | TIOCSSOFTCAR
+    ) {
+        return None;
+    }
+    if cmd == TIOCSLCKTRMIOS
+        && !crate::task::capable(crate::task::CAP_SYS_ADMIN)
+        && !crate::task::capable(crate::task::CAP_CHECKPOINT_RESTORE)
+    {
+        return Some(Err(KernelError::NotPermitted));
+    }
     let peer = pty_real_tty(tty);
     let real = peer.as_deref().unwrap_or(tty);
     let res = match cmd {
@@ -182,24 +209,16 @@ fn tty_mode_ioctl(tty: &Tty, cmd: u32, arg: u64) -> Option<Result<i64, KernelErr
             set_termios(real, cmd, arg)
         }
         TIOCGLCKTRMIOS => ioctl_read(arg, || Ok(real.get_termios_locked())),
-        TIOCSLCKTRMIOS => {
-            if !crate::task::capable(crate::task::CAP_SYS_ADMIN)
-                && !crate::task::capable(crate::task::CAP_CHECKPOINT_RESTORE)
-            {
-                Err(KernelError::NotPermitted)
-            } else {
-                ioctl_write::<Termios>(arg, |locked| {
-                    real.set_termios_locked(locked);
-                    Ok(())
-                })
-            }
-        }
+        TIOCSLCKTRMIOS => ioctl_write::<Termios>(arg, |locked| {
+            real.set_termios_locked(locked);
+            Ok(())
+        }),
         // Soft carrier is CLOCAL (Linux tty_mode_ioctl -> tty_change_softcar)
         TIOCGSOFTCAR => ioctl_read(arg, || {
             Ok(i32::from(real.get_termios().c_cflag & CLOCAL != 0))
         }),
         TIOCSSOFTCAR => ioctl_write::<i32>(arg, |v| real.change_softcar(v != 0)),
-        _ => return None,
+        _ => unreachable!(),
     };
     Some(res)
 }
