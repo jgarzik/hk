@@ -22,34 +22,32 @@
 //! number never reaches another task, and a reaped task's files read `ESRCH`.
 
 mod array;
+mod meminfo;
+mod misc;
 mod mounts;
 mod opts;
 mod pde;
 mod pid;
 mod proc_net;
 mod proc_sysctl;
+mod stat;
 mod task_mmu;
 
 pub use pde::{
     ProcDirEntry, ProcFileOps, proc_create_file, proc_create_seq, proc_create_single, proc_mkdir,
     proc_root, proc_symlink,
 };
-pub use pid::{PidEntry, PidFileOps};
+pub use pid::PidEntry;
 
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::Write;
-use core::sync::atomic::Ordering;
 
 use spin::Once;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::Dentry;
-use crate::fs::file::{File, RwFlags};
+use crate::fs::file::File;
 use crate::fs::inode::{Inode, InodeRef};
-use crate::fs::iov_iter::IovDest;
-use crate::fs::seq_file::{SeqBuf, SeqFile, SeqOps};
 use crate::fs::superblock::{FileSystemType, PROC_SUPER_MAGIC, StatFs, SuperBlock, SuperOps};
 use crate::task::Pid;
 use crate::task::tasklist::TaskRef;
@@ -470,188 +468,7 @@ pub fn proc_flush_pid(
     });
 }
 
-// Built-in `/proc/*` Generators and Boot Registration
-
-/// `/proc/version`
-fn show_version(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let _ = writeln!(
-        m,
-        "hk version {} (hk {}, #1 SMP)",
-        crate::ns::uts::UTS_RELEASE,
-        env!("CARGO_PKG_VERSION"),
-    );
-    Ok(())
-}
-
-/// `/proc/cmdline` (Linux `cmdline_proc_show`)
-fn show_cmdline(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let _ = writeln!(m, "{}", crate::cmdline::saved());
-    Ok(())
-}
-
-/// `/proc/cpuinfo`
-fn show_cpuinfo(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let cpus: Vec<u32> = crate::smp::active_cpus().iter().collect();
-    let mut out = String::new();
-    crate::arch::show_cpuinfo(&cpus, &mut out);
-    let _ = m.write_str(&out);
-    Ok(())
-}
-
-/// `/proc/meminfo` (Linux `meminfo_proc_show` subset: 16-column labels, kB values).
-fn show_meminfo(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let fa = &crate::FRAME_ALLOCATOR;
-    let total = fa.stats().total_bytes >> 10;
-    let free = (fa.free_frames() as u64 * crate::mm::PAGE_SIZE) >> 10;
-    let slab = (crate::mm::alloc::slab::slab_bytes() as u64) >> 10;
-    let (swap_total, swap_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
-    let swap_cached = crate::mm::reclaim::swap::swap_state::total_cached();
-    use crate::mm::cache::filemap;
-    let file = filemap::nr_file_pages() * 4;
-    let buffers = crate::block::bdev::nr_blockdev_pages() * 4;
-    let dirty = filemap::nr_dirty() * 4;
-    let unevict = filemap::nr_unevictable() * 4;
-    let shmem = filemap::nr_shmem() * 4;
-    let [inact_anon, act_anon, inact_file, act_file] = crate::mm::reclaim::lru::LRUVEC
-        .counts()
-        .map(|n| (n as u64) * 4);
-    let active = act_anon + act_file;
-    let inactive = inact_anon + inact_file;
-    let reserve = fa.total_reserve() as u64 * 4;
-    let cache = file.saturating_sub(unevict + dirty + shmem);
-    let avail = (free + cache).saturating_sub(reserve);
-    for (label, kb) in [
-        ("MemTotal:", total),
-        ("MemFree:", free),
-        ("MemAvailable:", avail),
-        ("Buffers:", buffers),
-        ("Cached:", file.saturating_sub(buffers)),
-        ("SwapCached:", swap_cached * 4),
-        ("Active:", active),
-        ("Inactive:", inactive),
-        ("Active(anon):", act_anon),
-        ("Inactive(anon):", inact_anon),
-        ("Active(file):", act_file),
-        ("Inactive(file):", inact_file),
-        ("Unevictable:", unevict),
-        ("SwapTotal:", swap_total * 4),
-        ("SwapFree:", swap_free * 4),
-        ("Dirty:", dirty),
-        ("Writeback:", 0),
-        ("Shmem:", shmem),
-        ("Slab:", slab),
-    ] {
-        let _ = writeln!(m, "{label:<16}{kb:>8} kB");
-    }
-    Ok(())
-}
-
-/// `/proc/uptime` (Linux `uptime_proc_show`)
-fn show_uptime(m: &mut SeqBuf) -> Result<(), KernelError> {
-    use crate::time::{ClockId, TIMEKEEPER};
-    let up = TIMEKEEPER.read(ClockId::Monotonic);
-    let idle = crate::task::sched::core::total_idle_ticks();
-    let (up_cs, idle_cs) = (up.nsec / 10_000_000, idle % 100);
-    let _ = writeln!(m, "{}.{up_cs:02} {}.{idle_cs:02}", up.sec, idle / 100);
-    Ok(())
-}
-
-/// `/proc/stat` backed by [`SeqOps`] (`proc_create_seq`):
-/// - record `0`: aggregate `cpu  ...` line
-/// - records `1..=ncpus`: per-CPU `cpu<N> ...` lines
-/// - record `ncpus + 1`: `intr`, `ctxt`, `btime`, `processes`, `procs_running`,
-///   `procs_blocked`, `softirq`
-struct StatSeqOps;
-
-impl StatSeqOps {
-    fn footer_pos() -> u64 {
-        u64::from(crate::cpu::num_online_cpus()) + 1
-    }
-}
-
-impl SeqOps for StatSeqOps {
-    fn start(&self, pos: u64) -> Result<Option<u64>, KernelError> {
-        Ok((pos <= Self::footer_pos()).then_some(pos))
-    }
-
-    fn next(&self, pos: u64) -> Result<Option<u64>, KernelError> {
-        let footer = Self::footer_pos();
-        if pos >= footer {
-            return Ok(None);
-        }
-        Ok(Some(pos + 1))
-    }
-
-    fn show(&self, m: &mut SeqBuf, pos: u64) -> Result<(), KernelError> {
-        let ncpus = crate::cpu::num_online_cpus();
-        let footer = u64::from(ncpus) + 1;
-        if pos == 0 {
-            let (mut tot_user, mut tot_sys, mut tot_idle) = (0u64, 0u64, 0u64);
-            for cpu in 0..ncpus {
-                let s = crate::task::sched::core::cpu_rq(cpu);
-                tot_user += s.user_ticks.load(Ordering::Relaxed);
-                tot_sys += s.sys_ticks.load(Ordering::Relaxed);
-                tot_idle += s.idle_ticks.load(Ordering::Relaxed);
-            }
-            let _ = writeln!(m, "cpu  {tot_user} 0 {tot_sys} {tot_idle} 0 0 0 0 0 0");
-        } else if pos < footer {
-            let cpu = (pos - 1) as u32;
-            let s = crate::task::sched::core::cpu_rq(cpu);
-            let u = s.user_ticks.load(Ordering::Relaxed);
-            let k = s.sys_ticks.load(Ordering::Relaxed);
-            let id = s.idle_ticks.load(Ordering::Relaxed);
-            let _ = writeln!(m, "cpu{cpu} {u} 0 {k} {id} 0 0 0 0 0 0");
-        } else {
-            let mut tot_ctxt = 0u64;
-            let mut unint = 0i64;
-            for cpu in 0..ncpus {
-                let s = crate::task::sched::core::cpu_rq(cpu);
-                tot_ctxt += s.nr_switches.load(Ordering::Relaxed);
-                unint += s.nr_uninterruptible.load(Ordering::Relaxed);
-            }
-            let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime);
-            let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic);
-            let btime = real.sec.saturating_sub(mono.sec).max(0) as u64;
-            let _ = writeln!(m, "intr 0");
-            let _ = writeln!(m, "ctxt {tot_ctxt}");
-            let _ = writeln!(m, "btime {btime}");
-            let _ = writeln!(m, "processes {}", crate::task::pid::total_forks());
-            let _ = writeln!(m, "procs_running {}", crate::task::sched::nr_running_all());
-            let _ = writeln!(m, "procs_blocked {}", unint.max(0));
-            let _ = writeln!(m, "softirq 0 0 0 0 0 0 0 0 0 0 0");
-        }
-        Ok(())
-    }
-}
-
-static STAT_SEQ_OPS: StatSeqOps = StatSeqOps;
-
-/// `/proc/ioports` backed by [`ProcFileOps`] (`proc_create_file`): reads the
-/// opener's credentials from `file` (Linux `file_ns_capable(m->file, ...)`).
-struct IoportsProcOps;
-
-impl ProcFileOps for IoportsProcOps {
-    fn open(&self, file: &File) -> Result<(), KernelError> {
-        let sf = try_arc(SeqFile::new())?;
-        file.private.call_once(|| sf);
-        Ok(())
-    }
-
-    fn read_iter(
-        &self,
-        file: &File,
-        to: &mut IovDest<'_>,
-        at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        let sf = file.private_arc::<SeqFile>().ok_or(KernelError::Io)?;
-        sf.read_iter(file, to, at, rw, || {
-            Ok(crate::base::resource::proc_ioports(file))
-        })
-    }
-}
-
-static IOPORTS_PROC_OPS: IoportsProcOps = IoportsProcOps;
+// Boot Registration
 
 /// Register `/proc/sys` (global sysctls + `/proc/sys/net`).
 fn register_sys() -> Result<(), KernelError> {
@@ -685,24 +502,18 @@ pub fn init() {
         let _ = proc_root();
 
         let singles: &[(&str, u16, pde::SingleShow)] = &[
-            ("version", 0o444, show_version),
-            ("meminfo", 0o444, show_meminfo),
-            ("uptime", 0o444, show_uptime),
-            ("cmdline", 0o444, show_cmdline),
-            ("cpuinfo", 0o444, show_cpuinfo),
+            ("version", 0o444, misc::show_version),
+            ("meminfo", 0o444, meminfo::show_meminfo),
+            ("uptime", 0o444, misc::show_uptime),
+            ("cmdline", 0o444, misc::show_cmdline),
+            ("cpuinfo", 0o444, misc::show_cpuinfo),
         ];
         for &(name, mode, show) in singles {
             report_err(name, proc_create_single(name, mode, None, show));
         }
 
         // Sequence-operations files (`proc_create_seq`).
-        report_err("stat", proc_create_seq("stat", 0o444, &STAT_SEQ_OPS));
-
-        // Custom-ops files (`proc_create_file`).
-        report_err(
-            "ioports",
-            proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS),
-        );
+        report_err("stat", proc_create_seq("stat", 0o444, &stat::STAT_SEQ_OPS));
 
         // Fixed symlinks (`proc_symlink`).
         report_err("mounts", proc_symlink("mounts", b"self/mounts"));
@@ -805,7 +616,10 @@ mod tests {
     use crate::fs::dentry::{Dentry, DentryRef, LookupBits};
     use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, flags};
     use crate::fs::inode::{FileType, InodeOps};
+    use crate::fs::iov_iter::IovDest;
+    use crate::fs::seq_file::{SeqBuf, SeqFile};
     use alloc::sync::Weak;
+    use core::fmt::Write;
 
     fn test_single_show(m: &mut SeqBuf) -> Result<(), KernelError> {
         let _ = writeln!(m, "hello-from-proc-create-single");

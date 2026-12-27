@@ -264,6 +264,7 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     irq::proc_init();
     console::proc_init();
     ipc::shm::proc_init();
+    base::resource::proc_init();
     pseudo_init(&fs::filesystems::pseudo::BDEV);
     pseudo_init(&fs::filesystems::pseudo::NSFS);
     cgroup::cgroup_init();
