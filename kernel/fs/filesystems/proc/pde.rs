@@ -29,7 +29,7 @@ use crate::sync::RwSem;
 use crate::util::kalloc::try_arc;
 
 use super::{
-    PROC_FILE_IOPS, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, opts, pid, pid_ino,
+    PROC_FILE_IOPS, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, base, opts, pid_ino,
     proc_sysctl, set_data,
 };
 
@@ -482,7 +482,7 @@ impl ProcInodeOps for PdeDirIops {
                 && let Some(t) = p.task()
                 && opts::with(dir, |o| o.visible(&t)).unwrap_or(true)
             {
-                return Ok(Found::positive(pid::create_pid_dir_inode(dir, p, &t)?));
+                return Ok(Found::positive(base::create_pid_dir_inode(dir, p, &t)?));
             }
         }
 
@@ -708,19 +708,19 @@ pub(super) struct ProcSelfIops;
 
 impl ProcInodeOps for ProcSelfIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
-        pid::self_link(inode)
+        base::self_link(inode)
     }
 
     fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
         if rcu {
             return match inode.data::<ProcfsInodeData>() {
                 Some(ProcfsInodeData::SelfLink { opts }) => {
-                    pid::self_link_rcu(opts.as_deref()).map(Link::Text)
+                    base::self_link_rcu(opts.as_deref()).map(Link::Text)
                 }
                 _ => Err(KernelError::NoChild),
             };
         }
-        pid::self_link(inode).map(Link::Text)
+        base::self_link(inode).map(Link::Text)
     }
 }
 

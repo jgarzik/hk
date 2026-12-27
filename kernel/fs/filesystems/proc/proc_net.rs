@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use super::pde::emit_dots;
 use super::{
-    PROC_FILE_IOPS, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, pid, pid_ino, set_data,
+    PROC_FILE_IOPS, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, base, pid_ino, set_data,
     task_nsproxy,
 };
 use crate::fs::KernelError;
@@ -105,7 +105,7 @@ impl ProcInodeOps for NetDirIops {
             .with_fop(&NET_FILE_FOPS),
         )?;
         set_data(&inode, ProcfsInodeData::NetFile { net, generator })?;
-        pid::pid_update_inode(&inode);
+        base::pid_update_inode(&inode);
         Ok(Found::positive(inode))
     }
 }

@@ -7,7 +7,7 @@
 //! - **Global PDE tree (`pde.rs`)**: Linux-style `ProcDirEntry` registration API
 //!   (`proc_create_single`, `proc_create_seq`, `proc_create_file`, `proc_mkdir`,
 //!   `proc_symlink`) backing `/proc` root and static subdirectories.
-//! - **Static `PidEntry` tables (`pid.rs`)**: `TGID_BASE_STUFF` and
+//! - **Static `PidEntry` tables (`base.rs`)**: `TGID_BASE_STUFF` and
 //!   `TID_BASE_STUFF` drive BOTH lookup and readdir for `/proc/<pid>` and
 //!   `/proc/<pid>/task/<tid>`, so the two cannot disagree.
 //! - **`seq_file` (`crate::fs::seq_file`)**: all buffered `/proc` files share
@@ -22,22 +22,25 @@
 //! number never reaches another task, and a reaped task's files read `ESRCH`.
 
 mod array;
+mod base;
+mod fd;
 mod meminfo;
 mod misc;
 mod mounts;
+mod namespaces;
 mod opts;
 mod pde;
-mod pid;
 mod proc_net;
 mod proc_sysctl;
 mod stat;
 mod task_mmu;
 
+pub use base::PidEntry;
+use namespaces::NamespaceType;
 pub use pde::{
     ProcDirEntry, ProcFileOps, proc_create_file, proc_create_seq, proc_create_single, proc_mkdir,
     proc_root, proc_symlink,
 };
-pub use pid::PidEntry;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -106,84 +109,6 @@ pub(super) fn pid_ino(pid: Pid, offset: u64) -> u64 {
 pub(super) const FD_INO: u64 = 1 << 24;
 /// Offset base of `/proc/<pid>/fdinfo/<fd>`.
 pub(super) const FDINFO_INO: u64 = 2 << 24;
-
-/// The links of `/proc/<pid>/ns` (Linux `proc_ns_operations`, `ns_entries` order).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NamespaceType {
-    Net,
-    Uts,
-    Ipc,
-    Pid,
-    PidForChildren,
-    User,
-    Mnt,
-    Cgroup,
-}
-
-impl NamespaceType {
-    /// Its name in `/proc/<pid>/ns`.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Net => "net",
-            Self::Uts => "uts",
-            Self::Ipc => "ipc",
-            Self::Pid => "pid",
-            Self::PidForChildren => "pid_for_children",
-            Self::User => "user",
-            Self::Mnt => "mnt",
-            Self::Cgroup => "cgroup",
-        }
-    }
-
-    /// Parse filename into namespace type.
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::all().iter().copied().find(|t| t.as_str() == s)
-    }
-
-    /// Inode number offset under the process (`pid_ino`, slots `2..=9`).
-    pub(super) fn offset(&self) -> u64 {
-        2 + Self::all().iter().position(|t| t == self).unwrap_or(0) as u64
-    }
-
-    /// Task `t`'s namespace of this type (Linux `ops->get`).
-    pub fn get(&self, t: &crate::task::Task) -> Option<crate::ns::NsRef> {
-        use crate::ns::NsRef;
-        if matches!(self, Self::User) {
-            let g = crate::sync::rcu::read_lock();
-            return Some(NsRef::User(t.cred_rcu(&g).user_ns()));
-        }
-        let ns = task_nsproxy(t)?;
-        Some(match self {
-            Self::Net => NsRef::Net(ns.net_ns.to_net_ref()),
-            Self::Uts => NsRef::Uts(ns.uts_ns.passive().clone()),
-            Self::Ipc => NsRef::Ipc(ns.ipc_ns.passive().clone()),
-            Self::Pid => NsRef::Pid(t.get_pid_ns()),
-            Self::PidForChildren => {
-                if !crate::task::pidns::has_reaper(&ns.pid_ns) {
-                    return None;
-                }
-                NsRef::Pid(ns.pid_ns.passive().clone())
-            }
-            Self::User => unreachable!(),
-            Self::Mnt => NsRef::Mnt(ns.mnt_ns.passive().clone()),
-            Self::Cgroup => NsRef::Cgroup(ns.cgroup_ns.passive().clone()),
-        })
-    }
-
-    /// All supported namespace types in `/proc/<pid>/ns`.
-    pub fn all() -> &'static [NamespaceType] {
-        &[
-            Self::Net,
-            Self::Uts,
-            Self::Ipc,
-            Self::Pid,
-            Self::PidForChildren,
-            Self::User,
-            Self::Mnt,
-            Self::Cgroup,
-        ]
-    }
-}
 
 /// Compact procfs inode private data, set once before the inode is visible and
 /// freed in `Inode`'s RCU callback, so both ref-walks and RCU walks borrow it
@@ -370,7 +295,7 @@ fn revalidate_rcu(inode: &Inode) -> Result<bool, KernelError> {
             let Some(t) = pid.0.task(&g) else {
                 return Ok(false);
             };
-            let (uid, gid) = pid::task_dump_owner(t, inode.mode());
+            let (uid, gid) = base::task_dump_owner(t, inode.mode());
             inode.set_uid(uid);
             inode.set_gid(gid);
             Ok(true)
@@ -397,8 +322,8 @@ fn revalidate_ref(inode: &Inode) -> bool {
             else {
                 return false;
             };
-            pid::fd_update_inode(inode, &file);
-            let (uid, gid) = pid::task_dump_owner(&t, inode.mode());
+            fd::fd_update_inode(inode, &file);
+            let (uid, gid) = base::task_dump_owner(&t, inode.mode());
             inode.set_uid(uid);
             inode.set_gid(gid);
             true
@@ -407,7 +332,7 @@ fn revalidate_ref(inode: &Inode) -> bool {
             let Some(t) = pid.task() else {
                 return false;
             };
-            let (uid, gid) = pid::task_dump_owner(&t, inode.mode());
+            let (uid, gid) = base::task_dump_owner(&t, inode.mode());
             inode.set_uid(uid);
             inode.set_gid(gid);
             true
