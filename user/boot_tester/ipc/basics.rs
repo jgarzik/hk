@@ -737,7 +737,9 @@ fn test_semctl_getpid_pidns() {
         sys_close(c2p[1] as u64);
         sys_close(p2c[0] as u64);
         let reap = |gc: i64, p2c_w: i32, fallback: u64| -> ! {
-            let _ = sys_write(p2c_w as u64, b"x");
+            // Close the write end so all remaining `sys_read(p2c[0])` calls
+            // in `gc` return EOF immediately and `gc` exits without hanging.
+            sys_close(p2c_w as u64);
             let mut gst = 0i32;
             let _ = sys_wait4(gc, Some(&mut gst), 0, None);
             let code = (gst >> 8) as u64;
@@ -778,7 +780,7 @@ fn test_semctl_getpid_pidns() {
     };
     sys_semctl(semid, 0, sem::IPC_RMID, 0);
 
-    if w == helper && st == 0 {
+    if helper > 0 && w == helper && st == 0 {
         pass(b"SEMCTL_GETPID_PIDNS");
     } else {
         print(b"SEMCTL_GETPID_PIDNS:FAIL: st=");

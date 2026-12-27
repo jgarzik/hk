@@ -1966,6 +1966,7 @@ layout (file splits and moves), C6 redesign.
   per-tracer list (ptrace_link) and exit_ptrace tests list_empty. Keep a
   per-tracer list or count, maintained by `set_tracer` under TASKLIST's
   write lock.
+
 ### C5 layout
 
 - **net: shared cmsg and error-queue helpers live in protocol modules**
