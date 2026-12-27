@@ -30,7 +30,7 @@
 
 use super::{ECHILD, LookupFlags, Nd, Start, next_comp};
 use crate::fs::KernelError;
-use crate::fs::dac::{MAY_EXEC, MAY_NOT_BLOCK, may_follow_link, permission_as};
+use crate::fs::dac::{MAY_EXEC, may_follow_link, permission_rcu};
 use crate::fs::dentry::{__d_lookup_rcu, Dentry, DentryRef, LookupBits};
 use crate::fs::fsstruct::PathRcu;
 use crate::fs::inode::{Inode, InodeRef, Link};
@@ -860,7 +860,7 @@ impl Nd<'_> {
         if !inode.mode().is_dir() {
             return Err(KernelError::NotDirectory);
         }
-        permission_as(&self.cred(), inode, MAY_EXEC | MAY_NOT_BLOCK)
+        permission_rcu(&self.cred(), inode.as_rcu(), MAY_EXEC)
     }
 
     /// lookup_fast under LOOKUP_RCU: `name` in `cur` from the dcache,
@@ -1088,7 +1088,7 @@ impl Nd<'_> {
         self.count_link()?;
         if l.last
             && let Some(d) = cur.inode
-            && may_follow_link(&self.cred(), d, l.inode).is_err()
+            && may_follow_link(&self.cred(), d.as_rcu(), l.inode.as_rcu()).is_err()
         {
             return Err(ECHILD);
         }
@@ -1100,7 +1100,7 @@ impl Nd<'_> {
         }
         let body = match l.inode.i_link() {
             Some(b) => Body::Ref(b),
-            None => match l.inode.i_op().get_link(l.inode, true) {
+            None => match l.inode.i_op().get_link_rcu(l.inode.as_rcu()) {
                 Ok(Link::Text(t)) => Body::Own(t),
                 Ok(Link::Jump(p)) => {
                     // RCU mode never jumps (procfs's magic links are

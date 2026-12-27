@@ -199,7 +199,7 @@ pub(super) trait ProcInodeOps: Send + Sync {
 
     fn permission(
         &self,
-        inode: &Inode,
+        inode: crate::fs::inode::PermInode<'_>,
         cred: &crate::task::Cred,
         mask: u32,
     ) -> Result<(), KernelError> {
@@ -210,11 +210,15 @@ pub(super) trait ProcInodeOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<crate::fs::inode::Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    fn get_link(&self, inode: &Inode) -> Result<crate::fs::inode::Link, KernelError> {
         Ok(crate::fs::inode::Link::Text(self.readlink(inode)?))
+    }
+
+    fn get_link_rcu(
+        &self,
+        _inode: crate::fs::inode::RcuInode<'_>,
+    ) -> Result<crate::fs::inode::Link, KernelError> {
+        Err(KernelError::NoChild)
     }
 
     fn getattr_ok(&self, _inode: &Inode) -> Result<(), KernelError> {
@@ -238,7 +242,7 @@ impl<T: ProcInodeOps> crate::fs::inode::InodeOps for ProcIops<T> {
 
     fn permission(
         &self,
-        inode: &Inode,
+        inode: crate::fs::inode::PermInode<'_>,
         cred: &crate::task::Cred,
         mask: u32,
     ) -> Result<(), KernelError> {
@@ -249,8 +253,15 @@ impl<T: ProcInodeOps> crate::fs::inode::InodeOps for ProcIops<T> {
         self.0.readlink(inode)
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<crate::fs::inode::Link, KernelError> {
-        self.0.get_link(inode, rcu)
+    fn get_link(&self, inode: &Inode) -> Result<crate::fs::inode::Link, KernelError> {
+        self.0.get_link(inode)
+    }
+
+    fn get_link_rcu(
+        &self,
+        inode: crate::fs::inode::RcuInode<'_>,
+    ) -> Result<crate::fs::inode::Link, KernelError> {
+        self.0.get_link_rcu(inode)
     }
 
     fn getattr_ok(&self, inode: &Inode) -> Result<(), KernelError> {

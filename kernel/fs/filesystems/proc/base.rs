@@ -868,22 +868,30 @@ impl ProcInodeOps for PidBaseIops {
     }
 
     /// Linux `proc_pid_permission`: `ESRCH` if gone, then `hidepid=`, then DAC.
-    /// Supports RCU (`MAY_NOT_BLOCK`) using cached `opts`.
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    /// Supports RCU (`PermInode::Rcu`) using cached `opts`.
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         let Some(ProcfsInodeData::PidDir { pid, opts, .. }) = inode.data::<ProcfsInodeData>()
         else {
             return Err(KernelError::Io);
         };
-        if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
-            let g = crate::sync::rcu::read_lock();
-            let t = pid.0.task(&g).ok_or(KernelError::NoProcess)?;
-            let o = opts.as_deref().ok_or(KernelError::NoChild)?;
-            o.pid_permission(t)?;
-            drop(g);
-            return crate::fs::dac::generic_permission(cred, inode, mask);
+        match inode {
+            crate::fs::inode::PermInode::Rcu(_) => {
+                let g = crate::sync::rcu::read_lock();
+                let t = pid.0.task(&g).ok_or(KernelError::NoProcess)?;
+                let o = opts.as_deref().ok_or(KernelError::NoChild)?;
+                o.pid_permission(t)?;
+                drop(g);
+            }
+            crate::fs::inode::PermInode::Ref(r) => {
+                let t = pid.task().ok_or(KernelError::NoProcess)?;
+                opts::with(r, |o| o.pid_permission(&t)).unwrap_or(Ok(()))?;
+            }
         }
-        let t = pid.task().ok_or(KernelError::NoProcess)?;
-        opts::with(inode, |o| o.pid_permission(&t)).unwrap_or(Ok(()))?;
         crate::fs::dac::generic_permission(cred, inode, mask)
     }
 }
@@ -927,9 +935,14 @@ fn pid_file_entry(inode: &Inode) -> Result<(&ProcPid, &'static dyn PidFileOps), 
 struct PidFileIops;
 
 impl ProcInodeOps for PidFileIops {
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         if let Some(ProcfsInodeData::PidItem { pid, .. }) = inode.data::<ProcfsInodeData>() {
-            if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
+            if inode.is_rcu() {
                 let g = crate::sync::rcu::read_lock();
                 if let Some(t) = pid.0.task(&g) {
                     let (uid, gid) = task_dump_owner(t, inode.mode());
@@ -1013,10 +1026,7 @@ impl ProcInodeOps for PidLinkIops {
         crate::fs::dentry::d_path_link(&p)
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         let Some(ProcfsInodeData::PidItem { pid, entry }) = inode.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
         };

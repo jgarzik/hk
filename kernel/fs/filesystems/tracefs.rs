@@ -103,15 +103,21 @@ impl InodeOps for TracefsIops {
     }
 
     /// Linux tracefs_permission: the owner brought up to date, then
-    /// generic_permission. In RCU walk (`MAY_NOT_BLOCK`), refuse child
+    /// generic_permission. In RCU walk (`PermInode::Rcu`), refuse child
     /// inodes so the walk drops to ref-walk before touching `Inode.sb`.
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
-        if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
-            if ti(inode).is_some_and(is_child) {
-                return Err(KernelError::NoChild);
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
+        match inode {
+            crate::fs::inode::PermInode::Rcu(rcu) => {
+                if rcu.data::<SimpleFileData>().is_some_and(is_child) {
+                    return Err(KernelError::NoChild);
+                }
             }
-        } else {
-            set_owner(inode);
+            crate::fs::inode::PermInode::Ref(r) => set_owner(r),
         }
         crate::fs::dac::generic_permission(cred, inode, mask)
     }
@@ -359,7 +365,16 @@ mod tests {
         ri.set_uid(1000);
         ri.set_gid(2000);
         let cred = Cred::root();
-        assert!(TRACEFS_IOPS.permission(&fi, &cred, 0).is_ok());
+        // RCU walk refuses child tracefs inodes with ECHILD rather than touching Inode.sb.
+        assert_eq!(
+            TRACEFS_IOPS.permission(crate::fs::inode::PermInode::Rcu(fi.as_rcu()), &cred, 0),
+            Err(KernelError::NoChild)
+        );
+        assert!(
+            TRACEFS_IOPS
+                .permission(crate::fs::inode::PermInode::Ref(&fi), &cred, 0)
+                .is_ok()
+        );
         assert_eq!((fi.uid(), fi.gid()), (1000, 2000));
         let a = TRACEFS_IOPS.getattr(&di);
         assert_eq!((a.uid, a.gid), (1000, 2000));

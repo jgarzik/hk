@@ -693,10 +693,7 @@ impl ProcInodeOps for PdeLinkIops {
         }
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         self.readlink(inode).map(Link::Text)
     }
 }
@@ -711,16 +708,17 @@ impl ProcInodeOps for ProcSelfIops {
         base::self_link(inode)
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return match inode.data::<ProcfsInodeData>() {
-                Some(ProcfsInodeData::SelfLink { opts }) => {
-                    base::self_link_rcu(opts.as_deref()).map(Link::Text)
-                }
-                _ => Err(KernelError::NoChild),
-            };
-        }
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         base::self_link(inode).map(Link::Text)
+    }
+
+    fn get_link_rcu(&self, inode: crate::fs::inode::RcuInode<'_>) -> Result<Link, KernelError> {
+        match inode.data::<ProcfsInodeData>() {
+            Some(ProcfsInodeData::SelfLink { opts }) => {
+                base::self_link_rcu(opts.as_deref()).map(Link::Text)
+            }
+            _ => Err(KernelError::NoChild),
+        }
     }
 }
 

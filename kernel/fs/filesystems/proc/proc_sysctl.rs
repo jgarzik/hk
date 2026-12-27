@@ -108,9 +108,13 @@ impl NetDir {
 
 /// Linux `proc_sys_permission`: a `/proc/sys` file is never executable, then
 /// `sysctl_perm` (no capability override of the mode). Lock-free and RCU-safe.
-fn sysctl_permission(inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+fn sysctl_permission(
+    inode: crate::fs::inode::PermInode<'_>,
+    cred: &Cred,
+    mask: u32,
+) -> Result<(), KernelError> {
     let Some(ProcfsInodeData::Sysctl(s)) = inode.data::<ProcfsInodeData>() else {
-        return Err(if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
+        return Err(if inode.is_rcu() {
             KernelError::NoChild
         } else {
             KernelError::Io
@@ -382,7 +386,12 @@ impl ProcInodeOps for SysctlDirIops {
         )?))
     }
 
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         sysctl_permission(inode, cred, mask)
     }
 }
@@ -437,7 +446,12 @@ pub(super) static SYSCTL_DIR_FOPS: SysctlDirFops = SysctlDirFops;
 pub(super) struct SysctlFileIops;
 
 impl ProcInodeOps for SysctlFileIops {
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         sysctl_permission(inode, cred, mask)
     }
 }

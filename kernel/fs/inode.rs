@@ -286,10 +286,12 @@ pub trait InodeOps: Send + Sync {
     }
 
     /// Access check for `mask` (MAY_* bits) by `cred` (Linux
-    /// ->permission). With MAY_NOT_BLOCK an RCU walk asks, as for
-    /// `DentryOps::d_revalidate`'s LOOKUP_RCU. Default: generic_permission (mode bits plus
-    /// capability overrides); /proc/sys overrides it with sysctl_perm.
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    /// ->permission). In an RCU walk `inode` is [`PermInode::Rcu`] and
+    /// `mask` includes `MAY_NOT_BLOCK`, restricting access to drop-glue-free
+    /// fields (enforced by the type of [`RcuInode`]); return `ECHILD` when
+    /// ref-mode access is required. Default: `generic_permission` (mode bits
+    /// plus capability overrides); `/proc/sys` overrides it with `sysctl_perm`.
+    fn permission(&self, inode: PermInode<'_>, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         super::dac::generic_permission(cred, inode, mask)
     }
 
@@ -369,21 +371,22 @@ pub trait InodeOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// Follow symlink `inode` (Linux ->get_link; never asked of one
-    /// with an `i_link`): its text, or for a magic link the object it
-    /// jumps to (nd_jump_link), which RESOLVE_NO_MAGICLINKS refuses
-    /// (ELOOP) and a scoped walk never takes (EXDEV). With `rcu` an RCU
-    /// walk asks (Linux get_link with a NULL dentry): `inode` is
-    /// borrowed as for `DentryOps::d_revalidate`'s LOOKUP_RCU, nothing may
-    /// sleep, and
-    /// ECHILD sends the walk to ref mode to ask again. Default: ECHILD
-    /// in RCU mode, else the text `readlink` gives; procfs's fd, cwd,
-    /// root, exe and namespace links jump.
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    /// Follow symlink `inode` in ref mode (Linux `->get_link` with a dentry;
+    /// never asked of one with an `i_link`): its text, or for a magic link
+    /// the object it jumps to (`nd_jump_link`), which `RESOLVE_NO_MAGICLINKS`
+    /// refuses (`ELOOP`) and a scoped walk never takes (`EXDEV`). Default:
+    /// the text `readlink` gives; procfs's fd, cwd, root, exe and namespace
+    /// links jump.
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         Ok(Link::Text(self.readlink(inode)?))
+    }
+
+    /// Follow symlink `inode` in RCU walk mode (Linux `->get_link` with a
+    /// NULL dentry): `inode` is an [`RcuInode`] restricted to drop-glue-free
+    /// fields, nothing may sleep, and `ECHILD` sends the walk to ref mode to
+    /// call [`InodeOps::get_link`]. Default: `ECHILD`.
+    fn get_link_rcu(&self, _inode: RcuInode<'_>) -> Result<Link, KernelError> {
+        Err(KernelError::NoChild)
     }
 
     /// Create a symbolic link
@@ -1163,6 +1166,13 @@ pub fn for_each_sb_inode(sb: &SuperBlock, f: &mut dyn FnMut(&InodeRef) -> bool) 
 }
 
 impl Inode {
+    /// View a live `&Inode` as an [`RcuInode`] (restricted to drop-glue-free
+    /// fields, safe for helpers shared with RCU walks).
+    #[inline]
+    pub fn as_rcu(&self) -> RcuInode<'_> {
+        RcuInode(NonNull::from(self), core::marker::PhantomData)
+    }
+
     /// A reference to an inode borrowed with none (under an RCU read
     /// guard: a dentry's `d_inode_rcu`; or under the lock of a list it
     /// is on: `InodeList`), unless its last one went and it is being
@@ -2470,6 +2480,185 @@ const _: () = {
     );
     assert!(!core::mem::needs_drop::<Inode>());
 };
+
+/// RCU-borrowed view of an [`Inode`] restricted to fields that outlive
+/// `destroy_inode` (Linux RCU walk reading `d_inode` / `mapping->host`
+/// without a reference).
+///
+/// `destroy_inode` runs `drop_in_place` on `i_data`, `fsnotify`, `i_flctx`,
+/// `i_wb`, `i_pipe`, and `sb` immediately on eviction, while freeing the
+/// allocation (and dropping `i_link` / `i_private`) only in `i_callback`
+/// after an RCU grace period. Constructing `&Inode` concurrently with
+/// `destroy_inode` would alias those `&mut` drops; `RcuInode` wraps a raw
+/// `NonNull<Inode>` and projects ONLY onto fields verified drop-glue-free
+/// (or `i_link` / `i_private`, dropped exclusively in `i_callback`).
+#[derive(Clone, Copy)]
+pub struct RcuInode<'g>(NonNull<Inode>, core::marker::PhantomData<&'g ()>);
+
+impl<'g> RcuInode<'g> {
+    /// File mode (type + permissions).
+    #[inline]
+    pub fn mode(self) -> InodeMode {
+        // SAFETY: `self.0` points to an `Inode` whose memory stays live for
+        // `'g`; `mode` is `AtomicU16` (no drop glue, untouched by `destroy_inode`).
+        let m = unsafe { &(*self.0.as_ptr()).mode };
+        InodeMode(m.load(Ordering::Acquire))
+    }
+
+    /// Owner user ID.
+    #[inline]
+    pub fn uid(self) -> Uid {
+        // SAFETY: `self.0` stays allocated for `'g`; `uid` is `AtomicU32`.
+        let u = unsafe { &(*self.0.as_ptr()).uid };
+        u.load(Ordering::Acquire)
+    }
+
+    /// Owner group ID.
+    #[inline]
+    pub fn gid(self) -> Gid {
+        // SAFETY: `self.0` stays allocated for `'g`; `gid` is `AtomicU32`.
+        let g = unsafe { &(*self.0.as_ptr()).gid };
+        g.load(Ordering::Acquire)
+    }
+
+    /// Update owner user ID (lock-free atomic store; e.g. procfs dumpable refresh).
+    #[inline]
+    pub fn set_uid(self, uid: Uid) {
+        // SAFETY: `self.0` stays allocated for `'g`; `uid` is `AtomicU32`.
+        let u = unsafe { &(*self.0.as_ptr()).uid };
+        u.store(uid, Ordering::Release);
+    }
+
+    /// Update owner group ID (lock-free atomic store; e.g. procfs dumpable refresh).
+    #[inline]
+    pub fn set_gid(self, gid: Gid) {
+        // SAFETY: `self.0` stays allocated for `'g`; `gid` is `AtomicU32`.
+        let g = unsafe { &(*self.0.as_ptr()).gid };
+        g.store(gid, Ordering::Release);
+    }
+
+    /// Inode operations (`i_op`). Panics if poisoned (`I_POISON`).
+    #[inline]
+    pub fn i_op(self) -> &'static dyn InodeOps {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_state` (`AtomicU32`)
+        // and `i_op` (`&'static dyn InodeOps`, fixed from init) have no drop
+        // glue and are untouched by `destroy_inode`.
+        unsafe {
+            let state = &(*self.0.as_ptr()).i_state;
+            if state.load(Ordering::Relaxed) & istate::I_POISON != 0 {
+                poisoned();
+            }
+            (*self.0.as_ptr()).i_op
+        }
+    }
+
+    /// Borrow filesystem-specific private data as `&T`, if present and of type `T`.
+    ///
+    /// Lock-free and safe under RCU: `i_private` is initialized once before
+    /// publish and dropped only in `i_callback` after the RCU grace period.
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(self) -> Option<&'g T> {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_private` is never
+        // dropped by `destroy_inode` — only by `i_callback` after the grace
+        // period that `'g` holds off.
+        let slot = unsafe { &(*self.0.as_ptr()).i_private };
+        slot.get()?.downcast_ref::<T>()
+    }
+}
+
+/// Compile-time check that every non-`i_callback` field projected by
+/// [`RcuInode`] has no drop glue (never touched by `destroy_inode`).
+const _: () = {
+    const fn no_drop<T>(_: *const T) -> bool {
+        !core::mem::needs_drop::<T>()
+    }
+    macro_rules! check_rcu_fields {
+        ($($f:ident),* $(,)?) => {
+            let u = core::mem::MaybeUninit::<Inode>::uninit();
+            let p = u.as_ptr();
+            $(
+                // SAFETY: field place of `u`, never read.
+                let f = unsafe { &raw const (*p).$f };
+                assert!(no_drop(f), concat!("RcuInode field Inode.", stringify!($f), " has drop glue"));
+            )*
+        };
+    }
+    check_rcu_fields!(
+        i_count, i_state, ino, mode, uid, gid, i_version, i_flags, rdev, atime, mtime, ctime, i_op,
+        i_lock,
+    );
+};
+
+/// Inode argument to [`InodeOps::permission`] and [`super::dac::generic_permission`]:
+/// a full live `&Inode` in ref-walk mode, or a drop-glue-free [`RcuInode`] under
+/// an RCU path walk (`MAY_NOT_BLOCK`).
+#[derive(Clone, Copy)]
+pub enum PermInode<'a> {
+    Ref(&'a Inode),
+    Rcu(RcuInode<'a>),
+}
+
+impl<'a> PermInode<'a> {
+    /// True when this permission check runs in RCU walk mode (`MAY_NOT_BLOCK`).
+    #[inline]
+    pub fn is_rcu(self) -> bool {
+        matches!(self, Self::Rcu(_))
+    }
+
+    /// File mode (type + permissions).
+    #[inline]
+    pub fn mode(self) -> InodeMode {
+        match self {
+            Self::Ref(i) => i.mode(),
+            Self::Rcu(i) => i.mode(),
+        }
+    }
+
+    /// Owner user ID.
+    #[inline]
+    pub fn uid(self) -> Uid {
+        match self {
+            Self::Ref(i) => i.uid(),
+            Self::Rcu(i) => i.uid(),
+        }
+    }
+
+    /// Owner group ID.
+    #[inline]
+    pub fn gid(self) -> Gid {
+        match self {
+            Self::Ref(i) => i.gid(),
+            Self::Rcu(i) => i.gid(),
+        }
+    }
+
+    /// Update owner user ID (atomic store).
+    #[inline]
+    pub fn set_uid(self, uid: Uid) {
+        match self {
+            Self::Ref(i) => i.set_uid(uid),
+            Self::Rcu(i) => i.set_uid(uid),
+        }
+    }
+
+    /// Update owner group ID (atomic store).
+    #[inline]
+    pub fn set_gid(self, gid: Gid) {
+        match self {
+            Self::Ref(i) => i.set_gid(gid),
+            Self::Rcu(i) => i.set_gid(gid),
+        }
+    }
+
+    /// Borrow filesystem-specific private data as `&T`.
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(self) -> Option<&'a T> {
+        match self {
+            Self::Ref(i) => i.data::<T>(),
+            Self::Rcu(i) => i.data::<T>(),
+        }
+    }
+}
 
 /// The inode's memory, a grace period after its teardown (Linux
 /// i_callback -> ->free_inode): a symlink's `i_link` and filesystem

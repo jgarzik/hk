@@ -114,13 +114,22 @@ impl InodeOps for AutofsInodeOps {
         )?))
     }
 
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
-        if mask & MAY_WRITE != 0
-            && let Some(sb) = inode.superblock()
-            && let Some(sbi) = sb_info(sb)
-            && !sbi.is_oz_mode()
-        {
-            return Err(KernelError::PermissionDenied);
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
+        if mask & MAY_WRITE != 0 {
+            let crate::fs::inode::PermInode::Ref(inode) = inode else {
+                return Err(KernelError::NoChild);
+            };
+            if let Some(sb) = inode.superblock()
+                && let Some(sbi) = sb_info(sb)
+                && !sbi.is_oz_mode()
+            {
+                return Err(KernelError::PermissionDenied);
+            }
         }
         generic_permission(cred, inode, mask)
     }

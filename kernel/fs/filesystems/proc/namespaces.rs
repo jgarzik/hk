@@ -165,10 +165,7 @@ impl ProcInodeOps for PidNsLinkIops {
         Ok(alloc::format!("{}:[{}]", ns.name(), ns.inum()).into_bytes())
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         let Some(ProcfsInodeData::PidNs { pid, ns_type }) = inode.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
         };

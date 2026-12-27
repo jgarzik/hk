@@ -12,7 +12,7 @@
 
 use super::KernelError;
 use super::file::flags::{O_ACCMODE, O_APPEND, O_TRUNC};
-use super::inode::{Gid, Inode, InodeMode, Uid};
+use super::inode::{Gid, Inode, InodeMode, PermInode, RcuInode, Uid};
 use super::superblock::WriteAccess;
 use crate::task::{
     CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_EMPTY_SET, CAP_FOWNER, CAP_FSETID,
@@ -94,7 +94,7 @@ fn mode_ok(c: &Cred, uid: Uid, gid: Gid, perm: u16, mask: u32) -> bool {
 /// CAP_DAC_OVERRIDE grants everything except exec of a file with no
 /// x bit at all. Reads only the mode, owner and group (atomics), so
 /// it answers MAY_NOT_BLOCK too (Linux: rcu-walk aware).
-pub fn generic_permission(c: &Cred, inode: &Inode, mask: u32) -> Result<(), KernelError> {
+pub fn generic_permission(c: &Cred, inode: PermInode<'_>, mask: u32) -> Result<(), KernelError> {
     let mode = inode.mode();
     permission_ids(
         c,
@@ -165,11 +165,20 @@ fn sb_permission(inode: &Inode, mask: u32) -> Result<(), KernelError> {
 }
 
 /// inode_permission with explicit credentials: sb_permission, then the
-/// inode's InodeOps::permission (generic_permission unless overridden);
-/// with MAY_NOT_BLOCK, `inode` may be one an RCU walk borrowed
+/// inode's InodeOps::permission (generic_permission unless overridden)
 pub fn permission_as(c: &Cred, inode: &Inode, mask: u32) -> Result<(), KernelError> {
     sb_permission(inode, mask)?;
-    inode.i_op().permission(inode, c, mask)
+    inode.i_op().permission(PermInode::Ref(inode), c, mask)
+}
+
+/// RCU-walk inode_permission with explicit credentials (`MAY_NOT_BLOCK`):
+/// takes an [`RcuInode`] and never touches `Inode.sb` (only non-write checks
+/// such as `MAY_EXEC` run in RCU walk).
+pub fn permission_rcu(c: &Cred, inode: RcuInode<'_>, mask: u32) -> Result<(), KernelError> {
+    debug_assert_eq!(mask & MAY_WRITE, 0, "permission_rcu: MAY_WRITE in RCU walk");
+    inode
+        .i_op()
+        .permission(PermInode::Rcu(inode), c, mask | MAY_NOT_BLOCK)
 }
 
 /// inode_permission for the current task
@@ -616,7 +625,7 @@ const S_IWGRP: u16 = 0o020;
 /// fs.protected_symlinks, a link in a sticky world-writable directory
 /// is followed only by its owner or when the directory's owner owns it
 /// (EACCES)
-pub fn may_follow_link(c: &Cred, dir: &Inode, link: &Inode) -> Result<(), KernelError> {
+pub fn may_follow_link(c: &Cred, dir: RcuInode<'_>, link: RcuInode<'_>) -> Result<(), KernelError> {
     if knob(&PROTECTED_SYMLINKS) == 0 || link.uid() == c.fsuid.raw() {
         return Ok(());
     }

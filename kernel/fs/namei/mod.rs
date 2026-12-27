@@ -449,7 +449,7 @@ fn link_body(inode: &Inode) -> Result<Body, KernelError> {
     if inode.i_link().is_some() {
         return Ok(Body::Kept);
     }
-    Ok(match inode.i_op().get_link(inode, false)? {
+    Ok(match inode.i_op().get_link(inode)? {
         Link::Text(t) => Body::Made(t),
         Link::Jump(p) => Body::Jump(p),
     })
@@ -1142,7 +1142,7 @@ impl<'a> Nd<'a> {
     ) -> Result<(), KernelError> {
         let inode = link.get_inode().ok_or(KernelError::NotFound)?;
         if last && let Some(d) = dir.dentry.get_inode() {
-            super::dac::may_follow_link(&self.cred(), &d, &inode)?;
+            super::dac::may_follow_link(&self.cred(), d.as_rcu(), inode.as_rcu())?;
         }
         if f.no_symlinks || link.mnt.flags() & super::mount::MNT_NOSYMFOLLOW != 0 {
             return Err(KernelError::TooManySymlinks);

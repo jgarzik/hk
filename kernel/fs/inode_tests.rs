@@ -600,3 +600,51 @@ fn unified_lookup_positive_negative_and_flags() {
             .is_err()
     );
 }
+
+#[test]
+fn rcu_inode_and_perm_inode() {
+    let i = Inode::alloc(Inode::new(
+        77,
+        InodeMode::regular(0o640),
+        1000,
+        2000,
+        0,
+        Timespec::from_secs(10),
+        None,
+        &NULL_INODE_OPS,
+    ))
+    .unwrap();
+    i.set_data(0xDEAD_BEEFu32).unwrap();
+
+    let rcu = i.as_rcu();
+    assert_eq!(rcu.mode().raw(), InodeMode::regular(0o640).raw());
+    assert_eq!((rcu.uid(), rcu.gid()), (1000, 2000));
+    assert_eq!(rcu.data::<u32>(), Some(&0xDEAD_BEEF));
+
+    rcu.set_uid(1001);
+    rcu.set_gid(2002);
+    assert_eq!((i.uid(), i.gid()), (1001, 2002));
+
+    let perm_ref = PermInode::Ref(&i);
+    let perm_rcu = PermInode::Rcu(rcu);
+    assert!(!perm_ref.is_rcu());
+    assert!(perm_rcu.is_rcu());
+    assert_eq!(perm_rcu.uid(), 1001);
+    assert_eq!(perm_rcu.gid(), 2002);
+    assert_eq!(perm_rcu.data::<u32>(), Some(&0xDEAD_BEEF));
+
+    // Default `get_link_rcu` refuses with ECHILD.
+    assert_eq!(
+        rcu.i_op().get_link_rcu(rcu).err(),
+        Some(KernelError::NoChild)
+    );
+
+    // `permission_rcu` delegates through `InodeOps::permission` with `PermInode::Rcu`.
+    let owner = crate::task::Cred::new(crate::task::Uid::new(1001), crate::task::Gid::new(2002));
+    assert!(crate::fs::dac::permission_rcu(&owner, rcu, crate::fs::dac::MAY_READ).is_ok());
+    let other = crate::task::Cred::new(crate::task::Uid::new(9999), crate::task::Gid::new(9999));
+    assert_eq!(
+        crate::fs::dac::permission_rcu(&other, rcu, crate::fs::dac::MAY_READ),
+        Err(KernelError::PermissionDenied)
+    );
+}

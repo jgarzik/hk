@@ -59,7 +59,12 @@ impl InodeOps for NullfsInodeOps {
     }
 
     /// S_IMMUTABLE: no write access (Linux inode_permission: EPERM)
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         if mask & MAY_WRITE != 0 {
             return Err(KernelError::NotPermitted);
         }

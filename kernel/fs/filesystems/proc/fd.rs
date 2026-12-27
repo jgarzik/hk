@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{FileType, Found, Inode, InodeMode, Link, current_time};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, Link, PermInode, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::SeqFile;
 use crate::ns::PidNamespace;
@@ -26,7 +26,7 @@ use super::{
 /// Linux `proc_fd_permission`: generic DAC check, else a thread of the same
 /// thread group may still search `fd/` even when non-dumpable (owned by root).
 fn proc_fd_permission(
-    inode: &Inode,
+    inode: PermInode<'_>,
     cred: &Cred,
     mask: u32,
     same: bool,
@@ -48,12 +48,12 @@ fn fd_of(name: &[u8]) -> Result<i32, KernelError> {
 pub(super) struct PidFdDirIops;
 
 impl ProcInodeOps for PidFdDirIops {
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(&self, inode: PermInode<'_>, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         let p = inode
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
-        let same = if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
+        let same = if inode.is_rcu() {
             let g = crate::sync::rcu::read_lock();
             p.0.task(&g)
                 .is_some_and(crate::task::ptrace::same_thread_group)
@@ -124,10 +124,7 @@ impl ProcInodeOps for PidFdLinkIops {
         fd_link(pid, *fd)
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         let Some(ProcfsInodeData::PidFd { pid, fd }) = inode.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
         };
@@ -140,13 +137,13 @@ static PID_FD_LINK_IOPS: ProcIops<PidFdLinkIops> = ProcIops(PidFdLinkIops);
 // `/proc/<pid>/fdinfo` and `/proc/<pid>/fdinfo/<n>`
 
 /// Linux `proc_fdinfo_permission`: `ESRCH` if gone, `EACCES` without
-/// ptrace-read access, then generic DAC. Supports RCU (`MAY_NOT_BLOCK`).
-fn proc_fdinfo_permission(inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+/// ptrace-read access, then generic DAC. Supports RCU (`PermInode::Rcu`).
+fn proc_fdinfo_permission(inode: PermInode<'_>, cred: &Cred, mask: u32) -> Result<(), KernelError> {
     let p = inode
         .data::<ProcfsInodeData>()
         .and_then(ProcfsInodeData::pid_ref)
         .ok_or(KernelError::Io)?;
-    if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
+    if inode.is_rcu() {
         let g = crate::sync::rcu::read_lock();
         let t = p.0.task(&g).ok_or(KernelError::NoProcess)?;
         if !crate::task::ptrace::may_access_task(t, true) {
@@ -165,7 +162,7 @@ fn proc_fdinfo_permission(inode: &Inode, cred: &Cred, mask: u32) -> Result<(), K
 pub(super) struct PidFdinfoDirIops;
 
 impl ProcInodeOps for PidFdinfoDirIops {
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(&self, inode: PermInode<'_>, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         proc_fdinfo_permission(inode, cred, mask)
     }
 
@@ -227,7 +224,7 @@ pub(super) static PID_FDINFO_DIR_FOPS: PidFdinfoDirFops = PidFdinfoDirFops;
 struct PidFdinfoFileIops;
 
 impl ProcInodeOps for PidFdinfoFileIops {
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(&self, inode: PermInode<'_>, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         proc_fdinfo_permission(inode, cred, mask)
     }
 }
