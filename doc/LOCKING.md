@@ -5485,6 +5485,9 @@ leaf, any context including hardirq; no allocation under it; oldest
 records overwritten). When `tp_printk` (`TP_PRINTK`) is enabled,
 `trace::emit` also forwards the formatted line to `printk` using a
 per-CPU recursion guard (`IN_TP_PRINTK`) and drop counter (`DROPPED`).
+`BOOT_EVENTS` (isolated `Spinlock` leaf, never nested with `EVENT_MUTEX`)
+collects `trace_event=` specs during `cmdline::parse_cmdline` and is
+snapshotted before taking `EVENT_MUTEX`.
 `EVENT_MUTEX` (sleeping `sync::Mutex`, Linux `event_mutex`, thread only)
 serializes system registration/unregistration and event enabling:
 `events/.../enable` writes run without `i_rwsem` (virtual FS) and take

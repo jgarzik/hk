@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **boot: boot parameters are handled several ways** (C4).
-  `parse_cmdline` (`cmdline.rs`) is an if-chain of setters;
-  `KERNEL_PARAMS` is a second list filtering what init receives;
-  `trace.rs` and the module loader rescan `cmdline::saved`. The list
-  lacks tp_printk, which init gets as an argument. One static table of
-  name and handler (Linux __setup) for `parse_cmdline` and `init_args`.
 - **io: pipe has separate `FileOps` per end and for FIFOs** (C4).
   `PipeReadFileOps`, `PipeWriteFileOps` and `FifoFileOps` (`io/pipe.rs`)
   each carry llseek, ioctl, poll, release, fasync, read and write, and

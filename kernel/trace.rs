@@ -130,6 +130,76 @@ crate::percpu! {
 /// Mirror trace events to printk (Linux `tp_printk` boot parameter)
 static TP_PRINTK: AtomicBool = AtomicBool::new(false);
 
+/// Comma-separated `trace_event=` specifications collected during
+/// `cmdline::parse_cmdline` (Linux `bootup_event_buf`). Fixed inline buffer
+/// under a spin leaf so early boot does no heap allocation and never nests
+/// with `EVENT_MUTEX`.
+#[derive(Clone, Copy)]
+struct BootEventBuf {
+    buf: [u8; 256],
+    len: usize,
+}
+
+impl BootEventBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; 256],
+            len: 0,
+        }
+    }
+
+    fn push_list(&mut self, list: &str) {
+        for spec in list.split(',').filter(|s| !s.is_empty()) {
+            let need = spec.len() + usize::from(self.len > 0);
+            if self.len + need > self.buf.len() {
+                break;
+            }
+            if self.len > 0 {
+                self.buf[self.len] = b',';
+                self.len += 1;
+            }
+            self.buf[self.len..self.len + spec.len()].copy_from_slice(spec.as_bytes());
+            self.len += spec.len();
+        }
+    }
+
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+static BOOT_EVENTS: crate::sync::Spinlock<BootEventBuf> =
+    crate::sync::Spinlock::new(BootEventBuf::new());
+
+/// Interpret a `tp_printk` boot parameter value (Linux `set_tracepoint_printk`:
+/// bare `tp_printk` or any value other than `0` / `off` enables it).
+fn parse_tp_printk_val(val: Option<&str>) -> bool {
+    val.is_none_or(|v| v != "0" && v != "off")
+}
+
+/// Boot parameter handler for `tp_printk[=<val>]`.
+pub fn setup_tp_printk(val: Option<&str>) {
+    TP_PRINTK.store(parse_tp_printk_val(val), Ordering::Relaxed);
+}
+
+/// Boot parameter handler for `trace_event=<system>[:<event>][,...]`.
+pub fn setup_trace_event(val: Option<&str>) {
+    if let Some(list) = val
+        && !list.is_empty()
+    {
+        BOOT_EVENTS.lock().push_list(list);
+    }
+}
+
+/// Snapshot the boot-time `trace_event=` buffer without holding any other lock.
+fn snapshot_boot_events() -> BootEventBuf {
+    *BOOT_EVENTS.lock()
+}
+
 /// Events dropped for lack of a ring
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -335,32 +405,6 @@ fn set_clr(systems: &[&TraceSystem], spec: &str, on: bool) -> Result<(), KernelE
     }
 }
 
-/// Whether `cmdline` enables `tp_printk` (Linux `set_tracepoint_printk`:
-/// `tp_printk` or `tp_printk=<val>` other than `=0` / `=off`; ignores
-/// `tp_printk_stop_on_boot`)
-fn parse_tp_printk(cmdline: &str) -> bool {
-    let mut on = false;
-    for w in cmdline.split_whitespace() {
-        if w == "tp_printk" {
-            on = true;
-        } else if let Some(val) = w.strip_prefix("tp_printk=") {
-            on = val != "0" && val != "off";
-        }
-    }
-    on
-}
-
-/// The `trace_event=` boot parameters' events, comma separated, every
-/// occurrence (Linux setup_trace_event appends them to
-/// bootup_event_buf)
-fn boot_events() -> impl Iterator<Item = &'static str> {
-    crate::cmdline::saved()
-        .split_whitespace()
-        .filter_map(|w| w.strip_prefix("trace_event="))
-        .flat_map(|l| l.split(','))
-        .filter(|e| !e.is_empty())
-}
-
 /// Register a built-in static trace system (thread context, after `init`): its
 /// tracefs directories, then the boot parameter's events among them
 /// (Linux trace_module_add_events, early_enable_events)
@@ -370,6 +414,9 @@ pub fn register_system(sys: &'static StaticTraceSystem) {
 }
 
 fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
+    // Snapshot boot-time `trace_event=` specs before locking `EVENT_MUTEX`
+    // so `BOOT_EVENTS` stays an isolated spin leaf.
+    let boot_events = snapshot_boot_events();
     let mut systems = EVENT_MUTEX.lock();
     systems
         .try_reserve(1)
@@ -396,7 +443,7 @@ fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
     };
     let sys_ref = sys.clone();
     systems.push(RegisteredSystem { sys, dir });
-    for spec in boot_events() {
+    for spec in boot_events.as_str().split(',').filter(|s| !s.is_empty()) {
         let _ = set_clr(&[&*sys_ref], spec, true);
     }
     Ok(())
@@ -741,8 +788,7 @@ fn reset() {
 /// (the events directory); the rings now if `trace_event=` asks for
 /// events (Linux setup_trace_event expands the ring buffer)
 pub fn init() {
-    TP_PRINTK.store(parse_tp_printk(crate::cmdline::saved()), Ordering::Relaxed);
-    if boot_events().next().is_some() {
+    if !BOOT_EVENTS.lock().is_empty() {
         let _g = EVENT_MUTEX.lock();
         let _ = update_buffers();
     }
@@ -945,14 +991,18 @@ mod tests {
     }
 
     #[test]
-    fn tp_printk_cmdline() {
-        assert!(!parse_tp_printk("console=ttyS0"));
-        assert!(parse_tp_printk("trace_event=compat tp_printk"));
-        assert!(parse_tp_printk("tp_printk=1"));
-        assert!(!parse_tp_printk("tp_printk=0"));
-        assert!(!parse_tp_printk("tp_printk=off"));
-        assert!(!parse_tp_printk("tp_printk_stop_on_boot"));
-        assert!(!parse_tp_printk("tp_printk tp_printk=off"));
-        assert!(parse_tp_printk("tp_printk=0 tp_printk"));
+    fn tp_printk_and_boot_events() {
+        assert!(parse_tp_printk_val(None));
+        assert!(parse_tp_printk_val(Some("1")));
+        assert!(parse_tp_printk_val(Some("on")));
+        assert!(!parse_tp_printk_val(Some("0")));
+        assert!(!parse_tp_printk_val(Some("off")));
+
+        let mut buf = BootEventBuf::new();
+        assert!(buf.is_empty());
+        buf.push_list("compat,sched:sched_switch,,");
+        buf.push_list("net");
+        assert!(!buf.is_empty());
+        assert_eq!(buf.as_str(), "compat,sched:sched_switch,net");
     }
 }
