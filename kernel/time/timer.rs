@@ -38,7 +38,7 @@ use alloc::sync::Arc;
 use core::marker::PhantomPinned;
 use core::mem::ManuallyDrop;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, LockedCell};
@@ -78,8 +78,8 @@ pub struct TimerList {
     /// Owned by its base's wheel lock (`Wheel::pos`)
     pos: LockedCell<WheelPos>,
     func: TimerFn,
-    /// The callback's data (an owner pointer)
-    data: AtomicUsize,
+    /// The callback's typed owner pointer (preserving pointer provenance)
+    owner: AtomicPtr<()>,
     flags: u8,
     /// The base it is armed on (set at its first arm, kept)
     base: AtomicPtr<TimerBase>,
@@ -102,7 +102,7 @@ impl TimerList {
                 slot: 0,
             }),
             func,
-            data: AtomicUsize::new(0),
+            owner: AtomicPtr::new(core::ptr::null_mut()),
             flags,
             base: AtomicPtr::new(core::ptr::null_mut()),
             pending: AtomicBool::new(false),
@@ -110,14 +110,17 @@ impl TimerList {
         }
     }
 
-    /// The callback's data
-    pub fn data(&self) -> usize {
-        self.data.load(Ordering::Acquire)
+    /// The callback's typed owner pointer (null if unset)
+    #[inline]
+    pub fn owner<T>(&self) -> *const T {
+        self.owner.load(Ordering::Acquire).cast::<T>().cast_const()
     }
 
-    /// Set the callback's data (before arming)
-    pub fn set_data(&self, d: usize) {
-        self.data.store(d, Ordering::Release);
+    /// Set the callback's typed owner pointer (before arming)
+    #[inline]
+    pub fn set_owner<T>(&self, owner: *const T) {
+        self.owner
+            .store(owner.cast::<()>().cast_mut(), Ordering::Release);
     }
 
     /// Armed and not yet expired (Linux timer_pending)
@@ -646,7 +649,7 @@ impl<T: Send + Sync> ArcTimer<T> {
             me >= base && me + size_of::<Self>() <= base + size_of::<T>(),
             "ArcTimer: not a field of its owner"
         );
-        self.timer.set_data(Arc::as_ptr(owner).addr());
+        self.timer.set_owner(Arc::as_ptr(owner));
         // SAFETY: a field of `*owner`, which an `Arc` never moves; it is
         // moved or reused only through `&mut T` (`Arc::get_mut`), which
         // the reference a pending arm or a running callback holds rules
@@ -671,11 +674,9 @@ impl<T: Send + Sync> ArcTimer<T> {
         if !self.timer.del_timer() {
             return false;
         }
-        // SAFETY: it was pending, so its data is the reference the arm
-        // took (type invariant), given back once here
-        drop(unsafe {
-            Arc::from_raw(crate::util::addr::word::<T>(self.timer.data() as u64).cast_const())
-        });
+        // SAFETY: it was pending, so its owner pointer is the reference the
+        // arm took (type invariant), given back once here
+        drop(unsafe { Arc::from_raw(self.timer.owner::<T>()) });
         true
     }
 
@@ -686,9 +687,7 @@ impl<T: Send + Sync> ArcTimer<T> {
         for _ in 0..count {
             // SAFETY: each detached pending arming held one Arc reference
             // taken via `Arc::into_raw` when armed.
-            drop(unsafe {
-                Arc::from_raw(crate::util::addr::word::<T>(self.timer.data() as u64).cast_const())
-            });
+            drop(unsafe { Arc::from_raw(self.timer.owner::<T>()) });
         }
         count != 0
     }
@@ -717,10 +716,9 @@ fn arc_timer_fire<T: Send + Sync>(t: &TimerList) {
     // SAFETY: the base calls this only for an `ArcTimer<T>`'s timer
     // (its `new`), the first field of a `repr(C)` struct
     let at = unsafe { &*core::ptr::from_ref(t).cast::<ArcTimer<T>>() };
-    // SAFETY: it was pending until the base detached it, so its data is
-    // the reference its arm took (type invariant), handed over here
-    let owner =
-        unsafe { Arc::from_raw(crate::util::addr::word::<T>(t.data() as u64).cast_const()) };
+    // SAFETY: it was pending until the base detached it, so its owner pointer
+    // is the reference its arm took (type invariant), handed over here
+    let owner = unsafe { Arc::from_raw(t.owner::<T>()) };
     // INVARIANT: `at` and `t` are not touched once `owner` is handed
     // over: the callback may drop the last reference
     let func = at.func;
@@ -809,8 +807,7 @@ impl Alarm {
             return;
         }
         *s = at_ns;
-        self.timer
-            .set_data(core::ptr::from_ref::<Alarm>(self) as usize);
+        self.timer.set_owner(core::ptr::from_ref::<Alarm>(self));
         let _ = Pin::static_ref(&self.timer).mod_timer_ns(at_ns);
     }
 
@@ -823,7 +820,7 @@ impl Alarm {
 /// An `Alarm`'s timer expired: its callback (the alarm is static)
 fn alarm_fire(t: &TimerList) {
     // SAFETY: set by `arm` to the static alarm owning `t`
-    let a = unsafe { &*(crate::util::addr::word::<Alarm>(t.data() as u64).cast_const()) };
+    let a = unsafe { &*t.owner::<Alarm>() };
     (a.cb)(0);
 }
 
@@ -881,5 +878,16 @@ mod tests {
         assert!(!Runner::Tick(1).is_caller(None, 0));
         assert!(Runner::Task(9).is_caller(Some(3), 9));
         assert!(!Runner::Task(9).is_caller(Some(3), 0));
+    }
+
+    #[test]
+    fn owner_pointer_roundtrip() {
+        let t = TimerList::new(noop, 0);
+        assert!(t.owner::<u64>().is_null());
+        let val = 0xdead_beef_u64;
+        t.set_owner(&raw const val);
+        assert_eq!(t.owner::<u64>(), &raw const val);
+        // SAFETY: `val` is live on this stack frame.
+        assert_eq!(unsafe { *t.owner::<u64>() }, 0xdead_beef_u64);
     }
 }

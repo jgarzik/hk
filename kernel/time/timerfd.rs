@@ -136,7 +136,7 @@ impl Timerfd {
             clist: Link::new(),
             rcu: RcuHead::new(),
         })?;
-        timerfd.timer.set_data(Arc::as_ptr(&timerfd) as usize);
+        timerfd.timer.set_owner(Arc::as_ptr(&timerfd));
         Ok(timerfd)
     }
 
@@ -399,8 +399,8 @@ pub fn clock_was_set() {
 
 /// The timer of a timerfd expired (timer interrupt)
 fn timerfd_fire(t: &HrTimer) {
-    // SAFETY: `data` is the timerfd owning `t` (see `Timerfd::timer`)
-    unsafe { &*(crate::util::addr::word::<Timerfd>(t.data() as u64).cast_const()) }.on_expire();
+    // SAFETY: `owner` is the timerfd owning `t` (see `Timerfd::timer`)
+    unsafe { &*t.owner::<Timerfd>() }.on_expire();
 }
 
 /// File operations for timerfd

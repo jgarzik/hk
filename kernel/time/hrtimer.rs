@@ -35,7 +35,7 @@
 
 use core::marker::PhantomPinned;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
 use crate::arch::{CurrentArch, PerCpuOps};
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard, LockedCell};
@@ -96,7 +96,8 @@ pub struct HrTimer {
     /// Owned by its base's lock (`HrQueues::node`)
     node: LockedCell<HrNode>,
     func: HrFn,
-    data: AtomicUsize,
+    /// The callback's typed owner pointer (preserving pointer provenance)
+    owner: AtomicPtr<()>,
     flags: u8,
     /// The base it is started on (set at its first start, kept)
     base: AtomicPtr<HrBase>,
@@ -117,7 +118,7 @@ impl HrTimer {
                 clock: HrClock::Monotonic,
             }),
             func,
-            data: AtomicUsize::new(0),
+            owner: AtomicPtr::new(core::ptr::null_mut()),
             flags,
             base: AtomicPtr::new(core::ptr::null_mut()),
             pending: AtomicBool::new(false),
@@ -125,14 +126,17 @@ impl HrTimer {
         }
     }
 
-    /// The callback's data
-    pub fn data(&self) -> usize {
-        self.data.load(Ordering::Acquire)
+    /// The callback's typed owner pointer (null if unset)
+    #[inline]
+    pub fn owner<T>(&self) -> *const T {
+        self.owner.load(Ordering::Acquire).cast::<T>().cast_const()
     }
 
-    /// Set the callback's data (before starting)
-    pub fn set_data(&self, d: usize) {
-        self.data.store(d, Ordering::Release);
+    /// Set the callback's typed owner pointer (before starting)
+    #[inline]
+    pub fn set_owner<T>(&self, owner: *const T) {
+        self.owner
+            .store(owner.cast::<()>().cast_mut(), Ordering::Release);
     }
 
     /// Queued and not yet expired (Linux hrtimer_active, roughly)
@@ -637,7 +641,7 @@ pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
         return true;
     }
     let t = core::pin::pin!(HrTimer::new(wakeup_fire, HRTIMER_HARD));
-    t.set_data(&raw const *crate::task::current::current() as usize);
+    t.set_owner(&raw const *crate::task::current::current());
     t.as_ref().start(d, clock);
     crate::task::sched::schedule();
     t.cancel_sync();
@@ -647,8 +651,7 @@ pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
 /// A sleep's deadline passed: wake its task
 fn wakeup_fire(t: &HrTimer) {
     // SAFETY: the sleeper, which cancels the timer before it returns
-    let task =
-        unsafe { &*(crate::util::addr::word::<crate::task::Task>(t.data() as u64).cast_const()) };
+    let task = unsafe { &*t.owner::<crate::task::Task>() };
     crate::task::sched::try_to_wake_up(task, crate::task::sched::WakeMode::Any);
 }
 
@@ -660,4 +663,22 @@ fn wakeup_fire(t: &HrTimer) {
 fn base_ref(p: *mut HrBase) -> Option<&'static HrBase> {
     // SAFETY: null or a static base (above)
     unsafe { p.as_ref() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop(_: &HrTimer) {}
+
+    #[test]
+    fn owner_pointer_roundtrip() {
+        let t = HrTimer::new(noop, 0);
+        assert!(t.owner::<u64>().is_null());
+        let val = 0xcafe_babe_u64;
+        t.set_owner(&raw const val);
+        assert_eq!(t.owner::<u64>(), &raw const val);
+        // SAFETY: `val` is live on this stack frame.
+        assert_eq!(unsafe { *t.owner::<u64>() }, 0xcafe_babe_u64);
+    }
 }

@@ -36,9 +36,10 @@ use crate::util::cpumask::{CpuMask, CpuSet};
 struct Csd {
     /// Next queued call (the queue is a singly linked list)
     next: AtomicPtr<Csd>,
-    /// `fn(usize)` to run
+    /// `fn(*const ())` to run
     func: AtomicUsize,
-    info: AtomicUsize,
+    /// Opaque argument pointer preserving provenance
+    info: AtomicPtr<()>,
     /// Queued or running (Linux CSD_FLAG_LOCK): set by the sender,
     /// cleared by the target once `func` returned
     locked: AtomicBool,
@@ -49,7 +50,7 @@ impl Csd {
         Self {
             next: AtomicPtr::new(core::ptr::null_mut()),
             func: AtomicUsize::new(0),
-            info: AtomicUsize::new(0),
+            info: AtomicPtr::new(core::ptr::null_mut()),
             locked: AtomicBool::new(false),
         }
     }
@@ -132,7 +133,7 @@ pub fn active_cpus() -> CpuSet {
 /// Run `func(info)` on each active CPU of `mask` other than this one
 /// (Linux smp_call_function_many); with `wait`, return once all of them
 /// finished it. Thread context only; interrupts may be off.
-fn smp_call_function_many_raw(mask: &CpuSet, func: fn(usize), info: usize, wait: bool) {
+fn smp_call_function_many_raw(mask: &CpuSet, func: fn(*const ()), info: *const (), wait: bool) {
     check_context();
     let me = this_id();
     let mut targets = mask.and(&ACTIVE.snapshot());
@@ -147,7 +148,7 @@ fn smp_call_function_many_raw(mask: &CpuSet, func: fn(usize), info: usize, wait:
         // The slot's last (async) call must be done before reuse
         csd_wait(csd, me, cpu);
         csd.func.store(func as usize, Ordering::Relaxed);
-        csd.info.store(info, Ordering::Relaxed);
+        csd.info.store(info.cast_mut(), Ordering::Relaxed);
         csd.locked.store(true, Ordering::Relaxed);
         if enqueue(QUEUE.get(cpu), csd) {
             crate::arch::ipi::send_call_function(cpu);
@@ -161,7 +162,7 @@ fn smp_call_function_many_raw(mask: &CpuSet, func: fn(usize), info: usize, wait:
 }
 
 /// Trampoline for no-argument [`smp_call_function_many`] calls.
-fn call_noarg(info: usize) {
+fn call_noarg(info: *const ()) {
     // SAFETY: `info` is a valid `fn()` pointer stored by `smp_call_function_many`.
     let func: fn() = unsafe { core::mem::transmute(info) };
     func();
@@ -170,7 +171,7 @@ fn call_noarg(info: usize) {
 /// Run `func()` on each active CPU of `mask` other than this one (Linux
 /// `smp_call_function_many`); with `wait`, return once all of them finished it.
 pub fn smp_call_function_many(mask: &CpuSet, func: fn(), wait: bool) {
-    smp_call_function_many_raw(mask, call_noarg, func as usize, wait);
+    smp_call_function_many_raw(mask, call_noarg, func as *const (), wait);
 }
 
 /// Run `func()` on every active CPU, this one included (with interrupts off,
@@ -202,24 +203,24 @@ pub fn on_each_cpu_cond(cond: fn(u32) -> bool, func: fn()) {
 /// call returns once every target ran `func(arg)`, so `arg` outlives them
 pub fn smp_call_many_ref<T: Sync>(mask: &CpuSet, func: fn(&T), arg: &T) {
     let call = (func, arg);
-    smp_call_function_many_raw(mask, call_ref::<T>, (&raw const call).addr(), true);
+    smp_call_function_many_raw(mask, call_ref::<T>, (&raw const call).cast::<()>(), true);
 }
 
 /// [`on_each_cpu`] with a borrowed argument
 pub fn on_each_cpu_ref<T: Sync>(func: fn(&T), arg: &T) {
     let call = (func, arg);
-    let info = (&raw const call).addr();
+    let info = (&raw const call).cast::<()>();
     smp_call_function_many_raw(&ACTIVE.snapshot(), call_ref::<T>, info, true);
     let _irq = local_irq_guard();
     func(arg);
 }
 
-/// The target side of the `_ref` calls: `info` is the address of the
-/// sender's `(func, arg)`
-pub(crate) fn call_ref<T: Sync>(info: usize) {
-    // SAFETY: the `_ref` senders pass their pair's address and wait for
+/// The target side of the `_ref` calls: `info` points to the sender's
+/// `(func, arg)` pair
+pub(crate) fn call_ref<T: Sync>(info: *const ()) {
+    // SAFETY: the `_ref` senders pass their pair's pointer and wait for
     // every call, so it is live and unchanged
-    let (func, arg) = unsafe { *crate::util::addr::word::<(fn(&T), &T)>(info as u64).cast_const() };
+    let (func, arg) = unsafe { *info.cast::<(fn(&T), &T)>() };
     func(arg);
 }
 
@@ -319,9 +320,9 @@ fn run_queue(me: u32) {
         let csd = unsafe { &*fifo };
         fifo = csd.next.load(Ordering::Relaxed);
         let func = csd.func.load(Ordering::Relaxed);
-        let info = csd.info.load(Ordering::Relaxed);
-        // SAFETY: stored from a `fn(usize)` by the sender
-        let func: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(func) };
+        let info = csd.info.load(Ordering::Relaxed).cast_const();
+        // SAFETY: stored from a `fn(*const ())` by the sender
+        let func: fn(*const ()) = unsafe { core::mem::transmute::<usize, fn(*const ())>(func) };
         func(info);
         // Release: the function's effects before the sender's return;
         // the slot is the sender's again

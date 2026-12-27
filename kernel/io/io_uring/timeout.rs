@@ -132,7 +132,7 @@ impl TimeoutArm {
             done: AtomicBool::new(false),
             timer: HrTimer::new(timeout_fire, HRTIMER_HARD),
         })?;
-        arm.timer.set_data(Arc::as_ptr(&arm) as usize);
+        arm.timer.set_owner(Arc::as_ptr(&arm));
         Ok(arm)
     }
 
@@ -167,10 +167,10 @@ pub(super) fn front_timeout_for_test(ring: &IoRing) -> Option<Arc<TimeoutArm>> {
 /// `HRTIMER_HARD` expiry callback (runs in timer interrupt with `HrBase.q`
 /// already dropped).
 fn timeout_fire(t: &HrTimer) {
-    // SAFETY: `t.data()` was set to `Arc::as_ptr(&arm)` in `TimeoutArm::new`,
+    // SAFETY: `t.owner()` was set to `Arc::as_ptr(&arm)` in `TimeoutArm::new`,
     // and every teardown/drop path waits out running callbacks via
     // `HrTimer::cancel_sync()` before freeing `TimeoutArm` or its `IoRing`.
-    let arm = unsafe { &*(crate::util::addr::word::<TimeoutArm>(t.data() as u64).cast_const()) };
+    let arm = unsafe { &*t.owner::<TimeoutArm>() };
     if arm.done.load(Ordering::Acquire) {
         return;
     }

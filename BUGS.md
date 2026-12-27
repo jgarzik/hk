@@ -1564,14 +1564,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **time: timer callback context is an integer word, not a typed owner** (C4).
-  `TimerList::data` and `HrTimer::data` are `AtomicUsize`; callbacks in
-  `time/`, `task/sched/core.rs`, `io/io_uring/timeout.rs` and
-  `module/drv_exports/sync.rs` turn the word back into a pointer through
-  `util::addr::word`. Store a typed owner pointer, or embed the timer
-  (Linux timer_container_of). The cross-call word has the same shape:
-  `smp::call_ref` passes its `info` (`usize`) through `util::addr::word`
-  to recover the sender's pair.
 - **arch: AP bring-up tail is duplicated per arch** (C4).
   `arch/x86_64/smp.rs` and `arch/aarch64/smp.rs` repeat the same
   arch-neutral sequence: the `AP_READY` handshake, the

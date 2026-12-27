@@ -243,7 +243,7 @@ impl PosixTimer {
 
     /// Point its timer at it, in its Arc
     fn own_data(timer: Arc<Self>) -> Arc<Self> {
-        timer.timer.set_data(Arc::as_ptr(&timer) as usize);
+        timer.timer.set_owner(Arc::as_ptr(&timer));
         timer
     }
 
@@ -811,8 +811,8 @@ fn cpu_value(inner: &mut PosixTimerInner, now: u64) -> ITimerSpec {
 
 /// A POSIX timer expired (`ktimers/N`)
 fn posix_timer_fire(t: &HrTimer) {
-    // SAFETY: `data` is the PosixTimer owning `t` (see `PosixTimer::timer`)
-    unsafe { &*(crate::util::addr::word::<PosixTimer>(t.data() as u64).cast_const()) }.on_expire();
+    // SAFETY: `owner` is the PosixTimer owning `t` (see `PosixTimer::timer`)
+    unsafe { &*t.owner::<PosixTimer>() }.on_expire();
 }
 
 /// A registry node, allocated before the registry lock is taken
@@ -1348,7 +1348,7 @@ impl ITimers {
     /// Point ITIMER_REAL's hrtimer at `sig`, the SignalStruct holding
     /// these, in its Arc (before it can be armed)
     pub fn own(&self, sig: *const crate::signal::SignalStruct) {
-        self.real.timer.set_data(sig as usize);
+        self.real.timer.set_owner(sig);
     }
 
     /// Itimer `which` (a valid one)
@@ -1365,11 +1365,9 @@ impl ITimers {
 /// the kernel to the group's leader pid; an interval one rearms when
 /// it is dequeued (`rearm_itimer_real`)
 fn it_real_fn(t: &HrTimer) {
-    // SAFETY: `data` is the SignalStruct embedding `t` (`ITimers::own`),
+    // SAFETY: `owner` is the SignalStruct embedding `t` (`ITimers::own`),
     // whose Drop waits out this callback before anything in it goes
-    let sig = unsafe {
-        &*(crate::util::addr::word::<crate::signal::SignalStruct>(t.data() as u64).cast_const())
-    };
+    let sig = unsafe { &*t.owner::<crate::signal::SignalStruct>() };
     if !sig.itimers.real.expire() {
         return;
     }

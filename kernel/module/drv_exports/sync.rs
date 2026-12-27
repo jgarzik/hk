@@ -779,7 +779,7 @@ struct ModTimer {
 }
 
 fn mod_timer_trampoline(t: &TimerList) {
-    let p = crate::util::addr::word::<ModTimer>(t.data() as u64).cast_const();
+    let p = t.owner::<ModTimer>();
     if !p.is_null() {
         // SAFETY: `p` is the pinned `ModTimer` whose `TimerList` is `t`.
         let mt = unsafe { &*p };
@@ -813,7 +813,7 @@ pub unsafe extern "C" fn hk_timer_new(
     };
     let raw = Box::into_raw(b);
     // SAFETY: `raw` stays pinned at this heap address until `hk_timer_free`.
-    unsafe { (*raw).timer.set_data(raw as usize) };
+    unsafe { (*raw).timer.set_owner(raw) };
     raw.cast::<HkTimer>()
 }
 export_symbol!(hk_timer_new);
