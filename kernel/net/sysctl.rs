@@ -326,6 +326,44 @@ impl SysctlSet {
     }
 }
 
+/// Handler backing one per-namespace [`NetCtl`] entry.
+pub enum NetHandler {
+    /// Custom integer vector getter and validator/setter.
+    Ints {
+        show: fn(&NetNamespace) -> Vec<i64>,
+        store: fn(&NetNamespace, &[i64]) -> Result<(), KernelError>,
+    },
+    /// String value (`proc_dostring`).
+    Text {
+        show: fn(&NetNamespace) -> String,
+        store: fn(&NetNamespace, &str) -> Result<(), KernelError>,
+    },
+    /// Single `AtomicU8` on `NetSysctl` clamped to `lo..=hi`.
+    U8 {
+        field: fn(&NetSysctl) -> &AtomicU8,
+        lo: u8,
+        hi: u8,
+    },
+    /// Single `AtomicI32` on `NetSysctl` clamped to `lo..=hi`.
+    I32 {
+        field: fn(&NetSysctl) -> &AtomicI32,
+        lo: i32,
+        hi: i32,
+    },
+    /// Single `AtomicU32` on `NetSysctl` clamped to `lo..=hi`.
+    U32 {
+        field: fn(&NetSysctl) -> &AtomicU32,
+        lo: u32,
+        hi: u32,
+    },
+    /// Single `AtomicU64` on `NetSysctl` clamped to `lo..=hi`.
+    U64 {
+        field: fn(&NetSysctl) -> &AtomicU64,
+        lo: u64,
+        hi: u64,
+    },
+}
+
 /// One network sysctl, in every namespace or the initial one only
 /// (Linux a ctl_table of net_sysctl_root, its data pointer moved into
 /// each namespace's copy: here the namespace is an argument)
@@ -338,21 +376,116 @@ pub struct NetCtl {
     /// ipv4_net_table entry without a data pointer): read-only outside
     /// the initial namespace ([`NetCtl::mode_in`])
     pub global: bool,
-    /// Current value in a namespace
-    pub show: fn(&NetNamespace) -> Vec<i64>,
-    /// Validate and store a value (as `sysctl::Ctl::store`)
-    pub store: fn(&NetNamespace, &[i64]) -> Result<(), KernelError>,
-    /// A string value instead (as `sysctl::Ctl::text`)
-    pub text: Option<NetText>,
+    /// Numeric, text, or atomic-range handler
+    pub handler: NetHandler,
 }
 
-/// Show / store of a string network sysctl
-pub struct NetText {
-    pub show: fn(&NetNamespace) -> String,
-    pub store: fn(&NetNamespace, &str) -> Result<(), KernelError>,
+fn ro_text(_: &NetNamespace, _: &str) -> Result<(), KernelError> {
+    Err(KernelError::PermissionDenied)
 }
 
 impl NetCtl {
+    pub const fn ints(
+        path: &'static str,
+        mode: u16,
+        show: fn(&NetNamespace) -> Vec<i64>,
+        store: fn(&NetNamespace, &[i64]) -> Result<(), KernelError>,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            global: false,
+            handler: NetHandler::Ints { show, store },
+        }
+    }
+
+    pub const fn text(
+        path: &'static str,
+        mode: u16,
+        show: fn(&NetNamespace) -> String,
+        store: fn(&NetNamespace, &str) -> Result<(), KernelError>,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            global: false,
+            handler: NetHandler::Text { show, store },
+        }
+    }
+
+    pub const fn text_ro(path: &'static str, show: fn(&NetNamespace) -> String) -> Self {
+        Self::text(path, 0o444, show, ro_text)
+    }
+
+    pub const fn bool(path: &'static str, field: fn(&NetSysctl) -> &AtomicU8) -> Self {
+        Self::u8(path, field, 0, 1)
+    }
+
+    pub const fn u8(
+        path: &'static str,
+        field: fn(&NetSysctl) -> &AtomicU8,
+        lo: u8,
+        hi: u8,
+    ) -> Self {
+        Self {
+            path,
+            mode: 0o644,
+            global: false,
+            handler: NetHandler::U8 { field, lo, hi },
+        }
+    }
+
+    pub const fn u8_any(path: &'static str, field: fn(&NetSysctl) -> &AtomicU8) -> Self {
+        Self::u8(path, field, 0, u8::MAX)
+    }
+
+    pub const fn i32(
+        path: &'static str,
+        field: fn(&NetSysctl) -> &AtomicI32,
+        lo: i32,
+        hi: i32,
+    ) -> Self {
+        Self {
+            path,
+            mode: 0o644,
+            global: false,
+            handler: NetHandler::I32 { field, lo, hi },
+        }
+    }
+
+    pub const fn u32(
+        path: &'static str,
+        field: fn(&NetSysctl) -> &AtomicU32,
+        lo: u32,
+        hi: u32,
+    ) -> Self {
+        Self {
+            path,
+            mode: 0o644,
+            global: false,
+            handler: NetHandler::U32 { field, lo, hi },
+        }
+    }
+
+    pub const fn u64(
+        path: &'static str,
+        field: fn(&NetSysctl) -> &AtomicU64,
+        lo: u64,
+        hi: u64,
+    ) -> Self {
+        Self {
+            path,
+            mode: 0o644,
+            global: false,
+            handler: NetHandler::U64 { field, lo, hi },
+        }
+    }
+
+    pub const fn global(mut self) -> Self {
+        self.global = true;
+        self
+    }
+
     /// Its mode in `net` (Linux ipv4_net_table_dup: an entry without
     /// per-net data loses its write bits outside init_net)
     pub fn mode_in(&self, net: &NetNamespace) -> u16 {
@@ -360,6 +493,71 @@ impl NetCtl {
             self.mode & !0o222
         } else {
             self.mode
+        }
+    }
+
+    fn is_text(&self) -> bool {
+        matches!(self.handler, NetHandler::Text { .. })
+    }
+
+    fn read(&self, n: &NetNamespace) -> crate::sysctl::CtlVal {
+        use crate::sysctl::CtlVal;
+        match &self.handler {
+            NetHandler::Ints { show, .. } => CtlVal::Ints(show(n)),
+            NetHandler::Text { show, .. } => CtlVal::Text(show(n)),
+            NetHandler::U8 { field, .. } => {
+                CtlVal::Ints(vec![i64::from(field(&n.sysctl).load(Ordering::Relaxed))])
+            }
+            NetHandler::I32 { field, .. } => {
+                CtlVal::Ints(vec![i64::from(field(&n.sysctl).load(Ordering::Relaxed))])
+            }
+            NetHandler::U32 { field, .. } => {
+                CtlVal::Ints(vec![i64::from(field(&n.sysctl).load(Ordering::Relaxed))])
+            }
+            NetHandler::U64 { field, .. } => {
+                let v = i64::try_from(field(&n.sysctl).load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+                CtlVal::Ints(vec![v])
+            }
+        }
+    }
+
+    fn store_ints(&self, n: &NetNamespace, v: &[i64]) -> Result<(), KernelError> {
+        match &self.handler {
+            NetHandler::Ints { store, .. } => store(n, v),
+            NetHandler::Text { .. } => Err(KernelError::InvalidArgument),
+            NetHandler::U8 { field, lo, hi } => {
+                range(v[0], i64::from(*lo), i64::from(*hi))?;
+                field(&n.sysctl).store(v[0] as u8, Ordering::Relaxed);
+                Ok(())
+            }
+            NetHandler::I32 { field, lo, hi } => {
+                range(v[0], i64::from(*lo), i64::from(*hi))?;
+                field(&n.sysctl).store(v[0] as i32, Ordering::Relaxed);
+                Ok(())
+            }
+            NetHandler::U32 { field, lo, hi } => {
+                range(v[0], i64::from(*lo), i64::from(*hi))?;
+                field(&n.sysctl).store(v[0] as u32, Ordering::Relaxed);
+                Ok(())
+            }
+            NetHandler::U64 { field, lo, hi } => {
+                let val = v
+                    .first()
+                    .and_then(|&x| u64::try_from(x).ok())
+                    .ok_or(KernelError::InvalidArgument)?;
+                if val < *lo || val > *hi {
+                    return Err(KernelError::InvalidArgument);
+                }
+                field(&n.sysctl).store(val, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+    }
+
+    fn store_text(&self, n: &NetNamespace, s: &str) -> Result<(), KernelError> {
+        match &self.handler {
+            NetHandler::Text { store, .. } => store(n, s),
+            _ => Err(KernelError::InvalidArgument),
         }
     }
 }
@@ -484,7 +682,7 @@ impl CtlRef {
 
     /// A string sysctl
     pub fn is_text(&self) -> bool {
-        matches!(self, Self::Net(c) if c.text.is_some())
+        matches!(self, Self::Net(c) if c.is_text())
     }
 
     /// A device's file whose device was unregistered or renamed
@@ -508,24 +706,24 @@ pub enum CtlGrab {
 }
 
 impl CtlGrab {
-    pub fn show(&self, n: &NetNamespace) -> Vec<i64> {
+    pub fn read(&self, n: &NetNamespace) -> crate::sysctl::CtlVal {
         match self {
-            Self::Net(c) => (c.show)(n),
-            Self::Dev(c, t) => (c.show)(n, t),
+            Self::Net(c) => c.read(n),
+            Self::Dev(c, t) => crate::sysctl::CtlVal::Ints((c.show)(n, t)),
         }
     }
 
-    pub fn store(&self, n: &NetNamespace, v: &[i64]) -> Result<(), KernelError> {
+    pub fn store_ints(&self, n: &NetNamespace, v: &[i64]) -> Result<(), KernelError> {
         match self {
-            Self::Net(c) => (c.store)(n, v),
+            Self::Net(c) => c.store_ints(n, v),
             Self::Dev(c, t) => (c.store)(n, t, v),
         }
     }
 
-    pub fn text(&self) -> Option<&'static NetText> {
+    pub fn store_text(&self, n: &NetNamespace, s: &str) -> Result<(), KernelError> {
         match self {
-            Self::Net(c) => c.text.as_ref(),
-            Self::Dev(..) => None,
+            Self::Net(c) => c.store_text(n, s),
+            Self::Dev(..) => Err(KernelError::InvalidArgument),
         }
     }
 }
@@ -552,21 +750,15 @@ struct NetCtlHandle {
 
 impl crate::sysctl::CtlHandle for NetCtlHandle {
     fn read(&self) -> crate::sysctl::CtlVal {
-        match self.ctl.text() {
-            Some(t) => crate::sysctl::CtlVal::Text((t.show)(&self.net)),
-            None => crate::sysctl::CtlVal::Ints(self.ctl.show(&self.net)),
-        }
+        self.ctl.read(&self.net)
     }
 
     fn store_ints(&self, v: &[i64]) -> Result<(), KernelError> {
-        self.ctl.store(&self.net, v)
+        self.ctl.store_ints(&self.net, v)
     }
 
     fn store_text(&self, s: &str) -> Result<(), KernelError> {
-        match self.ctl.text() {
-            Some(t) => (t.store)(&self.net, s),
-            None => Err(KernelError::InvalidArgument),
-        }
+        self.ctl.store_text(&self.net, s)
     }
 }
 
@@ -649,27 +841,6 @@ fn get_i32(n: &NetNamespace, f: fn(&NetSysctl) -> &AtomicI32) -> Vec<i64> {
     vec![i64::from(f(&n.sysctl).load(Ordering::Relaxed))]
 }
 
-fn get_u8(n: &NetNamespace, f: fn(&NetSysctl) -> &AtomicU8) -> Vec<i64> {
-    vec![i64::from(f(&n.sysctl).load(Ordering::Relaxed))]
-}
-
-/// A u8 sysctl (Linux proc_dou8vec_minmax: 0..=255)
-fn set_u8(n: &NetNamespace, f: fn(&NetSysctl) -> &AtomicU8, v: &[i64]) -> Result<(), KernelError> {
-    range(v[0], 0, 255)?;
-    f(&n.sysctl).store(v[0] as u8, Ordering::Relaxed);
-    Ok(())
-}
-
-fn set_bool(
-    n: &NetNamespace,
-    f: fn(&NetSysctl) -> &AtomicU8,
-    v: &[i64],
-) -> Result<(), KernelError> {
-    range(v[0], 0, 1)?;
-    f(&n.sysctl).store(v[0] as u8, Ordering::Relaxed);
-    Ok(())
-}
-
 fn set_int(
     n: &NetNamespace,
     f: fn(&NetSysctl) -> &AtomicI32,
@@ -683,7 +854,6 @@ fn set_int(
 }
 
 const INT_MAX: i64 = i32::MAX as i64;
-const INT_MIN: i64 = i32::MIN as i64;
 
 /// Linux ipv4_ping_group_range: an inverted range means "nobody" (1 0)
 fn ping_group_store(n: &NetNamespace, v: &[i64]) -> Result<(), KernelError> {
@@ -773,707 +943,321 @@ fn ca_store(n: &NetNamespace, name: &str) -> Result<(), KernelError> {
     Ok(())
 }
 
-fn ro_text(_: &NetNamespace, _: &str) -> Result<(), KernelError> {
-    Err(KernelError::PermissionDenied)
-}
-
-fn no_ints(_: &NetNamespace) -> Vec<i64> {
-    Vec::new()
-}
-
-fn ro(_: &NetNamespace, _: &[i64]) -> Result<(), KernelError> {
-    Err(KernelError::PermissionDenied)
-}
-
 /// The /proc/sys/net files of every namespace (Linux ipv4_net_table,
 /// netns_core_table, ip4_frags_ns_ctl_table, devinet's ip_forward,
 /// unix_table)
 pub static CTLS: &[NetCtl] = &[
-    NetCtl {
-        path: "net/ipv4/ping_group_range",
-        mode: 0o644,
-        global: false,
-        show: ping_group_show,
-        store: ping_group_store,
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/ip_local_port_range",
-        mode: 0o644,
-        global: false,
-        show: port_range_show,
-        store: port_range_store,
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/icmp_echo_ignore_all",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.icmp_echo_ignore_all),
-        store: |n, v| set_bool(n, |s| &s.icmp_echo_ignore_all, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/icmp_echo_ignore_broadcasts",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.icmp_echo_ignore_bcast),
-        store: |n, v| set_bool(n, |s| &s.icmp_echo_ignore_bcast, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/icmp_ratelimit",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.icmp_ratelimit),
-        store: |n, v| set_int(n, |s| &s.icmp_ratelimit, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/icmp_ratemask",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.icmp_ratemask),
-        store: |n, v| set_int(n, |s| &s.icmp_ratemask, v, INT_MIN, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/icmp_msgs_per_sec",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.icmp_msgs_per_sec),
-        store: |n, v| set_int(n, |s| &s.icmp_msgs_per_sec, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/icmp_msgs_burst",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.icmp_msgs_burst),
-        store: |n, v| set_int(n, |s| &s.icmp_msgs_burst, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_syn_retries",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_syn_retries),
-        store: |n, v| {
-            range(v[0], 1, MAX_SYNCNT)?;
-            n.sysctl
-                .tcp_syn_retries
-                .store(v[0] as u8, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_syn_linear_timeouts",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_syn_linear_timeouts),
-        store: |n, v| {
-            range(v[0], 0, MAX_SYNCNT)?;
-            n.sysctl
-                .tcp_syn_linear_timeouts
-                .store(v[0] as u8, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_synack_retries",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_synack_retries),
-        store: |n, v| set_u8(n, |s| &s.tcp_synack_retries, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_syncookies",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_syncookies),
-        store: |n, v| set_u8(n, |s| &s.tcp_syncookies, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_max_syn_backlog",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_max_syn_backlog),
-        store: |n, v| set_int(n, |s| &s.tcp_max_syn_backlog, v, INT_MIN, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_fastopen",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_fastopen),
-        store: |n, v| set_int(n, |s| &s.tcp_fastopen, v, INT_MIN, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_fastopen_blackhole_timeout_sec",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_fastopen_blackhole_timeout),
+    NetCtl::ints(
+        "net/ipv4/ping_group_range",
+        0o644,
+        ping_group_show,
+        ping_group_store,
+    ),
+    NetCtl::ints(
+        "net/ipv4/ip_local_port_range",
+        0o644,
+        port_range_show,
+        port_range_store,
+    ),
+    NetCtl::bool("net/ipv4/icmp_echo_ignore_all", |s| &s.icmp_echo_ignore_all),
+    NetCtl::bool("net/ipv4/icmp_echo_ignore_broadcasts", |s| {
+        &s.icmp_echo_ignore_bcast
+    }),
+    NetCtl::i32(
+        "net/ipv4/icmp_ratelimit",
+        |s| &s.icmp_ratelimit,
+        0,
+        i32::MAX,
+    ),
+    NetCtl::i32(
+        "net/ipv4/icmp_ratemask",
+        |s| &s.icmp_ratemask,
+        i32::MIN,
+        i32::MAX,
+    ),
+    NetCtl::i32(
+        "net/ipv4/icmp_msgs_per_sec",
+        |s| &s.icmp_msgs_per_sec,
+        0,
+        i32::MAX,
+    ),
+    NetCtl::i32(
+        "net/ipv4/icmp_msgs_burst",
+        |s| &s.icmp_msgs_burst,
+        0,
+        i32::MAX,
+    ),
+    NetCtl::u8(
+        "net/ipv4/tcp_syn_retries",
+        |s| &s.tcp_syn_retries,
+        1,
+        MAX_SYNCNT as u8,
+    ),
+    NetCtl::u8(
+        "net/ipv4/tcp_syn_linear_timeouts",
+        |s| &s.tcp_syn_linear_timeouts,
+        0,
+        MAX_SYNCNT as u8,
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_synack_retries", |s| &s.tcp_synack_retries),
+    NetCtl::u8_any("net/ipv4/tcp_syncookies", |s| &s.tcp_syncookies),
+    NetCtl::i32(
+        "net/ipv4/tcp_max_syn_backlog",
+        |s| &s.tcp_max_syn_backlog,
+        i32::MIN,
+        i32::MAX,
+    ),
+    NetCtl::i32(
+        "net/ipv4/tcp_fastopen",
+        |s| &s.tcp_fastopen,
+        i32::MIN,
+        i32::MAX,
+    ),
+    NetCtl::ints(
+        "net/ipv4/tcp_fastopen_blackhole_timeout_sec",
+        0o644,
+        |n| get_i32(n, |s| &s.tcp_fastopen_blackhole_timeout),
         // Linux proc_tfo_blackhole_detect_timeout: a write restarts the
         // pauses
-        store: |n, v| {
+        |n, v| {
             set_int(n, |s| &s.tcp_fastopen_blackhole_timeout, v, 0, INT_MAX)?;
             n.tcp.tfo_disable_times.store(0, Ordering::Relaxed);
             Ok(())
         },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_fastopen_key",
-        mode: 0o600,
-        global: false,
-        show: no_ints,
-        store: ro,
-        text: Some(NetText {
-            show: |n| crate::net::tcp::fastopen::key_show(n.tcp.fastopen_ctx().as_ref()),
-            store: |n, s| {
-                n.tcp
-                    .fastopen_reset(crate::net::tcp::fastopen::key_store(s)?);
-                Ok(())
-            },
-        }),
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_retries1",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_retries1),
-        store: |n, v| set_u8(n, |s| &s.tcp_retries1, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_mtu_probing",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_mtu_probing),
-        store: |n, v| set_u8(n, |s| &s.tcp_mtu_probing, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_base_mss",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_base_mss),
-        store: |n, v| set_int(n, |s| &s.tcp_base_mss, v, i64::from(i32::MIN), INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_min_snd_mss",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_min_snd_mss),
-        store: |n, v| set_int(n, |s| &s.tcp_min_snd_mss, v, 48, 65535),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_mtu_probe_floor",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_mtu_probe_floor),
-        store: |n, v| set_int(n, |s| &s.tcp_mtu_probe_floor, v, 48, 65535),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_probe_threshold",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_probe_threshold),
-        store: |n, v| {
-            set_int(
-                n,
-                |s| &s.tcp_probe_threshold,
-                v,
-                i64::from(i32::MIN),
-                INT_MAX,
-            )
+    ),
+    NetCtl::text(
+        "net/ipv4/tcp_fastopen_key",
+        0o600,
+        |n| crate::net::tcp::fastopen::key_show(n.tcp.fastopen_ctx().as_ref()),
+        |n, s| {
+            n.tcp
+                .fastopen_reset(crate::net::tcp::fastopen::key_store(s)?);
+            Ok(())
         },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_probe_interval",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_probe_interval),
-        store: |n, v| set_int(n, |s| &s.tcp_probe_interval, v, 0, 4_294_967),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_retries2",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_retries2),
-        store: |n, v| set_u8(n, |s| &s.tcp_retries2, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_fin_timeout",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_fin_timeout),
-        store: |n, v| set_int(n, |s| &s.tcp_fin_timeout, v, 1, INT_MAX / 1000),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_window_scaling",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_window_scaling),
-        store: |n, v| set_u8(n, |s| &s.tcp_window_scaling, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_timestamps",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_timestamps),
-        store: |n, v| set_u8(n, |s| &s.tcp_timestamps, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_sack",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_sack),
-        store: |n, v| set_u8(n, |s| &s.tcp_sack, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_dsack",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_dsack),
-        store: |n, v| set_u8(n, |s| &s.tcp_dsack, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_reordering",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_reordering),
-        store: |n, v| {
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_retries1", |s| &s.tcp_retries1),
+    NetCtl::u8_any("net/ipv4/tcp_mtu_probing", |s| &s.tcp_mtu_probing),
+    NetCtl::i32(
+        "net/ipv4/tcp_base_mss",
+        |s| &s.tcp_base_mss,
+        i32::MIN,
+        i32::MAX,
+    ),
+    NetCtl::i32(
+        "net/ipv4/tcp_min_snd_mss",
+        |s| &s.tcp_min_snd_mss,
+        48,
+        65535,
+    ),
+    NetCtl::i32(
+        "net/ipv4/tcp_mtu_probe_floor",
+        |s| &s.tcp_mtu_probe_floor,
+        48,
+        65535,
+    ),
+    NetCtl::i32(
+        "net/ipv4/tcp_probe_threshold",
+        |s| &s.tcp_probe_threshold,
+        i32::MIN,
+        i32::MAX,
+    ),
+    NetCtl::i32(
+        "net/ipv4/tcp_probe_interval",
+        |s| &s.tcp_probe_interval,
+        0,
+        4_294_967,
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_retries2", |s| &s.tcp_retries2),
+    NetCtl::i32(
+        "net/ipv4/tcp_fin_timeout",
+        |s| &s.tcp_fin_timeout,
+        1,
+        i32::MAX / 1000,
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_window_scaling", |s| &s.tcp_window_scaling),
+    NetCtl::u8_any("net/ipv4/tcp_timestamps", |s| &s.tcp_timestamps),
+    NetCtl::u8_any("net/ipv4/tcp_sack", |s| &s.tcp_sack),
+    NetCtl::u8_any("net/ipv4/tcp_dsack", |s| &s.tcp_dsack),
+    NetCtl::ints(
+        "net/ipv4/tcp_reordering",
+        0o644,
+        |n| get_i32(n, |s| &s.tcp_reordering),
+        |n, v| {
             let max = n.sysctl.tcp_max_reordering.load(Ordering::Relaxed);
             set_int(n, |s| &s.tcp_reordering, v, 1, i64::from(max))
         },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_max_reordering",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_max_reordering),
-        store: |n, v| set_int(n, |s| &s.tcp_max_reordering, v, 1, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_recovery",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_recovery),
-        store: |n, v| set_u8(n, |s| &s.tcp_recovery, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_early_retrans",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_early_retrans),
-        store: |n, v| {
-            range(v[0], 0, 4)?;
-            n.sysctl
-                .tcp_early_retrans
-                .store(v[0] as u8, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_rfc1337",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_rfc1337),
-        store: |n, v| set_u8(n, |s| &s.tcp_rfc1337, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_rmem",
-        mode: 0o644,
-        global: false,
-        show: |n| mem3_show(&n.sysctl.tcp_rmem),
-        store: |n, v| mem3_store(&n.sysctl.tcp_rmem, v, TCP_MIN_RCVBUF),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_wmem",
-        mode: 0o644,
-        global: false,
-        show: |n| mem3_show(&n.sysctl.tcp_wmem),
-        store: |n, v| mem3_store(&n.sysctl.tcp_wmem, v, 1),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_app_win",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_app_win),
-        store: |n, v| {
-            range(v[0], 0, 31)?;
-            n.sysctl.tcp_app_win.store(v[0] as u8, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_rcvbuf_low_rtt",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_rcvbuf_low_rtt),
-        store: |n, v| set_int(n, |s| &s.tcp_rcvbuf_low_rtt, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_tw_reuse",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_tw_reuse),
-        store: |n, v| {
-            range(v[0], 0, 2)?;
-            n.sysctl.tcp_tw_reuse.store(v[0] as u8, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_tw_reuse_delay",
-        mode: 0o644,
-        global: false,
-        show: |n| {
-            vec![i64::from(
-                n.sysctl.tcp_tw_reuse_delay.load(Ordering::Relaxed),
-            )]
-        },
-        store: |n, v| {
-            // Linux tcp_tw_reuse_delay_max: TCP_PAWS_MSL
-            range(v[0], 1, 60_000)?;
-            n.sysctl
-                .tcp_tw_reuse_delay
-                .store(v[0] as u32, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_max_tw_buckets",
-        mode: 0o644,
-        global: false,
-        show: |n| vec![i64::from(n.tcp_net.max_tw_buckets())],
-        store: |n, v| n.tcp_net.set_max_tw_buckets(v[0]),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_challenge_ack_limit",
-        mode: 0o644,
-        global: false,
-        show: |n| vec![i64::from(n.tcp_net.challenge_limit())],
-        store: |n, v| n.tcp_net.set_challenge_limit(v[0]),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_moderate_rcvbuf",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_moderate_rcvbuf),
-        store: |n, v| set_u8(n, |s| &s.tcp_moderate_rcvbuf, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_keepalive_time",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_keepalive_time),
-        store: |n, v| set_int(n, |s| &s.tcp_keepalive_time, v, 1, INT_MAX / 1000),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_keepalive_intvl",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_keepalive_intvl),
-        store: |n, v| set_int(n, |s| &s.tcp_keepalive_intvl, v, 1, INT_MAX / 1000),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_keepalive_probes",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_keepalive_probes),
-        store: |n, v| set_u8(n, |s| &s.tcp_keepalive_probes, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_frto",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_frto),
-        store: |n, v| set_u8(n, |s| &s.tcp_frto, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_min_rtt_wlen",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_min_rtt_wlen),
-        store: |n, v| set_int(n, |s| &s.tcp_min_rtt_wlen, v, 0, 86400),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_autocorking",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_autocorking),
-        store: |n, v| set_bool(n, |s| &s.tcp_autocorking, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_limit_output_bytes",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_limit_output_bytes),
-        store: |n, v| {
-            set_int(
-                n,
-                |s| &s.tcp_limit_output_bytes,
-                v,
-                i64::from(i32::MIN),
-                INT_MAX,
-            )
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_comp_sack_nr",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_comp_sack_nr),
-        store: |n, v| set_u8(n, |s| &s.tcp_comp_sack_nr, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_comp_sack_rtt_percent",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.tcp_comp_sack_rtt_percent),
-        store: |n, v| set_int(n, |s| &s.tcp_comp_sack_rtt_percent, v, 1, 1000),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_comp_sack_delay_ns",
-        mode: 0o644,
-        global: false,
-        show: |n| vec![n.sysctl.tcp_comp_sack_delay_ns.load(Ordering::Relaxed) as i64],
-        store: |n, v| {
-            let ns = v.first().and_then(|&v| u64::try_from(v).ok());
-            let ns = ns.ok_or(KernelError::InvalidArgument)?;
-            n.sysctl.tcp_comp_sack_delay_ns.store(ns, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_slow_start_after_idle",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_slow_start_after_idle),
-        store: |n, v| set_u8(n, |s| &s.tcp_slow_start_after_idle, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_orphan_retries",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.tcp_orphan_retries),
-        store: |n, v| set_u8(n, |s| &s.tcp_orphan_retries, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_congestion_control",
-        mode: 0o644,
-        global: false,
-        show: no_ints,
-        store: ro,
-        text: Some(NetText {
-            show: ca_show,
-            store: ca_store,
-        }),
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_available_congestion_control",
-        mode: 0o444,
-        global: true,
-        show: no_ints,
-        store: ro,
-        text: Some(NetText {
-            show: |_| crate::net::tcp::cong::names(),
-            store: ro_text,
-        }),
-    },
+    ),
+    NetCtl::i32(
+        "net/ipv4/tcp_max_reordering",
+        |s| &s.tcp_max_reordering,
+        1,
+        i32::MAX,
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_recovery", |s| &s.tcp_recovery),
+    NetCtl::u8("net/ipv4/tcp_early_retrans", |s| &s.tcp_early_retrans, 0, 4),
+    NetCtl::u8_any("net/ipv4/tcp_rfc1337", |s| &s.tcp_rfc1337),
+    NetCtl::ints(
+        "net/ipv4/tcp_rmem",
+        0o644,
+        |n| mem3_show(&n.sysctl.tcp_rmem),
+        |n, v| mem3_store(&n.sysctl.tcp_rmem, v, TCP_MIN_RCVBUF),
+    ),
+    NetCtl::ints(
+        "net/ipv4/tcp_wmem",
+        0o644,
+        |n| mem3_show(&n.sysctl.tcp_wmem),
+        |n, v| mem3_store(&n.sysctl.tcp_wmem, v, 1),
+    ),
+    NetCtl::u8("net/ipv4/tcp_app_win", |s| &s.tcp_app_win, 0, 31),
+    NetCtl::i32(
+        "net/ipv4/tcp_rcvbuf_low_rtt",
+        |s| &s.tcp_rcvbuf_low_rtt,
+        0,
+        i32::MAX,
+    ),
+    NetCtl::u8("net/ipv4/tcp_tw_reuse", |s| &s.tcp_tw_reuse, 0, 2),
+    // Linux tcp_tw_reuse_delay_max: TCP_PAWS_MSL
+    NetCtl::u32(
+        "net/ipv4/tcp_tw_reuse_delay",
+        |s| &s.tcp_tw_reuse_delay,
+        1,
+        60_000,
+    ),
+    NetCtl::ints(
+        "net/ipv4/tcp_max_tw_buckets",
+        0o644,
+        |n| vec![i64::from(n.tcp_net.max_tw_buckets())],
+        |n, v| n.tcp_net.set_max_tw_buckets(v[0]),
+    ),
+    NetCtl::ints(
+        "net/ipv4/tcp_challenge_ack_limit",
+        0o644,
+        |n| vec![i64::from(n.tcp_net.challenge_limit())],
+        |n, v| n.tcp_net.set_challenge_limit(v[0]),
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_moderate_rcvbuf", |s| &s.tcp_moderate_rcvbuf),
+    NetCtl::i32(
+        "net/ipv4/tcp_keepalive_time",
+        |s| &s.tcp_keepalive_time,
+        1,
+        i32::MAX / 1000,
+    ),
+    NetCtl::i32(
+        "net/ipv4/tcp_keepalive_intvl",
+        |s| &s.tcp_keepalive_intvl,
+        1,
+        i32::MAX / 1000,
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_keepalive_probes", |s| &s.tcp_keepalive_probes),
+    NetCtl::u8_any("net/ipv4/tcp_frto", |s| &s.tcp_frto),
+    NetCtl::i32(
+        "net/ipv4/tcp_min_rtt_wlen",
+        |s| &s.tcp_min_rtt_wlen,
+        0,
+        86400,
+    ),
+    NetCtl::bool("net/ipv4/tcp_autocorking", |s| &s.tcp_autocorking),
+    NetCtl::i32(
+        "net/ipv4/tcp_limit_output_bytes",
+        |s| &s.tcp_limit_output_bytes,
+        i32::MIN,
+        i32::MAX,
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_comp_sack_nr", |s| &s.tcp_comp_sack_nr),
+    NetCtl::i32(
+        "net/ipv4/tcp_comp_sack_rtt_percent",
+        |s| &s.tcp_comp_sack_rtt_percent,
+        1,
+        1000,
+    ),
+    NetCtl::u64(
+        "net/ipv4/tcp_comp_sack_delay_ns",
+        |s| &s.tcp_comp_sack_delay_ns,
+        0,
+        u64::MAX,
+    ),
+    NetCtl::u8_any("net/ipv4/tcp_slow_start_after_idle", |s| {
+        &s.tcp_slow_start_after_idle
+    }),
+    NetCtl::u8_any("net/ipv4/tcp_orphan_retries", |s| &s.tcp_orphan_retries),
+    NetCtl::text("net/ipv4/tcp_congestion_control", 0o644, ca_show, ca_store),
+    NetCtl::text_ro("net/ipv4/tcp_available_congestion_control", |_| {
+        crate::net::tcp::cong::names()
+    })
+    .global(),
     // Linux ipv4_net_table, its data global (tcp_cong_list's flags):
     // read-only outside init_net
-    NetCtl {
-        path: "net/ipv4/tcp_allowed_congestion_control",
-        mode: 0o644,
-        global: true,
-        show: no_ints,
-        store: ro,
-        text: Some(NetText {
-            show: |_| crate::net::tcp::cong::allowed_names(),
-            store: |_, s| crate::net::tcp::cong::set_allowed(s),
-        }),
-    },
+    NetCtl::text(
+        "net/ipv4/tcp_allowed_congestion_control",
+        0o644,
+        |_| crate::net::tcp::cong::allowed_names(),
+        |_, s| crate::net::tcp::cong::set_allowed(s),
+    )
+    .global(),
     // Linux ipv4_route_netns_table: a write bumps the namespace's route
     // cache generation (ipv4_sysctl_rtcache_flush)
-    NetCtl {
-        path: "net/ipv4/route/flush",
-        mode: 0o200,
-        global: false,
-        show: no_ints,
-        store: ro,
-        text: Some(NetText {
-            show: |_| String::new(),
-            store: crate::net::inet::route::rtcache_flush,
-        }),
-    },
-    NetCtl {
-        path: "net/ipv4/udp_rmem_min",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.udp_rmem_min),
-        store: |n, v| set_int(n, |s| &s.udp_rmem_min, v, 1, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/udp_wmem_min",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.udp_wmem_min),
-        store: |n, v| set_int(n, |s| &s.udp_wmem_min, v, 1, INT_MAX),
-        text: None,
-    },
+    NetCtl::text(
+        "net/ipv4/route/flush",
+        0o200,
+        |_| String::new(),
+        crate::net::inet::route::rtcache_flush,
+    ),
+    NetCtl::i32("net/ipv4/udp_rmem_min", |s| &s.udp_rmem_min, 1, i32::MAX),
+    NetCtl::i32("net/ipv4/udp_wmem_min", |s| &s.udp_wmem_min, 1, i32::MAX),
     // Linux devinet's ctl_forward_entry: "all"'s forwarding
-    NetCtl {
-        path: "net/ipv4/ip_forward",
-        mode: 0o644,
-        global: false,
-        show: |n| {
+    NetCtl::ints(
+        "net/ipv4/ip_forward",
+        0o644,
+        |n| {
             let v = n.devconf_all.get(crate::net::inet::devconf::ci::FORWARDING);
             vec![i64::from(v)]
         },
-        store: |n, v| crate::net::inet::devconf::forward_store(n, &Target::All, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/ip_forward_use_pmtu",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.ip_fwd_use_pmtu),
-        store: |n, v| set_u8(n, |s| &s.ip_fwd_use_pmtu, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/ip_forward_update_priority",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.ip_fwd_update_priority),
-        store: |n, v| set_bool(n, |s| &s.ip_fwd_update_priority, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/ipfrag_high_thresh",
-        mode: 0o644,
-        global: false,
-        show: |n| frag_show(n, true),
-        store: |n, v| frag_store(n, true, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/ipfrag_low_thresh",
-        mode: 0o644,
-        global: false,
-        show: |n| frag_show(n, false),
-        store: |n, v| frag_store(n, false, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/ipfrag_time",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.frag_time),
-        store: |n, v| set_int(n, |s| &s.frag_time, v, 1, INT_MAX),
-        text: None,
-    },
+        |n, v| crate::net::inet::devconf::forward_store(n, &Target::All, v),
+    ),
+    NetCtl::u8_any("net/ipv4/ip_forward_use_pmtu", |s| &s.ip_fwd_use_pmtu),
+    NetCtl::bool("net/ipv4/ip_forward_update_priority", |s| {
+        &s.ip_fwd_update_priority
+    }),
+    NetCtl::ints(
+        "net/ipv4/ipfrag_high_thresh",
+        0o644,
+        |n| frag_show(n, true),
+        |n, v| frag_store(n, true, v),
+    ),
+    NetCtl::ints(
+        "net/ipv4/ipfrag_low_thresh",
+        0o644,
+        |n| frag_show(n, false),
+        |n, v| frag_store(n, false, v),
+    ),
+    NetCtl::i32("net/ipv4/ipfrag_time", |s| &s.frag_time, 1, i32::MAX),
     // Linux ip4_frags_ns_ctl_table: proc_dointvec_minmax, at least 0
-    NetCtl {
-        path: "net/ipv4/ipfrag_max_dist",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.frag_max_dist),
-        store: |n, v| set_int(n, |s| &s.frag_max_dist, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/core/somaxconn",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.somaxconn),
-        store: |n, v| set_int(n, |s| &s.somaxconn, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/unix/max_dgram_qlen",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.unix_max_dgram_qlen),
-        store: |n, v| set_int(n, |s| &s.unix_max_dgram_qlen, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv6/icmp/ratelimit",
-        mode: 0o644,
-        global: false,
-        show: |n| get_i32(n, |s| &s.icmp6_ratelimit),
-        store: |n, v| set_int(n, |s| &s.icmp6_ratelimit, v, 0, INT_MAX),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv6/bindv6only",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.ipv6_bindv6only),
-        store: |n, v| set_bool(n, |s| &s.ipv6_bindv6only, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv6/ip_nonlocal_bind",
-        mode: 0o644,
-        global: false,
-        show: |n| get_u8(n, |s| &s.ipv6_nonlocal_bind),
-        store: |n, v| set_u8(n, |s| &s.ipv6_nonlocal_bind, v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv6/ip6frag_high_thresh",
-        mode: 0o644,
-        global: false,
-        show: |n| vec![n.frags6.high_thresh.load(Ordering::Relaxed) as i64],
-        store: |n, v| {
+    NetCtl::i32(
+        "net/ipv4/ipfrag_max_dist",
+        |s| &s.frag_max_dist,
+        0,
+        i32::MAX,
+    ),
+    NetCtl::i32("net/core/somaxconn", |s| &s.somaxconn, 0, i32::MAX),
+    NetCtl::i32(
+        "net/unix/max_dgram_qlen",
+        |s| &s.unix_max_dgram_qlen,
+        0,
+        i32::MAX,
+    ),
+    NetCtl::i32(
+        "net/ipv6/icmp/ratelimit",
+        |s| &s.icmp6_ratelimit,
+        0,
+        i32::MAX,
+    ),
+    NetCtl::bool("net/ipv6/bindv6only", |s| &s.ipv6_bindv6only),
+    NetCtl::u8_any("net/ipv6/ip_nonlocal_bind", |s| &s.ipv6_nonlocal_bind),
+    NetCtl::ints(
+        "net/ipv6/ip6frag_high_thresh",
+        0o644,
+        |n| vec![n.frags6.high_thresh.load(Ordering::Relaxed) as i64],
+        |n, v| {
             range(
                 v[0],
                 n.frags6.low_thresh.load(Ordering::Relaxed) as i64,
@@ -1482,95 +1266,140 @@ pub static CTLS: &[NetCtl] = &[
             n.frags6.high_thresh.store(v[0] as usize, Ordering::Relaxed);
             Ok(())
         },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv6/ip6frag_low_thresh",
-        mode: 0o644,
-        global: false,
-        show: |n| vec![n.frags6.low_thresh.load(Ordering::Relaxed) as i64],
-        store: |n, v| {
+    ),
+    NetCtl::ints(
+        "net/ipv6/ip6frag_low_thresh",
+        0o644,
+        |n| vec![n.frags6.low_thresh.load(Ordering::Relaxed) as i64],
+        |n, v| {
             range(v[0], 0, n.frags6.high_thresh.load(Ordering::Relaxed) as i64)?;
             n.frags6.low_thresh.store(v[0] as usize, Ordering::Relaxed);
             Ok(())
         },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv6/ip6frag_time",
-        mode: 0o644,
-        global: false,
-        show: |n| vec![(n.frags6.timeout_ms.load(Ordering::Relaxed) / 1000) as i64],
-        store: |n, v| {
+    ),
+    NetCtl::ints(
+        "net/ipv6/ip6frag_time",
+        0o644,
+        |n| vec![(n.frags6.timeout_ms.load(Ordering::Relaxed) / 1000) as i64],
+        |n, v| {
             range(v[0], 1, INT_MAX)?;
             n.frags6
                 .timeout_ms
                 .store((v[0] as usize).saturating_mul(1000), Ordering::Relaxed);
             Ok(())
         },
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv6/route/flush",
-        mode: 0o200,
-        global: false,
-        show: no_ints,
-        store: ro,
-        text: Some(NetText {
-            show: |_| String::new(),
-            store: crate::net::inet::route::rtcache_flush,
-        }),
-    },
+    ),
+    NetCtl::text(
+        "net/ipv6/route/flush",
+        0o200,
+        |_| String::new(),
+        crate::net::inet::route::rtcache_flush,
+    ),
 ];
 
 /// The machine-wide network sysctls, registered for the initial
 /// namespace only (Linux ipv4_table, net_core_table): absent elsewhere
 pub static INIT_CTLS: &[NetCtl] = &[
-    NetCtl {
-        path: "net/ipv4/tcp_mem",
-        mode: 0o644,
-        global: false,
-        show: |_| crate::net::tcp::mem::sysctl_show(),
-        store: |_, v| crate::net::tcp::mem::sysctl_store(v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/tcp_max_orphans",
-        mode: 0o644,
-        global: false,
-        show: |_| crate::net::tcp::mem::max_orphans_show(),
-        store: |_, v| crate::net::tcp::mem::max_orphans_store(v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/ipv4/udp_mem",
-        mode: 0o644,
-        global: false,
-        show: |_| crate::net::udp::mem::sysctl_show(),
-        store: |_, v| crate::net::udp::mem::sysctl_store(v),
-        text: None,
-    },
-    NetCtl {
-        path: "net/core/netdev_unregister_timeout_secs",
-        mode: 0o644,
-        global: false,
-        show: |_| {
+    NetCtl::ints(
+        "net/ipv4/tcp_mem",
+        0o644,
+        |_| crate::net::tcp::mem::sysctl_show(),
+        |_, v| crate::net::tcp::mem::sysctl_store(v),
+    ),
+    NetCtl::ints(
+        "net/ipv4/tcp_max_orphans",
+        0o644,
+        |_| crate::net::tcp::mem::max_orphans_show(),
+        |_, v| crate::net::tcp::mem::max_orphans_store(v),
+    ),
+    NetCtl::ints(
+        "net/ipv4/udp_mem",
+        0o644,
+        |_| crate::net::udp::mem::sysctl_show(),
+        |_, v| crate::net::udp::mem::sysctl_store(v),
+    ),
+    NetCtl::ints(
+        "net/core/netdev_unregister_timeout_secs",
+        0o644,
+        |_| {
             let s = crate::net::rtnl::UNREGISTER_TIMEOUT_SECS.load(Ordering::Relaxed);
             vec![i64::from(s)]
         },
-        store: |_, v| {
+        |_, v| {
             range(v[0], 1, 3600)?;
             crate::net::rtnl::UNREGISTER_TIMEOUT_SECS.store(v[0] as u32, Ordering::Relaxed);
             Ok(())
         },
-        text: None,
-    },
-    NetCtl {
-        path: "net/core/mem_pcpu_rsv",
-        mode: 0o644,
-        global: false,
-        show: |_| crate::net::core::proto_mem::rsv_show(),
-        store: |_, v| crate::net::core::proto_mem::rsv_store(v),
-        text: None,
-    },
+    ),
+    NetCtl::ints(
+        "net/core/mem_pcpu_rsv",
+        0o644,
+        |_| crate::net::core::proto_mem::rsv_show(),
+        |_, v| crate::net::core::proto_mem::rsv_store(v),
+    ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sysctl::CtlVal;
+
+    #[test]
+    fn net_ctl_handlers_and_global_mode() {
+        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let c_bool = NetCtl::bool("t/b", |s| &s.icmp_echo_ignore_all);
+        let c_u8 = NetCtl::u8("t/u8", |s| &s.tcp_tw_reuse, 0, 2);
+        let c_i32 = NetCtl::i32("t/i32", |s| &s.somaxconn, 0, i32::MAX);
+        let c_u32 = NetCtl::u32("t/u32", |s| &s.tcp_tw_reuse_delay, 1, 60_000);
+        let c_u64 = NetCtl::u64("t/u64", |s| &s.tcp_comp_sack_delay_ns, 0, u64::MAX);
+        let c_txt = NetCtl::text_ro("t/ro", |_| String::from("cubic")).global();
+
+        assert!(!c_bool.is_text());
+        assert!(c_txt.is_text());
+        // Init namespace keeps full mode; non-init namespace strips write bits on `.global()`.
+        let c_rw_glob = NetCtl::text("t/rw", 0o644, |_| String::new(), |_, _| Ok(())).global();
+        assert_eq!(c_rw_glob.mode_in(crate::net::init_net()), 0o644);
+        assert_eq!(c_rw_glob.mode_in(&net), 0o444);
+
+        c_bool.store_ints(&net, &[1]).unwrap();
+        assert!(matches!(c_bool.read(&net), CtlVal::Ints(v) if v == [1]));
+        assert_eq!(
+            c_bool.store_ints(&net, &[2]),
+            Err(KernelError::InvalidArgument)
+        );
+
+        c_u8.store_ints(&net, &[2]).unwrap();
+        assert!(matches!(c_u8.read(&net), CtlVal::Ints(v) if v == [2]));
+        assert_eq!(
+            c_u8.store_ints(&net, &[3]),
+            Err(KernelError::InvalidArgument)
+        );
+
+        c_i32.store_ints(&net, &[512]).unwrap();
+        assert!(matches!(c_i32.read(&net), CtlVal::Ints(v) if v == [512]));
+        assert_eq!(
+            c_i32.store_ints(&net, &[-1]),
+            Err(KernelError::InvalidArgument)
+        );
+
+        c_u32.store_ints(&net, &[5000]).unwrap();
+        assert!(matches!(c_u32.read(&net), CtlVal::Ints(v) if v == [5000]));
+        assert_eq!(
+            c_u32.store_ints(&net, &[0]),
+            Err(KernelError::InvalidArgument)
+        );
+
+        c_u64.store_ints(&net, &[123_456]).unwrap();
+        assert!(matches!(c_u64.read(&net), CtlVal::Ints(v) if v == [123_456]));
+        assert_eq!(
+            c_u64.store_ints(&net, &[-1]),
+            Err(KernelError::InvalidArgument)
+        );
+
+        assert!(matches!(c_txt.read(&net), CtlVal::Text(s) if s == "cubic"));
+        assert_eq!(
+            c_txt.store_text(&net, "reno"),
+            Err(KernelError::PermissionDenied)
+        );
+    }
+}

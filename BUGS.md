@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **sysctl: an entry is a product type with dummy handlers** (C4). `Ctl`
-  (`sysctl.rs`) and `NetCtl` (`net/sysctl.rs`) carry numeric show/store
-  plus `text: Option<Text>`: numeric entries write `text: None`, string
-  entries supply fake numeric handlers (`no_ints`, `ro`). Linux:
-  proc_dointvec_minmax, proc_dostring. Use an enum of `Ints` and `Text`
-  handlers, with const constructors for the atomic-with-range case.
 - **tree-wide: boot self-tests run under separate harnesses** (C4).
   `main.rs` runs `sync::waitqueue::run_locking_tests` (assert-panicking,
   its own banner, a test of mm's `PageGuard`) and then `selftest::start`
