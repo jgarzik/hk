@@ -570,14 +570,19 @@ impl BpfMapOps for BpfHashMap {
 
 // BPF Array Map
 
+/// Maximum lock shards for [`BpfArrayMap`] so per-CPU counter arrays do not
+/// contend on a single lock while keeping per-map lock overhead bounded.
+const ARRAY_MAX_SHARDS: usize = 64;
+
 /// Array map implementation (Linux `bpf_array`)
 ///
-/// Entries are accessed by u32 index (stored in key). The array is
-/// pre-allocated as one contiguous zero-initialized buffer of
-/// `max_entries * value_size` bytes under a single `IrqSpinlock`.
+/// Entries are accessed by u32 index (stored in key). Values are pre-allocated
+/// zero-initialized across up to `ARRAY_MAX_SHARDS` striped `IrqSpinlock<Vec<u8>>`
+/// shards (`shard = index % shards.len()`, `local = index / shards.len()`) so
+/// distinct indices/CPUs do not serialize on one lock.
 pub(super) struct BpfArrayMap {
-    /// Flat contiguous value area (`max_entries * value_size` bytes)
-    data: IrqSpinlock<Vec<u8>>,
+    /// Striped value shards (`sum(shard.len()) == max_entries * value_size`)
+    shards: alloc::boxed::Box<[IrqSpinlock<Vec<u8>>]>,
     /// Value size in bytes
     value_size: u32,
     /// Number of entries (key is always u32)
@@ -601,23 +606,38 @@ impl BpfArrayMap {
             return Err(KernelError::InvalidArgument);
         }
 
-        let total = (max_entries as usize)
+        // Guard total footprint against usize overflow before slicing into shards.
+        let _total = (max_entries as usize)
             .checked_mul(value_size as usize)
             .ok_or(KernelError::OutOfMemory)?;
-        let buf = crate::util::kmem::try_vec(total, 0u8)?;
+        let num_shards = (max_entries as usize).min(ARRAY_MAX_SHARDS);
+        let mut shards = Vec::new();
+        shards
+            .try_reserve_exact(num_shards)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        for s in 0..num_shards {
+            let count = (max_entries as usize - 1 - s) / num_shards + 1;
+            let bytes = count * value_size as usize;
+            let buf = crate::util::kmem::try_vec(bytes, 0u8)?;
+            shards.push(IrqSpinlock::new(buf));
+        }
 
         try_arc(Self {
-            data: IrqSpinlock::new(buf),
+            shards: shards.into_boxed_slice(),
             value_size,
             max_entries,
         })
     }
 
-    /// Byte range of slot `index` inside `self.data` (caller validated `index < self.max_entries`).
+    /// Shard reference and byte offset of `index` inside that shard
+    /// (caller validated `index < self.max_entries`).
     #[inline]
-    fn slot_range(&self, index: u32) -> core::ops::Range<usize> {
-        let start = index as usize * self.value_size as usize;
-        start..start + self.value_size as usize
+    fn slot_loc(&self, index: u32) -> (&IrqSpinlock<Vec<u8>>, usize) {
+        let n = self.shards.len();
+        let idx = index as usize;
+        let shard = &self.shards[idx % n];
+        let base = (idx / n) * self.value_size as usize;
+        (shard, base)
     }
 
     /// Convert key bytes to index
@@ -638,9 +658,9 @@ impl BpfMapOps for BpfArrayMap {
         if out.len() != self.value_size as usize {
             return false;
         }
-        let range = self.slot_range(index);
-        let buf = self.data.lock();
-        out.copy_from_slice(&buf[range]);
+        let (shard, base) = self.slot_loc(index);
+        let buf = shard.lock();
+        out.copy_from_slice(&buf[base..base + self.value_size as usize]);
         true
     }
 
@@ -655,8 +675,8 @@ impl BpfMapOps for BpfArrayMap {
         if slot >= self.max_entries || end > self.value_size as usize {
             return false;
         }
-        let base = slot as usize * self.value_size as usize;
-        let buf = self.data.lock();
+        let (shard, base) = self.slot_loc(slot);
+        let buf = shard.lock();
         out.copy_from_slice(&buf[base + off..base + end]);
         true
     }
@@ -668,8 +688,8 @@ impl BpfMapOps for BpfArrayMap {
         if slot >= self.max_entries || end > self.value_size as usize {
             return false;
         }
-        let base = slot as usize * self.value_size as usize;
-        let mut buf = self.data.lock();
+        let (shard, base) = self.slot_loc(slot);
+        let mut buf = shard.lock();
         buf[base + off..base + end].copy_from_slice(data);
         true
     }
@@ -682,8 +702,8 @@ impl BpfMapOps for BpfArrayMap {
         if end > self.value_size as usize {
             return None;
         }
-        let base = slot as usize * self.value_size as usize;
-        let mut buf = self.data.lock();
+        let (shard, base) = self.slot_loc(slot);
+        let mut buf = shard.lock();
         Some(apply_slot_atomic(&mut buf[base + off..base + end], op))
     }
 
@@ -700,9 +720,9 @@ impl BpfMapOps for BpfArrayMap {
             return Err(KernelError::AlreadyExists);
         }
 
-        let range = self.slot_range(index);
-        let mut buf = self.data.lock();
-        buf[range].copy_from_slice(value);
+        let (shard, base) = self.slot_loc(index);
+        let mut buf = shard.lock();
+        buf[base..base + self.value_size as usize].copy_from_slice(value);
         Ok(())
     }
 
@@ -1019,6 +1039,27 @@ mod tests {
 
         // Linux array_map_delete_elem returns EINVAL
         assert_eq!(map.delete(&key), Err(KernelError::InvalidArgument));
+
+        // Multi-shard array map (> ARRAY_MAX_SHARDS) isolates every entry across
+        // striped shards and wraps cleanly at shard boundaries.
+        let big = BpfArrayMap::new(8, 130).unwrap();
+        assert_eq!(big.shards.len(), ARRAY_MAX_SHARDS);
+        for i in 0u32..130 {
+            let v = u64::from(i) * 17 + 1;
+            big.update(&i.to_ne_bytes(), &v.to_ne_bytes(), BPF_ANY)
+                .unwrap();
+        }
+        for i in 0u32..130 {
+            let mut got = [0u8; 8];
+            assert!(big.lookup(&i.to_ne_bytes(), &mut got));
+            assert_eq!(u64::from_ne_bytes(got), u64::from(i) * 17 + 1);
+            assert_eq!(
+                big.atomic_slot(i, 0, 8, SlotAtomic::Add(1)),
+                Some(u64::from(i) * 17 + 1)
+            );
+            assert!(big.read_slot(i, 0, &mut got));
+            assert_eq!(u64::from_ne_bytes(got), u64::from(i) * 17 + 2);
+        }
     }
 
     #[test]
