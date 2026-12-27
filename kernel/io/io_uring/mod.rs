@@ -3043,14 +3043,15 @@ mod tests {
             ));
         };
 
-        // Arm out of order + a timer-only timeout (count == 0).
+        // Arm out of order + huge count (>= 1<<63) + timer-only timeout (count == 0).
         arm_timeout(50, 5);
         arm_timeout(99, 0);
+        arm_timeout(77, u64::MAX);
         arm_timeout(10, 1);
         arm_timeout(30, 3);
         arm_timeout(31, 3);
 
-        // Verify sorted head order: counts [1, 3, 3, 5] then timer-only [99].
+        // Verify sorted head order: counts [1, 3, 3, 5, u64::MAX] then timer-only [99].
         let order: Vec<u64> = ring
             .cq
             .lock()
@@ -3058,9 +3059,10 @@ mod tests {
             .iter()
             .map(|a| a.user_data)
             .collect();
-        assert_eq!(order, [10, 30, 31, 50, 99]);
+        assert_eq!(order, [10, 30, 31, 50, 77, 99]);
 
-        // Post CQEs 1..=5 and verify each count timeout fires at its exact count.
+        // Post CQEs 1..=5 and verify each count timeout fires at its exact count
+        // (and huge count 77 does NOT wrap negative or fire early).
         ring.post_cqe(101, 0, 0);
         assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 101);
         let c = ring.rings.test_pop_cqe().unwrap();
@@ -3086,8 +3088,9 @@ mod tests {
         assert_eq!(ring.rings.test_pop_cqe().unwrap().user_data, 50);
         assert!(ring.rings.test_pop_cqe().is_none());
 
-        // Only the timer-only timeout remains armed.
-        assert_eq!(ring.cq.lock().timeouts.len(), 1);
+        // Huge-count and timer-only timeouts remain armed.
+        assert_eq!(ring.cq.lock().timeouts.len(), 2);
+        assert_eq!(timeout::cancel_timeouts(&ring, 77, false), 1);
         assert_eq!(timeout::cancel_timeouts(&ring, 99, false), 1);
         assert!(ring.cq.lock().timeouts.is_empty());
         timeout::reap_done_timeouts(&ring);
@@ -3137,6 +3140,22 @@ mod tests {
         assert_eq!(ring.polls.lock().len(), 12);
         // Non-existent user_data hits one bucket and cancels 0.
         assert_eq!(poll::cancel_polls(&ring, 9999, true), 0);
+
+        // Verify `PollHash::remove` is a safe no-op while an arm is still
+        // linked on a detached `ArcList` returned by `take_by_user_data`.
+        let mut taken = ring.polls.lock().take_by_user_data(100, false);
+        assert_eq!(taken.len(), 1);
+        assert_eq!(ring.polls.lock().len(), 11);
+        {
+            let parked = taken.front().expect("parked arm");
+            assert!(ring.polls.lock().remove(parked).is_none());
+            assert_eq!(ring.polls.lock().len(), 11);
+        }
+        while let Some(arm) = taken.pop_front() {
+            // Re-insert so the wakeup below drains and drops `inflight` cleanly.
+            ring.polls.lock().insert(arm);
+        }
+        assert_eq!(ring.polls.lock().len(), 12);
 
         // Waking polls completes them cleanly via O(1) PollHash::remove.
         mock.ready.store(POLLIN, Ordering::Release);

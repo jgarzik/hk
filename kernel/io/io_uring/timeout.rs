@@ -352,7 +352,7 @@ pub(super) fn issue_timeout_with_tail(
             true
         } else {
             if prep.count > 0 {
-                let target_seq = cq.cq_seq.wrapping_add(prep.count);
+                let target_seq = cq.cq_seq.saturating_add(prep.count);
                 arm.target_seq.store(target_seq, Ordering::Release);
                 // Keep count-based timeouts sorted ascending by `target_seq`
                 // at the front of `cq.timeouts`, ahead of timer-only entries
@@ -361,12 +361,7 @@ pub(super) fn issue_timeout_with_tail(
                     .timeouts
                     .iter()
                     .take_while(|e| {
-                        e.has_count
-                            && (e
-                                .target_seq
-                                .load(Ordering::Acquire)
-                                .wrapping_sub(target_seq) as i64)
-                                <= 0
+                        e.has_count && e.target_seq.load(Ordering::Acquire) <= target_seq
                     })
                     .last()
                     .map(core::ptr::from_ref);
@@ -442,26 +437,31 @@ pub(super) fn flush_count_timeouts_locked(ring: &IoRing, cq: &mut Cq) -> bool {
     let seq = cq.cq_seq;
     let mut any_tail = false;
     while let Some(front) = cq.timeouts.front() {
-        if !front.has_count
-            || (seq.wrapping_sub(front.target_seq.load(Ordering::Acquire)) as i64) < 0
-        {
+        if !front.has_count || seq < front.target_seq.load(Ordering::Acquire) {
             break;
         }
         let Some(arm) = cq.timeouts.pop_front() else {
             break;
         };
-        if !arm.done.swap(true, Ordering::AcqRel) {
+        let was_done = arm.done.swap(true, Ordering::AcqRel);
+        debug_assert!(!was_done, "timeout linked on cq.timeouts already done");
+        let (ud, sqe_flags) = if !was_done {
             let _ = arm.timer.try_cancel();
-            let ud = arm.user_data;
-            let sqe_flags = arm.sqe_flags;
             if arm.has_tail {
                 arm.tail_continue.store(true, Ordering::Release);
                 any_tail = true;
             }
-            cq.reap_timeouts.push_back(arm);
-            if sqe_flags & IOSQE_CQE_SKIP_SUCCESS == 0 {
-                ring.post_cqe_locked(cq, ud, 0, 0, false);
-            }
+            (Some(arm.user_data), arm.sqe_flags)
+        } else {
+            (None, 0)
+        };
+        // Always defer `Arc<TimeoutArm>` drop to `reap_timeouts` so we never
+        // drop a `TimeoutArm` under `IoRing.cq` `IrqSpinlock`.
+        cq.reap_timeouts.push_back(arm);
+        if let Some(ud) = ud
+            && sqe_flags & IOSQE_CQE_SKIP_SUCCESS == 0
+        {
+            ring.post_cqe_locked(cq, ud, 0, 0, false);
         }
     }
     any_tail

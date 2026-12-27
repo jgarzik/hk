@@ -675,8 +675,9 @@ fn pl011_probe(
         let size = (a.size as usize).max(PL011_LEN);
         // SAFETY: MMIO range reported by the AMBA bus device for this PL011.
         let virt = unsafe { crate::mm::pgtable::ioremap::ioremap(a.base, size as u64) }?;
-        // SAFETY: `ioremap` returned a non-null permanent MMIO mapping of `size` bytes.
-        let regs = unsafe { IoMem::new(NonNull::new_unchecked(virt), size) };
+        let base = NonNull::new(virt).ok_or(crate::util::error::KernelError::OutOfMemory)?;
+        // SAFETY: `ioremap` returned a permanent MMIO mapping of `size` bytes.
+        let regs = unsafe { IoMem::new(base, size) };
         UART.bind_and_init(a.base, regs);
     }
     register_console();

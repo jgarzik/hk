@@ -76,8 +76,13 @@ enum PollTarget {
 
 /// One armed `IORING_OP_POLL_ADD` request backed by real [`PollReg`] entries.
 pub struct PollArm {
-    /// Intrusive link in `IoRing.polls` (`PollHash` bucket list).
+    /// Intrusive link in `IoRing.polls` (`PollHash` bucket list) or a
+    /// detached cancellation list after `PollHash::take_*`.
     link: Link,
+    /// True strictly while linked in `IoRing.polls` (read/written exclusively
+    /// under `IoRing.polls`, so `PollHash::remove` never touches a node parked
+    /// on another thread's detached cancellation `ArcList`).
+    in_polls: AtomicBool,
     ring: Weak<IoRing>,
     owner_tctx: Weak<Tctx>,
     pub user_data: u64,
@@ -128,6 +133,7 @@ impl PollHash {
 
     /// Insert an unlinked `PollArm` into its `user_data` bucket (O(1), infallible).
     pub(super) fn insert(&mut self, arm: Arc<PollArm>) {
+        arm.in_polls.store(true, Ordering::Relaxed);
         let idx = Self::bucket_idx(arm.user_data);
         self.buckets[idx].push_back(arm);
         self.len += 1;
@@ -136,12 +142,13 @@ impl PollHash {
     /// Remove `arm` in O(1) if it is still linked in this table, returning the
     /// table's `Arc` reference so the caller can drop it after unlocking.
     pub(super) fn remove(&mut self, arm: &PollArm) -> Option<Arc<PollArm>> {
-        if !arm.link.is_linked() {
+        if !arm.in_polls.swap(false, Ordering::Relaxed) {
             return None;
         }
         let idx = Self::bucket_idx(arm.user_data);
-        // SAFETY: `arm.link.is_linked()` is checked under `IoRing.polls`, and
-        // every `PollArm` is linked exclusively into `buckets[bucket_idx(user_data)]`.
+        // SAFETY: `in_polls` is read and mutated exclusively under `IoRing.polls`,
+        // so seeing `true` guarantees `arm` is currently linked in
+        // `self.buckets[idx]` and not on any detached cancellation list.
         let owned = unsafe { self.buckets[idx].remove(arm) };
         self.len -= 1;
         Some(owned)
@@ -156,6 +163,7 @@ impl PollHash {
         self.buckets[idx].move_if(&mut out, |arm| {
             if arm.user_data == target && (all || !found) {
                 found = true;
+                arm.in_polls.store(false, Ordering::Relaxed);
                 true
             } else {
                 false
@@ -173,7 +181,14 @@ impl PollHash {
     ) -> ArcList<PollAdapter> {
         let mut out = ArcList::<PollAdapter>::new();
         for bucket in self.buckets.iter_mut() {
-            bucket.move_if(&mut out, &mut pred);
+            bucket.move_if(&mut out, |arm| {
+                if pred(arm) {
+                    arm.in_polls.store(false, Ordering::Relaxed);
+                    true
+                } else {
+                    false
+                }
+            });
         }
         self.len -= out.len();
         out
@@ -183,7 +198,10 @@ impl PollHash {
     pub(super) fn take_all(&mut self) -> ArcList<PollAdapter> {
         let mut out = ArcList::<PollAdapter>::new();
         for bucket in self.buckets.iter_mut() {
-            bucket.move_if(&mut out, |_| true);
+            bucket.move_if(&mut out, |arm| {
+                arm.in_polls.store(false, Ordering::Relaxed);
+                true
+            });
         }
         self.len = 0;
         out
@@ -288,6 +306,7 @@ impl PollArm {
         })?))?;
         let arm = try_arc(Self {
             link: Link::new(),
+            in_polls: AtomicBool::new(false),
             ring: Arc::downgrade(&req.ring),
             owner_tctx,
             user_data: req.user_data,

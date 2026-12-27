@@ -357,8 +357,6 @@ pub struct StdoutPl011<'a> {
     pub opts: Option<&'a str>,
     /// CPU-translated physical base address from the node's `reg` property.
     pub base: u64,
-    /// Register region size in bytes (at least 0x1000).
-    pub size: u64,
 }
 
 /// Resolve DT `/chosen/stdout-path` (stripping optional `:options` and
@@ -378,6 +376,9 @@ pub fn parse_stdout_pl011<'a>(dt: &DeviceTree<'a>) -> Option<StdoutPl011<'a>> {
             .as_str()?
     };
     let node = dt.find_node(node_path)?;
+    if !node.is_available() {
+        return None;
+    }
     let is_pl011 = node
         .compatible()
         .is_some_and(|c| c.split('\0').any(|s| s == "arm,pl011"))
@@ -385,12 +386,11 @@ pub fn parse_stdout_pl011<'a>(dt: &DeviceTree<'a>) -> Option<StdoutPl011<'a>> {
     if !is_pl011 {
         return None;
     }
-    let (base, raw_size) = dt.reg_ranges(&node).into_iter().next()?;
+    let (base, _) = dt.reg_ranges(&node).into_iter().next()?;
     Some(StdoutPl011 {
         name: "ttyAMA0",
         opts,
         base,
-        size: raw_size.max(0x1000),
     })
 }
 
@@ -1062,7 +1062,6 @@ mod tests {
                 name: "ttyAMA0",
                 opts: None,
                 base: 0x1c09_0000,
-                size: 0x1000,
             })
         );
 
@@ -1095,9 +1094,26 @@ mod tests {
                 name: "ttyAMA0",
                 opts: Some("115200n8"),
                 base: 0x0900_1000,
-                size: 0x1000,
             })
         );
+
+        // Disabled PL011 stdout-path returns None
+        let disabled = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("chosen")
+            .str("stdout-path", "/pl011@1c090000")
+            .end()
+            .begin("pl011@1c090000")
+            .str("compatible", "arm,pl011")
+            .str("status", "disabled")
+            .cells("reg", &[0, 0x1c09_0000, 0, 0x1000])
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&disabled).unwrap();
+        assert_eq!(parse_stdout_pl011(&dt), None);
 
         // Non-PL011 stdout-path returns None
         let other = Fdt::new()
