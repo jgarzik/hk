@@ -2596,7 +2596,7 @@ pub struct Zone {
   - Common entry: page lock by trylock (never waits), DMA-pin check
     (`maybe_dma_pinned`), and `PG_WRITEBACK` check.
   - Classification & pinning: anon pages classify via `PG_ANON`; non-anon
-    page-cache pages call `filemap::classify_reclaim_folio` (checks
+    page-cache pages call `vmscan::classify_reclaim_folio` (checks
     `PG_UPTODATE`, `locked_mapping`, `AsFlags::UNEVICTABLE`,
     `AsFlags::SHMEM`, and
     `host_igrab`). Regular file pages additionally take
@@ -2615,7 +2615,7 @@ pub struct Zone {
     `VM_LOCKED` or DMA-pinned mapping stops unmap as `Unevictable`.
   - Kind-specific writeout/swapout (`pageout`):
     - Anon: `swap_write_page` with only `PG_locked` held (block I/O sleeps).
-    - File: `filemap::reclaim_writepage` (`Aops::writepage` with only
+    - File: `vmscan::reclaim_writepage` (`Aops::writepage` with only
       `PG_locked` + `s_umount` read held; permitted ONLY for `kswapd0` via
       `ScanControl.may_writepage`).
     - Shmem/tmpfs (`PG_SWAPBACKED` on `InactiveAnon`/`ActiveAnon` for
@@ -2625,7 +2625,7 @@ pub struct Zone {
       `swap_write_page` (only `PG_locked` held during I/O), and takes the
       XArray slot ref (`swap_duplicate`).
   - Shared `remove_mapping` + free: anon calls `swap_state::delete_frozen`
-    under the swap-cache lock; file and shmem share `filemap::remove_mapping`
+    under the swap-cache lock; file and shmem share `vmscan::remove_mapping`
     (`filemap_release_folio` under `PG_locked` + `i_private_lock` for regular
     files, then refcount freeze `2 -> 0` + XArray erase or `xa_mk_swap(e)`
     replacement under `i_pages.lock()`, followed by `swapcache_clear(e)`
@@ -3140,7 +3140,7 @@ buffer lock.)
   `RATELIMIT_PAGES`. Events for /proc/vmstat (`vmstat::count`, Linux
   count_vm_events) are such per-CPU words too, never folded: the reader
   sums them.
-- Reclaim and drop_caches (`shrink_cache`, `drop_pagecache`) walk
+- Reclaim and drop_caches (`vmscan::shrink_cache`, `filemap::drop_pagecache`) walk
   the cached inodes in place, allocating nothing: one inode reference
   at a time is taken under its inode-cache bucket lock (or the block
   device registry lock), then its clean pages are dropped with no lock

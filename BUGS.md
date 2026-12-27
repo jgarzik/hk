@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **mm: `mm/cache/filemap.rs` fronts for shmem and truncate, holds
-  reclaim glue** (C5). It re-exports functions of `mm/cache/shmem.rs`
-  and `mm/cache/truncate.rs`, which outside callers reach as
-  `filemap::*`, and hosts reclaim-only code (`classify_reclaim_folio`,
-  `reclaim_writepage`, `remove_mapping`, `shrink_cache`). Drop the
-  re-exports; move the reclaim helpers beside `KernelReclaimOps`.
 - **mm: vm.swappiness is registered in `mm/alloc/frame_alloc.rs`** (C5).
   `VM_CTLS` (`mm/alloc/frame_alloc.rs`) registers vm/swappiness through
   pub `vmscan::swappiness`/`set_swappiness`, which exist for that table;

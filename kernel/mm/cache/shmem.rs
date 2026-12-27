@@ -16,7 +16,7 @@ use crate::util::error::KernelError;
 /// Encode a `SwapEntry` as an `i_pages` XArray value (bit 0 = 1; physical
 /// page addresses are 4 KiB-aligned so bit 0 is always 0).
 #[inline]
-pub(super) fn xa_mk_swap(e: SwapEntry) -> u64 {
+pub(in crate::mm) fn xa_mk_swap(e: SwapEntry) -> u64 {
     debug_assert!(e.is_valid());
     (e.raw() << 1) | 1
 }
@@ -203,7 +203,7 @@ fn undo_falloc(m: &AddressSpace, first: u64, last: u64) {
 
 /// Allocate a swap slot, write the unmapped locked shmem page `phys` to swap,
 /// and acquire the XArray swap-slot reference (`SWAP_HAS_CACHE | 1`) in
-/// preparation for `filemap::remove_mapping(..., Some(e))` (Linux
+/// preparation for `vmscan::remove_mapping(..., Some(e))` (Linux
 /// `shmem_writeout`).
 ///
 /// Called by `vmscan::shrink_folio_list` after locking, reference checking,

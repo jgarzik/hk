@@ -1,5 +1,4 @@
-//! The page cache of one file (Linux mm/filemap.c, mm/truncate.c,
-//! include/linux/pagemap.h)
+//! The page cache of one file (Linux mm/filemap.c, include/linux/pagemap.h)
 //!
 //! Every inode has an [`AddressSpace`] (Linux `inode->i_data`): its
 //! cached pages by page index in an [`XArray`] (`i_pages`). A cached
@@ -186,11 +185,11 @@ static NO_AOPS: NoAops = NoAops;
 /// The page cache of one file (Linux struct address_space)
 pub struct AddressSpace {
     /// Cached pages by index (Linux i_pages; its lock is the xa_lock)
-    pub(super) i_pages: Spinlock<XArray>,
+    pub(in crate::mm) i_pages: Spinlock<XArray>,
     /// Resident RAM pages in `i_pages`
-    pub(super) nrpages: AtomicU64,
+    pub(in crate::mm) nrpages: AtomicU64,
     /// Swapped-out shmem entries in `i_pages` (Linux shmem_inode_info.swapped)
-    pub(super) swapped: AtomicU64,
+    pub(in crate::mm) swapped: AtomicU64,
     /// Its [`AsFlags`], set once at the inode's making
     flags: AtomicU32,
     /// The filesystem's I/O
@@ -308,7 +307,7 @@ impl AddressSpace {
         self.acct.get().map_or(Ok(()), |a| a.charge(1))
     }
 
-    pub(super) fn uncharge(&self, pages: u64) {
+    pub(in crate::mm) fn uncharge(&self, pages: u64) {
         if let Some(a) = self.acct.get()
             && pages != 0
         {
@@ -368,7 +367,7 @@ impl AddressSpace {
         self.swapped.load(Ordering::Relaxed)
     }
 
-    pub(super) fn key(&self) -> u64 {
+    pub(in crate::mm) fn key(&self) -> u64 {
         core::ptr::from_ref::<Self>(self) as u64
     }
 }
@@ -382,7 +381,7 @@ impl Drop for AddressSpace {
 use crate::mm::alloc::vmstat::{Item, add as vm_add, read as vm_read};
 
 /// `d` pages entered (or left) the cache of `m`
-pub(super) fn count_file(m: &AddressSpace, d: i64) {
+pub(in crate::mm) fn count_file(m: &AddressSpace, d: i64) {
     vm_add(Item::FilePages, d);
     if m.has_flag(AsFlags::UNEVICTABLE) {
         vm_add(Item::Unevictable, d);
@@ -456,7 +455,7 @@ pub fn cancel_dirty(m: &AddressSpace, phys: u64) {
 }
 
 /// Clear the page's dirty bit; true (and uncounted) if it was set
-pub(super) fn test_clear_dirty(pg: &Page) -> bool {
+pub(in crate::mm) fn test_clear_dirty(pg: &Page) -> bool {
     let was = pg.test_and_clear_flag(PageFlags::DIRTY);
     if was {
         count_dirty(-1);
@@ -464,7 +463,7 @@ pub(super) fn test_clear_dirty(pg: &Page) -> bool {
     was
 }
 
-pub(super) fn page(phys: u64) -> &'static Page {
+pub(in crate::mm) fn page(phys: u64) -> &'static Page {
     phys_to_page(PhysAddr::new(phys)).expect("page cache frame outside RAM")
 }
 
@@ -900,7 +899,7 @@ pub fn folio_mark_dirty_lock(phys: u64) {
 ///
 /// # Safety
 /// The caller holds the page's lock as long as the borrow lives.
-pub(super) unsafe fn locked_mapping<'a>(phys: u64) -> Option<&'a AddressSpace> {
+pub(in crate::mm) unsafe fn locked_mapping<'a>(phys: u64) -> Option<&'a AddressSpace> {
     let pg = page(phys);
     if pg.has_any_flag(PageFlags::ANON | PageFlags::SLAB) {
         return None;
@@ -1486,7 +1485,7 @@ pub fn fault(inode: &Inode, index: u64, major: &mut bool) -> Result<LockedFolio,
 /// superblock's, the block devices' on the bdev superblock) until it
 /// returns false; no allocation. `reclaim`: skip a superblock whose
 /// s_umount is not free at once (reclaim may run under one)
-fn for_each_cache_inode(reclaim: bool, f: &mut dyn FnMut(&Inode) -> bool) {
+pub(in crate::mm) fn for_each_cache_inode(reclaim: bool, f: &mut dyn FnMut(&Inode) -> bool) {
     use crate::fs::superblock::{iterate_supers, iterate_supers_trylock};
     let mut more = true;
     let each = |sb: &alloc::sync::Arc<crate::fs::superblock::SuperBlock>| {
@@ -1500,187 +1499,6 @@ fn for_each_cache_inode(reclaim: bool, f: &mut dyn FnMut(&Inode) -> bool) {
     } else {
         iterate_supers(each);
     }
-}
-
-/// Classification of a locked non-anonymous page-cache folio for reclaim.
-pub enum ReclaimMapping {
-    /// Regular page-cache file folio (`inode` pinned via `igrab`)
-    File { inode: InodeRef, index: u64 },
-    /// Tmpfs / shmem folio (`AS_SHMEM`, `inode` pinned via `igrab`)
-    Shmem { inode: InodeRef, index: u64 },
-    /// Mapping is marked `AS_UNEVICTABLE` (ramfs, `noswap` tmpfs)
-    Unevictable,
-    /// Not ready for reclaim (not uptodate, detached from mapping, or inode dying)
-    NotReady,
-}
-
-/// Test whether an isolated active file page was recently referenced (used by
-/// `vmscan::shrink_active_list` for `ActiveFile`). Locks the page via trylock
-/// to safely read its `AddressSpace`.
-pub fn active_file_referenced(phys: u64) -> bool {
-    let Some(_guard) = PageGuard::try_lock(PhysAddr::new(phys)) else {
-        return true;
-    };
-    let pg = page(phys);
-    // Match Linux shrink_active_list: clear PTE young bits and PG_REFERENCED;
-    // keep active ONLY unevictable, VM_LOCKED, or referenced executable file
-    // code pages (VM_EXEC && !AS_SHMEM). All other active pages demote to
-    // inactive so active lists actually drain under memory pressure.
-    let _ = pg.test_clear_referenced();
-    // SAFETY: page lock is held across the borrow of `m`.
-    match unsafe { locked_mapping(phys) } {
-        Some(m) => {
-            if m.has_flag(AsFlags::UNEVICTABLE) {
-                true
-            } else {
-                let index = pg.index();
-                let (refs, locked, exec) =
-                    crate::mm::vma::rmap::folio_referenced_file(m, index, phys);
-                locked || (!m.has_flag(AsFlags::SHMEM) && refs > 0 && exec)
-            }
-        }
-        None => false,
-    }
-}
-
-/// Classify a locked non-anonymous page-cache folio and pin its host inode via
-/// `host_igrab` for `vmscan::shrink_folio_list`.
-///
-/// The returned `InodeRef` MUST be stored in a binding that outlives `_lock`
-/// so `PG_locked` always unlocks before a final `iput`.
-pub fn classify_reclaim_folio(phys: u64, _lock: &FolioLock<'_>) -> ReclaimMapping {
-    // Never reclaim or swap out a `!PG_UPTODATE` page (e.g. an unzeroed
-    // `fallocate` placeholder), or subsequent `shmem_swapin()` would mark
-    // stale RAM uptodate.
-    if !uptodate(phys) {
-        return ReclaimMapping::NotReady;
-    }
-    // SAFETY: `_lock` proves `PG_locked` is held across this call; `m` is only
-    // borrowed locally to inspect flags and call `host_igrab`.
-    let Some(m) = (unsafe { locked_mapping(phys) }) else {
-        return ReclaimMapping::NotReady;
-    };
-    if m.has_flag(AsFlags::UNEVICTABLE) {
-        return ReclaimMapping::Unevictable;
-    }
-    let is_shmem = m.has_flag(AsFlags::SHMEM);
-    let Some(inode) = host_igrab(m) else {
-        return ReclaimMapping::NotReady;
-    };
-    let index = page(phys).index();
-    if is_shmem {
-        ReclaimMapping::Shmem { inode, index }
-    } else {
-        ReclaimMapping::File { inode, index }
-    }
-}
-
-/// Write back one unmapped, locked, dirty file page during reclaim (Linux
-/// `pageout` file branch). Caller holds `PG_locked` and `s_umount` read lock
-/// and has already unmapped all PTEs via `try_to_unmap_file`.
-pub fn reclaim_writepage(
-    inode: &Inode,
-    lock: &FolioLock<'_>,
-    index: u64,
-) -> Result<(), KernelError> {
-    let m = inode.i_mapping();
-    let phys = lock.phys_u64();
-    let pg = page(phys);
-    {
-        let mut pages = m.i_pages.lock();
-        pages.clear_mark(index, MARK_DIRTY);
-        pages.set_mark(index, MARK_WRITEBACK);
-    }
-    // `try_to_unmap_file()` already unmapped every PTE under the page lock,
-    // so no blocking `mkclean()` (`i_mmap.read()`) is needed here.
-    let write_res = if test_clear_dirty(pg) {
-        m.aops().writepage(inode, lock, index)
-    } else {
-        Ok(())
-    };
-    m.i_pages.lock().clear_mark(index, MARK_WRITEBACK);
-    if let Err(e) = write_res {
-        mapping_set_error(inode, e);
-        return Err(e);
-    }
-    Ok(())
-}
-
-/// Remove a locked, unmapped file or shmem folio from `m.i_pages` by
-/// atomically freezing its refcount `2 -> 0` under `m.i_pages.lock()`
-/// (Linux `__remove_mapping`).
-///
-/// - `swap == None` (regular file): releases private buffers via
-///   `filemap_release_folio`, verifies clean & not under writeback, erases the
-///   XArray entry, decrements `nrpages` / `NR_FILE_PAGES`, and uncharges
-///   `PageAcct`.
-/// - `swap == Some(e)` (shmem): replaces the XArray entry with `xa_mk_swap(e)`,
-///   decrements `nrpages`, increments `swapped`, clears `SWAP_HAS_CACHE`
-///   (keeping tmpfs `used_blocks` charged while swapped), and decrements
-///   `NR_FILE_PAGES` / `NR_SHMEM`. On freeze failure, releases both the XArray
-///   swap reference and `SWAP_HAS_CACHE`.
-///
-/// Returns `true` if frozen and detached (caller unlocks frozen and calls
-/// `FRAME_ALLOCATOR.free_frozen`).
-pub fn remove_mapping(m: &AddressSpace, phys: u64, index: u64, swap: Option<SwapEntry>) -> bool {
-    let pg = page(phys);
-    if swap.is_none() && !filemap_release_folio(m, phys) {
-        return false;
-    }
-
-    let frozen = {
-        let mut pages = m.i_pages.lock();
-        let state_ok = pg.mapping_key() == m.key()
-            && pages.load(index) == phys
-            && (swap.is_some() || (!page_dirty(phys) && !writeback(phys)));
-        if state_ok && pg.try_freeze_refcount(2, 0) {
-            match swap {
-                Some(e) => {
-                    let old = pages.store(index, super::shmem::xa_mk_swap(e), None);
-                    debug_assert_eq!(old, Some(phys));
-                    crate::sync::Sole::sole_add(&m.swapped, 1);
-                }
-                None => {
-                    let old = pages.erase(index);
-                    debug_assert_eq!(old, phys);
-                }
-            }
-            pg.clear_mapping_key();
-            crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
-            true
-        } else {
-            false
-        }
-    };
-
-    match (swap, frozen) {
-        (Some(e), true) => {
-            crate::mm::reclaim::swap::swapfile::swapcache_clear(e);
-            // Swapped shmem pages leave RAM (NR_FILE_PAGES / NR_SHMEM decrease),
-            // while tmpfs `used_blocks` remains charged until truncated/evicted.
-            count_file(m, -1);
-        }
-        (Some(e), false) => {
-            crate::mm::reclaim::swap::swapfile::swap_free(e);
-            crate::mm::reclaim::swap::swapfile::swapcache_clear(e);
-        }
-        (None, true) => {
-            count_file(m, -1);
-            m.uncharge(1);
-        }
-        (None, false) => {}
-    }
-    frozen
-}
-
-/// Drop up to `nr` clean, unmapped page-cache pages (fallback helper)
-pub fn shrink_cache(nr: usize) -> usize {
-    let mut freed = 0;
-    for_each_cache_inode(true, &mut |inode| {
-        freed += super::truncate::invalidate_clean(inode, 0, u64::MAX) as usize;
-        freed < nr
-    });
-    freed
 }
 
 /// vm.drop_caches 1 (Linux drop_pagecache_sb over every superblock):
