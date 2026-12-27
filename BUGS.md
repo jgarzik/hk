@@ -1795,12 +1795,6 @@ layout (file splits and moves), C6 redesign.
   `RwFlags`; `import_single`, `import_iovec` and `check_fmode` have no
   outside callers; `io/aio/kiocb.rs` shares the name. Call the fs
   helpers; rename.
-- **io: ppoll and pselect6 open-code the temporary sigmask** (C4).
-  `sys_ppoll` and `sys_pselect6` (`io/poll_sys.rs`) read the mask
-  through `set_poll_sigmask` where epoll_pwait, io_getevents and
-  io_uring_enter use `signal::set_user_sigmask`; `poll_finish_ts` and
-  `poll_finish_tv` are one function per time type. Use
-  `set_user_sigmask`; one generic write-back.
 - **io: wakeup coalescing and per-task ring lists are built per user**
   (C4). aio (`PollIocb::schedule`) and io_uring
   (`PollArm::enqueue_work`) each implement the coalesced wakeup-to-work
