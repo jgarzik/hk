@@ -5,7 +5,7 @@ use core::sync::atomic::Ordering;
 
 use super::msg::cmsgs;
 use super::sock::Sock;
-use super::socket::{SO_MARK, SO_PRIORITY, SOL_SOCKET, mark_allowed, prio_allowed};
+use super::sock::{SO_MARK, SO_PRIORITY, SOL_SOCKET, mark_allowed, prio_allowed};
 use super::unix::scm::{SCM_CREDENTIALS, SCM_RIGHTS};
 use crate::util::error::KernelError;
 

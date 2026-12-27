@@ -26,7 +26,8 @@ use crate::io::poll::{
 };
 use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_WAITALL, RecvMsg, SendMsg};
 use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, sf};
-use crate::net::socket::{SO_INQ, SOCK_SEQPACKET, SOCK_STREAM, SOL_SOCKET};
+use crate::net::sock::{SO_INQ, SOL_SOCKET};
+use crate::net::socket::{SOCK_SEQPACKET, SOCK_STREAM};
 use crate::util::error::KernelError;
 
 use super::scm::{Creds, FpList, Scm, too_many_fds};

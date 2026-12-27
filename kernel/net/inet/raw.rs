@@ -57,10 +57,9 @@ use crate::net::mib::{INUSE_RAW, INUSE_RAW6, IPSTATS_MIB_OUTDISCARDS, IPSTATS_MI
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PROBE, RecvMsg, SendMsg};
 use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
 use crate::net::skb::{Ip6Meta, SkBuff};
-use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
+use crate::net::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::socket::{
-    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, SOL_SOCKET,
-    shut_bits,
+    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, shut_bits,
 };
 use crate::net::uapi::{Family, IPPROTO_ICMPV6, IPPROTO_MAX, IPPROTO_MH, IPPROTO_RAW, RouteType};
 use crate::net::{IpAddr, NetNamespace, udp};
@@ -1664,7 +1663,8 @@ mod tests {
             stmt(RET | K, 4),
             stmt(RET | K, 0),
         ];
-        s.sk.filter.write().prog = Some(Arc::new(Filter::new(prog).unwrap()));
+        s.sk.set_filter(Some(Arc::new(Filter::new(prog).unwrap())))
+            .unwrap();
 
         let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
         let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]);

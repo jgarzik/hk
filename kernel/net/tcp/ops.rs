@@ -21,10 +21,12 @@ use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
     RecvMsg, SendMsg,
 };
-use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock};
+use crate::net::sock::{
+    RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, SO_ERROR, SO_KEEPALIVE, SO_RCVLOWAT, SOL_SOCKET,
+    Sock,
+};
 use crate::net::socket::{
-    AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_ERROR, SO_KEEPALIVE,
-    SO_RCVLOWAT, SOL_SOCKET, shut_bits,
+    AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, shut_bits,
 };
 use crate::net::tcp::cb::Out;
 use crate::net::uapi::{Family, RouteType, SOL_TCP as PROTO_TCP};

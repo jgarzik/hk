@@ -1310,7 +1310,9 @@ mod tests {
             stmt(RET | K, 0x7fff_ffff),
             stmt(RET | K, 0),
         ];
-        srv.sk.filter.write().prog = Some(Arc::new(Filter::new(prog).unwrap()));
+        srv.sk
+            .set_filter(Some(Arc::new(Filter::new(prog).unwrap())))
+            .unwrap();
 
         // Client bound to `blocked_port`: SYN must be dropped by listener's cBPF filter!
         let cli_drop = make_tcp6(&net, true);
@@ -1552,7 +1554,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let pass_prog = alloc::vec![stmt(RET | K, 0x7fff_ffff)];
-        cli.sk.filter.write().prog = Some(Arc::new(Filter::new(pass_prog).unwrap()));
+        cli.sk
+            .set_filter(Some(Arc::new(Filter::new(pass_prog).unwrap())))
+            .unwrap();
 
         // Active connect to `::ffff:127.0.0.1:p4`.
         let mapped_dst = encode_sin6(Ipv6Addr::from_ipv4_mapped(lo4), p4, 0, 0);
@@ -1584,7 +1588,7 @@ mod tests {
                 .unwrap(),
             OptOut::Int(0x28)
         ));
-        assert!(cli.sk.filter.read().prog.is_some());
+        assert!(cli.sk.has_filter());
 
         let acc4 = srv4
             .accept(true)

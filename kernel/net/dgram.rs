@@ -21,8 +21,7 @@ use crate::net::inet::af_inet::{self, Inet};
 use crate::net::inet6::af_inet6::{self, Inet6};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
 use crate::net::skb::{InetCb, NetMeta, SkBuff, SkbCb, SkbQueue};
-use crate::net::sock::{RCV_SHUTDOWN, SHUTDOWN_MASK, Sock, sf};
-use crate::net::socket::SOL_SOCKET;
+use crate::net::sock::{RCV_SHUTDOWN, SHUTDOWN_MASK, SO_RXQ_OVFL, SOL_SOCKET, Sock, sf};
 use crate::net::{EtherType, IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::util::error::KernelError;
 
@@ -112,10 +111,9 @@ impl RxInfo {
     }
 }
 
-/// SCM_TIMESTAMP / SCM_TIMESTAMPNS (= SO_TIMESTAMP*_OLD), SO_RXQ_OVFL
+/// SCM_TIMESTAMP / SCM_TIMESTAMPNS (= SO_TIMESTAMP*_OLD)
 const SCM_TIMESTAMP: i32 = 29;
 const SCM_TIMESTAMPNS: i32 = 35;
-const SO_RXQ_OVFL: i32 = 40;
 
 /// Make a received skb (data at the payload to deliver) a datagram for
 /// a socket: its control message data and source port go in the cb

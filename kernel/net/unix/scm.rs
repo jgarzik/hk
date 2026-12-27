@@ -38,7 +38,7 @@ use crate::util::list::OwnedList;
 
 use super::gc::{self, Edge, VEntry, Vertex};
 use crate::net::msg::{MSG_CMSG_CLOEXEC, RecvMsg, cmsgs};
-use crate::net::socket::SOL_SOCKET;
+use crate::net::sock::SOL_SOCKET;
 use crate::task::ucount::{Ucount, UcountsRef};
 use crate::util::error::KernelError;
 

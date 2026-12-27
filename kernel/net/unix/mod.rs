@@ -91,11 +91,13 @@ use crate::io::fasync::{POLL_HUP, POLL_IN};
 use crate::io::poll::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::net::msg::{RecvMsg, SendMsg};
 use crate::net::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
-use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
+use crate::net::sock::{
+    RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, SO_INQ, SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD,
+    SO_RIGHTS_NOTRUNC, SOL_SOCKET, Sock, WakeHow, peercred_bytes, sf,
+};
 use crate::net::socket::{
-    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_INQ, SO_PEERCRED,
-    SO_PEERGROUPS, SO_PEERPIDFD, SO_RIGHTS_NOTRUNC, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET,
-    SOCK_STREAM, SOL_SOCKET,
+    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
+    SOCK_SEQPACKET, SOCK_STREAM,
 };
 use crate::net::{NetNamespace, NetRef};
 use crate::sync::Mutex as SMutex;
@@ -947,7 +949,7 @@ impl UnixSock {
         // visible, an unmapped id the overflow id (Linux cred_to_ucred:
         // pid_vnr, from_kuid_munged, from_kgid_munged)
         let ns = crate::ns::current_user_ns();
-        OptOut::Bytes(crate::net::socket::peercred_bytes(c.map(|c| {
+        OptOut::Bytes(peercred_bytes(c.map(|c| {
             let pid = c.pid.as_ref().map_or(0, |p| p.vnr()) as i32;
             (pid, ns.from_kuid_munged(c.uid), ns.from_kgid_munged(c.gid))
         })))

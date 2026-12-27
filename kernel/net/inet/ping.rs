@@ -46,9 +46,9 @@ use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checks
 use crate::net::inet6::route::ip6_route_output;
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_OOB, MSG_PROBE, MSG_TRUNC, RecvMsg, SendMsg};
 use crate::net::skb::SkBuff;
-use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
+use crate::net::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::socket::{
-    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOL_SOCKET, shut_bits,
+    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, shut_bits,
 };
 use crate::net::uapi::{Family, IPPROTO_ICMPV6, RouteType};
 use crate::net::{IpAddr, NetNamespace, udp};
@@ -1232,7 +1232,8 @@ mod tests {
             stmt(RET | K, 0x7fff_ffff),
             stmt(RET | K, 0),
         ];
-        s.sk.filter.write().prog = Some(Arc::new(Filter::new(prog).unwrap()));
+        s.sk.set_filter(Some(Arc::new(Filter::new(prog).unwrap())))
+            .unwrap();
 
         let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 10]);
         let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 20]);

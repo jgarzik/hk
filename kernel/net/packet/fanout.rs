@@ -556,11 +556,10 @@ pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
         .ok_or(KernelError::InvalidArgument)?;
     match f.ty {
         PACKET_FANOUT_CBPF => {
-            let locked = s.sk.filter_locked();
-            if locked {
+            if s.sk.filter_locked() {
                 return Err(KernelError::NotPermitted);
             }
-            let prog = crate::net::core::filter::read_fprog(v, locked)?;
+            let prog = crate::net::core::filter::read_fprog(v)?;
             let filter = try_arc(prog)?;
             let old = f.bpf.write().replace(filter);
             drop(old);

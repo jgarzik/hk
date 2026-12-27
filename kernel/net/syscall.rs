@@ -16,9 +16,12 @@ use crate::net::msg::{
     self, Dst, Iov, MMsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB,
     MSG_WAITFORONE, MsgHdr, RecvMsg, SendMsg, Src, UserMsgHdr, addr_in, addr_out,
 };
+use crate::net::sock::{
+    SO_GET_FILTER, SOL_SOCKET, sock_get_filter, sock_getsockopt, sock_setsockopt,
+};
 use crate::net::socket::{
-    NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, SOL_SOCKET, file_nb,
-    put_opt, sock_alloc_file, sock_create, sock_getsockopt, sock_of, sock_sendmsg, sock_setsockopt,
+    NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, file_nb, put_opt,
+    sock_alloc_file, sock_create, sock_of, sock_sendmsg,
 };
 use crate::time::ClockId;
 use crate::time::uapi::LinuxTimespec;
@@ -257,8 +260,8 @@ pub fn sys_getsockopt(
     if len < 0 {
         return Err(KernelError::InvalidArgument);
     }
-    if level == SOL_SOCKET && opt == crate::net::socket::SO_GET_FILTER {
-        let n = crate::net::socket::sock_get_filter(&*s, val, len as usize)?;
+    if level == SOL_SOCKET && opt == SO_GET_FILTER {
+        let n = sock_get_filter(&*s, val, len as usize)?;
         lenp.write(&(n as u32))?;
         return Ok(());
     }

@@ -224,14 +224,11 @@ const FPROG_LEN: usize = 16;
 /// Parse `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
 /// user space and validate/compile it into a `Filter` (Linux
 /// copy_bpf_fprog_from_user + __get_filter)
-pub fn read_fprog(v: crate::net::socket::OptIn, locked: bool) -> Result<Filter, KernelError> {
+pub fn read_fprog(v: crate::net::socket::OptIn) -> Result<Filter, KernelError> {
     if v.len != FPROG_LEN {
         return Err(KernelError::InvalidArgument);
     }
     let b = v.bytes(FPROG_LEN)?;
-    if locked {
-        return Err(KernelError::NotPermitted);
-    }
     let n = crate::util::bytes::ne16(&b, 0).ok_or(KernelError::InvalidArgument)? as usize;
     let ptr = crate::util::bytes::ne64(&b, 8).ok_or(KernelError::InvalidArgument)?;
     if ptr == 0 || n == 0 || n > BPF_MAXINSNS {

@@ -1601,12 +1601,6 @@ layout (file splits and moves), C6 redesign.
   `Sock::writable` (`net/wmem.rs`), and the copies differ. Linux:
   sock_alloc_send_pskb, sock_wfree. Charge unix skbs through `Charge`;
   delete the copy.
-- **net: `sock_setsockopt` open-codes the filter slot swap** (C4).
-  SO_ATTACH_FILTER, SO_ATTACH_BPF and SO_DETACH_FILTER each repeat lock,
-  EPERM if locked, replace, after a redundant unlocked `filter_locked`
-  check. Add `Sock::set_filter`; move `sock_setsockopt`,
-  `sock_getsockopt` and the SO_* constants from `net/socket.rs` to
-  `net/sock.rs` (Linux net/core/sock.c).
 - **net: netlink builder `attr::Msg` allocates infallibly** (C4).
   `attr::Msg` (`net/netlink/attr.rs`) grows a `Vec` with no failure path
   beside `NlBuf` with `nlmsg_new` (preallocated, EMSGSIZE). Its users:

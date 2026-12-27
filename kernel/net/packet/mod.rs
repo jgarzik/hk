@@ -65,7 +65,7 @@ use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
 use crate::net::skb::data::MAX_SKB_FRAGS;
 use crate::net::skb::{NET_SKB_PAD, SkBuff};
-use crate::net::sock::Sock;
+use crate::net::sock::{SOL_SOCKET, Sock};
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_PACKET, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
@@ -730,21 +730,21 @@ impl ProtoOps for PacketSock {
     /// SOCK_PACKET has no setsockopt/getsockopt (Linux: EOPNOTSUPP
     /// past SOL_SOCKET)
     fn setsockopt(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<(), KernelError>> {
-        if self.spkt() && level != crate::net::socket::SOL_SOCKET {
+        if self.spkt() && level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
         opts::set(self, level, opt, v)
     }
 
     fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
-        if self.spkt() && level != crate::net::socket::SOL_SOCKET {
+        if self.spkt() && level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
         opts::get(self, level, opt, None)
     }
 
     fn getsockopt_in(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<OptOut, KernelError>> {
-        if self.spkt() && level != crate::net::socket::SOL_SOCKET {
+        if self.spkt() && level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
         opts::get(self, level, opt, Some(v))

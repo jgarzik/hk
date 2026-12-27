@@ -19,6 +19,7 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{
     AtomicBool, AtomicI32, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering,
 };
@@ -29,9 +30,13 @@ use crate::io::poll::{
 };
 use crate::net::NetRef;
 use crate::net::skb::{SkBuff, SkbHead};
+use crate::net::socket::{AF_INET, AF_INET6, AF_UNIX, OptIn, OptOut, ProtoOps, SOCK_STREAM};
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Cred;
+use crate::uaccess::{UserPtr, copy_to_user, get_user};
 use crate::util::error::KernelError;
+use crate::util::kalloc::try_arc;
+use crate::util::string::until_nul;
 
 /// Linux rmem_default / wmem_default
 pub const BUF_DEFAULT: u32 = 212_992;
@@ -78,9 +83,9 @@ pub mod sf {
 /// filter write lock prevents check-then-act races between `SO_LOCK_FILTER`
 /// and `SO_ATTACH_FILTER`/`SO_DETACH_FILTER`/`SO_ATTACH_BPF`.
 #[derive(Clone, Default)]
-pub struct FilterSlot {
-    pub prog: Option<Arc<crate::net::core::filter::Filter>>,
-    pub locked: bool,
+struct FilterSlot {
+    prog: Option<Arc<crate::net::core::filter::Filter>>,
+    locked: bool,
 }
 
 /// Extended error queue (`IP_RECVERR` / `MSG_ERRQUEUE`) and its memory
@@ -219,7 +224,7 @@ pub struct Sock {
     /// `sk->sk_filter` + `SOCK_FILTER_LOCKED`). `SpinRwLock` leaf: readers
     /// clone the `Arc` and drop the guard before executing the filter;
     /// writers drop the replaced `Arc` after unlock.
-    pub filter: crate::sync::SpinRwLock<FilterSlot>,
+    filter: crate::sync::SpinRwLock<FilterSlot>,
 }
 
 /// `Sock.inuse`: not counted yet, counted, counted no more (for good)
@@ -404,6 +409,33 @@ impl Sock {
             slot.locked = true;
         }
         Ok(())
+    }
+
+    /// Attach (`Some`) or detach (`None`) the socket filter
+    /// (`SO_ATTACH_FILTER`, `SO_ATTACH_BPF`, `SO_DETACH_FILTER`), returning
+    /// `EPERM` if `SO_LOCK_FILTER` is set. Returns `true` if a filter was
+    /// previously attached.
+    ///
+    /// Both a replaced filter and a rejected `prog` are dropped after the
+    /// `SpinRwLock` guard so `Arc` teardown never runs under a spinlock.
+    pub fn set_filter(
+        &self,
+        prog: Option<Arc<crate::net::core::filter::Filter>>,
+    ) -> Result<bool, KernelError> {
+        let mut slot = self.filter.write();
+        if slot.locked {
+            drop(slot);
+            drop(prog);
+            return Err(KernelError::NotPermitted);
+        }
+        let old = match prog {
+            Some(f) => slot.prog.replace(f),
+            None => slot.prog.take(),
+        };
+        drop(slot);
+        let had = old.is_some();
+        drop(old);
+        Ok(had)
     }
 
     /// Run any attached classic or eBPF socket filter (`SO_ATTACH_FILTER` /
@@ -951,9 +983,396 @@ fn buf_size(v: i32, force: bool, min: u32) -> u32 {
     (v * 2).max(min)
 }
 
+/// SOL_SOCKET options (Linux sk_setsockopt / sk_getsockopt)
+pub const SOL_SOCKET: i32 = 1;
+pub const SO_DEBUG: i32 = 1;
+pub const SO_REUSEADDR: i32 = 2;
+pub const SO_TYPE: i32 = 3;
+pub const SO_ERROR: i32 = 4;
+pub const SO_DONTROUTE: i32 = 5;
+pub const SO_BROADCAST: i32 = 6;
+pub const SO_SNDBUF: i32 = 7;
+pub const SO_RCVBUF: i32 = 8;
+pub const SO_KEEPALIVE: i32 = 9;
+pub const SO_OOBINLINE: i32 = 10;
+pub const SO_NO_CHECK: i32 = 11;
+pub const SO_PRIORITY: i32 = 12;
+pub const SO_LINGER: i32 = 13;
+pub const SO_REUSEPORT: i32 = 15;
+pub const SO_PASSCRED: i32 = 16;
+pub const SO_PEERCRED: i32 = 17;
+pub const SO_RCVLOWAT: i32 = 18;
+pub const SO_SNDLOWAT: i32 = 19;
+pub const SO_RCVTIMEO_OLD: i32 = 20;
+pub const SO_SNDTIMEO_OLD: i32 = 21;
+pub const SO_BINDTODEVICE: i32 = 25;
+pub const SO_ATTACH_FILTER: i32 = 26;
+pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
+pub const SO_DETACH_FILTER: i32 = 27;
+pub const SO_INCOMING_CPU: i32 = 49;
+pub const SO_ATTACH_BPF: i32 = 50;
+pub const SO_TIMESTAMP_OLD: i32 = 29;
+pub const SO_ACCEPTCONN: i32 = 30;
+pub const SO_SNDBUFFORCE: i32 = 32;
+pub const SO_RCVBUFFORCE: i32 = 33;
+pub const SO_PASSSEC: i32 = 34;
+pub const SO_TIMESTAMPNS_OLD: i32 = 35;
+pub const SO_MARK: i32 = 36;
+pub const SO_PROTOCOL: i32 = 38;
+pub const SO_DOMAIN: i32 = 39;
+pub const SO_RXQ_OVFL: i32 = 40;
+pub const SO_PEEK_OFF: i32 = 42;
+pub const SO_LOCK_FILTER: i32 = 44;
+pub const SO_COOKIE: i32 = 57;
+pub const SO_PEERGROUPS: i32 = 59;
+pub const SO_PASSPIDFD: i32 = 76;
+const SO_PASSRIGHTS: i32 = 83;
+pub const SO_INQ: i32 = 84;
+pub const SO_RIGHTS_NOTRUNC: i32 = 85;
+pub const SO_PEERPIDFD: i32 = 77;
+pub const SO_BINDTOIFINDEX: i32 = 62;
+pub const SO_RCVTIMEO_NEW: i32 = 66;
+pub const SO_SNDTIMEO_NEW: i32 = 67;
+
+/// Boolean SOL_SOCKET options and their flag
+fn bool_opt(opt: i32) -> Option<u32> {
+    Some(match opt {
+        SO_REUSEADDR => sf::REUSEADDR,
+        SO_KEEPALIVE => sf::KEEPALIVE,
+        SO_BROADCAST => sf::BROADCAST,
+        SO_DONTROUTE => sf::DONTROUTE,
+        SO_OOBINLINE => sf::OOBINLINE,
+        SO_TIMESTAMP_OLD => sf::TIMESTAMP,
+        SO_TIMESTAMPNS_OLD => sf::TIMESTAMPNS,
+        SO_PASSCRED => sf::PASSCRED,
+        SO_RXQ_OVFL => sf::RXQ_OVFL,
+        SO_NO_CHECK => sf::NO_CHECK,
+        SO_PASSSEC => sf::PASSSEC,
+        _ => return None,
+    })
+}
+
+/// An option only AF_UNIX takes (Linux sk_is_unix): EOPNOTSUPP on
+/// others
+fn unix_only(family: u16) -> Result<(), KernelError> {
+    if family == AF_UNIX {
+        Ok(())
+    } else {
+        Err(KernelError::OperationNotSupported)
+    }
+}
+
+fn cap(c: crate::task::Cap) -> bool {
+    crate::task::capable(c)
+}
+
+/// Linux sk_is_tcp
+fn sk_is_tcp(sk: &Sock) -> bool {
+    matches!(sk.family, AF_INET | AF_INET6)
+        && sk.stype == SOCK_STREAM
+        && sk.protocol == crate::net::uapi::SOL_TCP
+}
+
+/// SO_PRIORITY `val`: TC_PRIO_BESTEFFORT..=TC_PRIO_INTERACTIVE for
+/// anyone, others with CAP_NET_RAW or CAP_NET_ADMIN (Linux
+/// sk_set_prio_allowed)
+pub fn prio_allowed(val: i32) -> bool {
+    (0..=6).contains(&val) || mark_allowed()
+}
+
+/// SO_MARK needs CAP_NET_RAW or CAP_NET_ADMIN
+pub fn mark_allowed() -> bool {
+    cap(crate::task::CAP_NET_RAW) || cap(crate::task::CAP_NET_ADMIN)
+}
+
+/// setsockopt(SOL_SOCKET)
+pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), KernelError> {
+    let sk = s.sk();
+    if opt == SO_BINDTODEVICE {
+        return bindtodevice(sk, v);
+    }
+    if opt == SO_ATTACH_FILTER {
+        // A filter would tell a TCP socket's owner the sequence numbers
+        if sk_is_tcp(sk) && !cap(crate::task::CAP_NET_ADMIN) {
+            return Err(KernelError::NotPermitted);
+        }
+        let f = try_arc(crate::net::core::filter::read_fprog(v)?)?;
+        sk.set_filter(Some(f))?;
+        return Ok(());
+    }
+    if opt == SO_DETACH_FILTER {
+        let _ = v.int()?;
+        if !sk.set_filter(None)? {
+            return Err(KernelError::NotFound);
+        }
+        return Ok(());
+    }
+    let val = v.int()?;
+    match opt {
+        SO_ATTACH_BPF => {
+            if v.len != 4 {
+                return Err(KernelError::InvalidArgument);
+            }
+            let (prog, prog_type) =
+                crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;
+            if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
+                return Err(KernelError::InvalidArgument);
+            }
+            let f = try_arc(crate::net::core::filter::Filter::from_ebpf(prog))?;
+            sk.set_filter(Some(f))?;
+        }
+        SO_LOCK_FILTER => sk.lock_filter(val != 0)?,
+        SO_DEBUG => {
+            if val != 0 && !cap(crate::task::CAP_NET_ADMIN) {
+                return Err(KernelError::PermissionDenied);
+            }
+            sk.set_flag(sf::DEBUG, val != 0);
+        }
+        SO_REUSEPORT => {
+            if val != 0 && sk.family != AF_INET && sk.family != AF_INET6 {
+                return Err(KernelError::OperationNotSupported);
+            }
+            sk.set_flag(sf::REUSEPORT, val != 0);
+        }
+        SO_SNDBUF | SO_SNDBUFFORCE | SO_RCVBUF | SO_RCVBUFFORCE => {
+            let force = opt == SO_SNDBUFFORCE || opt == SO_RCVBUFFORCE;
+            if force && !cap(crate::task::CAP_NET_ADMIN) {
+                return Err(KernelError::NotPermitted);
+            }
+            if opt == SO_SNDBUF || opt == SO_SNDBUFFORCE {
+                sk.set_sndbuf(val, force);
+            } else {
+                sk.set_rcvbuf(val, force);
+            }
+        }
+        SO_PRIORITY => {
+            if !prio_allowed(val) {
+                return Err(KernelError::NotPermitted);
+            }
+            sk.priority.store(val as u32, Ordering::Release);
+        }
+        SO_LINGER => {
+            if v.len < 8 {
+                return Err(KernelError::InvalidArgument);
+            }
+            let secs = get_user::<i32>(v.ptr + 4).map_err(|_| KernelError::BadAddress)?;
+            sk.set_linger(val != 0, secs);
+        }
+        SO_RCVLOWAT => sk.set_rcvlowat(val),
+        SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW => {
+            let rcv = opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW;
+            sk.set_timeo(rcv, read_timeval(v)?);
+        }
+        SO_MARK => {
+            if !mark_allowed() {
+                return Err(KernelError::NotPermitted);
+            }
+            sk.mark.store(val as u32, Ordering::Release);
+        }
+        SO_INCOMING_CPU => s.set_incoming_cpu(val),
+        SO_BINDTOIFINDEX => bind_ifindex(sk, val)?,
+        SO_PASSPIDFD => {
+            unix_only(sk.family)?;
+            sk.set_flag(sf::PASSPIDFD, val != 0);
+        }
+        SO_PASSRIGHTS => {
+            unix_only(sk.family)?;
+            sk.set_flag(sf::NO_RIGHTS, val == 0);
+        }
+        // Linux sock_setsockopt: the protocol's set_peek_off
+        SO_PEEK_OFF => {
+            return s
+                .set_peek_off(val)
+                .unwrap_or(Err(KernelError::OperationNotSupported));
+        }
+        // One state in two units (Linux sock_set_timestamp); switching
+        // either off ends both atomically in one CAS.
+        SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
+            sk.set_timestamp_flag(opt == SO_TIMESTAMPNS_OLD, val != 0);
+        }
+        o => {
+            let f = bool_opt(o).ok_or(KernelError::NoProtocolOption)?;
+            sk.set_flag(f, val != 0);
+        }
+    }
+    Ok(())
+}
+
+/// struct timeval of SO_RCVTIMEO/SO_SNDTIMEO -> ns (Linux
+/// sock_set_timeout: EDOM for bad usec, negative = 0, zero = forever)
+fn read_timeval(v: OptIn) -> Result<u64, KernelError> {
+    use crate::time::uapi::{LinuxTimeval, USEC_PER_SEC};
+    if v.len < core::mem::size_of::<LinuxTimeval>() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let tv = LinuxTimeval::read_user(UserPtr::new(v.ptr))?;
+    if !(0..USEC_PER_SEC).contains(&tv.tv_usec) {
+        return Err(KernelError::MathDomain);
+    }
+    if tv.tv_sec < 0 {
+        return Ok(0);
+    }
+    if tv.tv_sec == 0 && tv.tv_usec == 0 {
+        return Ok(TIMEO_FOREVER);
+    }
+    Ok(tv.to_duration_ns()?.min(TIMEO_FOREVER - 1))
+}
+
+fn timeval_bytes(ns: u64) -> Vec<u8> {
+    use crate::time::uapi::LinuxTimeval;
+    use crate::util::pod::IntoBytes;
+    let tv = if ns == TIMEO_FOREVER {
+        LinuxTimeval::default()
+    } else {
+        LinuxTimeval::from_ns(ns)
+    };
+    tv.as_bytes().to_vec()
+}
+
+/// SO_BINDTODEVICE: interface name; empty unbinds; changing an existing
+/// binding needs CAP_NET_RAW (Linux sock_bindtoindex_locked)
+fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
+    let b = v.bytes(crate::net::uapi::IFNAMSIZ - 1)?;
+    let name = core::str::from_utf8(until_nul(&b)).map_err(|_| KernelError::NoDevice)?;
+    let idx = if name.is_empty() {
+        0
+    } else {
+        sk.net
+            .get_device(name)
+            .ok_or(KernelError::NoDevice)?
+            .ifindex()
+    };
+    bind_ifindex(sk, idx as i32)
+}
+
+fn bind_ifindex(sk: &Sock, idx: i32) -> Result<(), KernelError> {
+    if idx < 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if idx != 0 && sk.net.dev_get_by_index(idx as u32).is_none() {
+        return Err(KernelError::NoDevice);
+    }
+    let privileged = cap(crate::task::CAP_NET_RAW);
+    if !sk.try_set_bound_dev_if(idx as u32, privileged) {
+        return Err(KernelError::NotPermitted);
+    }
+    Ok(())
+}
+
+/// getsockopt(SOL_SOCKET, SO_GET_FILTER) (Linux `sk_get_filter`):
+/// `in_len` and the returned count are in `struct sock_filter` blocks (8 bytes
+/// each), not bytes. Returns 0 when no filter is attached, `EACCES` for an
+/// eBPF filter (`SO_ATTACH_BPF`), `orig.len()` without copying when
+/// `in_len == 0`, `EINVAL` when `0 < in_len < orig.len()`, or copies the
+/// classic instructions and returns `orig.len()`.
+pub fn sock_get_filter(
+    s: &dyn ProtoOps,
+    val: UserPtr<u8>,
+    in_len: usize,
+) -> Result<usize, KernelError> {
+    let filter = s.sk().filter_clone();
+    let Some(f) = filter else {
+        return Ok(0);
+    };
+    let Some(orig) = f.orig_insns() else {
+        return Err(KernelError::PermissionDenied);
+    };
+    let n = orig.len();
+    if in_len == 0 {
+        return Ok(n);
+    }
+    if in_len < n {
+        return Err(KernelError::InvalidArgument);
+    }
+    let byte_len = n * 8;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(byte_len)
+        .map_err(|_| KernelError::OutOfMemory)?;
+    for insn in orig {
+        raw.extend_from_slice(&insn.to_bytes());
+    }
+    copy_to_user(val.addr(), &raw).map_err(|_| KernelError::BadAddress)?;
+    Ok(n)
+}
+
+/// getsockopt(SOL_SOCKET)
+pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError> {
+    let sk = s.sk();
+    let int = |v: i32| Ok(OptOut::Int(v));
+    match opt {
+        SO_TYPE => int(sk.stype),
+        SO_PROTOCOL => int(sk.protocol),
+        SO_DOMAIN => int(i32::from(sk.family)),
+        SO_ERROR => int(sk.take_errno()),
+        SO_ACCEPTCONN => int(i32::from(sk.flag(sf::ACCEPTCONN))),
+        SO_REUSEPORT => int(i32::from(sk.flag(sf::REUSEPORT))),
+        SO_DEBUG => int(i32::from(sk.flag(sf::DEBUG))),
+        SO_SNDBUF => int(sk.sndbuf() as i32),
+        SO_RCVBUF => int(sk.rcvbuf() as i32),
+        SO_PRIORITY => int(sk.priority.load(Ordering::Acquire) as i32),
+        SO_MARK => int(sk.mark.load(Ordering::Acquire) as i32),
+        SO_INCOMING_CPU => int(sk.incoming_cpu()),
+        SO_RCVLOWAT => int(sk.rcvlowat()),
+        SO_SNDLOWAT => int(1),
+        SO_BINDTOIFINDEX => int(sk.bound_dev_if() as i32),
+        SO_PASSPIDFD => {
+            unix_only(sk.family)?;
+            int(i32::from(sk.flag(sf::PASSPIDFD)))
+        }
+        SO_PASSRIGHTS => {
+            unix_only(sk.family)?;
+            int(i32::from(!sk.flag(sf::NO_RIGHTS)))
+        }
+        // Linux sock_getsockopt: only with a set_peek_off
+        SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
+        SO_PEEK_OFF => Err(KernelError::OperationNotSupported),
+        SO_LOCK_FILTER => int(i32::from(sk.filter_locked())),
+        SO_COOKIE => Ok(OptOut::Bytes(
+            sk.ino.load(Ordering::Acquire).to_ne_bytes().to_vec(),
+        )),
+        SO_LINGER => {
+            let mut b = Vec::with_capacity(8);
+            let (on, secs) = sk.linger_opt();
+            b.extend_from_slice(&i32::from(on).to_ne_bytes());
+            b.extend_from_slice(&secs.to_ne_bytes());
+            Ok(OptOut::Bytes(b))
+        }
+        SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW => Ok(OptOut::Bytes(timeval_bytes(sk.rcvtimeo()))),
+        SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW => Ok(OptOut::Bytes(timeval_bytes(sk.sndtimeo()))),
+        SO_PEERCRED => Ok(OptOut::Bytes(peercred_bytes(None))),
+        // Only AF_UNIX (and Linux's Bluetooth) has peer credentials
+        SO_PEERGROUPS | SO_PEERPIDFD => Err(KernelError::NoData),
+        SO_BINDTODEVICE => {
+            let i = sk.bound_dev_if();
+            let mut b = Vec::new();
+            if let Some(d) = sk.net.dev_get_by_index(i) {
+                b.extend_from_slice(d.name().as_bytes());
+                b.push(0);
+            }
+            Ok(OptOut::Bytes(b))
+        }
+        o => {
+            let f = bool_opt(o).ok_or(KernelError::NoProtocolOption)?;
+            int(i32::from(sk.flag(f)))
+        }
+    }
+}
+
+/// struct ucred of SO_PEERCRED (Linux cred_to_ucred): without peer
+/// credentials pid 0 and uid/gid -1
+pub fn peercred_bytes(c: Option<(i32, u32, u32)>) -> Vec<u8> {
+    let (pid, uid, gid) = c.unwrap_or((0, u32::MAX, u32::MAX));
+    let mut b = Vec::with_capacity(12);
+    b.extend_from_slice(&pid.to_ne_bytes());
+    b.extend_from_slice(&uid.to_ne_bytes());
+    b.extend_from_slice(&gid.to_ne_bytes());
+    b
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::socket::AF_NETLINK;
 
     #[test]
     fn buf_sizes() {
@@ -965,6 +1384,17 @@ mod tests {
         assert_eq!(
             buf_size(i32::MAX, true, MIN_RCVBUF),
             (i32::MAX as u32 / 2) * 2
+        );
+    }
+
+    /// Linux sk_setsockopt / sk_getsockopt SO_PASSPIDFD: AF_UNIX only
+    #[test]
+    fn passpidfd_unix_only() {
+        assert_eq!(unix_only(AF_UNIX), Ok(()));
+        assert_eq!(unix_only(AF_INET), Err(KernelError::OperationNotSupported));
+        assert_eq!(
+            unix_only(AF_NETLINK),
+            Err(KernelError::OperationNotSupported)
         );
     }
 }
