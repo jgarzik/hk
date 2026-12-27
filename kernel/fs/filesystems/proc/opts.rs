@@ -105,9 +105,8 @@ fn parse(data: &[u8]) -> Result<Parsed, KernelError> {
                 p.hidepid = Some(hidepid(s.as_bytes()).ok_or(KernelError::InvalidArgument)?);
             }
             ("gid", OptVal::U32(g)) => p.gid = Some(g),
-            // Linux proc_parse_subset_param: "pid", or nothing
+            // Linux proc_parse_subset_param (fsparam_string rejects empty)
             ("subset", OptVal::Str("pid")) => p.pidonly = Some(true),
-            ("subset", OptVal::Str("")) => {}
             _ => return Err(KernelError::InvalidArgument),
         }
         Ok(())
@@ -253,6 +252,8 @@ mod tests {
         assert_eq!(parse(b"hidepid=4").unwrap().hidepid, Some(4));
         assert!(parse(b"hidepid=3").is_err());
         assert!(parse(b"subset=sys").is_err());
+        assert!(parse(b"subset=").is_err());
+        assert!(parse(b"hidepid=").is_err());
         assert!(parse(b"nosuid").is_err());
         assert!(parse(b"gid=x").is_err());
         assert!(parse(b"").is_ok());

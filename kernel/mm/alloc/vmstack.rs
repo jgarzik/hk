@@ -33,11 +33,10 @@
 //!
 //! Locking: `CACHED_STACKS` is lock-free per-CPU (`AtomicU64` slots with
 //! `swap`/`compare_exchange`, safe against preemption/reentrancy; skipped
-//! before per-CPU init or in interrupt context). `VMAP`
-//! (`vmalloc::LazyVmap`) pairs a spin-leaf bitmap lock (thread context
-//! only: a stack may be freed with interrupts off, never from an
-//! interrupt handler) with a sleeping purge mutex; frames are allocated,
-//! mapped and freed outside both.
+//! only before per-CPU init). `VMAP` (`vmalloc::LazyVmap`) pairs a spin-leaf
+//! bitmap lock (thread context only: a stack may be freed with interrupts
+//! off, never from an interrupt handler) with a sleeping purge mutex; frames
+//! are allocated, mapped and freed outside both.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -171,12 +170,10 @@ impl Drop for VmStack {
     /// free its pages and mark its `VMAP` slot dirty for lazy cross-CPU purge.
     fn drop(&mut self) {
         let base = self.base();
-        if crate::cpu::try_this_id().is_some()
-            && !crate::sync::in_interrupt()
-            && CACHED_STACKS.this().push(base)
-        {
+        if crate::cpu::try_this_id().is_some() && CACHED_STACKS.this().push(base) {
             return;
         }
+        debug_assert!(!crate::sync::in_interrupt());
         self.0.unmap_and_free(STACK_PAGES);
         VMAP.put_va(base, 1);
     }

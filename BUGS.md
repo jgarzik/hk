@@ -1178,7 +1178,6 @@ fail under heavy pressure.
   `fs/fsstruct.rs` `FsStruct::new`;
   `fs/filesystems/kernfs/mod.rs` `new`, `new_with_priv`, `show`;
   `mm/cache/writeback.rs` `new`, `bdi_register`;
-  `mm/vma/anon_vma.rs` `AnonVma::default` (an inode's `i_mmap`);
   `task/exec.rs` `anon_vma`;
   `task/workqueue.rs` `new`, `start_flush`, `flush_workqueue_sync`;
   `keys/mod.rs` `alloc_key_nofail`;

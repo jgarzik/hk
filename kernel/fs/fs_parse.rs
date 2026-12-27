@@ -19,7 +19,8 @@ pub enum OptKind {
     U32,
     /// Octal permission mode (`key=<octal>`, masked to `0o7777`).
     OctalMode,
-    /// Arbitrary string value (`key=<str>`, Linux `fsparam_string`; rejects bare `key`).
+    /// Non-empty string value (`key=<str>`, Linux `fsparam_string`; rejects
+    /// bare `key` and empty `key=`).
     Str,
 }
 
@@ -32,7 +33,7 @@ pub enum OptVal<'a> {
     U32(u32),
     /// Parsed octal mode masked to `0o7777`.
     OctalMode(u16),
-    /// Borrowed string value (may be empty for `key=`).
+    /// Borrowed non-empty string value.
     Str(&'a str),
 }
 
@@ -134,7 +135,8 @@ where
                 let n = kstrtouint(v.as_bytes(), 8).map_err(|_| KernelError::InvalidArgument)?;
                 OptVal::OctalMode((n & 0o7777) as u16)
             }
-            (OptKind::Str, Some(v)) => OptVal::Str(v),
+            (OptKind::Str, Some(v)) if !v.is_empty() => OptVal::Str(v),
+            (OptKind::Str, Some(_)) => return Err(KernelError::InvalidArgument),
             (OptKind::U32 | OptKind::OctalMode | OptKind::Str, None) => {
                 return Err(KernelError::InvalidArgument);
             }
@@ -273,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn string_opt_accepts_empty_and_rejects_bare_key() {
+    fn string_opt_rejects_empty_and_bare_key() {
         const SPECS: &[OptSpec] = &[OptSpec::string("subset"), OptSpec::string("hidepid")];
         assert_eq!(SPECS[0].kind, OptKind::Str);
 
@@ -296,19 +298,12 @@ mod tests {
         assert_eq!(subset, Some("pid"));
         assert_eq!(hidepid, Some("invisible"));
 
-        let mut empty_val = None;
-        fs_parse("subset=", SPECS, UnknownOptPolicy::Reject, |k, v| {
-            if let ("subset", OptVal::Str(s)) = (k, v) {
-                empty_val = Some(s.is_empty());
-            }
-            Ok(())
-        })
-        .unwrap();
-        assert_eq!(empty_val, Some(true));
-
-        assert_eq!(
-            fs_parse("subset", SPECS, UnknownOptPolicy::Reject, |_, _| Ok(())),
-            Err(KernelError::InvalidArgument)
-        );
+        for bad in ["subset=", "subset", "hidepid=", "hidepid"] {
+            assert_eq!(
+                fs_parse(bad, SPECS, UnknownOptPolicy::Reject, |_, _| Ok(())),
+                Err(KernelError::InvalidArgument),
+                "expected EINVAL for {bad:?}"
+            );
+        }
     }
 }

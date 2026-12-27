@@ -773,9 +773,10 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     serializes load_module and delete_module, always dropped before
     invoking module init()/exit() so module code never nests inside it)
     → MODULES (SpinRwLock leaf, module list and symbol lookup),
-    Module.sysfs_dir (spin leaf), module::mem FLUSH (sleeping, across
-    MODULES_VADDR TLB purge) → module::mem AREA (spin leaf, bitmap only,
-    no mapping or flush under it), KTABLES; LOADING (sleeping mutex, tid
+    Module.sysfs_dir (spin leaf), `module::mem::VMAP` (`LazyVmap`,
+    sleeping `flush` `module_mem:1` across MODULES_VADDR TLB purge →
+    spin-leaf `map` `module_mem:0`, bitmap only, no mapping or flush
+    under it), KTABLES; LOADING (sleeping mutex, tid
     to currently-initializing module, taken outside MODULE_MUTEX);
     MOD_FS_LIST (spin leaf, registered module filesystems),
     ModuleSbData.data (spin::Once, lock-free after fill_super),
@@ -2808,8 +2809,8 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   hundreds of times on real switches.
 - `flush_tlb_kernel_range` (vmalloc/vmstack/module unmaps, ioremap):
   arm64 `tlbi vaae1is` (all CPUs); x86 every active CPU (`on_each_cpu`).
-  Called under sleeping `FLUSH` mutexes (vmalloc/vmstack/module::mem) or
-  with no lock held (ioremap), never under a spin lock.
+  Called under sleeping `LazyVmap.flush` mutexes (`vmalloc:1`/`vmstack:1`/
+  `module_mem:1`) or with no lock held (ioremap), never under a spin lock.
 - Who may flush: thread context, never under an IrqSpinlock or a lock
   another CPU spins on with interrupts off (Cross-CPU Calls). User
   flushes run under the mm lock, whose waiters sleep (as in Linux), and
@@ -2922,9 +2923,8 @@ layout in `doc/MEMORY.md`
   `vmstack::CACHED_STACKS` (`PerCpu<StackCache>`, `AtomicU64` slots
   claimed with `swap`/`compare_exchange`, Linux `cached_stacks` in
   `kernel/fork.c`): `VmStack::drop` (from `DeadTask::drop`, possibly
-  with interrupts off; skipped before per-CPU init or in IRQ context)
-  parks the stack there keeping its exact VA→PA mapping intact (no TLB
-  flush needed), and `alloc` pops and re-zeroes it without touching
+  with interrupts off; skipped only before per-CPU init) parks the stack
+  there keeping its exact VA→PA mapping intact (no TLB flush needed), and `alloc` pops and re-zeroes it without touching
   any global lock. On cache miss/overflow, freeing unmaps and frees
   the pages with a local flush and marks the slot dirty in
   `vmstack::VMAP` (`LazyVmap`); `alloc` (thread context) flushes the
@@ -4459,7 +4459,7 @@ ENOENT: a rename may have taken the directory out of the subtree.
 
 **RCU path walk** (`fs/namei/rcu.rs`; Linux LOOKUP_RCU,
 link_path_walk, lookup_fast, step_into, try_to_unlazy): every lookup
-(`path_lookupat`, `filename_parentat`, an open's `open_target`: each
+(`path_lookup`, `filename_parentat`, an open's `open_target`: each
 the one place its RCU-to-ref retry happens, every walk under it one
 try in the mode given) first walks under one RCU read guard, which disables preemption: nothing in
 it sleeps, takes a sleeping lock, allocates or drops a reference, and
