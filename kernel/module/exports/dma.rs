@@ -1,63 +1,13 @@
-//! MMIO, coherent/streaming DMA, raw IRQ, and x86 I/O port exports for
-//! loadable `.ko` modules.
-
-use alloc::boxed::Box;
-use core::ffi::c_void;
+//! Coherent/streaming DMA, physical/virtual translation, and DMA barrier
+//! exports for loadable `.ko` modules (`mm/dma/`).
 
 use crate::export_symbol;
-use crate::irq::{self, IrqRegistration};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::mm::dma::{self, DmaDirection};
-use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;
-use super::pci::ModIrqHandler;
-use super::{DropCtx, set_err};
 
-// MMIO, DMA, and raw IRQ
-
-/// Map `len` bytes of MMIO at physical address `phys` (`ioremap`).
-///
-/// # Safety
-/// `[phys, phys + len)` must be valid device MMIO memory.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_ioremap(phys: u64, len: usize) -> *mut u8 {
-    // SAFETY: caller contract.
-    match unsafe { crate::mm::pgtable::ioremap::ioremap(phys, len as u64) } {
-        Ok(p) => p,
-        Err(_) => core::ptr::null_mut(),
-    }
-}
-export_symbol!(hk_ioremap);
-
-/// Map `len` bytes of write-combining MMIO/framebuffer memory at physical
-/// address `phys` (`ioremap_wc`).
-///
-/// # Safety
-/// `[phys, phys + len)` must be valid device/framebuffer memory supporting
-/// write-combining.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_ioremap_wc(phys: u64, len: usize) -> *mut u8 {
-    // SAFETY: caller contract.
-    match unsafe { crate::mm::pgtable::ioremap::ioremap_wc(phys, len as u64) } {
-        Ok(p) => p,
-        Err(_) => core::ptr::null_mut(),
-    }
-}
-export_symbol!(hk_ioremap_wc);
-
-/// Unmap MMIO previously returned by `hk_ioremap`.
-///
-/// # Safety
-/// `(virt, len)` must have been returned by `hk_ioremap` and no longer accessed.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_iounmap(virt: *mut u8, len: usize) {
-    if !virt.is_null() && len > 0 {
-        // SAFETY: caller contract.
-        unsafe { crate::mm::pgtable::ioremap::iounmap(virt, len as u64) };
-    }
-}
-export_symbol!(hk_iounmap);
+// Coherent and streaming DMA
 
 /// Allocate zeroed coherent DMA memory respecting `dma_mask`.
 ///
@@ -171,68 +121,6 @@ pub unsafe extern "C" fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir:
 }
 export_symbol!(hk_dma_sync_for_device);
 
-/// Register a shared IRQ handler on line `irq_num`.
-///
-/// # Safety
-/// `handler` must be IRQ-safe (no sleep, no non-atomic alloc).
-/// `err_out` must be null or valid for a write of an `i32`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_request_irq(
-    irq_num: u32,
-    handler: unsafe extern "C" fn(u32, *mut c_void) -> i32,
-    ctx: *mut c_void,
-    drop_ctx: Option<unsafe extern "C" fn(*mut c_void)>,
-    err_out: *mut i32,
-) -> *mut HkIrqHandle {
-    let h = match try_arc(ModIrqHandler {
-        func: handler,
-        ctx: DropCtx {
-            ptr: ctx,
-            drop_fn: drop_ctx,
-        },
-    }) {
-        Ok(a) => a,
-        Err(e) => {
-            // SAFETY: `err_out` is null or writable (the caller's contract)
-            unsafe { set_err(err_out, e) };
-            return core::ptr::null_mut();
-        }
-    };
-    match irq::request_irq(irq_num, "module", h) {
-        Ok(reg) => match try_box(reg) {
-            Ok(b) => Box::into_raw(b).cast::<HkIrqHandle>(),
-            Err(e) => {
-                // SAFETY: `err_out` is null or writable (the caller's contract)
-                unsafe { set_err(err_out, e) };
-                core::ptr::null_mut()
-            }
-        },
-        Err(e) => {
-            // SAFETY: `err_out` is null or writable (the caller's contract)
-            unsafe { set_err(err_out, e) };
-            core::ptr::null_mut()
-        }
-    }
-}
-export_symbol!(hk_request_irq);
-
-/// Unregister an IRQ handler returned by `hk_request_irq` or `hk_pci_request_irq`.
-///
-/// # Safety
-/// `handle` must be null or an owned pointer returned by `hk_request_irq` / `hk_pci_request_irq`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_free_irq(handle: *mut HkIrqHandle) {
-    if !handle.is_null() {
-        // SAFETY: caller contract; `Drop for IrqRegistration` synchronizes and unmasks/masks.
-        unsafe {
-            drop(Box::from_raw(
-                handle.cast::<IrqRegistration<ModIrqHandler>>(),
-            ))
-        };
-    }
-}
-export_symbol!(hk_free_irq);
-
 /// Map a buffer for streaming DMA respecting `dma_mask`. Returns `0` on failure.
 ///
 /// # Safety
@@ -275,28 +163,16 @@ pub extern "C" fn hk_dma_max_mapping_size(dma_mask: u64) -> usize {
 }
 export_symbol!(hk_dma_max_mapping_size);
 
-// x86 I/O ports (`atkbd.ko`, `pcspkr.ko`)
-
-/// Read one byte from x86 I/O port `port` (returns `0xff` on non-x86).
-///
-/// # Safety
-/// `port` is a register of the device the calling driver drives, and
-/// reading it there has no effect the rest of the kernel relies on not
-/// happening.
+/// DMA read memory barrier (`arch::barrier::dma_rmb`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_ioport_inb(port: u16) -> u8 {
-    // SAFETY: the caller's contract
-    unsafe { crate::arch::ioport_inb(port) }
+pub extern "C" fn hk_dma_rmb() {
+    crate::arch::barrier::dma_rmb();
 }
-export_symbol!(hk_ioport_inb);
+export_symbol!(hk_dma_rmb);
 
-/// Write one byte to x86 I/O port `port` (no-op on non-x86).
-///
-/// # Safety
-/// `port` is a register of the device the calling driver drives.
+/// DMA write memory barrier (`arch::barrier::dma_wmb`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_ioport_outb(port: u16, val: u8) {
-    // SAFETY: the caller's contract
-    unsafe { crate::arch::ioport_outb(port, val) };
+pub extern "C" fn hk_dma_wmb() {
+    crate::arch::barrier::dma_wmb();
 }
-export_symbol!(hk_ioport_outb);
+export_symbol!(hk_dma_wmb);

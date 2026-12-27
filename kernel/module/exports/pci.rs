@@ -12,12 +12,13 @@ use crate::base::driver::{Driver, DriverReg};
 use crate::export_symbol;
 use crate::hw::pci::driver::{PciDeviceId, PciIds, pci_dev, purge_dynids, try_pci_bus};
 use crate::hw::pci::msi::{PciIrqHandler, PciIrqMode, PciIrqVectors};
-use crate::irq::{IrqHandler, IrqRegistration, IrqReturn};
+use crate::irq::IrqRegistration;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;
 use super::dev::ModDriverOps;
+use super::irq::ModIrqHandler;
 use super::{DropCtx, copy_str_out, owner_upgrade, set_err, str_from_raw};
 
 // PCI driver registration and device accessors
@@ -312,23 +313,6 @@ pub unsafe extern "C" fn hk_pci_cfg_write32(dev: *const HkDevice, off: u8, val: 
     }
 }
 export_symbol!(hk_pci_cfg_write32);
-
-pub(super) struct ModIrqHandler {
-    pub(super) func: unsafe extern "C" fn(u32, *mut c_void) -> i32,
-    pub(super) ctx: DropCtx,
-}
-
-impl IrqHandler for ModIrqHandler {
-    fn handle(&self, irq_num: u32) -> IrqReturn {
-        // SAFETY: module IRQ handler contract (IRQ context, no sleep/alloc).
-        let r = unsafe { (self.func)(irq_num, self.ctx.ptr) };
-        if r == HK_IRQ_HANDLED {
-            IrqReturn::Handled
-        } else {
-            IrqReturn::None
-        }
-    }
-}
 
 /// Request the PCI INTx IRQ line of `dev` and enable INTx in PCI COMMAND.
 ///

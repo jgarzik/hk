@@ -12,12 +12,17 @@ pub(super) mod chardev;
 pub(super) mod dev;
 pub(super) mod dma;
 pub(super) mod drm;
+pub(super) mod file;
 pub(super) mod fs;
 pub(crate) mod fs_bridge;
 pub(super) mod input;
+pub(super) mod io;
+pub(super) mod irq;
 pub(super) mod net;
 pub(super) mod pci;
 pub(super) mod sync;
+pub(super) mod task;
+pub(super) mod time;
 pub(super) mod tty;
 
 use alloc::boxed::Box;
@@ -30,9 +35,11 @@ use core::ffi::c_void;
 use crate::base::core::Device;
 use crate::base::firmware::{self, Firmware};
 use crate::export_symbol;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::module::{self, Module, out_bytes};
 use crate::trace::{self, TraceEvent, TraceSystem, TraceSystemReg};
 use crate::util::error::KernelError;
+use crate::util::ida::Ida;
 use crate::util::kalloc::try_box;
 
 use super::drv_abi::*;
@@ -448,7 +455,7 @@ pub unsafe extern "C" fn hk_module_put(r: *mut HkModRef) {
 }
 export_symbol!(hk_module_put);
 
-// Module parameters, CPU topology, and memory barriers
+// Module parameters, CPU topology, alloc scopes, IDA, and uaccess
 
 /// Look up module parameter `param` for `modname` (checking `init_module` args
 /// first, then kernel cmdline `<modname>.<param>=<val>`).
@@ -511,27 +518,6 @@ pub extern "C" fn hk_group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u
 }
 export_symbol!(hk_group_cpus_first_cpu);
 
-/// DMA read memory barrier (`arch::barrier::dma_rmb`).
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_dma_rmb() {
-    crate::arch::barrier::dma_rmb();
-}
-export_symbol!(hk_dma_rmb);
-
-/// DMA write memory barrier (`arch::barrier::dma_wmb`).
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_dma_wmb() {
-    crate::arch::barrier::dma_wmb();
-}
-export_symbol!(hk_dma_wmb);
-
-/// Write memory barrier (`arch::barrier::wmb`).
-#[unsafe(no_mangle)]
-pub extern "C" fn hk_wmb() {
-    crate::arch::barrier::wmb();
-}
-export_symbol!(hk_wmb);
-
 /// Fill `buf[..len]` with cryptographically random bytes from the kernel CSPRNG
 /// (Linux `get_random_bytes`).
 ///
@@ -548,6 +534,128 @@ pub unsafe extern "C" fn hk_get_random_bytes(buf: *mut u8, len: usize) {
     let _ = crate::random::get_random_bytes(slice, 0);
 }
 export_symbol!(hk_get_random_bytes);
+
+/// Run `cb(ctx)` with `Gfp::ATOMIC` named on this CPU (for allocations in
+/// atomic/bottom-half context such as URB completion callbacks).
+///
+/// # Safety
+/// `cb(ctx)` must be safe to call in atomic context without sleeping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_with_gfp_atomic(
+    cb: unsafe extern "C" fn(*mut c_void) -> isize,
+    ctx: *mut c_void,
+) -> isize {
+    crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+        // SAFETY: caller contract.
+        unsafe { cb(ctx) }
+    })
+}
+export_symbol!(hk_with_gfp_atomic);
+
+/// Run `cb(ctx)` inside a `PF_MEMALLOC_NOIO` scope (Linux `memalloc_noio_save` /
+/// `memalloc_noio_restore`) so reclaim never re-enters block I/O.
+///
+/// # Safety
+/// `cb(ctx)` must be safe to call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_with_memalloc_noio(
+    cb: unsafe extern "C" fn(*mut c_void) -> isize,
+    ctx: *mut c_void,
+) -> isize {
+    crate::mm::memalloc_scope(crate::task::pf::MEMALLOC_NOIO, || {
+        // SAFETY: caller contract.
+        unsafe { cb(ctx) }
+    })
+}
+export_symbol!(hk_with_memalloc_noio);
+
+/// Allocate a kernel `Ida` (ID allocator).
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_ida_new() -> *mut HkIda {
+    match try_box(Ida::new()) {
+        Ok(b) => Box::into_raw(b).cast::<HkIda>(),
+        Err(_) => core::ptr::null_mut(),
+    }
+}
+export_symbol!(hk_ida_new);
+
+/// Allocate the lowest free ID from `ida`.
+///
+/// # Safety
+/// `ida` must be a valid pointer returned by `hk_ida_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_ida_alloc(ida: *const HkIda) -> u32 {
+    // SAFETY: caller contract.
+    unsafe { &*ida.cast::<Ida>() }.alloc()
+}
+export_symbol!(hk_ida_alloc);
+
+/// Return `id` to `ida`.
+///
+/// # Safety
+/// `ida` must be a valid pointer returned by `hk_ida_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_ida_free_id(ida: *const HkIda, id: u32) {
+    // SAFETY: caller contract.
+    unsafe { &*ida.cast::<Ida>() }.free(id);
+}
+export_symbol!(hk_ida_free_id);
+
+/// Free an `Ida`.
+///
+/// # Safety
+/// `ida` must be null or an unshared pointer returned by `hk_ida_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_ida_destroy(ida: *mut HkIda) {
+    if !ida.is_null() {
+        // SAFETY: caller contract.
+        unsafe { drop(Box::from_raw(ida.cast::<Ida>())) };
+    }
+}
+export_symbol!(hk_ida_destroy);
+
+/// Copy `len` bytes from user address `user_src` into kernel buffer `dst`.
+///
+/// # Safety
+/// `dst` must be writable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_copy_from_user(dst: *mut u8, user_src: u64, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if dst.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    // SAFETY: writable for `len` bytes and the caller's alone (its
+    // contract)
+    let out = unsafe { out_bytes(dst, len) };
+    match crate::uaccess::copy_from_user(out, user_src, len) {
+        Ok(_) => 0,
+        Err(e) => KernelError::from(e).to_errno_neg(),
+    }
+}
+export_symbol!(hk_copy_from_user);
+
+/// Copy `len` bytes from kernel buffer `src` to user address `user_dst`.
+///
+/// # Safety
+/// `src` must be readable for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_copy_to_user(user_dst: u64, src: *const u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if src.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    // SAFETY: caller contract.
+    let data = unsafe { core::slice::from_raw_parts(src, len) };
+    match crate::uaccess::copy_to_user(user_dst, data) {
+        Ok(_) => 0,
+        Err(e) => KernelError::from(e).to_errno_neg(),
+    }
+}
+export_symbol!(hk_copy_to_user);
 
 // Tracepoints (`trace.rs`)
 

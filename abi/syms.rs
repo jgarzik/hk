@@ -239,7 +239,7 @@ macro_rules! hk_syms_fs {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/mod.rs` (16 symbols).
+/// Exported kernel symbols from `kernel/module/exports/mod.rs` (21 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_core {
     ($($mode:tt)+) => {
@@ -253,10 +253,15 @@ macro_rules! hk_syms_drv_core {
             unsafe fn hk_modparam_get(modname: *const u8, modname_len: usize, param: *const u8, param_len: usize, buf: *mut u8, cap: usize, found_out: *mut bool) -> usize;
             safe fn hk_num_online_cpus() -> u32;
             safe fn hk_group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u32) -> u32;
-            safe fn hk_dma_rmb();
-            safe fn hk_dma_wmb();
-            safe fn hk_wmb();
             unsafe fn hk_get_random_bytes(buf: *mut u8, len: usize);
+            unsafe fn hk_with_gfp_atomic(cb: unsafe extern "C" fn(*mut core::ffi::c_void) -> isize, ctx: *mut core::ffi::c_void, ) -> isize;
+            unsafe fn hk_with_memalloc_noio(cb: unsafe extern "C" fn(*mut core::ffi::c_void) -> isize, ctx: *mut core::ffi::c_void, ) -> isize;
+            safe fn hk_ida_new() -> *mut $crate::drv::HkIda;
+            unsafe fn hk_ida_alloc(ida: *const $crate::drv::HkIda) -> u32;
+            unsafe fn hk_ida_free_id(ida: *const $crate::drv::HkIda, id: u32);
+            unsafe fn hk_ida_destroy(ida: *mut $crate::drv::HkIda);
+            unsafe fn hk_copy_from_user(dst: *mut u8, user_src: u64, len: usize) -> i32;
+            unsafe fn hk_copy_to_user(user_dst: u64, src: *const u8, len: usize) -> i32;
             unsafe fn hk_trace_register_system(name: *const u8, name_len: usize, event_names: *const *const u8, event_lens: *const usize, event_count: usize, events_out: *mut *const $crate::drv::HkTraceEvent) -> *mut $crate::drv::HkTraceSystem;
             unsafe fn hk_trace_unregister_system(sys: *mut $crate::drv::HkTraceSystem);
             unsafe fn hk_trace_event_enabled(ev: *const $crate::drv::HkTraceEvent) -> bool;
@@ -265,7 +270,7 @@ macro_rules! hk_syms_drv_core {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/sync.rs` (69 symbols).
+/// Exported kernel symbols from `kernel/module/exports/sync.rs` (35 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_sync {
     ($($mode:tt)+) => {
@@ -279,12 +284,6 @@ macro_rules! hk_syms_drv_sync {
             unsafe fn hk_spin_lock_acquire(l: *mut $crate::drv::HkSpinLock);
             unsafe fn hk_spin_lock_release(l: *mut $crate::drv::HkSpinLock);
             unsafe fn hk_spin_lock_free(l: *mut $crate::drv::HkSpinLock);
-            safe fn hk_current_time() -> $crate::drv::HkTimespec;
-            safe fn hk_cond_resched();
-            safe fn hk_current_fsuid() -> u32;
-            safe fn hk_current_fsgid() -> u32;
-            safe fn hk_current_umask() -> u16;
-            safe fn hk_capable(cap: u32) -> bool;
             safe fn hk_irq_lock_new(class_key: u64) -> *mut $crate::drv::HkIrqSpinLock;
             unsafe fn hk_irq_lock_acquire(l: *mut $crate::drv::HkIrqSpinLock) -> u64;
             unsafe fn hk_irq_lock_release(l: *mut $crate::drv::HkIrqSpinLock, irq_flags: u64);
@@ -311,6 +310,22 @@ macro_rules! hk_syms_drv_sync {
             unsafe fn hk_comp_wait_timeout_ms(c: *const $crate::drv::HkCompletion, timeout_ms: u64) -> bool;
             unsafe fn hk_comp_is_done(c: *const $crate::drv::HkCompletion) -> bool;
             unsafe fn hk_comp_free(c: *mut $crate::drv::HkCompletion);
+            safe fn hk_might_sleep();
+        }
+    };
+}
+
+/// Exported kernel symbols from `kernel/module/exports/task.rs` (17 symbols).
+#[macro_export]
+macro_rules! hk_syms_drv_task {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
+            safe fn hk_cond_resched();
+            safe fn hk_current_fsuid() -> u32;
+            safe fn hk_current_fsgid() -> u32;
+            safe fn hk_current_umask() -> u16;
+            safe fn hk_capable(cap: u32) -> bool;
             unsafe fn hk_workqueue_create(name: *const u8, name_len: usize, flags: u32) -> *mut $crate::drv::HkWorkqueue;
             unsafe fn hk_workqueue_flush(wq: *mut $crate::drv::HkWorkqueue);
             unsafe fn hk_workqueue_destroy(wq: *mut $crate::drv::HkWorkqueue);
@@ -323,6 +338,17 @@ macro_rules! hk_syms_drv_sync {
             unsafe fn hk_delayed_work_cancel(wq: *mut $crate::drv::HkWorkqueue, dw: *const $crate::drv::HkDelayedWork) -> bool;
             unsafe fn hk_delayed_work_cancel_sync(wq: *mut $crate::drv::HkWorkqueue, dw: *const $crate::drv::HkDelayedWork) -> bool;
             unsafe fn hk_delayed_work_free(dw: *mut $crate::drv::HkDelayedWork);
+        }
+    };
+}
+
+/// Exported kernel symbols from `kernel/module/exports/time.rs` (9 symbols).
+#[macro_export]
+macro_rules! hk_syms_drv_time {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
+            safe fn hk_current_time() -> $crate::drv::HkTimespec;
             unsafe fn hk_timer_new(func: unsafe extern "C" fn(*mut core::ffi::c_void), ctx: *mut core::ffi::c_void, drop_ctx: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, hard: bool) -> *mut $crate::drv::HkTimer;
             unsafe fn hk_timer_mod_ms(t: *const $crate::drv::HkTimer, delay_ms: u64) -> bool;
             unsafe fn hk_timer_del_sync(t: *const $crate::drv::HkTimer) -> bool;
@@ -331,15 +357,6 @@ macro_rules! hk_syms_drv_sync {
             safe fn hk_mdelay(ms: u64);
             safe fn hk_msleep(ms: u64);
             safe fn hk_udelay(us: u64);
-            safe fn hk_might_sleep();
-            unsafe fn hk_with_gfp_atomic(cb: unsafe extern "C" fn(*mut core::ffi::c_void) -> isize, ctx: *mut core::ffi::c_void, ) -> isize;
-            unsafe fn hk_with_memalloc_noio(cb: unsafe extern "C" fn(*mut core::ffi::c_void) -> isize, ctx: *mut core::ffi::c_void, ) -> isize;
-            safe fn hk_ida_new() -> *mut $crate::drv::HkIda;
-            unsafe fn hk_ida_alloc(ida: *const $crate::drv::HkIda) -> u32;
-            unsafe fn hk_ida_free_id(ida: *const $crate::drv::HkIda, id: u32);
-            unsafe fn hk_ida_destroy(ida: *mut $crate::drv::HkIda);
-            unsafe fn hk_copy_from_user(dst: *mut u8, user_src: u64, len: usize) -> i32;
-            unsafe fn hk_copy_to_user(user_dst: u64, src: *const u8, len: usize) -> i32;
         }
     };
 }
@@ -423,15 +440,12 @@ macro_rules! hk_syms_drv_pci {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/dma.rs` (18 symbols).
+/// Exported kernel symbols from `kernel/module/exports/dma.rs` (13 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_dma {
     ($($mode:tt)+) => {
         $crate::__hk_syms_expand! {
             $($mode)+;
-            unsafe fn hk_ioremap(phys: u64, len: usize) -> *mut u8;
-            unsafe fn hk_ioremap_wc(phys: u64, len: usize) -> *mut u8;
-            unsafe fn hk_iounmap(virt: *mut u8, len: usize);
             unsafe fn hk_dma_alloc_coherent(dma_mask: u64, size: usize, align: usize, gfp_atomic: bool, dma_addr_out: *mut u64) -> *mut u8;
             unsafe fn hk_dma_free_coherent(cpu_addr: *mut u8, dma_addr: u64, size: usize);
             safe fn hk_dma_alloc_frame(gfp_atomic: bool) -> u64;
@@ -440,18 +454,44 @@ macro_rules! hk_syms_drv_dma {
             safe fn hk_virt_to_phys(virt: *const u8) -> u64;
             unsafe fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32);
             unsafe fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32);
-            unsafe fn hk_request_irq(irq_num: u32, handler: unsafe extern "C" fn(u32, *mut core::ffi::c_void) -> i32, ctx: *mut core::ffi::c_void, drop_ctx: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, err_out: *mut i32, ) -> *mut $crate::drv::HkIrqHandle;
-            unsafe fn hk_free_irq(handle: *mut $crate::drv::HkIrqHandle);
             unsafe fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
             unsafe fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
             safe fn hk_dma_max_mapping_size(dma_mask: u64) -> usize;
-            unsafe fn hk_ioport_inb(port: u16) -> u8;
-            unsafe fn hk_ioport_outb(port: u16, val: u8);
+            safe fn hk_dma_rmb();
+            safe fn hk_dma_wmb();
         }
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/chardev.rs` (13 symbols).
+/// Exported kernel symbols from `kernel/module/exports/io.rs` (6 symbols).
+#[macro_export]
+macro_rules! hk_syms_drv_io {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_ioremap(phys: u64, len: usize) -> *mut u8;
+            unsafe fn hk_ioremap_wc(phys: u64, len: usize) -> *mut u8;
+            unsafe fn hk_iounmap(virt: *mut u8, len: usize);
+            unsafe fn hk_ioport_inb(port: u16) -> u8;
+            unsafe fn hk_ioport_outb(port: u16, val: u8);
+            safe fn hk_wmb();
+        }
+    };
+}
+
+/// Exported kernel symbols from `kernel/module/exports/irq.rs` (2 symbols).
+#[macro_export]
+macro_rules! hk_syms_drv_irq {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_request_irq(irq_num: u32, handler: unsafe extern "C" fn(u32, *mut core::ffi::c_void) -> i32, ctx: *mut core::ffi::c_void, drop_ctx: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, err_out: *mut i32, ) -> *mut $crate::drv::HkIrqHandle;
+            unsafe fn hk_free_irq(handle: *mut $crate::drv::HkIrqHandle);
+        }
+    };
+}
+
+/// Exported kernel symbols from `kernel/module/exports/chardev.rs` (4 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_chardev {
     ($($mode:tt)+) => {
@@ -461,6 +501,16 @@ macro_rules! hk_syms_drv_chardev {
             safe fn hk_unregister_chardev(major: u16, minor: u16);
             unsafe fn hk_file_set_private(file: *const $crate::fs::HkFile, priv_ptr: *mut core::ffi::c_void);
             unsafe fn hk_file_get_private(file: *const $crate::fs::HkFile) -> *mut core::ffi::c_void;
+        }
+    };
+}
+
+/// Exported kernel symbols from `kernel/module/exports/file.rs` (9 symbols).
+#[macro_export]
+macro_rules! hk_syms_drv_file {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
             unsafe fn hk_file_pos(file: *const $crate::fs::HkFile) -> u64;
             unsafe fn hk_file_set_pos(file: *const $crate::fs::HkFile, pos: u64);
             unsafe fn hk_file_flags(file: *const $crate::fs::HkFile) -> u32;
@@ -610,10 +660,15 @@ macro_rules! hk_syms_drv_all {
     (@extern_imports) => {
         $crate::hk_syms_drv_core!(@extern_imports);
         $crate::hk_syms_drv_sync!(@extern_imports);
+        $crate::hk_syms_drv_task!(@extern_imports);
+        $crate::hk_syms_drv_time!(@extern_imports);
         $crate::hk_syms_drv_dev!(@extern_imports);
         $crate::hk_syms_drv_pci!(@extern_imports);
         $crate::hk_syms_drv_dma!(@extern_imports);
+        $crate::hk_syms_drv_io!(@extern_imports);
+        $crate::hk_syms_drv_irq!(@extern_imports);
         $crate::hk_syms_drv_chardev!(@extern_imports);
+        $crate::hk_syms_drv_file!(@extern_imports);
         $crate::hk_syms_drv_blk!(@extern_imports);
         $crate::hk_syms_drv_tty!(@extern_imports);
         $crate::hk_syms_drv_net!(@extern_imports);
@@ -631,10 +686,15 @@ pub const HK_IMPORTED_SYM_COUNT: usize = crate::hk_syms_core!(@count)
     + crate::hk_syms_fs!(@count)
     + crate::hk_syms_drv_core!(@count)
     + crate::hk_syms_drv_sync!(@count)
+    + crate::hk_syms_drv_task!(@count)
+    + crate::hk_syms_drv_time!(@count)
     + crate::hk_syms_drv_dev!(@count)
     + crate::hk_syms_drv_pci!(@count)
     + crate::hk_syms_drv_dma!(@count)
+    + crate::hk_syms_drv_io!(@count)
+    + crate::hk_syms_drv_irq!(@count)
     + crate::hk_syms_drv_chardev!(@count)
+    + crate::hk_syms_drv_file!(@count)
     + crate::hk_syms_drv_blk!(@count)
     + crate::hk_syms_drv_tty!(@count)
     + crate::hk_syms_drv_net!(@count)

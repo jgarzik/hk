@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **module: ABI glue is grouped inconsistently** (C5). fs and block glue
-  sit at `module/` top level (`blk_exports.rs`, `fs_exports.rs`,
-  `fs_bridge.rs`) and driver glue under `module/drv_exports/`, whose
-  `sync.rs`, `dma.rs` and `chardev.rs` hold unrelated helpers;
-  `fs_dio.rs` is a generic direct-I/O engine (Linux fs/direct-io.c). One
-  exports subtree grouped by subsystem; `fs_dio.rs` to `fs/`.
 - **tree-wide: large inline test modules** (C5). `net/udp/mod.rs`,
   `fs/inode.rs`, `fs/libfs.rs`, `io/io_uring/mod.rs`,
   `gfx/core.rs`, `mm/reclaim/vmscan.rs` and `mm/pgtable/walker.rs`
