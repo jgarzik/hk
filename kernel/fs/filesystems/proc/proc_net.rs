@@ -113,16 +113,6 @@ pub(super) static NET_DIR_IOPS: ProcIops<NetDirIops> = ProcIops(NetDirIops);
 pub(super) struct NetDirFops;
 
 impl FileOps for NetDirFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let p = dir_pid(&inode).ok_or(KernelError::NotDirectory)?;

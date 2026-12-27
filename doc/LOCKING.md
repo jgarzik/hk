@@ -778,7 +778,6 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     no mapping or flush under it), KTABLES; LOADING (sleeping mutex, tid
     to currently-initializing module, taken outside MODULE_MUTEX);
     MOD_FS_LIST (spin leaf, registered module filesystems),
-    MOD_CHARDEVS (sleeping RwSem, never nested with CHARDEV_REGISTRY),
     ModuleSbData.data (spin::Once, lock-free after fill_super),
     PostWrite.{job, work} (IrqSpinlock, async O_DIRECT completion in
     module/fs_dio.rs); MODPROBE_PATH (spin leaf); UmhWork.args (spin
@@ -6331,7 +6330,7 @@ thread context, the driver completes it from its interrupt handler and
 | `ScsiHostDev.resets`, `ScsiDevice.resets_seen` (`modules/scsi/scsi/{host,device}.rs`; Linux expecting_cc_ua) | `AtomicU32`, lock-free | thread only | a count of bus resets and each device's value at its last report of one: they differ while a report is due. Nothing is published through them; two commands may race for one report, as in Linux |
 | `Disk.capacity`, `Disk.seq`, `RequestQueue.cache` (Linux part0's bd_nr_sectors, diskseq, the limits' BLK_FEAT_WRITE_CACHE and BLK_FEAT_FUA), `ScsiDisk.{capacity_sectors,cache}` | `AtomicU64`, `AtomicU8`, lock-free | any (`cache` by each flush and FUA write) | written under `open_mutex` at the first open of a removable disk with another medium, before anything uses it, so no bio sees the cache change; read anywhere as lone values |
 | `ScsiHostDev.{state,shost_gendev,shost_dev}`, `ScsiDevice.{state,gendev,sdev_dev,sg}` (`modules/scsi/scsi/{host,device}.rs`) | `SpinLock` | thread only | leaves: host/device state machines (`host_state_legal` / `device_state_legal`, Linux's legal tables; each command's state check takes the device's alone; `Cancel`, set first by a removal, stops all commands but those of `CmdClass::Pm`, with which sd's `remove` flushes the disk's cache after `del_gendisk`, under `ScsiHostDev.scan`), `DeviceRef` slots (taken and dropped unlocked during removal to break `Device.data` cycles), and the `sg` attachment; never held across I/O, allocations, or `Device::del()` |
-| `Driver.probe_gate` (`base/driver.rs`), `MOD_CHARDEVS` (`module/drv_exports/chardev.rs`) | `ProbeGate` (rwsem), `RwSem` | thread only | `ProbeGate` read is held across `driver_probe_device` and write is taken exclusively by `Driver::unregister` so `rmmod` drains all in-flight probes/binds before freeing module `.text`; `MOD_CHARDEVS` maps `DevId` -> `Arc<ModCharDev>` (always dropped outside caller spinlocks) |
+| `Driver.probe_gate` (`base/driver.rs`) | `ProbeGate` (rwsem) | thread only | `ProbeGate` read is held across `driver_probe_device` and write is taken exclusively by `Driver::unregister` so `rmmod` drains all in-flight probes/binds before freeing module `.text` |
 
 Rules:
 

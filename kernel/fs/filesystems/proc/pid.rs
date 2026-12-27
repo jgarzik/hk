@@ -895,16 +895,6 @@ static PID_BASE_IOPS: ProcIops<PidBaseIops> = ProcIops(PidBaseIops);
 struct PidBaseFops;
 
 impl FileOps for PidBaseFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let Some(ProcfsInodeData::PidDir { pid, table, .. }) = inode.data::<ProcfsInodeData>()
@@ -1083,16 +1073,6 @@ static PID_NS_DIR_IOPS: ProcIops<PidNsDirIops> = ProcIops(PidNsDirIops);
 struct PidNsDirFops;
 
 impl FileOps for PidNsDirFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let p = inode
@@ -1222,16 +1202,6 @@ static PID_FD_DIR_IOPS: ProcIops<PidFdDirIops> = ProcIops(PidFdDirIops);
 struct PidFdDirFops;
 
 impl FileOps for PidFdDirFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let p = inode
@@ -1342,16 +1312,6 @@ static PID_FDINFO_DIR_IOPS: ProcIops<PidFdinfoDirIops> = ProcIops(PidFdinfoDirIo
 struct PidFdinfoDirFops;
 
 impl FileOps for PidFdinfoDirFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let p = inode
@@ -1495,16 +1455,6 @@ static PID_TASK_DIR_IOPS: ProcIops<PidTaskDirIops> = ProcIops(PidTaskDirIops);
 struct PidTaskDirFops;
 
 impl FileOps for PidTaskDirFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let p = inode

@@ -496,16 +496,6 @@ pub(super) static PDE_DIR_IOPS: ProcIops<PdeDirIops> = ProcIops(PdeDirIops);
 pub(super) struct PdeDirFops;
 
 impl FileOps for PdeDirFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let Some(ProcfsInodeData::Pde(pde)) = inode.data::<ProcfsInodeData>() else {

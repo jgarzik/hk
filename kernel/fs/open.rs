@@ -518,6 +518,7 @@ fn do_o_path(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 /// cannot take it is EINVAL, after `->open` (the file is released)
 fn dentry_open_in_place(file: &mut File) -> Result<(), KernelError> {
     file.f_op.open(file)?;
+    file.set_opened();
     file.sample_wb_err();
     file.refresh_f_mode();
     file.clear_flags(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC);

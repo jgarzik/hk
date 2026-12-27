@@ -393,16 +393,6 @@ pub(super) static SYSCTL_DIR_IOPS: ProcIops<SysctlDirIops> = ProcIops(SysctlDirI
 pub(super) struct SysctlDirFops;
 
 impl FileOps for SysctlDirFops {
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let Some(ProcfsInodeData::Sysctl(SysctlData::Dir {

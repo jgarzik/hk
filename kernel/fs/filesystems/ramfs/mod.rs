@@ -497,14 +497,14 @@ impl<'a> RenameDirs<'a> {
         let old_p = core::ptr::from_ref::<RamfsInodeData>(old) as usize;
         let new_p = core::ptr::from_ref::<RamfsInodeData>(new) as usize;
         if old_p == new_p {
-            Self::Same(old.children.write())
+            Self::Same(old.children.write_nested(0))
         } else if old_p < new_p {
-            let old = old.children.write();
-            let new = new.children.write();
+            let old = old.children.write_nested(0);
+            let new = new.children.write_nested(1);
             Self::Diff { old, new }
         } else {
-            let new = new.children.write();
-            let old = old.children.write();
+            let new = new.children.write_nested(0);
+            let old = old.children.write_nested(1);
             Self::Diff { old, new }
         }
     }
@@ -587,7 +587,7 @@ impl RamfsInodeOps {
             }
             if target.mode().is_dir() {
                 let target_data = target.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
-                if !target_data.children.read().is_empty() {
+                if !target_data.children.read_nested(2).is_empty() {
                     return Err(KernelError::DirectoryNotEmpty);
                 }
             }

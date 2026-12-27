@@ -284,11 +284,14 @@ pub(super) trait ProcInodeOps: Send + Sync {
     }
 
     fn readlink(&self, _inode: &Inode) -> Result<Vec<u8>, KernelError> {
-        Err(KernelError::InvalidArgument)
+        Err(KernelError::OperationNotSupported)
     }
 
-    fn get_link(&self, _inode: &Inode, _rcu: bool) -> Result<crate::fs::inode::Link, KernelError> {
-        Err(KernelError::InvalidArgument)
+    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<crate::fs::inode::Link, KernelError> {
+        if rcu {
+            return Err(KernelError::NoChild);
+        }
+        Ok(crate::fs::inode::Link::Text(self.readlink(inode)?))
     }
 
     fn getattr_ok(&self, _inode: &Inode) -> Result<(), KernelError> {

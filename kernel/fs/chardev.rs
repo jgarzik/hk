@@ -215,12 +215,10 @@ pub trait CharDevice: core::any::Any + Send + Sync {
     }
 
     /// Ready events (Linux f_op->poll): register on wait queues through
-    /// `pt`, then return the mask. The file does not hold the device
-    /// (it is looked up at each call, and can be unregistered), so a
-    /// queue registered here is one reached from the file (`'f`: its
-    /// private data), a static, or one whose owner the registration
-    /// holds (`poll_wait_owned`), never one borrowed from `self`.
-    /// Default: always ready
+    /// `pt`, then return the mask. `file.f_cdev` pins the device for the open
+    /// file's lifetime, while a queue registered with `pt` must still outlive
+    /// `file` (`'f` from the file's private data, a static, or via
+    /// `poll_wait_owned`). Default: always ready.
     fn poll<'f>(&self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         POLLIN | POLLRDNORM | POLLOUT | POLLWRNORM
     }
@@ -256,7 +254,7 @@ impl CharDeviceRegistry {
     /// Register a character device
     pub fn register(&mut self, id: DevId, device: Arc<dyn CharDevice>) -> Result<(), KernelError> {
         if self.devices.contains_key(&id) {
-            return Err(KernelError::InvalidArgument);
+            return Err(KernelError::AlreadyExists);
         }
         self.devices.insert(id, device);
         Ok(())

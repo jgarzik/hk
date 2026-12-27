@@ -206,6 +206,9 @@ bitflags::bitflags! {
         const PREAD = 1 << 3;
         /// File supports positioned `pwrite` (Linux `FMODE_PWRITE`)
         const PWRITE = 1 << 4;
+        /// File's `f_op->open` succeeded (or pseudo file completed setup);
+        /// gates `f_op->release` in `__fput` (Linux `FMODE_OPENED`).
+        const OPENED = 1 << 11;
         /// File is open `O_PATH` only (Linux `FMODE_PATH`)
         const PATH = 1 << 14;
         /// Position updates are serialized by `f_pos_lock` (Linux `FMODE_ATOMIC_POS`)
@@ -981,15 +984,22 @@ impl File {
         self.f_mode
     }
 
+    /// Mark this file as having completed `->open` (Linux `FMODE_OPENED`),
+    /// enabling `f_op.release` when dropped.
+    pub fn set_opened(&mut self) {
+        self.f_mode |= FMode::OPENED;
+    }
+
     /// Recompute `f_mode` before the file is shared (e.g. after `f_cdev` is
     /// bound or `->open` populates `file.private`).
     pub fn refresh_f_mode(&mut self) {
+        let opened = self.f_mode & FMode::OPENED;
         let open_flags = *self.f_lock.get_mut();
         let base = FMode::from_open_flags(open_flags, &self.dentry);
         self.f_mode = if base.contains(FMode::PATH) {
             base
         } else {
-            base | self.ops_mode()
+            base | self.ops_mode() | opened
         };
     }
 
@@ -1225,8 +1235,12 @@ impl File {
         if self.get_flags() & flags::O_ASYNC != 0 {
             let _ = self.f_op.fasync(self, -1, false);
         }
-        // Call release on file operations to allow cleanup (e.g., decrement pipe reader/writer counts)
-        let _ = self.f_op.release(self);
+        // Call release on file operations only if open completed (Linux
+        // `FMODE_OPENED` check in `__fput`), so a failed `->open` never
+        // triggers `->release`.
+        if self.f_mode.contains(FMode::OPENED) {
+            let _ = self.f_op.release(self);
+        }
 
         // The open file description is gone: its flock and OFD locks go (Linux
         // __fput -> locks_remove_file). POSIX locks are the closer's,
@@ -1302,6 +1316,9 @@ impl File {
                 crate::mm::alloc::slab::FILP_CACHE.free(obj.cast());
             }
             return Err(e);
+        }
+        if !base_mode.contains(FMode::PATH) {
+            f_mut.f_mode |= FMode::OPENED;
         }
         // SAFETY: `f_count` is constructed by `FileObj::ctor`; publish with Release.
         unsafe { (*obj).f_count.store(1, Ordering::Release) };
@@ -2117,5 +2134,56 @@ mod tests {
                 .write_iter(&file, &mut src, None, RwFlags::empty()),
             Ok(5)
         );
+    }
+
+    /// Failed `try_alloc_with` init before `set_opened` must NOT invoke
+    /// `FileOps::release`, whereas failure after `set_opened` (matching Linux
+    /// `FMODE_OPENED` before `O_DIRECT` check) MUST invoke `release`.
+    #[test]
+    fn failed_open_respects_fmode_opened_for_release() {
+        static RELEASES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        struct TrackReleaseOps;
+        impl FileOps for TrackReleaseOps {
+            fn release(&self, _file: &File) -> Result<(), KernelError> {
+                RELEASES.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        static OPS: TrackReleaseOps = TrackReleaseOps;
+
+        let inode = test_inode(31, InodeMode::regular(0o644), Some(&OPS));
+        let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
+
+        let before = RELEASES.load(Ordering::Relaxed);
+        assert!(
+            File::try_alloc_with(dentry.clone(), None, flags::O_RDONLY, &OPS, |_| {
+                Err(KernelError::Busy)
+            })
+            .is_err()
+        );
+        assert_eq!(
+            RELEASES.load(Ordering::Relaxed),
+            before,
+            "release must not run when open failed before FMode::OPENED"
+        );
+
+        assert!(
+            File::try_alloc_with(dentry.clone(), None, flags::O_RDONLY, &OPS, |f| {
+                f.set_opened();
+                Err(KernelError::InvalidArgument)
+            })
+            .is_err()
+        );
+        assert_eq!(
+            RELEASES.load(Ordering::Relaxed),
+            before + 1,
+            "release must run when failure occurs after FMode::OPENED"
+        );
+
+        let f = File::try_alloc(dentry, None, flags::O_RDONLY, &OPS).unwrap();
+        assert!(f.f_mode().contains(FMode::OPENED));
+        drop(f);
+        flush_delayed_fput();
+        assert_eq!(RELEASES.load(Ordering::Relaxed), before + 2);
     }
 }
