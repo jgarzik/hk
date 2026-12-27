@@ -314,7 +314,7 @@ pub struct FileSystemType {
     pub owner: Option<Arc<crate::module::Module>>,
 
     /// Loadable filesystem bridge ops table (`None` for built-in filesystems).
-    pub(crate) mod_fs: Option<alloc::boxed::Box<crate::module::fs_bridge::ModuleFs>>,
+    pub(crate) mod_fs: Option<alloc::boxed::Box<crate::module::exports::fs_bridge::ModuleFs>>,
 
     /// Its superblocks (Linux fs_supers, the sbs' s_instances, under
     /// sb_lock): `FsSupers::new(ArcList::new())`

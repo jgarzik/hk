@@ -11,12 +11,8 @@
 //! strict W^X section mapping (`TEXT` R+X, `RODATA` R, `DATA`/`BSS` R+W NX).
 
 mod abi_check;
-pub mod blk_exports;
-pub mod drv_exports;
 pub mod elf;
 pub mod exports;
-pub mod fs_bridge;
-pub mod fs_exports;
 pub mod kmod;
 pub mod loader;
 pub mod mem;

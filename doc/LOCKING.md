@@ -784,8 +784,8 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     ModuleSbData.data (spin::Once, lock-free after fill_super),
     PostWrite.{job, work} (IrqSpinlock, async O_DIRECT completion in
     fs/direct_io.rs); MODPROBE_PATH (spin leaf); UmhWork.args (spin
-    leaf); exported module locks in module/blk_exports.rs and
-    module/drv_exports/sync.rs use per-site lockdep keys for sleeping mutexes and
+    leaf); exported module locks in module/exports/bdev.rs and
+    module/exports/sync.rs use per-site lockdep keys for sleeping mutexes and
     spinlocks (e.g. i_rwsem → Ext4Inode.meta → Ext4Sb.state →
     Jbd2Journal.state → bdev buffer locks)
 
@@ -6142,7 +6142,7 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 | `Evdev.clients` -> `EvdevClient.ring` (`input/evdev.rs`) | `IrqSpinlock` | Under `InputDev.event_lock` or `evdev` syscalls | Leaf under `event_lock` (and `Evdev.mutex`); `WaitQueue::wake_all` called directly under `clients` after releasing `ring` (zero `Arc` drop under `event_lock`) |
 | `UinputFile.state` (`input/uinput.rs`) | sleeping `sync::Mutex` | Thread only (`uinput` ioctl/write/release) | Above `INPUT_MUTEX` (acquired on `UI_DEV_CREATE` / `UI_DEV_DESTROY` / `release`) |
 | `UinputFeedback.ring` (`input/uinput.rs`) | `IrqSpinlock<FeedbackRing>` | Any context (`InputDevOps::event` under `event_lock`, `uinput` `read`/`poll`) | Leaf under `InputDev.event_lock` |
-| `ModInputDevOps.ops` (`module/drv_exports/input.rs`) | `IrqSpinlock<Option<HkInputDevOps>>` | Any context (`InputDevOps::event` under `event_lock`, `open`/`close` under `InputDev.mutex`, `detach` under `InputDev.mutex` -> `InputDev.event_lock`) | Leaf under `InputDev.mutex` and `InputDev.event_lock`; `drop_ctx` called after releasing lock during synchronous `hk_input_unregister` detach |
+| `ModInputDevOps.ops` (`module/exports/input.rs`) | `IrqSpinlock<Option<HkInputDevOps>>` | Any context (`InputDevOps::event` under `event_lock`, `open`/`close` under `InputDev.mutex`, `detach` under `InputDev.mutex` -> `InputDev.event_lock`) | Leaf under `InputDev.mutex` and `InputDev.event_lock`; `drop_ctx` called after releasing lock during synchronous `hk_input_unregister` detach |
 | `UsbHidKbd.old_report` (`modules/input/usbhid/lib.rs`) | `IrqSpinlock<[u8; 8]>` | `usb_bh` URB completion (`intr_complete`) | Leaf; released before calling `InputDev::event` / `sync`; `LedOps::event` is lock-free (`AtomicU8` + `Work::queue_system`) |
 | `ViShared.evt` (`modules/input/virtio_input/lib.rs`) | `IrqSpinlock<Option<EventQueue>>` | VirtIO IRQ handler (`vq_interrupt`), `probe`, and `remove` | Leaf; drains completed events to a stack buffer and drops lock before calling `InputDev::event` |
 | `ViShared.sts` (`modules/input/virtio_input/lib.rs`) | `IrqSpinlock<Option<StatusQueue>>` | `InputDevOps::event` (under `InputDev.event_lock`), VirtIO `statusq` IRQ, and `remove` | Leaf under `InputDev.event_lock`; pre-allocated DMA slots with zero allocation |

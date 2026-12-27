@@ -142,7 +142,7 @@ The shared zero-dependency `no_std` leaf crate `abi/` (`hk-abi`) is the
 single source of truth for `#[repr(C)]` kernel/module ABI types, plain-old-data
 (`pod`) traits, ELF module descriptors, and all exported `hk_*` symbol
 signatures. Both `kernel/` (verified at compile time in
-`kernel/module/abi_check.rs` and implemented in `kernel/module/*_exports*`)
+`kernel/module/abi_check.rs` and implemented in `kernel/module/exports/`)
 and the `no_std` driver SDK (`modules/hk_mod/`) depend on `hk-abi`, keeping
 `kernel/` and `modules/` in independent Cargo workspaces with zero crate
 dependency from `modules/` on `hk-kernel`. Drivers implement safe Rust SDK

@@ -16,11 +16,11 @@ use crate::fs::pageio::fs_writeback;
 use crate::fs::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS, sb_flag_word};
 use crate::mm::cache::filemap;
 
-use super::blk_exports::{inode_ref, sb_ref};
-use super::err_to_i32;
-use super::fs_abi::{
+use super::super::err_to_i32;
+use super::super::fs_abi::{
     HkBdev, HkDentry, HkDirCtx, HkFile, HkFsHandle, HkFsOps, HkInode, HkSb, HkTimespec,
 };
+use super::bdev::{inode_ref, sb_ref};
 use super::fs_bridge::{
     ModFsReg, ModuleInodeData, hk_ts_from, inode_from_raw, inode_into_raw,
     mod_get_block_trampoline, mod_sb_data, register_mod_fs, unregister_mod_fs,
@@ -36,7 +36,7 @@ use super::fs_bridge::{
 /// code/rodata sections.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_register_fs(
-    owner: *const super::drv_abi::HkModWeak,
+    owner: *const super::super::drv_abi::HkModWeak,
     ops: *const HkFsOps,
 ) -> *mut HkFsHandle {
     if ops.is_null() {
@@ -45,7 +45,7 @@ pub unsafe extern "C" fn hk_register_fs(
     // SAFETY: caller contract.
     let ops_val = unsafe { *ops };
     // SAFETY: caller contract (`owner` is null or a live `HkModWeak`).
-    let owner = unsafe { super::drv_exports::owner_upgrade(owner) };
+    let owner = unsafe { super::owner_upgrade(owner) };
     match register_mod_fs(ops_val, owner) {
         Ok(h) => h.cast::<HkFsHandle>(),
         Err(_) => core::ptr::null_mut(),

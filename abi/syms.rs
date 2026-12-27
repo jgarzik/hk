@@ -68,7 +68,7 @@ macro_rules! __hk_syms_expand {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports.rs` (1 symbols).
+/// Exported kernel symbols from `kernel/module/exports/mod.rs` (1 symbol).
 #[macro_export]
 macro_rules! hk_syms_module_layout {
     ($($mode:tt)+) => {
@@ -79,7 +79,7 @@ macro_rules! hk_syms_module_layout {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports.rs` (6 symbols).
+/// Exported kernel symbols from `kernel/module/exports/mod.rs` (6 symbols).
 #[macro_export]
 macro_rules! hk_syms_core {
     ($($mode:tt)+) => {
@@ -95,7 +95,7 @@ macro_rules! hk_syms_core {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports.rs` (5 symbols).
+/// Exported kernel symbols from `kernel/module/exports/mod.rs` (5 symbols).
 #[macro_export]
 macro_rules! hk_syms_firmware {
     ($($mode:tt)+) => {
@@ -110,7 +110,7 @@ macro_rules! hk_syms_firmware {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/blk_exports.rs` (40 symbols).
+/// Exported kernel symbols from `kernel/module/exports/bdev.rs` (40 symbols).
 #[macro_export]
 macro_rules! hk_syms_blk_fs {
     ($($mode:tt)+) => {
@@ -160,7 +160,7 @@ macro_rules! hk_syms_blk_fs {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/fs_exports.rs` (70 symbols).
+/// Exported kernel symbols from `kernel/module/exports/fs.rs` (69 symbols).
 #[macro_export]
 macro_rules! hk_syms_fs {
     ($($mode:tt)+) => {
@@ -239,7 +239,7 @@ macro_rules! hk_syms_fs {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/mod.rs` (16 symbols).
+/// Exported kernel symbols from `kernel/module/exports/mod.rs` (16 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_core {
     ($($mode:tt)+) => {
@@ -265,7 +265,7 @@ macro_rules! hk_syms_drv_core {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/sync.rs` (69 symbols).
+/// Exported kernel symbols from `kernel/module/exports/sync.rs` (69 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_sync {
     ($($mode:tt)+) => {
@@ -344,7 +344,7 @@ macro_rules! hk_syms_drv_sync {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/dev.rs` (32 symbols).
+/// Exported kernel symbols from `kernel/module/exports/dev.rs` (32 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_dev {
     ($($mode:tt)+) => {
@@ -386,7 +386,7 @@ macro_rules! hk_syms_drv_dev {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/pci.rs` (27 symbols).
+/// Exported kernel symbols from `kernel/module/exports/pci.rs` (27 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_pci {
     ($($mode:tt)+) => {
@@ -423,7 +423,7 @@ macro_rules! hk_syms_drv_pci {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/dma.rs` (18 symbols).
+/// Exported kernel symbols from `kernel/module/exports/dma.rs` (18 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_dma {
     ($($mode:tt)+) => {
@@ -451,7 +451,7 @@ macro_rules! hk_syms_drv_dma {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/chardev.rs` (13 symbols).
+/// Exported kernel symbols from `kernel/module/exports/chardev.rs` (13 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_chardev {
     ($($mode:tt)+) => {
@@ -474,7 +474,7 @@ macro_rules! hk_syms_drv_chardev {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/blk.rs` (19 symbols).
+/// Exported kernel symbols from `kernel/module/exports/blk.rs` (19 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_blk {
     ($($mode:tt)+) => {
@@ -503,7 +503,7 @@ macro_rules! hk_syms_drv_blk {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/tty.rs` (8 symbols).
+/// Exported kernel symbols from `kernel/module/exports/tty.rs` (8 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_tty {
     ($($mode:tt)+) => {
@@ -521,7 +521,7 @@ macro_rules! hk_syms_drv_tty {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/net.rs` (36 symbols).
+/// Exported kernel symbols from `kernel/module/exports/net.rs` (36 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_net {
     ($($mode:tt)+) => {
@@ -567,7 +567,7 @@ macro_rules! hk_syms_drv_net {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/input.rs` (12 symbols).
+/// Exported kernel symbols from `kernel/module/exports/input.rs` (12 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_input {
     ($($mode:tt)+) => {
@@ -589,7 +589,7 @@ macro_rules! hk_syms_drv_input {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/drv_exports/drm.rs` (4 symbols).
+/// Exported kernel symbols from `kernel/module/exports/drm.rs` (4 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_drm {
     ($($mode:tt)+) => {

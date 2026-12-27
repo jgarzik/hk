@@ -1,4 +1,4 @@
-//! 2D DRM / fbcon scanout C-ABI adapter (`kernel/module/drv_exports/drm.rs`).
+//! 2D DRM / fbcon scanout C-ABI adapter (`kernel/module/exports/drm.rs`).
 //!
 //! Bridges the `#[repr(C)]` `HkDrmConfig` / `HkDrmOps` module ABI to the
 //! ABI-independent DRM/KMS core in [`crate::gfx::core`].

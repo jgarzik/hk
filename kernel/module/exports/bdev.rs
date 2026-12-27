@@ -10,9 +10,9 @@ use crate::fs::pageio::buffer::{self, BhRef, BufferHead};
 use crate::fs::superblock::SuperBlock;
 use crate::util::error::KernelError;
 
-use super::fs_abi::{HkBdev, HkBh, HkInode, HkSb};
+use super::super::fs_abi::{HkBdev, HkBh, HkInode, HkSb};
+use super::super::{err_to_i32, out_bytes, set_err};
 use super::fs_bridge::with_inode_mmb;
-use super::{err_to_i32, out_bytes, set_err};
 
 /// Convert a borrowed `*const HkSb` back to `&SuperBlock`.
 ///

@@ -1258,7 +1258,7 @@ QEMU's xHCI hides all of them.
 
 ## Module loading and unloading gaps
 
-**Location**: `kernel/module/loader.rs`, `kernel/module/drv_exports/`
+**Location**: `kernel/module/loader.rs`, `kernel/module/exports/`
 
 - A module that needs a symbol of one whose init still runs fails to load
   at once (`find_symbol` sees only live modules: ENOENT). Linux
@@ -1272,9 +1272,9 @@ QEMU's xHCI hides all of them.
   them: `hk_register_chardev`, `hk_disk_add`, `hk_tty_create` and
   `HkDeviceCreateArgs` (`abi/syms.rs`, `abi/drv.rs`) carry major and
   minor as `u16`, and `hk_inode_new` takes rdev as a raw `u64`
-  (`module/fs_exports.rs`: `DevId::from_user`), where
+  (`module/exports/fs.rs`: `DevId::from_user`), where
   `fs::chardev::DevId` is Linux's dev_t (12-bit major, 20-bit minor).
-  `module/drv_exports/` converts with `DevId::try_new`, so a module
+  `module/exports/` converts with `DevId::try_new`, so a module
   cannot name a minor past 65535 (Linux: any of the 20 bits). Pass
   dev_t (major and minor as `u32`) at the next ABI revision.
 - `KernelSymbol` (`abi/module.rs`) has pub raw fields and a safe
@@ -1287,7 +1287,7 @@ QEMU's xHCI hides all of them.
   safe wrapper of `hk_poll_wait`, whose contract is that the queue
   lives as long as the file being polled (the kernel's own
   `PollTable<'f>::poll_wait` takes the queue for the file's borrow, and
-  `kernel/module/drv_exports/sync.rs` takes a module's on its word). A
+  `kernel/module/exports/sync.rs` takes a module's on its word). A
   driver that frees a device's queue while a file of it is open (the
   device unplugged) leaves poll registrations on freed memory; Linux
   drivers send POLLFREE or keep the queue with the file. Give the
@@ -1297,7 +1297,7 @@ QEMU's xHCI hides all of them.
 - `hk_register_chardev` takes a device name (`name`, `name_len`) that
   the kernel checks for UTF-8 and then drops: nothing reads a
   character device's name. Remove the two arguments from the ABI
-  (`abi/`, `kernel/module/drv_exports/chardev.rs`, the callers in
+  (`abi/`, `kernel/module/exports/chardev.rs`, the callers in
   `modules/`).
 - `make test` builds each module's host tests with dead-code,
   unused-import and unused-extern-crate warnings (`modules/net/e1000`,
@@ -1670,8 +1670,8 @@ layout (file splits and moves), C6 redesign.
   `MapBh`) names a kernel `MapBh` and reaches only `hk_bh_map`, the
   size, block and state-bit exports; `hk_bh_get`, `hk_bh_read`,
   `hk_bh_write`, `hk_bh_zero` and the lock, dirty and wait exports
-  (`module/blk_exports.rs`) take a page buffer's handle alone, and
-  `mod_get_block_trampoline` (`module/fs_bridge.rs`) passes the first.
+  (`module/exports/bdev.rs`) take a page buffer's handle alone, and
+  `mod_get_block_trampoline` (`module/exports/fs_bridge.rs`) passes the first.
 - **fs: RCU readers get a whole `&Inode` after teardown dropped its
   fields** (C6). `destroy_inode` (`fs/inode.rs`) drops `i_data`, `sb`,
   `i_pipe`, `fsnotify`, `i_flctx` and `i_wb` at once and leaves only the

@@ -32,15 +32,15 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 use crate::util::list::ArcList;
 
-use super::fs_abi::{
+use super::super::fs_abi::{
     HK_ATTR_ATIME, HK_ATTR_ATIME_SET, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
     HK_ATTR_FORCE, HK_ATTR_GID, HK_ATTR_KILL_SGID, HK_ATTR_KILL_SUID, HK_ATTR_MODE, HK_ATTR_MTIME,
     HK_ATTR_MTIME_SET, HK_ATTR_OPEN, HK_ATTR_SIZE, HK_ATTR_TOUCH, HK_ATTR_UID, HK_TIME_ATIME,
     HK_TIME_MTIME_CTIME, HkBh, HkDentry, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr, HkInode,
     HkInodeAttr, HkSb, HkStatFs, HkTimespec,
 };
-use super::loader::Module;
-use super::{errno_to_err, errno_to_result};
+use super::super::loader::Module;
+use super::super::{errno_to_err, errno_to_result};
 
 fn ts_to_hk(ts: Timespec) -> HkTimespec {
     HkTimespec {
