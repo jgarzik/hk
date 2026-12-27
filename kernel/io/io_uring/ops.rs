@@ -11,11 +11,11 @@
 use alloc::sync::Arc;
 
 use super::abi::*;
-use super::iowq::{Found, Target};
 use super::req::{IoReq, IssueFlags, IssueResult, OpData, OpenArgs, done};
 use super::tctx::tctx_get;
-use super::{IoRing, Submit, poll, timeout};
+use super::{IoRing, Submit};
 use crate::fs::FileRef;
+use crate::net::msg::MSG_DONTWAIT;
 use crate::net::socket::{SOCK_CLOEXEC, SOCK_NONBLOCK};
 use crate::net::syscall::KMsg;
 use crate::uaccess::UserPtr;
@@ -26,9 +26,6 @@ use crate::util::error::{KernelError, KernelResult};
 pub fn cqe_count(n: usize) -> i32 {
     n as i32
 }
-
-/// `MSG_DONTWAIT` flag added during nonblocking socket issue attempts.
-const MSG_DONTWAIT: u32 = 0x40;
 
 // NOP & LINK_TIMEOUT
 
@@ -41,7 +38,7 @@ pub fn prep_nop(
     Ok(OpData::Nop)
 }
 
-pub fn issue_nop(_req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_nop(_req: Arc<IoReq>, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
     IssueResult::Done(0)
 }
 
@@ -55,7 +52,7 @@ pub fn prep_link_timeout(
 }
 
 pub fn issue_link_timeout(
-    _req: IoReq,
+    _req: Arc<IoReq>,
     flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
@@ -95,7 +92,7 @@ pub fn prep_fsync(
     })
 }
 
-pub fn issue_fsync(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_fsync(req: Arc<IoReq>, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
     let OpData::Fsync { off, end, datasync } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -125,7 +122,11 @@ pub fn prep_ftruncate(
     })
 }
 
-pub fn issue_ftruncate(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_ftruncate(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Ftruncate { length } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -161,7 +162,7 @@ fn prep_open_common(sqe: &IoUringSqe, is_openat2: bool) -> KernelResult<OpData> 
         name,
         how,
         slot,
-        nofile: crate::fs::syscall::get_nofile_limit(),
+        nofile: crate::task::fdtable::get_nofile_limit(),
     }))
 }
 
@@ -183,7 +184,7 @@ pub fn prep_openat2(
     prep_open_common(sqe, true)
 }
 
-pub fn issue_open(req: IoReq, _flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_open(req: Arc<IoReq>, _flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
     use crate::fs::open::{open_file, open_install};
     let OpData::Open(a) = &req.data else {
         return done(Err(KernelError::InvalidArgument));
@@ -236,7 +237,7 @@ fn close_fixed(ring: &IoRing, held: Option<&mut Submit>, idx: usize) -> KernelRe
     old.map(|_| 0)
 }
 
-pub fn issue_close(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_close(req: Arc<IoReq>, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
     let OpData::Close { fd, slot } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -274,7 +275,7 @@ pub fn prep_statx(
     })
 }
 
-pub fn issue_statx(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_statx(req: Arc<IoReq>, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
     let OpData::Statx {
         dfd,
         name,
@@ -315,7 +316,11 @@ pub fn prep_accept(
     })
 }
 
-pub fn issue_accept(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_accept(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Accept {
         addr,
         addrlen_ptr,
@@ -348,7 +353,11 @@ pub fn prep_connect(
     Ok(OpData::Connect { addr })
 }
 
-pub fn issue_connect(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_connect(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Connect { addr } = &req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -396,34 +405,58 @@ pub fn prep_send(
     })
 }
 
-pub fn issue_send(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
+/// Shared issue scaffold for `SEND`, `RECV`, `SENDMSG`, and `RECVMSG`:
+/// validates `IOSQE_BUFFER_SELECT` (when enabled), honors `IOSQE_ASYNC` and
+/// `IssueFlags::NONBLOCK` (`MSG_DONTWAIT` + `WouldBlock` → `NeedAsync`), and
+/// formats the byte count into a CQE result.
+fn issue_net_sr(
+    req: Arc<IoReq>,
+    issue_flags: IssueFlags,
+    check_buf_select: bool,
+    op: impl FnOnce(&FileRef, &OpData, i32) -> KernelResult<usize>,
+) -> IssueResult {
+    if check_buf_select && req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
+        let Some(file) = req.file.as_ref() else {
+            return done(Err(KernelError::BadFd));
+        };
+        if crate::net::socket::sock_of(file).is_none() {
+            return done(Err(KernelError::NotSocket));
+        }
+        return done(Err(KernelError::NoBufferSpace));
+    }
+    let nonblock = issue_flags.contains(IssueFlags::NONBLOCK);
+    if nonblock && req.sqe_flags & IOSQE_ASYNC != 0 {
         return IssueResult::NeedAsync(req);
     }
-    let OpData::Send { buf, len, flags } = req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
     let Some(file) = req.file.as_ref() else {
         return done(Err(KernelError::BadFd));
     };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let r = crate::net::syscall::sendto_file(
-        file,
-        UserPtr::new(buf),
-        len,
-        (flags | extra) as i32,
-        UserPtr::new(0),
-        0,
-    )
-    .map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
+    let extra = if nonblock { MSG_DONTWAIT } else { 0 };
+    let r = op(file, &req.data, extra).map(cqe_count);
+    if nonblock && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);
     }
     done(r)
+}
+
+pub fn issue_send(
+    req: Arc<IoReq>,
+    issue_flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
+    issue_net_sr(req, issue_flags, false, |file, data, extra| {
+        let &OpData::Send { buf, len, flags } = data else {
+            return Err(KernelError::InvalidArgument);
+        };
+        crate::net::syscall::sendto_file(
+            file,
+            UserPtr::new(buf),
+            len,
+            flags as i32 | extra,
+            UserPtr::new(0),
+            0,
+        )
+    })
 }
 
 pub fn prep_recv(
@@ -443,43 +476,24 @@ pub fn prep_recv(
     })
 }
 
-pub fn issue_recv(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
-    if req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
-        let Some(file) = req.file.as_ref() else {
-            return done(Err(KernelError::BadFd));
+pub fn issue_recv(
+    req: Arc<IoReq>,
+    issue_flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
+    issue_net_sr(req, issue_flags, true, |file, data, extra| {
+        let &OpData::Recv { buf, len, flags } = data else {
+            return Err(KernelError::InvalidArgument);
         };
-        if crate::net::socket::sock_of(file).is_none() {
-            return done(Err(KernelError::NotSocket));
-        }
-        return done(Err(KernelError::NoBufferSpace));
-    }
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
-        return IssueResult::NeedAsync(req);
-    }
-    let OpData::Recv { buf, len, flags } = req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
-    let Some(file) = req.file.as_ref() else {
-        return done(Err(KernelError::BadFd));
-    };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let r = crate::net::syscall::recvfrom_file(
-        file,
-        UserPtr::new(buf),
-        len,
-        (flags | extra) as i32,
-        UserPtr::new(0),
-        UserPtr::new(0),
-    )
-    .map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
-        return IssueResult::NeedAsync(req);
-    }
-    done(r)
+        crate::net::syscall::recvfrom_file(
+            file,
+            UserPtr::new(buf),
+            len,
+            flags as i32 | extra,
+            UserPtr::new(0),
+            UserPtr::new(0),
+        )
+    })
 }
 
 pub fn prep_sendmsg(
@@ -499,29 +513,16 @@ pub fn prep_sendmsg(
 }
 
 pub fn issue_sendmsg(
-    req: IoReq,
+    req: Arc<IoReq>,
     issue_flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
-        return IssueResult::NeedAsync(req);
-    }
-    let OpData::SendMsg { k, flags } = &req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
-    let Some(file) = req.file.as_ref() else {
-        return done(Err(KernelError::BadFd));
-    };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let r = crate::net::syscall::sendmsg_file(file, k, (flags | extra) as i32).map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
-        return IssueResult::NeedAsync(req);
-    }
-    done(r)
+    issue_net_sr(req, issue_flags, false, |file, data, extra| {
+        let OpData::SendMsg { k, flags } = data else {
+            return Err(KernelError::InvalidArgument);
+        };
+        crate::net::syscall::sendmsg_file(file, k, *flags as i32 | extra)
+    })
 }
 
 pub fn prep_recvmsg(
@@ -547,39 +548,16 @@ pub fn prep_recvmsg(
 }
 
 pub fn issue_recvmsg(
-    req: IoReq,
+    req: Arc<IoReq>,
     issue_flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
-    if req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
-        let Some(file) = req.file.as_ref() else {
-            return done(Err(KernelError::BadFd));
+    issue_net_sr(req, issue_flags, true, |file, data, extra| {
+        let OpData::RecvMsg { k, msg, flags } = data else {
+            return Err(KernelError::InvalidArgument);
         };
-        if crate::net::socket::sock_of(file).is_none() {
-            return done(Err(KernelError::NotSocket));
-        }
-        return done(Err(KernelError::NoBufferSpace));
-    }
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
-        return IssueResult::NeedAsync(req);
-    }
-    let OpData::RecvMsg { k, msg, flags } = &req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
-    let Some(file) = req.file.as_ref() else {
-        return done(Err(KernelError::BadFd));
-    };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let umsg = UserPtr::new(*msg);
-    let r = crate::net::syscall::recvmsg_file(file, k, umsg, (flags | extra) as i32).map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
-        return IssueResult::NeedAsync(req);
-    }
-    done(r)
+        crate::net::syscall::recvmsg_file(file, k, UserPtr::new(*msg), *flags as i32 | extra)
+    })
 }
 
 pub fn prep_shutdown(
@@ -593,7 +571,11 @@ pub fn prep_shutdown(
     })
 }
 
-pub fn issue_shutdown(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_shutdown(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Shutdown { how } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -603,7 +585,7 @@ pub fn issue_shutdown(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>
     done(crate::net::syscall::shutdown_file(file, how).map(|()| 0))
 }
 
-// ASYNC_CANCEL (cancels real armed PollArms and TimeoutArms)
+// ASYNC_CANCEL (cancels queued io-wq work and armed poll/timeout requests)
 
 /// The cancel flags (Linux `io_async_cancel_prep`). Requests are matched
 /// by `user_data` alone here: `IORING_ASYNC_CANCEL_{FD,ANY,FD_FIXED,OP}`
@@ -633,7 +615,7 @@ pub fn prep_async_cancel(
 }
 
 pub fn issue_async_cancel(
-    req: IoReq,
+    req: Arc<IoReq>,
     _flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
@@ -644,33 +626,6 @@ pub fn issue_async_cancel(
     else {
         return done(Err(KernelError::InvalidArgument));
     };
-    // The submitter's io-wq first, then the armed polls, then the
-    // timeouts (Linux io_try_cancel)
-    let t = Target {
-        ring: &req.ring,
-        user_data: target_user_data,
-    };
-    let found = req
-        .tctx()
-        .cloned()
-        .or_else(tctx_get)
-        .map_or_else(Found::default, |c| c.cancel_work(t, all));
-    if found.ended != 0 && !all {
-        return IssueResult::Done(0);
-    }
-    let mut n = poll::cancel_polls(&req.ring, target_user_data, all);
-    if all || n == 0 {
-        n += timeout::cancel_timeouts(&req.ring, target_user_data, all);
-    }
-    if all {
-        // Each request found counts, running ones too (Linux
-        // __io_async_cancel)
-        IssueResult::Done(n + (found.ended + found.running) as i32)
-    } else if n != 0 {
-        IssueResult::Done(0)
-    } else if found.running != 0 {
-        done(Err(KernelError::AlreadyInProgress))
-    } else {
-        done(Err(KernelError::NotFound))
-    }
+    let tctx = req.tctx().cloned().or_else(tctx_get);
+    super::armed::try_cancel(&req.ring, tctx, target_user_data, all)
 }

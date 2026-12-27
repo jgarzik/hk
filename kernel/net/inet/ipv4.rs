@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::net::KernelError;
 use crate::net::NetNamespace;
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::{self, ETH_ALEN, EtherType};
 use crate::net::inet::arp;
 use crate::net::inet::frag::{self, Defrag};
@@ -16,16 +16,12 @@ use crate::net::inet::route::{self, OutKey};
 use crate::net::inet::rt_input::{self, InKey, Input};
 use crate::net::inet::{devconf, forward, options};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 use crate::net::tcp;
 use crate::net::uapi::RouteType;
 use crate::net::udp;
+use crate::util::error::KernelError;
 
-pub const IPPROTO_ICMP: u8 = 1;
-/// Wildcard protocol for send-only raw sockets.
-pub const IPPROTO_RAW: u8 = 255;
-pub const IPPROTO_TCP: u8 = 6;
-pub const IPPROTO_UDP: u8 = 17;
+pub use crate::net::uapi::{IPPROTO_ICMP, IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP};
 
 pub const IP_HLEN_MIN: usize = 20;
 pub const IP_DEFAULT_TTL: u8 = 64;
@@ -155,7 +151,7 @@ pub fn select_ident(
 
 /// 16-bit one's complement Internet checksum (RFC 1071).
 pub fn ip_checksum(data: &[u8]) -> u16 {
-    !crate::net::csum::csum(data)
+    !crate::net::core::csum::csum(data)
 }
 
 pub fn ip_check_checksum(hdr: &[u8]) -> bool {
@@ -280,7 +276,7 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     // Linux ip_local_deliver -> ip_defrag
     // A fragment stands for itself: a datagram put together from some
     // that claim a segment size would lie about it
-    skb.gso = crate::net::gso::Gso::default();
+    skb.gso = crate::net::core::gso::Gso::default();
     if let Defrag::Whole(whole) = net.frags.add(&net, skb, frag::User::LocalDeliver) {
         net.mib.ip.inc(IPSTATS_MIB_REASMOKS);
         ip_local_deliver(whole);
@@ -776,11 +772,11 @@ fn ip_finish_output_gso(
     mtu: usize,
 ) -> Result<(), KernelError> {
     use crate::net::core::features;
-    if crate::net::gso::validate_network_len(&mut skb, 0, mtu) {
+    if crate::net::core::gso::validate_network_len(&mut skb, 0, mtu) {
         return ip_finish_output2(net, rt, skb);
     }
     let f = rt.dev.features() & !features::GSO_SOFTWARE;
-    let mut q = crate::net::gso::segment(&mut skb, 0, f, Gfp::ATOMIC)?;
+    let mut q = crate::net::core::gso::segment(&mut skb, 0, f, Gfp::ATOMIC)?;
     let mut r = Ok(());
     while let Some(s) = q.pop_front() {
         if let Err(e) = ip_fragment(net, rt, s, mtu) {
@@ -827,6 +823,7 @@ fn bcast_loopback(skb: &SkBuff) {
         .and_then(|c| crate::util::kalloc::try_box_gfp(c, gfp).ok());
     if let Some(mut c) = copy {
         c.pkt_type = ethernet::PktType::Loopback;
+        c.protocol = ethernet::EtherType::Ipv4;
         c.v4_or_init().bcast = true;
         c.owner = 0;
         crate::net::core::dev::netif_rx(c);
@@ -941,7 +938,7 @@ fn neigh_output(
     next_hop: Ipv4Addr,
     skb: Box<SkBuff>,
 ) -> Result<(), KernelError> {
-    use crate::net::device::flags::IFF_NOARP;
+    use crate::net::core::device::flags::IFF_NOARP;
     use crate::net::uapi::RouteType;
     if dev.is_loopback() || dev.get_flags() & IFF_NOARP != 0 {
         return ip_finish_output(skb, dev.mac());

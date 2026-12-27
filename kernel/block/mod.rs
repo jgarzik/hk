@@ -10,7 +10,6 @@ pub mod blk_mq;
 pub mod claim;
 pub mod dio;
 pub mod flush;
-pub mod gendisk;
 pub mod genhd;
 pub mod ioprio;
 pub mod part;

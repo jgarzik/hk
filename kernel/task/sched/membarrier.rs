@@ -19,28 +19,28 @@ use crate::util::error::{KernelError, KernelResult};
 // membarrier commands (Linux ABI)
 
 /// Query supported commands
-pub const MEMBARRIER_CMD_QUERY: i32 = 0;
+const MEMBARRIER_CMD_QUERY: i32 = 0;
 /// Execute a memory barrier on all running threads
-pub const MEMBARRIER_CMD_GLOBAL: i32 = 1 << 0;
+const MEMBARRIER_CMD_GLOBAL: i32 = 1 << 0;
 /// Execute memory barrier on registered threads (expedited)
-pub const MEMBARRIER_CMD_GLOBAL_EXPEDITED: i32 = 1 << 1;
+const MEMBARRIER_CMD_GLOBAL_EXPEDITED: i32 = 1 << 1;
 /// Register for expedited global barriers
-pub const MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 1 << 2;
+const MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED: i32 = 1 << 2;
 /// Execute memory barrier on caller's process threads (expedited)
-pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED: i32 = 1 << 3;
 /// Register for expedited private barriers
-pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: i32 = 1 << 4;
 /// Execute memory barrier with core serialization
-pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 5;
 /// Register for expedited sync core barriers
-pub const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: i32 = 1 << 6;
 /// Execute memory barrier for rseq critical sections
-pub const MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ: i32 = 1 << 7;
 /// Query current registrations
-pub const MEMBARRIER_CMD_GET_REGISTRATIONS: i32 = 1 << 9;
+const MEMBARRIER_CMD_GET_REGISTRATIONS: i32 = 1 << 9;
 
 /// Flag to target specific CPU
-pub const MEMBARRIER_CMD_FLAG_CPU: u32 = 1 << 0;
+const MEMBARRIER_CMD_FLAG_CPU: u32 = 1 << 0;
 
 /// Internal flags (Linux MEMBARRIER_FLAG_*)
 const FLAG_SYNC_CORE: u32 = 1 << 0;
@@ -133,7 +133,7 @@ fn ipi_sync_core() {
 /// Refresh this CPU's cached registrations if it runs address space
 /// `mm` (Linux ipi_sync_rq_state)
 fn ipi_sync_state(mm: &Mm) {
-    if let Some(s) = super::core::current_percpu_sched()
+    if let Some(s) = super::core::this_rq()
         && s.curr_mm.load(Ordering::Relaxed) == core::ptr::from_ref(mm).addr()
     {
         let st = mm.membarrier_state().load(Ordering::Relaxed);
@@ -148,7 +148,7 @@ fn barrier_cpus(f: fn(), pick: impl Fn(&PerCpuScheduler) -> bool) {
     fence(Ordering::SeqCst);
     let mut mask = CpuSet::default();
     for cpu in crate::smp::active_cpus().iter() {
-        if super::core::cpu_sched(cpu).is_some_and(&pick) {
+        if pick(super::core::cpu_rq(cpu)) {
             mask.set(cpu);
         }
     }
@@ -219,8 +219,7 @@ fn register(set: u32, ready: u32) -> KernelResult<()> {
         fence(Ordering::SeqCst);
         let mut mask = CpuSet::default();
         for cpu in crate::smp::active_cpus().iter() {
-            if super::core::cpu_sched(cpu).is_some_and(|s| s.curr_mm.load(Ordering::Relaxed) == me)
-            {
+            if super::core::cpu_rq(cpu).curr_mm.load(Ordering::Relaxed) == me {
                 mask.set(cpu);
             }
         }

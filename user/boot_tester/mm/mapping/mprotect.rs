@@ -54,7 +54,7 @@ use hk_syscall::{
     sys_open, sys_pipe, sys_read, sys_wait4, sys_write,
 };
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const HUGE: u64 = 2 << 20;
 const MADV_HUGEPAGE: i32 = 14;
 const RW: u32 = PROT_READ | PROT_WRITE;

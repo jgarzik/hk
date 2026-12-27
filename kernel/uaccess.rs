@@ -775,7 +775,7 @@ pub fn copy_struct_from_user<T: FromBytes + IntoBytes>(
 /// fails `access_ok` (EFAULT), as an address outside user space does on
 /// the machine.
 #[cfg(test)]
-pub struct HostUaccess;
+struct HostUaccess;
 
 #[cfg(test)]
 std::thread_local! {

@@ -3,11 +3,8 @@
 //! This module defines the KeyType trait for pluggable key types and provides
 //! implementations for the built-in "user" and "keyring" key types.
 
-use crate::util::kalloc::arc_nofail;
 use alloc::format;
 use alloc::string::String;
-use alloc::sync::Arc;
-use spin::LazyLock;
 
 use crate::util::error::KernelError;
 
@@ -48,7 +45,7 @@ pub trait KeyType: Send + Sync {
 ///
 /// This is the most common key type, used for storing passwords, tokens,
 /// encryption keys, and other security-related data.
-pub struct UserKeyType;
+struct UserKeyType;
 
 impl KeyType for UserKeyType {
     fn name(&self) -> &'static str {
@@ -86,11 +83,11 @@ impl KeyType for UserKeyType {
     }
 }
 
+static USER_KEY_TYPE: UserKeyType = UserKeyType;
+
 /// Get a reference to the "user" key type
-pub fn user_key_type() -> Arc<dyn KeyType> {
-    // Registered once (Linux register_key_type)
-    static T: LazyLock<Arc<dyn KeyType>> = LazyLock::new(|| arc_nofail(UserKeyType));
-    T.clone()
+pub fn user_key_type() -> &'static dyn KeyType {
+    &USER_KEY_TYPE
 }
 
 // Built-in "keyring" key type
@@ -99,7 +96,7 @@ pub fn user_key_type() -> Arc<dyn KeyType> {
 ///
 /// Keyrings can contain links to other keys (including other keyrings),
 /// allowing hierarchical organization of keys.
-pub struct KeyringKeyType;
+struct KeyringKeyType;
 
 impl KeyType for KeyringKeyType {
     fn name(&self) -> &'static str {
@@ -138,16 +135,17 @@ impl KeyType for KeyringKeyType {
     }
 }
 
+static KEYRING_KEY_TYPE: KeyringKeyType = KeyringKeyType;
+
 /// Get a reference to the "keyring" key type
-pub fn keyring_key_type() -> Arc<dyn KeyType> {
-    static T: LazyLock<Arc<dyn KeyType>> = LazyLock::new(|| arc_nofail(KeyringKeyType));
-    T.clone()
+pub fn keyring_key_type() -> &'static dyn KeyType {
+    &KEYRING_KEY_TYPE
 }
 
 // Key type registry
 
 /// Look up a key type by name
-pub fn get_key_type(name: &str) -> Option<Arc<dyn KeyType>> {
+pub fn get_key_type(name: &str) -> Option<&'static dyn KeyType> {
     match name {
         "user" => Some(user_key_type()),
         "keyring" => Some(keyring_key_type()),

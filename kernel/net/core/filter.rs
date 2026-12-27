@@ -22,7 +22,7 @@ use crate::bpf::{
     BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID, BPF_FUNC_KTIME_GET_NS, BpfInsn,
     BpfMap, BpfProg, convert, interp,
 };
-use crate::net::skb::data::View;
+use crate::net::core::skb_data::View;
 use crate::util::error::KernelError;
 
 /// What a program may inspect besides the packet bytes
@@ -221,19 +221,21 @@ impl Filter {
 /// sizeof(struct sock_fprog) (64-bit)
 const FPROG_LEN: usize = 16;
 
-/// Parse `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
-/// user space and validate/compile it into a `Filter` (Linux
-/// copy_bpf_fprog_from_user + __get_filter)
-pub fn read_fprog(v: crate::net::socket::OptIn, locked: bool) -> Result<Filter, KernelError> {
+/// Copy `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
+/// user space (Linux `copy_bpf_fprog_from_user`), returning `(len, filter_ptr)`.
+pub fn read_fprog_hdr(v: crate::net::socket::OptIn) -> Result<(usize, u64), KernelError> {
     if v.len != FPROG_LEN {
         return Err(KernelError::InvalidArgument);
     }
     let b = v.bytes(FPROG_LEN)?;
-    if locked {
-        return Err(KernelError::NotPermitted);
-    }
     let n = crate::util::bytes::ne16(&b, 0).ok_or(KernelError::InvalidArgument)? as usize;
     let ptr = crate::util::bytes::ne64(&b, 8).ok_or(KernelError::InvalidArgument)?;
+    Ok((n, ptr))
+}
+
+/// Validate and compile a classic BPF filter from the `(len, filter_ptr)`
+/// copied by [`read_fprog_hdr`] (Linux `__get_filter`).
+pub fn load_fprog(n: usize, ptr: u64) -> Result<Filter, KernelError> {
     if ptr == 0 || n == 0 || n > BPF_MAXINSNS {
         return Err(KernelError::InvalidArgument);
     }
@@ -246,23 +248,35 @@ pub fn read_fprog(v: crate::net::socket::OptIn, locked: bool) -> Result<Filter, 
     Filter::new(insns)
 }
 
+/// Parse `struct sock_fprog { u16 len; struct sock_filter *filter; }` from
+/// user space and validate/compile it into a `Filter` (Linux
+/// copy_bpf_fprog_from_user + __get_filter)
+pub fn read_fprog(v: crate::net::socket::OptIn) -> Result<Filter, KernelError> {
+    let (n, ptr) = read_fprog_hdr(v)?;
+    load_fprog(n, ptr)
+}
+
+/// Construct a non-branching classic BPF instruction for unit tests.
+#[cfg(test)]
+pub(crate) fn stmt(code: u16, k: u32) -> Insn {
+    Insn {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+/// Construct a branching classic BPF instruction for unit tests.
+#[cfg(test)]
+pub(crate) fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
+    Insn { code, jt, jf, k }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bpf::classic::*;
-
-    fn stmt(code: u16, k: u32) -> Insn {
-        Insn {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
-        Insn { code, jt, jf, k }
-    }
 
     /// busybox udhcpc's filter: UDP to port 68, not a fragment
     fn udhcpc() -> Vec<Insn> {

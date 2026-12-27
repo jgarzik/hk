@@ -1578,6 +1578,7 @@ impl Drop for NvmeMod {
 static NVME_IDS: [PciId; 1] = [PciId::class(PCI_CLASS_STORAGE_NVME, 0xFF_FFFF)];
 
 fn nvme_init() -> ModResult<NvmeMod> {
+    let owner = ModuleOwner::capture()?;
     let major =
         register_blkdev(NVME_BLOCK_MAJOR, "nvme").or_else(|_| register_blkdev(0, "nvme"))?;
     let ctrl_ida = match Ida::try_new() {
@@ -1599,9 +1600,17 @@ fn nvme_init() -> ModResult<NvmeMod> {
         major,
         ctrl_ida,
         minor_ida,
-        owner: ModuleOwner::capture(),
+        owner,
     })?;
-    let drv = PciDriver::register("nvme", Some("nvme"), &NVME_IDS, NvmeDriver { globals })?;
+    let drv = PciDriver::register(
+        "nvme",
+        Some("nvme"),
+        &NVME_IDS,
+        Some(&globals.owner),
+        NvmeDriver {
+            globals: Arc::clone(&globals),
+        },
+    )?;
     Ok(NvmeMod { drv: Some(drv) })
 }
 

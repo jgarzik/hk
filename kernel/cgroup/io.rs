@@ -16,13 +16,13 @@
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
-use alloc::format;
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::fmt::Write;
 
 use crate::fs::chardev::DevId;
+use crate::fs::seq_file::SeqBuf;
 use crate::util::error::KernelError;
 use crate::util::kstrtox::sscanf_uint;
 use crate::util::string::isspace;
@@ -51,7 +51,7 @@ impl IoMax {
 /// it). No IO is throttled or accounted yet (BUGS "cgroup controller
 /// application"); when it is, the token bucket lives under the queue's
 /// lock, as Linux blk-throttle under queue_lock.
-pub struct IoState {
+struct IoState {
     /// The devices with limits, by device (an entry without limits is
     /// removed)
     devices: Spinlock<RbTree<DevId, IoMax>>,
@@ -87,7 +87,7 @@ impl IoState {
     /// The devices with limits, in device order: the copy is sized
     /// before the lock is taken, and made again if the map grew
     /// meanwhile; ENOMEM
-    pub fn limits(&self) -> Result<Vec<(DevId, IoMax)>, KernelError> {
+    fn limits(&self) -> Result<Vec<(DevId, IoMax)>, KernelError> {
         let mut n = self.devices.lock().len();
         loop {
             let mut v = Vec::new();
@@ -106,7 +106,7 @@ impl IoState {
     /// then tg_set_limit): a device with none yet needs a node, made
     /// with the lock dropped and the lookup repeated; the node of a
     /// device left without limits is freed after the unlock. ENOMEM.
-    pub fn set_limits(&self, dev: DevId, set: IoMaxSet) -> Result<(), KernelError> {
+    fn set_limits(&self, dev: DevId, set: IoMaxSet) -> Result<(), KernelError> {
         let mut spare = None;
         loop {
             let mut devices = self.devices.lock();
@@ -186,31 +186,25 @@ static IO_FILES: [ControlFile; 2] = [
 ];
 
 /// Read io.max
-fn io_max_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
-    if let Some(state) = css.private_as::<IoState>() {
-        let mut content = String::new();
-
-        for (dev, m) in state.limits()? {
-            content.push_str(&format!("{}:{}", dev.major(), dev.minor()));
-            if m.rbps > 0 {
-                content.push_str(&format!(" rbps={}", m.rbps));
-            }
-            if m.wbps > 0 {
-                content.push_str(&format!(" wbps={}", m.wbps));
-            }
-            if m.riops > 0 {
-                content.push_str(&format!(" riops={}", m.riops));
-            }
-            if m.wiops > 0 {
-                content.push_str(&format!(" wiops={}", m.wiops));
-            }
-            content.push('\n');
+fn io_max_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
+    let state = css.private_as::<IoState>().ok_or(KernelError::Io)?;
+    for (dev, m) in state.limits()? {
+        let _ = write!(out, "{}:{}", dev.major(), dev.minor());
+        if m.rbps > 0 {
+            let _ = write!(out, " rbps={}", m.rbps);
         }
-
-        Ok(content.into_bytes())
-    } else {
-        Err(KernelError::Io)
+        if m.wbps > 0 {
+            let _ = write!(out, " wbps={}", m.wbps);
+        }
+        if m.riops > 0 {
+            let _ = write!(out, " riops={}", m.riops);
+        }
+        if m.wiops > 0 {
+            let _ = write!(out, " wiops={}", m.wiops);
+        }
+        let _ = out.write_char('\n');
     }
+    Ok(())
 }
 
 /// Write io.max (Linux `blkg_conf_open_bdev` + `tg_set_limit`):
@@ -278,9 +272,9 @@ fn parse_io_value(s: &str) -> Result<u64, KernelError> {
 
 /// Read io.stat: a line per device with IO accounted (Linux); none is
 /// accounted yet
-fn io_stat_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn io_stat_read(css: &CgroupSubsysState, _out: &mut SeqBuf) -> Result<(), KernelError> {
     css.private_as::<IoState>().ok_or(KernelError::Io)?;
-    Ok(Vec::new())
+    Ok(())
 }
 
 #[cfg(test)]

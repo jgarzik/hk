@@ -25,7 +25,7 @@ use crate::util::bitmap;
 use super::X86_64Arch;
 use super::paging::{
     KERNEL_MAP, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_OFFSET, PAGE_PRESENT, PAGE_WRITABLE, RawPageTable,
-    VMALLOC_START, VMEMMAP_START, phys_to_virt_table,
+    VMALLOC_START, VMEMMAP_START, VMSTACK_START, phys_to_virt_table,
 };
 use crate::arch::x86_64::multiboot2;
 use crate::mm::PAGE_SIZE;
@@ -218,8 +218,15 @@ pub unsafe fn init() {
 
 /// Page table for the AP trampoline: the boot table's identity map of
 /// low memory plus the kernel half (the trampoline enables paging at
-/// its low physical address, then jumps to the high-half entry)
+/// its low physical address, then jumps to the high-half entry).
+/// `VMSTACK_START` shares the preallocated `VMALLOC_START` PDPT in the
+/// kernel half, so AP `vmstack` boot stacks are mapped before `ap_entry`
+/// switches CR3 to `swapper`.
 pub fn trampoline_pgd() -> u64 {
+    const {
+        assert!(idx(VMSTACK_START, 39) == idx(VMALLOC_START, 39));
+        assert!(idx(VMSTACK_START, 39) >= 256);
+    }
     let phys = &raw const boot_pml4 as u64;
     // SAFETY: the boot PML4 (a linker symbol, reached through the
     // direct map) is used only by AP startup, which this precedes; the

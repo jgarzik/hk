@@ -13,20 +13,12 @@ use super::Vma;
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd, take_huge_pmd};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::{Leaf, paging};
-use crate::mm::alloc::page::phys_to_page;
+use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::pgtable::gather::Gather;
 use crate::mm::pgtable::pagewalk::{PteRange, PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgPrune, PgTables, Pmd, PruneDir};
 use crate::mm::{Mm, PAGE_SIZE, SwapEntry, VmaMap};
 use crate::util::error::{KernelError, KernelResult};
-
-/// Drop one mapping's reference to the 4KB user page `phys` (Linux
-/// zap_present_pte: rmap removal + put). The last reference frees it
-/// (the allocator resets its struct page, the mapping released).
-pub fn put_page(phys: u64) {
-    super::rmap::page_remove_rmap(phys);
-    crate::FRAME_ALLOCATOR.decref(phys);
-}
 
 /// Release the 4KB page a zapped PTE mapped, after the TLB flush (Linux
 /// free_pages_and_swap_cache): a swap-cache page no one maps any more
@@ -38,7 +30,7 @@ fn zap_page(phys: u64) {
 }
 
 /// Drop one mapping's reference to the 2MB user page at `phys`
-pub fn put_huge(phys: u64) {
+fn put_huge(phys: u64) {
     super::rmap::page_remove_rmap(phys);
     crate::FRAME_ALLOCATOR.decref_huge(phys);
 }
@@ -303,7 +295,7 @@ struct CopyRange<'a> {
     cow: bool,
     wp: bool,
     /// A page for the next pinned page's copy
-    spare: Option<crate::mm::alloc::page::OwnedFrame>,
+    spare: Option<crate::mm::alloc::folio::OwnedFrame>,
 }
 
 impl PteWalk for CopyRange<'_> {
@@ -377,7 +369,7 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     // copy from some moment of the I/O, using volatile word loads so
     // concurrent DMA writes do not trigger Rust `&[u8]` aliasing UB.
     unsafe {
-        crate::mm::alloc::page::copy_page_racy(
+        crate::mm::alloc::folio::copy_page_racy(
             crate::mm::PhysAddr::new(new),
             crate::mm::PhysAddr::new(old),
         )

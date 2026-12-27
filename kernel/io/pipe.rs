@@ -61,7 +61,7 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::fs::KernelError;
-use crate::fs::file::{File, FileOps, RwFlags, flags};
+use crate::fs::file::{FMode, File, FileOps, RwFlags, flags};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::fasync::{FasyncList, POLL_IN, POLL_OUT, fasync_helper, kill_fasync};
 use crate::io::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
@@ -70,7 +70,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
 /// Buffer slots of a new pipe (Linux PIPE_DEF_BUFFERS)
-pub const PIPE_DEF_BUFFERS: usize = 16;
+const PIPE_DEF_BUFFERS: usize = 16;
 
 /// fs.pipe-max-size: the largest size F_SETPIPE_SZ grants without
 /// CAP_SYS_RESOURCE (Linux pipe_max_size, 1 MiB)
@@ -120,12 +120,12 @@ fn round_pipe_size(size: u64) -> usize {
 
 /// /proc/sys/fs/pipe-* (Linux fs/pipe.c fs_pipe_sysctls)
 pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "fs/pipe-max-size",
-        mode: 0o644,
-        show: || alloc::vec![PIPE_MAX_SIZE.load(Ordering::Relaxed) as i64],
+    crate::sysctl::Ctl::ints(
+        "fs/pipe-max-size",
+        0o644,
+        || alloc::vec![PIPE_MAX_SIZE.load(Ordering::Relaxed) as i64],
         // Linux proc_dopipe_max_size: an unsigned int, rounded
-        store: |v| {
+        |v| {
             let n = u32::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
             match round_pipe_size(u64::from(n)) {
                 0 => Err(KernelError::InvalidArgument),
@@ -135,30 +135,21 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
                 }
             }
         },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/pipe-user-pages-hard",
-        mode: 0o644,
-        show: || alloc::vec![PIPE_USER_PAGES_HARD.load(Ordering::Relaxed) as i64],
-        store: |v| {
-            let n = usize::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
-            PIPE_USER_PAGES_HARD.store(n, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/pipe-user-pages-soft",
-        mode: 0o644,
-        show: || alloc::vec![PIPE_USER_PAGES_SOFT.load(Ordering::Relaxed) as i64],
-        store: |v| {
-            let n = usize::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
-            PIPE_USER_PAGES_SOFT.store(n, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
+    ),
+    crate::sysctl::Ctl::usize(
+        "fs/pipe-user-pages-hard",
+        0o644,
+        &PIPE_USER_PAGES_HARD,
+        0,
+        usize::MAX,
+    ),
+    crate::sysctl::Ctl::usize(
+        "fs/pipe-user-pages-soft",
+        0o644,
+        &PIPE_USER_PAGES_SOFT,
+        0,
+        usize::MAX,
+    ),
 ];
 
 /// Pipe buffer flags
@@ -172,11 +163,11 @@ pub mod pipe_buf_flags {
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
 /// the buffers that hold it (tee, splice), freed with the last
 pub struct PipePage {
-    frame: crate::mm::alloc::page::OwnedFrame,
+    frame: crate::mm::alloc::folio::OwnedFrame,
 }
 
 impl PipePage {
-    pub fn new(frame: crate::mm::alloc::page::OwnedFrame) -> Self {
+    pub fn new(frame: crate::mm::alloc::folio::OwnedFrame) -> Self {
         Self { frame }
     }
 
@@ -287,7 +278,7 @@ impl PipeInner {
 
     /// Slots that may be in use (Linux max_usage), also those charged
     /// to the creator (nr_accounted): the ring's (no watch queues)
-    pub fn max_usage(&self) -> usize {
+    fn max_usage(&self) -> usize {
         self.bufs.len()
     }
 
@@ -319,7 +310,7 @@ impl PipeInner {
     }
 
     /// Number of used buffer slots
-    pub fn buffer_count(&self) -> usize {
+    fn buffer_count(&self) -> usize {
         self.head.wrapping_sub(self.tail)
     }
 
@@ -558,8 +549,13 @@ impl Pipe {
             wait_queue: WaitQueue::new(),
             readers: AtomicU32::new(1),
             writers: AtomicU32::new(1),
-            r_counter: AtomicU32::new(0),
-            w_counter: AtomicU32::new(0),
+            // Linux `alloc_pipe_info`: counters start at 1 so anonymous pipe
+            // files (`w_version = 0`) see `w_counter != w_version` on writer
+            // close, while a nonblocking FIFO reader opening before any writer
+            // snapshots `w_version = w_counter` (= 1) and suppresses POLLHUP
+            // until a writer actually opens and closes.
+            r_counter: AtomicU32::new(1),
+            w_counter: AtomicU32::new(1),
             fasync_readers: FasyncList::new(),
             fasync_writers: FasyncList::new(),
         })
@@ -628,12 +624,12 @@ impl Pipe {
     }
 
     /// No buffered data, without the lock
-    pub fn ring_empty(&self) -> bool {
+    fn ring_empty(&self) -> bool {
         self.occupancy() == 0
     }
 
     /// Every slot used, without the lock
-    pub fn ring_full(&self) -> bool {
+    fn ring_full(&self) -> bool {
         self.occupancy() >= self.max_usage.load(Ordering::Relaxed)
     }
 
@@ -928,177 +924,7 @@ fn pipe_write_wait(
     }
 }
 
-/// File operations for pipe read end (the pipe is the file's private
-/// data, like Linux file->private_data = pipe)
-pub struct PipeReadFileOps;
-
-static PIPE_READ_FOPS: PipeReadFileOps = PipeReadFileOps;
-
-impl FileOps for PipeReadFileOps {
-    fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
-        Err(KernelError::IllegalSeek)
-    }
-
-    fn seekable(&self, _file: &File) -> bool {
-        false
-    }
-
-    fn positional(&self, _file: &File) -> bool {
-        false
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
-        crate::fs::FMode::CAN_POLL
-    }
-
-    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
-        pipe_ioctl(file, cmd, arg)
-    }
-
-    fn read_iter(
-        &self,
-        file: &File,
-        to: &mut IovDest<'_>,
-        at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if at.is_some() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        let nonblock = file.get_flags() & flags::O_NONBLOCK != 0 || rw.nowait();
-        pipe_read(pipe_of(file)?, to, nonblock)
-    }
-
-    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
-        let Some(pipe) = file.private_ref::<Pipe>() else {
-            return POLLERR;
-        };
-        // Register on wait queue if poll table provided
-        if let Some(poll_table) = pt {
-            poll_table.poll_wait(&pipe.wait_queue);
-        }
-
-        // Lockless, like Linux pipe_poll (epoll polls under a spin lock).
-        // Load `writers` (Acquire) BEFORE `ring_empty()` (Acquire) so on
-        // weak-memory CPUs (ARM64) a writer's data written before closing
-        // cannot be missed if we observe `!has_writers`.
-        let has_writers = pipe.has_writers();
-        let mut mask = 0u16;
-        if !pipe.ring_empty() {
-            mask |= POLLIN | POLLRDNORM;
-        }
-        // No writer left (Linux pipe_poll: EPOLLHUP whenever writers is
-        // 0, with EPOLLIN while data is buffered; an anonymous pipe has
-        // always had one, so a FIFO's w_counter test does not apply)
-        if !has_writers {
-            mask |= POLLHUP;
-        }
-        mask
-    }
-
-    /// One reader fewer, and one file of the inode's pipe (Linux
-    /// pipe_release), as a FIFO's release
-    fn release(&self, file: &File) -> Result<(), KernelError> {
-        let pipe = pipe_of(file)?;
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        fifo_put(&inode, pipe, flags::O_RDONLY);
-        Ok(())
-    }
-
-    fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
-        Some(pipe_of(file).and_then(|p| pipe_fasync(p, file, fd, on)))
-    }
-}
-
-/// File operations for pipe write end
-pub struct PipeWriteFileOps;
-
-static PIPE_WRITE_FOPS: PipeWriteFileOps = PipeWriteFileOps;
-
-impl FileOps for PipeWriteFileOps {
-    fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
-        Err(KernelError::IllegalSeek)
-    }
-
-    fn seekable(&self, _file: &File) -> bool {
-        false
-    }
-
-    fn positional(&self, _file: &File) -> bool {
-        false
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
-        crate::fs::FMode::CAN_POLL
-    }
-
-    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
-        pipe_ioctl(file, cmd, arg)
-    }
-
-    fn write_iter(
-        &self,
-        file: &File,
-        from: &mut IovSource<'_>,
-        at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        if at.is_some() {
-            return Err(KernelError::OperationNotSupported);
-        }
-        let nonblock = file.get_flags() & flags::O_NONBLOCK != 0 || rw.nowait();
-        // Packet mode: the file's O_DIRECT (Linux is_packetized), in
-        // the I/O flags
-        let packet = rw.contains(RwFlags::DIRECT);
-        pipe_write(pipe_of(file)?, from, nonblock, packet)
-    }
-
-    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
-        let Some(pipe) = file.private_ref::<Pipe>() else {
-            return POLLERR;
-        };
-        // Register on wait queue if poll table provided
-        if let Some(poll_table) = pt {
-            poll_table.poll_wait(&pipe.wait_queue);
-        }
-
-        // Lockless, like Linux pipe_poll
-        let mut mask = 0u16;
-        if !pipe.ring_full() {
-            mask |= POLLOUT | POLLWRNORM;
-        }
-
-        // Check if read end closed (EPIPE)
-        if !pipe.has_readers() {
-            mask |= POLLERR;
-        }
-
-        mask
-    }
-
-    /// One writer fewer, and one file of the inode's pipe (Linux
-    /// pipe_release), as a FIFO's release
-    fn release(&self, file: &File) -> Result<(), KernelError> {
-        let pipe = pipe_of(file)?;
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        fifo_put(&inode, pipe, flags::O_WRONLY);
-        Ok(())
-    }
-
-    fn fasync(&self, file: &File, fd: i32, on: bool) -> Option<Result<(), KernelError>> {
-        Some(pipe_of(file).and_then(|p| pipe_fasync(p, file, fd, on)))
-    }
-}
-
-// Pipe Creation
+// Unified Pipe / FIFO FileOps (Linux fs/pipe.c: pipefifo_fops / pipeanon_fops)
 
 /// FIONREAD: the bytes buffered, under the pipe's lock (Linux
 /// pipe_ioctl); anything else ENOTTY
@@ -1110,68 +936,95 @@ fn pipe_ioctl(file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, Ke
     crate::fs::ioctl::put_fionread(arg, n as i64)
 }
 
-/// The pipe behind a pipe file or an open FIFO
-pub fn pipe_of(file: &File) -> Result<&Pipe, KernelError> {
-    file.private_ref::<Pipe>()
-        .or_else(|| file.private_ref::<FifoFile>().map(|f| &*f.pipe))
-        .ok_or(KernelError::BadFd)
-}
-
-// FIFOs (Linux fs/pipe.c fifo_open)
-
-/// An open FIFO: its inode's pipe, and the write-open count when it was
-/// opened (POLLHUP needs a writer to have come and gone since)
-pub struct FifoFile {
+/// Per-open state of an anonymous pipe or FIFO (`file.private`): the shared
+/// `Arc<Pipe>` and the `w_counter` snapshot when opened (0 for anonymous pipes
+/// and blocking/RDWR FIFOs; current `w_counter` for a nonblocking FIFO reader
+/// that opened with no writer yet, so `POLLHUP` waits for a writer to come and
+/// go — Linux `file->f_version`).
+struct PipeFile {
     pipe: Arc<Pipe>,
     w_version: u32,
 }
 
-impl FifoFile {
-    /// The FIFO's pipe (splice and tee treat a FIFO as a pipe)
-    pub fn pipe(&self) -> Arc<Pipe> {
-        self.pipe.clone()
-    }
+fn pipe_file_of(file: &File) -> Result<&PipeFile, KernelError> {
+    file.private_ref::<PipeFile>().ok_or(KernelError::BadFd)
 }
 
-/// File operations of a FIFO: read and write per open mode, like the
-/// two ends of a pipe
-pub struct FifoFileOps;
-
-pub static FIFO_FOPS: FifoFileOps = FifoFileOps;
-
-fn fifo_of(file: &File) -> Result<&FifoFile, KernelError> {
-    file.private_ref::<FifoFile>().ok_or(KernelError::BadFd)
+/// The pipe behind a pipe file or an open FIFO.
+pub fn pipe_of(file: &File) -> Result<&Pipe, KernelError> {
+    Ok(&pipe_file_of(file)?.pipe)
 }
 
-/// Sleep until `counter` moves from `seen` (Linux wait_for_partner)
+/// Clone the `Arc<Pipe>` behind `file` if it is a pipe end or open FIFO
+/// (Linux `get_pipe_info`).
+pub fn pipe_arc(file: &File) -> Option<Arc<Pipe>> {
+    let ops: &dyn core::any::Any = file.f_op;
+    ops.is::<PipeFileOps>()
+        .then(|| file.private_ref::<PipeFile>().map(|f| f.pipe.clone()))
+        .flatten()
+}
+
+/// Sleep until `counter` moves from `seen` (Linux `wait_for_partner`).
 fn wait_for_partner(pipe: &Pipe, counter: &AtomicU32, seen: u32) -> Result<(), KernelError> {
     pipe.wait_queue
         .wait_event_interruptible(|| counter.load(Ordering::Acquire) != seen)
 }
 
-impl FileOps for FifoFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
+/// Unified `FileOps` for both anonymous pipes (`PIPE_ANON_FOPS`, with
+/// `FMode::NOWAIT`) and named FIFOs / `/proc/<pid>/fd` reopens (`FIFO_FOPS`,
+/// without `FMode::NOWAIT`), keyed on `file.f_mode()` (Linux `pipefifo_fops`
+/// and `pipeanon_fops`).
+pub struct PipeFileOps {
+    nowait: bool,
+}
+
+/// File operations for named FIFOs and pipefs inode reopens (no `FMode::NOWAIT`).
+pub static FIFO_FOPS: PipeFileOps = PipeFileOps { nowait: false };
+
+/// File operations for anonymous `pipe(2)` / `pipe2(2)` ends (`FMode::NOWAIT`,
+/// matching Linux `create_pipe_files`).
+static PIPE_ANON_FOPS: PipeFileOps = PipeFileOps { nowait: true };
+
+impl FileOps for PipeFileOps {
+    fn f_mode(&self, _file: &File) -> FMode {
+        if self.nowait {
+            FMode::CAN_POLL | FMode::NOWAIT
+        } else {
+            FMode::CAN_POLL
+        }
     }
 
-    fn f_mode(&self, _file: &File) -> crate::fs::FMode {
-        crate::fs::FMode::CAN_POLL
+    fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
+        Err(KernelError::IllegalSeek)
+    }
+
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
     }
 
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         pipe_ioctl(file, cmd, arg)
     }
 
-    /// Linux fifo_open: a reader waits for a writer and a writer for a
-    /// reader, unless O_NONBLOCK (a nonblocking writer without readers
-    /// is ENXIO); O_RDWR never waits. Nor does an end of a pipe(2) pipe
-    /// opened again (/proc/<pid>/fd): no partner can be on its way. The
-    /// pipe exists while any file has the FIFO open; its data goes with
+    /// Linux `fifo_open`: a reader waits for a writer and a writer for a
+    /// reader, unless `O_NONBLOCK` (a nonblocking writer without readers
+    /// is `ENXIO`); `O_RDWR` never waits. Nor does an end of a `pipe(2)`
+    /// pipe opened again (`/proc/<pid>/fd`): no partner can be on its way.
+    /// The pipe exists while any file has the FIFO open; its data goes with
     /// the last close.
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let nonblock = file.get_flags() & flags::O_NONBLOCK != 0;
-        let mode = file.get_flags() & flags::O_ACCMODE;
+        let mode = file.f_mode();
+        let rd = mode.contains(FMode::READ);
+        let wr = mode.contains(FMode::WRITE);
+        if !rd && !wr {
+            return Err(KernelError::InvalidArgument);
+        }
         // Linux: inode->i_fop == &pipeanon_fops
         let is_pipe = crate::fs::filesystems::pseudo::PIPEFS.owns(&inode);
         // A FIFO with no pipe gets one allocated with the slot unlocked,
@@ -1210,25 +1063,25 @@ impl FileOps for FifoFileOps {
         // wait ends at once
         let (wait, w_version) = {
             let g = pipe.lock();
-            if !is_pipe && mode == flags::O_WRONLY && nonblock && !pipe.has_readers() {
+            if !is_pipe && !rd && wr && nonblock && !pipe.has_readers() {
                 drop(g);
                 fifo_put_file(&inode);
                 return Err(KernelError::NoDeviceOrAddress);
             }
-            if mode != flags::O_WRONLY {
+            if rd {
                 g.count(&pipe.readers, 1);
                 g.count(&pipe.r_counter, 1);
             }
-            if mode != flags::O_RDONLY {
+            if wr {
                 g.count(&pipe.writers, 1);
                 g.count(&pipe.w_counter, 1);
             }
-            let wait = match mode {
+            let wait = match (rd, wr) {
                 _ if is_pipe => None,
-                flags::O_RDONLY if !nonblock && !pipe.has_writers() => {
+                (true, false) if !nonblock && !pipe.has_writers() => {
                     Some((true, pipe.w_counter.load(Ordering::Relaxed)))
                 }
-                flags::O_WRONLY if !pipe.has_readers() => {
+                (false, true) if !pipe.has_readers() => {
                     Some((false, pipe.r_counter.load(Ordering::Relaxed)))
                 }
                 _ => None,
@@ -1236,7 +1089,7 @@ impl FileOps for FifoFileOps {
             // Linux f_version: a nonblocking reader that found no writer
             // gets POLLHUP only after one comes and goes; any other open
             // compares against 0, so POLLHUP shows once writers are gone
-            let no_writer_yet = mode == flags::O_RDONLY && nonblock && !pipe.has_writers();
+            let no_writer_yet = rd && !wr && nonblock && !pipe.has_writers();
             let w_version = if no_writer_yet && !is_pipe {
                 pipe.w_counter.load(Ordering::Relaxed)
             } else {
@@ -1255,7 +1108,7 @@ impl FileOps for FifoFileOps {
             fifo_put(&inode, &pipe, mode);
             return Err(e);
         }
-        let f = match try_arc(FifoFile {
+        let f = match try_arc(PipeFile {
             pipe: pipe.clone(),
             w_version,
         }) {
@@ -1269,8 +1122,6 @@ impl FileOps for FifoFileOps {
         Ok(())
     }
 
-    /// A FIFO has no FMODE_NOWAIT (Linux sets it only on pipe() files),
-    /// so RWF_NOWAIT is EOPNOTSUPP (kiocb_set_rw_flags)
     fn read_iter(
         &self,
         file: &File,
@@ -1278,14 +1129,15 @@ impl FileOps for FifoFileOps {
         at: Option<u64>,
         rw: RwFlags,
     ) -> Result<usize, KernelError> {
-        if rw.nowait() || at.is_some() {
+        let mode = file.f_mode();
+        if at.is_some() || (rw.nowait() && !mode.contains(FMode::NOWAIT)) {
             return Err(KernelError::OperationNotSupported);
         }
-        if file.get_flags() & flags::O_ACCMODE == flags::O_WRONLY {
+        if !mode.contains(FMode::READ) {
             return Err(KernelError::BadFd);
         }
-        let nonblock = file.get_flags() & flags::O_NONBLOCK != 0;
-        pipe_read(&fifo_of(file)?.pipe, to, nonblock)
+        let nonblock = file.get_flags() & flags::O_NONBLOCK != 0 || rw.nowait();
+        pipe_read(pipe_of(file)?, to, nonblock)
     }
 
     fn write_iter(
@@ -1295,42 +1147,35 @@ impl FileOps for FifoFileOps {
         at: Option<u64>,
         rw: RwFlags,
     ) -> Result<usize, KernelError> {
-        if rw.nowait() || at.is_some() {
+        let mode = file.f_mode();
+        if at.is_some() || (rw.nowait() && !mode.contains(FMode::NOWAIT)) {
             return Err(KernelError::OperationNotSupported);
         }
-        if file.get_flags() & flags::O_ACCMODE == flags::O_RDONLY {
+        if !mode.contains(FMode::WRITE) {
             return Err(KernelError::BadFd);
         }
-        let nonblock = file.get_flags() & flags::O_NONBLOCK != 0;
+        let nonblock = file.get_flags() & flags::O_NONBLOCK != 0 || rw.nowait();
+        // Packet mode: the file's O_DIRECT (Linux is_packetized), in
+        // the I/O flags
         let packet = rw.contains(RwFlags::DIRECT);
-        pipe_write(&fifo_of(file)?.pipe, from, nonblock, packet)
+        pipe_write(pipe_of(file)?, from, nonblock, packet)
     }
 
-    fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
-        Err(KernelError::IllegalSeek)
-    }
-
-    fn seekable(&self, _file: &File) -> bool {
-        false
-    }
-
-    fn positional(&self, _file: &File) -> bool {
-        false
-    }
-
-    /// Linux pipe_poll for a FIFO: POLLHUP only once a writer has come
-    /// and gone since this reader opened
+    /// Lockless `pipe_poll` (Linux `fs/pipe.c`): keyed on `file.f_mode()`.
+    /// Loads `has_writers` and `w_counter` (Acquire) BEFORE `ring_empty()`
+    /// (Acquire) so weak-memory CPUs (ARM64) never miss data written before a
+    /// writer closed.
     fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
-        let Ok(f) = fifo_of(file) else {
+        let Ok(f) = pipe_file_of(file) else {
             return POLLERR;
         };
         let pipe = &f.pipe;
         if let Some(pt) = pt {
             pt.poll_wait(&pipe.wait_queue);
         }
-        let mode = file.get_flags() & flags::O_ACCMODE;
+        let mode = file.f_mode();
         let mut mask = 0u16;
-        if mode != flags::O_WRONLY {
+        if mode.contains(FMode::READ) {
             let has_writers = pipe.has_writers();
             let w_counter = pipe.w_counter.load(Ordering::Acquire);
             if !pipe.ring_empty() {
@@ -1340,7 +1185,7 @@ impl FileOps for FifoFileOps {
                 mask |= POLLHUP;
             }
         }
-        if mode != flags::O_RDONLY {
+        if mode.contains(FMode::WRITE) {
             if !pipe.ring_full() {
                 mask |= POLLOUT | POLLWRNORM;
             }
@@ -1353,8 +1198,8 @@ impl FileOps for FifoFileOps {
 
     fn release(&self, file: &File) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        let f = fifo_of(file)?;
-        fifo_put(&inode, &f.pipe, file.get_flags() & flags::O_ACCMODE);
+        let f = pipe_file_of(file)?;
+        fifo_put(&inode, &f.pipe, file.f_mode());
         Ok(())
     }
 
@@ -1363,18 +1208,18 @@ impl FileOps for FifoFileOps {
     }
 }
 
-/// Drop one open of a FIFO in `mode` (Linux pipe_release): its
-/// reader/writer counts under the pipe's mutex (waking the other side;
-/// if that was the last reader or writer but not both, the O_ASYNC
-/// files of both sides learn it), then the inode's pipe with the last
-/// file (`fifo_put_file`)
-fn fifo_put(inode: &crate::fs::inode::Inode, pipe: &Pipe, mode: u32) {
+/// Drop one open of a pipe or FIFO with access `mode` (Linux `pipe_release`):
+/// decrement reader/writer counts under the pipe's mutex (waking the other
+/// side; if that was the last reader or writer but not both, signal `O_ASYNC`
+/// files on both sides), then release the inode's pipe with the last file
+/// (`fifo_put_file`).
+fn fifo_put(inode: &crate::fs::inode::Inode, pipe: &Pipe, mode: FMode) {
     {
         let g = pipe.lock();
-        if mode != flags::O_WRONLY {
+        if mode.contains(FMode::READ) {
             g.count(&pipe.readers, -1);
         }
-        if mode != flags::O_RDONLY {
+        if mode.contains(FMode::WRITE) {
             g.count(&pipe.writers, -1);
         }
         if pipe.has_readers() != pipe.has_writers() {
@@ -1403,12 +1248,20 @@ fn fifo_put_file(inode: &crate::fs::inode::Inode) {
 /// The returned files should be added to the process's fd table.
 pub fn create_pipe(pipe_flags: u32) -> Result<(FileRef, FileRef), KernelError> {
     let pipe = Pipe::new()?;
+    let rf = try_arc(PipeFile {
+        pipe: pipe.clone(),
+        w_version: 0,
+    })?;
+    let wf = try_arc(PipeFile {
+        pipe: pipe.clone(),
+        w_version: 0,
+    })?;
     let (mnt, dentry) = create_pipe_path()?.into_parts();
     // The inode holds the pipe while either file is open (Linux
     // inode->i_pipe, pipe->files = 2), so an open of the pipe's path (a
     // /proc fd link, O_EMPTYPATH) joins it as a FIFO open would
     if let Some(i) = dentry.get_inode() {
-        *i.i_pipe.lock() = Some((pipe.clone(), 2));
+        *i.i_pipe.lock() = Some((pipe, 2));
     }
 
     // Determine file flags
@@ -1417,16 +1270,14 @@ pub fn create_pipe(pipe_flags: u32) -> Result<(FileRef, FileRef), KernelError> {
     // create_pipe_files)
     let write_flags = flags::O_WRONLY | (pipe_flags & (flags::O_NONBLOCK | flags::O_DIRECT));
 
-    let read_file = File::new_anon(
+    let read_file = File::try_alloc_anon(
         dentry.clone(),
         Some(mnt.clone()),
         read_flags,
-        &PIPE_READ_FOPS,
-        pipe.clone(),
-    )
-    .alloc()?;
-    let write_file =
-        File::new_anon(dentry, Some(mnt), write_flags, &PIPE_WRITE_FOPS, pipe).alloc()?;
+        &PIPE_ANON_FOPS,
+        rf,
+    )?;
+    let write_file = File::try_alloc_anon(dentry, Some(mnt), write_flags, &PIPE_ANON_FOPS, wf)?;
 
     Ok((read_file, write_file))
 }
@@ -1452,7 +1303,126 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
     PIPEFS.path("", inode)
 }
 
-// FD flags
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::dentry::Dentry;
+    use crate::fs::file::fput_close_sync;
+    use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS};
 
-/// File descriptor flag: close on exec
-pub const FD_CLOEXEC: u32 = 1;
+    fn test_fifo_dentry() -> crate::fs::DentryRef {
+        let inode = Inode::alloc(Inode::new(
+            42,
+            InodeMode::fifo(0o600),
+            0,
+            0,
+            0,
+            crate::fs::inode::current_time(),
+            None,
+            &NULL_INODE_OPS,
+        ))
+        .unwrap();
+        crate::fs::DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap()
+    }
+
+    #[test]
+    fn unified_pipe_fops_modes_nowait_and_pollhup() {
+        // Anonymous pipe pair backed by `PIPE_ANON_FOPS` (`FMode::NOWAIT`).
+        let anon_dentry = test_fifo_dentry();
+        let pipe = Pipe::new().unwrap();
+        *anon_dentry.get_inode().unwrap().i_pipe.lock() = Some((pipe.clone(), 2));
+        let rf = try_arc(PipeFile {
+            pipe: pipe.clone(),
+            w_version: 0,
+        })
+        .unwrap();
+        let wf = try_arc(PipeFile { pipe, w_version: 0 }).unwrap();
+        let r = File::try_alloc_anon(
+            anon_dentry.clone(),
+            None,
+            flags::O_RDONLY,
+            &PIPE_ANON_FOPS,
+            rf,
+        )
+        .unwrap();
+        let w =
+            File::try_alloc_anon(anon_dentry, None, flags::O_WRONLY, &PIPE_ANON_FOPS, wf).unwrap();
+        assert!(
+            r.f_mode()
+                .contains(FMode::READ | FMode::CAN_POLL | FMode::NOWAIT)
+        );
+        assert!(!r.f_mode().contains(FMode::WRITE));
+        assert!(
+            w.f_mode()
+                .contains(FMode::WRITE | FMode::CAN_POLL | FMode::NOWAIT)
+        );
+        assert!(!w.f_mode().contains(FMode::READ));
+        assert!(pipe_arc(&r).is_some());
+        assert!(pipe_arc(&w).is_some());
+
+        // Direction enforcement + RWF_NOWAIT on anonymous pipe returns WouldBlock
+        let mut buf = [0u8; 4];
+        let mut dst = IovDest::kernel(&mut buf);
+        assert_eq!(
+            PIPE_ANON_FOPS.read_iter(&w, &mut dst, None, RwFlags::empty()),
+            Err(KernelError::BadFd)
+        );
+        let mut dst = IovDest::kernel(&mut buf);
+        assert_eq!(
+            r.read_iter(&mut dst, None, RwFlags::NOWAIT),
+            Err(KernelError::WouldBlock)
+        );
+        let mut src = IovSource::kernel(b"hi");
+        assert_eq!(
+            PIPE_ANON_FOPS.write_iter(&r, &mut src, None, RwFlags::empty()),
+            Err(KernelError::BadFd)
+        );
+
+        // Closing the write end triggers POLLHUP on the anonymous reader
+        assert_eq!(r.poll(None) & POLLHUP, 0);
+        fput_close_sync(w);
+        assert_ne!(r.poll(None) & POLLHUP, 0);
+        fput_close_sync(r);
+
+        // Named FIFO: no FMode::NOWAIT, nonblocking reader has no POLLHUP until
+        // a writer opens and closes.
+        let dentry = test_fifo_dentry();
+        let fifo_r = File::try_alloc_with(
+            dentry.clone(),
+            None,
+            flags::O_RDONLY | flags::O_NONBLOCK,
+            &FIFO_FOPS,
+            |f| {
+                FIFO_FOPS.open(f)?;
+                f.refresh_f_mode();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(fifo_r.f_mode().contains(FMode::READ | FMode::CAN_POLL));
+        assert!(!fifo_r.f_mode().contains(FMode::NOWAIT));
+        let mut dst = IovDest::kernel(&mut buf);
+        assert_eq!(
+            fifo_r.read_iter(&mut dst, None, RwFlags::NOWAIT),
+            Err(KernelError::OperationNotSupported)
+        );
+        assert_eq!(fifo_r.poll(None) & POLLHUP, 0);
+
+        let fifo_w = File::try_alloc_with(
+            dentry,
+            None,
+            flags::O_WRONLY | flags::O_NONBLOCK,
+            &FIFO_FOPS,
+            |f| {
+                FIFO_FOPS.open(f)?;
+                f.refresh_f_mode();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(fifo_r.poll(None) & POLLHUP, 0);
+        fput_close_sync(fifo_w);
+        assert_ne!(fifo_r.poll(None) & POLLHUP, 0);
+        fput_close_sync(fifo_r);
+    }
+}

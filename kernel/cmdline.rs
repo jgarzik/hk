@@ -6,6 +6,7 @@
 //!
 //! - `trace_event=<system>[:<event>][,...]` - Enable trace events at
 //!   boot (`trace`; Linux kernel/trace/trace_events.c)
+//! - `tp_printk[=0|off|1]` - Mirror trace events to printk
 //! - `console=<device>[,<options>]` - Set kernel console device(s);
 //!   all matching consoles are enabled, and the last one specified is
 //!   the preferred (`CON_CONSDEV`) console (`console=null` or `console=`
@@ -63,7 +64,7 @@ impl ConsoleSpec {
     }
 
     /// Get device name as str
-    pub fn device_name(&self) -> &str {
+    fn device_name(&self) -> &str {
         core::str::from_utf8(&self.device[..self.device_len]).unwrap_or("")
     }
 
@@ -127,7 +128,7 @@ impl ConsoleCmdline {
     }
 
     /// True if any entry came from `console=` on the kernel command line
-    pub fn has_user_specified(&self) -> bool {
+    fn has_user_specified(&self) -> bool {
         self.specs[..self.count].iter().any(|s| s.user_specified)
     }
 
@@ -188,7 +189,7 @@ static EARLYCON_EFIFB: AtomicBool = AtomicBool::new(false);
 static KEEP_BOOTCON: AtomicBool = AtomicBool::new(false);
 
 /// Longest command line kept (Linux COMMAND_LINE_SIZE on x86)
-const COMMAND_LINE_SIZE: usize = 2048;
+pub(crate) const COMMAND_LINE_SIZE: usize = 2048;
 
 /// Static command-line backing buffer initialized once at early boot without
 /// placing a 2048 B array on the boot stack.
@@ -214,29 +215,140 @@ pub fn saved() -> &'static str {
     })
 }
 
-/// Parameters the kernel takes itself (Linux: __setup handlers and
-/// core params); anything else goes to init
-const KERNEL_PARAMS: &[&str] = &[
-    "console",
-    "earlycon",
-    "earlyprintk",
-    "keep_bootcon",
-    "swiotlb",
-    "trace_event",
-    "watchdog_thresh",
-    "root",
-    "rootfstype",
-    "rootwait",
-    "ro",
-    "rw",
-    "quiet",
-    "debug",
-    "loglevel",
-    "panic",
-    "init",
-    "rdinit",
-    "nokaslr",
+/// One entry in the unified kernel boot-parameter table (Linux `__setup` /
+/// `obs_kernel_param`): both [`parse_cmdline`] dispatch and [`init_args`]
+/// filtering read this single table so no handled parameter can leak to init.
+struct BootParam {
+    name: &'static str,
+    handler: Option<fn(Option<&str>)>,
+}
+
+const fn param(name: &'static str, handler: fn(Option<&str>)) -> BootParam {
+    BootParam {
+        name,
+        handler: Some(handler),
+    }
+}
+
+const fn reserved(name: &'static str) -> BootParam {
+    BootParam {
+        name,
+        handler: None,
+    }
+}
+
+/// Every kernel boot parameter (handled or recognized-reserved).
+const BOOT_PARAMS: &[BootParam] = &[
+    param("console", setup_console),
+    param("earlycon", setup_earlycon),
+    param("earlyprintk", setup_earlycon),
+    param("keep_bootcon", setup_keep_bootcon),
+    param("swiotlb", setup_swiotlb),
+    param("watchdog_thresh", setup_watchdog_thresh),
+    param("trace_event", crate::trace::setup_trace_event),
+    param("tp_printk", crate::trace::setup_tp_printk),
+    reserved("root"),
+    reserved("rootfstype"),
+    reserved("rootwait"),
+    reserved("ro"),
+    reserved("rw"),
+    reserved("quiet"),
+    reserved("debug"),
+    reserved("loglevel"),
+    reserved("panic"),
+    reserved("init"),
+    reserved("rdinit"),
+    reserved("nokaslr"),
 ];
+
+fn lookup_param(name: &str) -> Option<&'static BootParam> {
+    BOOT_PARAMS.iter().find(|p| p.name == name)
+}
+
+fn setup_console(val: Option<&str>) {
+    if let Some(arg) = val {
+        parse_console_option(arg);
+    }
+}
+
+fn setup_earlycon(val: Option<&str>) {
+    match val {
+        Some(v) => {
+            let first = v.split(',').next().unwrap_or("");
+            if first == "vga" {
+                EARLYPRINTK_VGA.store(true, Ordering::Release);
+            } else if first == "efifb" || first == "efi" {
+                EARLYCON_EFIFB.store(true, Ordering::Release);
+            } else {
+                EARLYCON_REQUESTED.store(true, Ordering::Release);
+            }
+        }
+        None => EARLYCON_REQUESTED.store(true, Ordering::Release),
+    }
+}
+
+fn setup_keep_bootcon(val: Option<&str>) {
+    if val.is_none() {
+        KEEP_BOOTCON.store(true, Ordering::Release);
+    }
+}
+
+fn setup_swiotlb(val: Option<&str>) {
+    if let Some(arg) = val {
+        crate::mm::dma::swiotlb::setup(arg);
+    }
+}
+
+fn setup_watchdog_thresh(val: Option<&str>) {
+    if let Some(s) = val
+        && let Ok(s) = kstrtouint(s.as_bytes(), 0)
+    {
+        crate::time::watchdog::set_thresh(s);
+    }
+}
+
+/// Compare two kernel/module parameter names treating `-` and `_` as
+/// equivalent (Linux `parameq` / `module_name_eq`).
+pub fn param_name_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.bytes().zip(b.bytes()).all(|(x, y)| {
+        let nx = if x == b'-' { b'_' } else { x };
+        let ny = if y == b'-' { b'_' } else { y };
+        nx == ny
+    })
+}
+
+/// Find the last `<key>=<val>` assignment in a whitespace-separated argument
+/// string; if `module` is `Some(m)`, matches `<m>.<key>=<val>` and stops at
+/// `"--"` (everything after `"--"` belongs to init).
+pub fn find_param<'a>(src: &'a str, module: Option<&str>, param: &str) -> Option<&'a str> {
+    let mut found = None;
+    for tok in src.split_whitespace() {
+        if module.is_some() && tok == "--" {
+            break;
+        }
+        let Some((lhs, rhs)) = tok.split_once('=') else {
+            continue;
+        };
+        let matched = match module {
+            Some(m) => lhs
+                .split_once('.')
+                .is_some_and(|(lm, lp)| param_name_eq(lm, m) && param_name_eq(lp, param)),
+            None => param_name_eq(lhs, param),
+        };
+        if matched {
+            found = Some(rhs);
+        }
+    }
+    found
+}
+
+/// Look up `<modname>.<param>=<val>` on the saved kernel command line.
+pub fn module_param(modname: &str, param: &str) -> Option<&'static str> {
+    find_param(saved(), Some(modname), param)
+}
 
 /// What init gets from the command line (Linux init/main.c
 /// unknown_bootoption): `rdinit=`, `init=`, words the kernel does not
@@ -266,7 +378,7 @@ pub fn init_args(cmdline: &str) -> InitArgs {
         match (name, value) {
             ("rdinit", Some(v)) => a.rdinit = Some(v.to_string()),
             ("init", Some(v)) => a.init = Some(v.to_string()),
-            _ if KERNEL_PARAMS.contains(&name) || name.contains('.') => {}
+            _ if lookup_param(name).is_some() || name.contains('.') => {}
             (_, Some(_)) => a.envp.push(w.to_string()),
             (_, None) => a.argv.push(w.to_string()),
         }
@@ -275,7 +387,8 @@ pub fn init_args(cmdline: &str) -> InitArgs {
     a
 }
 
-/// Parse kernel command line and apply options
+/// Parse kernel command line and dispatch each token through [`BOOT_PARAMS`]
+/// (stopping at `"--"`, as Linux `parse_args`).
 pub fn parse_cmdline(cmdline: &str) {
     SAVED_LEN.call_once(|| {
         let n = cmdline.len().min(COMMAND_LINE_SIZE);
@@ -287,30 +400,17 @@ pub fn parse_cmdline(cmdline: &str) {
         n
     });
     for option in cmdline.split_whitespace() {
-        if let Some(console_arg) = option.strip_prefix("console=") {
-            parse_console_option(console_arg);
-        } else if let Some(val) = option
-            .strip_prefix("earlyprintk=")
-            .or_else(|| option.strip_prefix("earlycon="))
+        if option == "--" {
+            break;
+        }
+        let (name, val) = match option.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (option, None),
+        };
+        if let Some(p) = lookup_param(name)
+            && let Some(handler) = p.handler
         {
-            let first = val.split(',').next().unwrap_or("");
-            if first == "vga" {
-                EARLYPRINTK_VGA.store(true, Ordering::Release);
-            } else if first == "efifb" || first == "efi" {
-                EARLYCON_EFIFB.store(true, Ordering::Release);
-            } else {
-                EARLYCON_REQUESTED.store(true, Ordering::Release);
-            }
-        } else if option == "earlycon" || option == "earlyprintk" {
-            EARLYCON_REQUESTED.store(true, Ordering::Release);
-        } else if option == "keep_bootcon" {
-            KEEP_BOOTCON.store(true, Ordering::Release);
-        } else if let Some(arg) = option.strip_prefix("swiotlb=") {
-            crate::hw::swiotlb::setup(arg);
-        } else if let Some(s) = option.strip_prefix("watchdog_thresh=")
-            && let Ok(s) = kstrtouint(s.as_bytes(), 0)
-        {
-            crate::time::watchdog::set_thresh(s);
+            handler(val);
         }
     }
 }
@@ -387,12 +487,31 @@ mod tests {
     #[test]
     fn init_args_split() {
         let a = init_args(
-            "console=ttyS0 earlyprintk=serial keep_bootcon root=/dev/ram0 rdinit=/bin/init single FOO=bar mod.p=1 quiet -- -x y=z",
+            "console=ttyS0 earlyprintk=serial keep_bootcon tp_printk tp_printk=1 trace_event=compat root=/dev/ram0 rdinit=/bin/init single FOO=bar mod.p=1 quiet -- -x y=z tp_printk=0",
         );
         assert_eq!(a.rdinit.as_deref(), Some("/bin/init"));
         assert_eq!(a.init, None);
-        assert_eq!(a.argv, ["single", "-x", "y=z"]);
+        assert_eq!(a.argv, ["single", "-x", "y=z", "tp_printk=0"]);
         assert_eq!(a.envp, ["FOO=bar"]);
+    }
+
+    #[test]
+    fn find_param_handles_dash_underscore_and_stop_marker() {
+        assert!(param_name_eq("virtio-blk", "virtio_blk"));
+        assert!(!param_name_eq("virtio_blk", "virtio_net"));
+        assert_eq!(
+            find_param(
+                "console=ttyS0 virtio-blk.poll_queues=1 virtio_blk.poll-queues=2 -- virtio_blk.poll_queues=9",
+                Some("virtio_blk"),
+                "poll_queues",
+            ),
+            Some("2")
+        );
+        assert_eq!(
+            find_param("rd_nr=4 rd_size=8192", None, "rd_size"),
+            Some("8192")
+        );
+        assert_eq!(find_param("rd_nr=4", None, "missing"), None);
     }
 
     #[test]

@@ -1,11 +1,41 @@
 //! Ethernet frame parsing, building, and EtherType demultiplexing.
 
-use crate::net::device::NetDevice;
-use crate::net::skb::SkBuff;
+use crate::net::core::device::NetDevice;
+use crate::net::core::skb::SkBuff;
+use crate::util::error::KernelError;
 
 pub const ETH_ALEN: usize = 6;
 pub const ETH_HLEN: usize = 14;
+/// Linux `ETH_MAX_MTU`
+pub const ETH_MAX_MTU: u32 = 65535;
 pub const ETH_BROADCAST: [u8; 6] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+
+/// Generate a random locally-administered unicast Ethernet MAC address
+/// (Linux `eth_hw_addr_random`).
+pub fn eth_hw_addr_random() -> [u8; 6] {
+    let r0 = crate::random::get_random_u32().to_ne_bytes();
+    let r1 = crate::random::get_random_u32().to_ne_bytes();
+    let mut mac = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1]];
+    // Clear multicast bit (bit 0), set local-admin bit (bit 1).
+    mac[0] = (mac[0] & !0x01) | 0x02;
+    mac
+}
+
+/// Check that `addr` is a valid unicast Ethernet address (not multicast and
+/// not all zeroes; Linux `is_valid_ether_addr`).
+pub fn is_valid_ether_addr(addr: &[u8; 6]) -> bool {
+    (addr[0] & 0x01) == 0 && *addr != [0; 6]
+}
+
+/// `set_mac` of a device that takes any station's address, up or not
+/// (Linux eth_mac_addr with IFF_LIVE_ADDR_CHANGE)
+pub fn eth_mac_addr(mac: &[u8; 6]) -> Result<(), KernelError> {
+    if is_valid_ether_addr(mac) {
+        Ok(())
+    } else {
+        Err(KernelError::AddressNotAvailable)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EtherType {

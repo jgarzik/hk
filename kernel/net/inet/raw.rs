@@ -37,19 +37,19 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::csum::{csum, finish};
-use crate::net::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::csum::{csum, finish};
+use crate::net::core::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::skb::{Ip6Meta, SkBuff};
+use crate::net::core::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP, ipf};
 use crate::net::inet::icmp::{self, IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    self, ICMPV6_FILTER, IPPROTO_ICMPV6, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6,
-    SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
-    parse_tx_cmsg6,
+    self, ICMPV6_FILTER, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6, SOL_IPV6,
+    encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::Icmp6Err;
-use crate::net::inet6::ifaddr::ipv6_chk_addr;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
 };
@@ -57,14 +57,11 @@ use crate::net::inet6::route::{Flowi6, ip6_route_output};
 use crate::net::mib::{INUSE_RAW, INUSE_RAW6, IPSTATS_MIB_OUTDISCARDS, IPSTATS_MIB_OUTREQUESTS};
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PROBE, RecvMsg, SendMsg};
 use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
-use crate::net::skb::{Ip6Meta, SkBuff};
-use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
-    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, SOL_SOCKET,
-    shut_bits,
+    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, shut_bits,
 };
-use crate::net::uapi::{Family, RouteType};
-use crate::net::{IpAddr, NetNamespace, udp};
+use crate::net::uapi::{Family, IPPROTO_ICMPV6, IPPROTO_MAX, IPPROTO_MH, IPPROTO_RAW, RouteType};
+use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
 use crate::util::error::KernelError;
@@ -73,13 +70,8 @@ use crate::util::kalloc::try_arc_with;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
 /// Socket level of raw options and `ICMP_FILTER`
-pub const SOL_RAW: i32 = 255;
+const SOL_RAW: i32 = 255;
 const ICMP_FILTER: i32 = 1;
-pub const IPPROTO_RAW: i32 = 255;
-/// Mobility header (RFC 6275)
-const IPPROTO_MH: i32 = 135;
-/// Linux `IPPROTO_MAX`
-const IPPROTO_MAX: i32 = 263;
 
 /// A packet under construction (Linux `inet->cork` and the
 /// `sk_write_queue` it fills): the first send's route and parameters, the
@@ -119,7 +111,7 @@ struct Raw6 {
 }
 
 /// A dual-stack family-aware raw socket (`AF_INET` or `AF_INET6`).
-pub struct RawSock {
+struct RawSock {
     sk: Sock,
     family: Family,
     /// Every raw socket's (Linux inet_sock): an `AF_INET` socket's
@@ -166,7 +158,7 @@ fn create_v4_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
     // INET_PROTOSW_REUSE
     sk.set_flag(sf::REUSEADDR, true);
     let inet = Inet::default();
-    if protocol == IPPROTO_RAW {
+    if protocol == i32::from(IPPROTO_RAW) {
         inet.set_hdrincl(true);
     }
     // The "port" is the protocol (Linux inet_sport = htons(inet_num))
@@ -202,14 +194,14 @@ pub fn create6(protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
 
 fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, KernelError> {
     let (inet, inet6) = (Inet::default(), Inet6::new(&net));
-    if protocol == IPPROTO_RAW {
+    if protocol == i32::from(IPPROTO_RAW) {
         // Linux inet6_create
         inet.set_hdrincl(true);
     }
     // Linux rawv6_init_sk
-    let csum = match protocol {
-        IPPROTO_ICMPV6 => Some(2),
-        IPPROTO_MH => Some(4),
+    let csum = match u8::try_from(protocol).ok() {
+        Some(IPPROTO_ICMPV6) => Some(2),
+        Some(IPPROTO_MH) => Some(4),
         _ => None,
     };
     let sk = Sock::new(net, AF_INET6, SOCK_RAW, protocol);
@@ -264,7 +256,7 @@ impl RawSock {
                     && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == l)
             }
             (Some(Raw6 { state, .. }), IpAddr::V6(r), IpAddr::V6(l)) => {
-                if self.num == IPPROTO_RAW as u16 {
+                if self.num == u16::from(IPPROTO_RAW) {
                     return false;
                 }
                 let connected = self.connected.load(Ordering::Acquire);
@@ -330,7 +322,7 @@ impl RawSock {
             IPV6_HDRINCL => self.inet.set_hdrincl(val != 0),
             // RFC 3542: not an ICMPv6 socket's to set among IPv6's
             // options; at the raw level it is (a Linux extension)
-            IPV6_CHECKSUM if level == SOL_IPV6 && i32::from(self.num) == IPPROTO_ICMPV6 => {
+            IPV6_CHECKSUM if level == SOL_IPV6 && self.num == u16::from(IPPROTO_ICMPV6) => {
                 return Err(KernelError::InvalidArgument);
             }
             IPV6_CHECKSUM if val > 0 && val & 1 != 0 => {
@@ -407,7 +399,7 @@ impl RawSock {
         rt: &route::Rtable,
         data: &[u8],
         confirm: bool,
-        c: &udp::TxCmsg,
+        c: &af_inet::TxCmsg,
     ) -> Result<(), KernelError> {
         let mtu = self.hdrinc_size(inet, rt, data.len())?;
         // Linux raw_send_hdrinc's error path past the size checks
@@ -419,7 +411,7 @@ impl RawSock {
 
     /// A send that failed on the way out: `ENOBUFS` only with `IP_RECVERR`.
     fn send_err4(&self, inet: &Inet, e: KernelError) -> Result<(), KernelError> {
-        udp::send_err(e, inet.flag(ipf::RECVERR)).map_or(Ok(()), Err)
+        af_inet::send_err(e, inet.flag(ipf::RECVERR)).map_or(Ok(()), Err)
     }
 
     /// Append `data` to the IPv4 packet being corked, `new` if there is none,
@@ -548,7 +540,7 @@ impl RawSock {
         data: &[u8],
         mtu: usize,
         confirm: bool,
-        c: &udp::TxCmsg,
+        c: &af_inet::TxCmsg,
     ) -> Result<(), KernelError> {
         let ihl = ((data[0] & 0x0f) as usize) * 4;
         if ihl > data.len() || ihl < IP_HLEN_MIN {
@@ -592,7 +584,7 @@ impl RawSock {
             return Err(KernelError::OperationNotSupported);
         }
         let daddr = self.dest4(inet, m)?;
-        let c = udp::tx_cmsgs(&self.sk, &m.control)?;
+        let c = af_inet::tx_cmsgs(&self.sk, &m.control)?;
         let a = inet.get();
         let oif = if c.oif != 0 {
             c.oif
@@ -732,7 +724,6 @@ impl RawSock {
                 daddr: hdr.dst(),
                 hop_limit: hdr.hop_limit,
                 tclass: hdr.tclass(),
-                orig_nexthdr: hdr.nexthdr,
             });
             crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)?;
             return Ok(len);
@@ -772,7 +763,18 @@ impl RawSock {
             }
         });
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
-        ipv6::ip6_output(&self.sk.net, &rt, skb, proto, hops, tclass, 0)?;
+        ipv6::ip6_output(
+            &self.sk.net,
+            &rt,
+            skb,
+            ipv6::Ip6Tx {
+                nexthdr: proto,
+                hop_limit: hops,
+                tclass,
+                flow_label: 0,
+                mc_loop: inet6.flag(ip6f::MC_LOOP),
+            },
+        )?;
         Ok(len)
     }
 }
@@ -827,34 +829,21 @@ impl ProtoOps for RawSock {
                 };
                 Ok(())
             }
-            Some(Raw6 { state, .. }) => {
-                let inet = &self.inet;
-                let sa = parse_sin6(a)?;
-                let scope = if sa.addr.needs_scope_id() {
-                    if sa.scope_id == 0 {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
-                        return Err(KernelError::NoDevice);
-                    }
-                    sa.scope_id
-                } else {
-                    0
-                };
-                if !sa.addr.is_unspecified()
-                    && !sa.addr.is_multicast()
-                    && !can_nonlocal_bind(&self.sk.net, inet)
-                {
-                    let dev = (scope != 0)
-                        .then(|| self.sk.net.dev_get_by_index(scope))
-                        .flatten();
-                    if !ipv6_chk_addr(&self.sk.net, sa.addr, dev.as_deref(), false) {
-                        return Err(KernelError::AddressNotAvailable);
-                    }
-                }
+            Some(Raw6 { inet6, state, .. }) => {
+                let b = af_inet6::bind_check(
+                    &self.sk,
+                    &self.inet,
+                    Some(inet6),
+                    a,
+                    af_inet6::Bind6Opts {
+                        check_port: false,
+                        allow_multicast: true,
+                        v4_mapped: af_inet6::V4MappedBind::RejectAddrNotAvail,
+                    },
+                )?;
                 let mut st = state.lock();
-                st.laddr = sa.addr;
-                st.lscope = scope;
+                st.laddr = b.addr;
+                st.lscope = b.scope_id;
                 st.bound = true;
                 Ok(())
             }
@@ -1019,7 +1008,7 @@ impl ProtoOps for RawSock {
         }
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         if level == SOL_SOCKET {
             return None;
         }
@@ -1101,7 +1090,7 @@ crate::rcu_puts!(RawSock, rcu);
 ///
 /// # Invariants
 /// One value exists, in [`RAW_TABLE`].
-pub struct RawLocked(());
+struct RawLocked(());
 
 // SAFETY: one value exists (type invariant), reachable only through the
 // table's lock
@@ -1140,95 +1129,99 @@ fn inuse_mib(family: Family) -> usize {
 /// raw network-order hex, state ESTABLISHED (1) when connected, else
 /// CLOSE (7); the pointer column 0 (kptr_restrict); generated under
 /// RCU into a buffer that never grows.
-pub fn proc_net_raw(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_raw(
+    net: &NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
     use core::fmt::Write;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        let raw = |a: Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
-        let g = crate::sync::rcu::read_lock();
-        for (i, head) in RAW_TABLE.hash.iter().enumerate() {
-            for s in head
-                .iter(&g)
-                .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet)
-            {
-                let a = s.inet.get();
-                let st = if s.connected.load(Ordering::Acquire) {
-                    1
-                } else {
-                    7
-                };
-                let _ = writeln!(
-                    m,
-                    "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
-                    i,
-                    raw(a.rcv_saddr),
-                    s.num,
-                    raw(a.daddr),
-                    0,
-                    st,
-                    0,
-                    s.rxq.rmem(),
-                    0,
-                    0,
-                    0,
-                    s.sk.cred.euid,
-                    0,
-                    s.sk.ino.load(Ordering::Relaxed),
-                    2,
-                    0,
-                    s.sk.drops.load(Ordering::Relaxed)
-                );
-            }
+    let _ = writeln!(
+        m,
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    );
+    let raw = |a: Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
+    let g = crate::sync::rcu::read_lock();
+    for (i, head) in RAW_TABLE.hash.iter().enumerate() {
+        for s in head
+            .iter(&g)
+            .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet)
+        {
+            let a = s.inet.get();
+            let st = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            let _ = writeln!(
+                m,
+                "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
+                i,
+                raw(a.rcv_saddr),
+                s.num,
+                raw(a.daddr),
+                0,
+                st,
+                0,
+                s.rxq.rmem(),
+                0,
+                0,
+                0,
+                s.sk.cred.euid,
+                0,
+                s.sk.ino.load(Ordering::Relaxed),
+                2,
+                0,
+                s.sk.drops.load(Ordering::Relaxed)
+            );
         }
-    })
+    }
+    Ok(())
 }
 
 /// `/proc/net/raw6` of `net` (Linux `raw6_seq_show`), generated under
 /// RCU from `RAW_TABLE`.
-pub fn proc_net_raw6(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_raw6(
+    net: &NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
     use core::fmt::Write;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        let g = crate::sync::rcu::read_lock();
-        for (i, head) in RAW_TABLE.hash.iter().enumerate() {
-            for s in head
-                .iter(&g)
-                .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet6)
-            {
-                let Some(Raw6 { state, .. }) = &s.v6 else {
-                    continue;
-                };
-                let (laddr, raddr) = {
-                    let st = state.lock();
-                    (st.laddr, st.raddr)
-                };
-                let st_num: u8 = if s.connected.load(Ordering::Acquire) {
-                    1
-                } else {
-                    7
-                };
-                let _ = write!(m, "{i:>4}: ");
-                crate::net::inet6::proc::write_proc_sock_addr6(m, laddr);
-                let _ = write!(m, ":{:04X} ", s.num);
-                crate::net::inet6::proc::write_proc_sock_addr6(m, raddr);
-                let _ = writeln!(
-                    m,
-                    ":0000 {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 {}",
-                    st_num,
-                    s.rxq.rmem(),
-                    s.sk.cred.euid,
-                    s.sk.ino.load(Ordering::Relaxed),
-                    s.sk.drops.load(Ordering::Relaxed),
-                );
-            }
+    let _ = writeln!(
+        m,
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    );
+    let g = crate::sync::rcu::read_lock();
+    for (i, head) in RAW_TABLE.hash.iter().enumerate() {
+        for s in head
+            .iter(&g)
+            .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet6)
+        {
+            let Some(Raw6 { state, .. }) = &s.v6 else {
+                continue;
+            };
+            let (laddr, raddr) = {
+                let st = state.lock();
+                (st.laddr, st.raddr)
+            };
+            let st_num: u8 = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            let _ = write!(m, "{i:>4}: ");
+            crate::net::inet6::proc::write_proc_sock_addr6(m, laddr);
+            let _ = write!(m, ":{:04X} ", s.num);
+            crate::net::inet6::proc::write_proc_sock_addr6(m, raddr);
+            let _ = writeln!(
+                m,
+                ":0000 {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 {}",
+                st_num,
+                s.rxq.rmem(),
+                s.sk.cred.euid,
+                s.sk.ino.load(Ordering::Relaxed),
+                s.sk.drops.load(Ordering::Relaxed),
+            );
         }
-    })
+    }
+    Ok(())
 }
 
 /// As `inet_diag` shows an IPv4 raw socket (Linux `inet_sk_diag_fill`,
@@ -1584,22 +1577,9 @@ mod tests {
     use super::*;
     use crate::bpf::classic::*;
     use crate::net::EtherType;
-    use crate::net::core::filter::{Filter, Insn};
-    use crate::net::skb::Ip4Meta;
+    use crate::net::core::filter::{Filter, jmp, stmt};
+    use crate::net::core::skb::Ip4Meta;
     use crate::net::socket::ProtoOps;
-
-    fn stmt(code: u16, k: u32) -> Insn {
-        Insn {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
-        Insn { code, jt, jf, k }
-    }
 
     fn make_v6_raw_skb(
         saddr: Ipv6Addr,
@@ -1615,7 +1595,6 @@ mod tests {
             daddr,
             hop_limit: 55,
             tclass: 0x28,
-            orig_nexthdr: proto,
         });
         skb
     }
@@ -1653,7 +1632,7 @@ mod tests {
     /// raw packets and receives `EtherType::Ipv6` (`0x86DD`) in `SKF_AD_PROTOCOL`.
     #[test]
     fn ipv6_raw_cbpf_filter_drop_pass_and_trim() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone(), 253).unwrap();
 
         // Filter: require SKF_AD_PROTOCOL == 0x86DD and byte[0] == 0xAA; if so,
@@ -1666,7 +1645,8 @@ mod tests {
             stmt(RET | K, 4),
             stmt(RET | K, 0),
         ];
-        s.sk.filter.write().prog = Some(Arc::new(Filter::new(prog).unwrap()));
+        s.sk.set_filter(Some(Arc::new(Filter::new(prog).unwrap())))
+            .unwrap();
 
         let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
         let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]);
@@ -1697,7 +1677,7 @@ mod tests {
         assert!(got.view().copy_bits(0, &mut buf));
         assert_eq!(buf, [0xAA, 0xBB, 0xCC, 0xDD]);
         assert_eq!(s.rxq.rmem(), 0);
-        if let crate::net::skb::SkbCb::Inet(cb) = got.cb {
+        if let crate::net::core::skb::SkbCb::Inet(cb) = got.cb {
             assert_eq!(cb.info.saddr, IpAddr::V6(src));
             assert_eq!(cb.info.daddr, IpAddr::V6(dst));
             assert_eq!(cb.info.ttl, 55);
@@ -1713,8 +1693,8 @@ mod tests {
     /// network namespaces sharing the same protocol number.
     #[test]
     fn raw_dual_stack_and_netns_isolation() {
-        let net_a = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
-        let net_b = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net_a = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let net_b = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let v4_a = create_v4_in(net_a.clone(), 253).unwrap();
         let v6_a = create_v6_in(net_a.clone(), 253).unwrap();
         let v6_b = create_v6_in(net_b.clone(), 253).unwrap();
@@ -1736,8 +1716,14 @@ mod tests {
         assert!(!v6_b.rxq.readable());
 
         // /proc/net/raw shows only net_a's V4 socket; /proc/net/raw6 shows only net_a's V6 socket.
-        let proc4 = alloc::string::String::from_utf8(proc_net_raw(&net_a)).unwrap();
-        let proc6 = alloc::string::String::from_utf8(proc_net_raw6(&net_a)).unwrap();
+        let proc4 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| proc_net_raw(&net_a, m)).unwrap(),
+        )
+        .unwrap();
+        let proc6 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| proc_net_raw6(&net_a, m)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(proc4.lines().count(), 2);
         assert_eq!(proc6.lines().count(), 2);
         assert!(proc4.contains(":00FD"));
@@ -1752,7 +1738,7 @@ mod tests {
     /// overflow drops for IPv6 raw sockets.
     #[test]
     fn ipv6_raw_rxq_rmem_accounting_and_overflow() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone(), 253).unwrap();
         // Force smallest rcvbuf so the second packet overflows.
         s.sk.set_rcvbuf(0, false);

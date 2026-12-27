@@ -141,13 +141,13 @@ impl fmt::LowerHex for IoctlCmd {
 /// Bytes ready to read (Linux `FIONREAD` / `TIOCINQ` / `SIOCINQ`).
 pub const FIONREAD: IoctlCmd = IoctlCmd::from_raw(0x541B);
 /// Set/clear non-blocking mode (`O_NONBLOCK`, Linux `FIONBIO`).
-pub const FIONBIO: IoctlCmd = IoctlCmd::from_raw(0x5421);
+const FIONBIO: IoctlCmd = IoctlCmd::from_raw(0x5421);
 /// Clear close-on-exec flag (`FD_CLOEXEC`, Linux `FIONCLEX`).
-pub const FIONCLEX: IoctlCmd = IoctlCmd::from_raw(0x5450);
+const FIONCLEX: IoctlCmd = IoctlCmd::from_raw(0x5450);
 /// Set close-on-exec flag (`FD_CLOEXEC`, Linux `FIOCLEX`).
-pub const FIOCLEX: IoctlCmd = IoctlCmd::from_raw(0x5451);
+const FIOCLEX: IoctlCmd = IoctlCmd::from_raw(0x5451);
 /// Enable/disable async I/O notification (`O_ASYNC`, Linux `FIOASYNC`).
-pub const FIOASYNC: IoctlCmd = IoctlCmd::from_raw(0x5452);
+const FIOASYNC: IoctlCmd = IoctlCmd::from_raw(0x5452);
 
 /// Answer `FIONREAD` with `n` as the user's `int` (Linux `put_user` to
 /// `int __user *`, truncating).
@@ -161,7 +161,7 @@ pub fn put_fionread(arg: u64, n: i64) -> Result<i64, KernelError> {
 /// value (0 for most).
 pub fn sys_ioctl(fd: crate::task::Fd, cmd: u32, arg: u64) -> crate::util::error::KernelResult<i64> {
     let cmd = IoctlCmd::from_raw(cmd);
-    let file = super::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
 
     // Handle generic ioctls first (work on any fd type)
     match cmd {
@@ -187,14 +187,14 @@ pub fn sys_ioctl(fd: crate::task::Fd, cmd: u32, arg: u64) -> crate::util::error:
         }
         FIOCLEX => {
             // Set close-on-exec flag
-            super::syscall::current_fd_table()
+            crate::task::fdtable::current_fd_table()
                 .lock()
                 .set_fd_flags(fd, crate::task::FD_CLOEXEC);
             return Ok(0);
         }
         FIONCLEX => {
             // Clear close-on-exec flag
-            super::syscall::current_fd_table()
+            crate::task::fdtable::current_fd_table()
                 .lock()
                 .set_fd_flags(fd, 0);
             return Ok(0);

@@ -13,8 +13,9 @@ use alloc::boxed::Box;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::gso;
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::PktType;
-use crate::net::gso;
 use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::icmp::{self, Offender, code, icmp_type};
 use crate::net::inet::ipv4::{self, Ipv4Addr, ip_checksum};
@@ -22,7 +23,6 @@ use crate::net::inet::options;
 use crate::net::inet::peer::RedirectLimit;
 use crate::net::inet::route::{self, Rtable};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
 
@@ -188,7 +188,7 @@ fn send_redirect(net: &NetNamespace, skb: &mut SkBuff, rt: &Rtable) {
         return;
     }
     let src = source(skb);
-    let Some(peer) = net.peers.get(src) else {
+    let Some(peer) = net.peers.get(crate::net::uapi::IpAddr::V4(src)) else {
         return;
     };
     let n = match peer.redirect_allow(crate::time::monotonic_ms()) {
@@ -240,7 +240,7 @@ pub fn ip_error(net: &NetNamespace, mut skb: Box<SkBuff>, err: KernelError) {
     }
     // Without memory for the peer there is no limit (Linux); icmp_send
     // has its own
-    let peer = net.peers.get(source(&skb));
+    let peer = net.peers.get(crate::net::uapi::IpAddr::V4(source(&skb)));
     if peer.is_none_or(|p| p.error_allow(crate::time::monotonic_ms())) {
         answer(net, &mut skb, icmp_type::DEST_UNREACH, code, [0; 4]);
     }

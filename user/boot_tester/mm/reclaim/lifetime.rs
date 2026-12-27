@@ -17,7 +17,7 @@ use hk_syscall::{
 };
 
 const SIGKILL: u32 = 9;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const ENOMEM: i64 = -12;
 
 pub fn run_tests() {

@@ -11,9 +11,10 @@ use super::cb::{
 };
 use super::output::HEAD_TRUESIZE;
 use super::req::ReqState;
+use super::sack::Sacks;
 use super::timewait::{TwCb, TwStatus};
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::skb::{Sacks, SkBuff};
+use crate::net::core::skb::SkBuff;
 use crate::util::error::KernelError;
 
 /// Buffers and memory (`buf.rs`)

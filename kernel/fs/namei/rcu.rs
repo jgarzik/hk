@@ -30,10 +30,10 @@
 
 use super::{ECHILD, LookupFlags, Nd, Start, next_comp};
 use crate::fs::KernelError;
-use crate::fs::dac::{MAY_EXEC, MAY_NOT_BLOCK, may_follow_link, permission_as};
+use crate::fs::dac::{MAY_EXEC, may_follow_link, permission_rcu};
 use crate::fs::dentry::{__d_lookup_rcu, Dentry, DentryRef, LookupBits};
 use crate::fs::fsstruct::PathRcu;
-use crate::fs::inode::{Inode, InodeRef, Link};
+use crate::fs::inode::{InodeRef, Link};
 use crate::fs::mount::{
     __lookup_mnt, MNT_NOSYMFOLLOW, MOUNT_LOCK, Mount, MountRef, choose_mountpoint_rcu,
     path_connected,
@@ -50,7 +50,7 @@ struct RcuPath<'g> {
     mnt: &'g Mount,
     dentry: &'g Dentry,
     /// Its inode when `seq` was read (None: negative)
-    inode: Option<&'g Inode>,
+    inode: Option<crate::fs::inode::RcuInode<'g>>,
     seq: u32,
 }
 
@@ -119,7 +119,7 @@ struct Rcu<'g> {
 /// mount it was found in (Linux try_to_unlazy_next's dput, then
 /// terminate_walk's path_put), so no dentry outlives its mount.
 #[derive(Default)]
-pub(super) struct Puts {
+struct Puts {
     dentry: Option<DentryRef>,
     path: Option<Path>,
     link: Option<Path>,
@@ -327,7 +327,7 @@ enum Step<'g> {
     Link {
         mnt: &'g Mount,
         link: &'g Dentry,
-        inode: &'g Inode,
+        inode: crate::fs::inode::RcuInode<'g>,
         seq: u32,
         last: bool,
     },
@@ -335,7 +335,7 @@ enum Step<'g> {
 
 /// What lookup_fast found under LOOKUP_RCU: the child, its inode and
 /// the `d_seq` sample it was read under
-type Hit<'g> = (&'g Dentry, Option<&'g Inode>, u32);
+type Hit<'g> = (&'g Dentry, Option<crate::fs::inode::RcuInode<'g>>, u32);
 
 /// A symlink body being walked (Linux struct saved's name): kept in the
 /// inode (`i_link`), or made by an RCU ->get_link
@@ -586,7 +586,7 @@ fn legitimize_links(stack: &mut Stack<'_, '_>, m_seq: u32, puts: &mut Puts) -> b
 fn step_on<'g>(
     mnt: &'g Mount,
     d: &'g Dentry,
-    inode: Option<&'g Inode>,
+    inode: Option<crate::fs::inode::RcuInode<'g>>,
     seq: u32,
 ) -> Result<RcuPath<'g>, KernelError> {
     if d.d_seq_retry(seq) {
@@ -614,7 +614,7 @@ const WALK_NOFOLLOW: u8 = 4;
 struct PickRcu<'g> {
     mnt: &'g Mount,
     link: &'g Dentry,
-    inode: &'g Inode,
+    inode: crate::fs::inode::RcuInode<'g>,
     seq: u32,
     last: bool,
     tail_empty: bool,
@@ -860,7 +860,7 @@ impl Nd<'_> {
         if !inode.mode().is_dir() {
             return Err(KernelError::NotDirectory);
         }
-        permission_as(&self.cred(), inode, MAY_EXEC | MAY_NOT_BLOCK)
+        permission_rcu(&self.cred(), inode, MAY_EXEC)
     }
 
     /// lookup_fast under LOOKUP_RCU: `name` in `cur` from the dcache,
@@ -904,7 +904,7 @@ impl Nd<'_> {
         // one, ref-mode d_revalidate if ECHILD)
         // `cur` is a directory may_lookup let through
         let dir = cur.inode.ok_or(ECHILD)?;
-        let status = child.revalidate(dir, inode, LookupBits::RCU | bits);
+        let status = child.revalidate_rcu(dir, inode, LookupBits::RCU | bits);
         if status != Ok(true) {
             let (at, c) = self.try_to_unlazy_next(rc, cur, child, seq, f.cached, puts)?;
             return Ok(Err(To::Child {
@@ -1100,7 +1100,7 @@ impl Nd<'_> {
         }
         let body = match l.inode.i_link() {
             Some(b) => Body::Ref(b),
-            None => match l.inode.i_op().get_link(l.inode, true) {
+            None => match l.inode.i_op().get_link_rcu(l.inode) {
                 Ok(Link::Text(t)) => Body::Own(t),
                 Ok(Link::Jump(p)) => {
                     // RCU mode never jumps (procfs's magic links are
@@ -1288,7 +1288,7 @@ impl Nd<'_> {
 mod tests {
     use super::*;
     use crate::fs::dentry::d_move;
-    use crate::fs::inode::{InodeMode, NULL_INODE_OPS, Timespec};
+    use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS, Timespec};
     use alloc::sync::{Arc, Weak};
 
     fn inode() -> InodeRef {

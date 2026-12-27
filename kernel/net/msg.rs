@@ -14,7 +14,7 @@ use crate::fs::io::import_ubuf;
 use crate::fs::iov::{IoVec, import_iovec};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::syscall::UIO_MAXIOV;
-use crate::net::skb::data::View;
+use crate::net::core::skb_data::View;
 use crate::task::fdtable::UnusedFd;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use crate::util::error::KernelError;
@@ -42,7 +42,7 @@ impl Iov {
     /// The iovec of a user msghdr (Linux copy_msghdr_from_user:
     /// __copy_msghdr's EMSGSIZE above UIO_MAXIOV segments, then
     /// import_iovec)
-    pub fn from_msg(ptr: u64, n: usize) -> Result<Self, KernelError> {
+    fn from_msg(ptr: u64, n: usize) -> Result<Self, KernelError> {
         if n > UIO_MAXIOV {
             return Err(KernelError::MessageTooLong);
         }
@@ -52,7 +52,7 @@ impl Iov {
     }
 
     /// Copy in up to `max` bytes starting `skip` bytes into the vector
-    pub fn gather_at(&self, skip: usize, max: usize) -> Result<Vec<u8>, KernelError> {
+    fn gather_at(&self, skip: usize, max: usize) -> Result<Vec<u8>, KernelError> {
         let want = self.total.saturating_sub(skip).min(max);
         let mut out = crate::util::kmem::try_vec(want, 0u8)?;
         if self.gather_into(skip, &mut out)? < want {
@@ -64,7 +64,7 @@ impl Iov {
     /// Copy in up to `buf.len()` bytes starting `skip` bytes into the
     /// vector: the bytes copied, short at the end of the vector or after
     /// a fault; EFAULT if a fault stopped it before the first byte
-    pub fn gather_into(&self, mut skip: usize, buf: &mut [u8]) -> Result<usize, KernelError> {
+    fn gather_into(&self, mut skip: usize, buf: &mut [u8]) -> Result<usize, KernelError> {
         let want = self.total.saturating_sub(skip).min(buf.len());
         let mut off = 0;
         for s in &self.segs {
@@ -92,7 +92,7 @@ impl Iov {
 
     /// Copy `data` out starting `skip` bytes into the vector; returns the
     /// bytes copied (stops at the end of the vector)
-    pub fn scatter(&self, mut skip: usize, data: &[u8]) -> Result<usize, KernelError> {
+    fn scatter(&self, mut skip: usize, data: &[u8]) -> Result<usize, KernelError> {
         let mut done = 0;
         for s in &self.segs {
             let len = s.iov_len as usize;
@@ -114,9 +114,9 @@ impl Iov {
 }
 
 /// Largest socket address (sizeof(struct sockaddr_storage))
-pub const SOCKADDR_MAX: usize = 128;
+const SOCKADDR_MAX: usize = 128;
 /// Largest control buffer accepted from sendmsg (Linux optmem_max)
-pub const OPTMEM_MAX: usize = 20480;
+const OPTMEM_MAX: usize = 20480;
 
 /// recv/send flags
 pub const MSG_OOB: i32 = 0x01;

@@ -15,8 +15,8 @@ use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::ipv6::Ipv6Addr;
 
 /// Linux net.ipv4.ip_local_port_range default
-pub const PORT_LO: u16 = 32768;
-pub const PORT_HI: u16 = 60999;
+const PORT_LO: u16 = 32768;
+const PORT_HI: u16 = 60999;
 
 /// A namespace's `ip_local_port_range` (writable via `/proc/sys/net/ipv4/`).
 pub struct PortRange {
@@ -61,6 +61,19 @@ pub struct BindInfo {
     pub listen: bool,
     /// TCP: a TIME_WAIT entry (SO_REUSEPORT shares it with any owner)
     pub tw: bool,
+}
+
+impl BindInfo {
+    /// True if this bind covers a wildcard address (`0.0.0.0`, `::`, or
+    /// `::ffff:0.0.0.0`), which cannot use the two-bucket `hash2` shortcut.
+    pub fn is_wildcard(&self) -> bool {
+        match self.addr {
+            IpAddr::V4(v4) => v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(Ipv4Addr::is_unspecified)
+            }
+        }
+    }
 }
 
 /// Overlap between an `AF_INET` socket bound to `v4` and an `AF_INET6` socket

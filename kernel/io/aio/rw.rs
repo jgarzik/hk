@@ -18,7 +18,7 @@ use super::abi::Iocb;
 use super::kiocb::{Base, Kiocb, Op};
 use crate::fs::file::{File, RwFlags};
 use crate::fs::iov::IoVec;
-use crate::io::kiocb as shared_kiocb;
+use crate::io::async_io;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -31,24 +31,24 @@ fn prep_flags(file: &File, iocb: &Iocb) -> KernelResult<RwFlags> {
     if iocb.aio_flags & super::abi::IOCB_FLAG_IOPRIO != 0 {
         crate::block::ioprio::ioprio_check_cap(iocb.aio_reqprio as u16)?;
     }
-    let flags = shared_kiocb::prep_rw_flags(file, iocb.aio_rw_flags)?;
+    let flags = file.resolve_rw_flags(crate::fs::iov::rwf_check(iocb.aio_rw_flags)?);
     Ok(flags - RwFlags::HIPRI)
 }
 
 /// IOCB_CMD_PREAD(V) (`write` false) or PWRITE(V) of `b`
 pub fn aio_rw(b: Base, iocb: &Iocb, write: bool, vectored: bool) -> KernelResult<()> {
     let flags = prep_flags(&b.file, iocb)?;
-    shared_kiocb::check_file_mode(&b.file, write)?;
-    let segs = shared_kiocb::import(iocb.aio_buf, iocb.aio_nbytes, vectored)?;
+    async_io::check_file_mode(&b.file, write)?;
+    let segs = async_io::import(iocb.aio_buf, iocb.aio_nbytes, vectored)?;
     let len = crate::fs::io::seg_len(&segs);
     // Linux rw_verify_area: a negative position is EINVAL
     let pos = u64::try_from(iocb.aio_offset).map_err(|_| KernelError::InvalidArgument)?;
     crate::fs::io::verify_area(&b.file, Some(pos), len)?;
-    if shared_kiocb::can_async_dio(&b.file) && len > 0 {
+    if async_io::can_async_dio(&b.file) && len > 0 {
         return start_async(b, &segs, pos, write, flags);
     }
     let k = Kiocb::new(b, Op::Rw(None))?;
-    let at = shared_kiocb::is_positioned_file(k.file()).then_some(pos);
+    let at = async_io::is_positioned_file(k.file()).then_some(pos);
     let r = if write {
         crate::fs::io::file_writev(k.file(), &segs, at, flags)
     } else {
@@ -64,7 +64,7 @@ pub fn aio_rw(b: Base, iocb: &Iocb, write: bool, vectored: bool) -> KernelResult
 /// kiocb): its event comes when the bios end, or now if it ended at
 /// once or failed
 fn start_async(b: Base, segs: &[IoVec], pos: u64, write: bool, flags: RwFlags) -> KernelResult<()> {
-    let pins = shared_kiocb::pin(segs, write);
+    let pins = async_io::pin(segs, write);
     let (pins, early) = match pins {
         Ok(p) => (Some(p), None),
         Err(e) => (None, Some(e)),

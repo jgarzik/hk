@@ -7,9 +7,11 @@ pub mod fault;
 pub mod gup;
 pub mod huge_page;
 pub mod madvise;
+pub mod map;
 pub mod memory;
 pub mod mempolicy;
 pub mod mincore;
+pub mod mlock;
 pub mod mprotect;
 pub mod mremap;
 pub mod remote;
@@ -235,6 +237,26 @@ pub(crate) struct VmaCore {
     pub mempolicy: Option<mempolicy::Mempolicy>,
 }
 
+impl VmaCore {
+    /// Linear page index of `addr` (Linux `linear_page_index`): what an
+    /// anonymous page faulted there records in `Page.index`.
+    #[inline]
+    pub(crate) fn index_of(&self, addr: u64) -> u64 {
+        self.pgoff + (addr - self.start) / PAGE_SIZE
+    }
+
+    /// Whether the VMA may be backed by transparent huge pages: anonymous and
+    /// private, with `VM_HUGEPAGE` and without `VM_NOHUGEPAGE`. hk's policy
+    /// is Linux's `madvise` mode of `transparent_hugepage/enabled`.
+    #[inline]
+    pub(crate) fn is_thp_eligible(&self) -> bool {
+        self.flags.contains(VmFlags::ANONYMOUS)
+            && !self.flags.contains(VmFlags::SHARED)
+            && !self.flags.contains(VmFlags::NOHUGEPAGE)
+            && self.flags.contains(VmFlags::HUGEPAGE)
+    }
+}
+
 /// Virtual Memory Area - describes a contiguous region of virtual memory.
 ///
 /// All fields are private to `mm/vma`: callers read VMA metadata through
@@ -432,11 +454,6 @@ impl Vma {
     pub fn with_shm(mut self, shm: crate::ipc::shm::ShmAttach) -> Self {
         self.shm = Some(shm);
         self
-    }
-
-    /// Add [`VmFlags`] to an unlinked VMA before insertion into [`crate::mm::VmaMap`].
-    pub(super) fn add_flags_unlinked(&mut self, extra: VmFlags) {
-        self.core.get_mut().flags |= extra;
     }
 
     /// Attach driver `vm_ops` hold to an unlinked VMA before insertion.
@@ -645,8 +662,7 @@ impl Vma {
     /// an anonymous page faulted there records in `Page.index`
     #[inline]
     pub fn index_of(&self, addr: u64) -> u64 {
-        let c = self.core();
-        c.pgoff + (addr - c.start) / PAGE_SIZE
+        self.core().index_of(addr)
     }
 
     /// Size of mapping in bytes
@@ -794,11 +810,7 @@ impl Vma {
     /// ranges that asked with MADV_HUGEPAGE.
     #[inline]
     pub fn is_thp_eligible(&self) -> bool {
-        let f = self.flags();
-        f.contains(VmFlags::ANONYMOUS)
-            && !f.contains(VmFlags::SHARED)
-            && !f.contains(VmFlags::NOHUGEPAGE)
-            && f.contains(VmFlags::HUGEPAGE)
+        self.core().is_thp_eligible()
     }
 }
 

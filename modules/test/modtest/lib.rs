@@ -8,17 +8,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use hk_mod::err::{EINVAL, ModResult};
 use hk_mod::{define_module, printkln};
-
-#[repr(C)]
-struct ModTestPair {
-    lhs: u64,
-    rhs: u64,
-}
-
-unsafe extern "C" {
-    fn hk_modtest_add(pair: *const ModTestPair) -> u64;
-    fn hk_modtest_calls() -> u64;
-}
+use hk_modtest_abi::{ModTestPair, hk_modtest_add, hk_modtest_calls};
 
 struct ModTest;
 

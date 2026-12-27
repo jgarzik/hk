@@ -33,7 +33,7 @@ const EOPNOTSUPP: i64 = -95;
 const RWF_DSYNC: i32 = 2;
 const RWF_NOWAIT: i32 = 8;
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const MIB: u64 = 1 << 20;
 const SIZE: u64 = 16 * MIB;
 /// Pattern only read (no test writes vda3's first 7 MiB)

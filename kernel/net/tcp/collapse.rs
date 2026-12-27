@@ -15,8 +15,8 @@ use alloc::boxed::Box;
 use super::buf::win_from_space;
 use super::cb::{Seq, TcpCb, flags};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::skb::{SkBuff, SkbHead};
 use crate::net::mib::LINUX_MIB_TCPRCVCOLLAPSED;
-use crate::net::skb::{SkBuff, SkbHead};
 
 /// Bytes of one collapsed skb (Linux SKB_MAX_ORDER(0, 0): a page less
 /// the shared info)

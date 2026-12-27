@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 
 use crate::arch::HwCpuId;
-use crate::hw::mmio::IoMem;
+use crate::mm::pgtable::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 
 /// GICD_ICFGR read-modify-writes, 16 SPIs per register (Linux
@@ -28,7 +28,7 @@ const IRQ_TYPE_SENSE_MASK: u32 = 0xf;
 
 /// The first SPI's INTID, and the end of the SPIs'
 const SPI_BASE: u32 = 32;
-pub const SPI_END: u32 = 1020;
+const SPI_END: u32 = 1020;
 
 /// A device's interrupt as the device tree names it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -454,7 +454,9 @@ unsafe fn init_redistributor(io: &IoMem) {
     // The IPI SGIs (ipi.rs)
     io.write32(
         GICR_ISENABLER0,
-        (1 << super::ipi::SGI_RESCHEDULE) | (1 << super::ipi::SGI_CALL_FUNCTION),
+        (1 << super::ipi::SGI_RESCHEDULE)
+            | (1 << super::ipi::SGI_CALL_FUNCTION)
+            | (1 << super::ipi::SGI_IRQ_WORK),
     );
 }
 
@@ -486,6 +488,14 @@ pub fn send_sgi(hwid: HwCpuId, intid: u32) {
             options(nostack)
         )
     };
+}
+
+/// Send SGI `intid` to `hwid` if the GIC has been initialized; no-op during
+/// early boot (the first timer tick drains early-boot `irq_work`).
+pub fn send_sgi_if_ready(hwid: HwCpuId, intid: u32) {
+    if GIC.get().is_some() {
+        send_sgi(hwid, intid);
+    }
 }
 
 /// Initialize the GIC distributor

@@ -30,8 +30,9 @@ use super::abi::{EVENT_SIZE, IoEvent};
 use super::kiocb::{ActiveAdapter, Kiocb, ReapAdapter};
 use super::ring::AioRing;
 use crate::io::eventfd::Eventfd;
+use crate::signal::signal_pending;
 use crate::sync::IrqSpinlock;
-use crate::sync::waitqueue::{WaitEntry, WaitQueue, signal_pending};
+use crate::sync::waitqueue::{WaitEntry, WaitQueue};
 use crate::task::sched::{SleepState, WakeMode};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::time::hrtimer::HrClock;
@@ -324,7 +325,7 @@ impl Kioctx {
     }
 
     /// Release the ended requests waiting for it (thread context)
-    pub fn reap_all(&self) {
+    fn reap_all(&self) {
         loop {
             let k = self.reap.lock().pop_front();
             match k {

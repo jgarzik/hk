@@ -22,7 +22,7 @@ const ENTRY: usize = 128;
 const MAX_ENTRIES: usize = 4096;
 
 /// IEEE CRC-32 (Linux efi_crc32: crc32_le(~0, ...) ^ ~0)
-pub fn crc32(data: &[u8]) -> u32 {
+fn crc32(data: &[u8]) -> u32 {
     let mut c = !0u32;
     for &b in data {
         c ^= u32::from(b);

@@ -6,9 +6,12 @@
 //! - Common traits and structures for IPC objects
 
 use crate::sync::{SpinRwLock, Spinlock};
+use crate::util::idr::{Idr, IdrAllocError};
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
+use crate::util::xarray::{FreedNodes, Preload};
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::marker::PhantomData;
+use core::sync::atomic::Ordering;
 
 use crate::ipc::{IPC_CREAT, IPC_EXCL, IPC_PRIVATE};
 use crate::task::{Cred, Gid, Uid};
@@ -43,6 +46,8 @@ pub struct KernIpcPermMutable {
     pub seq: u32,
     /// Last change time in seconds (creation, IPC_SET, semctl SETVAL/SETALL)
     pub ctime: i64,
+    /// Deletion marker (Linux `kern_ipc_perm.deleted`, protected by `lock`)
+    pub deleted: bool,
 }
 
 /// Kernel IPC permission structure
@@ -51,12 +56,10 @@ pub struct KernIpcPermMutable {
 /// Each IPC object embeds this for common permission/ID tracking.
 ///
 /// # Locking
-/// The mutable fields are inside `lock` (spin leaf).
+/// The mutable fields (including `deleted`) are inside `lock` (spin leaf).
 pub struct KernIpcPerm {
     /// The mutable fields (Linux kern_ipc_perm.lock)
     pub lock: Spinlock<KernIpcPermMutable>,
-    /// Deletion marker (lock-free, checked under RCU-like patterns)
-    pub deleted: AtomicBool,
     /// User-supplied key; IPC_PRIVATE once a removed shm segment lives
     /// on (Linux ipc_set_key_private), changed under the table's lock
     key: core::sync::atomic::AtomicI32,
@@ -67,13 +70,8 @@ pub struct KernIpcPerm {
 }
 
 impl KernIpcPerm {
-    /// Create new permission structure from the current task's credentials.
-    pub fn new(key: i32, mode: u16) -> Self {
-        crate::task::with_current_cred(|cred| Self::new_with_cred(key, mode, cred))
-    }
-
     /// Create new permission structure from explicit credentials.
-    pub fn new_with_cred(key: i32, mode: u16, cred: &Cred) -> Self {
+    pub fn new(key: i32, mode: u16, cred: &Cred) -> Self {
         let uid = cred.euid.raw();
         let gid = cred.egid.raw();
         Self {
@@ -84,8 +82,8 @@ impl KernIpcPerm {
                 mode: mode & 0o777,
                 seq: 0,
                 ctime: realtime_secs(),
+                deleted: false,
             }),
-            deleted: AtomicBool::new(false),
             key: core::sync::atomic::AtomicI32::new(key),
             cuid: uid,
             cgid: gid,
@@ -94,7 +92,7 @@ impl KernIpcPerm {
 
     /// The owner may change the object (IPC_SET, IPC_RMID): its uid, its
     /// creator, or CAP_SYS_ADMIN (Linux ipcctl_obtain_check)
-    pub fn is_owner_cred(inner: &KernIpcPermMutable, perm_cuid: u32, cred: &Cred) -> bool {
+    fn is_owner(inner: &KernIpcPermMutable, perm_cuid: u32, cred: &Cred) -> bool {
         let uid = cred.euid.raw();
         uid == inner.uid
             || uid == perm_cuid
@@ -102,8 +100,15 @@ impl KernIpcPerm {
     }
 
     /// Update owner UID, GID, low 9 permission bits (preserving high flags
+    /// such as `SHM_DEST`), and `ctime` to the current time (Linux
+    /// `ipc_update_perm`).
+    pub fn update_perm(&self, uid: Uid, gid: Gid, mode: u16) {
+        self.update_perm_at(uid, gid, mode, realtime_secs());
+    }
+
+    /// Update owner UID, GID, low 9 permission bits (preserving high flags
     /// such as `SHM_DEST`), and `ctime` (Linux `ipc_update_perm`).
-    pub fn update_perm_at(&self, uid: Uid, gid: Gid, mode: u16, now: i64) {
+    fn update_perm_at(&self, uid: Uid, gid: Gid, mode: u16, now: i64) {
         let mut inner = self.lock.lock();
         inner.uid = uid.raw();
         inner.gid = gid.raw();
@@ -121,14 +126,16 @@ impl KernIpcPerm {
         self.key.load(Ordering::Relaxed)
     }
 
-    /// Mark as deleted
-    pub fn mark_deleted(&self) {
-        self.deleted.store(true, Ordering::Release);
+    /// Mark as deleted (acquires `self.lock`; callers already holding
+    /// `self.lock` must set `p.deleted = true` directly).
+    fn mark_deleted(&self) {
+        self.lock.lock().deleted = true;
     }
 
-    /// Check if deleted
+    /// Check if deleted (acquires `self.lock`; callers already holding
+    /// `self.lock` must read `p.deleted` directly).
     pub fn is_deleted(&self) -> bool {
-        self.deleted.load(Ordering::Acquire)
+        self.lock.lock().deleted
     }
 
     /// Fill user-space `ipc64_perm` structure and return `ctime` from the
@@ -184,13 +191,13 @@ pub struct IpcIdsInner<T> {
     pub in_use: u32,
     /// Global sequence number
     pub seq: u32,
-    /// Last allocated index (for cyclic allocation); none before the
-    /// first (Linux ipc_init_ids: last_idx -1)
-    pub last_idx: Option<u32>,
-    /// Index -> object (Linux ipcs_idr): nodes reserved before the lock
-    pub entries: RbTree<u32, Arc<T>>,
-    /// Key -> index, for non-private keys (Linux key_ht)
+    /// Index -> `Arc::into_raw(obj) as u64` (Linux `ipcs_idr`).
+    /// Owns one strong `Arc<T>` reference per occupied slot; removed
+    /// references and retired XArray nodes are dropped after unlocking.
+    ipcs_idr: Idr,
+    /// Key -> index, for non-private keys (Linux `key_ht`)
     pub key_map: RbTree<i32, u32>,
+    _marker: PhantomData<Arc<T>>,
 }
 
 impl<T> IpcIdsInner<T> {
@@ -198,37 +205,52 @@ impl<T> IpcIdsInner<T> {
         Self {
             in_use: 0,
             seq: 0,
-            last_idx: None,
-            entries: RbTree::new(),
+            ipcs_idr: Idr::new(),
             key_map: RbTree::new(),
+            _marker: PhantomData,
         }
     }
 
-    /// The first index in `from..to` with no entry: a walk up the keys
-    /// from `from` to the first gap
-    fn free_idx(&self, from: u32, to: u32) -> Option<u32> {
-        let mut want = from;
-        for (&k, _) in self.entries.range_from(&from) {
-            if k != want {
-                break;
-            }
-            want += 1;
+    /// Borrow the object at slot `idx` while `self` is locked.
+    fn get(&self, idx: u32) -> Option<&T> {
+        let raw = self.ipcs_idr.find(idx)?;
+        // SAFETY: every entry in `ipcs_idr` is a live `Arc::into_raw` owned by
+        // `self` until removed or destroyed.
+        Some(unsafe { &*crate::util::addr::word::<T>(raw).cast_const() })
+    }
+
+    /// Clone an `Arc<T>` from a borrowed reference returned by [`Self::get`]
+    /// while `self` is locked, avoiding a second IDR lookup.
+    fn clone_arc(&self, obj: &T) -> Arc<T> {
+        let ptr = core::ptr::from_ref(obj);
+        // SAFETY: `obj` was borrowed from a live `Arc::into_raw` entry owned
+        // by `self.ipcs_idr` while the table lock is held.
+        unsafe {
+            Arc::increment_strong_count(ptr);
+            Arc::from_raw(ptr)
         }
-        (want < to).then_some(want)
+    }
+
+    /// Set the cyclic allocation cursor (tests forcing wrap-around).
+    #[cfg(test)]
+    pub fn set_cursor(&mut self, next: u32) {
+        self.ipcs_idr.set_cursor(next);
     }
 }
 
-/// The nodes an insert into the table uses, allocated under
-/// `IpcIds.rwsem` before `IpcIds.inner` is taken (Linux ipc_addid:
-/// idr_preload(GFP_KERNEL), then idr_alloc_cyclic(GFP_NOWAIT) under the
-/// lock)
-struct IdsPreload<T> {
-    entry: RbTreeNodeReservation<u32, Arc<T>>,
-    key: Option<RbTreeNodeReservation<i32, u32>>,
+impl<T> Drop for IpcIdsInner<T> {
+    fn drop(&mut self) {
+        self.ipcs_idr.destroy(&mut |raw| {
+            // SAFETY: every entry in `ipcs_idr` is an `Arc::into_raw` inserted
+            // by `IpcIds::alloc_id` and owned by `self` until removed or
+            // destroyed here.
+            drop(unsafe { Arc::from_raw(crate::util::addr::word::<T>(raw).cast_const()) });
+        });
+    }
 }
 
 /// What a removal took off the table, freed after the lock
-type IdsRemoved<T> = (RbTreeNode<u32, Arc<T>>, Option<RbTreeNode<i32, u32>>);
+type IdsRemoved<T> = (Arc<T>, FreedNodes, Option<RbTreeNode<i32, u32>>);
 
 /// IPC IDs table - manages IPC object IDs for a namespace (one per
 /// object type, Linux ipc_ids)
@@ -252,60 +274,67 @@ impl<T: IpcObject> IpcIds<T> {
     }
 
     /// Insert `obj` under a new id, the next free index after the last
-    /// one given, cyclically (Linux ipc_addid, ipc_idr_alloc); called
+    /// one given, cyclically (Linux `ipc_addid`, `ipc_idr_alloc`); called
     /// with `rwsem` held for write. The id on success.
     pub(super) fn alloc_id(&self, obj: Arc<T>, max_ids: u32) -> KernelResult<i32> {
         let key = obj.perm().key();
-        let pre = IdsPreload {
-            entry: RbTreeNodeReservation::new()?,
-            key: if key != IPC_PRIVATE {
-                Some(RbTreeNodeReservation::new()?)
-            } else {
-                None
-            },
+        let key_res = if key != IPC_PRIVATE {
+            Some(RbTreeNodeReservation::new()?)
+        } else {
+            None
         };
-        let mut inner = self.inner.write();
+        let mut pre = None;
+        loop {
+            let mut inner = self.inner.write();
 
-        if inner.in_use >= max_ids || inner.in_use >= IPCMNI {
-            return Err(KernelError::NoSpace);
-        }
-
-        // The first free index after the last one given, from 0 at
-        // first and past the end (Linux idr_alloc_cyclic)
-        let start = inner.last_idx.map_or(0, |last| last + 1);
-        let idx = inner
-            .free_idx(start, IPCMNI)
-            .or_else(|| inner.free_idx(0, start))
-            .ok_or(KernelError::NoSpace)?;
-
-        // Update sequence number whenever cyclic allocation wraps
-        if inner.last_idx.is_some_and(|last| idx <= last) {
-            inner.seq = inner.seq.wrapping_add(1);
-            if inner.seq >= IPCMNI_SEQ_MAX {
-                inner.seq = 0;
+            if inner.in_use >= max_ids || inner.in_use >= IPCMNI {
+                return Err(KernelError::NoSpace);
             }
+
+            let raw = Arc::as_ptr(&obj) as u64;
+            let (idx, wrapped) = match inner
+                .ipcs_idr
+                .alloc_cyclic(raw, 0, IPCMNI - 1, pre.as_mut())
+            {
+                Ok(pair) => pair,
+                Err(IdrAllocError::NoSpace) => return Err(KernelError::NoSpace),
+                Err(IdrAllocError::NeedPreload) => {
+                    drop(inner);
+                    if pre.is_some() {
+                        return Err(KernelError::OutOfMemory);
+                    }
+                    pre = Some(Preload::new().ok_or(KernelError::OutOfMemory)?);
+                    continue;
+                }
+            };
+            // Transfer the table's strong reference for the stored raw pointer.
+            let _ = Arc::into_raw(obj.clone());
+
+            // Update sequence number whenever cyclic allocation wraps
+            if wrapped {
+                inner.seq = inner.seq.wrapping_add(1);
+                if inner.seq >= IPCMNI_SEQ_MAX {
+                    inner.seq = 0;
+                }
+            }
+
+            // Calculate composite ID
+            let id = ((inner.seq << IPCMNI_SEQ_SHIFT) | idx) as i32;
+
+            // Update object's perm (lock protected)
+            {
+                let mut perm = obj.perm().lock.lock();
+                perm.id = id;
+                perm.seq = inner.seq;
+            }
+
+            if let Some(r) = key_res {
+                inner.key_map.insert(r.into_node(key, idx));
+            }
+            inner.in_use += 1;
+
+            return Ok(id);
         }
-
-        inner.last_idx = Some(idx);
-
-        // Calculate composite ID
-        let id = ((inner.seq << IPCMNI_SEQ_SHIFT) | idx) as i32;
-
-        // Update object's perm (lock protected)
-        {
-            let mut perm = obj.perm().lock.lock();
-            perm.id = id;
-            perm.seq = inner.seq;
-        }
-
-        // Insert into maps: the nodes are the preloaded ones
-        inner.entries.insert(pre.entry.into_node(idx, obj));
-        if let Some(r) = pre.key {
-            inner.key_map.insert(r.into_node(key, idx));
-        }
-        inner.in_use += 1;
-
-        Ok(id)
     }
 
     /// Look up object by composite ID
@@ -316,10 +345,10 @@ impl<T: IpcObject> IpcIds<T> {
         let inner = self.inner.read();
         let idx = (id as u32) & (IPCMNI - 1);
 
-        if let Some(obj) = inner.entries.get(&idx) {
-            let perm = obj.perm();
-            if perm.lock.lock().id == id && !perm.is_deleted() {
-                return Some(obj.clone());
+        if let Some(obj) = inner.get(idx) {
+            let p = obj.perm().lock.lock();
+            if p.id == id && !p.deleted {
+                return Some(inner.clone_arc(obj));
             }
         }
         None
@@ -336,35 +365,19 @@ impl<T: IpcObject> IpcIds<T> {
         Ok(obj)
     }
 
-    /// Look up an IPC object by composite ID and verify that the current task
-    /// may mutate or remove it (`IPC_SET` / `IPC_RMID`): effective UID matches
-    /// owner or creator UID, or caller holds `CAP_SYS_ADMIN` (Linux
-    /// `ipcctl_obtain_check`).
+    /// Look up an IPC object by composite ID and verify that `cred` may mutate
+    /// or remove it (`IPC_SET` / `IPC_RMID`): effective UID matches owner or
+    /// creator UID, or caller holds `CAP_SYS_ADMIN` (Linux `ipcctl_obtain_check`).
     ///
     /// Callers must hold `self.rwsem.write()`.
-    pub fn obtain_for_set_or_rmid(&self, id: i32) -> KernelResult<Arc<T>> {
-        crate::task::with_current_cred(|cred| self.obtain_for_set_or_rmid_cred(id, cred))
-    }
-
-    /// Credential-explicit variant of [`Self::obtain_for_set_or_rmid`].
-    pub fn obtain_for_set_or_rmid_cred(&self, id: i32, cred: &Cred) -> KernelResult<Arc<T>> {
+    pub fn obtain_for_set_or_rmid(&self, id: i32, cred: &Cred) -> KernelResult<Arc<T>> {
         self.obtain_check(id, |perm| {
-            if KernIpcPerm::is_owner_cred(&perm.lock.lock(), perm.cuid, cred) {
+            if KernIpcPerm::is_owner(&perm.lock.lock(), perm.cuid, cred) {
                 Ok(())
             } else {
                 Err(KernelError::NotPermitted)
             }
         })
-    }
-
-    /// Update an IPC object's owner UID, GID, low 9 permission mode bits
-    /// (preserving high flags such as `SHM_DEST`), and `ctime` (Linux
-    /// `ipc_update_perm`).
-    ///
-    /// Callers must hold `self.rwsem.write()` and any per-object lock ordered
-    /// above `KernIpcPerm.lock`.
-    pub fn update_perm(&self, perm: &KernIpcPerm, uid: Uid, gid: Gid, mode: u16) {
-        perm.update_perm_at(uid, gid, mode, realtime_secs());
     }
 
     /// Look up an IPC object for `IPC_STAT` / `*_STAT` / `*_STAT_ANY`, checking
@@ -373,12 +386,7 @@ impl<T: IpcObject> IpcIds<T> {
     /// Returns `(obj, ret)` where `ret` is `0` for [`StatKind::Id`] and the
     /// object's full composite IPC ID for [`StatKind::Index`] /
     /// [`StatKind::IndexAny`].
-    pub fn stat_object(&self, id_or_idx: i32, kind: StatKind) -> KernelResult<(Arc<T>, i32)> {
-        crate::task::with_current_cred(|cred| self.stat_object_cred(id_or_idx, kind, cred))
-    }
-
-    /// Credential-explicit variant of [`Self::stat_object`].
-    pub fn stat_object_cred(
+    pub fn stat_object(
         &self,
         id_or_idx: i32,
         kind: StatKind,
@@ -390,23 +398,23 @@ impl<T: IpcObject> IpcIds<T> {
             StatKind::Index | StatKind::IndexAny => self.find_by_idx(id_or_idx).ok_or(einval)?,
         };
         if kind != StatKind::IndexAny {
-            ipc_checkperm_cred(obj.perm(), IPC_PERM_READ, cred)?;
+            ipc_checkperm(obj.perm(), IPC_PERM_READ, cred)?;
         }
         Ok((obj, ret))
     }
 
     /// Look up object by key
-    pub fn find_by_key(&self, key: i32) -> Option<Arc<T>> {
+    fn find_by_key(&self, key: i32) -> Option<Arc<T>> {
         if key == IPC_PRIVATE {
             return None;
         }
 
         let inner = self.inner.read();
         if let Some(&idx) = inner.key_map.get(&key)
-            && let Some(obj) = inner.entries.get(&idx)
+            && let Some(obj) = inner.get(idx)
             && !obj.perm().is_deleted()
         {
-            return Some(obj.clone());
+            return Some(inner.clone_arc(obj));
         }
         None
     }
@@ -414,9 +422,10 @@ impl<T: IpcObject> IpcIds<T> {
     /// Remove object by ID (Linux ipc_rmid); its nodes are freed after
     /// the lock
     pub fn remove(&self, id: i32) -> Option<Arc<T>> {
-        let (entry, key) = self.unlink(id)?;
+        let (obj, retired, key) = self.unlink(id)?;
+        drop(retired);
         drop(key);
-        Some(entry.into_key_value().1)
+        Some(obj)
     }
 
     /// Take index `id`'s entry and key off the table (optionally requiring
@@ -427,9 +436,9 @@ impl<T: IpcObject> IpcIds<T> {
         }
         let mut inner = self.inner.write();
         let idx = (id as u32) & (IPCMNI - 1);
-        let obj = inner.entries.get(&idx)?;
+        let obj = inner.get(idx)?;
         if let Some(exp) = expected
-            && !Arc::ptr_eq(obj, exp)
+            && !core::ptr::eq(obj, Arc::as_ptr(exp))
         {
             return None;
         }
@@ -438,9 +447,13 @@ impl<T: IpcObject> IpcIds<T> {
         let key = (key != IPC_PRIVATE)
             .then(|| inner.key_map.remove_node(&key))
             .flatten();
-        let entry = inner.entries.remove_node(&idx)?;
+        let (old, retired) = inner.ipcs_idr.remove(idx);
+        let raw = old?;
         inner.in_use -= 1;
-        Some((entry, key))
+        // SAFETY: `raw` is the `Arc::into_raw` inserted by `alloc_id` and
+        // removed once here.
+        let arc = unsafe { Arc::from_raw(crate::util::addr::word::<T>(raw).cast_const()) };
+        Some((arc, retired, key))
     }
 
     /// Take index `id`'s entry and key off the table
@@ -471,22 +484,21 @@ impl<T: IpcObject> IpcIds<T> {
 
     /// The object at table index `idx` and its id (SHM_STAT; Linux
     /// ipc_obtain_object_idr)
-    pub fn find_by_idx(&self, idx: i32) -> Option<(Arc<T>, i32)> {
+    fn find_by_idx(&self, idx: i32) -> Option<(Arc<T>, i32)> {
         let idx = u32::try_from(idx).ok().filter(|&i| i < IPCMNI)?;
         let inner = self.inner.read();
-        let obj = inner.entries.get(&idx)?;
-        let perm = obj.perm();
-        let id = perm.lock.lock().id;
-        (!perm.is_deleted()).then(|| (obj.clone(), id))
+        let obj = inner.get(idx)?;
+        let p = obj.perm().lock.lock();
+        (!p.deleted).then(|| (inner.clone_arc(obj), p.id))
     }
 
     /// The highest index in use, -1 if none (Linux ipc_get_maxidx)
-    pub fn max_idx(&self) -> i32 {
+    fn max_idx(&self) -> i32 {
         self.inner
             .read()
-            .entries
-            .last()
-            .map_or(-1, |(&i, _)| i as i32)
+            .ipcs_idr
+            .last_id()
+            .map_or(-1, |i| i as i32)
     }
 
     /// Highest index in use clamped to `>= 0` for `IPC_INFO` / `MSG_INFO` /
@@ -499,14 +511,24 @@ impl<T: IpcObject> IpcIds<T> {
     /// under the table's read lock: `f` must not allocate or sleep
     pub fn for_each(&self, mut f: impl FnMut(&T, i32)) {
         let inner = self.inner.read();
-        for obj in inner
-            .entries
-            .iter()
-            .map(|(_, o)| o)
-            .filter(|o| !o.perm().is_deleted())
-        {
-            let id = obj.perm().lock.lock().id;
-            f(obj, id);
+        let mut cur = 0u32;
+        while let Some((idx, raw)) = inner.ipcs_idr.get_next(cur) {
+            // SAFETY: `raw` is a live `Arc::into_raw` owned by `ipcs_idr`
+            // while `inner` is read-locked.
+            let obj = unsafe { &*crate::util::addr::word::<T>(raw).cast_const() };
+            let live_id = {
+                let p = obj.perm().lock.lock();
+                (!p.deleted).then_some(p.id)
+            };
+            // Drop `perm.lock` before invoking `f`, which may lock the
+            // object (ordered above `KernIpcPerm.lock`).
+            if let Some(id) = live_id {
+                f(obj, id);
+            }
+            match idx.checked_add(1) {
+                Some(n) => cur = n,
+                None => break,
+            }
         }
     }
 
@@ -516,22 +538,36 @@ impl<T: IpcObject> IpcIds<T> {
     /// is walked again)
     pub fn snapshot(&self) -> KernelResult<alloc::vec::Vec<(Arc<T>, i32)>> {
         loop {
-            let n = self.inner.read().entries.len();
+            let n = self.inner.read().in_use as usize;
             let mut v = alloc::vec::Vec::new();
             v.try_reserve_exact(n)
                 .map_err(|_| KernelError::OutOfMemory)?;
             let inner = self.inner.read();
-            if inner.entries.len() > v.capacity() {
+            if inner.in_use as usize > v.capacity() {
                 continue;
             }
-            for obj in inner
-                .entries
-                .iter()
-                .map(|(_, o)| o)
-                .filter(|o| !o.perm().is_deleted())
-            {
-                let id = obj.perm().lock.lock().id;
-                v.push((obj.clone(), id));
+            let mut cur = 0u32;
+            while let Some((idx, raw)) = inner.ipcs_idr.get_next(cur) {
+                let ptr = crate::util::addr::word::<T>(raw).cast_const();
+                // SAFETY: `raw` is a live `Arc::into_raw` owned by `ipcs_idr`
+                // while `inner` is read-locked.
+                let obj = unsafe { &*ptr };
+                let live_id = {
+                    let p = obj.perm().lock.lock();
+                    (!p.deleted).then_some(p.id)
+                };
+                if let Some(id) = live_id {
+                    // SAFETY: `ptr` is a live `Arc::into_raw` owned by `ipcs_idr`.
+                    let arc = unsafe {
+                        Arc::increment_strong_count(ptr);
+                        Arc::from_raw(ptr)
+                    };
+                    v.push((arc, id));
+                }
+                match idx.checked_add(1) {
+                    Some(n) => cur = n,
+                    None => break,
+                }
             }
             return Ok(v);
         }
@@ -549,19 +585,12 @@ impl<T: IpcObject> IpcIds<T> {
 pub const IPC_PERM_READ: u16 = 0o444;
 pub const IPC_PERM_WRITE: u16 = 0o222;
 
-/// Check IPC permissions against the current task's credentials.
+/// Check IPC permissions against `cred` (Linux `ipcperms()`).
 ///
-/// Follows Linux's `ipcperms()` logic: uses bitwise checking to ensure all
-/// requested permission bits are present in the granted bits.
-///
-/// Acquires the lock internally, following Linux's pattern.
-/// Returns `Ok(())` on success, `Err(KernelError::PermissionDenied)` (`-EACCES`) on failure.
-pub fn ipc_checkperm(perm: &KernIpcPerm, flag: u16) -> KernelResult<()> {
-    crate::task::with_current_cred(|cred| ipc_checkperm_cred(perm, flag, cred))
-}
-
-/// Credential-explicit variant of [`ipc_checkperm`] (Linux `ipcperms()`).
-pub fn ipc_checkperm_cred(perm: &KernIpcPerm, flag: u16, cred: &Cred) -> KernelResult<()> {
+/// Uses bitwise checking to ensure all requested permission bits are present in
+/// the granted bits. Acquires `perm.lock` internally. Returns `Ok(())` on
+/// success or `Err(KernelError::PermissionDenied)` (`-EACCES`) on failure.
+pub fn ipc_checkperm(perm: &KernIpcPerm, flag: u16, cred: &Cred) -> KernelResult<()> {
     let euid = cred.euid.raw();
 
     // Extract requested permission bits (collapse to lowest 3 bits like Linux)
@@ -600,7 +629,7 @@ pub fn ipc_checkperm_cred(perm: &KernIpcPerm, flag: u16, cred: &Cred) -> KernelR
 /// What ipcget needs from each IPC type (Linux struct ipc_ops)
 pub struct IpcOps<T, N, C, A>
 where
-    N: FnOnce(i32, u16) -> KernelResult<Arc<T>>,
+    N: FnOnce(i32, u16, &Cred) -> KernelResult<Arc<T>>,
     C: FnOnce(&T) -> KernelResult<()>,
     A: FnOnce(&T),
 {
@@ -624,10 +653,11 @@ pub fn ipcget<T: IpcObject + 'static, N, C, A>(
     key: i32,
     flags: i32,
     max_ids: u32,
+    cred: &Cred,
     ops: IpcOps<T, N, C, A>,
 ) -> KernelResult<i32>
 where
-    N: FnOnce(i32, u16) -> KernelResult<Arc<T>>,
+    N: FnOnce(i32, u16, &Cred) -> KernelResult<Arc<T>>,
     C: FnOnce(&T) -> KernelResult<()>,
     A: FnOnce(&T),
 {
@@ -643,14 +673,14 @@ where
         // Linux ipc_check_perms: ipcperms on the caller's mode bits
         // (EACCES), then the type's own checks
         let perm = existing.perm();
-        ipc_checkperm(perm, mode)?;
+        ipc_checkperm(perm, mode, cred)?;
         (ops.more_checks)(&existing)?;
         return Ok(perm.lock.lock().id);
     }
     if key != IPC_PRIVATE && flags & IPC_CREAT == 0 {
         return Err(KernelError::NotFound);
     }
-    let obj = (ops.new)(key, mode)?;
+    let obj = (ops.new)(key, mode, cred)?;
     let id = ids.alloc_id(obj.clone(), max_ids)?;
     (ops.added)(&obj);
     Ok(id)
@@ -670,7 +700,7 @@ mod tests {
     impl DummyObj {
         fn new(key: i32, mode: u16, cred: &Cred) -> Arc<Self> {
             Arc::new(Self {
-                perm: KernIpcPerm::new_with_cred(key, mode, cred),
+                perm: KernIpcPerm::new(key, mode, cred),
                 destroyed: AtomicUsize::new(0),
             })
         }
@@ -744,8 +774,8 @@ mod tests {
         let ids: IpcIds<DummyObj> = IpcIds::new();
         let owner = Cred::new(Uid::new(1000), Gid::new(1000));
 
-        // Advance near end of index space so the next allocation wraps to slot 0.
-        ids.inner.write().last_idx = Some(IPCMNI - 1);
+        // Advance past end of index space so the next allocation wraps to slot 0.
+        ids.inner.write().set_cursor(IPCMNI);
         let obj0 = DummyObj::new(IPC_PRIVATE, 0o600, &owner);
         let id0 = ids.alloc_id(obj0, 16).expect("alloc wrapped slot 0");
         assert_eq!((id0 as u32) & (IPCMNI - 1), 0);
@@ -760,7 +790,7 @@ mod tests {
 
         // Removing slot 0 and wrapping again increments seq again (ABA prevention).
         ids.remove(id0).expect("remove id0");
-        ids.inner.write().last_idx = Some(IPCMNI - 1);
+        ids.inner.write().set_cursor(IPCMNI);
         let obj0_b = DummyObj::new(IPC_PRIVATE, 0o600, &owner);
         let id0_b = ids.alloc_id(obj0_b, 16).expect("realloc wrapped slot 0");
         assert_eq!((id0_b as u32) & (IPCMNI - 1), 0);
@@ -772,7 +802,7 @@ mod tests {
         ids.remove(id0_b).expect("remove id0_b");
         {
             let mut inner = ids.inner.write();
-            inner.last_idx = Some(IPCMNI - 1);
+            inner.set_cursor(IPCMNI);
             inner.seq = IPCMNI_SEQ_MAX - 1;
         }
         let obj_wrap = DummyObj::new(IPC_PRIVATE, 0o600, &owner);
@@ -793,25 +823,26 @@ mod tests {
         let id = ids.alloc_id(obj.clone(), 16).expect("alloc");
 
         // Creator succeeds, stranger fails EPERM, CAP_SYS_ADMIN succeeds.
-        assert!(ids.obtain_for_set_or_rmid_cred(id, &creator).is_ok());
+        assert!(ids.obtain_for_set_or_rmid(id, &creator).is_ok());
         assert_eq!(
-            ids.obtain_for_set_or_rmid_cred(id, &stranger).err(),
+            ids.obtain_for_set_or_rmid(id, &stranger).err(),
             Some(KernelError::NotPermitted)
         );
-        assert!(ids.obtain_for_set_or_rmid_cred(id, &admin).is_ok());
+        assert!(ids.obtain_for_set_or_rmid(id, &admin).is_ok());
 
         // Transfer ownership via update_perm: both new owner AND original creator pass.
-        ids.update_perm(obj.perm(), Uid::new(2000), Gid::new(2000), 0o640);
-        assert!(ids.obtain_for_set_or_rmid_cred(id, &new_owner).is_ok());
-        assert!(ids.obtain_for_set_or_rmid_cred(id, &creator).is_ok());
+        obj.perm()
+            .update_perm(Uid::new(2000), Gid::new(2000), 0o640);
+        assert!(ids.obtain_for_set_or_rmid(id, &new_owner).is_ok());
+        assert!(ids.obtain_for_set_or_rmid(id, &creator).is_ok());
         assert_eq!(
-            ids.obtain_for_set_or_rmid_cred(id, &stranger).err(),
+            ids.obtain_for_set_or_rmid(id, &stranger).err(),
             Some(KernelError::NotPermitted)
         );
 
         // Missing ID fails EINVAL.
         assert_eq!(
-            ids.obtain_for_set_or_rmid_cred(id + 99, &admin).err(),
+            ids.obtain_for_set_or_rmid(id + 99, &admin).err(),
             Some(KernelError::InvalidArgument)
         );
     }
@@ -819,7 +850,7 @@ mod tests {
     #[test]
     fn update_perm_masks_mode_preserves_high_bits_and_updates_ctime() {
         let owner = Cred::new(Uid::new(1000), Gid::new(1000));
-        let perm = KernIpcPerm::new_with_cred(0x42, 0o600, &owner);
+        let perm = KernIpcPerm::new(0x42, 0o600, &owner);
 
         // Simulate SHM_DEST high flag bit set on mode.
         perm.lock.lock().mode |= 0o1000;
@@ -845,63 +876,63 @@ mod tests {
         let ipc_owner = cred_with_cap(2000, 2000, CAP_IPC_OWNER);
 
         // Place object at slot 0 with non-zero sequence so full_id != 0.
-        ids.inner.write().last_idx = Some(IPCMNI - 1);
+        ids.inner.write().set_cursor(IPCMNI);
         let obj = DummyObj::new(IPC_PRIVATE, 0o640, &owner);
         let full_id = ids.alloc_id(obj, 16).expect("alloc");
         assert_ne!(full_id, 0);
 
         // Id returns 0 and requires full composite ID + read permission.
         assert_eq!(
-            ids.stat_object_cred(full_id, StatKind::Id, &owner)
+            ids.stat_object(full_id, StatKind::Id, &owner)
                 .expect("owner Id")
                 .1,
             0
         );
         assert_eq!(
-            ids.stat_object_cred(full_id, StatKind::Id, &group_reader)
+            ids.stat_object(full_id, StatKind::Id, &group_reader)
                 .expect("group Id")
                 .1,
             0
         );
         assert_eq!(
-            ids.stat_object_cred(full_id, StatKind::Id, &stranger).err(),
+            ids.stat_object(full_id, StatKind::Id, &stranger).err(),
             Some(KernelError::PermissionDenied)
         );
         assert_eq!(
-            ids.stat_object_cred(full_id, StatKind::Id, &ipc_owner)
+            ids.stat_object(full_id, StatKind::Id, &ipc_owner)
                 .expect("CAP_IPC_OWNER Id")
                 .1,
             0
         );
         assert_eq!(
-            ids.stat_object_cred(0, StatKind::Id, &owner).err(),
+            ids.stat_object(0, StatKind::Id, &owner).err(),
             Some(KernelError::InvalidArgument)
         );
 
         // Index looks up slot index 0, enforces read perm, and returns full_id.
         assert_eq!(
-            ids.stat_object_cred(0, StatKind::Index, &owner)
+            ids.stat_object(0, StatKind::Index, &owner)
                 .expect("owner Index")
                 .1,
             full_id
         );
         assert_eq!(
-            ids.stat_object_cred(0, StatKind::Index, &stranger).err(),
+            ids.stat_object(0, StatKind::Index, &stranger).err(),
             Some(KernelError::PermissionDenied)
         );
         assert_eq!(
-            ids.stat_object_cred(-1, StatKind::Index, &owner).err(),
+            ids.stat_object(-1, StatKind::Index, &owner).err(),
             Some(KernelError::InvalidArgument)
         );
         assert_eq!(
-            ids.stat_object_cred(IPCMNI as i32, StatKind::Index, &owner)
+            ids.stat_object(IPCMNI as i32, StatKind::Index, &owner)
                 .err(),
             Some(KernelError::InvalidArgument)
         );
 
         // IndexAny skips read perm check and returns full_id even for stranger.
         assert_eq!(
-            ids.stat_object_cred(0, StatKind::IndexAny, &stranger)
+            ids.stat_object(0, StatKind::IndexAny, &stranger)
                 .expect("stranger IndexAny")
                 .1,
             full_id

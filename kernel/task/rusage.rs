@@ -1,8 +1,9 @@
 //! Resource usage, system info, and process CPU-time syscalls (`sysinfo`,
 //! `times`, `getrusage`)
 
-use crate::task::current::{current, current_pid, task_count};
+use crate::task::current::{current, current_pid};
 use crate::task::sched::{cputime, get_ticks};
+use crate::task::tasklist::task_count;
 use crate::task::tasklist::{GlobalTaskTable, TASKLIST};
 use crate::task::{Pid, Task};
 use crate::time::uapi::LinuxTimeval;
@@ -15,16 +16,17 @@ pub type Times = (u64, u64);
 
 /// Task `t`'s (utime_ns, stime_ns), adjusted (Linux
 /// task_cputime_adjusted); (0, 0) once it is reaped
-pub fn get_task_times(t: &Task) -> (u64, u64) {
-    let table = TASKLIST.read();
-    table
-        .view(t)
-        .map_or((0, 0), |t| cputime::task_cputime_adjusted(t.task))
+fn get_task_times(t: &Task) -> (u64, u64) {
+    if t.pid_alive() {
+        cputime::task_cputime_adjusted(t)
+    } else {
+        (0, 0)
+    }
 }
 
 /// Process `pid`'s (utime_ns, stime_ns), adjusted (Linux
 /// thread_group_cputime_adjusted)
-pub fn get_process_times(pid: Pid) -> (u64, u64) {
+fn get_process_times(pid: Pid) -> (u64, u64) {
     let table = TASKLIST.read();
     cputime::thread_group_cputime_adjusted(&table, pid)
 }
@@ -40,11 +42,11 @@ pub fn rusage_both(table: &GlobalTaskTable, pid: Pid) -> Times {
 }
 
 /// The calling process's children's CPU time (cutime, cstime)
-pub fn children_times() -> (u64, u64) {
+fn children_times() -> (u64, u64) {
     let table = TASKLIST.read();
     table
         .view(&current())
-        .and_then(|t| t.signal().cloned())
+        .and_then(|t| t.task.signal().cloned())
         .map_or((0, 0), |s| s.child_times(&table))
 }
 
@@ -171,11 +173,11 @@ crate::pod!(Rusage {
 const _: () = assert!(core::mem::size_of::<Rusage>() == 144);
 
 /// RUSAGE_SELF - get resource usage of calling process
-pub const RUSAGE_SELF: i32 = 0;
+const RUSAGE_SELF: i32 = 0;
 /// RUSAGE_CHILDREN - get resource usage of terminated children
-pub const RUSAGE_CHILDREN: i32 = -1;
+const RUSAGE_CHILDREN: i32 = -1;
 /// RUSAGE_THREAD - get resource usage of calling thread
-pub const RUSAGE_THREAD: i32 = 1;
+const RUSAGE_THREAD: i32 = 1;
 
 /// sys_sysinfo - system-wide statistics: uptime, load averages, memory,
 /// swap and the number of tasks
@@ -188,7 +190,7 @@ pub fn sys_sysinfo(info_ptr: UserPtr<SysInfo>) -> KernelResult<()> {
     use crate::uaccess::put_user;
 
     // Get uptime (monotonic time since boot, in seconds)
-    let mono = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
+    let mono = TIMEKEEPER.read(ClockId::Monotonic);
     let uptime_secs = mono.sec;
 
     // Get memory statistics from frame allocator

@@ -20,7 +20,7 @@
 //! the stat lock, all or nothing, holding s_umount. Nothing sleeps.
 
 use crate::fs::dentry::{DentryRef, d_find_alias, d_find_any_alias};
-use crate::fs::exportfs::{Encoded, ExportOps, FILEID_INO32_GEN};
+use crate::fs::fhandle::{Encoded, ExportOps, FILEID_INO32_GEN};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -424,7 +424,7 @@ pub fn check_opts(data: &[u8]) -> Result<(), KernelError> {
 // The file system type
 
 /// tmpfs superblock operations (Linux shmem_ops)
-pub struct TmpfsSuperOps;
+struct TmpfsSuperOps;
 
 impl SuperOps for TmpfsSuperOps {
     fn statfs(&self, sb: &SuperBlock) -> Result<StatFs, KernelError> {
@@ -456,7 +456,7 @@ impl SuperOps for TmpfsSuperOps {
     }
 }
 
-pub static TMPFS_SUPER_OPS: TmpfsSuperOps = TmpfsSuperOps;
+static TMPFS_SUPER_OPS: TmpfsSuperOps = TmpfsSuperOps;
 
 // File handles (Linux shmem_export_ops)
 

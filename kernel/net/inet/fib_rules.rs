@@ -8,22 +8,22 @@
 //! looks up table local, 32766 main, 32767 default.
 
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::fib_rules::{
     FR_ACT_TO_TBL, FRA_DSCP, FRA_DSCP_MASK, FRA_DST, FRA_FLOW, FRA_FLOWLABEL, FRA_FLOWLABEL_MASK,
     FRA_SRC, FibRule, FibRules, RuleFlow, RuleHdr, RulesOps,
 };
-use crate::net::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet::fib::FlowKey;
 use crate::net::inet::ifaddr::inet_make_mask;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::netlink::ExtAck;
 use crate::net::netlink::attr::{Attrs, NlBuf, attr_size};
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{RT_TABLE_DEFAULT, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::util::error::KernelError;
 
 /// Multicast group (Linux RTNLGRP_IPV4_RULE)
-pub const RTNLGRP_IPV4_RULE: u32 = 8;
+const RTNLGRP_IPV4_RULE: u32 = 8;
 /// Linux INET_DSCP_MASK, IPTOS_TOS_MASK, INET_DSCP_LEGACY_TOS_MASK
 const INET_DSCP_MASK: u8 = 0xfc;
 const IPTOS_TOS_MASK: u8 = 0x1e;

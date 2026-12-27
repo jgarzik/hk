@@ -49,8 +49,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, flags};
-use crate::fs::io::fget;
-use crate::io::pipe::FD_CLOEXEC;
+use crate::fs::uapi::FD_CLOEXEC;
 use crate::io::poll::{
     POLLIN, POLLRDNORM, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollTable,
     PollWakeAction,
@@ -58,29 +57,30 @@ use crate::io::poll::{
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Fd;
+use crate::task::fdtable::fget;
 use crate::time::Deadline;
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::KernelResult;
 use crate::util::list::{ArcList, Link};
 
 /// epoll_ctl operations
-pub const EPOLL_CTL_ADD: i32 = 1;
-pub const EPOLL_CTL_DEL: i32 = 2;
-pub const EPOLL_CTL_MOD: i32 = 3;
+const EPOLL_CTL_ADD: i32 = 1;
+const EPOLL_CTL_DEL: i32 = 2;
+const EPOLL_CTL_MOD: i32 = 3;
 
 /// epoll event masks (input)
-pub const EPOLLIN: u32 = 0x001;
-pub const EPOLLOUT: u32 = 0x004;
+const EPOLLIN: u32 = 0x001;
+const EPOLLOUT: u32 = 0x004;
 
 /// epoll event masks (output only)
-pub const EPOLLERR: u32 = 0x008;
-pub const EPOLLHUP: u32 = 0x010;
+const EPOLLERR: u32 = 0x008;
+const EPOLLHUP: u32 = 0x010;
 
 /// epoll behavior modifiers
-pub const EPOLLET: u32 = 1 << 31; // Edge-triggered
-pub const EPOLLONESHOT: u32 = 1 << 30; // One-shot
-pub const EPOLLWAKEUP: u32 = 1 << 29; // Wake system
-pub const EPOLLEXCLUSIVE: u32 = 1 << 28; // Exclusive wakeup
+const EPOLLET: u32 = 1 << 31; // Edge-triggered
+const EPOLLONESHOT: u32 = 1 << 30; // One-shot
+const EPOLLWAKEUP: u32 = 1 << 29; // Wake system
+const EPOLLEXCLUSIVE: u32 = 1 << 28; // Exclusive wakeup
 
 /// What survives a fired EPOLLONESHOT (Linux EP_PRIVATE_BITS)
 const EP_PRIVATE_BITS: u32 = EPOLLWAKEUP | EPOLLONESHOT | EPOLLET | EPOLLEXCLUSIVE;
@@ -91,7 +91,7 @@ const EPOLLEXCLUSIVE_OK_BITS: u32 =
     EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLWAKEUP | EPOLLET | EPOLLEXCLUSIVE;
 
 /// epoll_create1 flags
-pub const EPOLL_CLOEXEC: i32 = 0o2000000;
+const EPOLL_CLOEXEC: i32 = 0o2000000;
 
 /// Most nested epoll levels (Linux EP_MAX_NESTS)
 const EP_MAX_NESTS: u32 = 4;
@@ -249,7 +249,7 @@ impl EpItem {
 type EpItems = BTreeMap<(usize, Fd), Arc<EpItem>>;
 
 /// An epoll instance (Linux struct eventpoll)
-pub struct Eventpoll {
+struct Eventpoll {
     /// The items (Linux ep->mtx over ep->rbr)
     mtx: crate::sync::Mutex<EpItems>,
     /// Items that had an event since last reported (Linux ep->lock over
@@ -517,7 +517,7 @@ impl Eventpoll {
     /// another's scan or insert nests its `mtx` in that one's (Linux
     /// mutex_lock_nested by depth): the loop check keeps the nesting
     /// acyclic and at most EP_MAX_NESTS deep.
-    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
+    fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(pt) = pt {
             pt.poll_wait(&self.poll_wq);
         }
@@ -722,15 +722,11 @@ fn ep_loop_check(ep: &Arc<Eventpoll>, target: &Arc<Eventpoll>) -> Result<bool, K
 // The epoll file
 
 /// File operations for epoll fd
-pub struct EpollFileOps;
+struct EpollFileOps;
 
 static EPOLL_FOPS: EpollFileOps = EpollFileOps;
 
 impl FileOps for EpollFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         crate::fs::file::noop_llseek(file, offset, whence)
     }
@@ -774,7 +770,7 @@ impl FileOps for EpollFileOps {
 }
 
 /// Create an epoll file
-pub fn create_epoll_file(eflags: i32) -> Result<FileRef, KernelError> {
+fn create_epoll_file(eflags: i32) -> Result<FileRef, KernelError> {
     let ep = Eventpoll::new()?;
     let mut file_flags = flags::O_RDWR;
     if eflags & EPOLL_CLOEXEC != 0 {
@@ -793,7 +789,7 @@ pub fn create_epoll_file(eflags: i32) -> Result<FileRef, KernelError> {
 }
 
 /// The Eventpoll of an epoll file
-pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
+fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
     file.private_arc::<Eventpoll>()
 }
 
@@ -818,7 +814,7 @@ pub fn sys_epoll_create1(eflags: i32) -> KernelResult<Fd> {
     } else {
         0
     };
-    crate::fs::io::fd_install(file, fd_flags)
+    crate::task::fdtable::fd_install(file, fd_flags)
 }
 
 /// sys_epoll_ctl(epfd, op, fd, event) (Linux do_epoll_ctl)

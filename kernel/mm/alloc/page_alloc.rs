@@ -34,7 +34,8 @@
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::pgdat::{NR_ZONES, ZoneType};
-use crate::mm::alloc::page::{Page, PageFlags, frame_virt_ptr};
+use crate::mm::alloc::folio::frame_virt_ptr;
+use crate::mm::alloc::page::{Page, PageFlags};
 use crate::mm::{PAGE_SHIFT, PhysAddr};
 use crate::sync::IrqSpinlock;
 
@@ -44,7 +45,7 @@ pub const MAX_ORDER: u32 = 10;
 const ORDERS: usize = MAX_ORDER as usize + 1;
 
 // The largest block never crosses a memory section (pfn_valid unit)
-const _: () = assert!(crate::mm::alloc::page::SECTION_PFNS >= 1 << MAX_ORDER);
+const _: () = assert!(crate::mm::alloc::sparse::SECTION_PFNS >= 1 << MAX_ORDER);
 
 // GFP flags
 
@@ -204,7 +205,7 @@ std::thread_local! {
 pub fn this_cpu() -> Option<usize> {
     #[cfg(not(test))]
     {
-        crate::cpu::try_this_id().map(|c| c as usize)
+        Some(crate::cpu::this_id() as usize)
     }
     #[cfg(test)]
     TEST_CPU.with(core::cell::Cell::get)
@@ -338,17 +339,18 @@ impl Zone {
     pub fn valid(&self, pfn: u64) -> bool {
         self.spans(pfn)
             && (!self.span().sections
-                || crate::mm::alloc::page::pfn_valid(crate::mm::Pfn::new(pfn)))
+                || crate::mm::alloc::sparse::pfn_valid(crate::mm::Pfn::new(pfn)))
     }
 
     /// A page in a state it must not be in (Linux bad_page): reported
     /// once per page and leaked
     fn bad_page(&self, pfn: u64, why: &str) {
+        self.bad_page_with(pfn, why, &mut KernelZoneOps);
+    }
+
+    fn bad_page_with(&self, pfn: u64, why: &str, ops: &mut impl ZoneOps) {
         self.bad.fetch_add(1, Ordering::Relaxed);
-        #[cfg(not(test))]
-        crate::printkln!("BUG: Bad page state: pfn {:#x}: {}", pfn, why);
-        #[cfg(test)]
-        let _ = (pfn, why);
+        ops.on_bad_page(pfn, why);
     }
 
     /// Bad page states seen
@@ -564,6 +566,10 @@ impl Zone {
     /// one on a free list or an unreferenced one (a double free) is
     /// refused and reported, never put on a free list twice.
     pub fn free_pages(&self, pfn: u64, order: u32) {
+        self.free_pages_with(pfn, order, &mut KernelZoneOps);
+    }
+
+    fn free_pages_with(&self, pfn: u64, order: u32, ops: &mut impl ZoneOps) {
         if order > MAX_ORDER || !self.valid(pfn) || !self.valid(pfn + (1 << order) - 1) {
             return;
         }
@@ -572,35 +578,42 @@ impl Zone {
             .flags_relaxed()
             .intersects(PageFlags::RESERVED | PageFlags::BUDDY)
         {
-            self.bad_page(pfn, "freeing a free or reserved page");
+            self.bad_page_with(pfn, "freeing a free or reserved page", ops);
             return;
         }
         if pg.as_buddy().refcount_atomic().swap(0, Ordering::AcqRel) == 0 {
-            self.bad_page(pfn, "double free");
+            self.bad_page_with(pfn, "double free", ops);
             return;
         }
-        self.release(pfn, order);
+        self.release_with(pfn, order, ops);
     }
 
     /// Free an order-0 page whose count its owner froze to 0 (Linux
     /// free_unref_page after folio_ref_freeze: reclaim)
     pub fn free_frozen(&self, pfn: u64) {
+        self.free_frozen_with(pfn, &mut KernelZoneOps);
+    }
+
+    fn free_frozen_with(&self, pfn: u64, ops: &mut impl ZoneOps) {
         if !self.valid(pfn) || self.page(pfn).refcount() != 0 {
-            self.bad_page(pfn, "freeing a referenced frozen page");
+            self.bad_page_with(pfn, "freeing a referenced frozen page", ops);
             return;
         }
-        self.release(pfn, 0);
+        self.release_with(pfn, 0, ops);
     }
 
     /// Reset an unreferenced block's struct pages and put it on a free
     /// list
     fn release(&self, pfn: u64, order: u32) {
+        self.release_with(pfn, order, &mut KernelZoneOps);
+    }
+
+    fn release_with(&self, pfn: u64, order: u32, ops: &mut impl ZoneOps) {
         // No allocator lock is held yet: a page leaves the LRU (Linux
         // __page_cache_release), a released mapping may free an AnonVma
         // (slab)
-        #[cfg(not(test))]
-        if order == 0 && self.span().sections {
-            crate::mm::reclaim::lru::page_freed(pfn);
+        if order == 0 {
+            ops.on_page_freed(pfn, self.span().sections);
         }
         // Uncharge memcg before returning frames to the buddy/pcp lists
         // (no allocator lock held; IRQ-safe lock-free atomic decrement).
@@ -627,8 +640,7 @@ impl Zone {
             let mut fa = self.lock.lock();
             self.free_one(&mut fa, pfn, order);
         }
-        #[cfg(not(test))]
-        crate::mm::reclaim::vmscan::reset_kswapd_failures();
+        ops.on_kswapd_reset();
     }
 
     /// Order of the block a page heads: its compound order, else 0
@@ -891,5 +903,43 @@ impl Zone {
     }
 }
 
+/// Kernel environment seam for `Zone` page release and bad-page reporting
+/// (matching `vmscan::ReclaimOps` and `pgdat::PgdatOps`).
+trait ZoneOps {
+    fn on_bad_page(&mut self, pfn: u64, why: &str);
+    fn on_page_freed(&mut self, pfn: u64, sections: bool);
+    fn on_kswapd_reset(&mut self);
+}
+
+/// Production zone backend (zero-sized: fully inlined).
+struct KernelZoneOps;
+
+impl ZoneOps for KernelZoneOps {
+    #[inline]
+    fn on_bad_page(&mut self, pfn: u64, why: &str) {
+        #[cfg(not(test))]
+        crate::printkln!("BUG: Bad page state: pfn {:#x}: {}", pfn, why);
+        #[cfg(test)]
+        let _ = (pfn, why);
+    }
+
+    #[inline]
+    fn on_page_freed(&mut self, pfn: u64, sections: bool) {
+        #[cfg(not(test))]
+        if sections {
+            crate::mm::reclaim::lru::page_freed(pfn);
+        }
+        #[cfg(test)]
+        let _ = (pfn, sections);
+    }
+
+    #[inline]
+    fn on_kswapd_reset(&mut self) {
+        #[cfg(not(test))]
+        crate::mm::reclaim::vmscan::reset_kswapd_failures();
+    }
+}
+
 #[cfg(test)]
+#[path = "page_alloc_tests.rs"]
 pub(crate) mod tests;

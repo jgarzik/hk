@@ -17,7 +17,6 @@
 //! - Fork creates independent rlimit copies
 //! - prlimit64 can modify another process's rlimits
 
-use crate::signal::get_task_signal_struct;
 use crate::task::Task;
 use crate::task::current::{current, with_current_cred};
 use crate::uaccess::UserPtr;
@@ -77,7 +76,7 @@ crate::pod!(RLimit { rlim_cur, rlim_max });
 
 impl RLimit {
     /// Unlimited resource limit
-    pub const INFINITY: Self = Self {
+    const INFINITY: Self = Self {
         rlim_cur: RLIM_INFINITY,
         rlim_max: RLIM_INFINITY,
     };
@@ -126,7 +125,7 @@ fn default_rlimits() -> [RLimit; RLIM_NLIMITS] {
 /// fit in an eighth of free memory, clamped to [MIN_THREADS,
 /// MAX_THREADS (FUTEX_TID_MASK)], computed once, at the global init's
 /// signal setup at boot
-pub fn max_threads() -> u64 {
+fn max_threads() -> u64 {
     const MIN_THREADS: u64 = 20;
     const MAX_THREADS: u64 = 0x3fff_ffff;
     static N: spin::Once<u64> = spin::Once::new();
@@ -154,19 +153,19 @@ pub fn init_rlimits() -> [RLimit; RLIM_NLIMITS] {
 /// Task `t`'s limit for `resource`: None for a kernel thread (it has
 /// no signal struct) or an unknown resource
 pub fn get_task_rlimit(t: &Task, resource: u32) -> Option<RLimit> {
-    let signal = get_task_signal_struct(t)?;
+    let signal = t.signal()?;
     signal.get_rlimit(resource)
 }
 
 /// Set task `t`'s resource limit (`SignalStruct::set_rlimit`: EINVAL,
 /// EPERM for an unprivileged raise of the hard limit; ESRCH for a
 /// kernel thread); the limit it replaced, read in the same hold as the store
-pub fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLimit> {
-    let signal = get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
+fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLimit> {
+    let signal = t.signal().ok_or(KernelError::NoProcess)?;
     let old = signal.set_rlimit(resource, new)?;
     // A finite CPU limit is watched from now (Linux update_rlimit_cpu)
     if resource == RLIMIT_CPU {
-        crate::time::cpu_timer::rlimit_cpu_changed(&signal, t.pid);
+        crate::time::cpu_timer::rlimit_cpu_changed(signal, t.pid);
     }
     Ok(old)
 }
@@ -215,7 +214,7 @@ fn check(resource: u32, new: &RLimit) -> KernelResult<()> {
     if new.rlim_cur > new.rlim_max {
         return Err(KernelError::InvalidArgument);
     }
-    if resource == RLIMIT_NOFILE && new.rlim_max > crate::task::fdbits::nr_open() {
+    if resource == RLIMIT_NOFILE && new.rlim_max > crate::task::fdtable::nr_open() {
         return Err(KernelError::NotPermitted);
     }
     Ok(())

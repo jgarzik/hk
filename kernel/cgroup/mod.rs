@@ -31,7 +31,6 @@ use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use spin::LazyLock;
 
 use crate::task::{Pid, Task};
 use crate::util::error::KernelError;
@@ -41,10 +40,10 @@ pub mod subsys;
 pub mod cgroupfs;
 
 // Re-export controller modules
-pub mod cpu;
-pub mod freezer;
+mod cpu;
+mod freezer;
 pub mod io;
-pub mod pids;
+mod pids;
 
 pub use subsys::{CgroupSubsysOps, ControllerType, CssPrivate};
 
@@ -168,7 +167,7 @@ impl Cgroup {
     }
 
     /// Attach this cgroup's directory `KNode` (once, at creation).
-    pub(crate) fn set_kn(&self, kn: Arc<KNode>) {
+    fn set_kn(&self, kn: Arc<KNode>) {
         self.kn.call_once(|| kn);
     }
 
@@ -187,7 +186,7 @@ impl Cgroup {
 
     /// Notify pollers of this cgroup's `cgroup.events` file (Linux
     /// `cgroup_file_notify(&cgrp->events_file)` -> `kernfs_notify`).
-    pub fn notify_events(&self) {
+    fn notify_events(&self) {
         if let Some(kn) = self.events_kn.get() {
             kn.notify();
         }
@@ -215,7 +214,7 @@ impl Cgroup {
     }
 
     /// Add a child cgroup (under `CGROUP_MUTEX`)
-    pub fn add_child(
+    fn add_child(
         &self,
         _hier: &mut CgroupHierarchy,
         child: Arc<Cgroup>,
@@ -262,7 +261,7 @@ impl Cgroup {
     }
 
     /// Get all enabled controllers for this cgroup
-    pub fn enabled_controllers(&self) -> Vec<ControllerType> {
+    fn enabled_controllers(&self) -> Vec<ControllerType> {
         self.subsys.read().keys().cloned().collect()
     }
 
@@ -392,7 +391,7 @@ impl Cgroup {
 
     /// This cgroup is `anc` or below it (Linux cgroup_is_descendant):
     /// no reference is taken, so it may be asked under a spin lock
-    pub fn is_descendant(&self, anc: &Cgroup) -> bool {
+    fn is_descendant(&self, anc: &Cgroup) -> bool {
         core::ptr::eq(self, anc)
             || self
                 .ancestors
@@ -615,7 +614,7 @@ impl CgroupRoot {
     }
 
     /// Set the root cgroup (once at early boot)
-    pub fn set_root_cgroup(&self, cg: Arc<Cgroup>) {
+    fn set_root_cgroup(&self, cg: Arc<Cgroup>) {
         self.root_cgrp.call_once(|| cg);
     }
 
@@ -625,7 +624,7 @@ impl CgroupRoot {
     }
 
     /// Set the shared kernfs root (once at early boot)
-    pub fn set_kernfs_root(&self, kf_root: Arc<KernfsRoot>) {
+    fn set_kernfs_root(&self, kf_root: Arc<KernfsRoot>) {
         self.kf_root.call_once(|| kf_root);
     }
 
@@ -668,7 +667,7 @@ fn controller_ops(c: ControllerType) -> &'static dyn CgroupSubsysOps {
 }
 
 /// Global unified cgroup hierarchy root
-pub static CGROUP_ROOT: LazyLock<Arc<CgroupRoot>> = LazyLock::new(|| arc_nofail(CgroupRoot::new()));
+pub static CGROUP_ROOT: CgroupRoot = CgroupRoot::new();
 
 /// The cgroup of task `t` (`Task.cgroup`, Linux task->cgroups)
 pub fn get_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
@@ -687,13 +686,13 @@ pub fn task_under(t: &Task, root: &Cgroup) -> bool {
 }
 
 /// Set the cgroup of task `t` (the old one is dropped after its lock)
-pub fn set_task_cgroup(t: &Task, cgroup: Arc<Cgroup>) {
+fn set_task_cgroup(t: &Task, cgroup: Arc<Cgroup>) {
     let old = t.cgroup.lock().replace(cgroup);
     drop(old);
 }
 
 /// Take task `t` out of its cgroup pointer
-pub fn remove_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
+fn remove_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
     t.cgroup.lock().take()
 }
 
@@ -702,7 +701,7 @@ pub fn remove_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
 /// initial cgroup namespace points at), once at boot before anything reaches a
 /// cgroup; every cgroup2 mount shows this one hierarchy.
 pub fn cgroup_init_early() {
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     let mut hier = CGROUP_MUTEX.lock();
     if root.root_cgroup().is_some() {
         return;
@@ -722,7 +721,7 @@ pub fn cgroup_init_early() {
 /// `cgroup_init`: `cgroup_init_subsys` for each), once at boot after
 /// [`cgroup_init_early`].
 pub fn cgroup_init() {
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     let root_cg = root
         .root_cgroup()
         .expect("cgroup: cgroup_init_early runs first");
@@ -845,7 +844,7 @@ fn migrate_one(
 /// with the new set, or gone, never between the two.
 pub fn detach_task(t: &Task) {
     let _tg = CGROUP_THREADGROUP_RWSEM.read();
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     let pid = t.tid();
     if let Some(cg) = remove_task_cgroup(t) {
         for controller in cg.enabled_controllers() {
@@ -882,7 +881,7 @@ pub static CGROUP_THREADGROUP_RWSEM: crate::sync::RwSem<()> = crate::sync::RwSem
 /// (Linux cgroup_procs_write_start finds the task by find_task_by_vpid,
 /// then its group leader's whole group; exiting threads are skipped);
 /// ENOMEM
-pub fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, KernelError> {
+fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, KernelError> {
     use crate::task::current::current;
     use crate::task::tasklist::{GlobalTaskTable, find_task_by_vpid, task_ref};
     let t = if pid == 0 {
@@ -912,7 +911,7 @@ pub fn cgroup_mkdir_mode(
     if parent.is_dead() {
         return Err(KernelError::NoDevice);
     }
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
 
     // Check if name already exists
     if parent.lookup_child(name).is_some() {
@@ -986,7 +985,7 @@ pub(crate) fn cgroup_destroy_kn(kn: &Arc<KNode>, break_active: bool) -> Result<(
     child.dead.store(true, Ordering::Release);
 
     // Cleanup CSS for all controllers
-    let root = CGROUP_ROOT.clone();
+    let root = &CGROUP_ROOT;
     for controller in child.enabled_controllers() {
         if let Some(css) = child.remove_css(&mut hier, controller) {
             root.get_controller(controller).css_free(&css);

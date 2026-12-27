@@ -439,7 +439,7 @@ const MPOL_F_NUMA_BALANCING: i32 = 1 << 13;
 const MPOL_F_NODE: u64 = 1;
 const MPOL_F_ADDR: u64 = 2;
 const MPOL_F_MEMS_ALLOWED: u64 = 4;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 
 /// Run `f` with the task policy reset after it, and report it
 fn run(name: &[u8], f: fn() -> R) {

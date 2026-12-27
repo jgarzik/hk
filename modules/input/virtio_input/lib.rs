@@ -303,8 +303,8 @@ mod driver {
         }
         let mut buf = [0u8; 128];
         vdev.cfg_read_bytes(cfg_off::DATA, &mut buf[..size]);
-        let end = buf[..size].iter().position(|&b| b == 0).unwrap_or(size);
-        String::from(core::str::from_utf8(&buf[..end]).unwrap_or(""))
+        let s = hk_mod::string::until_nul(&buf[..size]);
+        String::from(core::str::from_utf8(s).unwrap_or(""))
     }
 
     fn cfg_bits_into(
@@ -634,7 +634,14 @@ mod driver {
     }];
 
     fn virtio_input_init() -> ModResult<VirtioDriverReg> {
-        VirtioDriverReg::register("virtio_input", "virtio_input", &IDS, VirtioInputDriver)
+        let owner = hk_mod::sync::ModuleOwner::capture()?;
+        VirtioDriverReg::register(
+            "virtio_input",
+            "virtio_input",
+            &IDS,
+            Some(&owner),
+            VirtioInputDriver,
+        )
     }
 
     hk_mod::define_module! {

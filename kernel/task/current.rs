@@ -1,27 +1,11 @@
 //! Current task accessors (Linux `current`, `current_pt_regs`, etc.)
 
-use ::core::sync::atomic::{AtomicBool, Ordering};
+use ::core::sync::atomic::Ordering;
 use alloc::sync::Arc;
 
 use crate::arch::CurrentArch;
 use crate::arch::PerCpuOps;
-use crate::task::tasklist::TASKLIST;
 use crate::task::{Cred, Gid, Pid, Task, Tid, UcountsRef, Uid};
-
-/// The boot CPU has per-CPU data (`init_bsp`); from then on every CPU
-/// running kernel code has its own
-pub static PERCPU_UP: AtomicBool = AtomicBool::new(false);
-
-/// The current task of a CPU without per-CPU data: early boot (one CPU,
-/// no user code yet) is the boot task, root like Linux init_task;
-/// after `init_bsp` it is a bug or a corrupted per-CPU pointer, so fail
-/// closed instead of guessing credentials
-pub fn no_percpu_task() -> *const Task {
-    if PERCPU_UP.load(Ordering::Acquire) {
-        panic!("current task: no per-CPU data");
-    }
-    core::ptr::null()
-}
 
 /// The boot task (Linux init_task): current on each CPU until it first
 /// switches (per-CPU `curr` 0). Root, tid 0, never in TASKLIST.
@@ -395,15 +379,6 @@ pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
 /// is
 pub fn current_cwd() -> Option<crate::fs::Path> {
     current_fs().map(|fs| fs.get_pwd())
-}
-
-/// Get the total number of tasks in the system
-///
-/// This counts all tasks including zombies, used by sysinfo syscall.
-/// Acquires TASKLIST lock briefly.
-pub fn task_count() -> usize {
-    let table = TASKLIST.read();
-    table.len()
 }
 
 // Personality accessors

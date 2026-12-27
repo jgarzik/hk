@@ -95,10 +95,10 @@ pub fn enable_nx() {
 
 /// GDT segment selectors
 pub const KERNEL_CODE_SELECTOR: u16 = 0x08; // Index 1, RPL 0
-pub const KERNEL_DATA_SELECTOR: u16 = 0x10; // Index 2, RPL 0
+const KERNEL_DATA_SELECTOR: u16 = 0x10; // Index 2, RPL 0
 pub const USER_DATA_SELECTOR: u16 = 0x1B; // Index 3, RPL 3
 pub const USER_CODE_SELECTOR: u16 = 0x23; // Index 4, RPL 3
-pub const TSS_SELECTOR: u16 = 0x28; // Index 5, RPL 0
+const TSS_SELECTOR: u16 = 0x28; // Index 5, RPL 0
 
 /// GDT entry flags
 const GDT_ACCESSED: u64 = 1 << 40;
@@ -130,21 +130,21 @@ const USER_CODE: u64 = GDT_ACCESSED
 
 /// Task State Segment
 #[repr(C, packed)]
-pub struct TaskStateSegment {
+struct TaskStateSegment {
     reserved1: u32,
     /// Stack pointers for privilege level changes (RSP0-RSP2)
-    pub privilege_stack_table: [u64; 3],
+    privilege_stack_table: [u64; 3],
     reserved2: u64,
     /// Interrupt stack table (IST1-IST7)
-    pub interrupt_stack_table: [u64; 7],
+    interrupt_stack_table: [u64; 7],
     reserved3: u64,
     reserved4: u16,
     /// I/O permission bitmap offset
-    pub iomap_base: u16,
+    iomap_base: u16,
 }
 
 impl TaskStateSegment {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             reserved1: 0,
             privilege_stack_table: [0; 3],
@@ -205,7 +205,7 @@ crate::percpu! {
 
 /// Size of each IST stack (16KB: the double-fault handler reports a
 /// kernel stack overflow and panics on it)
-pub const IST_STACK_SIZE: usize = 16384;
+const IST_STACK_SIZE: usize = 16384;
 
 /// IST stack type
 #[repr(C, align(16))]
@@ -260,7 +260,7 @@ fn set_ist(cpu: u32, tops: [u64; IST_COUNT]) {
 pub fn alloc_ist(cpu: u32) -> bool {
     const IST_STACK_ORDER: u32 = (IST_STACK_SIZE / PAGE_SIZE as usize).trailing_zeros();
     const { assert!(IST_STACK_SIZE == (PAGE_SIZE as usize) << IST_STACK_ORDER) };
-    let mut stacks: [Option<crate::mm::alloc::page::OwnedFrame>; IST_COUNT] =
+    let mut stacks: [Option<crate::mm::alloc::folio::OwnedFrame>; IST_COUNT] =
         [const { None }; IST_COUNT];
     for slot in &mut stacks {
         let Some(mut frame) = crate::FRAME_ALLOCATOR
@@ -347,8 +347,7 @@ pub unsafe extern "C" fn set_kernel_stack(stack_top: u64) {
     unsafe {
         (*tables(crate::cpu::this_id())).tss.privilege_stack_table[0] = stack_top;
     }
-    // SAFETY: GS base is set before any task switch
-    let pc = unsafe { super::percpu::current_cpu() };
+    let pc = super::percpu::current_cpu();
     pc.top_of_stack.store(stack_top, Ordering::Relaxed);
 }
 

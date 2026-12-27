@@ -55,16 +55,26 @@ pub fn avenrun() -> [u64; 3] {
 /// idr_get_cursor(&task_active_pid_ns(current)->idr) - 1): a reader in
 /// a child namespace learns nothing of its parent's
 fn last_pid() -> u32 {
-    let table = crate::task::tasklist::TASKLIST.read();
-    table
-        .view(&crate::task::current::current())
-        .and_then(|t| t.thread_pid_ref().map(|p| p.ns().map.last()))
-        .unwrap_or_else(|| crate::ns::INIT_PID_NS.map.last())
+    let me = crate::task::current::current();
+    let g = crate::sync::rcu::read_lock();
+    me.thread_pid
+        .read(&g)
+        .map(|p| p.ns().last_pid.load(Ordering::Relaxed))
+        .unwrap_or_else(|| crate::ns::init_pid_ns().last_pid.load(Ordering::Relaxed))
+}
+
+/// Register `/proc/loadavg` (Linux `proc_loadavg_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("loadavg", 0o444, None, proc_loadavg)
+    {
+        crate::printkln!("ERR: procfs: loadavg: {:?}", e);
+    }
 }
 
 /// /proc/loadavg (Linux loadavg_proc_show): the three loads with two
 /// decimals, runnable/total tasks, the last pid handed out
-pub fn proc_loadavg(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
+fn proc_loadavg(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use core::fmt::Write;
     // Rounded to the nearest hundredth (Linux get_avenrun(.., FIXED_1/200, 0))
     let part = |a: u64| {
@@ -82,7 +92,7 @@ pub fn proc_loadavg(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelErro
         c.0,
         c.1,
         super::core::nr_running_all(),
-        crate::task::current::task_count(),
+        crate::task::tasklist::task_count(),
         last_pid()
     );
     Ok(())

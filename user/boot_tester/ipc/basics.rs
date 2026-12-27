@@ -11,12 +11,13 @@ use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
 use hk_syscall::Space;
 use hk_syscall::{
-    FdSet, GETALL, IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, O_NONBLOCK, O_RDONLY, POLLIN, POLLNVAL,
-    POLLOUT, PollFd, SETALL, SYS_SEMCTL, Sembuf, Semid64Ds, Span, Timespec, Timeval, msg, sem, shm,
-    sys_clock_gettime, sys_close, sys_msgctl, sys_msgget, sys_msgrcv, sys_msgsnd, sys_open,
-    sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select, sys_semctl, sys_semctl_getall,
-    sys_semctl_setall, sys_semget, sys_semop, sys_semtimedop, sys_sendfile, sys_shmctl, sys_shmget,
-    sys_splice, sys_tee, sys_vmsplice, sys_vmsplice_read, sys_write, syscall6,
+    CLONE_NEWPID, FdSet, GETALL, IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, O_NONBLOCK, O_RDONLY, POLLIN,
+    POLLNVAL, POLLOUT, PollFd, SETALL, SYS_SEMCTL, Sembuf, Semid64Ds, Span, Timespec, Timeval, msg,
+    sem, shm, sys_clock_gettime, sys_close, sys_getpid, sys_msgctl, sys_msgget, sys_msgrcv,
+    sys_msgsnd, sys_open, sys_pipe, sys_pipe2, sys_poll, sys_read, sys_select, sys_semctl,
+    sys_semctl_getall, sys_semctl_setall, sys_semget, sys_semop, sys_semtimedop, sys_sendfile,
+    sys_shmctl, sys_shmget, sys_splice, sys_tee, sys_unshare, sys_vmsplice, sys_vmsplice_read,
+    sys_write, syscall6,
 };
 use hk_syscall::{IPC_NOWAIT, SYS_MSGRCV, SYS_MSGSND};
 use hk_syscall::{O_CREAT, O_RDWR, O_TRUNC, sys_pread64, sys_unlink};
@@ -62,6 +63,7 @@ pub fn run_tests() {
     test_semctl_setval_getval();
     test_semctl_ipc_stat();
     test_semctl_stat_setval_order();
+    test_semctl_getpid_pidns();
     test_semop_increment();
     test_semtimedop_timeout();
     test_semctl_all_efault();
@@ -656,6 +658,166 @@ fn test_semctl_stat_setval_order() {
         print_num(i64::from(any_ok));
         print(b" st=");
         print_num(i64::from(st));
+        println(b"");
+    }
+}
+
+/// Test semctl(GETPID) translates sempid into the reader's PID namespace
+/// (Linux stores the task's struct pid and translates with pid_vnr on read).
+fn test_semctl_getpid_pidns() {
+    let semid = sys_semget(IPC_PRIVATE, 1, IPC_CREAT | 0o600) as i32;
+    if semid < 0 {
+        println(b"SEMCTL_GETPID_PIDNS:FAIL: semget");
+        return;
+    }
+
+    let helper = sys_fork();
+    if helper == 0 {
+        // Unshare PID namespace for children while helper stays in parent's pidns.
+        if sys_unshare(CLONE_NEWPID) != 0 {
+            sys_exit(10);
+        }
+        // Helper writes sem 0 via SETVAL -> sempid is helper's PID.
+        if sys_semctl(semid, 0, sem::SETVAL, 1) != 0 {
+            sys_exit(11);
+        }
+        if sys_semctl(semid, 0, sem::GETPID, 0) != sys_getpid() {
+            sys_exit(12);
+        }
+
+        let mut c2p = [0i32; 2];
+        let mut p2c = [0i32; 2];
+        if sys_pipe(&mut c2p) != 0 || sys_pipe(&mut p2c) != 0 {
+            sys_exit(13);
+        }
+
+        let gc = sys_fork();
+        if gc < 0 {
+            sys_exit(14);
+        }
+        if gc == 0 {
+            sys_close(c2p[0] as u64);
+            sys_close(p2c[1] as u64);
+            // Grandchild is PID 1 in its child PID namespace.
+            if sys_getpid() != 1 {
+                sys_exit(20);
+            }
+            // Helper is outside child's PID namespace -> GETPID must read 0.
+            if sys_semctl(semid, 0, sem::GETPID, 0) != 0 {
+                sys_exit(21);
+            }
+            // Grandchild modifies sem 0 via semop -> GETPID in child reads 1.
+            let op = [Sembuf {
+                sem_num: 0,
+                sem_op: 1,
+                sem_flg: 0,
+            }];
+            if sys_semop(semid, &op) != 0 {
+                sys_exit(22);
+            }
+            if sys_semctl(semid, 0, sem::GETPID, 0) != 1 {
+                sys_exit(23);
+            }
+            // Signal helper and stay alive so grandchild's PID remains valid.
+            let _ = sys_write(c2p[1] as u64, b"1");
+            let mut b = [0u8; 1];
+            let _ = sys_read(p2c[0] as u64, &mut b);
+            // Also test SETVAL from child namespace -> helper sees `gc`.
+            if sys_semctl(semid, 0, sem::SETVAL, 7) != 0 {
+                sys_exit(24);
+            }
+            if sys_semctl(semid, 0, sem::GETPID, 0) != 1 {
+                sys_exit(25);
+            }
+            // Spawn a child inside the child pidns that runs `semop` and exits
+            // before we read `GETPID`: Linux keeps a counted `struct pid` so
+            // `GETPID` still returns the exited writer's pid (not 0).
+            let worker = sys_fork();
+            if worker < 0 {
+                sys_exit(26);
+            }
+            if worker == 0 {
+                let op = [Sembuf {
+                    sem_num: 0,
+                    sem_op: 1,
+                    sem_flg: 0,
+                }];
+                if sys_semop(semid, &op) != 0 {
+                    sys_exit(27);
+                }
+                sys_exit(0);
+            }
+            let mut wst = 0i32;
+            if sys_wait4(worker, Some(&mut wst), 0, None) != worker || wst != 0 {
+                sys_exit(28);
+            }
+            if sys_semctl(semid, 0, sem::GETPID, 0) != worker {
+                sys_exit(29);
+            }
+            // Reset sempid back to `gc` via SETVAL so helper can verify it
+            // both while `gc` is alive and after `gc` exits.
+            if sys_semctl(semid, 0, sem::SETVAL, 9) != 0 {
+                sys_exit(30);
+            }
+            let _ = sys_write(c2p[1] as u64, b"2");
+            let _ = sys_read(p2c[0] as u64, &mut b);
+            sys_exit(0);
+        }
+
+        sys_close(c2p[1] as u64);
+        sys_close(p2c[0] as u64);
+        let reap = |gc: i64, p2c_w: i32, fallback: u64| -> ! {
+            // Close the write end so all remaining `sys_read(p2c[0])` calls
+            // in `gc` return EOF immediately and `gc` exits without hanging.
+            sys_close(p2c_w as u64);
+            let mut gst = 0i32;
+            let _ = sys_wait4(gc, Some(&mut gst), 0, None);
+            let code = (gst >> 8) as u64;
+            sys_exit(if code != 0 { code } else { fallback });
+        };
+        let mut b = [0u8; 1];
+        if sys_read(c2p[0] as u64, &mut b) != 1 {
+            reap(gc, p2c[1], 15);
+        }
+        // In helper's (parent) pidns, grandchild's semop must report `gc` (> 1).
+        if sys_semctl(semid, 0, sem::GETPID, 0) != gc {
+            reap(gc, p2c[1], 16);
+        }
+        let _ = sys_write(p2c[1] as u64, b"1");
+        if sys_read(c2p[0] as u64, &mut b) != 1 {
+            reap(gc, p2c[1], 17);
+        }
+        // Same after grandchild's SETVAL, both before and after `gc` exits.
+        let got = sys_semctl(semid, 0, sem::GETPID, 0);
+        let _ = sys_write(p2c[1] as u64, b"2");
+        let mut gst = 0i32;
+        let gw = sys_wait4(gc, Some(&mut gst), 0, None);
+        if gw != gc || gst != 0 {
+            let code = (gst >> 8) as u64;
+            sys_exit(if code != 0 { code } else { 18 });
+        }
+        if got != gc {
+            sys_exit(19);
+        }
+        if sys_semctl(semid, 0, sem::GETPID, 0) != gc {
+            sys_exit(31);
+        }
+        sys_exit(0);
+    }
+
+    let mut st = 0i32;
+    let w = if helper > 0 {
+        sys_wait4(helper, Some(&mut st), 0, None)
+    } else {
+        -1
+    };
+    sys_semctl(semid, 0, sem::IPC_RMID, 0);
+
+    if helper > 0 && w == helper && st == 0 {
+        pass(b"SEMCTL_GETPID_PIDNS");
+    } else {
+        print(b"SEMCTL_GETPID_PIDNS:FAIL: st=");
+        print_num(i64::from(st >> 8));
         println(b"");
     }
 }

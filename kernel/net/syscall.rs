@@ -10,16 +10,19 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::file::File;
-use crate::fs::io::fget;
 use crate::fs::syscall::UIO_MAXIOV;
+use crate::net::core::sock::{
+    SO_GET_FILTER, SOL_SOCKET, sock_get_filter, sock_getsockopt, sock_setsockopt,
+};
 use crate::net::msg::{
     self, Dst, Iov, MMsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB,
     MSG_WAITFORONE, MsgHdr, RecvMsg, SendMsg, Src, UserMsgHdr, addr_in, addr_out,
 };
 use crate::net::socket::{
-    NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, SOL_SOCKET, file_nb,
-    put_opt, sock_alloc_file, sock_create, sock_getsockopt, sock_of, sock_sendmsg, sock_setsockopt,
+    NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, file_nb, put_opt,
+    sock_alloc_file, sock_create, sock_of, sock_sendmsg,
 };
+use crate::task::fdtable::fget;
 use crate::time::ClockId;
 use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, copy_to_user};
@@ -43,7 +46,7 @@ fn fd_flags(cloexec: bool) -> u32 {
 
 /// Install `file` in a new descriptor, close-on-exec if `cloexec`
 pub fn fd_install(file: FileRef, cloexec: bool) -> KernelResult<crate::task::Fd> {
-    crate::fs::io::fd_install(file, fd_flags(cloexec))
+    crate::task::fdtable::fd_install(file, fd_flags(cloexec))
 }
 
 /// SOCK_NONBLOCK / SOCK_CLOEXEC of a type or accept4 flags argument
@@ -101,8 +104,8 @@ pub fn sys_socketpair(
     // installed; a failure releases the reservations (Linux
     // __sys_socketpair: get_unused_fd_flags, put_user, fd_install)
     let fl = fd_flags(cloexec);
-    let fd1 = crate::fs::io::get_unused_fd_flags(fl)?;
-    let fd2 = crate::fs::io::get_unused_fd_flags(fl)?;
+    let fd1 = crate::task::fdtable::get_unused_fd_flags(fl)?;
+    let fd2 = crate::task::fdtable::get_unused_fd_flags(fl)?;
     sv.write(&[fd1.fd().raw(), fd2.fd().raw()])?;
     fd1.install(fa);
     fd2.install(fb);
@@ -159,7 +162,7 @@ pub fn accept4_file(
     let (nb_new, cloexec) = type_flags(flags)?;
     let s = sock_from_file(file)?;
     let nb = file_nb(file, 0) & MSG_DONTWAIT != 0;
-    let newfd = crate::fs::io::get_unused_fd_flags(fd_flags(cloexec))?;
+    let newfd = crate::task::fdtable::get_unused_fd_flags(fd_flags(cloexec))?;
     let newsock = NewSock::alloc(nb_new)?;
     let child = s.accept(nb)?;
     let newfile = newsock.graft(child.clone());
@@ -257,8 +260,8 @@ pub fn sys_getsockopt(
     if len < 0 {
         return Err(KernelError::InvalidArgument);
     }
-    if level == SOL_SOCKET && opt == crate::net::socket::SO_GET_FILTER {
-        let n = crate::net::socket::sock_get_filter(&*s, val, len as usize)?;
+    if level == SOL_SOCKET && opt == SO_GET_FILTER {
+        let n = sock_get_filter(&*s, val, len as usize)?;
         lenp.write(&(n as u32))?;
         return Ok(());
     }
@@ -266,7 +269,7 @@ pub fn sys_getsockopt(
         ptr: val.addr(),
         len: len as usize,
     };
-    let res = match s.getsockopt_in(level, opt, v) {
+    let res = match s.getsockopt(level, opt, v) {
         Some(r) => r,
         None if level == SOL_SOCKET => sock_getsockopt(&*s, opt),
         None => Err(KernelError::NoProtocolOption),
@@ -566,7 +569,7 @@ fn do_recvmmsg(
 
 /// An error after a message came: the next call or SO_ERROR reports it
 /// (Linux do_recvmmsg), but for a signal's, which is delivered now
-fn mmsg_err(sk: &crate::net::sock::Sock, e: KernelError) {
+fn mmsg_err(sk: &crate::net::core::sock::Sock, e: KernelError) {
     if !matches!(
         e,
         KernelError::WouldBlock | KernelError::RestartSys | KernelError::Interrupted

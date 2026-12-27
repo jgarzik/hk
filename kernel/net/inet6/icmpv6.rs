@@ -7,20 +7,21 @@
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicI64, AtomicU64, Ordering::Relaxed};
+use core::sync::atomic::Ordering::Relaxed;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::csum::{csum, csum_view, finish};
-use crate::net::device::NetDevice;
+use crate::net::core::csum::{csum, csum_view, finish};
+use crate::net::core::device::NetDevice;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::sock::Sock;
 use crate::net::inet::raw;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
 };
-use crate::net::inet6::route::{Flowi6, ip6_route_output, ip6_update_pmtu};
+use crate::net::inet6::route::{Flowi6, Rt6Info, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::sock::Sock;
+use crate::net::uapi::IpAddr;
 use crate::util::error::KernelError;
 
 /// Size of an ICMPv6 header (`type`, `code`, `checksum`, 4-byte body word).
@@ -79,38 +80,59 @@ crate::pod!(Icmp6Hdr {
 });
 
 impl Icmp6Hdr {
-    pub fn data_u32(&self) -> u32 {
+    fn data_u32(&self) -> u32 {
         u32::from_be_bytes(self.icmp6_data)
     }
 }
 
-/// Per-namespace ICMPv6 outbound error rate limiter (lockless atomics).
-pub struct Icmpv6Rate {
-    last_ms: AtomicU64,
-    tokens: AtomicI64,
+/// Whether ICMPv6 type `ty` is exempt from rate limiting (Linux
+/// `icmpv6_mask_allow` with default ratemask `0-1,3-127`: informational
+/// messages and Packet Too Big are never rate-limited so PMTU discovery works).
+fn icmpv6_mask_allow(ty: u8) -> bool {
+    ty > ty::ERRMSG_MAX || ty == ty::PKT_TOOBIG
 }
 
-impl Default for Icmpv6Rate {
-    fn default() -> Self {
-        Self {
-            last_ms: AtomicU64::new(0),
-            tokens: AtomicI64::new(100),
-        }
+/// Global ICMPv6 rate check (Linux `icmpv6_global_allow`): `None` if global
+/// credit denies `ty` (counted on `ICMP_MIB_RATELIMITGLOBAL`, matching Linux
+/// `net/ipv6/icmp.c`), else `Some(apply)` indicating whether `icmpv6_xrlim_allow`
+/// must enforce per-peer limits and consume global credit.
+fn icmpv6_global_allow(net: &NetNamespace, ty: u8, now: u64) -> Option<bool> {
+    if icmpv6_mask_allow(ty) {
+        return Some(false);
     }
+    if net.icmp.global_allow(net, now) {
+        return Some(true);
+    }
+    net.mib.icmp.inc(ICMP_MIB_RATELIMITGLOBAL);
+    None
 }
 
-impl Icmpv6Rate {
-    fn allow(&self) -> bool {
-        let now = crate::time::monotonic_ms();
-        let prev = self.last_ms.swap(now, Relaxed);
-        let refill = now.saturating_sub(prev) as i64; // 1000/s burst 100
-        let cur = (self.tokens.load(Relaxed) + refill).min(100);
-        if cur <= 0 {
-            return false;
-        }
-        self.tokens.store(cur - 1, Relaxed);
-        true
+/// Per-destination ICMPv6 rate check (Linux `icmpv6_xrlim_allow`): uses
+/// `net.ipv6.icmp.ratelimit` and the shared `net.peers` table (loopback and
+/// `timeout == 0` are unlimited), then spends global credit.
+fn icmpv6_xrlim_allow(
+    net: &NetNamespace,
+    rt: &Rt6Info,
+    daddr: Ipv6Addr,
+    now: u64,
+    apply: bool,
+) -> bool {
+    if !apply {
+        return true;
     }
+    let timeout = net.sysctl.icmp6_ratelimit.load(Relaxed).max(0) as u64;
+    if timeout != 0
+        && !rt.dev.is_loopback()
+        && net
+            .peers
+            .get(IpAddr::V6(daddr))
+            .is_some_and(|p| !p.xrlim_allow(now, timeout))
+    {
+        net.mib.icmp6.inc(ICMP6_MIB_RATELIMITHOST);
+        return false;
+    }
+    net.icmp.consume();
+    true
 }
 
 /// An ICMPv6 error as the protocols' error handlers get it (Linux
@@ -311,7 +333,18 @@ fn send_echo_reply(
         h[2..4].copy_from_slice(&ck.to_be_bytes());
     }
     net.mib.icmp6_out_count(ty::ECHO_REPLY);
-    let _ = ipv6::ip6_output(net, &rt, reply, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+    let _ = ipv6::ip6_output(
+        net,
+        &rt,
+        reply,
+        ipv6::Ip6Tx {
+            nexthdr: NEXTHDR_ICMP,
+            hop_limit: rt.hoplimit,
+            tclass: 0,
+            flow_label: 0,
+            mc_loop: false,
+        },
+    );
 }
 
 /// Hand an ICMPv6 error to the protocol of the packet it quotes
@@ -319,7 +352,7 @@ fn send_echo_reply(
 fn handle_error(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
-    outer: &crate::net::skb::Ip6Meta,
+    outer: &crate::net::core::skb::Ip6Meta,
     hdr: Icmp6Hdr,
     quote: &[u8],
 ) {
@@ -370,7 +403,7 @@ fn quoted(quote: &[u8]) -> Option<(&Ipv6Hdr, usize, u8)> {
     let ih = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(quote.get(..IPV6_HLEN)?)?;
     let (l4_off, proto) = ipv6::skip_exthdr(quote, IPV6_HLEN, ih.nexthdr)?;
     quote.get(l4_off..)?.first_chunk::<8>()?;
-    (i32::from(proto) != raw::IPPROTO_RAW).then_some((ih, l4_off, proto))
+    (proto != crate::net::uapi::IPPROTO_RAW).then_some((ih, l4_off, proto))
 }
 
 /// An ICMPv6 error about an ICMPv6 message of ours (Linux icmpv6_err):
@@ -383,28 +416,28 @@ fn icmpv6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
     crate::net::inet::ping::ping6_err(net, e);
 }
 
-/// Arguments for [`icmpv6_send`].
-pub struct Icmp6Send<'a> {
-    pub orig_saddr: Ipv6Addr,
-    pub orig_daddr: Ipv6Addr,
-    pub orig_nexthdr: u8,
-    pub orig_pkt: &'a [u8],
-    pub err_type: u8,
-    pub err_code: u8,
-    pub info: u32,
-}
-
-/// Send an ICMPv6 error message in response to `req.orig_pkt` (starting at
-/// the offending IPv6 header), adhering to RFC 4443 section 2.4 rate-limiting
-/// and anti-amplification rules.
-pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<'_>) {
-    let orig_saddr = req.orig_saddr;
-    let orig_daddr = req.orig_daddr;
-    let orig_nexthdr = req.orig_nexthdr;
-    let orig_pkt = req.orig_pkt;
-    let err_type = req.err_type;
-    let err_code = req.err_code;
-    let info = req.info;
+/// Send an ICMPv6 error message in response to `skb` (Linux `icmp6_send`),
+/// adhering to RFC 4443 section 2.4 rate-limiting and anti-amplification rules.
+/// Reads the offending packet starting at its IPv6 network header directly
+/// from `skb` without intermediate heap copies.
+pub fn icmpv6_send(
+    net: &NetNamespace,
+    in_dev: &Arc<NetDevice>,
+    skb: &SkBuff,
+    err_type: u8,
+    err_code: u8,
+    info: u32,
+) {
+    let pkt = skb.network_view().unwrap_or_else(|| skb.view());
+    let Some(hdr_bytes) = pkt.bytes::<IPV6_HLEN>(0) else {
+        return;
+    };
+    let Some(hdr) = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(&hdr_bytes) else {
+        return;
+    };
+    let orig_saddr = hdr.src();
+    let orig_daddr = hdr.dst();
+    let orig_nexthdr = hdr.nexthdr;
     // RFC 4443 2.4(e): never reply to unspecified/multicast source, or to an
     // ICMPv6 error message, or to multicast dst (except Packet Too Big / ParamProb code 2).
     if orig_saddr.is_unspecified() || orig_saddr.is_multicast() {
@@ -417,18 +450,23 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
         return;
     }
     if orig_nexthdr == NEXTHDR_ICMP
-        && orig_pkt.len() > IPV6_HLEN
-        && orig_pkt[IPV6_HLEN] <= ty::ERRMSG_MAX
+        && let Some([inner_type]) = pkt.bytes::<1>(IPV6_HLEN)
+        && inner_type <= ty::ERRMSG_MAX
     {
         return;
     }
-    if !net.icmp6.allow() {
-        net.mib.icmp6.inc(ICMP6_MIB_RATELIMITHOST);
-        return;
-    }
+    let now = crate::time::monotonic_ms();
+    let apply = if in_dev.is_loopback() {
+        false
+    } else {
+        let Some(apply) = icmpv6_global_allow(net, err_type, now) else {
+            return;
+        };
+        apply
+    };
 
     let max_quote = (IPV6_MIN_MTU as usize).saturating_sub(IPV6_HLEN + ICMPV6_HLEN);
-    let quote_len = orig_pkt.len().min(max_quote);
+    let quote_len = pkt.len().min(max_quote);
     let total = ICMPV6_HLEN + quote_len;
 
     let oif = if orig_saddr.needs_scope_id() {
@@ -457,10 +495,13 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
     if rt.saddr.is_unspecified() {
         return;
     }
-    let Some(mut skb) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
+    if !icmpv6_xrlim_allow(net, &rt, orig_saddr, now, apply) {
+        return;
+    }
+    let Some(mut out) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
         return;
     };
-    let Some(buf) = skb.put(total) else {
+    let Some(buf) = out.put(total) else {
         return;
     };
     buf[0] = err_type;
@@ -468,14 +509,37 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
     buf[2] = 0;
     buf[3] = 0;
     buf[4..8].copy_from_slice(&info.to_be_bytes());
-    buf[8..].copy_from_slice(&orig_pkt[..quote_len]);
+    if !pkt.copy_bits(0, &mut buf[ICMPV6_HLEN..]) {
+        return;
+    }
 
     let init = pseudo_header_checksum(rt.saddr, orig_saddr, NEXTHDR_ICMP, total as u32);
     let ck = finish(init, csum(buf));
     buf[2..4].copy_from_slice(&ck.to_be_bytes());
 
     net.mib.icmp6_out_count(err_type);
-    let _ = ipv6::ip6_output(net, &rt, skb, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+    let _ = ipv6::ip6_output(
+        net,
+        &rt,
+        out,
+        ipv6::Ip6Tx {
+            nexthdr: NEXTHDR_ICMP,
+            hop_limit: rt.hoplimit,
+            tclass: 0,
+            flow_label: 0,
+            mc_loop: false,
+        },
+    );
+}
+
+/// Send an ICMPv6 Destination Unreachable / Port Unreachable error about `skb`
+/// (Linux `icmp6_send(skb, ICMPV6_DEST_UNREACH, ICMPV6_PORT_UNREACH, 0)`).
+pub fn port_unreach6(net: &NetNamespace, skb: &SkBuff) {
+    if let Some(dev) = skb.dev.as_ref()
+        && skb.network_view().is_some()
+    {
+        icmpv6_send(net, dev, skb, ty::DEST_UNREACH, code::PORT_UNREACH, 0);
+    }
 }
 
 #[cfg(test)]
@@ -510,5 +574,51 @@ mod tests {
         // Not an error the table knows
         assert_eq!(err_convert(ty::REDIRECT, 0), (E::ProtocolError, false));
         assert_eq!(err_convert(100, 0), (E::ProtocolError, false));
+    }
+
+    #[test]
+    fn rate_limit_shared_global_and_per_peer() {
+        crate::net::core::netns::net_ns_init();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let dev =
+            crate::net::vdev::new_dummy(alloc::string::String::from("dum0"), [0x02, 0, 0, 0, 0, 1])
+                .unwrap();
+        let peer = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 9]);
+        let rt = Rt6Info {
+            dev,
+            gateway: None,
+            saddr: Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+            daddr: peer,
+            rtype: crate::net::uapi::RouteType::Unicast,
+            table: 254,
+            mtu: IPV6_MIN_MTU,
+            hoplimit: 64,
+        };
+
+        // Packet Too Big and informational messages bypass rate limiting.
+        assert!(icmpv6_mask_allow(ty::PKT_TOOBIG));
+        assert!(icmpv6_mask_allow(ty::ECHO_REPLY));
+        assert!(!icmpv6_mask_allow(ty::DEST_UNREACH));
+        assert_eq!(
+            icmpv6_global_allow(&net, ty::PKT_TOOBIG, 100_000),
+            Some(false)
+        );
+
+        // Per-peer burst (6) then host rate-limit counted on ICMP6_MIB_RATELIMITHOST.
+        let allowed = (0..10)
+            .filter(|_| icmpv6_xrlim_allow(&net, &rt, peer, 100_000, true))
+            .count();
+        assert_eq!(allowed, 6);
+        assert_eq!(net.mib.icmp6.fold(ICMP6_MIB_RATELIMITHOST), 4);
+
+        // Setting net.ipv6.icmp.ratelimit = 0 disables per-peer limiting.
+        net.sysctl.icmp6_ratelimit.store(0, Relaxed);
+        assert!(icmpv6_xrlim_allow(&net, &rt, peer, 100_000, true));
+
+        // Global rate limit = 0 denies errors and counts ICMP_MIB_RATELIMITGLOBAL.
+        net.sysctl.icmp_msgs_per_sec.store(0, Relaxed);
+        net.sysctl.icmp_msgs_burst.store(0, Relaxed);
+        assert_eq!(icmpv6_global_allow(&net, ty::DEST_UNREACH, 100_000), None);
+        assert_eq!(net.mib.icmp.fold(ICMP_MIB_RATELIMITGLOBAL), 1);
     }
 }

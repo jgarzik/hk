@@ -229,7 +229,7 @@ impl<'a> Segs<'a> {
 
 /// DMA memory `len` bytes at `addr` meets the device's alignment mask
 /// (Linux iov_iter_extract_bvecs: `(start | len) & mem_align_mask`)
-pub fn mem_aligned(addr: u64, len: usize, mask: usize) -> bool {
+fn mem_aligned(addr: u64, len: usize, mask: usize) -> bool {
     (addr | len as u64) & mask as u64 == 0
 }
 
@@ -449,7 +449,7 @@ impl<'a> IovDest<'a> {
             Dest::Pages(p) => p.step(data.len(), &mut |phys, off, n, at| {
                 // SAFETY: a piece of pinned frames (`pinned`'s borrow),
                 // within its page
-                unsafe { crate::mm::alloc::page::copy_to_frame_racy(phys, off, &data[at..at + n]) }
+                unsafe { crate::mm::alloc::folio::copy_to_frame_racy(phys, off, &data[at..at + n]) }
             }),
         };
         if n == 0 && !data.is_empty() && !self.is_empty() {
@@ -462,7 +462,7 @@ impl<'a> IovDest<'a> {
     /// folio reads so concurrent userspace writes cannot cause aliasing UB.
     pub fn copy_from_folio(
         &mut self,
-        folio: &crate::mm::alloc::page::Folio,
+        folio: &crate::mm::alloc::folio::Folio,
         off: usize,
         n: usize,
     ) -> Result<usize, KernelError> {
@@ -637,7 +637,7 @@ impl<'a> IovSource<'a> {
     /// disabled and nothing faulted in (Linux
     /// copy_folio_from_iter_atomic): for a copy under a page lock, after
     /// `fault_in`. The bytes copied, maybe short or none.
-    pub fn copy_from_nofault(&mut self, buf: &mut [u8]) -> usize {
+    fn copy_from_nofault(&mut self, buf: &mut [u8]) -> usize {
         match &mut self.0 {
             Source::User(s) => s.step(buf.len(), &mut |a, n, at| {
                 pagefault_disable();
@@ -653,7 +653,7 @@ impl<'a> IovSource<'a> {
     /// would, using volatile folio writes.
     pub fn copy_to_folio_nofault(
         &mut self,
-        folio: &crate::mm::alloc::page::LockedFolio,
+        folio: &crate::mm::alloc::folio::LockedFolio,
         off: usize,
         n: usize,
     ) -> usize {
@@ -692,7 +692,7 @@ impl<'a> IovSource<'a> {
                 // SAFETY: a piece of pinned frames (`pinned`'s borrow),
                 // within its page
                 unsafe {
-                    crate::mm::alloc::page::copy_from_frame_racy(&mut buf[at..at + n], phys, off)
+                    crate::mm::alloc::folio::copy_from_frame_racy(&mut buf[at..at + n], phys, off)
                 }
             }),
         };

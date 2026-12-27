@@ -25,8 +25,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::FRAME_ALLOCATOR;
 use crate::mm::PAGE_SHIFT;
-use crate::mm::alloc::page::{Page, pfn_to_page, phys_to_page};
+use crate::mm::alloc::page::Page;
 use crate::mm::alloc::pgdat::{NR_ZONES, ZoneType};
+use crate::mm::alloc::sparse::{pfn_to_page, phys_to_page};
 use crate::sync::IrqSpinlock;
 
 /// The four reclaimable LRU lists (Linux enum lru_list)
@@ -243,12 +244,6 @@ pub fn lru_add(phys: u64) {
     }
 }
 
-/// Add a page-cache file page to `InactiveFile` (Linux folio_add_lru)
-#[inline]
-pub fn lru_add_file(phys: u64) {
-    lru_add(phys);
-}
-
 /// Record a cache/read access on `phys` (Linux folio_mark_accessed):
 /// - inactive + unreferenced -> set `PG_REFERENCED`
 /// - inactive + referenced -> promote to active list, clear `PG_REFERENCED`
@@ -393,10 +388,10 @@ impl Lruvec {
     }
 }
 
-/// Isolation by zone, on lists of its own: None, or what failed. With no
-/// RAM above 4GB every page is taken whatever the zone.
-pub fn selftest() -> Option<&'static str> {
-    use crate::mm::alloc::page::Folio;
+/// Isolation by zone, on lists of its own. With no RAM above 4GB every page is
+/// taken whatever the zone.
+pub fn selftest() -> crate::selftest::TestResult {
+    use crate::mm::alloc::folio::Folio;
     use crate::mm::alloc::page_alloc::Gfp;
     const L: Lru = Lru::InactiveFile;
     let v = Lruvec::new();
@@ -427,10 +422,10 @@ pub fn selftest() -> Option<&'static str> {
         FRAME_ALLOCATOR.decref(p);
     }
     match (pages.len() == 8 && counted, low, all) {
-        (false, ..) => Some("lru_zone_count"),
-        (_, false, _) => Some("lru_isolate_dma32"),
-        (_, _, false) => Some("lru_isolate_all"),
-        _ => None,
+        (false, ..) => Err(("lru_zone_count", pages.len() as u64)),
+        (_, false, _) => Err(("lru_isolate_dma32", 0)),
+        (_, _, false) => Err(("lru_isolate_all", 0)),
+        _ => Ok(()),
     }
 }
 

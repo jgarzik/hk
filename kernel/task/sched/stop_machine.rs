@@ -26,7 +26,7 @@ enum StopFn {
     /// Asynchronous no-wait callback invoked with the target CPU ID.
     Nowait(fn(u32)),
     /// Synchronous callback backed by `smp::call_ref::<T>`.
-    Ref { func: fn(usize), arg: usize },
+    Ref { func: fn(*const ()), arg: *const () },
 }
 
 /// One queued call (Linux cpu_stop_work)
@@ -65,7 +65,7 @@ crate::percpu! {
 /// Run `func(arg)` on `cpu` from its stopper and wait for it (Linux
 /// stop_one_cpu); thread context, may sleep. False if `cpu` has no
 /// stopper (yet).
-fn stop_one_cpu_raw(cpu: u32, func: fn(usize), arg: usize) -> bool {
+fn stop_one_cpu_raw(cpu: u32, func: fn(*const ()), arg: *const ()) -> bool {
     let Some(st) = STOPPERS.try_get(cpu) else {
         return false;
     };
@@ -96,7 +96,11 @@ fn stop_one_cpu_raw(cpu: u32, func: fn(usize), arg: usize) -> bool {
 /// `stop_one_cpu`): the call waits, so `arg` outlives it.
 pub fn stop_one_cpu_ref<T: Sync>(cpu: u32, func: fn(&T), arg: &T) -> bool {
     let call = (func, arg);
-    stop_one_cpu_raw(cpu, crate::smp::call_ref::<T>, (&raw const call).addr())
+    stop_one_cpu_raw(
+        cpu,
+        crate::smp::call_ref::<T>,
+        (&raw const call).cast::<()>(),
+    )
 }
 
 /// Queue `func(cpu)` on `cpu`'s stopper without waiting (Linux
@@ -154,7 +158,7 @@ pub fn start() {
         match crate::task::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            crate::task::KthreadClass::Stop,
+            super::KthreadClass::Stop,
             move || {
                 stopper_thread(cpu);
             },

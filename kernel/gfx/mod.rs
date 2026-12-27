@@ -30,7 +30,6 @@
 extern crate alloc;
 
 pub mod core;
-pub mod dumb;
 pub mod earlyfb;
 pub mod fb;
 pub mod fbcon;
@@ -38,7 +37,9 @@ pub mod font;
 pub mod ioctl;
 pub mod mode;
 
-pub use self::core::{DrmConfig, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
+pub use self::core::{DrmConfig, DrmCore, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
+
+use self::fb::{FramebufferInfo, get_boot_framebuffer};
 
 use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
@@ -53,138 +54,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// DRM major device number (Linux convention)
-pub const GFX_MAJOR: u16 = 226;
-
-/// DRM driver error types
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GfxError {
-    /// Invalid argument
-    InvalidArg,
-    /// Resource not found
-    NotFound,
-    /// Out of memory
-    NoMemory,
-    /// Operation not supported
-    NotSupported,
-    /// Device busy
-    Busy,
-    /// Permission denied
-    PermissionDenied,
-    /// Invalid ioctl
-    InvalidIoctl,
-    /// No such connector/crtc/encoder/framebuffer
-    NoSuchObject,
-    /// Bad user pointer (EFAULT)
-    Fault,
-}
-
-/// The errno of each (Linux drm_ioctl and the mode-object lookups)
-impl From<GfxError> for KernelError {
-    fn from(e: GfxError) -> Self {
-        match e {
-            GfxError::InvalidArg => KernelError::InvalidArgument,
-            GfxError::NotFound | GfxError::NoSuchObject => KernelError::NotFound,
-            GfxError::NoMemory => KernelError::OutOfMemory,
-            GfxError::NotSupported => KernelError::OperationNotSupported,
-            GfxError::Busy => KernelError::Busy,
-            GfxError::PermissionDenied => KernelError::PermissionDenied,
-            GfxError::InvalidIoctl => KernelError::NotTty,
-            GfxError::Fault => KernelError::BadAddress,
-        }
-    }
-}
-
-/// DRM driver trait
-///
-/// Drivers implement this trait to provide hardware-specific functionality.
-/// The core DRM subsystem handles ioctl dispatch and object management.
-pub trait GfxDriver: Send + Sync {
-    /// Driver name (e.g., "simpledrm", "virtio_gpu")
-    fn name(&self) -> &str;
-
-    /// Driver description
-    fn desc(&self) -> &str;
-
-    /// Driver version (major, minor, patchlevel)
-    fn version(&self) -> (u32, u32, u32);
-
-    /// Driver date string (e.g., "20231201")
-    fn date(&self) -> &str;
-
-    /// Get driver capabilities
-    fn get_cap(&self, cap: u64) -> Result<u64, GfxError>;
-
-    /// Get mode resources (connectors, crtcs, encoders, and framebuffers
-    /// visible to `file_id`): a snapshot, as driver state may change under lock.
-    fn get_resources(&self, file_id: u64) -> mode::GfxModeResources;
-
-    /// Get connector info by ID (a snapshot)
-    fn get_connector(&self, id: u32) -> Result<mode::GfxConnector, GfxError>;
-
-    /// Get encoder info by ID (a snapshot)
-    fn get_encoder(&self, id: u32) -> Result<mode::GfxEncoder, GfxError>;
-
-    /// Get CRTC info by ID (a snapshot)
-    fn get_crtc(&self, id: u32) -> Result<mode::GfxCrtc, GfxError>;
-
-    /// Set CRTC mode and framebuffer, the framebuffer one of `file_id`'s
-    /// (Linux drm_mode_setcrtc -> drm_mode_set_config_internal)
-    fn set_crtc(&self, file_id: u64, set: &mode::GfxModeSet<'_>) -> Result<(), GfxError>;
-
-    /// Add a framebuffer owned by `file_id` over the dumb buffer
-    /// `cmd.handle` (Linux drm_mode_addfb); `cmd.fb_id` is not read: the
-    /// new id is returned
-    fn add_fb(&self, file_id: u64, cmd: &ioctl::GfxModeFbCmd) -> Result<u32, GfxError>;
-
-    /// Remove a framebuffer owned by `file_id`
-    fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError>;
-
-    /// Create a dumb buffer owned by `file_id`
-    fn create_dumb(
-        &self,
-        file_id: u64,
-        width: u32,
-        height: u32,
-        bpp: u32,
-    ) -> Result<dumb::DumbBuffer, GfxError>;
-
-    /// Map a dumb buffer owned by `file_id` (returns offset for mmap)
-    fn map_dumb(&self, file_id: u64, handle: u32) -> Result<u64, GfxError>;
-
-    /// Destroy a dumb buffer owned by `file_id`
-    fn destroy_dumb(&self, file_id: u64, handle: u32) -> Result<(), GfxError>;
-
-    /// True if framebuffer `fb_id` exists and is accessible to `file_id`.
-    fn has_fb(&self, _file_id: u64, _fb_id: u32) -> bool {
-        true
-    }
-
-    /// Flush dirty framebuffer regions (`DRM_IOCTL_MODE_DIRTYFB`; empty `clips` = full FB).
-    fn dirty_fb(
-        &self,
-        _file_id: u64,
-        _fb_id: u32,
-        _clips: &[(u32, u32, u32, u32)],
-    ) -> Result<(), GfxError> {
-        Ok(())
-    }
-
-    /// Validate an `mmap` request on `/dev/dri/cardN` by `file_id` and return
-    /// its [`MmapSpec`](crate::fs::MmapSpec).
-    fn mmap(
-        &self,
-        _file_id: u64,
-        _req: &crate::fs::MmapReq,
-    ) -> Result<crate::fs::MmapSpec, KernelError> {
-        Ok(crate::fs::MmapSpec::page_cache())
-    }
-
-    /// Release all per-open resources (FBs, dumb buffers) owned by `file_id` on close.
-    fn file_close(&self, _file_id: u64) {}
-
-    /// Invoked on last open file close (`drm_lastclose` / fbcon restore hook).
-    fn lastclose(&self) {}
-}
+const GFX_MAJOR: u16 = 226;
 
 /// Monotonic per-open DRM file identifier (`0` is reserved for kernel/boot objects).
 static NEXT_DRM_FILE_ID: AtomicU64 = AtomicU64::new(1);
@@ -196,7 +66,7 @@ static NEXT_DRM_FILE_ID: AtomicU64 = AtomicU64::new(1);
 /// that was opened, even if that card unregisters and a new card reuses its minor.
 struct GfxOpenFile {
     file_id: u64,
-    driver: Arc<dyn GfxDriver>,
+    driver: Arc<DrmCore>,
     open_count: Arc<AtomicUsize>,
     armed: AtomicBool,
 }
@@ -214,10 +84,10 @@ impl Drop for GfxOpenFile {
 
 /// DRM character device wrapper
 ///
-/// Implements CharDevice for a DRM driver, providing ioctl dispatch.
-pub struct GfxCharDevice {
-    /// The underlying DRM driver
-    driver: Arc<dyn GfxDriver>,
+/// Implements CharDevice for a [`DrmCore`] instance, providing ioctl dispatch.
+struct GfxCharDevice {
+    /// The underlying DRM core device
+    driver: Arc<DrmCore>,
     /// Device minor number
     minor: u32,
     /// Active open file count shared with [`GfxOpenFile`] so `lastclose()` fires
@@ -229,8 +99,8 @@ pub struct GfxCharDevice {
 
 impl GfxCharDevice {
     /// Create a new DRM character device
-    pub fn new(driver: Arc<dyn GfxDriver>, minor: u32) -> Result<Self, GfxError> {
-        let open_count = try_arc(AtomicUsize::new(0)).map_err(|_| GfxError::NoMemory)?;
+    fn new(driver: Arc<DrmCore>, minor: u32) -> Result<Self, KernelError> {
+        let open_count = try_arc(AtomicUsize::new(0))?;
         Ok(Self {
             driver,
             minor,
@@ -240,7 +110,7 @@ impl GfxCharDevice {
     }
 
     /// Resolve the `(driver, file_id)` bound to `file` during `open()`.
-    fn bound_file(file: &File) -> Option<(&dyn GfxDriver, u64)> {
+    fn bound_file(file: &File) -> Option<(&DrmCore, u64)> {
         file.private_ref::<GfxOpenFile>()
             .map(|h| (h.driver.as_ref(), h.file_id))
     }
@@ -300,7 +170,7 @@ impl CharDevice for GfxCharDevice {
 
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         let (drv, fid) = Self::bound_file(file).ok_or(KernelError::NoDeviceOrAddress)?;
-        ioctl::dispatch_ioctl(drv, fid, cmd.raw(), arg).map_err(|e| e.into())
+        ioctl::dispatch_ioctl(drv, fid, cmd.raw(), arg)
     }
 
     /// Readable only with a DRM event queued (Linux drm_poll); no
@@ -336,33 +206,35 @@ fn drm_class() -> &'static Arc<Class> {
 /// Global DRM device registry (thread-only sleeping lock)
 static GFX_DEVICES: RwSem<Vec<Arc<GfxCharDevice>>> = RwSem::new(Vec::new());
 
-/// Register a DRM driver
+/// Register a DRM device
 ///
 /// Allocates the lowest unused DRM minor, creates character device
 /// `/dev/dri/cardN` (`226:N`), and returns the minor number.
-pub fn register_gfx_device(driver: Arc<dyn GfxDriver>) -> Result<u32, GfxError> {
+pub fn register_gfx_device(driver: Arc<DrmCore>) -> Result<u32, KernelError> {
     let mut devs = GFX_DEVICES.write();
     let minor = (0u32..u32::from(u16::MAX))
         .find(|&m| !devs.iter().any(|d| d.minor == m))
-        .ok_or(GfxError::NoMemory)?;
+        .ok_or(KernelError::OutOfMemory)?;
 
-    let chardev = try_arc(GfxCharDevice::new(driver, minor)?).map_err(|_| GfxError::NoMemory)?;
+    let chardev = try_arc(GfxCharDevice::new(driver, minor)?)?;
     let dev_id = DevId::new(GFX_MAJOR, minor);
 
-    devs.try_reserve(1).map_err(|_| GfxError::NoMemory)?;
+    devs.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
     // Register with character device subsystem
-    crate::fs::chardev::register_chardev(dev_id, chardev.clone())
-        .map_err(|_| GfxError::NoMemory)?;
+    crate::fs::chardev::register_chardev(dev_id, chardev.clone())?;
 
     // Create `/sys/class/drm/cardN` and devtmpfs `/dev/dri/cardN` node.
     let card_name = format!("card{}", minor);
-    let Ok(sys_dev) = device_create(DeviceInfo {
+    let sys_dev = match device_create(DeviceInfo {
         class: Some(drm_class().clone()),
         devt: Some(dev_id),
         ..DeviceInfo::named(&card_name)
-    }) else {
-        crate::fs::chardev::unregister_chardev(dev_id);
-        return Err(GfxError::NoMemory);
+    }) {
+        Ok(d) => d,
+        Err(e) => {
+            crate::fs::chardev::unregister_chardev(dev_id);
+            return Err(e);
+        }
     };
     *chardev.sysfs_dev.lock() = Some(sys_dev);
 
@@ -440,131 +312,4 @@ pub fn init() {
         register_simple_framebuffer_device(fb);
     }
     crate::printkln!("gfx: subsystem initialized");
-}
-
-// Framebuffer Types
-
-/// Pixel format enumeration
-///
-/// Describes the byte order and bit layout of pixels in the framebuffer.
-/// These match common firmware framebuffer formats from UEFI GOP and
-/// device tree simple-framebuffer nodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PixelFormat {
-    /// 32-bit XRGB: 0x00RRGGBB (X ignored, then R, G, B)
-    /// Most common format from UEFI GOP
-    Xrgb8888,
-    /// 32-bit XBGR: 0x00BBGGRR (X ignored, then B, G, R)
-    Xbgr8888,
-    /// 24-bit RGB888 (3 bytes per pixel in memory: B, G, R; common VBE mode)
-    Rgb888,
-    /// 16-bit RGB565: RRRRRGGGGGGBBBBB
-    Rgb565,
-}
-
-impl PixelFormat {
-    /// Get bytes per pixel for this format
-    pub const fn bytes_per_pixel(&self) -> u32 {
-        match self {
-            PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => 4,
-            PixelFormat::Rgb888 => 3,
-            PixelFormat::Rgb565 => 2,
-        }
-    }
-}
-
-/// Framebuffer information descriptor
-///
-/// Platform-agnostic representation of a firmware-provided framebuffer.
-/// Can be populated from:
-/// - Multiboot2 framebuffer tag (x86-64)
-/// - Device tree simple-framebuffer node (aarch64)
-#[derive(Debug, Clone, Copy)]
-pub struct FramebufferInfo {
-    /// Physical base address of framebuffer memory
-    pub phys_addr: u64,
-    /// Total size in bytes
-    pub size: u64,
-    /// Width in pixels
-    pub width: u32,
-    /// Height in pixels
-    pub height: u32,
-    /// Pitch (bytes per scanline)
-    /// NOTE: Never assume pitch == width * bytes_per_pixel
-    pub pitch: u32,
-    /// Pixel format
-    pub format: PixelFormat,
-}
-
-impl FramebufferInfo {
-    /// Create a new framebuffer info descriptor
-    pub const fn new(
-        phys_addr: u64,
-        size: u64,
-        width: u32,
-        height: u32,
-        pitch: u32,
-        format: PixelFormat,
-    ) -> Self {
-        Self {
-            phys_addr,
-            size,
-            width,
-            height,
-            pitch,
-            format,
-        }
-    }
-}
-
-/// Global boot framebuffer info
-///
-/// Set during early boot when parsing multiboot2 (x86-64) or device tree (aarch64).
-/// Used by SimpleDRM and graphics console initialization.
-pub static BOOT_FRAMEBUFFER: spin::Once<FramebufferInfo> = spin::Once::new();
-
-/// Check if a boot framebuffer is available
-#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
-pub fn has_boot_framebuffer() -> bool {
-    BOOT_FRAMEBUFFER.get().is_some()
-}
-
-/// Get the boot framebuffer info if available
-pub fn get_boot_framebuffer() -> Option<&'static FramebufferInfo> {
-    BOOT_FRAMEBUFFER.get()
-}
-
-/// RGB color representation
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Color {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-impl Color {
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
-    }
-
-    /// Standard VGA colors
-    pub const BLACK: Color = Color::new(0, 0, 0);
-    pub const WHITE: Color = Color::new(255, 255, 255);
-
-    /// Convert to pixel value for given format
-    pub const fn to_pixel(self, format: PixelFormat) -> u32 {
-        match format {
-            PixelFormat::Xrgb8888 | PixelFormat::Rgb888 => {
-                ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
-            }
-            PixelFormat::Xbgr8888 => {
-                ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
-            }
-            PixelFormat::Rgb565 => {
-                (((self.r as u32) >> 3) << 11)
-                    | (((self.g as u32) >> 2) << 5)
-                    | ((self.b as u32) >> 3)
-            }
-        }
-    }
 }

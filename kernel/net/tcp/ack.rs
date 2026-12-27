@@ -19,13 +19,13 @@ use super::cb::{Out, Seq, TcpCb, TcpState, flags};
 use crate::net::mib::LINUX_MIB_TCPACKCOMPRESSED;
 
 /// Linux TCP_ATO_MIN / TCP_DELACK_MIN / TCP_DELACK_MAX (ms)
-pub const ATO_MIN: u64 = 40;
+const ATO_MIN: u64 = 40;
 pub const DELACK_MAX: u64 = 200;
 /// A delayed ACK goes before the peer's smallest RTO (Linux
 /// tcp_delack_max: tcp_rto_min less a tick)
 const DELACK_CAP: u64 = super::cb::RTO_MIN - 1;
 /// Linux TCP_MAX_QUICKACKS
-pub const MAX_QUICKACKS: u32 = 16;
+const MAX_QUICKACKS: u32 = 16;
 /// Smallest rcv_mss estimate (Linux TCP_MIN_MSS)
 const MIN_MSS: u32 = 88;
 /// Linux TCP_MSS_DEFAULT
@@ -48,7 +48,7 @@ pub(super) struct SegLen {
 
 impl SegLen {
     /// `skb`'s, its header pulled
-    pub fn of(skb: &crate::net::skb::SkBuff) -> Self {
+    pub fn of(skb: &crate::net::core::skb::SkBuff) -> Self {
         let len = skb.len() as u32;
         Self {
             len,

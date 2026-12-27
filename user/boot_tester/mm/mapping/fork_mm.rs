@@ -101,7 +101,7 @@ use hk_syscall::{
 };
 
 const MADV_HUGEPAGE: i32 = 14;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const HUGE: u64 = 2 << 20;
 const BEFORE: u64 = 0x1111_0000_0000_0001;
 const CHILD: u64 = 0x2222_0000_0000_0002;

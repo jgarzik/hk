@@ -22,8 +22,7 @@
 //! - [`DmaSyncOps`] - Cache maintenance for streaming DMA
 //! - [`PlatformOps`] - Platform hardware discovery (ACPI, device tree)
 //! - [`SmpOps`] - Multi-processor initialization
-//! - [`LocalTimerOps`] - Per-CPU timer operations
-//! - [`TimekeeperOps`] - Clock source and RTC operations
+//! - [`TimekeeperOps`] - Local timer, clock source, and RTC operations
 //! - [`PowerOps`] - Power management (shutdown, reboot)
 
 extern crate alloc;
@@ -31,7 +30,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use bitflags::bitflags;
 
-pub mod frame;
+mod frame;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;
@@ -135,30 +134,6 @@ pub unsafe fn local_xadd_u64(p: *mut u64, v: u64) -> u64 {
     unsafe { <CurrentArch as PerCpuOps>::local_xadd_u64(p, v) }
 }
 
-/// The current task's user TLS register (FS base / TPIDR_EL0).
-#[inline]
-pub fn read_user_tls() -> u64 {
-    <CurrentArch as PerCpuOps>::read_user_tls()
-}
-
-/// Whether `addr` is a legal user TLS register value.
-#[inline]
-pub fn user_tls_ok(addr: u64) -> bool {
-    <CurrentArch as PerCpuOps>::user_tls_ok(addr)
-}
-
-/// The current task's user GS base (x86-64 `MSR_KERNEL_GS_BASE`; 0 on arm64).
-#[inline]
-pub fn read_user_gsbase() -> u64 {
-    <CurrentArch as PerCpuOps>::read_user_gsbase()
-}
-
-/// Set the current task's user GS base (no-op on arm64).
-#[inline]
-pub fn write_user_gsbase(addr: u64) {
-    <CurrentArch as PerCpuOps>::write_user_gsbase(addr);
-}
-
 // Ptrace architecture-specific support
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::ptrace;
@@ -205,7 +180,7 @@ pub use aarch64::uapi;
 // Program this CPU's next timer interrupt, ns from now (the one-shot
 // clock event device: LAPIC timer count / CNTP_CVAL)
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::lapic::set_next_event as clockevent_next;
+pub use x86_64::apic::lapic::set_next_event as clockevent_next;
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::timer::set_next_event as clockevent_next;
@@ -453,7 +428,7 @@ pub mod tlb {
 
 // IPIs behind smp
 #[cfg(target_arch = "x86_64")]
-pub use x86_64::ipi;
+pub use x86_64::apic::ipi;
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::ipi;
@@ -486,13 +461,15 @@ const _: () = {
     let _: unsafe fn(*mut u16, u16) -> u16 = qspin::xchg_u16;
     let _: fn(u32) = ipi::send_call_function;
     let _: fn(u32) = ipi::send_reschedule;
+    let _: fn() = ipi::send_irq_work_self;
     let _: fn() -> ! = power::shutdown;
     let _: fn() -> ! = power::reboot;
     let _: u32 = EXIT_WORK;
     let _: fn() -> ThreadStruct = ThreadStruct::new;
     let _: fn() = flush_thread;
     let _: unsafe fn(&crate::task::Task) = thread_switch;
-    let _: unsafe fn(&crate::task::Task) = dup_thread;
+    let _: unsafe fn(&crate::task::Task, Option<u64>) -> crate::util::error::KernelResult<()> =
+        dup_thread;
     let _: fn(u32) = exit_to_user_mode_work;
 };
 
@@ -624,7 +601,7 @@ pub trait UserPteOps: Sized {
     unsafe fn free_table_frame(phys: u64) {
         // SAFETY: the frame `alloc_table_frame` gave out as a raw
         // address, the caller's alone again (its contract)
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(phys) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(phys) });
     }
 
     /// Free any page tables deposited for 2MB splits on the PMD table `phys`.
@@ -892,7 +869,7 @@ impl PerCpuCommon {
 
     /// Whether this CPU has completed bring-up.
     #[inline]
-    pub fn is_online(&self) -> bool {
+    fn is_online(&self) -> bool {
         self.is_online.load(core::sync::atomic::Ordering::Acquire)
     }
 
@@ -908,7 +885,7 @@ impl PerCpuCommon {
     /// `p` is null or a task that stays allocated until this CPU's
     /// `curr` is next set: `current()` on that CPU dereferences it.
     #[inline]
-    pub unsafe fn set_curr(&self, p: *const crate::task::Task) {
+    unsafe fn set_curr(&self, p: *const crate::task::Task) {
         self.curr
             .store(p.cast_mut(), core::sync::atomic::Ordering::Relaxed);
     }
@@ -957,28 +934,17 @@ impl PerCpuCommon {
 /// architecture-independent synchronization primitives.
 /// On x86-64, this is accessed via the GS segment. On aarch64, via TPIDR_EL1.
 pub trait PerCpuOps {
-    /// Shared per-CPU state for this CPU, or `None` before per-CPU init.
-    fn try_current_common() -> Option<&'static PerCpuCommon>;
+    /// Shared per-CPU state for this CPU (installed at the start of early
+    /// boot before any lock, printk, or interrupt).
+    fn current_common() -> &'static PerCpuCommon;
 
     /// Shared per-CPU state for logical CPU `cpu`, or `None` if out of range.
     fn common_of(cpu: u32) -> Option<&'static PerCpuCommon>;
 
-    /// Try to get the current CPU ID
-    ///
-    /// Returns None if per-CPU data is not yet initialized (early boot).
-    #[inline]
-    fn try_current_cpu_id() -> Option<u32> {
-        Self::try_current_common().map(PerCpuCommon::id)
-    }
-
-    /// The running task, null for the boot task (before the first
-    /// switch, or before per-CPU data exists)
+    /// The running task, null for the boot task (before the first switch)
     #[inline]
     fn current_task_ptr() -> *const crate::task::Task {
-        match Self::try_current_common() {
-            Some(c) => c.curr(),
-            None => crate::task::current::no_percpu_task(),
-        }
+        Self::current_common().curr()
     }
 
     /// Record the task this CPU switches to (the scheduler, with the
@@ -990,10 +956,8 @@ pub trait PerCpuOps {
     /// dereferences it.
     #[inline]
     unsafe fn set_current_task_ptr(p: *const crate::task::Task) {
-        if let Some(c) = Self::try_current_common() {
-            // SAFETY: the caller's
-            unsafe { c.set_curr(p) };
-        }
+        // SAFETY: the caller's
+        unsafe { Self::current_common().set_curr(p) };
     }
 
     /// The task running on CPU `cpu` (null for its boot task): a racy
@@ -1007,9 +971,7 @@ pub trait PerCpuOps {
     /// Get the interrupt nesting depth
     #[inline]
     fn interrupt_depth() -> u32 {
-        Self::try_current_common()
-            .map(PerCpuCommon::interrupt_depth)
-            .unwrap_or(0)
+        Self::current_common().interrupt_depth()
     }
 
     /// The interrupt this CPU is handling arrived from user mode (Linux
@@ -1017,7 +979,7 @@ pub trait PerCpuOps {
     /// interrupted frame; false outside an interrupt
     #[inline]
     fn irq_from_user() -> bool {
-        Self::try_current_common().is_some_and(PerCpuCommon::irq_from_user)
+        Self::current_common().irq_from_user()
     }
 
     /// Whether logical CPU `cpu` has been brought online
@@ -1034,10 +996,14 @@ pub trait PerCpuOps {
     /// Current preemption count on this CPU.
     #[inline]
     fn preempt_count() -> u32 {
-        Self::try_current_common()
-            .map(PerCpuCommon::preempt_count)
-            .unwrap_or(0)
+        Self::current_common().preempt_count()
     }
+
+    /// Increment this CPU's hardware interrupt nesting depth (`irq::irq_enter`).
+    fn irq_depth_enter();
+
+    /// Decrement this CPU's hardware interrupt nesting depth (`irq::irq_exit`).
+    fn irq_depth_exit();
 
     /// Add `v` to the CPU-local word at `p`.
     ///
@@ -1050,20 +1016,6 @@ pub trait PerCpuOps {
     /// # Safety
     /// As [`Self::local_add_u64`].
     unsafe fn local_xadd_u64(p: *mut u64, v: u64) -> u64;
-
-    /// Read the current task's user TLS register (FS base / TPIDR_EL0).
-    fn read_user_tls() -> u64;
-
-    /// Whether `addr` is a legal value for the user TLS register.
-    fn user_tls_ok(addr: u64) -> bool;
-
-    /// Read the current task's user GS base (0 on architectures without one).
-    fn read_user_gsbase() -> u64 {
-        0
-    }
-
-    /// Write the current task's user GS base (no-op on architectures without one).
-    fn write_user_gsbase(_addr: u64) {}
 }
 
 /// Per-CPU IRQ stacks (`crate::irq_stack`)
@@ -1097,6 +1049,18 @@ pub trait CpuOps {
     /// This is the STI;HLT pattern on x86-64, which ensures no interrupt
     /// window between enabling and halting.
     fn enable_and_halt();
+
+    /// Wait for a cross-CPU boot/synchronization event (aarch64 `wfe`;
+    /// spin hint elsewhere).
+    #[inline]
+    fn wait_event() {
+        core::hint::spin_loop();
+    }
+
+    /// Broadcast a cross-CPU boot/synchronization event after releasing a
+    /// flag (aarch64 `dsb sy; sev`; no-op elsewhere).
+    #[inline]
+    fn send_event() {}
 }
 
 /// Interrupt flag primitives behind `sync::irqflags` (Linux
@@ -1127,18 +1091,18 @@ pub trait EarlyConOps {
     fn early_write(bytes: &[u8]);
 }
 
-/// CPU cache maintenance for streaming DMA behind `hw::dma` (Linux
+/// CPU cache maintenance for streaming DMA behind `mm::dma` (Linux
 /// arch_sync_dma_for_device / arch_sync_dma_for_cpu); `va` is the
 /// buffer's direct-map address. Coherent arches need none (default)
 pub trait DmaSyncOps {
     /// A buffer is mapped for the device (dma_map_single)
-    fn dma_map(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_map(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
     /// A buffer is unmapped (dma_unmap_single)
-    fn dma_unmap(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_unmap(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
     /// The CPU takes a mapped buffer back (dma_sync_single_for_cpu)
-    fn dma_sync_for_cpu(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_sync_for_cpu(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
     /// The device gets a mapped buffer again (dma_sync_single_for_device)
-    fn dma_sync_for_device(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_sync_for_device(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
 }
 
 /// The device interrupt controller behind `crate::irq` (Linux struct
@@ -1197,12 +1161,10 @@ pub trait ContextOps: Sized {
     /// `kstack_with_trapframe`
     fn new_clone_child_context(kstack_with_trapframe: u64) -> Self::TaskContext;
 
-    /// Switch from current task to a new task, saving current context
+    /// Switch from current task to a new task, saving current context.
     ///
-    /// Handles TLS save/restore in Rust before calling assembly, following
-    /// the Linux kernel pattern (tls_thread_switch before cpu_switch_to):
-    /// `next_tls` is the next task's user TLS register, `next_gs` its
-    /// user GS base (x86-64; ignored on arm64).
+    /// Arch-specific thread registers (TLS/FS/GS bases, lazy FP/SIMD) are
+    /// switched by [`thread_switch`] right before this call.
     ///
     /// # Safety
     /// - `old_ctx` must point to valid, writable memory
@@ -1212,23 +1174,15 @@ pub trait ContextOps: Sized {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
-        next_tls: u64,
-        next_gs: u64,
     );
 
-    /// Switch to a task without saving current context
+    /// Switch to a task without saving current context.
     ///
     /// Used for the initial switch to the first task or when exiting.
-    /// Handles TLS load for the new task before calling assembly.
     ///
     /// # Safety
     /// Same requirements as `context_switch`, except no saving occurs.
-    unsafe fn context_switch_first(
-        new_ctx: *const Self::TaskContext,
-        new_kstack: u64,
-        next_tls: u64,
-        next_gs: u64,
-    ) -> !;
+    unsafe fn context_switch_first(new_ctx: *const Self::TaskContext, new_kstack: u64) -> !;
 }
 
 /// User mode transition operations
@@ -1255,7 +1209,7 @@ pub trait UserModeOps {
 /// # Example
 /// ```ignore
 /// fn switch<A: SchedArch>(old: *mut A::TaskContext, new: *const A::TaskContext) {
-///     unsafe { A::context_switch(old, new, 0, 0, 0) };
+///     unsafe { A::context_switch(old, new, 0) };
 /// }
 /// ```
 pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
@@ -1446,35 +1400,14 @@ pub trait KmapOps: IoremapOps {
 /// (Linux MPIDR_HWID_BITMASK: 40 bits)
 pub type HwCpuId = u64;
 
-/// Power management information from ACPI/device tree
-/// Fields are x86-specific (ACPI); ARM uses PSCI instead
-#[derive(Debug, Clone, Copy, Default)]
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "ACPI power state: read on x86-64 only")
-)]
-pub struct PowerInfo {
-    /// The FADT's power management register blocks
-    pub pm: crate::hw::acpi::hw::PmRegs,
-    /// SLP_TYP values for S5 (soft-off), from \_S5 in the DSDT/SSDTs
-    pub s5: crate::hw::acpi::aml::SleepType,
-    /// The FADT reset register, if the firmware offers one
-    pub reset: Option<crate::hw::acpi::hw::ResetReg>,
-}
-
 /// What boot needs to know of the machine, whichever firmware
 /// description it came from: each arch fills it from its own (x86-64
 /// `acpi::AcpiInfo`, arm64 `dtb::DtInfo`)
 #[derive(Debug, Default)]
 pub struct PlatformInfo {
-    /// Physical base of the interrupt controller (x86-64 local APIC,
-    /// arm64 GIC distributor)
-    pub interrupt_controller_base: u64,
     /// Every usable CPU, in the order they come up (Linux
     /// cpu_possible_mask); the boot CPU may be anywhere or missing
     pub cpus: Vec<HwCpuId>,
-    /// Power management info (if available, x86-specific)
-    pub power_info: Option<PowerInfo>,
 }
 
 /// Platform hardware discovery, from ACPI (x86-64) or the device tree
@@ -1484,13 +1417,20 @@ pub trait PlatformOps {
     /// description the arch can do without
     fn platform_info() -> Option<PlatformInfo>;
 
+    /// The calling CPU's hardware id (LAPIC ID on x86-64, MPIDR affinity on arm64)
+    fn current_hw_cpu_id() -> HwCpuId;
+
+    /// Initialize the boot CPU's interrupt controller and per-CPU IRQ/TLB/debug
+    /// state (Linux `init_IRQ`: LAPIC ioremap+init on x86-64; TLB/debug/GIC on arm64).
+    fn irq_init();
+
     /// Set up the NUMA topology from firmware (ACPI SRAT/SLIT, DT
     /// numa-node-id); false if it describes none (one node then)
     fn numa_init() -> bool;
 
     /// The boot framebuffer the firmware set up (multiboot2 tag, DT
     /// simple-framebuffer)
-    fn boot_framebuffer() -> Option<crate::gfx::FramebufferInfo>;
+    fn boot_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo>;
 }
 
 /// Symmetric Multi-Processing operations
@@ -1501,54 +1441,24 @@ pub trait SmpOps {
     /// Initialize and start application processors.
     /// Returns the number of CPUs brought online (including BSP).
     fn smp_init(platform: &PlatformInfo) -> usize;
-
-    /// Enable scheduling on application processors
-    ///
-    /// Called after all APs are initialized to allow them to start
-    /// running scheduled tasks.
-    fn enable_ap_scheduling();
 }
 
-/// Local interrupt controller and timer operations
+/// Local timer, clock source, and RTC operations (Linux `time_init`)
 ///
-/// Abstracts the local interrupt controller (LAPIC on x86, GIC redistributor
-/// on ARM) and its associated per-CPU timer.
-pub trait LocalTimerOps {
-    /// Interrupt vector number for the local timer
-    const TIMER_VECTOR: u8;
-
-    /// Initialize the local interrupt controller, whose registers are
-    /// mapped at `base_virt`
-    ///
-    /// # Safety
-    /// The base_virt address must be a valid mapped address for the
-    /// interrupt controller registers.
-    unsafe fn init_local_interrupt_controller(base_virt: u64);
-
-    /// The calling CPU's hardware id
-    fn current_hw_cpu_id() -> HwCpuId;
-
-    /// Calibrate the local timer and start it on interrupt `vector`, first
-    /// firing `interval_ms` from now. Returns the timer's ticks per
-    /// millisecond.
-    fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32;
-}
-
-/// Clock source and RTC operations
-///
-/// Abstracts timekeeping hardware - high-resolution cycle counters
-/// (TSC on x86, generic timer on ARM) and real-time clocks.
+/// Abstracts per-CPU tick timers (LAPIC timer on x86-64, ARM Generic Timer
+/// on aarch64), high-resolution cycle counters (TSC / CNTPCT_EL0), and RTC.
 pub trait TimekeeperOps {
-    /// Clock source type (TSC info on x86, etc.)
-    type ClockSource;
+    /// Calibrate and start the boot CPU's local timer, first firing
+    /// `interval_ms` from now. Returns the timer's ticks per millisecond.
+    fn timer_init(interval_ms: u32) -> u32;
 
-    /// Initialize and detect the clock source
-    ///
-    /// Returns None if no suitable clock source is available.
-    fn init_clock_source() -> Option<Self::ClockSource>;
+    /// Start a secondary CPU's local timer using the BSP's calibration, first
+    /// firing `interval_ms` from now.
+    fn timer_start_ap(interval_ms: u32);
 
-    /// Get the clock source frequency in Hz
-    fn clock_frequency(source: &Self::ClockSource) -> u64;
+    /// Return the cycle counter's frequency in Hz (Linux `time_init`), or
+    /// `None` if no suitable clock source is available.
+    fn clock_freq() -> Option<u64>;
 
     /// Read the current cycle count
     ///
@@ -1567,10 +1477,6 @@ pub trait TimekeeperOps {
 /// Provides interface for system power state transitions
 /// (shutdown, reboot, sleep).
 pub trait PowerOps {
-    /// Initialize power management from the platform's ACPI or device
-    /// tree description
-    fn power_init(info: &PowerInfo);
-
     /// Take the power management hardware from the firmware (Linux
     /// acpi_enable_subsystem: ACPI mode on x86), once timekeeping runs
     fn power_enable() {}
@@ -1604,19 +1510,6 @@ pub trait MemoryLayoutOps {
     /// (kernel image, boot modules, DTB, initrd, firmware-reserved
     /// ranges)
     fn memblock_init();
-}
-
-/// Exception and interrupt controller initialization
-///
-/// Abstracts late exception/interrupt setup that happens after early_init.
-/// On x86_64 this is typically a no-op since IDT/PIC are set up in early_init.
-/// On aarch64 this installs exception vectors and initializes the GIC.
-pub trait ExceptionOps {
-    /// Initialize exception vectors and interrupt controller
-    ///
-    /// On x86_64: No-op (done in early_init via IDT/PIC)
-    /// On aarch64: Install exception vectors + init GIC
-    fn init_exceptions();
 }
 
 /// Initramfs/boot module discovery operations

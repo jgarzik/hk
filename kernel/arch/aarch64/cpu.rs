@@ -52,7 +52,7 @@ pub fn init() {
     }
 
     // Privileged Access Never (ARMv8.1+), if implemented
-    super::uaccess::pan_init_cpu();
+    super::uaccess::pan_init_cpu(true);
     if super::uaccess::pan_enabled() {
         crate::printkln!("CPU: PAN (Privileged Access Never) enabled");
     }

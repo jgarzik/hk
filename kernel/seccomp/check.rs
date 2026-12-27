@@ -4,8 +4,6 @@
 //! after a ptrace entry stop, like Linux syscall_trace_enter); its
 //! decision comes from `check_syscall`.
 
-use alloc::sync::Arc;
-
 use super::filter::SeccompFilter;
 use super::{
     MAX_ERRNO, SECCOMP_MODE_DISABLED, SECCOMP_MODE_FILTER, SECCOMP_MODE_STRICT,
@@ -43,7 +41,7 @@ pub enum Verdict {
 /// the action switch of __seccomp_filter)
 pub fn check_syscall(
     mode: u8,
-    filter: Option<&Arc<SeccompFilter>>,
+    filter: Option<&SeccompFilter>,
     nr: u64,
     ip: u64,
     args: [u64; 6],
@@ -60,7 +58,9 @@ pub fn check_syscall(
         }
         SECCOMP_MODE_FILTER => {
             let Some(filter) = filter else {
-                return Verdict::Allow;
+                // Fail closed: FILTER mode without a filter is impossible
+                // under the Release/Acquire install ordering.
+                return Verdict::KillProcess;
             };
             if filter.cache_allows(nr) {
                 return Verdict::Allow;
@@ -95,8 +95,8 @@ fn verdict(result: u32) -> Verdict {
 
 /// Seccomp at syscall entry (Linux __secure_computing): None to run the
 /// syscall, Some(return value) to skip it. A kill verdict does not
-/// return. The mode is read lock-free (Linux TIF_SECCOMP), the filter
-/// only when it is on.
+/// return. Both mode and filter pointer are read lock-free (Linux
+/// TIF_SECCOMP + READ_ONCE(current->seccomp.filter)).
 pub fn secure_computing(regs: &crate::arch::UserFrame, nr: u64) -> Option<u64> {
     secure_computing_in(regs, nr, false)
 }
@@ -110,14 +110,19 @@ fn secure_computing_in(regs: &crate::arch::UserFrame, nr: u64, recheck: bool) ->
     if mode == SECCOMP_MODE_DISABLED {
         return None;
     }
-    let filter = if mode == SECCOMP_MODE_FILTER {
-        let rcu = crate::sync::rcu::read_lock();
-        let g = crate::signal::lock_task_sighand(&me, &rcu)?;
-        crate::signal::sig_of(&me, &g).seccomp_filter.clone()
-    } else {
-        None
+    let verdict = {
+        let filter = if mode == SECCOMP_MODE_FILTER {
+            // SAFETY: `me` is the running task at syscall entry (before
+            // `exit_seccomp`); any concurrent sibling TSYNC only installs a
+            // descendant whose `prev` chain retains this filter, and the
+            // borrow ends with `check_syscall` before any action runs.
+            unsafe { me.seccomp_filter.borrow_current() }
+        } else {
+            None
+        };
+        check_syscall(mode, filter, nr, regs.ip(), regs.syscall_args())
     };
-    match check_syscall(mode, filter.as_ref(), nr, regs.ip(), regs.syscall_args()) {
+    match verdict {
         Verdict::Allow => None,
         Verdict::Trace(_) if recheck => None,
         Verdict::Trace(data) => trace(regs, data),
@@ -133,7 +138,7 @@ fn secure_computing_in(regs: &crate::arch::UserFrame, nr: u64, recheck: bool) ->
         Verdict::KillProcess => kill(crate::signal::SIGSYS, false),
         // Linux __secure_computing_strict: do_exit(SIGKILL), the thread
         // alone even if it is the last
-        Verdict::Strict => crate::task::proc::do_exit(i32::from(crate::signal::SIGKILL)),
+        Verdict::Strict => crate::task::exit::do_exit(i32::from(crate::signal::SIGKILL)),
     }
 }
 
@@ -179,9 +184,9 @@ fn force_sigsys(me: &crate::task::Task, regs: &crate::arch::UserFrame, nr: u64, 
 /// reset so the process dies)
 fn kill(sig: crate::signal::Signal, thread: bool) -> ! {
     let me = crate::task::current::current();
-    let others = crate::signal::get_task_signal_struct(&me).is_some_and(|s| s.live() > 1);
+    let others = me.signal().is_some_and(|s| s.live() > 1);
     if thread && others {
-        crate::task::proc::do_exit(sig.into())
+        crate::task::exit::do_exit(sig.into())
     }
     crate::signal::do_group_exit(sig.into())
 }

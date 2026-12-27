@@ -44,15 +44,15 @@ use super::swap_entry::{MAX_SWAPFILES, SwapEntry};
 use crate::block::BlockDevice;
 use crate::block::bdev::bdev_rw_frame;
 use crate::block::bio::BioOp;
-use crate::fs::{Inode, InodeRef, LookupFlags, lookup_path};
+use crate::fs::{Inode, InodeRef, LookupFlags, kern_path};
 use crate::mm::PAGE_SHIFT;
 use crate::mm::PAGE_SIZE;
-use crate::mm::cache::xarray::XArray;
 use crate::sync::IrqSpinlock;
 use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::percpu_ref::PercpuRef;
+use crate::util::xarray::XArray;
 use core::ptr::NonNull;
 
 /// 512-byte sectors per page
@@ -61,13 +61,13 @@ const SECTORS_PER_PAGE: u64 = PAGE_SIZE / 512;
 // Swap flags (for swapon syscall)
 
 /// Prefer this swap device (priority set to 32767)
-pub const SWAP_FLAG_PREFER: i32 = 0x8000;
+const SWAP_FLAG_PREFER: i32 = 0x8000;
 
 /// Extract priority from flags (low 15 bits when SWAP_FLAG_PREFER is set)
-pub const SWAP_FLAG_PRIO_MASK: i32 = 0x7FFF;
+const SWAP_FLAG_PRIO_MASK: i32 = 0x7FFF;
 
 /// Enable discard (TRIM) for SSD swap
-pub const SWAP_FLAG_DISCARD: i32 = 0x10000;
+const SWAP_FLAG_DISCARD: i32 = 0x10000;
 
 /// Discard the whole area at swapon (Linux SWAP_FLAG_DISCARD_ONCE)
 const SWAP_FLAG_DISCARD_ONCE: i32 = 0x20000;
@@ -88,7 +88,7 @@ const SWP_WRITEOK: u32 = 1 << 1;
 // Slot counts (Linux swap_map)
 
 /// A swap-cache page stands for the slot (Linux SWAP_HAS_CACHE)
-pub const SWAP_HAS_CACHE: u16 = 0x8000;
+const SWAP_HAS_CACHE: u16 = 0x8000;
 
 /// Most swap PTEs one slot can count (Linux continues counts on extra
 /// pages past SWAP_MAP_MAX; hk refuses, see `swap_duplicate`)
@@ -191,10 +191,10 @@ pub static SWAP_INFO: SpinRwLock<SwapTable> = SpinRwLock::new(SwapTable {
 
 /// Usable slots of every device taking new ones (Linux
 /// total_swap_pages): changed under `SWAP_INFO` with SWP_WRITEOK
-pub static TOTAL_SWAP_PAGES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_SWAP_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Slots in use (counted or cached)
-pub static TOTAL_SWAP_USED: AtomicU64 = AtomicU64::new(0);
+static TOTAL_SWAP_USED: AtomicU64 = AtomicU64::new(0);
 
 /// A swap type swapon reserved (Linux alloc_swap_info: SWP_USED under
 /// swap_lock), given back on drop (Linux bad_swap: flags = 0 under
@@ -439,7 +439,7 @@ impl Drop for SwapDev {
 impl SwapInfo {
     /// The inode writes to which are ETXTBSY while active (Linux
     /// S_SWAPFILE): the swap file's, or the partition's bdev inode
-    pub fn swapfile_inode(&self) -> &Inode {
+    fn swapfile_inode(&self) -> &Inode {
         match (&self.inode, &self.bdev) {
             (Some(i), _) => i,
             (None, Some(b)) => &b.bd_inode,
@@ -565,7 +565,7 @@ impl SwapInfo {
     }
 
     /// SWAP_HAS_CACHE is set on slot `off`
-    pub fn has_cache(&self, off: u64) -> bool {
+    fn has_cache(&self, off: u64) -> bool {
         off < self.max && self.map.lock().count[off as usize] & SWAP_HAS_CACHE != 0
     }
 
@@ -583,8 +583,17 @@ impl SwapInfo {
 
 // Swap device lookup
 
+/// Register `/proc/swaps` (Linux `procswaps_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("swaps", 0o444, None, proc_swaps)
+    {
+        crate::printkln!("ERR: procfs: swaps: {:?}", e);
+    }
+}
+
 /// Format `/proc/swaps` (Linux mm/swapfile.c swap_show)
-pub fn proc_swaps(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_swaps(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     const KB_PER_PAGE: u64 = PAGE_SIZE / 1024;
     let root = crate::fs::namei::nd_root().ok();
@@ -745,7 +754,7 @@ pub fn swapcache_clear(e: SwapEntry) {
 /// has not put its page there yet: `read_swap_page` waits on this
 pub fn swap_wait(e: SwapEntry) -> &'static crate::sync::waitqueue::WaitQueue {
     // Hashed like the page wait table (Linux folio_waitqueue)
-    crate::sync::waitqueue::page_wait_queue(e.raw() << PAGE_SHIFT)
+    crate::mm::alloc::folio::page_wait_queue(e.raw() << PAGE_SHIFT)
 }
 
 /// SWAP_HAS_CACHE is set on `e`
@@ -872,7 +881,7 @@ fn read_header(inode: &Inode, hdr: &mut [u8]) -> Result<(), KernelError> {
     assert!(hdr.len() <= PAGE_SIZE as usize);
     // SAFETY: a page-cache folio our reference keeps allocated; `hdr`
     // is at most a page
-    unsafe { crate::mm::alloc::page::copy_from_frame_racy(hdr, folio.phys(), 0) };
+    unsafe { crate::mm::alloc::folio::copy_from_frame_racy(hdr, folio.phys(), 0) };
     Ok(())
 }
 
@@ -1114,8 +1123,8 @@ pub fn sys_swapoff(path: UserPtr<u8>) -> KernelResult<()> {
     // A nonexistent file is ENOENT, an existing non-swap file EINVAL;
     // the area is found by its mapping, whatever path names it (Linux
     // swapoff: file_open_name, then f_mapping)
-    let dentry = lookup_path(&path)?;
-    let victim = mapping_host(dentry.get_inode().ok_or(KernelError::NotFound)?)?;
+    let p = kern_path(&path, LookupFlags::open())?;
+    let victim = mapping_host(p.dentry.get_inode().ok_or(KernelError::NotFound)?)?;
     // No new slots from it (an allocator past get_swap_page's filter
     // rechecks under `map`); only this swapoff takes it out of the table
     let si = swapoff_find(&victim).ok_or(KernelError::InvalidArgument)?;

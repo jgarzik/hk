@@ -36,65 +36,65 @@ use crate::util::pod::IntoBytes;
 // Accounting Flags
 
 /// Process forked but didn't exec
-pub const AFORK: u8 = 0x01;
+const AFORK: u8 = 0x01;
 /// Used superuser privileges
-pub const ASU: u8 = 0x02;
+const ASU: u8 = 0x02;
 /// Dumped core
-pub const ACORE: u8 = 0x08;
+const ACORE: u8 = 0x08;
 /// Killed by a signal
-pub const AXSIG: u8 = 0x10;
+const AXSIG: u8 = 0x10;
 
 /// Accounting version
-pub const ACCT_VERSION: u8 = 3;
+const ACCT_VERSION: u8 = 3;
 
 // Accounting Record Structure (Linux ABI - acct_v3)
 
 /// Linux acct_v3 structure (64 bytes, every field naturally aligned)
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct AcctV3 {
+struct AcctV3 {
     /// Flags: AFORK, ASU, ACORE, AXSIG
-    pub ac_flag: u8,
+    ac_flag: u8,
     /// Always ACCT_VERSION (3)
-    pub ac_version: u8,
+    ac_version: u8,
     /// Controlling terminal (dev_t)
-    pub ac_tty: u16,
+    ac_tty: u16,
     /// Exit code
-    pub ac_exitcode: u32,
+    ac_exitcode: u32,
     /// Real user ID
-    pub ac_uid: u32,
+    ac_uid: u32,
     /// Real group ID
-    pub ac_gid: u32,
+    ac_gid: u32,
     /// Process ID
-    pub ac_pid: u32,
+    ac_pid: u32,
     /// Parent process ID
-    pub ac_ppid: u32,
+    ac_ppid: u32,
     /// Process creation time (Unix timestamp)
-    pub ac_btime: u32,
+    ac_btime: u32,
     /// Elapsed time (IEEE float encoding)
-    pub ac_etime: u32,
+    ac_etime: u32,
     /// User CPU time (comp_t)
-    pub ac_utime: u16,
+    ac_utime: u16,
     /// System CPU time (comp_t)
-    pub ac_stime: u16,
+    ac_stime: u16,
     /// Average memory usage (comp_t)
-    pub ac_mem: u16,
+    ac_mem: u16,
     /// Characters transferred (comp_t)
-    pub ac_io: u16,
+    ac_io: u16,
     /// Blocks read/written (comp_t)
-    pub ac_rw: u16,
+    ac_rw: u16,
     /// Minor page faults (comp_t)
-    pub ac_minflt: u16,
+    ac_minflt: u16,
     /// Major page faults (comp_t)
-    pub ac_majflt: u16,
+    ac_majflt: u16,
     /// Number of swaps (comp_t)
-    pub ac_swaps: u16,
+    ac_swaps: u16,
     /// Command name (16 bytes, no null terminator in v3)
-    pub ac_comm: [u8; 16],
+    ac_comm: [u8; 16],
 }
 
 /// Size of acct_v3 record
-pub const ACCT_V3_SIZE: usize = core::mem::size_of::<AcctV3>();
+const ACCT_V3_SIZE: usize = core::mem::size_of::<AcctV3>();
 
 // Compile-time check that AcctV3 is 64 bytes
 const _: () = assert!(ACCT_V3_SIZE == 64);
@@ -128,12 +128,12 @@ const AHZ: u64 = 100;
 
 /// Nanoseconds as AHZ ticks (Linux nsec_to_AHZ)
 fn nsec_to_ahz(ns: u64) -> u64 {
-    ns / (1_000_000_000 / AHZ)
+    ns / (crate::time::uapi::NSEC_PER_SEC as u64 / AHZ)
 }
 
 /// comp_t: 13-bit mantissa, 3-bit base-8 exponent, rounded on the last
 /// bit shifted out; past its range 0xffff (Linux encode_comp_t)
-pub fn encode_comp_t(mut value: u64) -> u16 {
+fn encode_comp_t(mut value: u64) -> u16 {
     const MANTSIZE: u32 = 13;
     const EXPSIZE: u32 = 3;
     const MAXFRACT: u64 = (1 << MANTSIZE) - 1;
@@ -359,7 +359,7 @@ fn write_record(file: &File, ns: &PidNamespace, t: &Task, task_info: &TaskInfo, 
     // SIGXFSZ, no lost record): unlimited across the write (Linux
     // do_acct_process)
     use crate::task::rlimit::{RLIM_INFINITY, RLIMIT_FSIZE};
-    let sig = crate::signal::get_task_signal_struct(t);
+    let sig = t.signal();
     let old = sig
         .as_ref()
         .map(|s| s.swap_rlimit_cur(RLIMIT_FSIZE, RLIM_INFINITY));
@@ -412,18 +412,15 @@ fn get_task_info(t: &Task) -> TaskInfo {
 
     // Get start time as Unix timestamp (seconds since epoch)
     // Convert from monotonic start_time to wall clock using TIMEKEEPER
-    use crate::time::{ClockId, TIMEKEEPER};
-    let realtime_ts = TIMEKEEPER.read(ClockId::Realtime, TIMEKEEPER.get_read_cycles());
-    let mono_ts = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
-    let realtime_ns = realtime_ts.to_nanos() as u64;
-    let mono_ns = mono_ts.to_nanos() as u64;
+    let realtime_ns = crate::time::realtime_ns();
+    let mono_ns = crate::time::monotonic_ns();
     // Calculate the realtime offset and apply it to start_time
     let realtime_start_ns = if realtime_ns >= mono_ns {
         t.start_time().saturating_add(realtime_ns - mono_ns)
     } else {
         t.start_time().saturating_sub(mono_ns - realtime_ns)
     };
-    let start_time = (realtime_start_ns / 1_000_000_000) as u32;
+    let start_time = (realtime_start_ns / crate::time::uapi::NSEC_PER_SEC as u64) as u32;
 
     // Taken under TASKLIST, released after it (3.1.1 rule 4)
     let pid_of = |p| table.get(p).and_then(|v| v.thread_pid());

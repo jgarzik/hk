@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::phys_to_page;
+use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::pgtable::PteTable;
 use crate::mm::vma::anon_vma::{AnonVma, AvcSnapshot};
 

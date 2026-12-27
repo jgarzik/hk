@@ -82,7 +82,7 @@ pub trait SuperOps: Send + Sync {
 
     /// Its file handle operations (Linux s_export_op); None: handles
     /// are file ids only (AT_HANDLE_FID). Default None.
-    fn export_op(&self) -> Option<&'static dyn super::exportfs::ExportOps> {
+    fn export_op(&self) -> Option<&'static dyn super::fhandle::ExportOps> {
         None
     }
 
@@ -313,6 +313,9 @@ pub struct FileSystemType {
     /// built-in filesystems; Linux `file_system_type.owner`).
     pub owner: Option<Arc<crate::module::Module>>,
 
+    /// Loadable filesystem bridge ops table (`None` for built-in filesystems).
+    pub(crate) mod_fs: Option<alloc::boxed::Box<crate::module::exports::fs_bridge::ModuleFs>>,
+
     /// Its superblocks (Linux fs_supers, the sbs' s_instances, under
     /// sb_lock): `FsSupers::new(ArcList::new())`
     pub fs_supers: FsSupers,
@@ -332,6 +335,7 @@ impl FileSystemType {
             mount,
             kill_sb,
             owner: None,
+            mod_fs: None,
             fs_supers: FsSupers::new(ArcList::new()),
         }
     }
@@ -364,7 +368,7 @@ pub const SB_DIRSYNC: u32 = 128;
 /// The hold bit of a writer count (Linux WRITE_HOLD): while set, new
 /// writers wait; it shares the count's word, so one atomic operation
 /// orders a writer against a holder
-pub(super) const WRITE_HOLD: u64 = 1 << 63;
+const WRITE_HOLD: u64 = 1 << 63;
 
 /// Take write access on a writer count (Linux mnt_get_write_access):
 /// count first, wait out a hold (spinning: a holder holds MOUNT_LOCK and
@@ -752,7 +756,7 @@ pub fn reconfigure_super(sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), K
 /// check). Then SB_DYING tells walkers and mounters. A superblock
 /// never given a root (a failed fill) has none of this: its fill put
 /// what it made (Linux).
-pub fn generic_shutdown_super(sb: &SuperBlock, g: SbUmount<'_>) {
+fn generic_shutdown_super(sb: &SuperBlock, g: SbUmount<'_>) {
     let root = sb.root.write().take();
     if let Some(root) = root {
         crate::io::inotify::sb_delete(sb);
@@ -916,13 +920,19 @@ fn grab_super(sb: Arc<SuperBlock>) -> Option<SbLocked> {
 
 /// A new superblock (Linux alloc_super): not listed, with SB_* flags
 /// `sb_flags`, one active reference and s_umount held for writing
-/// (leaked: no one else can reach it yet, so it is free)
+/// (leaked: no one else can reach it yet, so it is free). Pins the
+/// filesystem type's owning module (Linux `get_filesystem` in `sget_fc`)
+/// until this `SuperBlock`'s last `Arc` drops.
 fn alloc_super(
     fs_type: FsType,
     s_op: &'static dyn SuperOps,
     sb_flags: u32,
 ) -> Result<Arc<SuperBlock>, KernelError> {
-    let sb = try_arc(SuperBlock::init(fs_type, s_op, sb_flags))?;
+    let owner = match &fs_type.owner {
+        Some(m) => Some(crate::module::try_module_get(m).ok_or(KernelError::NoDevice)?),
+        None => None,
+    };
+    let sb = try_arc(SuperBlock::init(fs_type, s_op, sb_flags, owner))?;
     sb.s_umount.write().leak();
     Ok(sb)
 }
@@ -994,7 +1004,7 @@ pub fn sget(
 /// new (Linux get_tree_super: sget_fc, then fill_super under s_umount;
 /// SB_ACTIVE once filled). A failed fill shuts the new superblock down
 /// (deactivate_locked_super).
-pub fn get_tree_super(
+fn get_tree_super(
     fc: &FsContext<'_>,
     s_op: &'static dyn SuperOps,
     test: Option<&dyn Fn(&SuperBlock) -> bool>,
@@ -1029,8 +1039,8 @@ pub fn get_tree_single(
 /// The block device at `path` (Linux lookup_bdev): ENOTBLK for
 /// anything else, ENODEV for a device number no disk has
 fn lookup_bdev(path: &[u8]) -> Result<Arc<BlockDevice>, KernelError> {
-    let d = super::namei::lookup_path(path)?;
-    let inode = d.get_inode().ok_or(KernelError::NotFound)?;
+    let p = super::namei::kern_path(path, super::LookupFlags::open())?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     if inode.mode().file_type() != Some(super::inode::FileType::BlockDev) {
         return Err(KernelError::NotBlockDevice);
     }
@@ -1193,6 +1203,11 @@ pub struct SuperBlock {
     /// Writeback errors of its files, reported once to each open file by
     /// syncfs (Linux s_wb_err)
     pub s_wb_err: crate::util::errseq::ErrSeq,
+    /// Pins the owning loadable module (`fs_type.owner`) for the lifetime of
+    /// this superblock (Linux `get_filesystem`/`put_filesystem`). Declared
+    /// last so `s_fs_info`, `s_bdev_file`, and `s_inodes` always tear down
+    /// before releasing the module reference.
+    _owner: Option<crate::module::ModuleRef>,
 }
 
 /// A superblock's `s_wb_err` stays a valid atomic after the value is
@@ -1241,7 +1256,12 @@ impl SuperBlock {
 
     /// A superblock's fields, before `alloc_super` puts it in its `Arc`
     /// (Linux alloc_super's initialisation): one active reference
-    fn init(fs_type: FsType, s_op: &'static dyn SuperOps, flags: u32) -> Self {
+    fn init(
+        fs_type: FsType,
+        s_op: &'static dyn SuperOps,
+        flags: u32,
+        owner: Option<crate::module::ModuleRef>,
+    ) -> Self {
         Self {
             fs_type,
             s_list: Link::new(),
@@ -1267,6 +1287,7 @@ impl SuperBlock {
             s_vfs_rename_mutex: sync::Mutex::new(()),
             s_wb_err: crate::util::errseq::ErrSeq::new(),
             s_umount: sync::RwSem::new(()),
+            _owner: owner,
         }
     }
 
@@ -1335,7 +1356,7 @@ impl SuperBlock {
 
     /// Its mount set it up (Linux vfs_get_tree's SB_BORN): walkers and
     /// mounters waiting for it go on
-    pub fn set_born(&self) {
+    fn set_born(&self) {
         self.super_wake(SB_BORN);
     }
 
@@ -1533,7 +1554,7 @@ impl SuperBlock {
 
     /// A reference to its filesystem's data (an inode's RCU-read copy
     /// of procfs's options)
-    pub fn fs_info_arc(&self) -> Option<Arc<dyn SuperBlockData>> {
+    fn fs_info_arc(&self) -> Option<Arc<dyn SuperBlockData>> {
         let g = crate::sync::rcu::read_lock();
         let d = self.s_fs_info.read(&g).map(|d| d.0.clone());
         drop(g);
@@ -1686,7 +1707,7 @@ pub fn find_filesystem(name: &str) -> Option<FsTypeRef> {
 }
 
 /// Format `/proc/filesystems` (Linux fs/filesystems.c filesystems_proc_show)
-pub fn proc_filesystems(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_filesystems(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     // Under the registry's lock, as Linux under file_systems_lock: a
     // SeqBuf write allocates nothing
@@ -1714,6 +1735,11 @@ pub fn init_fs_registry() {
         &crate::cgroup::cgroupfs::CGROUPFS_TYPE,
     ] {
         register_filesystem(t).expect("built-in fs type");
+    }
+    if let Err(e) =
+        super::filesystems::proc::proc_create_single("filesystems", 0o444, None, proc_filesystems)
+    {
+        crate::printkln!("ERR: procfs: filesystems: {:?}", e);
     }
 }
 

@@ -16,9 +16,9 @@
 //!
 //! Locking: runs during bus enumeration (single-threaded, boot).
 
-use crate::hw::mmio::IoRemap;
 use crate::hw::pci;
 use crate::hw::pci::PciDevice;
+use crate::mm::pgtable::mmio::IoRemap;
 use crate::printkln;
 use crate::time::delay::{Clock, Monotonic, poll_on};
 
@@ -115,7 +115,7 @@ fn quirk_usb_early_handoff(dev: &PciDevice, all: &[PciDevice]) {
 }
 
 /// PCI config space of one function (the device, or a host-test double)
-pub trait Config {
+trait Config {
     fn read32(&self, off: u8) -> u32;
     fn write32(&self, off: u8, val: u32);
     fn write8(&self, off: u8, val: u8);
@@ -198,20 +198,20 @@ const XHCI_CNR_US: u64 = 5_000_000;
 
 /// What the xHCI hand-off found and did, for the report
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct XhciHandoff {
+struct XhciHandoff {
     /// Offset of the USB Legacy Support capability (0: none)
-    pub legacy: u32,
+    legacy: u32,
     /// USBLEGSUP as found
-    pub legsup: u32,
+    legsup: u32,
     /// The firmware owned the controller and released it when asked
     /// (false: it had to be taken)
-    pub released: bool,
+    released: bool,
     /// USBLEGCTLSTS before and after turning the SMIs off
-    pub smi: (u32, u32),
+    smi: (u32, u32),
     /// Controller Not Ready cleared in time
-    pub ready: bool,
+    ready: bool,
     /// The controller halted in time
-    pub halted: bool,
+    halted: bool,
 }
 
 /// Take an xHCI controller over (Linux quirk_usb_handoff_xhci): with a
@@ -222,7 +222,7 @@ pub struct XhciHandoff {
 /// (TI 8241, Renesas 0014) are taken outright. `hc_init` runs once the
 /// firmware is out, before the controller is touched (Linux hc_init:
 /// the Intel port switch).
-pub fn handoff_xhci(
+fn handoff_xhci(
     r: &impl Mmio,
     clock: &mut impl Clock,
     force: bool,
@@ -362,7 +362,7 @@ const CLASS_EHCI: u32 = 0x0c0320;
 
 /// Route the switchable ports to the xHCI: (USB3_PSSEN, XUSB2PR) as
 /// read back
-pub fn switch_intel_ports(cfg: &impl Config) -> (u32, u32) {
+fn switch_intel_ports(cfg: &impl Config) -> (u32, u32) {
     let ss = cfg.read32(USB_INTEL_USB3PRM);
     cfg.write32(USB_INTEL_USB3_PSSEN, ss);
     let ss = cfg.read32(USB_INTEL_USB3_PSSEN);
@@ -415,23 +415,23 @@ const EHCI_HALT_US: u64 = 2_000;
 
 /// What the EHCI hand-off found and did, for the report
 #[derive(Debug, Default, PartialEq, Eq)]
-pub struct EhciHandoff {
+struct EhciHandoff {
     /// Config offset of USBLEGSUP (0: none)
-    pub legacy: u8,
+    legacy: u8,
     /// The firmware owned the controller
-    pub bios_owned: bool,
+    bios_owned: bool,
     /// ... and released it when asked (false: it had to be taken)
-    pub released: bool,
+    released: bool,
     /// Extended capabilities with other IDs (reported, skipped)
-    pub unknown: u32,
+    unknown: u32,
     /// The controller halted in time
-    pub halted: bool,
+    halted: bool,
 }
 
 /// Take an EHCI controller over (Linux quirk_usb_disable_ehci): hand off
 /// through each USBLEGSUP in the extended capability list, then halt
 /// the controller and disable its interrupts
-pub fn handoff_ehci(r: &impl Mmio, cfg: &impl Config, clock: &mut impl Clock) -> EhciHandoff {
+fn handoff_ehci(r: &impl Mmio, cfg: &impl Config, clock: &mut impl Clock) -> EhciHandoff {
     let mut out = EhciHandoff::default();
     let op = r.read32(0) & 0xff;
     if op + EHCI_CONFIGFLAG + 4 > r.len() {

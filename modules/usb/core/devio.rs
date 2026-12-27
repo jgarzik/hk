@@ -797,12 +797,7 @@ pub mod imp {
             return Err(EINVAL);
         }
         let idev = ps.node.find_interface(dc.interface as u8).ok_or(ENOENT)?;
-        let end = dc
-            .driver
-            .iter()
-            .position(|&b| b == 0)
-            .unwrap_or(dc.driver.len());
-        let req_name = core::str::from_utf8(&dc.driver[..end]).unwrap_or("");
+        let req_name = core::str::from_utf8(hk_mod::string::until_nul(&dc.driver)).unwrap_or("");
         let drv_ptr = idev.driver_ptr();
         if !drv_ptr.is_null() {
             if drv_ptr == g.usbfs_driver.as_ptr() {

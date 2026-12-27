@@ -58,7 +58,7 @@ fn mount(
 }
 
 /// The devtmpfs filesystem type
-pub static DEVTMPFS_TYPE: FileSystemType =
+static DEVTMPFS_TYPE: FileSystemType =
     FileSystemType::new_static("devtmpfs", 0, mount, crate::fs::superblock::kill_anon_super);
 
 /// Create the node `name` for a device (Linux device_add ->

@@ -7,9 +7,10 @@ use core::any::Any;
 
 use super::*;
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM};
+use crate::net::core::sock::SOL_SOCKET;
+use crate::net::core::sock::sf;
 use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
-use crate::net::sock::sf;
-use crate::net::socket::{AF_UNSPEC, OptIn, OptOut, SOL_SOCKET};
+use crate::net::socket::{AF_UNSPEC, OptIn, OptOut};
 use crate::net::unix::scm::{self, Creds, Scm};
 
 /// Parse a struct sockaddr_nl: (pid, groups); EINVAL if short or not
@@ -18,7 +19,7 @@ fn nladdr(a: &[u8]) -> Result<(u32, u32), KernelError> {
     if a.len() < SOCKADDR_NL_LEN {
         return Err(KernelError::InvalidArgument);
     }
-    if u16::from_ne_bytes([a[0], a[1]]) != AF_NETLINK as u16 {
+    if u16::from_ne_bytes([a[0], a[1]]) != AF_NETLINK {
         return Err(KernelError::InvalidArgument);
     }
     let w = |o: usize| u32::from_ne_bytes([a[o], a[o + 1], a[o + 2], a[o + 3]]);
@@ -27,7 +28,7 @@ fn nladdr(a: &[u8]) -> Result<(u32, u32), KernelError> {
 
 fn nladdr_bytes(pid: u32, groups: u32) -> Vec<u8> {
     let mut b = alloc::vec![0u8; SOCKADDR_NL_LEN];
-    b[..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+    b[..2].copy_from_slice(&AF_NETLINK.to_ne_bytes());
     b[4..8].copy_from_slice(&pid.to_ne_bytes());
     b[8..12].copy_from_slice(&groups.to_ne_bytes());
     b
@@ -183,7 +184,7 @@ impl ProtoOps for NlSock {
         }
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         match level {
             SOL_SOCKET => None,
             SOL_NETLINK => Some(self.get_nl_opt(opt)),

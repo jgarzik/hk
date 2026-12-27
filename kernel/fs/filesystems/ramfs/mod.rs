@@ -46,19 +46,18 @@ use crate::fs::inode::{
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
-use crate::util::kstrtox::kstrtouint;
 
 // Ramfs Address Space Operations
 
 /// Ramfs page I/O: there is no backing store, so a page not in the
 /// cache is a hole and reads as zeros (Linux ramfs simple_read_folio)
-pub struct RamfsAops;
+struct RamfsAops;
 
 impl Aops for RamfsAops {
     fn read_folio(
         &self,
         _inode: &Inode,
-        page: crate::mm::alloc::page::FolioLock<'_>,
+        page: crate::mm::alloc::folio::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         page.zero_all();
@@ -96,18 +95,18 @@ fn read_err(e: KernelError) -> KernelError {
     }
 }
 
-pub static RAMFS_AOPS: RamfsAops = RamfsAops;
+static RAMFS_AOPS: RamfsAops = RamfsAops;
 
 /// tmpfs page I/O: ramfs's, with the write seals (Linux
 /// shmem_write_begin: F_SEAL_WRITE / FUTURE_WRITE refuse a write,
 /// F_SEAL_GROW one past i_size, EPERM)
-pub struct TmpfsAops;
+struct TmpfsAops;
 
 impl Aops for TmpfsAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::alloc::page::FolioLock<'_>,
+        page: crate::mm::alloc::folio::FolioLock<'_>,
         index: u64,
     ) -> Result<(), KernelError> {
         RAMFS_AOPS.read_folio(inode, page, index)
@@ -118,7 +117,7 @@ impl Aops for TmpfsAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::folio::LockedFolio, KernelError> {
         use crate::mm::cache::memfd::{F_SEAL_FUTURE_WRITE, F_SEAL_GROW, F_SEAL_WRITE};
         let sl = seals(inode);
         if sl & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0
@@ -161,12 +160,12 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
 }
 
 /// Ramfs inode private data
-pub struct RamfsInodeData {
+struct RamfsInodeData {
     /// Children (for directories) - maps name to inode
-    pub children: RwSem<Children>,
+    children: RwSem<Children>,
 
     /// Extended attributes (name -> value) and charged byte total
-    pub xattrs: Xattrs,
+    xattrs: Xattrs,
 
     /// The superblock's xattr space this inode's attributes are charged
     /// to (set by the first charge), returned when the inode is freed
@@ -201,7 +200,7 @@ struct XattrsInner {
 /// before the spin lock (Linux simple_xattr_alloc), and the list grows
 /// with it released (`kmem::spare`): nothing allocates under it.
 #[derive(Default)]
-pub struct Xattrs(SpinRwLock<XattrsInner>);
+struct Xattrs(SpinRwLock<XattrsInner>);
 
 impl Xattrs {
     fn find(v: &[Xattr], name: &[u8]) -> Result<usize, usize> {
@@ -307,9 +306,7 @@ impl Xattrs {
     }
 }
 
-/// setxattr flags (Linux XATTR_CREATE, XATTR_REPLACE)
-const XATTR_CREATE: u32 = 0x1;
-const XATTR_REPLACE: u32 = 0x2;
+use crate::fs::uapi::{RENAME_EXCHANGE, RENAME_NOREPLACE, XATTR_CREATE, XATTR_REPLACE};
 
 /// Space a user.* attribute takes from its file system (Linux
 /// simple_xattr_space: 40 + size + name length)
@@ -371,7 +368,7 @@ impl Children {
     }
 
     /// Entries at position `pos` or later, in position order
-    pub fn iter_from(&self, pos: u64) -> impl Iterator<Item = (u64, &[u8], &InodeRef)> {
+    fn iter_from(&self, pos: u64) -> impl Iterator<Item = (u64, &[u8], &InodeRef)> {
         self.by_pos.range(pos..).filter_map(|(&p, name)| {
             self.by_name
                 .get(name)
@@ -382,7 +379,7 @@ impl Children {
 
 impl RamfsInodeData {
     /// Create empty file data (the data lives in the inode's mapping)
-    pub fn new_file() -> Self {
+    fn new_file() -> Self {
         Self {
             children: RwSem::new(Children::new()),
             xattrs: Xattrs::default(),
@@ -391,7 +388,7 @@ impl RamfsInodeData {
     }
 
     /// Create directory data
-    pub fn new_dir() -> Self {
+    fn new_dir() -> Self {
         Self {
             children: RwSem::new(Children::new()),
             xattrs: Xattrs::default(),
@@ -400,7 +397,7 @@ impl RamfsInodeData {
     }
 
     /// Symlink data (the target is the inode's `i_link`)
-    pub fn new_symlink() -> Self {
+    fn new_symlink() -> Self {
         Self::new_dir()
     }
 }
@@ -480,23 +477,70 @@ fn shmem_falloc(inode: &Inode, start: u64, end: u64, max: u64) -> Result<(), Ker
     if max != 0 && aligned / ps - start / ps > max {
         return Err(KernelError::NoSpace);
     }
-    filemap::falloc_range(inode, start, end)
+    crate::mm::cache::shmem::falloc_range(inode, start, end)
+}
+
+/// Write guards for the source and target directories of a ramfs rename,
+/// acquired once when they are the same directory and in pointer-address order
+/// when distinct (inside VFS `lock_rename`).
+enum RenameDirs<'a> {
+    Same(crate::sync::RwSemWriteGuard<'a, Children>),
+    Diff {
+        old: crate::sync::RwSemWriteGuard<'a, Children>,
+        new: crate::sync::RwSemWriteGuard<'a, Children>,
+    },
+}
+
+impl<'a> RenameDirs<'a> {
+    fn lock(old: &'a RamfsInodeData, new: &'a RamfsInodeData) -> Self {
+        let old_p = core::ptr::from_ref::<RamfsInodeData>(old) as usize;
+        let new_p = core::ptr::from_ref::<RamfsInodeData>(new) as usize;
+        if old_p == new_p {
+            Self::Same(old.children.write_nested(0))
+        } else if old_p < new_p {
+            let old = old.children.write_nested(0);
+            let new = new.children.write_nested(1);
+            Self::Diff { old, new }
+        } else {
+            let new = new.children.write_nested(0);
+            let old = old.children.write_nested(1);
+            Self::Diff { old, new }
+        }
+    }
+
+    fn src(&self) -> &Children {
+        match self {
+            Self::Same(g) | Self::Diff { old: g, .. } => g,
+        }
+    }
+
+    fn src_mut(&mut self) -> &mut Children {
+        match self {
+            Self::Same(g) | Self::Diff { old: g, .. } => g,
+        }
+    }
+
+    fn dst(&self) -> &Children {
+        match self {
+            Self::Same(g) | Self::Diff { new: g, .. } => g,
+        }
+    }
+
+    fn dst_mut(&mut self) -> &mut Children {
+        match self {
+            Self::Same(g) | Self::Diff { new: g, .. } => g,
+        }
+    }
 }
 
 /// Ramfs inode operations
-/// The inode of entry `name` of ramfs directory `dir`
-fn child(dir: &Inode, name: &[u8]) -> Option<InodeRef> {
-    dir.data::<RamfsInodeData>()?
-        .children
-        .read()
-        .get(name)
-        .cloned()
-}
-
-pub struct RamfsInodeOps;
+struct RamfsInodeOps;
 
 impl RamfsInodeOps {
-    /// The entries' part of rename (the times are the caller's)
+    /// Update directory entries for a same- or cross-directory rename,
+    /// returning `(source, replaced_or_exchanged_target)` for link-count and
+    /// timestamp updates after releasing the directory locks (Linux
+    /// `simple_rename` / `simple_rename_exchange`).
     fn rename_entries(
         &self,
         old_dir: &Inode,
@@ -504,87 +548,56 @@ impl RamfsInodeOps {
         new_dir: &InodeRef,
         new_name: &[u8],
         flags: u32,
-    ) -> Result<(), KernelError> {
-        const RENAME_NOREPLACE: u32 = 1;
-        const RENAME_EXCHANGE: u32 = 2;
+    ) -> Result<(InodeRef, Option<InodeRef>), KernelError> {
         let noreplace = flags & RENAME_NOREPLACE != 0;
         let exchange = flags & RENAME_EXCHANGE != 0;
-        // Get old directory's data
         let old_dir_data = old_dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
-
-        // Get new directory's data
         let new_dir_data = new_dir.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
 
-        // Check if same directory (optimization for simple renames)
-        let same_dir = core::ptr::eq(
-            core::ptr::from_ref::<RamfsInodeData>(old_dir_data),
-            core::ptr::from_ref::<RamfsInodeData>(new_dir_data),
-        );
+        let mut dirs = RenameDirs::lock(old_dir_data, new_dir_data);
 
-        if same_dir {
-            // Same directory: just rename the entry
-            let mut children = old_dir_data.children.write();
+        let source_inode = dirs
+            .src()
+            .get(old_name)
+            .cloned()
+            .ok_or(KernelError::NotFound)?;
 
-            // Get the source inode
-            let source_inode = children
-                .get(old_name)
+        if exchange {
+            let target_inode = dirs
+                .dst()
+                .get(new_name)
                 .cloned()
                 .ok_or(KernelError::NotFound)?;
 
-            // Check target exists
-            let target_exists = children.contains_key(new_name);
-
-            if exchange {
-                // Exchange requires both to exist
-                let target_inode = children
-                    .get(new_name)
-                    .cloned()
-                    .ok_or(KernelError::NotFound)?;
-
-                // Swap the entries
-                children.insert(FileName::from(old_name), target_inode);
-                children.insert(FileName::from(new_name), source_inode);
-            } else if noreplace && target_exists {
-                return Err(KernelError::AlreadyExists);
-            } else {
-                // Validate non-empty target directory BEFORE mutating `children`
-                // so an ENOTEMPTY or Io error never drops `old_target`.
-                if let Some(old_target) = children.get(new_name)
-                    && old_target.mode().is_dir()
-                {
-                    let target_data = old_target.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
-                    if !target_data.children.read().is_empty() {
-                        return Err(KernelError::DirectoryNotEmpty);
-                    }
-                }
-
-                // Remove old entry and replace target (if any)
-                children.remove(old_name);
-                if let Some(old_target) = children.remove(new_name) {
-                    drop_link(&old_target);
-                }
-
-                // Insert at new name
-                children.insert(FileName::from(new_name), source_inode);
-            }
-        } else {
-            // Different directories: VFS layer has already acquired inode locks
-            // via lock_rename() with proper ancestor-first ordering. This serializes
-            // all directory operations, so we can safely acquire children locks
-            // in any order without deadlock risk.
-            let mut old_children = old_dir_data.children.write();
-            let mut new_children = new_dir_data.children.write();
-
-            Self::do_cross_dir_rename(
-                &mut old_children,
-                old_name,
-                &mut new_children,
-                new_name,
-                flags,
-            )?;
+            dirs.src_mut().remove(old_name);
+            dirs.dst_mut().remove(new_name);
+            dirs.src_mut()
+                .insert(FileName::from(old_name), target_inode.clone());
+            dirs.dst_mut()
+                .insert(FileName::from(new_name), source_inode.clone());
+            return Ok((source_inode, Some(target_inode)));
         }
 
-        Ok(())
+        // Validate target BEFORE mutating either directory so NOREPLACE,
+        // ENOTEMPTY, or Io errors leave both directories intact.
+        if let Some(target) = dirs.dst().get(new_name) {
+            if noreplace {
+                return Err(KernelError::AlreadyExists);
+            }
+            if target.mode().is_dir() {
+                let target_data = target.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
+                if !target_data.children.read_nested(2).is_empty() {
+                    return Err(KernelError::DirectoryNotEmpty);
+                }
+            }
+        }
+
+        dirs.src_mut().remove(old_name);
+        let old_target = dirs.dst_mut().remove(new_name);
+        dirs.dst_mut()
+            .insert(FileName::from(new_name), source_inode.clone());
+
+        Ok((source_inode, old_target))
     }
 
     fn rmdir_entry(&self, dir: &Inode, name: &[u8], _d: &Dentry) -> Result<(), KernelError> {
@@ -661,71 +674,6 @@ impl RamfsInodeOps {
             }
             _ => {}
         }
-    }
-
-    /// Helper for cross-directory rename operations
-    fn do_cross_dir_rename(
-        old_children: &mut Children,
-        old_name: &[u8],
-        new_children: &mut Children,
-        new_name: &[u8],
-        flags: u32,
-    ) -> Result<(), KernelError> {
-        const RENAME_NOREPLACE: u32 = 1;
-        const RENAME_EXCHANGE: u32 = 2;
-
-        let noreplace = flags & RENAME_NOREPLACE != 0;
-        let exchange = flags & RENAME_EXCHANGE != 0;
-
-        // Get source inode
-        let source_inode = old_children
-            .get(old_name)
-            .cloned()
-            .ok_or(KernelError::NotFound)?;
-
-        if exchange {
-            // Exchange requires both to exist
-            let target_inode = new_children
-                .get(new_name)
-                .cloned()
-                .ok_or(KernelError::NotFound)?;
-
-            // Move source to new location, target to old location
-            old_children.remove(old_name);
-            new_children.remove(new_name);
-            old_children.insert(FileName::from(old_name), target_inode);
-            new_children.insert(FileName::from(new_name), source_inode);
-        } else {
-            // Check if target exists
-            let target_exists = new_children.contains_key(new_name);
-
-            if noreplace && target_exists {
-                return Err(KernelError::AlreadyExists);
-            }
-
-            // Remove source
-            old_children.remove(old_name);
-
-            // Handle any existing target
-            if let Some(old_target) = new_children.remove(new_name) {
-                // If replacing a directory, it must be empty
-                if old_target.mode().is_dir() {
-                    let target_data = old_target.data::<RamfsInodeData>().ok_or(KernelError::Io)?;
-                    if !target_data.children.read().is_empty() {
-                        // Restore source and target
-                        old_children.insert(FileName::from(old_name), source_inode);
-                        new_children.insert(FileName::from(new_name), old_target);
-                        return Err(KernelError::DirectoryNotEmpty);
-                    }
-                }
-                drop_link(&old_target);
-            }
-
-            // Insert at new location
-            new_children.insert(FileName::from(new_name), source_inode);
-        }
-
-        Ok(())
     }
 }
 
@@ -805,7 +753,7 @@ impl InodeOps for RamfsInodeOps {
             {
                 return Err(KernelError::NotPermitted);
             }
-            filemap::truncate_setsize(inode, length);
+            crate::mm::cache::truncate::truncate_setsize(inode, length);
         }
         crate::fs::inode::setattr_copy(inode, attr);
         Ok(())
@@ -904,7 +852,7 @@ impl InodeOps for RamfsInodeOps {
             }
             // The whole range: pages fallocated with KEEP_SIZE may lie
             // past i_size (Linux shmem_truncate_range ignores it)
-            filemap::punch_range(inode, offset, end);
+            crate::mm::cache::truncate::punch_range(inode, offset, end);
         } else {
             inode.newsize_ok(end)?;
             if sl & crate::mm::cache::memfd::F_SEAL_GROW != 0 && end > inode.get_size() {
@@ -947,10 +895,6 @@ impl InodeOps for RamfsInodeOps {
         new_name: &[u8],
         flags: u32,
     ) -> Result<(), KernelError> {
-        // RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2
-        const RENAME_NOREPLACE: u32 = 1;
-        const RENAME_EXCHANGE: u32 = 2;
-
         let noreplace = flags & RENAME_NOREPLACE != 0;
         let exchange = flags & RENAME_EXCHANGE != 0;
 
@@ -959,14 +903,12 @@ impl InodeOps for RamfsInodeOps {
         if flags & !(RENAME_NOREPLACE | RENAME_EXCHANGE) != 0 || (noreplace && exchange) {
             return Err(KernelError::InvalidArgument);
         }
-        // The inodes whose times change (Linux simple_rename_timestamp)
-        let src = child(old_dir, old_name);
-        let tgt = child(new_dir, new_name);
-        self.rename_entries(old_dir, old_name, new_dir, new_name, flags)?;
-        if let Some(s) = &src {
-            Self::rename_nlink(old_dir, new_dir, s, tgt.as_deref(), exchange);
-            crate::fs::libfs::simple_rename_timestamp(old_dir, new_dir, s, tgt.as_deref());
+        let (src, tgt) = self.rename_entries(old_dir, old_name, new_dir, new_name, flags)?;
+        if !exchange && let Some(ref t) = tgt {
+            drop_link(t);
         }
+        Self::rename_nlink(old_dir, new_dir, &src, tgt.as_deref(), exchange);
+        crate::fs::libfs::simple_rename_timestamp(old_dir, new_dir, &src, tgt.as_deref());
         Ok(())
     }
 
@@ -1064,19 +1006,15 @@ impl InodeOps for RamfsInodeOps {
 }
 
 /// Static ramfs inode ops
-pub static RAMFS_INODE_OPS: RamfsInodeOps = RamfsInodeOps;
+static RAMFS_INODE_OPS: RamfsInodeOps = RamfsInodeOps;
 
 /// Ramfs file operations; tmpfs's (Linux shmem) read a hole without
 /// caching a page and take O_DIRECT
-pub struct RamfsFileOps {
+struct RamfsFileOps {
     shmem: bool,
 }
 
 impl FileOps for RamfsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// A tmpfs regular file (Linux shmem_file_open sets
     /// FMODE_CAN_ODIRECT; shmem_dir_operations and ramfs have no such
     /// open, ramfs_aops no ->direct_IO). No poll.
@@ -1190,14 +1128,14 @@ fn dot(name: &[u8], ino: u64) -> DirEntry {
 }
 
 /// Static ramfs file ops
-pub static RAMFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: false };
+static RAMFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: false };
 
 /// tmpfs file ops (Linux shmem_file_operations: shmem_file_read_iter
 /// reads a hole as zeros)
-pub static TMPFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: true };
+static TMPFS_FILE_OPS: RamfsFileOps = RamfsFileOps { shmem: true };
 
 /// Ramfs superblock operations
-pub struct RamfsSuperOps;
+struct RamfsSuperOps;
 
 impl SuperOps for RamfsSuperOps {
     /// Linux ramfs_mknod's d_make_persistent
@@ -1206,22 +1144,15 @@ impl SuperOps for RamfsSuperOps {
     }
 
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok({
-            StatFs {
-                f_type: RAMFS_MAGIC,
-                f_bsize: crate::mm::PAGE_SIZE,
-                f_namelen: 255,
-                ..StatFs::default()
-            }
-        })
+        crate::fs::libfs::simple_statfs(RAMFS_MAGIC)
     }
 }
 
 /// Static ramfs super ops
-pub static RAMFS_SUPER_OPS: RamfsSuperOps = RamfsSuperOps;
+static RAMFS_SUPER_OPS: RamfsSuperOps = RamfsSuperOps;
 
 /// Mount function for ramfs
-pub(crate) fn ramfs_mount(
+fn ramfs_mount(
     fc: &crate::fs::superblock::FsContext<'_>,
 ) -> Result<crate::fs::superblock::SbLocked, KernelError> {
     let mode = root_mode(fc.data)?;
@@ -1397,18 +1328,24 @@ fn add_dentry(
     Dentry::alloc(parent, name, Some(inode))
 }
 
+/// Linux `ramfs_fs_parameters`.
+const OPT_SPECS: &[crate::fs::fs_parse::OptSpec] =
+    &[crate::fs::fs_parse::OptSpec::octal_mode("mode")];
+
 /// The root's mode from ramfs options (Linux ramfs_parse_param):
 /// `mode=` in octal (fsparam_u32oct: kstrtouint, base 8; EINVAL if it
 /// is not that), its permission bits kept; default 0755. Other options
 /// are ignored, as Linux ramfs does
 fn root_mode(opts: &[u8]) -> Result<u16, KernelError> {
+    use crate::fs::fs_parse::{OptVal, UnknownOptPolicy, fs_parse_bytes};
+
     let mut mode = 0o755;
-    for o in opts.split(|&c| c == b',') {
-        if let Some(v) = o.strip_prefix(b"mode=") {
-            let m = kstrtouint(v, 8).map_err(|_| KernelError::InvalidArgument)?;
-            mode = (m & 0o7777) as u16;
+    fs_parse_bytes(opts, OPT_SPECS, UnknownOptPolicy::Ignore, |k, v| {
+        if let ("mode", OptVal::OctalMode(m)) = (k, v) {
+            mode = m;
         }
-    }
+        Ok(())
+    })?;
     Ok(mode)
 }
 
@@ -1469,7 +1406,7 @@ pub fn ramfs_fill_file(inode: &Inode, content: &[u8]) -> Result<(), KernelError>
 }
 
 /// Create a directory in ramfs with ownership and explicit timestamp
-pub fn ramfs_create_dir_with_timestamp(
+fn ramfs_create_dir_with_timestamp(
     parent: &DentryRef,
     name: &[u8],
     mode: InodeMode,
@@ -1566,12 +1503,90 @@ mod tests {
         assert_eq!(root_mode(b"mode=0700"), Ok(0o700));
         assert_eq!(root_mode(b"mode=+700"), Ok(0o700));
         assert_eq!(root_mode(b"mode=200755"), Ok(0o755));
-        for bad in [&b"mode="[..], b"mode=8", b"mode=0x1ff", b"mode=-1"] {
+        for bad in [&b"mode="[..], b"mode", b"mode=8", b"mode=0x1ff", b"mode=-1"] {
             assert_eq!(root_mode(bad), Err(KernelError::InvalidArgument));
         }
         assert_eq!(
             root_mode(b"mode=40000000000"),
             Err(KernelError::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn unified_rename_same_and_cross_dir() {
+        use super::*;
+        use crate::fs::dentry::LookupBits;
+
+        let fc = crate::fs::superblock::FsContext::new(&RAMFS_TYPE, b"");
+        let sb = ramfs_mount(&fc).unwrap().unlock();
+        let root_ino = sb.root.read().clone().unwrap().get_inode().unwrap();
+        let ops = &RAMFS_INODE_OPS;
+
+        let lookup_ino = |dir: &Inode, name: &[u8]| -> Option<InodeRef> {
+            ops.lookup(dir, name, LookupBits::empty())
+                .ok()
+                .and_then(|f| f.inode)
+        };
+
+        let d1 = ops
+            .mkdir(&root_ino, b"d1", InodeMode::directory(0o755))
+            .unwrap();
+        let d2 = ops
+            .mkdir(&root_ino, b"d2", InodeMode::directory(0o755))
+            .unwrap();
+        let f1 = ops.create(&d1, b"f1", InodeMode::regular(0o644)).unwrap();
+        let f2 = ops.create(&d1, b"f2", InodeMode::regular(0o644)).unwrap();
+        let sub = ops.mkdir(&d1, b"sub", InodeMode::directory(0o755)).unwrap();
+        let nonempty = ops
+            .mkdir(&d2, b"nonempty", InodeMode::directory(0o755))
+            .unwrap();
+        let _child = ops
+            .create(&nonempty, b"x", InodeMode::regular(0o644))
+            .unwrap();
+
+        // Same-dir RENAME_NOREPLACE fails and leaves both intact.
+        assert_eq!(
+            ops.rename(&d1, b"f1", &d1, b"f2", RENAME_NOREPLACE),
+            Err(KernelError::AlreadyExists)
+        );
+        assert_eq!(lookup_ino(&d1, b"f1").unwrap().ino, f1.ino);
+        assert_eq!(lookup_ino(&d1, b"f2").unwrap().ino, f2.ino);
+
+        // Same-dir RENAME_EXCHANGE swaps f1 and f2.
+        ops.rename(&d1, b"f1", &d1, b"f2", RENAME_EXCHANGE).unwrap();
+        assert_eq!(lookup_ino(&d1, b"f1").unwrap().ino, f2.ino);
+        assert_eq!(lookup_ino(&d1, b"f2").unwrap().ino, f1.ino);
+
+        // Cross-dir rename onto non-empty directory fails with ENOTEMPTY and preserves both.
+        assert_eq!(
+            ops.rename(&d1, b"sub", &d2, b"nonempty", 0),
+            Err(KernelError::DirectoryNotEmpty)
+        );
+        assert_eq!(lookup_ino(&d1, b"sub").unwrap().ino, sub.ino);
+        assert_eq!(lookup_ino(&d2, b"nonempty").unwrap().ino, nonempty.ino);
+
+        // Cross-dir directory move updates parent nlinks (d1: 3->2, d2: 3->4).
+        assert_eq!(d1.get_nlink(), 3);
+        assert_eq!(d2.get_nlink(), 3);
+        ops.rename(&d1, b"sub", &d2, b"sub_moved", 0).unwrap();
+        assert!(lookup_ino(&d1, b"sub").is_none());
+        assert_eq!(lookup_ino(&d2, b"sub_moved").unwrap().ino, sub.ino);
+        assert_eq!(d1.get_nlink(), 2);
+        assert_eq!(d2.get_nlink(), 4);
+
+        // Cross-dir RENAME_EXCHANGE between file (d1/f1) and dir (d2/sub_moved) moves nlink back.
+        ops.rename(&d1, b"f1", &d2, b"sub_moved", RENAME_EXCHANGE)
+            .unwrap();
+        assert_eq!(lookup_ino(&d1, b"f1").unwrap().ino, sub.ino);
+        assert_eq!(lookup_ino(&d2, b"sub_moved").unwrap().ino, f2.ino);
+        assert_eq!(d1.get_nlink(), 3);
+        assert_eq!(d2.get_nlink(), 3);
+
+        // Cross-dir replace of file decrements replaced file's nlink to 0.
+        assert_eq!(f2.get_nlink(), 1);
+        ops.rename(&d1, b"f2", &d2, b"sub_moved", 0).unwrap();
+        assert!(lookup_ino(&d1, b"f2").is_none());
+        assert_eq!(lookup_ino(&d2, b"sub_moved").unwrap().ino, f1.ino);
+        assert_eq!(f2.get_nlink(), 0);
     }
 }

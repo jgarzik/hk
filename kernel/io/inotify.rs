@@ -61,44 +61,44 @@ pub const IN_MODIFY: u32 = 0x00000002;
 /// Metadata changed
 pub const IN_ATTRIB: u32 = 0x00000004;
 /// Writable file was closed
-pub const IN_CLOSE_WRITE: u32 = 0x00000008;
+const IN_CLOSE_WRITE: u32 = 0x00000008;
 /// Unwritable file closed
-pub const IN_CLOSE_NOWRITE: u32 = 0x00000010;
+const IN_CLOSE_NOWRITE: u32 = 0x00000010;
 /// File was opened
-pub const IN_OPEN: u32 = 0x00000020;
+const IN_OPEN: u32 = 0x00000020;
 /// File was moved from X
-pub const IN_MOVED_FROM: u32 = 0x00000040;
+const IN_MOVED_FROM: u32 = 0x00000040;
 /// File was moved to Y
-pub const IN_MOVED_TO: u32 = 0x00000080;
+const IN_MOVED_TO: u32 = 0x00000080;
 /// Subfile was created
-pub const IN_CREATE: u32 = 0x00000100;
+const IN_CREATE: u32 = 0x00000100;
 /// Subfile was deleted
-pub const IN_DELETE: u32 = 0x00000200;
+const IN_DELETE: u32 = 0x00000200;
 /// Self was deleted
-pub const IN_DELETE_SELF: u32 = 0x00000400;
+const IN_DELETE_SELF: u32 = 0x00000400;
 /// Self was moved
-pub const IN_MOVE_SELF: u32 = 0x00000800;
+const IN_MOVE_SELF: u32 = 0x00000800;
 
 /// Backing fs was unmounted
-pub const IN_UNMOUNT: u32 = 0x00002000;
+const IN_UNMOUNT: u32 = 0x00002000;
 /// Event queue overflowed
-pub const IN_Q_OVERFLOW: u32 = 0x00004000;
+const IN_Q_OVERFLOW: u32 = 0x00004000;
 /// File was ignored (watch removed)
-pub const IN_IGNORED: u32 = 0x00008000;
+const IN_IGNORED: u32 = 0x00008000;
 
 /// Only watch if path is directory
-pub const IN_ONLYDIR: u32 = 0x01000000;
+const IN_ONLYDIR: u32 = 0x01000000;
 /// Don't follow symlink
-pub const IN_DONT_FOLLOW: u32 = 0x02000000;
+const IN_DONT_FOLLOW: u32 = 0x02000000;
 /// Only create watches (error if exists)
-pub const IN_MASK_CREATE: u32 = 0x10000000;
+const IN_MASK_CREATE: u32 = 0x10000000;
 /// Add to mask of existing watch
-pub const IN_MASK_ADD: u32 = 0x20000000;
+const IN_MASK_ADD: u32 = 0x20000000;
 /// Event occurred against directory
-pub const IN_ISDIR: u32 = 0x40000000;
+const IN_ISDIR: u32 = 0x40000000;
 
 /// All events user can watch for
-pub const IN_ALL_EVENTS: u32 = IN_ACCESS
+const IN_ALL_EVENTS: u32 = IN_ACCESS
     | IN_MODIFY
     | IN_ATTRIB
     | IN_CLOSE_WRITE
@@ -112,7 +112,7 @@ pub const IN_ALL_EVENTS: u32 = IN_ACCESS
     | IN_MOVE_SELF;
 
 /// inotify_init1 flags
-pub mod in_flags {
+mod in_flags {
     /// Set close-on-exec on inotify fd
     pub const IN_CLOEXEC: i32 = 0o2000000;
     /// Set non-blocking on inotify fd
@@ -129,15 +129,15 @@ const INOTIFY_MAX_QUEUED_EVENTS: usize = 16384;
 /// Followed by `len` bytes of null-terminated name (if len > 0)
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct InotifyEventHeader {
+struct InotifyEventHeader {
     /// Watch descriptor
-    pub wd: i32,
+    wd: i32,
     /// Watch mask / event type
-    pub mask: u32,
+    mask: u32,
     /// Cookie for rename synchronization
-    pub cookie: u32,
+    cookie: u32,
     /// Length of name (including padding/nulls)
-    pub len: u32,
+    len: u32,
 }
 
 crate::pod!(InotifyEventHeader {
@@ -520,20 +520,16 @@ fn watch_uncharge(uid: u32, n: usize) {
 
 /// /proc/sys/fs/inotify/max_user_watches (0644; Linux
 /// proc_doulongvec_minmax, 0..LONG_MAX)
-pub static INOTIFY_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "fs/inotify/max_user_watches",
-    mode: 0o644,
-    show: || alloc::vec![max_user_watches()],
-    store: |v| {
-        crate::sysctl::range(v[0], 0, i64::MAX)?;
-        MAX_USER_WATCHES.store(v[0], Ordering::Relaxed);
-        Ok(())
-    },
-    text: None,
-}];
+pub static INOTIFY_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::i64(
+    "fs/inotify/max_user_watches",
+    0o644,
+    &MAX_USER_WATCHES,
+    0,
+    i64::MAX,
+)];
 
 /// Inotify instance
-pub struct Inotify {
+struct Inotify {
     /// Inner state protected by spinlock
     inner: IrqSpinlock<InotifyInner>,
     /// The creator's euid, charged for each watch (Linux
@@ -568,7 +564,7 @@ impl Inotify {
     /// removal of its marks can run before the mark is on.
     ///
     /// Returns the watch descriptor.
-    pub fn add_watch(self: &Arc<Self>, path: &Path, mask: u32) -> KernelResult<i32> {
+    fn add_watch(self: &Arc<Self>, path: &Path, mask: u32) -> KernelResult<i32> {
         let inode = path.dentry.get_inode().ok_or(KernelError::NotFound)?;
         // One add at a time per group (Linux group->mark_mutex): the wd
         // picked below stays free until inserted, only an add inserts
@@ -688,7 +684,7 @@ impl Inotify {
     /// Remove a watch by descriptor
     ///
     /// EINVAL if there is no such watch.
-    pub fn rm_watch(&self, wd: i32) -> KernelResult<()> {
+    fn rm_watch(&self, wd: i32) -> KernelResult<()> {
         // IN_IGNORED is allocated before the queue lock
         let ignored = ev_alloc(wd, IN_IGNORED);
         let mut inner = self.inner.lock();
@@ -760,7 +756,7 @@ impl Inotify {
     }
 
     /// Poll for readiness
-    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
+    fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(poll_table) = pt {
             poll_table.poll_wait(&self.wait_queue);
         }
@@ -773,7 +769,7 @@ impl Inotify {
     }
 
     /// Get the total size of queued events (for FIONREAD ioctl)
-    pub fn queued_size(&self) -> usize {
+    fn queued_size(&self) -> usize {
         self.inner
             .lock()
             .events
@@ -786,15 +782,11 @@ impl Inotify {
 // File Operations
 
 /// File operations for inotify
-pub struct InotifyFileOps;
+struct InotifyFileOps;
 
 static INOTIFY_FOPS: InotifyFileOps = InotifyFileOps;
 
 impl FileOps for InotifyFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         crate::fs::file::noop_llseek(file, offset, whence)
     }
@@ -862,7 +854,7 @@ impl FileOps for InotifyFileOps {
 // Syscall Interface
 
 /// Create a new inotify instance; `in_flags` are IN_CLOEXEC | IN_NONBLOCK
-pub fn create_inotify(in_flags: i32) -> Result<FileRef, KernelError> {
+fn create_inotify(in_flags: i32) -> Result<FileRef, KernelError> {
     let inotify = Inotify::new()?;
 
     // Create dummy dentry for inotify
@@ -883,7 +875,7 @@ pub fn create_inotify(in_flags: i32) -> Result<FileRef, KernelError> {
 }
 
 /// Get the Inotify from a File
-pub fn get_inotify(file: &File) -> Option<Arc<Inotify>> {
+fn get_inotify(file: &File) -> Option<Arc<Inotify>> {
     file.private_arc::<Inotify>()
 }
 
@@ -896,7 +888,7 @@ pub fn sys_inotify_init() -> KernelResult<crate::task::Fd> {
 
 /// sys_inotify_init1(flags) - create inotify instance
 pub fn sys_inotify_init1(in_flags: i32) -> KernelResult<crate::task::Fd> {
-    use crate::io::pipe::FD_CLOEXEC;
+    use crate::fs::uapi::FD_CLOEXEC;
 
     // Validate flags
     let valid_flags = in_flags::IN_CLOEXEC | in_flags::IN_NONBLOCK;
@@ -910,12 +902,12 @@ pub fn sys_inotify_init1(in_flags: i32) -> KernelResult<crate::task::Fd> {
     } else {
         0
     };
-    crate::fs::io::fd_install(file, fd_flags)
+    crate::task::fdtable::fd_install(file, fd_flags)
 }
 
 /// The inotify instance open at `fd`: EBADF, or EINVAL for another file
 fn inotify_of(fd: crate::task::Fd) -> KernelResult<Arc<Inotify>> {
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
     get_inotify(&file).ok_or(KernelError::InvalidArgument)
 }
 

@@ -285,7 +285,7 @@ pub const HK_WQ_MEM_RECLAIM: u32 = 1 << 0;
 pub const HK_WQ_UNBOUND: u32 = 1 << 1;
 pub const HK_WQ_HIGHPRI: u32 = 1 << 2;
 
-/// DMA transfer direction (match `hw::dma::DmaDirection`).
+/// DMA transfer direction (match `mm::dma::DmaDirection`).
 pub const HK_DMA_TO_DEVICE: u32 = 0;
 pub const HK_DMA_FROM_DEVICE: u32 = 1;
 pub const HK_DMA_BIDIRECTIONAL: u32 = 2;
@@ -314,11 +314,14 @@ pub const HK_NET_SKB_PAD: usize = 64;
 /// Ethtool driver string length (match `net::ethtool::ETH_GSTRING_LEN`).
 pub const HK_ETH_GSTRING_LEN: usize = 32;
 
-/// Console flags (match `console::ConsoleFlags`).
+/// Console flags (match `printk::console::ConsoleFlags`).
 pub const HK_CON_ENABLED: u16 = 1 << 0;
 pub const HK_CON_BOOT: u16 = 1 << 1;
 pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
 pub const HK_CON_CONSDEV: u16 = 1 << 3;
+
+/// Standard wakeup threshold for TTY write buffers (Linux `WAKEUP_CHARS`).
+pub const HK_TTY_WAKEUP_CHARS: usize = 256;
 
 /// PCI wildcard ID (match `hw::pci::driver::PCI_ANY_ID`).
 pub const HK_PCI_ANY_ID: u32 = !0;
@@ -681,7 +684,7 @@ impl Default for HkQueueLimits {
     }
 }
 
-/// Disk geometry for `HDIO_GETGEO` (matches `block::gendisk::HdGeometry`).
+/// Disk geometry for `HDIO_GETGEO` (matches `block::genhd::HdGeometry`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HkHdGeometry {

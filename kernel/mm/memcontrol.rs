@@ -21,14 +21,14 @@
 //!   `parent` chain, and on breach runs memcg-scoped reclaim before triggering
 //!   `mm::reclaim::oom_kill::out_of_memory(OomScope::Memcg)`.
 
-use alloc::format;
-use alloc::string::ToString;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::any::Any;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use spin::Once;
+
+use crate::fs::seq_file::SeqBuf;
 
 use crate::sync::{IrqRwLock, IrqSpinlock};
 use crate::util::bitmap;
@@ -40,7 +40,7 @@ use crate::cgroup::{Cgroup, CgroupSubsysState};
 use crate::mm::PAGE_SIZE;
 
 /// Unlimited memory
-pub const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
+const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
 
 /// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16;
 /// fixed-size table in BSS so `reserve_memcg_slot` and `publish_memcg_slot`
@@ -329,7 +329,7 @@ impl MemoryState {
         pages: u64,
         kind: ChargeKind,
     ) -> Result<(), Arc<MemoryState>> {
-        try_charge_hierarchy(self, (pages * PAGE_SIZE) as i64, kind, false)
+        try_charge_hierarchy(self, (pages * PAGE_SIZE) as i64, Some(kind), false)
     }
 
     /// Host-test hierarchical uncharge helper
@@ -368,7 +368,7 @@ impl MemoryState {
     }
 
     /// Headroom below `memory.max` in bytes (Linux `mem_cgroup_margin`)
-    pub fn margin(&self) -> u64 {
+    fn margin(&self) -> u64 {
         self.max().saturating_sub(self.current())
     }
 
@@ -406,7 +406,7 @@ pub fn bind_cgroup(css: &CgroupSubsysState, cg: &Arc<Cgroup>) {
 /// breakdown counter; when `None`, breakdown is tracked in per-CPU stock.
 /// On failure, rolls back every descendant already charged and returns the
 /// ancestor `MemoryState` whose `memory.max` was exceeded.
-fn try_charge_hierarchy_inner(
+fn try_charge_hierarchy(
     leaf: &Arc<MemoryState>,
     bytes: i64,
     kind: Option<ChargeKind>,
@@ -451,21 +451,10 @@ fn try_charge_hierarchy_inner(
     Ok(())
 }
 
-/// Try charging `bytes` hierarchically from `leaf` up to (but excluding) root,
-/// including breakdown accounting.
-fn try_charge_hierarchy(
-    leaf: &Arc<MemoryState>,
-    bytes: i64,
-    kind: ChargeKind,
-    force: bool,
-) -> Result<(), Arc<MemoryState>> {
-    try_charge_hierarchy_inner(leaf, bytes, Some(kind), force)
-}
-
 /// Fast-path charge using the local CPU's pre-charged stock before touching
 /// hierarchical global counters.
-#[cfg(not(test))]
-fn try_charge_with_stock(
+fn try_charge_with_stock<O: MemcgOps>(
+    ops: &mut O,
     leaf: &Arc<MemoryState>,
     pages: u64,
     kind: ChargeKind,
@@ -475,13 +464,17 @@ fn try_charge_with_stock(
     let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
 
     // 1. Local per-CPU stock hit: zero global atomics.
-    {
-        let mut st = MEMCG_STOCK.this().0.lock();
+    let hit = ops.with_local_stock(|st| {
         if st.slot_id == slot_id && st.nr_pages >= pages {
             st.nr_pages -= pages;
             st.kind_delta[kind as usize] = st.kind_delta[kind as usize].saturating_add(bytes);
-            return Ok(());
+            true
+        } else {
+            false
         }
+    });
+    if hit {
+        return Ok(());
     }
 
     // 2. Stock miss: try charging a full batch so subsequent page faults stay
@@ -489,10 +482,9 @@ fn try_charge_with_stock(
     let batch = pages.max(CHARGE_BATCH);
     if batch > pages {
         let batch_bytes = (batch.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
-        if try_charge_hierarchy_inner(leaf, batch_bytes, None, force).is_ok() {
+        if try_charge_hierarchy(leaf, batch_bytes, None, force).is_ok() {
             let extra = batch - pages;
-            let displaced = {
-                let mut st = MEMCG_STOCK.this().0.lock();
+            let displaced = ops.with_local_stock(|st| {
                 if st.slot_id == slot_id {
                     st.nr_pages = st.nr_pages.saturating_add(extra);
                     st.kind_delta[kind as usize] =
@@ -505,16 +497,16 @@ fn try_charge_with_stock(
                     st.kind_delta[kind as usize] = bytes;
                     old
                 }
-            };
+            });
             if let Some((old_slot, old_pages, old_deltas)) = displaced {
-                flush_stock_batch(old_slot, old_pages, old_deltas);
+                ops.flush_stock_batch(old_slot, old_pages, old_deltas);
             }
             return Ok(());
         }
     }
 
     // 3. Exact fallback (near `memory.max` or large multi-page charge).
-    try_charge_hierarchy(leaf, bytes, kind, force)
+    try_charge_hierarchy(leaf, bytes, Some(kind), force)
 }
 
 /// Uncharge `bytes` from `leaf` and all its non-root ancestors.
@@ -575,7 +567,6 @@ pub fn uncharge_page_tag(tag: u16, pages: u64) {
 /// nesting `MEMCG_TABLE` inside `LRUVEC.lock`.
 ///
 /// Scans only occupied slots via `live_mask` instead of all 2048 entries.
-#[cfg(not(test))]
 fn subtree_slot_mask(root: &MemoryState) -> [u64; MEMCG_SLOT_WORDS] {
     let mut mask = [0u64; MEMCG_SLOT_WORDS];
     let root_slot = root.slot_id;
@@ -603,7 +594,7 @@ fn subtree_slot_mask(root: &MemoryState) -> [u64; MEMCG_SLOT_WORDS] {
 /// to check whether `phys` is charged to a cgroup in `mask`.
 #[inline]
 pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool {
-    let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) else {
+    let Some(pg) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return false;
     };
     let slot = usize::from(pg.memcg_id() & SLOT_MASK);
@@ -624,6 +615,142 @@ fn effective_memory_state(mut cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MemcgOom {
+    Killed,
+    Retry,
+    InProgress,
+    NoVictim,
+}
+
+/// Environment seam for memcg charging and OOM synchronization (matching
+/// `vmscan::ReclaimOps`). Monomorphized over zero-sized [`KernelMemcgOps`] in
+/// production and over an in-memory mock in host unit tests.
+trait MemcgOps {
+    fn can_sleep(&self) -> bool;
+    fn in_atomic(&self) -> bool;
+    fn current_memcg(&self) -> Option<Arc<MemoryState>>;
+    fn current_has_flag(&self, flag: u32) -> bool;
+    fn current_set_flag(&mut self, flag: u32);
+    fn fatal_signal_pending(&self) -> bool;
+    fn with_local_stock<R>(&mut self, f: impl FnOnce(&mut CpuStock) -> R) -> R;
+    fn flush_stock_batch(&mut self, slot_id: u16, nr_pages: u64, kind_delta: [i64; 4]);
+    fn drain_all_stocks(&mut self);
+    fn stamp_page(&mut self, phys: u64, kind: ChargeKind, slot_id: u16);
+    fn reclaim_memcg_pages(&mut self, over: &MemoryState) -> usize;
+    fn run_oom(&mut self, over: &MemoryState, need_bytes: u64) -> Option<MemcgOom>;
+    fn yield_now(&mut self);
+    fn sleep_one_tick(&mut self);
+}
+
+/// Production memcg environment backend (zero-sized: fully inlined).
+struct KernelMemcgOps;
+
+impl MemcgOps for KernelMemcgOps {
+    #[inline]
+    fn can_sleep(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            crate::task::sched::can_sleep()
+        }
+        #[cfg(test)]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn in_atomic(&self) -> bool {
+        crate::sync::in_atomic()
+    }
+
+    #[inline]
+    fn current_memcg(&self) -> Option<Arc<MemoryState>> {
+        #[cfg(not(test))]
+        {
+            let cur = crate::task::current::current();
+            let cg = crate::cgroup::get_task_cgroup(&cur)?;
+            effective_memory_state(cg)
+        }
+        #[cfg(test)]
+        {
+            None
+        }
+    }
+
+    #[inline]
+    fn current_has_flag(&self, flag: u32) -> bool {
+        crate::task::current::current().has_flag(flag)
+    }
+
+    #[inline]
+    fn current_set_flag(&mut self, flag: u32) {
+        crate::task::current::current().set_flag(flag);
+    }
+
+    #[inline]
+    fn fatal_signal_pending(&self) -> bool {
+        crate::signal::fatal_signal_pending()
+    }
+
+    #[inline]
+    fn with_local_stock<R>(&mut self, f: impl FnOnce(&mut CpuStock) -> R) -> R {
+        let mut st = MEMCG_STOCK.this().0.lock();
+        f(&mut st)
+    }
+
+    #[inline]
+    fn flush_stock_batch(&mut self, slot_id: u16, nr_pages: u64, kind_delta: [i64; 4]) {
+        flush_stock_batch(slot_id, nr_pages, kind_delta);
+    }
+
+    #[inline]
+    fn drain_all_stocks(&mut self) {
+        drain_all_stocks(None);
+    }
+
+    #[inline]
+    fn stamp_page(&mut self, phys: u64, kind: ChargeKind, slot_id: u16) {
+        if let Some(pg) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys)) {
+            pg.set_memcg_id(make_tag(kind, slot_id));
+        }
+    }
+
+    #[inline]
+    fn reclaim_memcg_pages(&mut self, over: &MemoryState) -> usize {
+        let mask = subtree_slot_mask(over);
+        crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
+            crate::mm::reclaim::vmscan::try_to_free_memcg_pages(
+                crate::mm::reclaim::vmscan::SWAP_CLUSTER_MAX,
+                &mask,
+            )
+        })
+    }
+
+    #[inline]
+    fn run_oom(&mut self, over: &MemoryState, need_bytes: u64) -> Option<MemcgOom> {
+        let oom_cg = over.cgroup.get().and_then(Weak::upgrade)?;
+        let limit_pages = (over.max() / PAGE_SIZE).max(1);
+        Some(mem_cgroup_out_of_memory(
+            over,
+            oom_cg,
+            need_bytes,
+            limit_pages,
+        ))
+    }
+
+    #[inline]
+    fn yield_now(&mut self) {
+        crate::task::sched::yield_now();
+    }
+
+    #[inline]
+    fn sleep_one_tick(&mut self) {
+        let wake = crate::task::sched::get_ticks().saturating_add(1);
+        crate::task::sched::sleep_current_until(wake);
+    }
+}
+
 /// Charge `pages` frames starting at physical address `phys` to the current
 /// task's effective memory cgroup (Linux `mem_cgroup_charge`).
 ///
@@ -632,37 +759,31 @@ fn effective_memory_state(mut cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
 /// `oom_synchronize()` (when `IN_PAGEFAULT` is set, so `mmap_lock` is
 /// dropped first — Linux `mem_cgroup_oom_synchronize`) or runs one OOM kill
 /// attempt for non-fault callers.
-#[cfg(not(test))]
 pub fn try_charge_current(phys: u64, pages: u64, kind: ChargeKind) -> Result<(), KernelError> {
-    try_charge_current_inner(phys, pages, kind, true)
+    try_charge_inner(&mut KernelMemcgOps, phys, pages, kind, true)
 }
 
 /// Like [`try_charge_current`] without triggering OOM kill or setting
 /// `PF_MEMCG_OOM` (used by 2 MiB THP fallback so a 4 KiB retry can proceed).
-#[cfg(not(test))]
 pub fn try_charge_current_no_oom(
     phys: u64,
     pages: u64,
     kind: ChargeKind,
 ) -> Result<(), KernelError> {
-    try_charge_current_inner(phys, pages, kind, false)
+    try_charge_inner(&mut KernelMemcgOps, phys, pages, kind, false)
 }
 
-#[cfg(not(test))]
-fn try_charge_current_inner(
+fn try_charge_inner<O: MemcgOps>(
+    ops: &mut O,
     phys: u64,
     pages: u64,
     kind: ChargeKind,
     allow_oom: bool,
 ) -> Result<(), KernelError> {
-    if pages == 0 || !crate::task::sched::can_sleep() {
+    if pages == 0 || !ops.can_sleep() {
         return Ok(());
     }
-    let cur = crate::task::current::current();
-    let Some(cg) = crate::cgroup::get_task_cgroup(&cur) else {
-        return Ok(());
-    };
-    let Some(state) = effective_memory_state(cg) else {
+    let Some(state) = ops.current_memcg() else {
         return Ok(());
     };
     let slot_id = state.slot_id;
@@ -671,49 +792,33 @@ fn try_charge_current_inner(
     }
 
     let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
-    let force = cur.has_flag(crate::task::pf::MEMALLOC);
+    let force = ops.current_has_flag(crate::task::pf::MEMALLOC);
 
     // Fast path (per-CPU stock + batching)
-    if try_charge_with_stock(&state, pages, kind, force).is_ok() {
-        if let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
-            pg.set_memcg_id(make_tag(kind, slot_id));
-        }
+    if try_charge_with_stock(ops, &state, pages, kind, force).is_ok() {
+        ops.stamp_page(phys, kind, slot_id);
         return Ok(());
     }
 
     // Drain per-CPU pre-charged stocks before entering direct reclaim/OOM so
     // unused stock cached on sibling CPUs does not cause spurious breaches.
-    drain_all_stocks(None);
+    ops.drain_all_stocks();
 
     // Slow path: memcg-scoped direct reclaim first (never holds OOM_LOCK or
     // TASKLIST; uses non-blocking page trylock in vmscan).
     let mut last_over = None;
     for _ in 0..4u32 {
-        match try_charge_hierarchy(&state, bytes, kind, false) {
+        match try_charge_hierarchy(&state, bytes, Some(kind), false) {
             Ok(()) => {
-                if let Some(pg) =
-                    crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                {
-                    pg.set_memcg_id(make_tag(kind, slot_id));
-                }
+                ops.stamp_page(phys, kind, slot_id);
                 return Ok(());
             }
             Err(over) => {
                 over.events_max.fetch_add(1, Ordering::Relaxed);
-                if !crate::sync::in_atomic() && !cur.has_flag(crate::task::pf::MEMALLOC) {
-                    let mask = subtree_slot_mask(&over);
-                    let freed = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-                        crate::mm::reclaim::vmscan::try_to_free_memcg_pages(
-                            crate::mm::reclaim::vmscan::SWAP_CLUSTER_MAX,
-                            &mask,
-                        )
-                    });
-                    if freed > 0 && try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) =
-                            crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                        {
-                            pg.set_memcg_id(make_tag(kind, slot_id));
-                        }
+                if !ops.in_atomic() && !ops.current_has_flag(crate::task::pf::MEMALLOC) {
+                    let freed = ops.reclaim_memcg_pages(&over);
+                    if freed > 0 && try_charge_hierarchy(&state, bytes, Some(kind), false).is_ok() {
+                        ops.stamp_page(phys, kind, slot_id);
                         return Ok(());
                     }
                     if freed == 0 {
@@ -737,80 +842,65 @@ fn try_charge_current_inner(
     // `pagefault_out_of_memory()` -> `oom_synchronize()` so `mmap_lock` is
     // released before taking `OOM_LOCK` / `TASKLIST` (Linux
     // `mem_cgroup_oom_synchronize`).
-    if cur.has_flag(crate::task::pf::IN_PAGEFAULT) {
-        cur.set_flag(crate::task::pf::MEMCG_OOM);
+    if ops.current_has_flag(crate::task::pf::IN_PAGEFAULT) {
+        ops.current_set_flag(crate::task::pf::MEMCG_OOM);
         return Err(KernelError::OutOfMemory);
     }
 
     // Non-fault path (e.g. buffered write): perform at most one OOM kill
     // attempt and one retry without a long sleep loop under VFS locks.
     if let Some(over) = last_over
-        && let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade)
+        && let Some(outcome) = ops.run_oom(&over, bytes as u64)
+        && finish_memcg_oom(ops, &over, outcome, false)
+        && !ops.fatal_signal_pending()
+        && try_charge_hierarchy(&state, bytes, Some(kind), false).is_ok()
     {
-        let limit_pages = (over.max() / PAGE_SIZE).max(1);
-        match mem_cgroup_out_of_memory(&over, oom_cg, bytes as u64, limit_pages) {
-            MemcgOom::Killed => {
-                over.events_oom.fetch_add(1, Ordering::Relaxed);
-                over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
-                if !crate::signal::fatal_signal_pending() {
-                    crate::task::sched::yield_now();
-                    if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) =
-                            crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                        {
-                            pg.set_memcg_id(make_tag(kind, slot_id));
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            MemcgOom::Retry => {
-                if !crate::signal::fatal_signal_pending()
-                    && try_charge_hierarchy(&state, bytes, kind, false).is_ok()
-                {
-                    if let Some(pg) =
-                        crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                    {
-                        pg.set_memcg_id(make_tag(kind, slot_id));
-                    }
-                    return Ok(());
-                }
-            }
-            MemcgOom::InProgress => {
-                if !crate::signal::fatal_signal_pending() {
-                    crate::task::sched::yield_now();
-                    if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
-                        if let Some(pg) =
-                            crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
-                        {
-                            pg.set_memcg_id(make_tag(kind, slot_id));
-                        }
-                        return Ok(());
-                    }
-                }
-            }
-            MemcgOom::NoVictim => {
-                over.events_oom.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        ops.stamp_page(phys, kind, slot_id);
+        return Ok(());
     }
-    cur.set_flag(crate::task::pf::MEMCG_OOM);
+    ops.current_set_flag(crate::task::pf::MEMCG_OOM);
     Err(KernelError::OutOfMemory)
 }
 
-#[cfg(not(test))]
-enum MemcgOom {
-    Killed,
-    Retry,
-    InProgress,
-    NoVictim,
+/// Update `memory.events` counters and pace retries after a memcg OOM attempt;
+/// returns `true` if the caller should retry.
+fn finish_memcg_oom<O: MemcgOps>(
+    ops: &mut O,
+    over: &MemoryState,
+    outcome: MemcgOom,
+    sleep_in_progress: bool,
+) -> bool {
+    match outcome {
+        MemcgOom::Killed => {
+            over.events_oom.fetch_add(1, Ordering::Relaxed);
+            over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
+            if !ops.fatal_signal_pending() {
+                ops.yield_now();
+            }
+            true
+        }
+        MemcgOom::Retry => true,
+        MemcgOom::InProgress => {
+            if !ops.fatal_signal_pending() {
+                if sleep_in_progress {
+                    ops.sleep_one_tick();
+                } else {
+                    ops.yield_now();
+                }
+            }
+            true
+        }
+        MemcgOom::NoVictim => {
+            over.events_oom.fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
 }
 
 /// The OOM killer for `cgroup`'s subtree, limited to `limit_pages`
 /// (Linux mem_cgroup_out_of_memory): sleeps killably for the OOM lock
 /// and rechecks headroom under it so a second charger whose peer's
 /// victim already freed memory does not kill another process.
-#[cfg(not(test))]
 fn mem_cgroup_out_of_memory(
     over: &MemoryState,
     cgroup: Arc<Cgroup>,
@@ -842,13 +932,12 @@ fn mem_cgroup_out_of_memory(
 /// fault should retry (a victim was killed, an OOM is in progress, or
 /// usage already dropped below `memory.max`), or `false` if no killable
 /// victim exists and the caller must terminate `current`.
-#[cfg(not(test))]
 pub fn oom_synchronize() -> bool {
-    let cur = crate::task::current::current();
-    let Some(cg) = crate::cgroup::get_task_cgroup(&cur) else {
-        return true;
-    };
-    let Some(state) = effective_memory_state(cg) else {
+    oom_synchronize_with(&mut KernelMemcgOps)
+}
+
+fn oom_synchronize_with<O: MemcgOps>(ops: &mut O) -> bool {
+    let Some(state) = ops.current_memcg() else {
         return true;
     };
     // Find the lowest ancestor at or near its `memory.max`.
@@ -866,52 +955,11 @@ pub fn oom_synchronize() -> bool {
         // Memory became available while unwinding the fault; retry.
         return true;
     };
-    let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade) else {
+    let Some(outcome) = ops.run_oom(&over, PAGE_SIZE) else {
         over.events_oom.fetch_add(1, Ordering::Relaxed);
         return false;
     };
-    let limit_pages = (over.max() / PAGE_SIZE).max(1);
-    match mem_cgroup_out_of_memory(&over, oom_cg, PAGE_SIZE, limit_pages) {
-        MemcgOom::Killed => {
-            over.events_oom.fetch_add(1, Ordering::Relaxed);
-            over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
-            if !crate::signal::fatal_signal_pending() {
-                crate::task::sched::yield_now();
-            }
-            true
-        }
-        MemcgOom::Retry => true,
-        MemcgOom::InProgress => {
-            if !crate::signal::fatal_signal_pending() {
-                let wake = crate::task::sched::get_ticks().saturating_add(1);
-                crate::task::sched::sleep_current_until(wake);
-            }
-            true
-        }
-        MemcgOom::NoVictim => {
-            over.events_oom.fetch_add(1, Ordering::Relaxed);
-            false
-        }
-    }
-}
-
-#[cfg(test)]
-pub fn try_charge_current(_phys: u64, _pages: u64, _kind: ChargeKind) -> Result<(), KernelError> {
-    Ok(())
-}
-
-#[cfg(test)]
-pub fn try_charge_current_no_oom(
-    _phys: u64,
-    _pages: u64,
-    _kind: ChargeKind,
-) -> Result<(), KernelError> {
-    Ok(())
-}
-
-#[cfg(test)]
-pub fn oom_synchronize() -> bool {
-    true
+    finish_memcg_oom(ops, &over, outcome, true)
 }
 
 impl CssPrivate for MemoryState {
@@ -997,18 +1045,15 @@ static MEMORY_FILES: [ControlFile; 4] = [
 ];
 
 /// Read memory.max
-fn memory_max_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
-    if let Some(state) = css.private_as::<MemoryState>() {
-        let max = state.max();
-        let content = if max == MEMORY_MAX_UNLIMITED {
-            "max\n".to_string()
-        } else {
-            format!("{}\n", max)
-        };
-        Ok(content.into_bytes())
+fn memory_max_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
+    let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
+    let max = state.max();
+    if max == MEMORY_MAX_UNLIMITED {
+        let _ = out.write_str("max\n");
     } else {
-        Err(KernelError::Io)
+        let _ = writeln!(out, "{max}");
     }
+    Ok(())
 }
 
 /// Write memory.max
@@ -1051,14 +1096,15 @@ fn parse_memory_size(s: &str) -> Result<u64, KernelError> {
 }
 
 /// Read memory.current
-fn memory_current_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn memory_current_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
     drain_all_stocks(None);
-    Ok(format!("{}\n", state.current()).into_bytes())
+    let _ = writeln!(out, "{}", state.current());
+    Ok(())
 }
 
 /// Read memory.stat
-fn memory_stat_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn memory_stat_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
     drain_all_stocks(None);
     let anon = state
@@ -1077,16 +1123,21 @@ fn memory_stat_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
         .kind_counter(ChargeKind::Shmem)
         .load(Ordering::Relaxed)
         .max(0);
-    Ok(format!("anon {anon}\nfile {file}\nkernel {kernel}\nshmem {shmem}\n").into_bytes())
+    let _ = writeln!(
+        out,
+        "anon {anon}\nfile {file}\nkernel {kernel}\nshmem {shmem}"
+    );
+    Ok(())
 }
 
 /// Read memory.events
-fn memory_events_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn memory_events_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let state = css.private_as::<MemoryState>().ok_or(KernelError::Io)?;
     let max = state.events_max.load(Ordering::Relaxed);
     let oom = state.events_oom.load(Ordering::Relaxed);
     let oom_kill = state.events_oom_kill.load(Ordering::Relaxed);
-    Ok(format!("max {max}\noom {oom}\noom_kill {oom_kill}\n").into_bytes())
+    let _ = writeln!(out, "max {max}\noom {oom}\noom_kill {oom_kill}");
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1122,13 +1173,13 @@ mod tests {
         child.set_max(16384);
 
         // Two pages fit in both child (16K) and parent (8K)
-        assert!(try_charge_hierarchy(&child, 4096, ChargeKind::Anon, false).is_ok());
-        assert!(try_charge_hierarchy(&child, 4096, ChargeKind::File, false).is_ok());
+        assert!(try_charge_hierarchy(&child, 4096, Some(ChargeKind::Anon), false).is_ok());
+        assert!(try_charge_hierarchy(&child, 4096, Some(ChargeKind::File), false).is_ok());
         assert_eq!(child.current(), 8192);
         assert_eq!(parent.current(), 8192);
 
         // Third page breaches parent's 8K limit -> child must roll back cleanly
-        let err = try_charge_hierarchy(&child, 4096, ChargeKind::Anon, false).unwrap_err();
+        let err = try_charge_hierarchy(&child, 4096, Some(ChargeKind::Anon), false).unwrap_err();
         assert!(Arc::ptr_eq(&err, &parent));
         assert_eq!(child.current(), 8192);
         assert_eq!(parent.current(), 8192);
@@ -1165,5 +1216,251 @@ mod tests {
         // Force-charge past max still saturates margin at 0
         assert!(st.try_charge_one(4096, true));
         assert_eq!(st.margin(), 0);
+    }
+
+    struct TestMemcgOps {
+        can_sleep: bool,
+        in_atomic: bool,
+        memcg: Option<Arc<MemoryState>>,
+        flags: u32,
+        fatal_signal: bool,
+        stock: CpuStock,
+        flushed: alloc::vec::Vec<(u16, u64, [i64; 4])>,
+        drained: usize,
+        stamped: alloc::vec::Vec<(u64, ChargeKind, u16)>,
+        reclaim_calls: usize,
+        reclaim_free_bytes: i64,
+        oom_calls: usize,
+        oom_outcome: Option<MemcgOom>,
+        oom_free_bytes: i64,
+        yields: usize,
+        sleeps: usize,
+    }
+
+    impl TestMemcgOps {
+        fn new(memcg: Arc<MemoryState>) -> Self {
+            Self {
+                can_sleep: true,
+                in_atomic: false,
+                memcg: Some(memcg),
+                flags: 0,
+                fatal_signal: false,
+                stock: CpuStock::empty(),
+                flushed: alloc::vec::Vec::new(),
+                drained: 0,
+                stamped: alloc::vec::Vec::new(),
+                reclaim_calls: 0,
+                reclaim_free_bytes: 0,
+                oom_calls: 0,
+                oom_outcome: Some(MemcgOom::NoVictim),
+                oom_free_bytes: 0,
+                yields: 0,
+                sleeps: 0,
+            }
+        }
+    }
+
+    impl MemcgOps for TestMemcgOps {
+        fn can_sleep(&self) -> bool {
+            self.can_sleep
+        }
+        fn in_atomic(&self) -> bool {
+            self.in_atomic
+        }
+        fn current_memcg(&self) -> Option<Arc<MemoryState>> {
+            self.memcg.clone()
+        }
+        fn current_has_flag(&self, flag: u32) -> bool {
+            (self.flags & flag) != 0
+        }
+        fn current_set_flag(&mut self, flag: u32) {
+            self.flags |= flag;
+        }
+        fn fatal_signal_pending(&self) -> bool {
+            self.fatal_signal
+        }
+        fn with_local_stock<R>(&mut self, f: impl FnOnce(&mut CpuStock) -> R) -> R {
+            f(&mut self.stock)
+        }
+        fn flush_stock_batch(&mut self, slot_id: u16, nr_pages: u64, kind_delta: [i64; 4]) {
+            self.flushed.push((slot_id, nr_pages, kind_delta));
+        }
+        fn drain_all_stocks(&mut self) {
+            self.drained += 1;
+            if !self.stock.is_empty() {
+                let (slot, nr, deltas) = self.stock.take();
+                if let Some(st) = self.memcg.as_ref().filter(|s| s.slot_id == slot)
+                    && nr > 0
+                {
+                    let bytes = (nr * PAGE_SIZE) as i64;
+                    let mut cur: Option<&MemoryState> = Some(st);
+                    while let Some(c) = cur {
+                        c.current.fetch_sub(bytes, Ordering::AcqRel);
+                        cur = c.parent.as_deref();
+                    }
+                }
+                self.flushed.push((slot, nr, deltas));
+            }
+        }
+        fn stamp_page(&mut self, phys: u64, kind: ChargeKind, slot_id: u16) {
+            self.stamped.push((phys, kind, slot_id));
+        }
+        fn reclaim_memcg_pages(&mut self, over: &MemoryState) -> usize {
+            self.reclaim_calls += 1;
+            if self.reclaim_free_bytes > 0 {
+                let b = self.reclaim_free_bytes;
+                self.reclaim_free_bytes = 0;
+                uncharge_hierarchy(over, b, ChargeKind::Anon);
+                (b as u64 / PAGE_SIZE) as usize
+            } else {
+                0
+            }
+        }
+        fn run_oom(&mut self, over: &MemoryState, _need_bytes: u64) -> Option<MemcgOom> {
+            self.oom_calls += 1;
+            if self.oom_free_bytes > 0 {
+                let b = self.oom_free_bytes;
+                self.oom_free_bytes = 0;
+                uncharge_hierarchy(over, b, ChargeKind::Anon);
+            }
+            self.oom_outcome
+        }
+        fn yield_now(&mut self) {
+            self.yields += 1;
+        }
+        fn sleep_one_tick(&mut self) {
+            self.sleeps += 1;
+        }
+    }
+
+    #[test]
+    fn stock_batch_hit_displacement_and_exact_fallback() {
+        let root = Arc::new(MemoryState::with_slot(0, None));
+        let a = Arc::new(MemoryState::with_slot(1, Some(root.clone())));
+        let b = Arc::new(MemoryState::with_slot(2, Some(root)));
+        a.set_max(64 * PAGE_SIZE);
+        b.set_max(2 * PAGE_SIZE);
+        let mut ops = TestMemcgOps::new(a.clone());
+
+        // First charge fills CHARGE_BATCH (32 pages) in local stock.
+        assert!(try_charge_with_stock(&mut ops, &a, 1, ChargeKind::Anon, false).is_ok());
+        assert_eq!(a.current(), CHARGE_BATCH * PAGE_SIZE);
+        assert_eq!(ops.stock.slot_id, 1);
+        assert_eq!(ops.stock.nr_pages, CHARGE_BATCH - 1);
+
+        // Second charge hits local stock with no extra global charge.
+        assert!(try_charge_with_stock(&mut ops, &a, 3, ChargeKind::File, false).is_ok());
+        assert_eq!(a.current(), CHARGE_BATCH * PAGE_SIZE);
+        assert_eq!(ops.stock.nr_pages, CHARGE_BATCH - 4);
+
+        // Near `memory.max` (< CHARGE_BATCH), `b` falls back to exact charge
+        // without disturbing `a`'s stock.
+        assert!(try_charge_with_stock(&mut ops, &b, 1, ChargeKind::Anon, false).is_ok());
+        assert_eq!(b.current(), PAGE_SIZE);
+        assert!(ops.flushed.is_empty());
+
+        // Raising `b`'s limit lets batch charge succeed and flushes `a`'s stock.
+        b.set_max(64 * PAGE_SIZE);
+        assert!(try_charge_with_stock(&mut ops, &b, 1, ChargeKind::Anon, false).is_ok());
+        assert_eq!(ops.flushed.len(), 1);
+        assert_eq!(ops.flushed[0].0, 1);
+        assert_eq!(ops.flushed[0].1, CHARGE_BATCH - 4);
+    }
+
+    #[test]
+    fn try_charge_reclaim_thp_pagefault_and_nonfault_oom() {
+        let root = Arc::new(MemoryState::with_slot(0, None));
+        let cg = Arc::new(MemoryState::with_slot(3, Some(root)));
+        cg.set_max(2 * PAGE_SIZE);
+        let mut ops = TestMemcgOps::new(cg.clone());
+
+        // Fill up to memory.max (2 pages).
+        assert!(try_charge_inner(&mut ops, 0x1000, 2, ChargeKind::Anon, true).is_ok());
+        assert_eq!(ops.stamped, alloc::vec![(0x1000, ChargeKind::Anon, 3)]);
+
+        // Reclaim frees 1 page -> charge succeeds and events.max increments.
+        ops.reclaim_free_bytes = PAGE_SIZE as i64;
+        assert!(try_charge_inner(&mut ops, 0x2000, 1, ChargeKind::Anon, true).is_ok());
+        assert_eq!(ops.reclaim_calls, 1);
+        assert_eq!(cg.events_max.load(Ordering::Relaxed), 1);
+        assert_eq!(ops.oom_calls, 0);
+
+        // allow_oom = false (THP fallback): returns OutOfMemory without setting PF_MEMCG_OOM.
+        assert_eq!(
+            try_charge_inner(&mut ops, 0x3000, 1, ChargeKind::Anon, false),
+            Err(KernelError::OutOfMemory)
+        );
+        assert_eq!(ops.flags & crate::task::pf::MEMCG_OOM, 0);
+        assert_eq!(ops.oom_calls, 0);
+
+        // Inside page fault: defers OOM to oom_synchronize() and sets PF_MEMCG_OOM.
+        ops.flags = crate::task::pf::IN_PAGEFAULT;
+        assert_eq!(
+            try_charge_inner(&mut ops, 0x4000, 1, ChargeKind::Anon, true),
+            Err(KernelError::OutOfMemory)
+        );
+        assert_ne!(ops.flags & crate::task::pf::MEMCG_OOM, 0);
+        assert_eq!(ops.oom_calls, 0);
+
+        // Non-fault path: invokes OOM kill, frees memory, and retries cleanly.
+        ops.flags = 0;
+        ops.oom_outcome = Some(MemcgOom::Killed);
+        ops.oom_free_bytes = PAGE_SIZE as i64;
+        assert!(try_charge_inner(&mut ops, 0x5000, 1, ChargeKind::File, true).is_ok());
+        assert_eq!(ops.oom_calls, 1);
+        assert_eq!(ops.yields, 1);
+        assert_eq!(cg.events_oom.load(Ordering::Relaxed), 1);
+        assert_eq!(cg.events_oom_kill.load(Ordering::Relaxed), 1);
+
+        // Fatal signal pending aborts post-OOM retry even if memory was freed.
+        ops.fatal_signal = true;
+        ops.oom_outcome = Some(MemcgOom::Killed);
+        ops.oom_free_bytes = PAGE_SIZE as i64;
+        assert_eq!(
+            try_charge_inner(&mut ops, 0x6000, 1, ChargeKind::Anon, true),
+            Err(KernelError::OutOfMemory)
+        );
+        assert_ne!(ops.flags & crate::task::pf::MEMCG_OOM, 0);
+    }
+
+    #[test]
+    fn oom_synchronize_paths() {
+        let root = Arc::new(MemoryState::with_slot(0, None));
+        let cg = Arc::new(MemoryState::with_slot(4, Some(root)));
+        cg.set_max(2 * PAGE_SIZE);
+        let mut ops = TestMemcgOps::new(cg.clone());
+
+        // Headroom available: returns true without invoking OOM.
+        assert!(oom_synchronize_with(&mut ops));
+        assert_eq!(ops.oom_calls, 0);
+
+        // Fill to max so `current + PAGE_SIZE > max`.
+        assert!(
+            try_charge_hierarchy(&cg, (2 * PAGE_SIZE) as i64, Some(ChargeKind::Anon), false)
+                .is_ok()
+        );
+
+        // Killed -> bumps oom + oom_kill, yields, returns true.
+        ops.oom_outcome = Some(MemcgOom::Killed);
+        assert!(oom_synchronize_with(&mut ops));
+        assert_eq!(cg.events_oom.load(Ordering::Relaxed), 1);
+        assert_eq!(cg.events_oom_kill.load(Ordering::Relaxed), 1);
+        assert_eq!(ops.yields, 1);
+
+        // InProgress -> sleeps one tick, returns true.
+        ops.oom_outcome = Some(MemcgOom::InProgress);
+        assert!(oom_synchronize_with(&mut ops));
+        assert_eq!(ops.sleeps, 1);
+
+        // NoVictim -> bumps oom, returns false.
+        ops.oom_outcome = Some(MemcgOom::NoVictim);
+        assert!(!oom_synchronize_with(&mut ops));
+        assert_eq!(cg.events_oom.load(Ordering::Relaxed), 2);
+        assert_eq!(cg.events_oom_kill.load(Ordering::Relaxed), 1);
+
+        // Gone cgroup (run_oom returns None) -> bumps oom, returns false.
+        ops.oom_outcome = None;
+        assert!(!oom_synchronize_with(&mut ops));
+        assert_eq!(cg.events_oom.load(Ordering::Relaxed), 3);
     }
 }

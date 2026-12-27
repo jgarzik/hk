@@ -2,15 +2,24 @@
 //! sched_getscheduler, sched_setscheduler, sched_getparam,
 //! sched_setparam, sched_getaffinity, sched_setaffinity,
 //! sched_get_priority_max, sched_get_priority_min,
-//! sched_rr_get_interval and getcpu
+//! sched_rr_get_interval, sched_yield and getcpu
 
 use super::core::SchedAttr;
+use super::entity::SchedParam;
+use crate::task::Task;
 use crate::task::current::{current_euid, current_pgid, current_pid_ns, current_tid, current_uid};
 use crate::task::tasklist::TaskRef;
-use crate::task::{SchedParam, Task};
 use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
+
+/// sys_sched_yield - yield the processor
+///
+/// Causes the calling thread to relinquish the CPU. The thread is moved
+/// to the end of the queue for its priority and a new thread gets to run.
+pub fn sys_sched_yield() {
+    super::yield_now();
+}
 
 /// sys_getcpu - the CPU the calling thread runs on and that CPU's NUMA
 /// node, each stored if its pointer is not NULL (EFAULT if a store
@@ -49,8 +58,8 @@ pub fn sys_getpriority(which: i32, who: i32) -> KernelResult<i64> {
 /// a user's under RCU. `f` takes no TASKLIST and only spin locks.
 /// EINVAL for a bad `which`.
 fn for_each_prio_task(which: i32, who: i32, mut f: impl FnMut(&Task)) -> KernelResult<()> {
+    use super::entity::{PRIO_PGRP, PRIO_PROCESS, PRIO_USER};
     use crate::task::pid::{find_pgrp, from_vnr_or};
-    use crate::task::{PRIO_PGRP, PRIO_PROCESS, PRIO_USER};
     // `who` is an int (id_t): a negative pid or pgid names none
     let id = u64::from(who as u32);
     match which {
@@ -62,7 +71,7 @@ fn for_each_prio_task(which: i32, who: i32, mut f: impl FnMut(&Task)) -> KernelR
         }
         PRIO_PGRP if who >= 0 => {
             let pgid = from_vnr_or(id, current_pgid());
-            if let Some(pg) = pgid.and_then(|n| find_pgrp(&crate::ns::INIT_PID_NS, n)) {
+            if let Some(pg) = pgid.and_then(|n| find_pgrp(crate::ns::init_pid_ns(), n)) {
                 let table = crate::task::tasklist::TASKLIST.read();
                 for t in table.pgrp_threads(&pg) {
                     f(t.task);
@@ -126,7 +135,7 @@ fn set_one_prio(
     // signal struct borrowed: the caller may hold TASKLIST, under
     // which nothing is released)
     let rlim = t
-        .cpu_group()
+        .signal()
         .and_then(|s| s.get_rlimit(crate::task::rlimit::RLIMIT_NICE))
         .map_or(crate::task::rlimit::RLIM_INFINITY, |r| r.rlim_cur);
     let lower = niceval < cur_nice;
@@ -144,7 +153,7 @@ fn set_one_prio(
 /// thread `which` and `who` name (Linux set_one_prio each): the first
 /// success clears ESRCH, an error stays. EINVAL for a bad `which`.
 pub fn sys_setpriority(which: i32, who: i32, niceval: i32) -> KernelResult<()> {
-    use crate::task::{PRIO_MAX, PRIO_MIN};
+    use super::entity::{PRIO_MAX, PRIO_MIN};
     let niceval = niceval.clamp(PRIO_MIN, PRIO_MAX);
     let caller_euid = current_euid();
     let mut ret = Err(KernelError::NoProcess);
@@ -222,7 +231,8 @@ fn sched_target(pid: i64) -> KernelResult<TaskRef> {
 /// raise past it), leaving SCHED_IDLE only as far as RLIMIT_NICE allows
 /// its nice, and never clearing its SCHED_RESET_ON_FORK
 fn check_setscheduler(t: &Task, attr: SchedAttr, euid: crate::task::Uid) -> KernelResult<()> {
-    use crate::task::{CAP_SYS_NICE, SCHED_IDLE, capable, is_rt_policy};
+    use super::entity::{SCHED_IDLE, is_rt_policy};
+    use crate::task::{CAP_SYS_NICE, capable};
     if capable(CAP_SYS_NICE) {
         return Ok(());
     }
@@ -383,7 +393,7 @@ pub fn sys_sched_setaffinity(pid: i32, cpusetsize: u32, mask_ptr: UserPtr<u8>) -
 /// sys_sched_get_priority_max - return maximum RT priority for a scheduling policy
 /// (Linux kernel/sched/syscalls.c: MAX_RT_PRIO - 1 = 99 for FIFO/RR, 0 for others)
 pub fn sys_sched_get_priority_max(policy: i32) -> KernelResult<i64> {
-    use crate::task::{
+    use super::entity::{
         SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RR,
     };
     match policy {
@@ -396,7 +406,7 @@ pub fn sys_sched_get_priority_max(policy: i32) -> KernelResult<i64> {
 /// sys_sched_get_priority_min - return minimum RT priority for a scheduling policy
 /// (Linux kernel/sched/syscalls.c: 1 for FIFO/RR, 0 for others)
 pub fn sys_sched_get_priority_min(policy: i32) -> KernelResult<i64> {
-    use crate::task::{
+    use super::entity::{
         SCHED_BATCH, SCHED_DEADLINE, SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SCHED_RR,
     };
     match policy {

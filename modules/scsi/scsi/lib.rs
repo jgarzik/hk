@@ -52,8 +52,15 @@ fn reports_reset(op: u8, c: &HkScsiCompletion) -> bool {
 fn parse_scan_field(tok: &str) -> ModResult<u64> {
     if tok == "-" {
         Ok(SCAN_WILD_CARD)
+    } else if tok.is_empty() {
+        Err(EINVAL)
     } else {
-        tok.parse::<u64>().map_err(|_| EINVAL)
+        // Linux drivers/scsi/scsi_sysfs.c check_set: simple_strtoull(src, &last, 0)
+        let (val, rest) = hk_mod::kstrtox::simple_strtoull(tok.as_bytes(), 0);
+        if !rest.is_empty() {
+            return Err(EINVAL);
+        }
+        Ok(val)
     }
 }
 
@@ -103,13 +110,14 @@ mod runtime {
         /// The midlayer, then its drivers; if one fails, what is up goes
         /// in reverse order
         fn new() -> ModResult<Self> {
-            let bus = Bus::register("scsi", ScsiBus)?;
-            let host_class = Class::register_simple("scsi_host")?;
-            let device_class = Class::register_simple("scsi_device")?;
+            let owner = hk_mod::sync::ModuleOwner::capture()?;
+            let bus = Bus::register("scsi", Some(&owner), ScsiBus)?;
+            let host_class = Class::register_simple("scsi_host", Some(&owner))?;
+            let device_class = Class::register_simple("scsi_device", Some(&owner))?;
             let host_index = try_arc(Ida::try_new()?)?;
-            let sd = sd::register(&bus)?;
+            let sd = sd::register(&bus, Some(&owner))?;
             Ok(Self {
-                sg: Sg::new()?,
+                sg: Sg::new(Some(&owner))?,
                 _sd: sd,
                 host_index,
                 device_class,

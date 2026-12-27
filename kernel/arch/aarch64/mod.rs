@@ -7,7 +7,7 @@ extern crate alloc;
 pub mod asid;
 pub mod barrier;
 pub mod cache;
-pub mod context;
+mod context;
 pub mod cpu;
 pub mod cpuinfo;
 pub mod dtb;
@@ -19,16 +19,16 @@ pub mod ioremap;
 pub mod ipi;
 pub mod irq;
 pub mod irq_stack;
-pub mod irqflags;
+mod irqflags;
 pub mod kmap;
-pub mod module;
+mod module;
 pub mod paging;
 pub mod pci_irq;
 pub mod percpu;
 pub mod power;
 pub mod ptrace;
 pub mod qspin;
-pub mod rtc;
+mod rtc;
 pub mod serial;
 pub mod signal;
 pub mod smp;
@@ -41,9 +41,8 @@ pub mod uapi;
 use core::arch::asm;
 
 use crate::arch::{
-    Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps,
-    LocalTimerOps, MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SchedArch,
-    SmpOps, TimekeeperOps, UserModeOps,
+    Arch, ArchBusOps, ContextOps, CpuOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps,
+    PlatformInfo, PlatformOps, PowerOps, SchedArch, SmpOps, TimekeeperOps, UserModeOps,
 };
 
 /// AArch64 trap frame for saving/restoring CPU state on exception entry
@@ -196,6 +195,22 @@ impl CpuOps for Aarch64Arch {
             );
         }
     }
+
+    #[inline]
+    fn wait_event() {
+        // SAFETY: `wfe` suspends the core until an event (`sev`) or interrupt arrives.
+        unsafe {
+            asm!("wfe", options(nostack));
+        }
+    }
+
+    #[inline]
+    fn send_event() {
+        // SAFETY: `dsb sy; sev` orders prior stores and wakes cores waiting in `wfe`.
+        unsafe {
+            asm!("dsb sy", "sev", options(nostack));
+        }
+    }
 }
 
 // HaltOps trait implementation
@@ -210,7 +225,7 @@ impl HaltOps for Aarch64Arch {
 }
 
 /// Early architecture initialization: CPU features, RTC (`_start_rust`
-/// set the PL011 up before anything else)
+/// resolves the DTB and initializes the PL011 before this)
 fn early_init() {
     // Initialize CPU features (FPU, etc.)
     cpu::init();
@@ -226,18 +241,27 @@ impl PlatformOps for Aarch64Arch {
         dtb::init_numa_topology()
     }
 
-    fn boot_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
+    fn boot_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
         dtb::extract_simple_framebuffer()
     }
 
     fn platform_info() -> Option<PlatformInfo> {
         let dt = dtb::parse_dtb();
-        Some(PlatformInfo {
-            interrupt_controller_base: dt.gic_base,
-            cpus: dt.cpus,
-            // PSCI, not ACPI power ports
-            power_info: None,
-        })
+        Some(PlatformInfo { cpus: dt.cpus })
+    }
+
+    fn current_hw_cpu_id() -> HwCpuId {
+        cpu::hw_id()
+    }
+
+    fn irq_init() {
+        // ASID width and TLB tagging of the boot CPU
+        tlb::init_cpu();
+        // Debug state: no step, OS lock open
+        ptrace::debug_init_cpu();
+        // Initialize GIC (distributor, the boot CPU's redistributor and
+        // CPU interface)
+        gic::init();
     }
 }
 
@@ -247,56 +271,25 @@ impl SmpOps for Aarch64Arch {
     fn smp_init(platform: &PlatformInfo) -> usize {
         smp::init(&platform.cpus)
     }
-
-    fn enable_ap_scheduling() {
-        smp::enable_ap_scheduling();
-    }
 }
 
-// LocalTimerOps trait implementation
+// TimekeeperOps trait implementation
 
-impl LocalTimerOps for Aarch64Arch {
-    const TIMER_VECTOR: u8 = 30; // GIC PPI 30 for physical timer
-
-    unsafe fn init_local_interrupt_controller(_base_virt: u64) {
-        // Done by `init_exceptions` (gic::init), and by each AP for itself
-    }
-
-    fn current_hw_cpu_id() -> HwCpuId {
-        cpu::hw_id()
-    }
-
-    fn calibrate_and_start_timer(_vector: u8, interval_ms: u32) -> u32 {
+impl TimekeeperOps for Aarch64Arch {
+    fn timer_init(interval_ms: u32) -> u32 {
         // Initialize timer (reads and caches frequency)
         timer::init();
         timer::start(interval_ms);
         // Return ticks per ms (frequency / 1000)
         (timer::read_frequency() / 1000) as u32
     }
-}
 
-// TimekeeperOps trait implementation
-
-/// ARM Generic Timer clock source
-pub struct GenericTimerClockSource {
-    frequency: u64,
-}
-
-impl TimekeeperOps for Aarch64Arch {
-    type ClockSource = GenericTimerClockSource;
-
-    fn init_clock_source() -> Option<Self::ClockSource> {
-        // Read counter frequency from CNTFRQ_EL0
-        let freq: u64;
-        // SAFETY: `cntfrq_el0` is a read-only architectural register.
-        unsafe {
-            asm!("mrs {}, cntfrq_el0", out(reg) freq);
-        }
-        Some(GenericTimerClockSource { frequency: freq })
+    fn timer_start_ap(interval_ms: u32) {
+        timer::start(interval_ms);
     }
 
-    fn clock_frequency(source: &Self::ClockSource) -> u64 {
-        source.frequency
+    fn clock_freq() -> Option<u64> {
+        Some(timer::read_frequency())
     }
 
     fn read_cycles() -> u64 {
@@ -317,11 +310,7 @@ impl TimekeeperOps for Aarch64Arch {
 
 // PowerOps trait implementation
 
-impl PowerOps for Aarch64Arch {
-    fn power_init(_info: &PowerInfo) {
-        // PSCI doesn't need explicit init
-    }
-}
+impl PowerOps for Aarch64Arch {}
 
 // ArchBusOps trait implementation
 
@@ -478,24 +467,17 @@ impl ContextOps for Aarch64Arch {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
-        next_tls: u64,
-        _next_gs: u64,
     ) {
         // SAFETY: caller upholds `ContextOps::context_switch` invariants.
         unsafe {
-            context::context_switch(old_ctx, new_ctx, new_kstack, next_tls);
+            context::context_switch(old_ctx, new_ctx, new_kstack);
         }
     }
 
-    unsafe fn context_switch_first(
-        new_ctx: *const Self::TaskContext,
-        new_kstack: u64,
-        next_tls: u64,
-        _next_gs: u64,
-    ) -> ! {
+    unsafe fn context_switch_first(new_ctx: *const Self::TaskContext, new_kstack: u64) -> ! {
         // SAFETY: caller upholds `ContextOps::context_switch_first` invariants.
         unsafe {
-            context::context_switch_first(new_ctx, new_kstack, next_tls);
+            context::context_switch_first(new_ctx, new_kstack);
         }
     }
 }
@@ -524,20 +506,6 @@ impl MemoryLayoutOps for Aarch64Arch {
         crate::mm::alloc::memblock::MEMBLOCK
             .lock()
             .set_limit(crate::mm::pgtable::swapper::direct_end());
-    }
-}
-
-impl ExceptionOps for Aarch64Arch {
-    fn init_exceptions() {
-        // Install exception vectors early
-        exceptions::init();
-        // ASID width and TLB tagging of the boot CPU
-        tlb::init_cpu();
-        // Debug state: no step, OS lock open
-        ptrace::debug_init_cpu();
-        // Initialize GIC (distributor, the boot CPU's redistributor and
-        // CPU interface)
-        gic::init();
     }
 }
 
@@ -580,50 +548,57 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // SAFETY: first thing on the boot CPU: nothing used a per-CPU
     // variable yet
     unsafe { crate::cpu::setup_boot_area() };
-    // Initialize serial FIRST before anything else
-    serial::init();
+    percpu::init_bsp_early();
 
-    // SAFETY: the bootloader's DTB pointer (x0), in RAM the boot tables
-    // linear-map
-    unsafe { dtb::set_boot(dtb_ptr) };
-
-    // Direct serial output for early boot debugging (bypasses console subsystem)
-    serial::write_str(concat!(
-        "hk ",
-        env!("CARGO_PKG_VERSION"),
-        " kernel starting... (aarch64)\r\n"
-    ));
-
-    // ELF boot (QEMU -kernel ELF) passes x0=0 and places the DTB at RAM
+    // Locate the DTB first so the early PL011 base comes from
+    // `/chosen/stdout-path` rather than a hard-coded address (Linux
+    // `of_setup_earlycon`). ELF boot passes x0=0 and places the DTB at RAM
     // start; Linux Image boot passes the DTB physical address in x0.
-    // Only scan when x0 did not supply a DTB.
-    if dtb_ptr == 0 {
+    let dtb_pa = if dtb_ptr != 0 {
+        dtb_ptr
+    } else {
         const DTB_MAGIC_BE: u32 = 0xd00dfeed;
         // SAFETY: the candidates are in the first RAM gigabyte, which the
         // boot tables linear-map
         let magic = |pa: u64| unsafe {
             ::core::ptr::read_volatile(crate::arch::phys_to_virt(pa) as *const u32)
         };
-        let found = [0x4000_0000, 0x4008_0000, 0x4400_0000, 0x4800_0000]
+        [0x4000_0000, 0x4008_0000, 0x4400_0000, 0x4800_0000]
             .into_iter()
             .chain((0x4200_0000u64..0x6000_0000).step_by(0x1000))
-            .find(|&pa| magic(pa).swap_bytes() == DTB_MAGIC_BE);
-        if let Some(pa) = found {
-            // SAFETY: RAM (the first gigabyte, linear-mapped) with the FDT
-            // magic
-            unsafe { dtb::set_boot(pa) };
-        }
+            .find(|&pa| magic(pa).swap_bytes() == DTB_MAGIC_BE)
+            .unwrap_or(0)
+    };
+    // SAFETY: either the bootloader's DTB pointer (x0), a scanned RAM
+    // address with valid FDT magic, or 0 (none); linear-mapped by boot tables
+    unsafe { dtb::set_boot(dtb_pa) };
+
+    let stdout_pl011 = dtb::extract_stdout_pl011();
+    if let Some(base) = stdout_pl011
+        .map(|s| s.base)
+        .or_else(|| (dtb_pa == 0).then_some(serial::QEMU_VIRT_PL011_PHYS))
+    {
+        serial::init(base);
+        // Direct serial output for early boot debugging (bypasses console subsystem)
+        serial::write_str(concat!(
+            "hk ",
+            env!("CARGO_PKG_VERSION"),
+            " kernel starting... (aarch64)\r\n"
+        ));
     }
 
     // CPU features and the RTC. The final page tables come next
-    // (`kmap::init`); exception vectors and the GIC are set up from
-    // `kmain` (`ExceptionOps::init_exceptions`)
+    // (`kmap::init`), followed immediately by EL1 exception vectors; the GIC
+    // and per-CPU TLB/debug setup run in `PlatformOps::irq_init()`.
     early_init();
 
     // Final kernel page tables (linear map of all RAM, which goes to
     // memblock)
     // SAFETY: once, on the BSP, before SMP or any user mm
     unsafe { kmap::init() };
+
+    // Install EL1 exception vectors early (matching x86_64 IDT in early_init)
+    exceptions::init();
 
     // Extract and parse kernel command line from DTB /chosen/bootargs
     let cmdline = dtb::extract_bootargs().unwrap_or("");
@@ -632,13 +607,13 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // Apply DT /chosen/stdout-path as platform default console when no user
     // console= was given (Linux of_console_check -> add_preferred_console)
     if !crate::cmdline::has_user_console()
-        && let Some((name, opts)) = dtb::extract_stdout_console()
+        && let Some(stdout) = stdout_pl011
     {
-        crate::cmdline::add_preferred_console(name, opts, false);
+        crate::cmdline::add_preferred_console(stdout.name, stdout.opts, false);
     }
 
     // Register CON_BOOT earlycon if requested on cmdline (and ttynull if console=null)
-    crate::console::init_earlycon();
+    crate::printk::console::init_earlycon();
 
     if !cmdline.is_empty() {
         crate::printkln!("Cmdline: {}", cmdline);

@@ -15,6 +15,7 @@ pub mod hlist_bl;
 pub mod hlist_nulls;
 pub mod id_batch;
 pub mod ida;
+pub mod idr;
 pub mod jhash;
 pub mod kalloc;
 pub mod kfifo;
@@ -38,6 +39,7 @@ pub mod siphash;
 pub mod smallvec;
 pub mod string;
 pub mod win_minmax;
+pub mod xarray;
 
 /// Recover a `NonNull<T>` to an enclosing struct from a pointer to one of its
 /// embedded fields at byte offset `offset` (Linux `container_of`).

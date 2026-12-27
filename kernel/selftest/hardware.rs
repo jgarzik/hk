@@ -1,8 +1,9 @@
+use super::TestResult;
 use crate::mm::PAGE_SIZE;
 
 /// Verify write-combining attribute tables (x86 IA32_PAT / arm64 MAIR_EL1),
 /// `ioremap_wc` mapping/unmapping, and bulk `IoMem` copies on real hardware.
-pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
+pub(super) fn ioremap_wc() -> TestResult {
     <crate::arch::CurrentArch as crate::arch::IoremapOps>::verify_wc_attrs()?;
 
     let frame = crate::FRAME_ALLOCATOR
@@ -14,7 +15,7 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_map(
         direct_va,
         PAGE_SIZE as usize,
-        crate::hw::dma::DmaDirection::Bidirectional,
+        crate::mm::dma::DmaDirection::Bidirectional,
     );
     // SAFETY: `frame` is freshly allocated, cache-cleaned, and exclusively
     // owned by this test; it is not accessed through the direct map while the
@@ -24,14 +25,14 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
         <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
             direct_va,
             PAGE_SIZE as usize,
-            crate::hw::dma::DmaDirection::Bidirectional,
+            crate::mm::dma::DmaDirection::Bidirectional,
         );
         return Err(("ioremap_wc_map", 0));
     };
     let r = (|| {
         let base = core::ptr::NonNull::new(ptr).ok_or(("ioremap_wc_null", 0))?;
         // SAFETY: `ptr` maps the page `frame`, unmapped below after `io` drops.
-        let io = unsafe { crate::hw::mmio::IoMem::new(base, PAGE_SIZE as usize) };
+        let io = unsafe { crate::mm::pgtable::mmio::IoMem::new(base, PAGE_SIZE as usize) };
         let src: [u8; 31] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
         io.copy_to(5, &src);
         let mut got = [0u8; 31];
@@ -62,7 +63,7 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
         direct_va,
         PAGE_SIZE as usize,
-        crate::hw::dma::DmaDirection::Bidirectional,
+        crate::mm::dma::DmaDirection::Bidirectional,
     );
     drop(frame);
     r
@@ -71,7 +72,7 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
 /// Boot self-test of `base::firmware`: missing file returns `-ENOENT`, invalid
 /// traversal name returns `-EINVAL`, and a file under `/lib/firmware/` on the
 /// initramfs rootfs loads cleanly with exact payload bytes.
-pub(super) fn firmware() -> Result<(), (&'static str, u64)> {
+pub(super) fn firmware() -> TestResult {
     use crate::base::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
     use crate::fs::InodeMode;
     use crate::fs::filesystems::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};
@@ -87,10 +88,12 @@ pub(super) fn firmware() -> Result<(), (&'static str, u64)> {
 
     // Create /lib/firmware/hk_selftest.fw on ramfs rootfs if /lib is on ramfs.
     if let Some(root) = crate::ns::init_mnt_ns().root_path() {
-        let lib_dir =
-            crate::fs::lookup_path(b"/lib").or_else(|_| ramfs_create_dir(&root.dentry, b"lib"));
+        let lib_dir = crate::fs::kern_path(b"/lib", crate::fs::LookupFlags::open())
+            .map(|p| p.dentry.clone())
+            .or_else(|_| ramfs_create_dir(&root.dentry, b"lib"));
         if let Ok(lib) = lib_dir {
-            let fw_dir = crate::fs::lookup_path(b"/lib/firmware")
+            let fw_dir = crate::fs::kern_path(b"/lib/firmware", crate::fs::LookupFlags::open())
+                .map(|p| p.dentry.clone())
                 .or_else(|_| ramfs_create_dir(&lib, b"firmware"));
             if let Ok(fw_dir) = fw_dir {
                 const PAYLOAD: &[u8] = b"HKFW-SELFTEST-01";

@@ -56,14 +56,7 @@ impl SuperOps for PseudoSuperOps {
 
     /// Linux simple_statfs
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok({
-            StatFs {
-                f_type: self.magic,
-                f_bsize: crate::mm::PAGE_SIZE,
-                f_namelen: 255,
-                ..StatFs::default()
-            }
-        })
+        crate::fs::libfs::simple_statfs(self.magic)
     }
 }
 

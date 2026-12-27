@@ -222,8 +222,9 @@ use crate::drv_abi::{
 };
 
 /// Weak handle to the owning `.ko` module, captured during `mod_init()` and
-/// passed to `chardev` / `gendisk` / `tty` registrations so `open()` pins the
-/// module without keeping `refcnt > 0` while idle.
+/// passed to bus / class / driver / PCI / filesystem / `chardev` / `gendisk` /
+/// `tty` registrations so subsystem references pin the module without keeping
+/// `refcnt > 0` while idle.
 pub struct ModuleOwner {
     raw: *mut HkModWeak,
 }
@@ -235,10 +236,16 @@ unsafe impl Sync for ModuleOwner {}
 
 impl ModuleOwner {
     /// Capture a weak reference to the currently loading module (`mod_init()`).
-    pub fn capture() -> Self {
+    ///
+    /// Returns `Err(ENOMEM)` if the kernel cannot allocate the weak handle (or
+    /// if called outside `mod_init()`), preventing silent unpinned registrations.
+    pub fn capture() -> ModResult<Self> {
         // SAFETY: `hk_this_module_weak` is safe to call from `mod_init`.
         let raw = unsafe { hk_this_module_weak() };
-        Self { raw }
+        if raw.is_null() {
+            return Err(ENOMEM);
+        }
+        Ok(Self { raw })
     }
 
     /// A reference of one's own to the owner another module's C ABI passed;

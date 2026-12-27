@@ -16,8 +16,8 @@ use super::flags::{
     O_TRUNC, O_WRONLY, VALID_OPEN_FLAGS,
 };
 use super::mount::MNT_NODEV;
-use super::syscall::current_fd_table;
 use crate::task::FD_CLOEXEC;
+use crate::task::fdtable::current_fd_table;
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
@@ -50,10 +50,10 @@ crate::pod!(OpenHow {
 
 /// open_how.flags: only a regular file opens (EFTYPE); in the upper
 /// half, which open(2)'s int cannot reach (Linux OPENAT2_REGULAR)
-pub const OPENAT2_REGULAR: u64 = 1 << 32;
+const OPENAT2_REGULAR: u64 = 1 << 32;
 
 /// open_how.resolve (Linux include/uapi/linux/openat2.h)
-pub mod resolve {
+mod resolve {
     /// No mount crossing, symlinks and magic links included
     pub const RESOLVE_NO_XDEV: u64 = 0x01;
     /// No /proc-style magic links
@@ -71,10 +71,10 @@ pub mod resolve {
 }
 
 /// The first published open_how (Linux OPEN_HOW_SIZE_VER0)
-pub const OPEN_HOW_SIZE_VER0: usize = 24;
+const OPEN_HOW_SIZE_VER0: usize = 24;
 
 /// What an open does (Linux struct open_flags, fs/internal.h)
-pub struct OpenFlags {
+struct OpenFlags {
     /// The new file's f_flags before do_dentry_open's strip (O_CLOEXEC
     /// is the descriptor's, not the file's)
     flags: u32,
@@ -118,7 +118,7 @@ fn acc_bits(flags: u32) -> u32 {
 }
 
 /// Check `how` and work out the open (Linux build_open_flags)
-pub fn build_open_flags(how: &OpenHow) -> Result<OpenFlags, KernelError> {
+fn build_open_flags(how: &OpenHow) -> Result<OpenFlags, KernelError> {
     use resolve::*;
     let flags = how.flags & !u64::from(O_CLOEXEC);
     let regular = flags & OPENAT2_REGULAR != 0;
@@ -392,7 +392,7 @@ pub fn open_install(
     } else {
         0
     };
-    let fd = super::io::get_unused_fd_nofile(fd_flags, nofile)?;
+    let fd = crate::task::fdtable::get_unused_fd_nofile(fd_flags, nofile)?;
     let file = filp_open(OpenAt::Fd(dirfd), name, &op)?;
     Ok(fd.install(file))
 }
@@ -407,7 +407,7 @@ fn do_sys_openat2(
     let op = build_open_flags(how)?;
     // O_EMPTYPATH: an empty name is dirfd itself (Linux LOOKUP_EMPTY)
     let path = getname(path_ptr, op.flags & O_EMPTYPATH != 0)?;
-    open_install(dirfd, &path, how, super::syscall::get_nofile_limit())
+    open_install(dirfd, &path, how, crate::task::fdtable::get_nofile_limit())
 }
 
 /// Open `root` itself with open(2) `flags` (Linux file_open_root with an
@@ -421,6 +421,29 @@ pub fn file_open_root(root: &Path, flags: u32) -> Result<FileRef, KernelError> {
     filp_open(OpenAt::Root(root), b"", &op)
 }
 
+/// Character device state resolved once at open (Linux `chrdev_open`):
+/// pins the `Arc<dyn CharDevice>` and its owning module (if any), and
+/// selects its `FileOps`.
+struct BoundChrdev {
+    cdev: alloc::sync::Arc<dyn crate::fs::chardev::CharDevice>,
+    mod_ref: Option<crate::module::ModuleRef>,
+    f_op: &'static dyn super::FileOps,
+}
+
+fn bind_chrdev(inode: &super::inode::Inode) -> Result<BoundChrdev, KernelError> {
+    let cdev = crate::fs::chardev::get_chardev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)?;
+    let mod_ref = match cdev.owner() {
+        Some(m) => Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?),
+        None => None,
+    };
+    let f_op = cdev.fops().unwrap_or_else(|| inode.i_fop());
+    Ok(BoundChrdev {
+        cdev,
+        mod_ref,
+        f_op,
+    })
+}
+
 /// Open a character device directly at `path`, bypassing `may_open` DAC and
 /// `MNT_NODEV` checks (Linux `dentry_open`, as called by `ptm_open_peer_file` /
 /// `TIOCGPTPEER` where holding the master fd authorizes opening the slave).
@@ -430,22 +453,15 @@ pub fn dentry_open_chrdev(path: &Path, raw_flags: u32) -> Result<FileRef, Kernel
     if !inode.mode().is_chrdev() {
         return Err(KernelError::NoDeviceOrAddress);
     }
-    let cdev = crate::fs::chardev::get_chardev(inode.rdev);
-    let mod_ref = match cdev.as_ref().and_then(|d| d.owner()) {
-        Some(m) => Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?),
-        None => None,
-    };
-    let f_op: &'static dyn super::FileOps = cdev
-        .as_ref()
-        .and_then(|d| d.fops())
-        .unwrap_or_else(|| inode.i_fop());
+    let bound = bind_chrdev(&inode)?;
     File::try_alloc_with(
         path.dentry.clone(),
         Some(path.mnt.clone()),
         flags,
-        f_op,
+        bound.f_op,
         |file| {
-            file.mod_ref = mod_ref;
+            file.mod_ref = bound.mod_ref;
+            file.f_cdev = Some(bound.cdev);
             dentry_open_in_place(file)
         },
     )
@@ -502,6 +518,7 @@ fn do_o_path(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
 /// cannot take it is EINVAL, after `->open` (the file is released)
 fn dentry_open_in_place(file: &mut File) -> Result<(), KernelError> {
     file.f_op.open(file)?;
+    file.set_opened();
     file.sample_wb_err();
     file.refresh_f_mode();
     file.clear_flags(O_CREAT | O_EXCL | O_NOCTTY | O_TRUNC);
@@ -565,24 +582,13 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         None
     };
 
-    // Get the file operations from inode->i_fop (with cdev lookup for chrdev,
-    // matching Linux chrdev_open)
-    let mut mod_ref: Option<crate::module::ModuleRef> = None;
-    let mut bound_cdev: Option<alloc::sync::Arc<dyn crate::fs::chardev::CharDevice>> = None;
-    let f_op: &'static dyn super::FileOps = if inode.mode().is_chrdev() {
-        let cdev = crate::fs::chardev::get_chardev(inode.rdev);
-        if let Some(m) = cdev.as_ref().and_then(|d| d.owner()) {
-            mod_ref =
-                Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?);
-        }
-        let ops = cdev
-            .as_ref()
-            .and_then(|d| d.fops())
-            .unwrap_or_else(|| inode.i_fop());
-        bound_cdev = cdev;
-        ops
+    // Resolve file operations once at open (with cdev binding for chrdev,
+    // matching Linux `chrdev_open`).
+    let (f_op, mod_ref, bound_cdev) = if inode.mode().is_chrdev() {
+        let bound = bind_chrdev(&inode)?;
+        (bound.f_op, bound.mod_ref, Some(bound.cdev))
     } else {
-        inode.i_fop()
+        (inode.i_fop(), None, None)
     };
 
     // The file keeps the write access of an open for writing; an
@@ -597,9 +603,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
     };
     let file = File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {
         file.mod_ref = mod_ref;
-        if let Some(cdev) = bound_cdev {
-            cdev.prepare_file(file)?;
-        }
+        file.f_cdev = bound_cdev;
         file.write_access = fw;
         file.i_write = fiw;
         dentry_open_in_place(file)
@@ -638,29 +642,38 @@ fn handle_truncate(inode: &super::inode::InodeRef) -> Result<(), KernelError> {
     }
 }
 
+/// Open `path` `O_RDWR` and install it on the lowest three free fds (0, 1, 2).
+fn attach_stdio(path: &[u8]) -> KernelResult<()> {
+    let op = build_open_flags(&build_open_how(O_RDWR, 0))?;
+    let file = filp_open(OpenAt::Fd(AT_FDCWD), path, &op)?;
+    // Linux init_dup: descriptors 0, 1 and 2, the lowest free
+    for _ in 0..3 {
+        let _ = crate::task::fdtable::fd_install(file.clone(), 0);
+    }
+    Ok(())
+}
+
 /// Give init /dev/console as stdin, stdout and stderr (Linux
 /// console_on_rootfs); call in init's context before it runs
 pub fn console_on_rootfs() {
-    let op = build_open_flags(&build_open_how(O_RDWR, 0));
-    let Ok(file) = op.and_then(|op| filp_open(OpenAt::Fd(AT_FDCWD), b"/dev/console", &op)) else {
+    if attach_stdio(b"/dev/console").is_err() {
         crate::printkln!("Warning: unable to open an initial console.");
-        return;
-    };
-    // Linux init_dup: descriptors 0, 1 and 2, the lowest free
-    for _ in 0..3 {
-        let _ = super::io::fd_install(file.clone(), 0);
     }
 }
 
 /// Best-effort attach `/dev/null` on fds 0, 1, 2 for kernel usermode helpers.
 pub(crate) fn attach_dev_null() {
-    let op = build_open_flags(&build_open_how(O_RDWR, 0));
-    let Ok(file) = op.and_then(|op| filp_open(OpenAt::Fd(AT_FDCWD), b"/dev/null", &op)) else {
-        return;
-    };
-    for _ in 0..3 {
-        let _ = super::io::fd_install(file.clone(), 0);
-    }
+    let _ = attach_stdio(b"/dev/null");
+}
+
+/// Remove `fd` from the current task's fd table and flush it (Linux
+/// `close_fd_get_file` + `filp_flush`), returning the `FileRef` for the caller
+/// to release synchronously or defer.
+fn close_fd_get_file(fd: crate::task::Fd) -> KernelResult<FileRef> {
+    let files = current_fd_table();
+    let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
+    crate::fs::file::filp_flush(&file, files.id());
+    Ok(file)
 }
 
 /// close(2) (Linux fs/open.c): the descriptor goes under the table
@@ -668,9 +681,7 @@ pub(crate) fn attach_dev_null() {
 /// go, and the last reference releases it before the call returns
 /// (`fput_close_sync`)
 pub fn sys_close(fd: crate::task::Fd) -> KernelResult<()> {
-    let files = current_fd_table();
-    let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
-    crate::fs::file::filp_flush(&file, files.id());
+    let file = close_fd_get_file(fd)?;
     crate::fs::file::fput_close_sync(file);
     Ok(())
 }
@@ -678,16 +689,13 @@ pub fn sys_close(fd: crate::task::Fd) -> KernelResult<()> {
 /// Close `fd` with deferred `fput` (safe when the caller holds a lock such
 /// as `IoRing.submit` where `fput_close_sync` is forbidden).
 pub fn close_deferred(fd: crate::task::Fd) -> KernelResult<()> {
-    let files = current_fd_table();
-    let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
-    crate::fs::file::filp_flush(&file, files.id());
-    drop(file);
+    drop(close_fd_get_file(fd)?);
     Ok(())
 }
 
 /// close_range(2) flags
-pub const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
-pub const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
 /// close_range(fd, max_fd, flags) (Linux fs/file.c): close, or with
 /// CLOSE_RANGE_CLOEXEC mark close-on-exec, the open descriptors in
@@ -736,8 +744,22 @@ mod tests {
         Ok(true)
     }
 
+    fn reval_rcu(
+        _: crate::fs::inode::RcuInode<'_>,
+        _: &Dentry,
+        i: Option<crate::fs::inode::RcuInode<'_>>,
+        f: LookupBits,
+    ) -> Result<bool, KernelError> {
+        if i.is_some_and(|i| i.ino() == SEEN) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            BITS.store(f.bits(), Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+
     static OPS: DentryOps = DentryOps {
         d_revalidate: Some(reval),
+        d_revalidate_rcu: Some(reval_rcu),
         ..DentryOps::NONE
     };
 

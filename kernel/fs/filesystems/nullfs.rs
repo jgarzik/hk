@@ -33,21 +33,14 @@ use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps};
 use crate::task::Cred;
 
 /// statfs f_type (Linux NULL_FS_MAGIC, "NULL")
-pub const NULL_FS_MAGIC: u64 = 0x4E55_4C4C;
+const NULL_FS_MAGIC: u64 = 0x4E55_4C4C;
 
 struct NullfsSuperOps;
 
 impl SuperOps for NullfsSuperOps {
     /// Linux simple_statfs
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok({
-            StatFs {
-                f_type: NULL_FS_MAGIC,
-                f_bsize: crate::mm::PAGE_SIZE,
-                f_namelen: 255,
-                ..StatFs::default()
-            }
-        })
+        crate::fs::libfs::simple_statfs(NULL_FS_MAGIC)
     }
 }
 
@@ -66,7 +59,12 @@ impl InodeOps for NullfsInodeOps {
     }
 
     /// S_IMMUTABLE: no write access (Linux inode_permission: EPERM)
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         if mask & MAY_WRITE != 0 {
             return Err(KernelError::NotPermitted);
         }
@@ -88,23 +86,19 @@ static NULLFS_INODE_OPS: NullfsInodeOps = NullfsInodeOps;
 struct NullfsFileOps;
 
 impl FileOps for NullfsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// A directory (Linux generic_read_dir); the file is empty (Linux
     /// nullfs_file_read_iter)
     fn read_iter(
         &self,
         file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        flags: RwFlags,
     ) -> Result<usize, KernelError> {
         if is_file(file) {
             return Ok(0);
         }
-        Err(KernelError::IsDirectory)
+        crate::fs::file::generic_read_dir(file, to, at, flags)
     }
 
     /// No write op for the directory; the file takes everything and
@@ -151,10 +145,6 @@ fn is_file(file: &File) -> bool {
 struct NullfsFileInodeOps;
 
 impl InodeOps for NullfsFileInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
     /// Linux nullfs_file_setattr: ATTR_MODE / ATTR_UID / ATTR_GID are EPERM;
     /// times may still be updated.
     fn setattr(&self, inode: &crate::fs::inode::InodeRef, attr: &Iattr) -> Result<(), KernelError> {

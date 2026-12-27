@@ -162,7 +162,7 @@ impl KeySeq {
 /// waiter that gives up (signal, timeout) dequeues itself wherever a
 /// requeue put it (`unqueue`, Linux futex_unqueue); dropping the entry
 /// does the same.
-pub struct FutexQ {
+struct FutexQ {
     link: Link,
     /// Key of the futex it waits on (a requeue changes it, under the
     /// bucket locks; read under the lock of the bucket it is on)
@@ -280,7 +280,7 @@ fn wake_mark_current(b: &FutexHashBucket, cur: &mut CursorMut<'_, QAdapter>, wq:
 /// syscalls only; Linux hb->lock); wakeups go through a WakeQ after it
 /// is dropped. The waiter_count provides a fast-path check to avoid
 /// lock acquisition when there are no waiters.
-pub struct FutexHashBucket {
+struct FutexHashBucket {
     /// Queued entries (FIFO)
     waiters: Spinlock<List<QAdapter>>,
     /// Waiter count for fast-path optimization
@@ -605,7 +605,7 @@ pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> K
 /// waiters from uaddr to uaddr2 (they keep sleeping, now on uaddr2).
 /// With `cmpval` (FUTEX_CMP_REQUEUE) the word at uaddr must hold it.
 /// Returns the number woken plus the number requeued.
-pub fn futex_requeue(
+fn futex_requeue(
     uaddr: u64,
     uaddr2: u64,
     nr_wake: i32,
@@ -1029,8 +1029,7 @@ pub fn sys_futex_waitv(
 
     // The clock is read only with a timeout (Linux sys_futex_waitv:
     // futex2_setup_timeout); the timeout is absolute
-    const CLOCK_REALTIME: i32 = 0;
-    const CLOCK_MONOTONIC: i32 = 1;
+    use crate::time::uapi::{CLOCK_MONOTONIC, CLOCK_REALTIME};
     let timed = !timeout_ptr.is_null();
     if timed && clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
         return Err(KernelError::InvalidArgument);
@@ -1230,7 +1229,7 @@ mod tests {
                 }
 
                 // Negative or >= 1e9 tv_nsec MUST return EINVAL
-                for bad_nsec in [-1, i64::MIN, 1_000_000_000, i64::MAX] {
+                for bad_nsec in [-1, i64::MIN, crate::time::uapi::NSEC_PER_SEC, i64::MAX] {
                     let bad = LinuxTimespec {
                         tv_sec: 0,
                         tv_nsec: bad_nsec,

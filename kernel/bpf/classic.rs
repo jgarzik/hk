@@ -169,7 +169,7 @@ fn code_allowed(code: u16) -> bool {
 }
 
 /// A conditional jump (jt/jf), not JA
-pub fn is_cond_jump(code: u16) -> bool {
+fn is_cond_jump(code: u16) -> bool {
     code & 0x07 == JMP && code != JMP | JA
 }
 

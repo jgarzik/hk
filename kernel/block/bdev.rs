@@ -36,7 +36,7 @@ use crate::util::error::KernelError;
 
 use super::bio::{Bio, BioEndIo, BioOp, BioRefCb, SECTOR_SHIFT, SECTOR_SIZE, bio_io_error};
 use super::claim::{self, Holder};
-use super::gendisk::{Disk, OpenState};
+use super::genhd::{Disk, OpenState};
 use crate::mm::PAGE_SIZE;
 
 /// Largest soft block size (Linux BLK_MAX_BLOCK_SIZE: 64K since 6.15
@@ -390,7 +390,7 @@ pub(super) fn bdev_del(st: &mut OpenState, partno: u16) -> Option<Arc<BlockDevic
     let b = st.part_tbl.get_mut(usize::from(partno))?.take()?;
     crate::fs::icache::remove_inode_hash(&b.bd_inode);
     b.mark_dead();
-    crate::mm::cache::filemap::unmap_mapping_range(b.bd_inode.i_mapping(), 0);
+    crate::mm::cache::truncate::unmap_mapping_range(b.bd_inode.i_mapping(), 0);
     kill_bdev(&b);
     Some(b)
 }
@@ -497,10 +497,7 @@ impl BioRefCb<Waiter> for WaitEndIo {
 
 /// Submit and sleep until done (Linux submit_bio_wait); returns the bio
 /// (its segments) and the result.
-pub fn submit_bio_wait(
-    bdev: &BlockDevice,
-    mut bio: Box<Bio>,
-) -> (Box<Bio>, Result<(), KernelError>) {
+fn submit_bio_wait(bdev: &BlockDevice, mut bio: Box<Bio>) -> (Box<Bio>, Result<(), KernelError>) {
     let w = Waiter {
         done: Completion::new(),
         bio: AtomicPtr::new(core::ptr::null_mut()),
@@ -521,7 +518,7 @@ pub fn submit_bio_wait(
 // Synchronous I/O helpers (bounce through frames)
 
 /// Frames of a bounce buffer, freed on drop
-struct Bounce(Vec<crate::mm::alloc::page::OwnedFrame>);
+struct Bounce(Vec<crate::mm::alloc::folio::OwnedFrame>);
 
 impl Bounce {
     fn new(len: usize) -> Result<Self, KernelError> {
@@ -572,12 +569,7 @@ fn add_frame(bio: &mut Bio, frame: u64, off: usize, len: usize, seg_max: usize) 
 
 /// Read or write `buf` (a multiple of 512 bytes) at `sector` of `bdev`,
 /// synchronously, through bounce frames
-pub fn bdev_rw(
-    bdev: &BlockDevice,
-    op: BioOp,
-    sector: u64,
-    buf: &mut [u8],
-) -> Result<(), KernelError> {
+fn bdev_rw(bdev: &BlockDevice, op: BioOp, sector: u64, buf: &mut [u8]) -> Result<(), KernelError> {
     if !buf.len().is_multiple_of(SECTOR_SIZE as usize) {
         return Err(KernelError::InvalidArgument);
     }
@@ -677,7 +669,7 @@ pub fn kill_bdev(bdev: &BlockDevice) {
         return;
     }
     crate::fs::pageio::buffer::invalidate_bh_lrus();
-    crate::mm::cache::filemap::invalidate(&bdev.bd_inode);
+    crate::mm::cache::truncate::invalidate(&bdev.bd_inode);
 }
 
 /// Drop the device cache's clean, unused pages (Linux invalidate_bdev:
@@ -688,7 +680,7 @@ pub fn invalidate_bdev(bdev: &BlockDevice) {
     }
     crate::fs::pageio::buffer::invalidate_bh_lrus();
     crate::mm::reclaim::lru::lru_add_drain_all();
-    crate::mm::cache::filemap::invalidate_clean(&bdev.bd_inode, 0, u64::MAX);
+    crate::mm::cache::truncate::invalidate_clean(&bdev.bd_inode, 0, u64::MAX);
 }
 
 /// A soft block size the device takes (Linux bdev_validate_blocksize:

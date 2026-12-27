@@ -22,7 +22,7 @@
 
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering, fence};
 
-use crate::arch::{CurrentArch, HaltOps, PerCpuOps};
+use crate::arch::{CpuOps, CurrentArch, HaltOps, PerCpuOps, TimekeeperOps};
 use crate::sync::local_irq_guard;
 use alloc::boxed::Box;
 use spin::Once;
@@ -36,9 +36,10 @@ use crate::util::cpumask::{CpuMask, CpuSet};
 struct Csd {
     /// Next queued call (the queue is a singly linked list)
     next: AtomicPtr<Csd>,
-    /// `fn(usize)` to run
+    /// `fn(*const ())` to run
     func: AtomicUsize,
-    info: AtomicUsize,
+    /// Opaque argument pointer preserving provenance
+    info: AtomicPtr<()>,
     /// Queued or running (Linux CSD_FLAG_LOCK): set by the sender,
     /// cleared by the target once `func` returned
     locked: AtomicBool,
@@ -49,7 +50,7 @@ impl Csd {
         Self {
             next: AtomicPtr::new(core::ptr::null_mut()),
             func: AtomicUsize::new(0),
-            info: AtomicUsize::new(0),
+            info: AtomicPtr::new(core::ptr::null_mut()),
             locked: AtomicBool::new(false),
         }
     }
@@ -72,6 +73,112 @@ crate::percpu! {
 /// each CPU once it services interrupts. One global mask: every sender
 /// needs every CPU's state, and it changes once per CPU at boot.
 static ACTIVE: CpuMask = CpuMask::new();
+
+/// Handshake flag set by the secondary CPU being started once its early
+/// arch bring-up finishes, cleared by the BSP via [`prepare_secondary`]
+/// before kicking the next CPU.
+static AP_READY: AtomicBool = AtomicBool::new(false);
+
+/// Release gate set by the BSP via [`enable_ap_scheduling`] once timer
+/// calibration finishes so secondary CPUs can start their local timers
+/// and enter the scheduler.
+static SCHEDULING_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Convert a millisecond timeout into cycle-counter ticks at `freq_hz`,
+/// saturating at `u64::MAX`.
+fn timeout_cycles(timeout_ms: u32, freq_hz: u64) -> u64 {
+    u64::try_from(u128::from(timeout_ms) * u128::from(freq_hz) / 1000).unwrap_or(u64::MAX)
+}
+
+/// Whether a wrapping cycle counter reading `now` has elapsed at least
+/// `limit` cycles since `start`.
+fn deadline_reached(start: u64, now: u64, limit: u64) -> bool {
+    now.wrapping_sub(start) >= limit
+}
+
+/// Reset the secondary-CPU handshake before kicking the next AP (BSP only,
+/// APs are brought up sequentially).
+pub fn prepare_secondary() {
+    AP_READY.store(false, Ordering::SeqCst);
+}
+
+/// Wait up to `timeout_ms` for the secondary CPU being brought up to reach
+/// [`secondary_start`] (Linux `bringup_cpu` wait).
+pub fn wait_online(timeout_ms: u32) -> bool {
+    let freq = CurrentArch::clock_freq().unwrap_or(0);
+    let limit = timeout_cycles(timeout_ms, freq);
+    if limit == 0 && timeout_ms > 0 {
+        // Counter frequency unavailable (e.g., firmware left CNTFRQ_EL0 == 0):
+        // fall back to a bounded spin count rather than expiring immediately.
+        let spins = u64::from(timeout_ms).saturating_mul(10_000);
+        for _ in 0..spins {
+            if AP_READY.load(Ordering::Acquire) {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        return AP_READY.load(Ordering::Acquire);
+    }
+    let start = CurrentArch::read_cycles();
+    loop {
+        if AP_READY.load(Ordering::Acquire) {
+            return true;
+        }
+        if deadline_reached(start, CurrentArch::read_cycles(), limit) {
+            return AP_READY.load(Ordering::Acquire);
+        }
+        // Poll with `spin_loop()` rather than `wait_event()`: IRQs and the
+        // local timer are off during `smp_init()`, so `wfe` on aarch64 would
+        // hang forever if a faulty AP never signaled ready.
+        core::hint::spin_loop();
+    }
+}
+
+/// Release all secondary CPUs from their boot wait loop once the BSP has
+/// calibrated the local timer.
+pub fn enable_ap_scheduling() {
+    SCHEDULING_ENABLED.store(true, Ordering::Release);
+    CurrentArch::send_event();
+}
+
+/// Arch-neutral secondary CPU bring-up tail (Linux `secondary_start_kernel`).
+///
+/// Called by each architecture's AP entry point once per-CPU state,
+/// exception/interrupt tables, and the local interrupt controller are up.
+pub fn secondary_start(cpu_id: u32) -> ! {
+    // Signal the BSP that this CPU is online.
+    AP_READY.store(true, Ordering::SeqCst);
+
+    // Wait for the BSP to finish timer calibration before starting our timer
+    // (`enable_ap_scheduling()` issues `send_event()` to wake `wfe` on arm64).
+    while !SCHEDULING_ENABLED.load(Ordering::Acquire) {
+        CurrentArch::wait_event();
+    }
+
+    // Start this CPU's local tick timer using the BSP's calibration.
+    CurrentArch::timer_start_ap(10);
+
+    // Enable interrupts so the tick timer and IPIs can fire.
+    CurrentArch::enable_interrupts();
+
+    // From now on this CPU answers cross-CPU calls and TLB shootdowns.
+    set_active(cpu_id);
+
+    ap_idle_loop()
+}
+
+/// Secondary CPU boot idle loop until the BSP installs its per-CPU run queue
+/// and `try_schedule()` switches into `idle_task_entry` for good.
+fn ap_idle_loop() -> ! {
+    loop {
+        // Mask IRQs before checking `try_schedule()` so a wakeup arriving
+        // before halt cannot be missed, and to satisfy `enable_and_halt()`'s
+        // IRQs-masked precondition on aarch64.
+        CurrentArch::disable_interrupts();
+        crate::task::sched::try_schedule();
+        CurrentArch::enable_and_halt();
+    }
+}
 
 /// Stop every other CPU for good (Linux smp_send_stop, x86
 /// native_stop_other_cpus): each leaves the active mask, so no cross-CPU
@@ -132,7 +239,7 @@ pub fn active_cpus() -> CpuSet {
 /// Run `func(info)` on each active CPU of `mask` other than this one
 /// (Linux smp_call_function_many); with `wait`, return once all of them
 /// finished it. Thread context only; interrupts may be off.
-fn smp_call_function_many_raw(mask: &CpuSet, func: fn(usize), info: usize, wait: bool) {
+fn smp_call_function_many_raw(mask: &CpuSet, func: fn(*const ()), info: *const (), wait: bool) {
     check_context();
     let me = this_id();
     let mut targets = mask.and(&ACTIVE.snapshot());
@@ -147,7 +254,7 @@ fn smp_call_function_many_raw(mask: &CpuSet, func: fn(usize), info: usize, wait:
         // The slot's last (async) call must be done before reuse
         csd_wait(csd, me, cpu);
         csd.func.store(func as usize, Ordering::Relaxed);
-        csd.info.store(info, Ordering::Relaxed);
+        csd.info.store(info.cast_mut(), Ordering::Relaxed);
         csd.locked.store(true, Ordering::Relaxed);
         if enqueue(QUEUE.get(cpu), csd) {
             crate::arch::ipi::send_call_function(cpu);
@@ -161,7 +268,7 @@ fn smp_call_function_many_raw(mask: &CpuSet, func: fn(usize), info: usize, wait:
 }
 
 /// Trampoline for no-argument [`smp_call_function_many`] calls.
-fn call_noarg(info: usize) {
+fn call_noarg(info: *const ()) {
     // SAFETY: `info` is a valid `fn()` pointer stored by `smp_call_function_many`.
     let func: fn() = unsafe { core::mem::transmute(info) };
     func();
@@ -170,7 +277,7 @@ fn call_noarg(info: usize) {
 /// Run `func()` on each active CPU of `mask` other than this one (Linux
 /// `smp_call_function_many`); with `wait`, return once all of them finished it.
 pub fn smp_call_function_many(mask: &CpuSet, func: fn(), wait: bool) {
-    smp_call_function_many_raw(mask, call_noarg, func as usize, wait);
+    smp_call_function_many_raw(mask, call_noarg, func as *const (), wait);
 }
 
 /// Run `func()` on every active CPU, this one included (with interrupts off,
@@ -202,24 +309,24 @@ pub fn on_each_cpu_cond(cond: fn(u32) -> bool, func: fn()) {
 /// call returns once every target ran `func(arg)`, so `arg` outlives them
 pub fn smp_call_many_ref<T: Sync>(mask: &CpuSet, func: fn(&T), arg: &T) {
     let call = (func, arg);
-    smp_call_function_many_raw(mask, call_ref::<T>, (&raw const call).addr(), true);
+    smp_call_function_many_raw(mask, call_ref::<T>, (&raw const call).cast::<()>(), true);
 }
 
 /// [`on_each_cpu`] with a borrowed argument
 pub fn on_each_cpu_ref<T: Sync>(func: fn(&T), arg: &T) {
     let call = (func, arg);
-    let info = (&raw const call).addr();
+    let info = (&raw const call).cast::<()>();
     smp_call_function_many_raw(&ACTIVE.snapshot(), call_ref::<T>, info, true);
     let _irq = local_irq_guard();
     func(arg);
 }
 
-/// The target side of the `_ref` calls: `info` is the address of the
-/// sender's `(func, arg)`
-pub(crate) fn call_ref<T: Sync>(info: usize) {
-    // SAFETY: the `_ref` senders pass their pair's address and wait for
+/// The target side of the `_ref` calls: `info` points to the sender's
+/// `(func, arg)` pair
+pub(crate) fn call_ref<T: Sync>(info: *const ()) {
+    // SAFETY: the `_ref` senders pass their pair's pointer and wait for
     // every call, so it is live and unchanged
-    let (func, arg) = unsafe { *crate::util::addr::word::<(fn(&T), &T)>(info as u64).cast_const() };
+    let (func, arg) = unsafe { *info.cast::<(fn(&T), &T)>() };
     func(arg);
 }
 
@@ -277,10 +384,11 @@ fn csd_wait(csd: &Csd, me: u32, cpu: u32) {
 fn poll(me: u32) {
     if !QUEUE.get(me).load(Ordering::Relaxed).is_null() {
         let _irq = local_irq_guard();
-        // Run callbacks under lockdep's IRQ context so a callback taking a
+        // Run callbacks under full IRQ context (interrupt_depth + lockdep)
+        // matching the call-function IPI handler so a callback taking a
         // non-IRQ spinlock cannot evade lockdep when serviced via `poll()`.
-        crate::sync::lockdep::irq_enter();
-        let _irq_ctx = crate::util::scope::ScopeGuard::new(|()| crate::sync::lockdep::irq_exit());
+        let old = crate::irq::irq_enter(false);
+        let _irq_ctx = crate::util::scope::ScopeGuard::new(|()| crate::irq::irq_exit(old));
         run_queue(me);
     }
 }
@@ -319,9 +427,9 @@ fn run_queue(me: u32) {
         let csd = unsafe { &*fifo };
         fifo = csd.next.load(Ordering::Relaxed);
         let func = csd.func.load(Ordering::Relaxed);
-        let info = csd.info.load(Ordering::Relaxed);
-        // SAFETY: stored from a `fn(usize)` by the sender
-        let func: fn(usize) = unsafe { core::mem::transmute::<usize, fn(usize)>(func) };
+        let info = csd.info.load(Ordering::Relaxed).cast_const();
+        // SAFETY: stored from a `fn(*const ())` by the sender
+        let func: fn(*const ()) = unsafe { core::mem::transmute::<usize, fn(*const ())>(func) };
         func(info);
         // Release: the function's effects before the sender's return;
         // the slot is the sender's again
@@ -346,5 +454,22 @@ fn check_context() {
                 crate::arch::preempt_count()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wait_online_timeout_math_handles_wrap_and_saturation() {
+        assert_eq!(timeout_cycles(200, 3_000_000_000), 600_000_000);
+        assert_eq!(timeout_cycles(5000, 62_500_000), 312_500_000);
+        assert_eq!(timeout_cycles(u32::MAX, u64::MAX), u64::MAX);
+
+        let start = u64::MAX - 10;
+        assert!(!deadline_reached(start, u64::MAX, 100));
+        assert!(!deadline_reached(start, 88, 100));
+        assert!(deadline_reached(start, 89, 100));
     }
 }

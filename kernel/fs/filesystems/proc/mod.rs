@@ -7,11 +7,11 @@
 //! - **Global PDE tree (`pde.rs`)**: Linux-style `ProcDirEntry` registration API
 //!   (`proc_create_single`, `proc_create_seq`, `proc_create_file`, `proc_mkdir`,
 //!   `proc_symlink`) backing `/proc` root and static subdirectories.
-//! - **Static `PidEntry` tables (`pid.rs`)**: `TGID_BASE_STUFF` and
+//! - **Static `PidEntry` tables (`base.rs`)**: `TGID_BASE_STUFF` and
 //!   `TID_BASE_STUFF` drive BOTH lookup and readdir for `/proc/<pid>` and
 //!   `/proc/<pid>/task/<tid>`, so the two cannot disagree.
-//! - **`seq_file` (`crate::fs::seq_file`)**: re-exported here as `seq`; all
-//!   buffered `/proc` files share its `SeqBuf`/`SeqOps`/`SeqFile`.
+//! - **`seq_file` (`crate::fs::seq_file`)**: all buffered `/proc` files share
+//!   its `SeqBuf`/`SeqOps`/`SeqFile`.
 //!
 //! ## PID namespaces
 //!
@@ -22,35 +22,35 @@
 //! number never reaches another task, and a reaped task's files read `ESRCH`.
 
 mod array;
+mod base;
+mod fd;
+mod meminfo;
+mod misc;
 mod mounts;
+mod namespaces;
 mod opts;
 mod pde;
-mod pid;
 mod proc_net;
 mod proc_sysctl;
+mod stat;
 mod task_mmu;
 
-pub use crate::fs::seq_file as seq;
+pub use base::PidEntry;
+use namespaces::NamespaceType;
 pub use pde::{
     ProcDirEntry, ProcFileOps, proc_create_file, proc_create_seq, proc_create_single, proc_mkdir,
     proc_root, proc_symlink,
 };
-pub use pid::{PidEntry, PidFileOps};
 
-use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::fmt::Write;
-use core::sync::atomic::Ordering;
 
 use spin::Once;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::Dentry;
-use crate::fs::file::{File, RwFlags};
+use crate::fs::file::File;
 use crate::fs::inode::{Inode, InodeRef};
-use crate::fs::iov_iter::IovDest;
-use crate::fs::seq_file::{SeqBuf, SeqFile, SeqOps};
 use crate::fs::superblock::{FileSystemType, PROC_SUPER_MAGIC, StatFs, SuperBlock, SuperOps};
 use crate::task::Pid;
 use crate::task::tasklist::TaskRef;
@@ -109,80 +109,6 @@ pub(super) fn pid_ino(pid: Pid, offset: u64) -> u64 {
 pub(super) const FD_INO: u64 = 1 << 24;
 /// Offset base of `/proc/<pid>/fdinfo/<fd>`.
 pub(super) const FDINFO_INO: u64 = 2 << 24;
-
-/// The links of `/proc/<pid>/ns` (Linux `proc_ns_operations`, `ns_entries` order).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NamespaceType {
-    Net,
-    Uts,
-    Ipc,
-    Pid,
-    PidForChildren,
-    User,
-    Mnt,
-    Cgroup,
-}
-
-impl NamespaceType {
-    /// Its name in `/proc/<pid>/ns`.
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            Self::Net => "net",
-            Self::Uts => "uts",
-            Self::Ipc => "ipc",
-            Self::Pid => "pid",
-            Self::PidForChildren => "pid_for_children",
-            Self::User => "user",
-            Self::Mnt => "mnt",
-            Self::Cgroup => "cgroup",
-        }
-    }
-
-    /// Parse filename into namespace type.
-    pub fn parse(s: &str) -> Option<Self> {
-        Self::all().iter().copied().find(|t| t.as_str() == s)
-    }
-
-    /// Inode number offset under the process (`pid_ino`, slots `2..=9`).
-    pub(super) fn offset(&self) -> u64 {
-        2 + Self::all().iter().position(|t| t == self).unwrap_or(0) as u64
-    }
-
-    /// Task `t`'s namespace of this type (Linux `ops->get`).
-    pub fn get(&self, t: &crate::task::Task) -> Option<crate::ns::NsRef> {
-        use crate::ns::NsRef;
-        let ns = task_nsproxy(t)?;
-        Some(match self {
-            Self::Net => NsRef::Net(ns.net_ns.to_net_ref()),
-            Self::Uts => NsRef::Uts(ns.uts_ns.passive().clone()),
-            Self::Ipc => NsRef::Ipc(ns.ipc_ns.passive().clone()),
-            Self::Pid => NsRef::Pid(t.get_pid_ns()),
-            Self::PidForChildren => {
-                if !crate::task::pidns::has_reaper(&ns.pid_ns) {
-                    return None;
-                }
-                NsRef::Pid(ns.pid_ns.passive().clone())
-            }
-            Self::User => NsRef::User(ns.user_ns.clone()),
-            Self::Mnt => NsRef::Mnt(ns.mnt_ns.passive().clone()),
-            Self::Cgroup => NsRef::Cgroup(ns.cgroup_ns.passive().clone()),
-        })
-    }
-
-    /// All supported namespace types in `/proc/<pid>/ns`.
-    pub fn all() -> &'static [NamespaceType] {
-        &[
-            Self::Net,
-            Self::Uts,
-            Self::Ipc,
-            Self::Pid,
-            Self::PidForChildren,
-            Self::User,
-            Self::Mnt,
-            Self::Cgroup,
-        ]
-    }
-}
 
 /// Compact procfs inode private data, set once before the inode is visible and
 /// freed in `Inode`'s RCU callback, so both ref-walks and RCU walks borrow it
@@ -249,10 +175,7 @@ impl ProcfsInodeData {
 /// Shared procfs `InodeOps::setattr`: `ftruncate`/`truncate` (and `O_TRUNC`)
 /// succeed on regular files without altering `i_size`, matching Linux
 /// `proc_setattr` / `proc_sys_setattr` (relied on by `pam_loginuid.so`).
-pub(super) fn proc_setattr(
-    inode: &InodeRef,
-    attr: &crate::fs::inode::Iattr,
-) -> Result<(), KernelError> {
+fn proc_setattr(inode: &InodeRef, attr: &crate::fs::inode::Iattr) -> Result<(), KernelError> {
     crate::fs::inode::setattr_prepare(inode, attr)?;
     if attr.size.is_some() && !inode.mode().is_file() {
         return Err(KernelError::InvalidArgument);
@@ -260,6 +183,100 @@ pub(super) fn proc_setattr(
     crate::fs::inode::setattr_copy(inode, attr);
     Ok(())
 }
+
+/// Procfs-specific subset of [`InodeOps`]: every procfs inode shares
+/// [`proc_setattr`] via [`ProcIops`], and non-directory inodes inherit the
+/// default `NotDirectory` `lookup`.
+pub(super) trait ProcInodeOps: Send + Sync {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
+        Err(KernelError::NotDirectory)
+    }
+
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &crate::task::Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
+        crate::fs::dac::generic_permission(cred, inode, mask)
+    }
+
+    fn readlink(&self, _inode: &Inode) -> Result<Vec<u8>, KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    fn get_link(&self, inode: &Inode) -> Result<crate::fs::inode::Link, KernelError> {
+        Ok(crate::fs::inode::Link::Text(self.readlink(inode)?))
+    }
+
+    fn get_link_rcu(
+        &self,
+        _inode: crate::fs::inode::RcuInode<'_>,
+    ) -> Result<crate::fs::inode::Link, KernelError> {
+        Err(KernelError::NoChild)
+    }
+
+    fn getattr_ok(&self, _inode: &Inode) -> Result<(), KernelError> {
+        Ok(())
+    }
+}
+
+/// Zero-cost wrapper implementing [`InodeOps`] for any [`ProcInodeOps`] with
+/// `setattr` wired to [`proc_setattr`].
+pub(super) struct ProcIops<T>(pub(super) T);
+
+impl<T: ProcInodeOps> crate::fs::inode::InodeOps for ProcIops<T> {
+    fn lookup(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
+        self.0.lookup(dir, name, flags)
+    }
+
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &crate::task::Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
+        self.0.permission(inode, cred, mask)
+    }
+
+    fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
+        self.0.readlink(inode)
+    }
+
+    fn get_link(&self, inode: &Inode) -> Result<crate::fs::inode::Link, KernelError> {
+        self.0.get_link(inode)
+    }
+
+    fn get_link_rcu(
+        &self,
+        inode: crate::fs::inode::RcuInode<'_>,
+    ) -> Result<crate::fs::inode::Link, KernelError> {
+        self.0.get_link_rcu(inode)
+    }
+
+    fn getattr_ok(&self, inode: &Inode) -> Result<(), KernelError> {
+        self.0.getattr_ok(inode)
+    }
+
+    fn setattr(&self, inode: &InodeRef, attr: &crate::fs::inode::Iattr) -> Result<(), KernelError> {
+        proc_setattr(inode, attr)
+    }
+}
+
+/// Default regular-file procfs `InodeOps` (only `proc_setattr`).
+pub(super) struct ProcFileIops;
+impl ProcInodeOps for ProcFileIops {}
+pub(super) static PROC_FILE_IOPS: ProcIops<ProcFileIops> = ProcIops(ProcFileIops);
 
 /// Attach a new procfs inode's data before the inode is visible, caching the
 /// mount's `ProcOpts` on variants that read it in RCU walks (`SelfLink`, `PidDir`).
@@ -275,9 +292,9 @@ pub(super) fn set_data(inode: &InodeRef, mut data: ProcfsInodeData) -> Result<()
     inode.set_data(data)
 }
 
-/// `proc_revalidate` under `LOOKUP_RCU` (Linux `pid_revalidate`,
+/// `proc_revalidate_rcu` under `LOOKUP_RCU` (Linux `pid_revalidate`,
 /// `tid_fd_revalidate`, `proc_sys_revalidate`, `proc_net_d_revalidate`).
-fn revalidate_rcu(inode: &Inode) -> Result<bool, KernelError> {
+fn revalidate_rcu(inode: crate::fs::inode::RcuInode<'_>) -> Result<bool, KernelError> {
     use ProcfsInodeData as D;
     let d = inode.data::<D>().ok_or(KernelError::NoChild)?;
     match d {
@@ -289,7 +306,7 @@ fn revalidate_rcu(inode: &Inode) -> Result<bool, KernelError> {
             let Some(t) = pid.0.task(&g) else {
                 return Ok(false);
             };
-            let (uid, gid) = pid::task_dump_owner(t, inode.mode());
+            let (uid, gid) = base::task_dump_owner(t, inode.mode());
             inode.set_uid(uid);
             inode.set_gid(gid);
             Ok(true)
@@ -316,8 +333,8 @@ fn revalidate_ref(inode: &Inode) -> bool {
             else {
                 return false;
             };
-            pid::fd_update_inode(inode, &file);
-            let (uid, gid) = pid::task_dump_owner(&t, inode.mode());
+            fd::fd_update_inode(inode, &file);
+            let (uid, gid) = base::task_dump_owner(&t, inode.mode());
             inode.set_uid(uid);
             inode.set_gid(gid);
             true
@@ -326,7 +343,7 @@ fn revalidate_ref(inode: &Inode) -> bool {
             let Some(t) = pid.task() else {
                 return false;
             };
-            let (uid, gid) = pid::task_dump_owner(&t, inode.mode());
+            let (uid, gid) = base::task_dump_owner(&t, inode.mode());
             inode.set_uid(uid);
             inode.set_gid(gid);
             true
@@ -387,200 +404,7 @@ pub fn proc_flush_pid(
     });
 }
 
-// Built-in `/proc/*` Generators and Boot Registration
-
-/// `/proc/version`
-fn show_version(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let _ = writeln!(
-        m,
-        "hk version {} (hk {}, #1 SMP)",
-        crate::ns::uts::UTS_RELEASE,
-        env!("CARGO_PKG_VERSION"),
-    );
-    Ok(())
-}
-
-/// `/proc/cmdline` (Linux `cmdline_proc_show`)
-fn show_cmdline(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let _ = writeln!(m, "{}", crate::cmdline::saved());
-    Ok(())
-}
-
-/// `/proc/cpuinfo`
-fn show_cpuinfo(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let cpus: Vec<u32> = crate::smp::active_cpus().iter().collect();
-    let mut out = String::new();
-    crate::arch::show_cpuinfo(&cpus, &mut out);
-    let _ = m.write_str(&out);
-    Ok(())
-}
-
-/// `/proc/meminfo` (Linux `meminfo_proc_show` subset: 16-column labels, kB values).
-fn show_meminfo(m: &mut SeqBuf) -> Result<(), KernelError> {
-    let fa = &crate::FRAME_ALLOCATOR;
-    let total = fa.stats().total_bytes >> 10;
-    let free = (fa.free_frames() as u64 * crate::mm::PAGE_SIZE) >> 10;
-    let slab = (crate::mm::alloc::slab::slab_bytes() as u64) >> 10;
-    let (swap_total, swap_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
-    let swap_cached = crate::mm::reclaim::swap::swap_state::total_cached();
-    use crate::mm::cache::filemap;
-    let file = filemap::nr_file_pages() * 4;
-    let buffers = crate::block::bdev::nr_blockdev_pages() * 4;
-    let dirty = filemap::nr_dirty() * 4;
-    let unevict = filemap::nr_unevictable() * 4;
-    let shmem = filemap::nr_shmem() * 4;
-    let [inact_anon, act_anon, inact_file, act_file] = crate::mm::reclaim::lru::LRUVEC
-        .counts()
-        .map(|n| (n as u64) * 4);
-    let active = act_anon + act_file;
-    let inactive = inact_anon + inact_file;
-    let reserve = fa.total_reserve() as u64 * 4;
-    let cache = file.saturating_sub(unevict + dirty + shmem);
-    let avail = (free + cache).saturating_sub(reserve);
-    for (label, kb) in [
-        ("MemTotal:", total),
-        ("MemFree:", free),
-        ("MemAvailable:", avail),
-        ("Buffers:", buffers),
-        ("Cached:", file.saturating_sub(buffers)),
-        ("SwapCached:", swap_cached * 4),
-        ("Active:", active),
-        ("Inactive:", inactive),
-        ("Active(anon):", act_anon),
-        ("Inactive(anon):", inact_anon),
-        ("Active(file):", act_file),
-        ("Inactive(file):", inact_file),
-        ("Unevictable:", unevict),
-        ("SwapTotal:", swap_total * 4),
-        ("SwapFree:", swap_free * 4),
-        ("Dirty:", dirty),
-        ("Writeback:", 0),
-        ("Shmem:", shmem),
-        ("Slab:", slab),
-    ] {
-        let _ = writeln!(m, "{label:<16}{kb:>8} kB");
-    }
-    Ok(())
-}
-
-/// `/proc/uptime` (Linux `uptime_proc_show`)
-fn show_uptime(m: &mut SeqBuf) -> Result<(), KernelError> {
-    use crate::time::{ClockId, TIMEKEEPER};
-    let up = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
-    let idle = crate::task::sched::core::total_idle_ticks();
-    let (up_cs, idle_cs) = (up.nsec / 10_000_000, idle % 100);
-    let _ = writeln!(m, "{}.{up_cs:02} {}.{idle_cs:02}", up.sec, idle / 100);
-    Ok(())
-}
-
-/// `/proc/stat` backed by [`SeqOps`] (`proc_create_seq`):
-/// - record `0`: aggregate `cpu  ...` line
-/// - records `1..=ncpus`: per-CPU `cpu<N> ...` lines
-/// - record `ncpus + 1`: `intr`, `ctxt`, `btime`, `processes`, `procs_running`,
-///   `procs_blocked`, `softirq`
-struct StatSeqOps;
-
-impl StatSeqOps {
-    fn footer_pos() -> u64 {
-        u64::from(crate::cpu::num_online_cpus()) + 1
-    }
-}
-
-impl SeqOps for StatSeqOps {
-    fn start(&self, pos: u64) -> Result<Option<u64>, KernelError> {
-        Ok((pos <= Self::footer_pos()).then_some(pos))
-    }
-
-    fn next(&self, pos: u64) -> Result<Option<u64>, KernelError> {
-        let footer = Self::footer_pos();
-        if pos >= footer {
-            return Ok(None);
-        }
-        let mut next = pos + 1;
-        while next < footer {
-            let cpu = (next - 1) as u32;
-            if crate::task::sched::core::cpu_sched(cpu).is_some() {
-                return Ok(Some(next));
-            }
-            next += 1;
-        }
-        Ok(Some(footer))
-    }
-
-    fn show(&self, m: &mut SeqBuf, pos: u64) -> Result<(), KernelError> {
-        let ncpus = crate::cpu::num_online_cpus();
-        let footer = u64::from(ncpus) + 1;
-        if pos == 0 {
-            let (mut tot_user, mut tot_sys, mut tot_idle) = (0u64, 0u64, 0u64);
-            for cpu in 0..ncpus {
-                if let Some(s) = crate::task::sched::core::cpu_sched(cpu) {
-                    tot_user += s.user_ticks.load(Ordering::Relaxed);
-                    tot_sys += s.sys_ticks.load(Ordering::Relaxed);
-                    tot_idle += s.idle_ticks.load(Ordering::Relaxed);
-                }
-            }
-            let _ = writeln!(m, "cpu  {tot_user} 0 {tot_sys} {tot_idle} 0 0 0 0 0 0");
-        } else if pos < footer {
-            let cpu = (pos - 1) as u32;
-            if let Some(s) = crate::task::sched::core::cpu_sched(cpu) {
-                let u = s.user_ticks.load(Ordering::Relaxed);
-                let k = s.sys_ticks.load(Ordering::Relaxed);
-                let id = s.idle_ticks.load(Ordering::Relaxed);
-                let _ = writeln!(m, "cpu{cpu} {u} 0 {k} {id} 0 0 0 0 0 0");
-            }
-        } else {
-            let mut tot_ctxt = 0u64;
-            let mut unint = 0i64;
-            for cpu in 0..ncpus {
-                if let Some(s) = crate::task::sched::core::cpu_sched(cpu) {
-                    tot_ctxt += s.nr_switches.load(Ordering::Relaxed);
-                    unint += s.nr_uninterruptible.load(Ordering::Relaxed);
-                }
-            }
-            let cycles = crate::time::TIMEKEEPER.get_read_cycles();
-            let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime, cycles);
-            let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic, cycles);
-            let btime = real.sec.saturating_sub(mono.sec).max(0) as u64;
-            let _ = writeln!(m, "intr 0");
-            let _ = writeln!(m, "ctxt {tot_ctxt}");
-            let _ = writeln!(m, "btime {btime}");
-            let _ = writeln!(m, "processes {}", crate::task::pid::total_forks());
-            let _ = writeln!(m, "procs_running {}", crate::task::sched::nr_running_all());
-            let _ = writeln!(m, "procs_blocked {}", unint.max(0));
-            let _ = writeln!(m, "softirq 0 0 0 0 0 0 0 0 0 0 0");
-        }
-        Ok(())
-    }
-}
-
-static STAT_SEQ_OPS: StatSeqOps = StatSeqOps;
-
-/// `/proc/ioports` backed by [`ProcFileOps`] (`proc_create_file`): reads the
-/// opener's credentials from `file` (Linux `file_ns_capable(m->file, ...)`).
-struct IoportsProcOps;
-
-impl ProcFileOps for IoportsProcOps {
-    fn open(&self, file: &File) -> Result<(), KernelError> {
-        let sf = try_arc(SeqFile::new())?;
-        file.private.call_once(|| sf);
-        Ok(())
-    }
-
-    fn read_iter(
-        &self,
-        file: &File,
-        to: &mut IovDest<'_>,
-        at: Option<u64>,
-        rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        let sf = file.private_arc::<SeqFile>().ok_or(KernelError::Io)?;
-        sf.read_iter(file, to, at, rw, || {
-            Ok(crate::base::resource::proc_ioports(file))
-        })
-    }
-}
-
-static IOPORTS_PROC_OPS: IoportsProcOps = IoportsProcOps;
+// Boot Registration
 
 /// Register `/proc/sys` (global sysctls + `/proc/sys/net`).
 fn register_sys() -> Result<(), KernelError> {
@@ -597,71 +421,48 @@ fn register_sys() -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Register `/proc/sysvipc/shm`.
-fn register_sysvipc() -> Result<(), KernelError> {
-    let dir = proc_mkdir("sysvipc", None)?;
-    proc_create_single("shm", 0o444, Some(&dir), crate::ipc::shm::proc_sysvipc_shm)?;
-    Ok(())
-}
-
 static PROC_INIT: Once<()> = Once::new();
 
-/// Initialize the global `/proc` PDE tree and register all built-in kernel
-/// subsystem entries (idempotent; called at boot from `mnt_init()` and ensured
-/// before any procfs mount).
+fn report_err<T>(name: &str, r: Result<T, KernelError>) {
+    if let Err(e) = r {
+        crate::printkln!("ERR: procfs: {}: {:?}", name, e);
+    }
+}
+
+/// Initialize the global `/proc` PDE tree and register procfs's own entries
+/// (idempotent; called at boot from `mnt_init()` and ensured before any procfs
+/// mount). Other subsystems register their own `/proc` entries in their init
+/// paths (Linux `proc_create_single`).
 pub fn init() {
     PROC_INIT.call_once(|| {
         let _ = proc_root();
 
-        // Single-shot files (`proc_create_single`), hk's own and the
-        // other subsystems'
         let singles: &[(&str, u16, pde::SingleShow)] = &[
-            ("version", 0o444, show_version),
-            ("meminfo", 0o444, show_meminfo),
-            ("uptime", 0o444, show_uptime),
-            ("cmdline", 0o444, show_cmdline),
-            ("cpuinfo", 0o444, show_cpuinfo),
-            ("vmstat", 0o444, crate::mm::alloc::vmstat::proc_vmstat),
-            ("loadavg", 0o444, crate::task::sched::loadavg::proc_loadavg),
-            ("slabinfo", 0o400, crate::mm::alloc::slab::slabinfo),
-            ("partitions", 0o444, crate::block::genhd::proc_partitions),
-            (
-                "filesystems",
-                0o444,
-                crate::fs::superblock::proc_filesystems,
-            ),
-            ("interrupts", 0o444, crate::irq::proc_interrupts),
-            ("consoles", 0o444, crate::console::proc_consoles),
-            ("modules", 0o444, crate::module::proc_modules),
-            (
-                "swaps",
-                0o444,
-                crate::mm::reclaim::swap::swapfile::proc_swaps,
-            ),
+            ("version", 0o444, misc::show_version),
+            ("meminfo", 0o444, meminfo::show_meminfo),
+            ("uptime", 0o444, misc::show_uptime),
+            ("cmdline", 0o444, misc::show_cmdline),
+            ("cpuinfo", 0o444, misc::show_cpuinfo),
         ];
         for &(name, mode, show) in singles {
-            let _ = proc_create_single(name, mode, None, show);
+            report_err(name, proc_create_single(name, mode, None, show));
         }
 
         // Sequence-operations files (`proc_create_seq`).
-        let _ = proc_create_seq("stat", 0o444, &STAT_SEQ_OPS);
-
-        // Custom-ops files (`proc_create_file`).
-        let _ = proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS);
+        report_err("stat", proc_create_seq("stat", 0o444, &stat::STAT_SEQ_OPS));
 
         // Fixed symlinks (`proc_symlink`).
-        let _ = proc_symlink("mounts", b"self/mounts");
-        let _ = proc_symlink("net", b"self/net");
+        report_err("mounts", proc_symlink("mounts", b"self/mounts"));
+        report_err("net", proc_symlink("net", b"self/net"));
 
-        let _ = register_sys();
-        let _ = register_sysvipc();
+        report_err("sys", register_sys());
     });
 }
 
 // SuperBlock, DentryOps, and Mount
 
 /// Procfs superblock operations.
-pub struct ProcfsSuperOps;
+struct ProcfsSuperOps;
 
 impl SuperOps for ProcfsSuperOps {
     fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
@@ -673,20 +474,16 @@ impl SuperOps for ProcfsSuperOps {
     }
 
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok(StatFs {
-            f_type: PROC_SUPER_MAGIC,
-            f_bsize: crate::mm::PAGE_SIZE,
-            f_namelen: 255,
-            ..StatFs::default()
-        })
+        crate::fs::libfs::simple_statfs(PROC_SUPER_MAGIC)
     }
 }
 
-pub static PROCFS_SUPER_OPS: ProcfsSuperOps = ProcfsSuperOps;
+static PROCFS_SUPER_OPS: ProcfsSuperOps = ProcfsSuperOps;
 
 static PROC_DENTRY_OPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
     d_compare: Some(proc_sysctl::compare),
     d_revalidate: Some(proc_revalidate),
+    d_revalidate_rcu: Some(proc_revalidate_rcu),
     d_delete: Some(proc_d_delete),
     ..crate::fs::dentry::DentryOps::NONE
 };
@@ -705,15 +502,24 @@ fn proc_revalidate(
     _: &Inode,
     _: &Dentry,
     inode: Option<&Inode>,
-    flags: crate::fs::dentry::LookupBits,
+    _: crate::fs::dentry::LookupBits,
 ) -> Result<bool, KernelError> {
     let Some(inode) = inode else {
         return Ok(false);
     };
-    if flags.contains(crate::fs::dentry::LookupBits::RCU) {
-        return revalidate_rcu(inode);
-    }
     Ok(revalidate_ref(inode))
+}
+
+fn proc_revalidate_rcu(
+    _: crate::fs::inode::RcuInode<'_>,
+    _: &Dentry,
+    inode: Option<crate::fs::inode::RcuInode<'_>>,
+    _: crate::fs::dentry::LookupBits,
+) -> Result<bool, KernelError> {
+    let Some(inode) = inode else {
+        return Ok(false);
+    };
+    revalidate_rcu(inode)
 }
 
 fn proc_kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
@@ -756,7 +562,10 @@ mod tests {
     use crate::fs::dentry::{Dentry, DentryRef, LookupBits};
     use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, flags};
     use crate::fs::inode::{FileType, InodeOps};
+    use crate::fs::iov_iter::IovDest;
+    use crate::fs::seq_file::{SeqBuf, SeqFile};
     use alloc::sync::Weak;
+    use core::fmt::Write;
 
     fn test_single_show(m: &mut SeqBuf) -> Result<(), KernelError> {
         let _ = writeln!(m, "hello-from-proc-create-single");
@@ -821,12 +630,13 @@ mod tests {
 
         let dir_inode = pde::instantiate_pde(None, &dir).unwrap();
         let dir_dentry = DentryRef::new(Dentry::new_root(dir_inode.clone(), Weak::new())).unwrap();
-        let dir_file = File::new(
+        let dir_file = File::try_alloc(
             dir_dentry.clone(),
             None,
             flags::O_RDONLY,
             &pde::PDE_DIR_FOPS,
-        );
+        )
+        .unwrap();
 
         let mut names = Vec::new();
         let mut actor = |e: &DirEntry, _: u64| {
@@ -850,7 +660,8 @@ mod tests {
         assert_eq!(found.ino, listed.1);
 
         let file_dentry = Dentry::alloc(&dir_dentry, FILE_NAME.as_bytes(), Some(found)).unwrap();
-        let file = File::new(file_dentry, None, flags::O_RDONLY, &pde::PDE_FILE_FOPS);
+        let file =
+            File::try_alloc(file_dentry, None, flags::O_RDONLY, &pde::PDE_FILE_FOPS).unwrap();
         pde::PDE_FILE_FOPS.open(&file).unwrap();
 
         let mut all = Vec::new();

@@ -68,9 +68,9 @@ use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::list::List;
 
 /// This CPU is set up to take an RCU read guard and queue callbacks
-/// (not in host unit tests, nor at the start of boot)
+/// (false in host unit tests)
 fn have_cpu() -> bool {
-    !cfg!(test) && crate::cpu::try_this_id().is_some()
+    !cfg!(test)
 }
 
 impl Mount {
@@ -87,7 +87,7 @@ impl Mount {
     }
 
     /// It still has a reference (Linux: not MNT_DOOMED)
-    pub(super) fn is_live(&self) -> bool {
+    fn is_live(&self) -> bool {
         !self.doomed.load(Ordering::Acquire)
     }
 }

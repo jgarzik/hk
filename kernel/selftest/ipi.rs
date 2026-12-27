@@ -38,7 +38,7 @@ fn ipi_stress_thread() {
 
 /// Every active CPU calls every other one concurrently: each CPU must
 /// run exactly the calls sent to it, and all senders finish
-pub(super) fn run() -> Result<(), (&'static str, u64)> {
+pub(super) fn run() -> TestResult {
     let cpus = crate::smp::active_cpus();
     let n = cpus.iter().count() as u64;
     if n < 2 {

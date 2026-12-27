@@ -16,17 +16,17 @@ pub const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 pub const HUGE_PAGE_MASK: u64 = HUGE_PAGE_SIZE - 1;
 
 /// Number of 4KB pages in a 2MB huge page
-pub const PAGES_PER_HUGE_PAGE: usize = 512;
+const PAGES_PER_HUGE_PAGE: usize = 512;
 
 /// Round down to 2MB boundary
 #[inline]
-pub fn huge_page_align_down(addr: u64) -> u64 {
+fn huge_page_align_down(addr: u64) -> u64 {
     addr & !HUGE_PAGE_MASK
 }
 
 /// Round up to 2MB boundary
 #[inline]
-pub fn huge_page_align_up(addr: u64) -> u64 {
+fn huge_page_align_up(addr: u64) -> u64 {
     (addr + HUGE_PAGE_MASK) & !HUGE_PAGE_MASK
 }
 
@@ -52,7 +52,7 @@ pub fn can_use_huge_pages(start: u64, end: u64) -> bool {
 /// that meet it wait for the split, which holds the page_table_lock
 /// from writing it until the PTE table replaces it, rather than taking
 /// the slot for empty and missing the 4KB entries about to appear.
-pub const PMD_SPLITTING: u64 = 0b10;
+const PMD_SPLITTING: u64 = 0b10;
 
 /// The value of the 2MB-level entry `pmd` once no split is under way
 pub fn pmd_settled(pmd: &core::sync::atomic::AtomicU64) -> u64 {
@@ -74,7 +74,7 @@ pub fn pmd_settled(pmd: &core::sync::atomic::AtomicU64) -> u64 {
 pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
     assert_eq!(l.pgd(), pmd.pgd(), "page_table_lock of another mm");
     let head = pmd.table_page().as_pgtable();
-    let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+    let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
     ptp.set_deposit_next(head.deposit_head());
@@ -84,7 +84,7 @@ pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
 /// Take back a table deposited for a 2MB entry of the PMD table holding
 /// `pmd` (Linux pgtable_trans_huge_withdraw), its page_table_lock `l`
 /// held
-pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
+fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
     assert_eq!(l.pgd(), pmd.pgd(), "page_table_lock of another mm");
     let head = pmd.table_page().as_pgtable();
     let v = head.deposit_head();
@@ -92,7 +92,7 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
         return None;
     }
     let pt = (v - 1) << PAGE_SHIFT;
-    let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+    let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
     head.set_deposit_head(ptp.take_deposit_next());
@@ -102,19 +102,19 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
 /// Free every table deposited on the PMD table `table`, which is being
 /// freed with its address space (Linux zap_deposited_table at exit)
 pub fn free_deposits(table: u64) {
-    let Some(tp) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(table)) else {
+    let Some(tp) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(table)) else {
         return;
     };
     let mut v = tp.as_pgtable().take_deposit_head();
     while v != 0 {
         let pt = (v - 1) << PAGE_SHIFT;
-        let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+        let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
             .expect("page table outside RAM")
             .as_pgtable();
         v = ptp.take_deposit_next();
         // SAFETY: `pt` was a deposited page-table frame detached from its
         // PMD deposit list and is no longer referenced anywhere.
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pt) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(pt) });
     }
 }
 
@@ -141,7 +141,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelErro
     // The table deposited when the 2MB page was mapped: a split never
     // fails for memory (Linux __split_huge_pmd). Without one, one is
     // allocated with no spin lock held (the allocation may reclaim)
-    let mut spare: Option<crate::mm::alloc::page::OwnedFrame> = None;
+    let mut spare: Option<crate::mm::alloc::folio::OwnedFrame> = None;
     let (l, pt) = loop {
         let l = crate::mm::pgtable::ptl::pt_lock(mm);
         if !pmd.huge() {
@@ -151,7 +151,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelErro
         if let Some(pt) = withdraw(&pmd, &l).or_else(|| {
             spare
                 .take()
-                .map(crate::mm::alloc::page::OwnedFrame::into_raw_u64)
+                .map(crate::mm::alloc::folio::OwnedFrame::into_raw_u64)
         }) {
             break (l, pt);
         }
@@ -195,7 +195,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelErro
 /// caller should enqueue the 512 pages onto the LRU after dropping
 /// `Mm.page_table_lock`.
 fn split_rmap_locked(base: u64) -> bool {
-    use crate::mm::alloc::page::phys_to_page;
+    use crate::mm::alloc::sparse::phys_to_page;
     let Some(head) = phys_to_page(crate::mm::PhysAddr::new(base)) else {
         return false;
     };
@@ -233,7 +233,7 @@ pub fn take_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
         drop(l);
         // SAFETY: `pt` was withdrawn from this cleared huge PMD's deposit list
         // and was never installed into a page table.
-        drop(unsafe { crate::mm::alloc::page::OwnedFrame::from_raw_u64(pt) });
+        drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(pt) });
     }
     Some(paging::pte_addr(old) & !HUGE_PAGE_MASK)
 }

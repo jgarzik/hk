@@ -34,7 +34,7 @@ pub struct SeqBuf {
 
 impl SeqBuf {
     /// Create a fixed-capacity buffer of `size` bytes.
-    pub fn with_size(size: usize) -> Self {
+    fn with_size(size: usize) -> Self {
         // Kernel-bounded: the generator's own data, doubled from a page.
         Self {
             buf: Vec::with_capacity(size),
@@ -44,7 +44,7 @@ impl SeqBuf {
     }
 
     /// [`Self::with_size`] for a size the caller's data sets: ENOMEM
-    pub fn try_with_size(size: usize) -> Result<Self, KernelError> {
+    fn try_with_size(size: usize) -> Result<Self, KernelError> {
         let mut buf = Vec::new();
         crate::util::kmem::try_reserve(&mut buf, size)?;
         Ok(Self {
@@ -103,30 +103,17 @@ impl fmt::Write for SeqBuf {
 }
 
 /// Generate a file with `show` into a non-allocating [`SeqBuf`], retrying with
-/// a doubled buffer on overflow (Linux `seq_read` buffer growth).
-pub fn generate(show: impl Fn(&mut SeqBuf)) -> Vec<u8> {
-    let mut size = FIRST;
-    loop {
-        let mut m = SeqBuf::with_size(size);
-        show(&mut m);
-        if !m.has_overflowed() {
-            return m.buf;
-        }
-        size = size.saturating_mul(2);
-    }
-}
-
-/// Fallible counterpart of [`generate`]: stops immediately on `Err` unless
-/// `m.has_overflowed()` is set (in which case it retries with a doubled buffer).
+/// a doubled buffer on overflow (Linux `seq_read` buffer growth). Stops
+/// immediately on `Err` unless `m.has_overflowed()` is set.
 pub fn try_generate(
     show: impl Fn(&mut SeqBuf) -> Result<(), KernelError>,
 ) -> Result<Vec<u8>, KernelError> {
     let mut size = FIRST;
     loop {
-        let mut m = SeqBuf::with_size(size);
+        let mut m = SeqBuf::try_with_size(size)?;
         let res = show(&mut m);
         if m.has_overflowed() {
-            size = size.saturating_mul(2);
+            size = size.checked_mul(2).ok_or(KernelError::OutOfMemory)?;
             continue;
         }
         res?;
@@ -293,18 +280,22 @@ mod tests {
     #[test]
     fn reruns_until_it_fits() {
         let runs = Cell::new(0);
-        let out = generate(|m| {
+        let out = try_generate(|m| {
             runs.set(runs.get() + 1);
             for i in 0..1000 {
                 let _ = writeln!(m, "line {i:>8}");
             }
-        });
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(out.len(), 1000 * 14);
         assert!(out.ends_with(b"line      999\n"));
         assert_eq!(runs.get(), 3);
-        let out = generate(|m| {
+        let out = try_generate(|m| {
             let _ = write!(m, "short");
-        });
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(out, b"short");
     }
 

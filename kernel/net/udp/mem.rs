@@ -14,84 +14,35 @@
 //! Relaxed throughout: counts publishing no other data.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
+use core::sync::atomic::AtomicIsize;
 
+use crate::net::core::proto_mem::ProtoMem;
 use crate::util::error::KernelError;
 
-/// Accounting quantum (Linux PAGE_SIZE)
-pub const QUANTUM: usize = crate::mm::PAGE_SIZE as usize;
+pub use crate::net::core::proto_mem::{QUANTUM, pages};
 
-/// Pages held by all UDP sockets, less what the CPUs' reserves hold
-/// (Linux udp_memory_allocated)
-static ALLOCATED: AtomicIsize = AtomicIsize::new(0);
 crate::percpu! {
-    /// Each CPU's changes not yet in `ALLOCATED` (Linux
+    /// Each CPU's changes not yet in `MEM` (Linux
     /// udp_memory_per_cpu_fw_alloc): written and drained only by its
     /// CPU, with this_cpu adds
     static FW_ALLOC: AtomicIsize = AtomicIsize::new(0);
 }
 /// udp_mem in pages; the boot value is udp_init's floor (128) until
 /// `init` sizes it
-static LIMITS: [AtomicUsize; 3] = [
-    AtomicUsize::new(96),
-    AtomicUsize::new(128),
-    AtomicUsize::new(192),
-];
-
-/// Pages covering `bytes` (Linux sk_mem_pages)
-pub fn pages(bytes: usize) -> usize {
-    bytes.div_ceil(QUANTUM)
-}
+// SAFETY: `FW_ALLOC` is private to this module and only mutated by its owning
+// CPU via `MEM.add`/`MEM.sub`/`MEM.drain`.
+static MEM: ProtoMem = unsafe { ProtoMem::new(&FW_ALLOC, [96, 128, 192]) };
 
 /// Size udp_mem from free memory (Linux udp_init: 1/8 of the buffer
 /// pages, at least 128, as 3/4 : 1 : 3/2 of it)
 pub fn init() {
-    let limit = (crate::FRAME_ALLOCATOR.buffer_pages() / 8).max(128);
-    set_limits([limit / 4 * 3, limit, limit / 4 * 3 * 2]);
-}
-
-fn set_limits(v: [usize; 3]) {
-    for (l, x) in LIMITS.iter().zip(v) {
-        l.store(x, Ordering::Relaxed);
-    }
-}
-
-/// udp_mem[i] (Linux sk_prot_mem_limits)
-fn limit(i: usize) -> usize {
-    LIMITS[i].load(Ordering::Relaxed)
-}
-
-/// Add `amt` pages (Linux sk_memory_allocated_add)
-fn add(amt: usize) {
-    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
-    let v = unsafe { FW_ALLOC.this_add_return(amt as i64) } as isize;
-    if v >= crate::net::tcp::mem::rsv() {
-        drain();
-    }
-}
-
-/// Give back `amt` pages (Linux sk_memory_allocated_sub)
-fn sub(amt: usize) {
-    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
-    let v = unsafe { FW_ALLOC.this_add_return(-(amt as i64)) } as isize;
-    if v <= -crate::net::tcp::mem::rsv() {
-        drain();
-    }
-}
-
-/// Move this CPU's reserve to the global count (Linux
-/// proto_memory_pcpu_drain)
-fn drain() {
-    let v = FW_ALLOC.this().swap(0, Ordering::Relaxed);
-    if v != 0 {
-        ALLOCATED.fetch_add(v, Ordering::Relaxed);
-    }
+    MEM.init_from_ram(8);
 }
 
 /// The global count as the limits and sockstat see it (Linux
 /// sk_memory_allocated / proto_memory_allocated, never below 0)
 pub fn allocated() -> usize {
-    ALLOCATED.load(Ordering::Relaxed).max(0) as usize
+    MEM.allocated()
 }
 
 /// Charge `amt` more pages to a socket whose queue holds `rmem` bytes
@@ -100,49 +51,31 @@ pub fn allocated() -> usize {
 /// less than `rmem_min` (net.ipv4.udp_rmem_min); UDP has no pressure
 /// state, so no fair-share admission. False: nothing stays charged.
 pub fn raise(amt: usize, rmem: usize, rmem_min: usize) -> bool {
-    add(amt);
-    let a = allocated();
-    if a == 0 || a <= limit(0) {
+    MEM.add(amt);
+    let a = MEM.allocated();
+    if a == 0 || a <= MEM.limit(0) {
         return true;
     }
-    if a <= limit(2) && rmem < rmem_min {
+    if a <= MEM.limit(2) && rmem < rmem_min {
         return true;
     }
-    sub(amt);
+    MEM.sub(amt);
     false
 }
 
 /// Uncharge `amt` pages (Linux __sk_mem_reduce_allocated)
 pub fn reduce(amt: usize) {
-    sub(amt);
+    MEM.sub(amt);
 }
 
 /// /proc/sys/net/ipv4/udp_mem
 pub fn sysctl_show() -> Vec<i64> {
-    (0..3).map(|i| limit(i) as i64).collect()
+    MEM.sysctl_show()
 }
 
 /// udp_mem write (Linux proc_doulongvec_minmax without bounds: negative
 /// values are EINVAL). Machine-wide, registered for the initial
-/// namespace only (`net::sysctl::INIT_CTLS`: absent elsewhere)
+/// namespace only (`net::core::sysctl::INIT_CTLS`: absent elsewhere)
 pub fn sysctl_store(v: &[i64]) -> Result<(), KernelError> {
-    if v.iter().any(|&x| x < 0) {
-        return Err(KernelError::InvalidArgument);
-    }
-    set_limits([v[0] as usize, v[1] as usize, v[2] as usize]);
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Linux sk_mem_pages rounds up to whole pages
-    #[test]
-    fn pages_round_up() {
-        assert_eq!(pages(0), 0);
-        assert_eq!(pages(1), 1);
-        assert_eq!(pages(QUANTUM), 1);
-        assert_eq!(pages(QUANTUM + 1), 2);
-    }
+    MEM.sysctl_store(v)
 }

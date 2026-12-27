@@ -84,7 +84,7 @@ pub fn purge_dynids(drv_name: &str) {
 }
 
 /// Matches any vendor/device/subsystem id (Linux PCI_ANY_ID)
-pub const PCI_ANY_ID: u32 = !0;
+const PCI_ANY_ID: u32 = !0;
 
 /// One id table entry (Linux struct pci_device_id)
 #[derive(Clone, Copy)]
@@ -128,8 +128,8 @@ impl PciDeviceId {
 pub struct PciIds(pub Cow<'static, [PciDeviceId]>);
 
 /// A function's device data: the function and its driver_override
-pub struct PciDev {
-    pub pci: PciDevice,
+struct PciDev {
+    pci: PciDevice,
     /// Linux driver_override, under device_lock (a mutex): matched,
     /// shown and stored in thread context
     driver_override: crate::sync::Mutex<Option<String>>,
@@ -451,7 +451,7 @@ pub fn pci_device_add(pci: PciDevice) -> Result<Arc<Device>, KernelError> {
         parent: Some(root),
         bus: Some(pci_bus().clone()),
         data: Some(data),
-        attrs: Some(pci_attrs),
+        attrs: Some(&pci_attrs),
         ..DeviceInfo::named(&name)
     })
 }

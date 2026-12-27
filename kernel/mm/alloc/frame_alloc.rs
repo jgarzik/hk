@@ -8,7 +8,7 @@
 //! Everything here is IRQ-safe (per-CPU lists with interrupts off, the
 //! zone lock an `IrqSpinlock` leaf).
 
-use crate::mm::alloc::page::{Folio, OwnedFrame};
+use crate::mm::alloc::folio::{Folio, OwnedFrame};
 use crate::mm::alloc::page_alloc::{Gfp, Pcp, Wmark, Zone};
 use crate::mm::alloc::pgdat::{Pgdat, ZoneType};
 use crate::mm::{PAGE_SHIFT, PAGE_SIZE, PhysAddr};
@@ -338,7 +338,7 @@ impl FrameAllocator {
     }
 
     /// Set vm.min_free_kbytes and the watermarks from it
-    pub fn set_min_free_kbytes(&self, kb: usize) {
+    fn set_min_free_kbytes(&self, kb: usize) {
         self.node.set_min_free_kb(Some(kb));
     }
 
@@ -360,31 +360,17 @@ pub struct MemoryStats {
     pub free_bytes: u64,
 }
 
-/// /proc/sys/vm files of the page allocator and reclaim subsystem
-pub static VM_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "vm/min_free_kbytes",
-        mode: 0o644,
-        show: || alloc::vec![crate::FRAME_ALLOCATOR.min_free_kbytes() as i64],
-        store: |v| {
-            crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
-            crate::FRAME_ALLOCATOR.set_min_free_kbytes(v[0] as usize);
-            Ok(())
-        },
-        text: None,
+/// /proc/sys/vm files of the page allocator
+pub static VM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::ints(
+    "vm/min_free_kbytes",
+    0o644,
+    || alloc::vec![crate::FRAME_ALLOCATOR.min_free_kbytes() as i64],
+    |v| {
+        crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
+        crate::FRAME_ALLOCATOR.set_min_free_kbytes(v[0] as usize);
+        Ok(())
     },
-    crate::sysctl::Ctl {
-        path: "vm/swappiness",
-        mode: 0o644,
-        show: || alloc::vec![crate::mm::reclaim::vmscan::swappiness() as i64],
-        store: |v| {
-            crate::sysctl::range(v[0], 0, 200)?;
-            crate::mm::reclaim::vmscan::set_swappiness(v[0] as u64);
-            Ok(())
-        },
-        text: None,
-    },
-];
+)];
 
 #[cfg(test)]
 mod tests {

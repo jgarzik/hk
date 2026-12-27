@@ -22,7 +22,6 @@ use crate::time::hrtimer::{HrClock, schedule_hrtimeout};
 use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, copy_val_from_user};
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kmem::KVec;
 
 /// struct io_uring_getevents_arg
 #[repr(C)]
@@ -76,7 +75,7 @@ pub fn get_ext_arg(flags: u32, argp: u64, argsz: usize) -> KernelResult<ExtArg> 
 impl IoRing {
     /// CQEs published and not yet consumed (Linux
     /// __io_cqring_events_user)
-    fn cq_events(&self) -> u32 {
+    pub(super) fn cq_events(&self) -> u32 {
         self.rings.cq_tail().wrapping_sub(self.rings.cq_head())
     }
 
@@ -147,72 +146,11 @@ impl IoRing {
     }
 
     /// Check (and, if `consume` is true, atomically clear) `self.dropped`.
-    fn take_dropped(&self, consume: bool) -> bool {
+    pub(super) fn take_dropped(&self, consume: bool) -> bool {
         if consume {
             self.dropped.swap(false, Ordering::AcqRel)
         } else {
             self.dropped.load(Ordering::Acquire)
-        }
-    }
-}
-
-impl IoRing {
-    /// Note `f` as having polled requests in flight
-    pub(super) fn poll_add(&self, f: &crate::fs::FileRef) -> KernelResult<()> {
-        let mut l = self.poll_files.lock();
-        if !l.iter().any(|x| crate::fs::FileRef::ptr_eq(x, f)) {
-            l.try_push(f.clone())?;
-        }
-        Ok(())
-    }
-
-    /// Reap the polled requests once; with none in flight the list
-    /// empties
-    pub(super) fn poll_once(&self) {
-        let mut l = self.poll_files.lock();
-        if self.inflight.load(Ordering::Acquire) == 0 {
-            // Released after the lock: a last file reference may sleep
-            let old = core::mem::replace(&mut *l, KVec::new());
-            drop(l);
-            drop(old);
-            return;
-        }
-        for f in l.iter() {
-            f.f_op.iopoll(f);
-        }
-    }
-
-    /// GETEVENTS on an IOPOLL ring (Linux io_iopoll_check): poll for
-    /// `min` CQEs; it returns early with nothing in flight, on a signal
-    /// (EINTR) or when the task should give up the CPU (0, as Linux on
-    /// need_resched)
-    pub fn iopoll_check(&self, min: u32, consume_drop: bool) -> KernelResult<()> {
-        let min = min.min(self.rings.cq_entries());
-        task_work_run();
-        self.flush_overflow();
-        if self.take_dropped(consume_drop) {
-            return Err(KernelError::BadRequest);
-        }
-        if self.cq_events() != 0 {
-            return Ok(());
-        }
-        let me = current();
-        loop {
-            task_work_run();
-            if self.cq_events() >= min || self.inflight.load(Ordering::Acquire) == 0 {
-                return Ok(());
-            }
-            self.poll_once();
-            task_work_run();
-            if self.cq_events() >= min {
-                return Ok(());
-            }
-            if me.sigpending() {
-                return Err(KernelError::Interrupted);
-            }
-            if me.has_tif(crate::task::tif::NEED_RESCHED) {
-                return Ok(());
-            }
         }
     }
 }

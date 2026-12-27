@@ -40,7 +40,7 @@ pub const RWF_ATOMIC: i32 = 0x00000040;
 /// Drop cache after I/O (not supported)
 pub const RWF_DONTCACHE: i32 = 0x00000080;
 /// Prevent SIGPIPE generation on pipe/socket write errors
-pub const RWF_NOSIGNAL: i32 = 0x00000100;
+const RWF_NOSIGNAL: i32 = 0x00000100;
 /// Mask of all supported RWF flags
 pub const RWF_SUPPORTED: i32 = RWF_HIPRI
     | RWF_DSYNC
@@ -52,8 +52,7 @@ pub const RWF_SUPPORTED: i32 = RWF_HIPRI
     | RWF_DONTCACHE
     | RWF_NOSIGNAL;
 
-/// Maximum path length for user strings
-pub const PATH_MAX: usize = 4096;
+pub use crate::fs::uapi::PATH_MAX;
 
 /// Largest single read/write transfer (Linux MAX_RW_COUNT = INT_MAX & PAGE_MASK);
 /// file types copy straight between their data and the caller (`fs::iov_iter`)
@@ -61,32 +60,3 @@ pub const MAX_RW_COUNT: usize = 0x7fff_f000;
 
 /// Most segments in one iovec array (Linux UIO_MAXIOV)
 pub const UIO_MAXIOV: usize = 1024;
-
-// RLIMIT_NOFILE enforcement helpers
-
-/// Get the RLIMIT_NOFILE limit for the current task.
-///
-/// Returns the soft limit, or u64::MAX if the limit is RLIM_INFINITY.
-/// This value is passed to fd allocation functions which enforce the limit.
-///
-/// Following Linux pattern: RLIMIT_NOFILE is enforced inside fd allocation
-/// functions (`UnusedFd::alloc`, Linux alloc_fd), not as separate pre-checks.
-#[inline]
-pub fn get_nofile_limit() -> u64 {
-    let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NOFILE);
-    if limit == crate::task::rlimit::RLIM_INFINITY {
-        u64::MAX
-    } else {
-        limit
-    }
-}
-
-/// Get the current task's FD table
-///
-/// Panics if the current task doesn't have an FD table registered,
-/// which would indicate a kernel bug.
-pub fn current_fd_table() -> alloc::sync::Arc<crate::task::fdtable::Files> {
-    crate::task::current::current()
-        .files()
-        .expect("current task has no FD table")
-}

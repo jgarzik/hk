@@ -5,56 +5,56 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
-use crate::net::dgram::RxInfo;
-use crate::net::errqueue::{EE_ORIGIN_ICMP6, ExtErr, err_skb};
-use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, Inet, ipf};
+use crate::net::core::dgram::RxInfo;
+use crate::net::core::sock::Sock;
+use crate::net::errqueue::{EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr, err_skb};
+use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
-use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
+use crate::net::uapi::{IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, RouteType};
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 pub const SOL_IPV6: i32 = 41;
 pub const SOL_ICMPV6: i32 = 58;
-pub const IPPROTO_ICMPV6: i32 = 58;
 pub const SIN6_LEN: usize = 28;
 
 // SOL_IPV6 socket options (Linux include/uapi/linux/in6.h)
 pub const IPV6_ADDRFORM: i32 = 1;
-pub const IPV6_2292PKTINFO: i32 = 2;
+const IPV6_2292PKTINFO: i32 = 2;
 pub const IPV6_CHECKSUM: i32 = 7;
-pub const IPV6_2292HOPLIMIT: i32 = 8;
-pub const IPV6_UNICAST_HOPS: i32 = 16;
-pub const IPV6_MULTICAST_IF: i32 = 17;
-pub const IPV6_MULTICAST_HOPS: i32 = 18;
-pub const IPV6_MULTICAST_LOOP: i32 = 19;
-pub const IPV6_ADD_MEMBERSHIP: i32 = 20;
-pub const IPV6_DROP_MEMBERSHIP: i32 = 21;
-pub const IPV6_MTU_DISCOVER: i32 = 23;
+const IPV6_2292HOPLIMIT: i32 = 8;
+const IPV6_UNICAST_HOPS: i32 = 16;
+const IPV6_MULTICAST_IF: i32 = 17;
+const IPV6_MULTICAST_HOPS: i32 = 18;
+const IPV6_MULTICAST_LOOP: i32 = 19;
+const IPV6_ADD_MEMBERSHIP: i32 = 20;
+const IPV6_DROP_MEMBERSHIP: i32 = 21;
+const IPV6_MTU_DISCOVER: i32 = 23;
 pub const IPV6_MTU: i32 = 24;
 pub const IPV6_RECVERR: i32 = 25;
 pub const IPV6_V6ONLY: i32 = 26;
-pub const IPV6_MULTICAST_ALL: i32 = 29;
+const IPV6_MULTICAST_ALL: i32 = 29;
 pub const IPV6_HDRINCL: i32 = 36;
-pub const IPV6_RECVPKTINFO: i32 = 49;
-pub const IPV6_PKTINFO: i32 = 50;
-pub const IPV6_RECVHOPLIMIT: i32 = 51;
-pub const IPV6_HOPLIMIT: i32 = 52;
-pub const IPV6_DONTFRAG: i32 = 62;
-pub const IPV6_RECVTCLASS: i32 = 66;
+const IPV6_RECVPKTINFO: i32 = 49;
+const IPV6_PKTINFO: i32 = 50;
+const IPV6_RECVHOPLIMIT: i32 = 51;
+const IPV6_HOPLIMIT: i32 = 52;
+const IPV6_DONTFRAG: i32 = 62;
+const IPV6_RECVTCLASS: i32 = 66;
 pub const IPV6_TCLASS: i32 = 67;
-pub const IPV6_AUTOFLOWLABEL: i32 = 70;
-pub const IPV6_MINHOPCOUNT: i32 = 73;
-pub const IPV6_RECVORIGDSTADDR: i32 = 74;
-pub const IPV6_TRANSPARENT: i32 = 75;
-pub const IPV6_UNICAST_IF: i32 = 76;
-pub const IPV6_FREEBIND: i32 = 78;
+const IPV6_AUTOFLOWLABEL: i32 = 70;
+const IPV6_MINHOPCOUNT: i32 = 73;
+const IPV6_RECVORIGDSTADDR: i32 = 74;
+const IPV6_TRANSPARENT: i32 = 75;
+const IPV6_UNICAST_IF: i32 = 76;
+const IPV6_FREEBIND: i32 = 78;
 
 /// `SOL_ICMPV6` option for filtering incoming ICMPv6 types on raw sockets.
 pub const ICMPV6_FILTER: i32 = 1;
@@ -310,6 +310,32 @@ pub fn ipv6_icmp_error(sk: &Sock, inet6: &Inet6, e: &Icmp6Err<'_>, port: u16, pa
     }
 }
 
+/// Queue a locally detected error (`EMSGSIZE`) if `IPV6_RECVERR` is on
+/// (Linux `ipv6_local_error`).
+pub fn ipv6_local_error(
+    sk: &Sock,
+    inet6: &Inet6,
+    errno: KernelError,
+    daddr: Ipv6Addr,
+    port: u16,
+    info: u32,
+) {
+    if !inet6.flag(ip6f::RECVERR) {
+        return;
+    }
+    let ee = ExtErr {
+        errno: errno as u32,
+        origin: EE_ORIGIN_LOCAL,
+        info,
+        addr: IpAddr::V6(daddr),
+        port,
+        ..Default::default()
+    };
+    if let Some(skb) = err_skb(&[], ee) {
+        sk.queue_err(skb);
+    }
+}
+
 /// Shared IPv6 socket state (Linux `struct ipv6_pinfo`).
 pub struct Inet6 {
     flags: AtomicU32,
@@ -415,7 +441,7 @@ impl Inet6 {
 
     /// Emit requested IPv6 receive cmsgs (`IPV6_PKTINFO`, `IPV6_HOPLIMIT`,
     /// `IPV6_TCLASS`, `IPV6_ORIGDSTADDR`) from family-neutral [`RxInfo`].
-    pub fn recv_cmsgs(&self, cmsg_out: &mut Cmsg, info: &crate::net::dgram::RxInfo) {
+    pub fn recv_cmsgs(&self, cmsg_out: &mut Cmsg, info: &crate::net::core::dgram::RxInfo) {
         let daddr = info.daddr_v6();
         if self.flag(ip6f::RECVPKTINFO) {
             let mut data = [0u8; 20];
@@ -496,24 +522,14 @@ impl Inet6 {
                 }
             }
             IPV6_DONTFRAG => self.set_flag(ip6f::DONTFRAG, val != 0),
-            IPV6_MULTICAST_LOOP => {
-                let on = ranged(int()?, 0, 1)? != 0;
-                self.set_flag(ip6f::MC_LOOP, on);
-            }
-            IPV6_UNICAST_HOPS => {
-                let h = ranged(int()?, -1, 255)?;
-                self.hop_limit.store(h, Ordering::Release);
-            }
+            IPV6_MULTICAST_LOOP => self.set_mcast_opt(sk, opt, int()?)?,
             IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF if stream => {
                 return Err(KernelError::NoProtocolOption);
             }
-            IPV6_MULTICAST_HOPS => {
+            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF => self.set_mcast_opt(sk, opt, int()?)?,
+            IPV6_UNICAST_HOPS => {
                 let h = ranged(int()?, -1, 255)?;
-                self.mcast_hops.store(h, Ordering::Release);
-            }
-            IPV6_MULTICAST_IF => {
-                let idx = mcast_dev(sk, int()?)?;
-                self.mcast_if.store(idx, Ordering::Release);
+                self.hop_limit.store(h, Ordering::Release);
             }
             IPV6_TCLASS => {
                 // RFC 3542, 6.5: -1 is the default, 0. A connection's
@@ -540,9 +556,22 @@ impl Inet6 {
         Ok(())
     }
 
-    /// IPV6_ADD_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (Linux
-    /// ipv6_sock_mc_join, ipv6_sock_mc_drop): not a connection's
-    fn set_member(&self, sk: &Sock, opt: i32, v: OptIn) -> Result<(), KernelError> {
+    fn set_mcast_opt(&self, sk: &Sock, opt: i32, val: i32) -> Result<(), KernelError> {
+        match opt {
+            IPV6_MULTICAST_LOOP => self.set_flag(ip6f::MC_LOOP, ranged(val, 0, 1)? != 0),
+            IPV6_MULTICAST_HOPS => self
+                .mcast_hops
+                .store(ranged(val, -1, 255)?, Ordering::Release),
+            IPV6_MULTICAST_IF => self.mcast_if.store(mcast_dev(sk, val)?, Ordering::Release),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn parse_mc_req(
+        sk: &Sock,
+        v: OptIn,
+    ) -> Result<(Ipv6Addr, Arc<crate::net::NetDevice>), KernelError> {
         if v.len < 20 {
             return Err(KernelError::InvalidArgument);
         }
@@ -577,42 +606,57 @@ impl Inet6 {
             .or_else(|| sk.net.loopback())
             .ok_or(KernelError::NoDevice)?
         };
+        Ok((mc, dev))
+    }
+
+    fn mc_join(&self, mc: Ipv6Addr, dev: &crate::net::NetDevice) -> Result<(), KernelError> {
         let ifidx = dev.ifindex();
-        if opt == IPV6_ADD_MEMBERSHIP {
-            // Join on Inet6Dev BEFORE inserting into mc_groups so a
-            // concurrent DROP_MEMBERSHIP / release_mc can never call
-            // mc_leave before mc_join.
-            dev.in6_dev().mc_join(mc);
-            let mut gs = self.mc_groups.lock();
-            if gs.contains(&(mc, ifidx)) {
-                drop(gs);
-                dev.in6_dev().mc_leave(mc);
-                return Err(KernelError::AddressInUse);
-            }
-            let ok =
-                crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
-                    if crate::util::kmem::try_reserve(&mut *gs, 1).is_ok() {
-                        gs.push((mc, ifidx));
-                        true
-                    } else {
-                        false
-                    }
-                });
-            drop(gs);
-            if !ok {
-                dev.in6_dev().mc_leave(mc);
-                return Err(KernelError::OutOfMemory);
-            }
-        } else {
-            let mut gs = self.mc_groups.lock();
-            let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
-                return Err(KernelError::AddressNotAvailable);
-            };
-            gs.swap_remove(pos);
+        // Join on Inet6Dev BEFORE inserting into mc_groups so a concurrent
+        // DROP_MEMBERSHIP / release_mc can never call mc_leave before mc_join.
+        dev.in6_dev().mc_join(mc);
+        let mut gs = self.mc_groups.lock();
+        if gs.contains(&(mc, ifidx)) {
             drop(gs);
             dev.in6_dev().mc_leave(mc);
+            return Err(KernelError::AddressInUse);
+        }
+        let ok = crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+            if crate::util::kmem::try_reserve(&mut *gs, 1).is_ok() {
+                gs.push((mc, ifidx));
+                true
+            } else {
+                false
+            }
+        });
+        drop(gs);
+        if !ok {
+            dev.in6_dev().mc_leave(mc);
+            return Err(KernelError::OutOfMemory);
         }
         Ok(())
+    }
+
+    fn mc_drop(&self, mc: Ipv6Addr, dev: &crate::net::NetDevice) -> Result<(), KernelError> {
+        let ifidx = dev.ifindex();
+        let mut gs = self.mc_groups.lock();
+        let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
+            return Err(KernelError::AddressNotAvailable);
+        };
+        gs.swap_remove(pos);
+        drop(gs);
+        dev.in6_dev().mc_leave(mc);
+        Ok(())
+    }
+
+    /// IPV6_ADD_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (Linux
+    /// ipv6_sock_mc_join, ipv6_sock_mc_drop): not a connection's
+    fn set_member(&self, sk: &Sock, opt: i32, v: OptIn) -> Result<(), KernelError> {
+        let (mc, dev) = Self::parse_mc_req(sk, v)?;
+        if opt == IPV6_ADD_MEMBERSHIP {
+            self.mc_join(mc, &dev)
+        } else {
+            self.mc_drop(mc, &dev)
+        }
     }
 
     /// Handle common `SOL_IPV6` `getsockopt` options (Linux
@@ -651,19 +695,204 @@ impl Inet6 {
     }
 }
 
+/// Policy for binding an IPv6 socket to an IPv4-mapped address (`::ffff:a.b.c.d`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V4MappedBind {
+    /// Allow when `!IPV6_V6ONLY` and IPv4 address is valid/local (TCP, UDP).
+    Allow,
+    /// Reject with `EADDRNOTAVAIL` (Linux `rawv6_bind`: falls through to `ipv6_chk_addr`).
+    RejectAddrNotAvail,
+    /// Reject with `EINVAL` (Linux `ping_check_bind_addr`: not ANY/UNICAST).
+    RejectInvalid,
+}
+
+/// Per-protocol options for [`bind_check`] (Linux `__inet6_bind` /
+/// `rawv6_bind` / `ping_check_bind_addr`).
+#[derive(Clone, Copy)]
+pub struct Bind6Opts {
+    /// Enforce `CAP_NET_BIND_SERVICE` for ports `1..PROT_SOCK` (TCP/UDP).
+    pub check_port: bool,
+    /// Allow binding to native IPv6 multicast addresses (UDP/raw).
+    pub allow_multicast: bool,
+    /// How to handle IPv4-mapped addresses `::ffff:a.b.c.d`.
+    pub v4_mapped: V4MappedBind,
+}
+
+/// Validated IPv6 bind target returned by [`bind_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind6 {
+    /// Receive address (`rcv_saddr` / `laddr`).
+    pub addr: Ipv6Addr,
+    /// Source address (`saddr`: `UNSPECIFIED` for native IPv6 multicast,
+    /// `addr` otherwise — including v4-mapped multicast per Linux
+    /// `__inet6_bind`).
+    pub saddr: Ipv6Addr,
+    /// Requested port or ICMPv6 echo identifier.
+    pub port: u16,
+    /// Validated link-local interface index (`0` for non-link-local).
+    pub scope_id: u32,
+}
+
+/// Validate a user `sockaddr_in6` for `bind(2)` (Linux `__inet6_bind`).
+///
+/// Checks address length/family, multicast policy, privileged port capability,
+/// IPv4-mapped `IPV6_V6ONLY` and IPv4 address validity, link-local `scope_id`
+/// against `SO_BINDTODEVICE`, and local address ownership (`ipv6_chk_addr`)
+/// unless nonlocal bind is permitted.
+pub fn bind_check(
+    sk: &Sock,
+    inet: &Inet,
+    inet6: Option<&Inet6>,
+    a: &[u8],
+    opts: Bind6Opts,
+) -> Result<Bind6, KernelError> {
+    let sa = parse_sin6(a)?;
+    if sa.addr.is_multicast() && !opts.allow_multicast {
+        return Err(KernelError::InvalidArgument);
+    }
+    if opts.check_port
+        && sa.port != 0
+        && sa.port < af_inet::PROT_SOCK
+        && !crate::task::capable(crate::task::CAP_NET_BIND_SERVICE)
+    {
+        return Err(KernelError::PermissionDenied);
+    }
+    if let Some(v4) = sa.addr.to_ipv4_mapped() {
+        match opts.v4_mapped {
+            V4MappedBind::Allow => {}
+            V4MappedBind::RejectAddrNotAvail => return Err(KernelError::AddressNotAvailable),
+            V4MappedBind::RejectInvalid => return Err(KernelError::InvalidArgument),
+        }
+        if inet6.is_none_or(Inet6::v6only) {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Linux inet_addr_valid_or_nonlocal: multicast/broadcast bind too.
+        if !v4.is_unspecified() && !inet.nonlocal_bind() {
+            let ty = sk.net.fib.addr_type(v4);
+            if !matches!(
+                ty,
+                RouteType::Local | RouteType::Multicast | RouteType::Broadcast
+            ) {
+                return Err(KernelError::AddressNotAvailable);
+            }
+        }
+        return Ok(Bind6 {
+            addr: sa.addr,
+            saddr: sa.addr,
+            port: sa.port,
+            scope_id: 0,
+        });
+    }
+
+    let bif = sk.bound_dev_if();
+    let (scope_id, scope_dev) = if sa.addr.needs_scope_id() {
+        if sa.scope_id == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let dev = sk
+            .net
+            .dev_get_by_index(sa.scope_id)
+            .ok_or(KernelError::NoDevice)?;
+        if bif != 0 && bif != sa.scope_id {
+            return Err(KernelError::InvalidArgument);
+        }
+        (sa.scope_id, Some(dev))
+    } else {
+        (0, None)
+    };
+    if !sa.addr.is_unspecified() && !sa.addr.is_multicast() && !can_nonlocal_bind(&sk.net, inet) {
+        let dev = if scope_dev.is_some() {
+            scope_dev
+        } else if bif != 0 {
+            Some(sk.net.dev_get_by_index(bif).ok_or(KernelError::NoDevice)?)
+        } else {
+            None
+        };
+        if !crate::net::inet6::ifaddr::ipv6_chk_addr(&sk.net, sa.addr, dev.as_deref(), false) {
+            return Err(KernelError::AddressNotAvailable);
+        }
+    }
+    let saddr = if sa.addr.is_multicast() {
+        Ipv6Addr::UNSPECIFIED
+    } else {
+        sa.addr
+    };
+    Ok(Bind6 {
+        addr: sa.addr,
+        saddr,
+        port: sa.port,
+        scope_id,
+    })
+}
+
 /// `socket(AF_INET6, type, protocol)` dispatcher (Linux `inet6_create`).
 pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
+    let proto = u8::try_from(protocol).ok();
     match stype {
-        SOCK_STREAM => match protocol {
-            IPPROTO_IP | IPPROTO_TCP => crate::net::tcp::create6(),
+        SOCK_STREAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_TCP) => crate::net::tcp::create6(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
-        SOCK_DGRAM => match protocol {
-            IPPROTO_IP | IPPROTO_UDP => crate::net::udp::create6(),
-            IPPROTO_ICMPV6 => crate::net::inet::ping::create6(),
+        SOCK_DGRAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_UDP) => crate::net::udp::create6(),
+            Some(IPPROTO_ICMPV6) => crate::net::inet::ping::create6(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
         SOCK_RAW => crate::net::inet::raw::create6(protocol),
         _ => Err(KernelError::SocketTypeNotSupported),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::NetNamespace;
+
+    #[test]
+    fn bind_check_v4_mapped_errno_by_protocol() {
+        crate::net::core::netns::net_ns_init();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let sk = Sock::new(
+            net.clone(),
+            crate::net::socket::AF_INET6,
+            crate::net::socket::SOCK_DGRAM,
+            0,
+        );
+        let inet = Inet::default();
+        let inet6 = Inet6::new(&net);
+        let mapped =
+            Ipv6Addr::from_ipv4_mapped(crate::net::inet::ipv4::Ipv4Addr::new(127, 0, 0, 1));
+        let sa = encode_sin6(mapped, 0, 0, 0);
+
+        // Ping rejects v4-mapped addresses with EINVAL (Linux ping_check_bind_addr).
+        assert_eq!(
+            bind_check(
+                &sk,
+                &inet,
+                Some(&inet6),
+                &sa,
+                Bind6Opts {
+                    check_port: false,
+                    allow_multicast: false,
+                    v4_mapped: V4MappedBind::RejectInvalid,
+                },
+            ),
+            Err(KernelError::InvalidArgument)
+        );
+        // Raw6 rejects v4-mapped addresses with EADDRNOTAVAIL.
+        assert_eq!(
+            bind_check(
+                &sk,
+                &inet,
+                Some(&inet6),
+                &sa,
+                Bind6Opts {
+                    check_port: false,
+                    allow_multicast: true,
+                    v4_mapped: V4MappedBind::RejectAddrNotAvail,
+                },
+            ),
+            Err(KernelError::AddressNotAvailable)
+        );
     }
 }

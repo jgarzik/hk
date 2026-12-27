@@ -26,7 +26,7 @@ pub fn run_tests() {
 /// did not copy (Linux syslog_print_all: clear_seq is the record the
 /// copy stopped at): the log is still there for READ_ALL
 fn syslog_read_clear_fault() -> R {
-    const PAGE: u64 = 4096;
+    use crate::helpers::PAGE;
     // A record to read, whatever was cleared before
     let line = b"<6>hk syslog read-clear fault 4711\n";
     let fd = sys_open(c"/dev/kmsg", O_WRONLY, 0);

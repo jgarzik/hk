@@ -8,7 +8,7 @@
 //! entries `init` created (`map_page`, `map_pmd`: vmemmap). All of it
 //! runs on the BSP before SMP.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::arch::paging::{RawPageTable, phys_to_virt_table};
 use crate::arch::{CurrentArch, IoremapOps, KmapOps};
@@ -29,7 +29,7 @@ static POOL_USED: AtomicUsize = AtomicUsize::new(0);
 static SWAPPER: RacyCell<RawPageTable> = RacyCell::new(RawPageTable::new());
 
 /// Physical end of the direct map: RAM above it is not mapped
-static DIRECT_END: AtomicU64 = AtomicU64::new(0);
+static DIRECT_END: crate::sync::BootOnce<u64> = crate::sync::BootOnce::new();
 
 unsafe extern "C" {
     static __kernel_start: u8;
@@ -59,12 +59,12 @@ pub fn swapper_phys() -> u64 {
 
 /// Physical end of the direct map (0 before `kmap::init`)
 pub fn direct_end() -> u64 {
-    DIRECT_END.load(Ordering::Relaxed)
+    DIRECT_END.get_or(0)
 }
 
 /// Record the direct map's physical end (`kmap::init`)
 pub fn set_direct_end(end: u64) {
-    DIRECT_END.store(end, Ordering::Relaxed);
+    DIRECT_END.set(end);
 }
 
 /// A zeroed page-table page from the pool, as its physical address
@@ -125,7 +125,7 @@ pub unsafe fn next(table: *mut RawPageTable, idx: usize) -> *mut RawPageTable {
 }
 
 /// Index of `va` in its table at the level of `shift`
-pub fn idx(va: u64, shift: u32) -> usize {
+pub const fn idx(va: u64, shift: u32) -> usize {
     ((va >> shift) & 511) as usize
 }
 

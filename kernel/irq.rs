@@ -95,9 +95,18 @@ pub struct ChipInfo {
     pub flow: &'static str,
 }
 
+/// Register `/proc/interrupts` (Linux `proc_interrupts_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("interrupts", 0o444, None, proc_interrupts)
+    {
+        crate::printkln!("ERR: procfs: interrupts: {:?}", e);
+    }
+}
+
 /// `/proc/interrupts` (Linux show_interrupts): the lines with a handler,
 /// their counts per CPU, controller and handlers
-pub fn proc_interrupts(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_interrupts(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     const PREC: usize = 3;
     let cpus = crate::cpu::num_online_cpus();
@@ -335,12 +344,34 @@ impl Line {
     fn run(&self, irq: u32) -> bool {
         let mut handled = false;
         for a in self.actions.iter() {
-            crate::sync::lockdep::irq_enter();
             handled |= a.handler.handle(irq) == IrqReturn::Handled;
-            crate::sync::lockdep::irq_exit();
         }
         handled
     }
+}
+
+/// Enter hardware interrupt context once per interrupt (Linux
+/// `irq_enter_rcu` + `set_irq_regs`): records whether the interrupted
+/// context was user mode, raises this CPU's interrupt nesting depth, and
+/// enters lockdep's IRQ context. Returns the previous `irq_user` flag for
+/// [`irq_exit`].
+#[inline]
+pub fn irq_enter(user: bool) -> bool {
+    use crate::arch::{CurrentArch, PerCpuOps};
+    let old = CurrentArch::current_common().irq_regs_enter(user);
+    CurrentArch::irq_depth_enter();
+    crate::sync::lockdep::irq_enter();
+    old
+}
+
+/// Leave hardware interrupt context (Linux `irq_exit_rcu`), matching
+/// [`irq_enter`].
+#[inline]
+pub fn irq_exit(old: bool) {
+    use crate::arch::{CurrentArch, PerCpuOps};
+    crate::sync::lockdep::irq_exit();
+    CurrentArch::irq_depth_exit();
+    CurrentArch::current_common().irq_regs_exit(old);
 }
 
 /// One line of controller `C` (Linux irq_desc) with its own lock

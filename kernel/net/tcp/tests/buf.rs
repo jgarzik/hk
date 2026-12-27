@@ -161,7 +161,7 @@ fn rcvbuf_limit_prunes() {
     // Fill the buffer in order (nothing out of order is left to prune):
     // the bloated one-byte skbs collapse into a compact one (Linux
     // tcp_prune_queue's tcp_collapse), so the next byte still fits
-    p.b.ooo = super::super::cb::Ooo::default();
+    p.b.ooo = super::super::ofo::Ooo::default();
     let mut n = 1;
     while p.b.rmem_alloc() <= p.b.rcvbuf as usize {
         one(&mut p, n);
@@ -319,7 +319,7 @@ fn sndbuf_moderate() {
     assert_eq!(p.a.sndbuf as usize, q / 2);
     let mut p = snd_pair(0);
     p.a.moderate_sndbuf();
-    assert_eq!(p.a.sndbuf, crate::net::sock::MIN_SNDBUF);
+    assert_eq!(p.a.sndbuf, crate::net::core::sock::MIN_SNDBUF);
     let mut p = snd_pair(crate::net::tcp::buf::SNDBUF_LOCK);
     p.a.moderate_sndbuf();
     assert_eq!(p.a.sndbuf, 16_384);

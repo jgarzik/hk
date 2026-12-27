@@ -11,15 +11,14 @@ use super::{
 };
 use crate::net::NetNamespace;
 use crate::net::NetRef;
-use crate::net::device::{NetDevice, addr_assign};
-use crate::net::inet::devconf;
-use crate::net::netlink::attr::{Attrs, Hdr, Msg, NlBuf, align, header};
+use crate::net::core::device::{NetDevice, addr_assign};
+use crate::net::core::rtnl::{self, RtnlGuard};
+use crate::net::netlink::attr::{
+    Attrs, Hdr, NLA_F_NESTED, NLA_HDRLEN, NlBuf, align, attr_size, header, msg_size, nlmsg_new,
+};
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
-use crate::net::rtnl::{self, RtnlGuard};
-use crate::net::uapi::{
-    AF_INET, AF_INET6, AF_UNSPEC, IFNAMSIZ, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
-};
+use crate::net::uapi::{AF_UNSPEC, IFNAMSIZ, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::util::error::KernelError;
 
 // IFLA_*
@@ -152,7 +151,7 @@ impl DumpCursor for LinkCursor {
         let devs = devs.iter().filter(|d| self.filter.matches(d));
         let devs = devs.map(|d| ([d.ifindex(), 0, 0, 0], d));
         ctx.take(nb, devs, |nb, d| {
-            nb.put_raw(&fill_link(d, RTM_NEWLINK, f, seq, pid, 0))
+            fill_link(nb, d, RTM_NEWLINK, f, seq, pid, 0)
         })
     }
 }
@@ -304,7 +303,10 @@ pub(super) fn getlink(
     let dev = link_dev(sk.net(), &ifm, &a)?.ok_or(KernelError::NoDevice)?;
     // A carrier reported is one that frames are sent on
     crate::net::core::link_watch::sync_dev(&r, &dev);
-    reply(sk, fill_link(&dev, RTM_NEWLINK, 0, h.seq, sk.portid(), 0));
+    reply(
+        sk,
+        build_link_msg(&dev, RTM_NEWLINK, h.seq, sk.portid(), 0)?,
+    );
     Ok(())
 }
 
@@ -326,10 +328,10 @@ fn ensure_unique_netns(a: &Attrs<'_>, ext: &ExtAck) -> Result<(), KernelError> {
 /// (Linux `rtnl_link_get_net_capable`).
 fn link_get_net(a: &Attrs<'_>) -> Result<Option<NetRef>, KernelError> {
     if let Some(pid) = a.u32(IFLA_NET_NS_PID)? {
-        return Ok(Some(crate::net::netns::get_net_ns_by_pid(pid)?));
+        return Ok(Some(crate::net::core::netns::get_net_ns_by_pid(pid)?));
     }
     if let Some(fd) = a.u32(IFLA_NET_NS_FD)? {
-        return Ok(Some(crate::net::netns::get_net_ns_by_fd(fd)?));
+        return Ok(Some(crate::net::core::netns::get_net_ns_by_fd(fd)?));
     }
     if a.has(IFLA_TARGET_NETNSID) {
         return Err(KernelError::InvalidArgument);
@@ -516,7 +518,7 @@ pub(super) fn dellink(
         if dev.link_kind().is_none() {
             return Err(KernelError::OperationNotSupported);
         }
-        rtnl::unregister_netdevice(&r, &dev);
+        crate::net::core::dev::unregister_netdevice(&r, &dev);
         drop(dev);
         return Ok(());
     }
@@ -541,44 +543,15 @@ pub(super) fn dellink(
         return Err(KernelError::OperationNotSupported);
     }
     for dev in devs {
-        rtnl::unregister_netdevice(&r, &dev);
+        crate::net::core::dev::unregister_netdevice(&r, &dev);
     }
     Ok(())
-}
-
-/// Resolve and validate the name of a newly created link in `net`.
-fn resolve_new_name(
-    net: &NetNamespace,
-    req: Option<&str>,
-    default_tmpl: &str,
-) -> Result<alloc::string::String, KernelError> {
-    use crate::net::vdev::dev_valid_name;
-    let tmpl = match req {
-        Some(n) if !n.is_empty() => n,
-        _ => default_tmpl,
-    };
-    let name = if tmpl.contains("%d") {
-        let allocated = net.dev_alloc_name(tmpl);
-        if !dev_valid_name(&allocated) {
-            return Err(KernelError::InvalidArgument);
-        }
-        allocated
-    } else {
-        if !dev_valid_name(tmpl) {
-            return Err(KernelError::InvalidArgument);
-        }
-        if net.get_device(tmpl).is_some() {
-            return Err(KernelError::AlreadyExists);
-        }
-        alloc::string::String::from(tmpl)
-    };
-    Ok(name)
 }
 
 /// Extract and validate `IFLA_ADDRESS` for link creation, or generate a random
 /// locally-administered unicast Ethernet MAC address.
 fn parse_create_mac(a: &Attrs<'_>) -> Result<[u8; 6], KernelError> {
-    use crate::net::vdev::{eth_hw_addr_random, is_valid_ether_addr};
+    use crate::net::ethernet::{eth_hw_addr_random, is_valid_ether_addr};
     let Some(b) = a.get(IFLA_ADDRESS) else {
         return Ok(eth_hw_addr_random());
     };
@@ -649,7 +622,7 @@ fn apply_create_attrs(
         dev.set_link_mode(m);
     }
     {
-        use crate::net::device::gso;
+        use crate::net::core::device::gso;
         for (t, i) in [
             (IFLA_GSO_MAX_SIZE, gso::GSO_MAX_SIZE_I),
             (IFLA_GSO_MAX_SEGS, gso::GSO_MAX_SEGS_I),
@@ -680,11 +653,12 @@ fn configure_created_link(
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::change_flags(r, dev, f)?;
+        crate::net::core::dev::change_flags(r, dev, f)?;
     }
-    let data = fill_link(dev, RTM_NEWLINK, 0, nl.seq, nl.portid, !0);
-    rtnl_notify(net, data, RTNLGRP_LINK, nl);
-    rtnl::flags_changed(r, net, dev, old);
+    if let Ok(data) = build_link_msg(dev, RTM_NEWLINK, nl.seq, nl.portid, !0) {
+        rtnl_notify(net, data, RTNLGRP_LINK, nl);
+    }
+    crate::net::core::dev::flags_changed(r, net, dev, old);
     Ok(())
 }
 
@@ -713,13 +687,17 @@ fn create_dummy(
 ) -> Result<(), KernelError> {
     let (tnet, ifm, a) = (p.net, p.ifm, p.tb);
     let mac = parse_create_mac(a)?;
-    let name = resolve_new_name(tnet, a.str(IFLA_IFNAME, IFNAMSIZ)?, "dummy%d")?;
+    let tmpl = a
+        .str(IFLA_IFNAME, IFNAMSIZ)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dummy%d");
+    let name = tnet.dev_get_valid_name(tmpl)?;
     let dev = crate::net::vdev::new_dummy(name, mac)?;
     apply_create_attrs(r, tnet, &dev, a, ext)?;
     tnet.passive()
         .register_device_at(r, Arc::clone(&dev), ifm.index)?;
     configure_created_link(r, tnet, &dev, ifm, nl)
-        .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
+        .inspect_err(|_| crate::net::core::dev::unregister_netdevice(r, &dev))
 }
 
 /// Create and register a `veth` pair (Linux `veth_newlink`).
@@ -774,79 +752,69 @@ fn create_veth(
     let mac = parse_create_mac(a)?;
     let peer_mac = match &peer_attrs {
         Some(pa) => parse_create_mac(pa)?,
-        None => crate::net::vdev::eth_hw_addr_random(),
+        None => crate::net::ethernet::eth_hw_addr_random(),
     };
 
-    let peer_req_name = match &peer_attrs {
+    // Create, register, and configure the peer first (Linux `veth_newlink`).
+    // Because the pair is not tied yet, requesting `IFF_UP` on the peer fails
+    // with `ENOTCONN` and rolls back the peer registration.
+    let peer_tmpl = match &peer_attrs {
         Some(pa) => pa.str(IFLA_IFNAME, IFNAMSIZ)?,
         None => None,
-    };
-    let peer_name = resolve_new_name(peer_net, peer_req_name, "veth%d")?;
-
-    let req_name = a.str(IFLA_IFNAME, IFNAMSIZ)?;
-    let same_ns = core::ptr::eq(tnet.passive().as_ref(), peer_net.passive().as_ref());
-    let name = {
-        let candidate = resolve_new_name(tnet, req_name, "veth%d")?;
-        if same_ns && candidate == peer_name {
-            let tmpl = match req_name {
-                Some(n) if !n.is_empty() => n,
-                _ => "veth%d",
-            };
-            if let Some((pre, post)) = tmpl.split_once("%d") {
-                let devs = tnet.devices();
-                let alt = (0u32..)
-                    .map(|i| alloc::format!("{}{}{}", pre, i, post))
-                    .find(|n| n != &peer_name && devs.iter().all(|d| !d.name_eq(n)))
-                    .ok_or(KernelError::AlreadyExists)?;
-                if !crate::net::vdev::dev_valid_name(&alt) {
-                    return Err(KernelError::InvalidArgument);
-                }
-                alt
-            } else {
-                return Err(KernelError::AlreadyExists);
-            }
-        } else {
-            candidate
-        }
-    };
-
-    if peer_ifm.index != 0 && peer_net.dev_get_by_index(peer_ifm.index).is_some() {
-        return Err(KernelError::Busy);
     }
-    if ifm.index != 0
-        && (tnet.dev_get_by_index(ifm.index).is_some() || (same_ns && ifm.index == peer_ifm.index))
-    {
-        return Err(KernelError::Busy);
-    }
-
-    let (dev, peer) = crate::net::vdev::new_veth_pair(name, mac, peer_name, peer_mac)?;
-    apply_create_attrs(r, tnet, &dev, a, ext)?;
+    .filter(|s| !s.is_empty())
+    .unwrap_or("veth%d");
+    let peer_name = peer_net.dev_get_valid_name(peer_tmpl)?;
+    let (peer, peer_ops) = crate::net::vdev::new_veth(peer_name, peer_mac)?;
     let peer_attr_src = peer_attrs.as_ref().unwrap_or(a);
     apply_create_attrs(r, peer_net, &peer, peer_attr_src, ext)?;
-
     peer_net
         .passive()
         .register_device_at(r, Arc::clone(&peer), peer_ifm.index)?;
-    if let Err(e) = tnet
-        .passive()
-        .register_device_at(r, Arc::clone(&dev), ifm.index)
-    {
-        let _ = dev.detach_peer();
-        let _ = peer.detach_peer();
-        rtnl::unregister_netdevice(r, &peer);
+    if let Err(e) = configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default()) {
+        crate::net::core::dev::unregister_netdevice(r, &peer);
         return Err(e);
     }
+
+    // Create and register the primary end second: with `peer` already listed,
+    // `dev_get_valid_name` and `register_device_at` naturally avoid same-netns
+    // name and ifindex collisions without a duplicate allocator.
+    let primary = (|| {
+        let tmpl = a
+            .str(IFLA_IFNAME, IFNAMSIZ)?
+            .filter(|s| !s.is_empty())
+            .unwrap_or("veth%d");
+        let name = tnet.dev_get_valid_name(tmpl)?;
+        let (dev, dev_ops) = crate::net::vdev::new_veth(name, mac)?;
+        apply_create_attrs(r, tnet, &dev, a, ext)?;
+        tnet.passive()
+            .register_device_at(r, Arc::clone(&dev), ifm.index)?;
+        Ok((dev, dev_ops))
+    })();
+    let (dev, dev_ops) = match primary {
+        Ok(pair) => pair,
+        Err(e) => {
+            crate::net::core::dev::unregister_netdevice(r, &peer);
+            return Err(e);
+        }
+    };
+
+    dev_ops.set_peer(&peer);
+    peer_ops.set_peer(&dev);
+    // Re-run linkwatch_init now that both ends have their peer set so
+    // `default_operstate` transitions from `IF_OPER_DOWN` to
+    // `IF_OPER_LOWERLAYERDOWN` (matching Linux `veth_newlink`'s post-register
+    // `netif_carrier_off`).
     peer.linkwatch_init();
     dev.linkwatch_init();
 
-    configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default())
-        .and_then(|()| configure_created_link(r, tnet, &dev, ifm, nl))
-        .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
+    configure_created_link(r, tnet, &dev, ifm, nl)
+        .inspect_err(|_| crate::net::core::dev::unregister_netdevice(r, &dev))
 }
 
 /// Linux `validate_linkmsg`.
 fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), KernelError> {
-    use crate::net::device::gso;
+    use crate::net::core::device::gso;
     for t in [IFLA_ADDRESS, IFLA_BROADCAST] {
         if a.get(t).is_some_and(|b| b.len() < ETH_ALEN) {
             return Err(KernelError::InvalidArgument);
@@ -880,13 +848,8 @@ fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), 
     }
     if let Some(b) = a.get(IFLA_AF_SPEC) {
         for (af, b) in nested(b)? {
-            if af == u16::from(AF_INET) {
-                devconf::validate_link_af(b, ext)?;
-            } else if af == u16::from(AF_INET6) {
-                crate::net::inet6::rtnetlink::validate_link_af6(b)?;
-            } else {
-                return Err(KernelError::AddressFamilyNotSupported);
-            }
+            let ops = super::rtnl_af_lookup(af).ok_or(KernelError::AddressFamilyNotSupported)?;
+            (ops.validate_link_af)(b, ext)?;
         }
     }
     Ok(())
@@ -926,7 +889,7 @@ fn do_setlink(
         && !dev.net_is(t)
     {
         let pat = a.str(IFLA_IFNAME, IFNAMSIZ)?;
-        rtnl::dev_change_net_namespace(r, dev, t, pat)?;
+        crate::net::core::dev::dev_change_net_namespace(r, dev, t, pat)?;
         active_net = t;
     }
     if a.has(IFLA_MAP) {
@@ -934,10 +897,10 @@ fn do_setlink(
     }
     if let Some(m) = a.get(IFLA_ADDRESS) {
         let m = m.first_chunk().ok_or(InvalidArgument)?;
-        rtnl::dev_set_mac_address(r, active_net, dev, m)?;
+        crate::net::core::dev::dev_set_mac_address(r, active_net, dev, m)?;
     }
     if let Some(mtu) = a.u32(IFLA_MTU)? {
-        rtnl::dev_set_mtu(r, active_net, dev, mtu.cast_signed())?;
+        crate::net::core::dev::dev_set_mtu(r, active_net, dev, mtu.cast_signed())?;
     }
     let mut notify = false;
     if let Some(g) = a.u32(IFLA_GROUP)? {
@@ -949,7 +912,7 @@ fn do_setlink(
         && !n.is_empty()
         && !dev.name_eq(n)
     {
-        rtnl::dev_change_name(r, active_net, dev, n)?;
+        crate::net::core::dev::dev_change_name(r, active_net, dev, n)?;
     }
     if let Some(al) = a.get(IFLA_IFALIAS) {
         dev_set_alias(r, dev, al)?;
@@ -966,7 +929,7 @@ fn do_setlink(
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::dev_change_flags(r, active_net, dev, f)?;
+        crate::net::core::dev::dev_change_flags(r, active_net, dev, f)?;
     }
     if let Some(m) = a.u32(IFLA_MASTER)?
         && m != 0
@@ -986,7 +949,7 @@ fn do_setlink(
         notify_link(active_net, dev, 0);
     }
     {
-        use crate::net::device::gso;
+        use crate::net::core::device::gso;
         for (t, i) in [
             (IFLA_GSO_MAX_SIZE, gso::GSO_MAX_SIZE_I),
             (IFLA_GSO_MAX_SEGS, gso::GSO_MAX_SEGS_I),
@@ -1025,11 +988,8 @@ fn do_setlink(
         return Err(OperationNotSupported);
     }
     for (af, b) in nested(a.get(IFLA_AF_SPEC).unwrap_or_default())? {
-        if af == u16::from(AF_INET6) {
-            crate::net::inet6::rtnetlink::set_link_af6(dev, b)?;
-        } else {
-            devconf::set_link_af(r, active_net, dev, b, ext)?;
-        }
+        let ops = super::rtnl_af_lookup(af).ok_or(KernelError::AddressFamilyNotSupported)?;
+        (ops.set_link_af)(r, active_net, dev, b, ext)?;
         notify = true;
     }
     if a.has(IFLA_PROTO_DOWN) || a.has(IFLA_PROTO_DOWN_REASON) {
@@ -1049,7 +1009,7 @@ fn do_setlink(
 /// is the IPv4 one too (Linux `netif_set_gso_max_size`,
 /// `netif_set_gro_max_size`).
 fn gso_set(dev: &NetDevice, i: usize, v: u32) {
-    use crate::net::device::gso;
+    use crate::net::core::device::gso;
     dev.store_gso(i, v);
     let v4 = match i {
         gso::GSO_MAX_SIZE_I if v <= gso::GSO_LEGACY_MAX_SIZE => gso::GSO_IPV4_MAX_SIZE_I,
@@ -1101,67 +1061,110 @@ fn setlink_xdp(b: &[u8], ext: &ExtAck) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// `RTM_NEWLINK` message for `dev` (Linux `rtnl_fill_ifinfo` subset).
-fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, change: u32) -> Vec<u8> {
-    use crate::net::device::gso;
-    let mut m = Msg::new(ty, flags, seq, pid);
+/// Worst-case size of one `RTM_NEWLINK`/`RTM_DELLINK` message for `dev`
+/// (Linux `if_nlmsg_size`).
+fn if_nlmsg_size(dev: &NetDevice) -> usize {
+    msg_size(IFINFOMSG_LEN)
+        + attr_size(dev.name().len() + 1)
+        + 18 * attr_size(4)
+        + 4 * attr_size(1)
+        + attr_size("noqueue".len() + 1)
+        + 3 * attr_size(ETH_ALEN)
+        + attr_size(200)
+        + attr_size(96)
+        + dev.ifalias().map_or(0, |al| attr_size(al.len() + 1))
+        + dev
+            .link_kind()
+            .map_or(0, |k| NLA_HDRLEN + attr_size(k.len() + 1))
+}
+
+/// Build a standalone `RTM_NEWLINK`/`RTM_DELLINK` message for `dev` into a
+/// preallocated `NlBuf`.
+fn build_link_msg(
+    dev: &NetDevice,
+    ty: u16,
+    seq: u32,
+    pid: u32,
+    change: u32,
+) -> Result<Vec<u8>, KernelError> {
+    let sz = if_nlmsg_size(dev);
+    let mut v = nlmsg_new(sz)?;
+    let mut nb = NlBuf::new(&mut v, sz);
+    fill_link(&mut nb, dev, ty, 0, seq, pid, change)?;
+    Ok(v)
+}
+
+/// `RTM_NEWLINK` message for `dev` into `nb` (Linux `rtnl_fill_ifinfo` subset).
+fn fill_link(
+    nb: &mut NlBuf<'_>,
+    dev: &NetDevice,
+    ty: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+    change: u32,
+) -> Result<(), KernelError> {
+    use crate::net::core::device::gso;
     let mut h = [0u8; IFINFOMSG_LEN];
-    h[0] = AF_UNSPEC;
+    h[0] = AF_UNSPEC as u8;
     h[2..4].copy_from_slice(&dev.link().dev_type.to_ne_bytes());
     h[4..8].copy_from_slice(&dev.ifindex().to_ne_bytes());
     h[8..12].copy_from_slice(&dev.get_flags().to_ne_bytes());
     h[12..16].copy_from_slice(&change.to_ne_bytes());
     let (min_mtu, max_mtu) = dev.mtu_range();
-    m.put(&h)
-        .str(IFLA_IFNAME, &dev.name())
-        .u32(IFLA_TXQLEN, dev.txqlen())
-        .u8(IFLA_OPERSTATE, dev.operstate())
-        .u8(IFLA_LINKMODE, dev.link_mode())
-        .u32(IFLA_MTU, dev.mtu())
-        .u32(IFLA_MIN_MTU, min_mtu)
-        .u32(IFLA_MAX_MTU, max_mtu)
-        .u32(IFLA_GROUP, dev.group())
-        .u32(IFLA_PROMISCUITY, dev.promiscuity())
-        .u32(IFLA_ALLMULTI, dev.allmulti())
-        .u32(IFLA_NUM_TX_QUEUES, 1)
-        .u32(IFLA_GSO_MAX_SEGS, dev.gso(gso::GSO_MAX_SEGS_I))
-        .u32(IFLA_GSO_MAX_SIZE, dev.gso(gso::GSO_MAX_SIZE_I))
-        .u32(IFLA_GRO_MAX_SIZE, dev.gso(gso::GRO_MAX_SIZE_I))
-        .u32(IFLA_GSO_IPV4_MAX_SIZE, dev.gso(gso::GSO_IPV4_MAX_SIZE_I))
-        .u32(IFLA_GRO_IPV4_MAX_SIZE, dev.gso(gso::GRO_IPV4_MAX_SIZE_I))
-        .u32(IFLA_TSO_MAX_SIZE, dev.tso_max().0)
-        .u32(IFLA_TSO_MAX_SEGS, dev.tso_max().1)
-        .u32(IFLA_NUM_RX_QUEUES, 1)
-        .u8(IFLA_CARRIER, u8::from(dev.carrier_ok()))
-        .str(IFLA_QDISC, "noqueue")
-        .u32(IFLA_CARRIER_CHANGES, dev.carrier_changes())
-        .u8(IFLA_PROTO_DOWN, 0)
-        .attr(IFLA_ADDRESS, &dev.mac())
-        .attr(IFLA_BROADCAST, &dev.broadcast())
-        .attr(IFLA_STATS64, &stats64(dev))
-        .attr(IFLA_STATS, &stats32(dev));
-    if let Some(al) = dev.ifalias() {
-        m.str(IFLA_IFALIAS, &al);
-    }
-    let iflink = dev.iflink();
-    if iflink != dev.ifindex() {
-        m.u32(IFLA_LINK, iflink);
-    }
-    if let Some(kind) = dev.link_kind() {
-        let off = m.nest_start(IFLA_LINKINFO);
-        m.str(IFLA_INFO_KIND, kind);
-        let _ = m.nest_end(off);
-    }
-    let perm = dev.perm_mac();
-    if perm != [0; ETH_ALEN] {
-        m.attr(IFLA_PERM_ADDRESS, &perm);
-    }
-    m.finish()
+    let m = nb.msg_put(ty, flags, seq, pid, &h)?;
+    let r = (|| -> Result<(), KernelError> {
+        nb.put_str(IFLA_IFNAME, &dev.name())?;
+        nb.put_u32(IFLA_TXQLEN, dev.txqlen())?;
+        nb.put_u8(IFLA_OPERSTATE, dev.operstate())?;
+        nb.put_u8(IFLA_LINKMODE, dev.link_mode())?;
+        nb.put_u32(IFLA_MTU, dev.mtu())?;
+        nb.put_u32(IFLA_MIN_MTU, min_mtu)?;
+        nb.put_u32(IFLA_MAX_MTU, max_mtu)?;
+        nb.put_u32(IFLA_GROUP, dev.group())?;
+        nb.put_u32(IFLA_PROMISCUITY, dev.promiscuity())?;
+        nb.put_u32(IFLA_ALLMULTI, dev.allmulti())?;
+        nb.put_u32(IFLA_NUM_TX_QUEUES, 1)?;
+        nb.put_u32(IFLA_GSO_MAX_SEGS, dev.gso(gso::GSO_MAX_SEGS_I))?;
+        nb.put_u32(IFLA_GSO_MAX_SIZE, dev.gso(gso::GSO_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_GRO_MAX_SIZE, dev.gso(gso::GRO_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_GSO_IPV4_MAX_SIZE, dev.gso(gso::GSO_IPV4_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_GRO_IPV4_MAX_SIZE, dev.gso(gso::GRO_IPV4_MAX_SIZE_I))?;
+        nb.put_u32(IFLA_TSO_MAX_SIZE, dev.tso_max().0)?;
+        nb.put_u32(IFLA_TSO_MAX_SEGS, dev.tso_max().1)?;
+        nb.put_u32(IFLA_NUM_RX_QUEUES, 1)?;
+        nb.put_u8(IFLA_CARRIER, u8::from(dev.carrier_ok()))?;
+        nb.put_str(IFLA_QDISC, "noqueue")?;
+        nb.put_u32(IFLA_CARRIER_CHANGES, dev.carrier_changes())?;
+        nb.put_u8(IFLA_PROTO_DOWN, 0)?;
+        nb.put(IFLA_ADDRESS, &dev.mac())?;
+        nb.put(IFLA_BROADCAST, &dev.broadcast())?;
+        nb.put(IFLA_STATS64, &stats64(dev))?;
+        nb.put(IFLA_STATS, &stats32(dev))?;
+        if let Some(al) = dev.ifalias() {
+            nb.put_str(IFLA_IFALIAS, &al)?;
+        }
+        let iflink = dev.iflink();
+        if iflink != dev.ifindex() {
+            nb.put_u32(IFLA_LINK, iflink)?;
+        }
+        if let Some(kind) = dev.link_kind() {
+            let off = nb.nest_start(IFLA_LINKINFO | NLA_F_NESTED)?;
+            nb.put_str(IFLA_INFO_KIND, kind)?;
+            nb.nest_end(off)?;
+        }
+        let perm = dev.perm_mac();
+        if perm != [0; ETH_ALEN] {
+            nb.put(IFLA_PERM_ADDRESS, &perm)?;
+        }
+        Ok(())
+    })();
+    nb.msg_close(m, r)
 }
 
 /// Counters in `struct rtnl_link_stats64` order (25 x u64).
 fn stats_vals(dev: &NetDevice) -> [u64; 25] {
-    use crate::net::device::stat;
+    use crate::net::core::device::stat;
     let s = &dev.stats;
     let mut v = [0u64; 25];
     for (f, slot) in v.iter_mut().enumerate().take(stat::COLLISIONS + 1) {
@@ -1171,31 +1174,63 @@ fn stats_vals(dev: &NetDevice) -> [u64; 25] {
     v
 }
 
-fn stats64(dev: &NetDevice) -> Vec<u8> {
-    stats_vals(dev)
-        .iter()
-        .flat_map(|v| v.to_ne_bytes())
-        .collect()
+fn stats64(dev: &NetDevice) -> [u8; 200] {
+    let mut out = [0u8; 200];
+    for (i, v) in stats_vals(dev).into_iter().enumerate() {
+        out[i * 8..i * 8 + 8].copy_from_slice(&v.to_ne_bytes());
+    }
+    out
 }
 
 /// `struct rtnl_link_stats` (24 x u32).
-fn stats32(dev: &NetDevice) -> Vec<u8> {
-    stats_vals(dev)[..24]
-        .iter()
-        .flat_map(|&v| (v as u32).to_ne_bytes())
-        .collect()
+fn stats32(dev: &NetDevice) -> [u8; 96] {
+    let mut out = [0u8; 96];
+    for (i, v) in stats_vals(dev).into_iter().take(24).enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&(v as u32).to_ne_bytes());
+    }
+    out
 }
 
 /// Announce a link change to `RTNLGRP_LINK`, `change` the flags that
 /// changed (Linux `rtmsg_ifinfo` with no request: never echoed).
 pub fn notify_link(net: &NetNamespace, dev: &NetDevice, change: u32) {
-    let data = fill_link(dev, RTM_NEWLINK, 0, 0, 0, change);
-    rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    if let Ok(data) = build_link_msg(dev, RTM_NEWLINK, 0, 0, change) {
+        rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    }
 }
 
 /// `RTM_DELLINK` for an unregistered device (Linux
 /// `unregister_netdevice_many_notify`'s `rtmsg_ifinfo`, change ~0).
 pub fn notify_dellink(net: &NetNamespace, dev: &NetDevice) {
-    let data = fill_link(dev, RTM_DELLINK, 0, 0, 0, !0);
-    rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    if let Ok(data) = build_link_msg(dev, RTM_DELLINK, 0, 0, !0) {
+        rtnl_notify(net, data, RTNLGRP_LINK, NlInfo::default());
+    }
+}
+
+/// Netdev lifecycle subscriber for `rtnetlink` link announcements
+/// (Linux `rtnetlink_event`).
+pub fn rtnetlink_netdev_event(
+    _rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {
+            notify_link(net, dev, 0);
+        }
+        // Register/Up/Down/Unregister/ChangeFlags emit their link messages at
+        // the call sites with the exact `ifi_change` mask or `NlInfo` (and
+        // todo-wait `Unregister` rebroadcasts must not re-emit `RTM_DELLINK`).
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeFlags { .. } => {}
+    }
 }

@@ -86,31 +86,31 @@ fn hidepid(v: &[u8]) -> Option<u8> {
     }
 }
 
+/// Linux `proc_fs_parameters`.
+const OPT_SPECS: &[crate::fs::fs_parse::OptSpec] = &[
+    crate::fs::fs_parse::OptSpec::string("hidepid"),
+    crate::fs::fs_parse::OptSpec::u32("gid"),
+    crate::fs::fs_parse::OptSpec::string("subset"),
+];
+
 /// Parse a comma-separated options string: EINVAL for an unknown
 /// option or a bad value (Linux proc_parse_param, "Unknown parameter")
 fn parse(data: &[u8]) -> Result<Parsed, KernelError> {
+    use crate::fs::fs_parse::{OptVal, UnknownOptPolicy, fs_parse_bytes};
+
     let mut p = Parsed::default();
-    for opt in data.split(|&c| c == b',').filter(|o| !o.is_empty()) {
-        if crate::fs::superblock::sb_flag_word(opt) {
-            continue;
-        }
-        let (k, v) = match opt.iter().position(|&c| c == b'=') {
-            Some(i) => (&opt[..i], &opt[i + 1..]),
-            None => (opt, &b""[..]),
-        };
-        match k {
-            b"hidepid" => p.hidepid = Some(hidepid(v).ok_or(KernelError::InvalidArgument)?),
-            b"gid" => {
-                // Linux fsparam_u32: kstrtouint, base 0
-                let g = kstrtouint(v, 0).map_err(|_| KernelError::InvalidArgument)?;
-                p.gid = Some(g);
+    fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
+        match (k, v) {
+            ("hidepid", OptVal::Str(s)) => {
+                p.hidepid = Some(hidepid(s.as_bytes()).ok_or(KernelError::InvalidArgument)?);
             }
-            // Linux proc_parse_subset_param: "pid", or nothing
-            b"subset" if v == b"pid" => p.pidonly = Some(true),
-            b"subset" if v.is_empty() => {}
+            ("gid", OptVal::U32(g)) => p.gid = Some(g),
+            // Linux proc_parse_subset_param (fsparam_string rejects empty)
+            ("subset", OptVal::Str("pid")) => p.pidonly = Some(true),
             _ => return Err(KernelError::InvalidArgument),
         }
-    }
+        Ok(())
+    })?;
     Ok(p)
 }
 
@@ -229,14 +229,14 @@ pub fn with<R>(inode: &Inode, f: impl FnOnce(&ProcOpts) -> R) -> Option<R> {
 
 /// The pid namespace the procfs superblock `sb` shows
 pub fn sb_pid_ns(sb: &SuperBlock) -> Arc<PidNamespace> {
-    with_sb(sb, |o| o.pid_ns.clone()).unwrap_or_else(|| crate::ns::INIT_PID_NS.clone())
+    with_sb(sb, |o| o.pid_ns.clone()).unwrap_or_else(|| crate::ns::init_pid_ns().clone())
 }
 
 /// The pid namespace of the procfs `inode` is on
 pub fn pid_ns(inode: &Inode) -> Arc<PidNamespace> {
     inode
         .superblock()
-        .map_or_else(|| crate::ns::INIT_PID_NS.clone(), |sb| sb_pid_ns(sb))
+        .map_or_else(|| crate::ns::init_pid_ns().clone(), |sb| sb_pid_ns(sb))
 }
 
 #[cfg(test)]
@@ -252,6 +252,8 @@ mod tests {
         assert_eq!(parse(b"hidepid=4").unwrap().hidepid, Some(4));
         assert!(parse(b"hidepid=3").is_err());
         assert!(parse(b"subset=sys").is_err());
+        assert!(parse(b"subset=").is_err());
+        assert!(parse(b"hidepid=").is_err());
         assert!(parse(b"nosuid").is_err());
         assert!(parse(b"gid=x").is_err());
         assert!(parse(b"").is_ok());

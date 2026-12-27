@@ -59,13 +59,13 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::PAGE_SIZE;
-use crate::net::device::{ARPHRD_ETHER, NetDevice};
+use crate::net::core::device::{ARPHRD_ETHER, NetDevice};
+use crate::net::core::skb::{NET_SKB_PAD, SkBuff};
+use crate::net::core::skb_data::MAX_SKB_FRAGS;
+use crate::net::core::sock::{SOL_SOCKET, Sock};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
-use crate::net::skb::data::MAX_SKB_FRAGS;
-use crate::net::skb::{NET_SKB_PAD, SkBuff};
-use crate::net::sock::Sock;
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_PACKET, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
@@ -74,13 +74,8 @@ use crate::util::error::KernelError;
 
 pub use rcv::{PacketTable, PktCb, proc_net_packet, tap};
 
-/// All protocols (ETH_P_ALL, host order)
-pub const ETH_P_ALL: u16 = 0x0003;
-/// 802.3 frame without 802.2 header / 802.2 frame (eth_type_trans)
-const ETH_P_802_3: u16 = 0x0001;
-const ETH_P_802_2: u16 = 0x0004;
-/// VLAN tag EtherTypes (a tagged frame may be 4 bytes over the MTU)
-const ETH_P_8021Q: u16 = 0x8100;
+pub use crate::net::uapi::ETH_P_ALL;
+use crate::net::uapi::{ETH_P_802_2, ETH_P_802_3, ETH_P_8021Q};
 const VLAN_HLEN: usize = 4;
 
 /// sizeof(struct sockaddr_ll) and offsetof(sll_addr)
@@ -281,7 +276,7 @@ fn bound_to(s: &PacketSock, dev: &NetDevice) -> bool {
 
 /// `dev` came up (Linux packet_notifier NETDEV_UP, RTNL held): a
 /// socket bound to it with a protocol is hooked again
-pub fn netdev_up(net: &crate::net::NetNamespace, dev: &NetDevice) {
+fn netdev_up(net: &crate::net::NetNamespace, dev: &NetDevice) {
     net.packet.for_each(|s| {
         let g = s.bind_lock.lock();
         if bound_to(s, dev) && s.bound().0 != 0 {
@@ -293,7 +288,7 @@ pub fn netdev_up(net: &crate::net::NetNamespace, dev: &NetDevice) {
 /// `dev` went down (Linux packet_notifier NETDEV_DOWN, RTNL held): a
 /// socket hooked on it is unhooked and gets ENETDOWN, reported
 /// (sk_error_report: POLLERR, a blocked receive wakes)
-pub fn netdev_down(net: &crate::net::NetNamespace, dev: &NetDevice) {
+fn netdev_down(net: &crate::net::NetNamespace, dev: &NetDevice) {
     net.packet.for_each(|s| {
         let g = s.bind_lock.lock();
         if bound_to(s, dev) {
@@ -306,8 +301,8 @@ pub fn netdev_down(net: &crate::net::NetNamespace, dev: &NetDevice) {
 /// its memberships go, and a socket bound to it is unhooked (ENETDOWN)
 /// and left bound to no device (ifindex -1), so it receives nothing
 /// and sends fail ENXIO
-pub fn netdev_unregister(
-    r: &crate::net::rtnl::RtnlGuard,
+fn netdev_unregister(
+    r: &crate::net::core::rtnl::RtnlGuard,
     net: &crate::net::NetNamespace,
     dev: &NetDevice,
 ) {
@@ -582,7 +577,7 @@ fn eth_hard_header(
     addr: Option<[u8; 8]>,
     len: usize,
 ) -> Result<(), KernelError> {
-    use crate::net::device::flags::{IFF_LOOPBACK, IFF_NOARP};
+    use crate::net::core::device::flags::{IFF_LOOPBACK, IFF_NOARP};
     let ty = if proto == ETH_P_802_3 || proto == ETH_P_802_2 {
         len as u16
     } else {
@@ -605,7 +600,7 @@ fn extra_vlan_allowed(dev: &NetDevice, frame: &[u8]) -> bool {
     dev.link().dev_type == ARPHRD_ETHER && frame.get(12..14) == Some(&ETH_P_8021Q.to_be_bytes()[..])
 }
 
-impl crate::net::wmem::SkbSock for PacketSock {
+impl crate::net::core::wmem::SkbSock for PacketSock {
     fn sk(&self) -> &Sock {
         &self.sk
     }
@@ -717,13 +712,21 @@ impl ProtoOps for PacketSock {
         ring::mmap(self, req.len)
     }
 
-    /// SIOCINQ: length of the next frame; SIOCOUTQ: bytes of frames in
-    /// flight
+    /// `SIOCINQ` / `SIOCOUTQ`, then IPv4 address/route ioctls (Linux
+    /// `packet_ioctl` hands `SIOC[GS]IFADDR` etc. to `inet_ioctl`; link
+    /// ioctls return `NotTty` so `sock_ioctl` falls through to `devioctl`).
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
             SIOCINQ => self.rxq.inq(),
             SIOCOUTQ => self.sk.wmem(),
-            _ => return Err(KernelError::NotTty),
+            _ => {
+                return crate::net::core::devioctl::family_ioctl(
+                    &self.sk.net,
+                    crate::net::uapi::AF_INET,
+                    cmd,
+                    arg,
+                );
+            }
         };
         crate::uaccess::ioctl_read(arg, || Ok(v as i32))
     }
@@ -735,24 +738,17 @@ impl ProtoOps for PacketSock {
     /// SOCK_PACKET has no setsockopt/getsockopt (Linux: EOPNOTSUPP
     /// past SOL_SOCKET)
     fn setsockopt(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<(), KernelError>> {
-        if self.spkt() && level != crate::net::socket::SOL_SOCKET {
+        if self.spkt() && level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
         opts::set(self, level, opt, v)
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
-        if self.spkt() && level != crate::net::socket::SOL_SOCKET {
+    fn getsockopt(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<OptOut, KernelError>> {
+        if self.spkt() && level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
-        opts::get(self, level, opt, None)
-    }
-
-    fn getsockopt_in(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<OptOut, KernelError>> {
-        if self.spkt() && level != crate::net::socket::SOL_SOCKET {
-            return Some(Err(KernelError::OperationNotSupported));
-        }
-        opts::get(self, level, opt, Some(v))
+        opts::get(self, level, opt, v)
     }
 
     /// Linux packet_snd
@@ -835,5 +831,27 @@ impl ProtoOps for PacketSock {
         let f = self.rxq.recv(&self.sk, flags)?;
         fanout::try_clear_pressure(self);
         rcv::deliver(self, m, &f, flags)
+    }
+}
+
+/// Netdev lifecycle subscriber for `AF_PACKET` sockets (Linux `packet_notifier`).
+pub fn packet_netdev_event(
+    rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &crate::net::NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::Up => netdev_up(net, dev),
+        NetdevEvent::Down => netdev_down(net, dev),
+        NetdevEvent::Unregister => netdev_unregister(rtnl, net, dev),
+        NetdevEvent::Register
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
     }
 }

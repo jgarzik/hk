@@ -121,7 +121,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   early allocations (top down below the direct-map end). Every free
   range (memory minus reserved) is then handed to the frame allocator
   once; MemTotal counts those pages (Linux totalram_pages).
-- **struct page** (`mm/alloc/page.rs`, Linux SPARSEMEM_VMEMMAP): every pfn
+- **struct page** (`mm/alloc/page.rs`, `mm/alloc/sparse.rs`, Linux SPARSEMEM_VMEMMAP): every pfn
   of a 128 MB section holding RAM has a 64-byte `Page` at
   `VMEMMAP_START + pfn * 64`, in memory memblock gives at boot (a
   section's 2 MB of struct pages is one 2 MB block mapping, 4 KB pages
@@ -137,7 +137,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   256) in ZONE_DMA32 beyond its watermark. Reclaim and kswapd work for
   the zones an allocation may use: a `Gfp::DMA32` one reclaims pages
   below 4GB only.
-- **Bounce buffers** (`hw/swiotlb.rs`, Linux swiotlb): with RAM above
+- **Bounce buffers** (`mm/dma/swiotlb.rs`, Linux swiotlb): with RAM above
   4GB (or `swiotlb=force`) 64 MB below 4GB are kept from the frame
   allocator at boot (less if that much is not free) and do not count in
   MemTotal. A streaming DMA mapping of memory above the device's mask is
@@ -227,9 +227,9 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 
 ## Address space lifetime (both arches)
 
-An address space is an `Mm` (Linux mm_struct, `mm/mod.rs`): its
-top-level table (x86 PML4, arm64 TTBR0 L0) and its `VmaMap`, which stores
-VMAs in an ordered tree with preallocated nodes (`RbTree<u64, Arc<Vma>>`)
+An address space is an `Mm` (Linux mm_struct, `mm/mm_types.rs`): its
+top-level table (x86 PML4, arm64 TTBR0 L0) and its `VmaMap` (`mm/vma/map.rs`),
+which stores VMAs in an ordered tree with preallocated nodes (`RbTree<u64, Arc<Vma>>`)
 with typed `VmFlags`/`Prot`
 bitflags and private metadata behind `Vma.core` (`mm/vma/mod.rs`). Locking
 and the reference rules are in `doc/LOCKING.md` (Address Spaces).

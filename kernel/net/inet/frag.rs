@@ -26,12 +26,12 @@ use crate::net::core::frag::{
     FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
     reasm_ecn,
 };
+use crate::net::core::skb::SkBuff;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::peer::InetPeer;
 use crate::net::inet::route::OutKey;
 use crate::net::inet::rt_input::{InKey, Input, input};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 
 /// Largest IPv4 datagram.
 const IP_MAX: usize = 65535;
@@ -97,7 +97,7 @@ fn assemble(f: &FragState<Ip4Meta>, last: &Meta) -> Option<Box<SkBuff>> {
     // The first fragment's link-layer header stays with the datagram.
     let mac = first.mac_header().unwrap_or_default();
     let len = mac.len() + ihl + f.len;
-    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, len, Gfp::ATOMIC)?;
+    let mut s = SkBuff::alloc(crate::net::core::skb::NET_SKB_PAD, len, Gfp::ATOMIC)?;
     s.mark_mac_header();
     s.put_slice(mac)?;
     s.pull(mac.len())?;
@@ -176,7 +176,7 @@ impl FragTable {
         let Some(q) = FRAG4_CACHE.find_or_create(&self.dir, net, &key, high, timeout_ms, || {
             // Linux `ip4_frag_init`: look up the source's peer when `max_dist` is set.
             let peer = if net.sysctl.frag_max_dist.load(Ordering::Relaxed) > 0 {
-                net.peers.get(key.saddr)
+                net.peers.get(crate::net::uapi::IpAddr::V4(key.saddr))
             } else {
                 None
             };

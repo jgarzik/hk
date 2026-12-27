@@ -59,9 +59,9 @@ impl Redirect {
 
     /// Open `tty` through `file`: list the file on the tty and point
     /// it there (Linux `tty->count`, `tty_add_file`), reached `via` its
-    /// node, `/dev/console`, `/dev/tty`, or `/dev/ptmx`. The release of a
-    /// file whose open failed before it was listed finds nothing to drop;
-    /// one that failed later drops it as any release.
+    /// node, `/dev/console`, `/dev/tty`, or `/dev/ptmx`. If port activation
+    /// fails after listing, `Tty::opened` releases the `Redirect` itself
+    /// before returning the error.
     pub(crate) fn open(file: &File, tty: Arc<Tty>, via: Via) -> Result<(), KernelError> {
         let mod_ref = match tty.owner() {
             Some(m) => Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDevice)?),

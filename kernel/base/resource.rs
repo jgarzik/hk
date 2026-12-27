@@ -222,7 +222,7 @@ pub fn release_region(start: u64, n: u64) {
 /// level, four hex digits, the ranges shown only if the file's opener
 /// had CAP_SYS_ADMIN (file_ns_capable), else zero. The tree is copied
 /// out under IOPORT into room allocated before, then formatted
-pub fn proc_ioports(file: &crate::fs::File) -> Vec<u8> {
+fn proc_ioports(file: &crate::fs::File) -> Vec<u8> {
     use core::fmt::Write;
     let admin = file.f_cred.cap_effective.has(crate::task::CAP_SYS_ADMIN);
     let lines = loop {
@@ -248,6 +248,42 @@ pub fn proc_ioports(file: &crate::fs::File) -> Vec<u8> {
         );
     }
     out.into_bytes()
+}
+
+/// `/proc/ioports` backed by `ProcFileOps` (`proc_create_file`): reads the
+/// opener's credentials from `file` (Linux `file_ns_capable(m->file, ...)`).
+struct IoportsProcOps;
+
+impl crate::fs::filesystems::proc::ProcFileOps for IoportsProcOps {
+    fn open(&self, file: &crate::fs::File) -> Result<(), KernelError> {
+        let sf = crate::util::kalloc::try_arc(crate::fs::seq_file::SeqFile::new())?;
+        file.private.call_once(|| sf);
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &crate::fs::File,
+        to: &mut crate::fs::iov_iter::IovDest<'_>,
+        at: Option<u64>,
+        rw: crate::fs::RwFlags,
+    ) -> Result<usize, KernelError> {
+        let sf = file
+            .private_arc::<crate::fs::seq_file::SeqFile>()
+            .ok_or(KernelError::Io)?;
+        sf.read_iter(file, to, at, rw, || Ok(proc_ioports(file)))
+    }
+}
+
+static IOPORTS_PROC_OPS: IoportsProcOps = IoportsProcOps;
+
+/// Register `/proc/ioports` (Linux `ioresources_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS)
+    {
+        crate::printkln!("ERR: procfs: ioports: {:?}", e);
+    }
 }
 
 #[cfg(test)]

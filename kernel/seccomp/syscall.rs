@@ -120,21 +120,17 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         let existing_filter = {
             let rcu = crate::sync::rcu::read_lock();
             let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
-            crate::signal::sig_of(&cur, &g).seccomp_filter.clone()
+            // SAFETY: `g` is `cur`'s `siglock`.
+            unsafe { cur.seccomp_filter.clone_locked(&g) }
         };
         let new_filter = create_filter_from_user(&prog, existing_filter.clone())?;
 
         let rcu = crate::sync::rcu::read_lock();
         let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
-        let same = match (
-            crate::signal::sig_of(&cur, &g).seccomp_filter.as_ref(),
-            &existing_filter,
-        ) {
-            (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
-            (None, None) => true,
-            _ => false,
-        };
-        if !same {
+        let expected_ptr = existing_filter
+            .as_deref()
+            .map_or(core::ptr::null(), core::ptr::from_ref);
+        if !core::ptr::eq(cur.seccomp_filter.as_ptr(), expected_ptr) {
             drop(g);
             drop(rcu);
             drop(new_filter);
@@ -142,7 +138,7 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         }
 
         let nnp = cur.no_new_privs();
-        if tsync && let Some(group) = cur.cpu_group() {
+        if tsync && let Some(group) = cur.signal() {
             // Linux seccomp_can_sync_threads: every other live thread's
             // filter is ours or one ours stacks on; else that thread's tid.
             // Exiting threads have PF_EXITING set under this same siglock.
@@ -151,11 +147,11 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
                     continue;
                 }
                 let mode = t.seccomp_mode();
+                // SAFETY: `t` belongs to `group.threads(&g)`, so `g` is
+                // `t`'s shared `siglock`.
+                let t_filter = unsafe { t.seccomp_filter.borrow_locked(&g) };
                 let ok = (mode == SECCOMP_MODE_DISABLED || mode == SECCOMP_MODE_FILTER)
-                    && SeccompFilter::is_ancestor_of(
-                        crate::signal::sig_of(t, &g).seccomp_filter.as_ref(),
-                        existing_filter.as_ref(),
-                    );
+                    && SeccompFilter::is_ancestor_of(t_filter, existing_filter.as_deref());
                 if !ok {
                     // `return` drops the iterator, `g`, and `rcu` before
                     // dropping `new_filter` (reverse declaration order).
@@ -164,30 +160,43 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
             }
         }
 
-        // Filter first: syscall entry reads seccomp_mode lock-free, then
-        // reads seccomp_filter under siglock. Every replaced filter is
-        // `existing_filter` or an ancestor of it, which `new_filter`
-        // keeps strongly referenced, so no deallocation happens under
-        // siglock.
-        let _ = crate::signal::sig_of(&cur, &g)
-            .seccomp_filter
-            .replace(new_filter.clone());
+        // Filter before mode: syscall entry reads seccomp_mode (Acquire)
+        // then borrows seccomp_filter (Acquire) lock-free. Every replaced
+        // filter is `existing_filter` or an ancestor of it, which
+        // `new_filter`'s `prev` chain keeps strongly referenced, so
+        // dropping `old` under siglock never deallocates or invalidates a
+        // concurrent sibling's `borrow_current`.
+        // SAFETY: `g` is `cur`'s `siglock`; `new_filter` stacks on `cur`'s
+        // verified current filter.
+        let old = unsafe { cur.seccomp_filter.replace_locked(new_filter.clone(), &g) };
+        debug_assert!(
+            old.as_ref()
+                .is_none_or(|f| alloc::sync::Arc::strong_count(f) >= 2)
+        );
+        drop(old);
         cur.seccomp_mode
             .store(SECCOMP_MODE_FILTER, core::sync::atomic::Ordering::Release);
 
-        if tsync && let Some(group) = cur.cpu_group() {
+        if tsync && let Some(group) = cur.signal() {
             // Walk the group's thread list in place under siglock
             // (Linux seccomp_sync_threads: nothing allocated).
             for t in group.threads(&g) {
                 if t.tid() == tid || t.has_flag(crate::task::pf::EXITING) {
                     continue;
                 }
-                let _ = crate::signal::sig_of(t, &g)
-                    .seccomp_filter
-                    .replace(new_filter.clone());
                 if nnp {
                     t.set_no_new_privs();
                 }
+                // SAFETY: `g` is the group's shared `siglock` (owning `t`),
+                // and we verified under this hold that `t`'s current filter
+                // is an ancestor of `existing_filter` (retained by
+                // `new_filter`'s `prev` chain).
+                let old = unsafe { t.seccomp_filter.replace_locked(new_filter.clone(), &g) };
+                debug_assert!(
+                    old.as_ref()
+                        .is_none_or(|f| alloc::sync::Arc::strong_count(f) >= 2)
+                );
+                drop(old);
                 t.seccomp_mode
                     .store(SECCOMP_MODE_FILTER, core::sync::atomic::Ordering::Release);
             }

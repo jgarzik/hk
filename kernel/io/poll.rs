@@ -88,11 +88,11 @@ pub const POLLRDHUP: u16 = 0x2000;
 pub const POLL_ALL: u32 = u32::MAX;
 
 /// What select's read set reports (Linux POLLIN_SET)
-pub const POLLIN_SET: u16 = POLLRDNORM | POLLRDBAND | POLLIN | POLLHUP | POLLERR | POLLNVAL;
+const POLLIN_SET: u16 = POLLRDNORM | POLLRDBAND | POLLIN | POLLHUP | POLLERR | POLLNVAL;
 /// What select's write set reports (Linux POLLOUT_SET)
-pub const POLLOUT_SET: u16 = POLLWRBAND | POLLWRNORM | POLLOUT | POLLERR | POLLNVAL;
+const POLLOUT_SET: u16 = POLLWRBAND | POLLWRNORM | POLLOUT | POLLERR | POLLNVAL;
 /// What select's exception set reports (Linux POLLEX_SET)
-pub const POLLEX_SET: u16 = POLLPRI | POLLNVAL;
+const POLLEX_SET: u16 = POLLPRI | POLLNVAL;
 
 // User-Space Structures (Linux ABI)
 
@@ -127,6 +127,71 @@ pub enum PollWakeAction {
     /// Wakeup delivered; atomically unlink this registration under the queue
     /// lock (one-shot wakeups such as single-shot `io_uring` `POLL_ADD`).
     Remove,
+}
+
+/// Coalesced wakeup-to-workqueue state machine shared by asynchronous poll
+/// consumers (AIO `IOCB_CMD_POLL` and `io_uring` `IORING_OP_POLL_ADD`).
+///
+/// Guarded by the consumer's `IrqSpinlock`: wakeups arriving while the work
+/// item is already queued or running set `resched` instead of queueing a
+/// duplicate work item; the work item re-queues itself once when `resched` is
+/// observed before returning to idle.
+#[derive(Default)]
+pub struct WakeCoalescer {
+    /// Work item is queued or running on `SYSTEM_WQ` (Linux `work_scheduled`).
+    scheduled: bool,
+    /// Another wakeup arrived while `scheduled` was true (Linux `work_need_resched`).
+    resched: bool,
+    /// Consumer was cancelled (`io_cancel`, `POLL_REMOVE`, `ASYNC_CANCEL`, or teardown).
+    cancelled: bool,
+}
+
+impl WakeCoalescer {
+    /// Record a wakeup; returns `true` iff the caller must queue the work item
+    /// now (not already scheduled).
+    pub fn schedule(&mut self) -> bool {
+        if self.scheduled {
+            self.resched = true;
+            false
+        } else {
+            self.scheduled = true;
+            true
+        }
+    }
+
+    /// Mark this consumer cancelled without altering `scheduled`/`resched`.
+    pub fn mark_cancelled(&mut self) {
+        self.cancelled = true;
+    }
+
+    /// Finish a non-terminal work iteration: returns `true` iff another wakeup
+    /// arrived while running and the caller must requeue work; otherwise clears
+    /// `scheduled` and transitions back to idle.
+    pub fn finish_or_resched(&mut self) -> bool {
+        if self.resched {
+            self.resched = false;
+            true
+        } else {
+            self.scheduled = false;
+            false
+        }
+    }
+
+    /// Terminal completion: clear both `scheduled` and `resched`.
+    pub fn finish_done(&mut self) {
+        self.scheduled = false;
+        self.resched = false;
+    }
+
+    #[inline]
+    pub fn is_scheduled(&self) -> bool {
+        self.scheduled
+    }
+
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
 }
 
 /// Callback invoked when a [`PollReg`]'s wait queue wakes.
@@ -795,5 +860,35 @@ mod tests {
         drop(sink);
         assert!(dropped_flag.load(Ordering::SeqCst));
         assert!(empty_flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn wake_coalescer_coalesces_resched_and_cancel() {
+        let mut wc = WakeCoalescer::default();
+        assert!(!wc.is_scheduled());
+        assert!(!wc.is_cancelled());
+
+        // First wakeup schedules work; subsequent wakeups while running set resched.
+        assert!(wc.schedule());
+        assert!(wc.is_scheduled());
+        assert!(!wc.schedule());
+        assert!(!wc.schedule());
+
+        // Non-terminal finish sees resched and requests one requeue while staying scheduled.
+        assert!(wc.finish_or_resched());
+        assert!(wc.is_scheduled());
+
+        // Second non-terminal finish with no intervening wake returns to idle.
+        assert!(!wc.finish_or_resched());
+        assert!(!wc.is_scheduled());
+
+        // Cancel while scheduled coalesces into resched; finish_done clears both.
+        assert!(wc.schedule());
+        wc.mark_cancelled();
+        assert!(wc.is_cancelled());
+        assert!(!wc.schedule());
+        wc.finish_done();
+        assert!(!wc.is_scheduled());
+        assert!(wc.is_cancelled());
     }
 }

@@ -16,7 +16,7 @@ use alloc::sync::Arc;
 
 use super::{
     ActiveNetRef, CLONE_NEWCGROUP, CLONE_NEWIPC, CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID,
-    CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NS_FLAGS, INIT_NSPROXY, NsActive, NsProxy, NsRef, current,
+    CLONE_NEWUSER, CLONE_NEWUTS, CLONE_NS_FLAGS, NsActive, NsProxy, NsRef, current, init_nsproxy,
     switch_task_namespaces,
 };
 use crate::fs::FsStruct;
@@ -28,9 +28,11 @@ use crate::util::kalloc::try_arc;
 struct NsSet {
     /// The types being joined (CLONE_NEW*)
     flags: u64,
-    /// The new set, the caller's until a namespace is installed; ours
-    /// alone until the commit
-    nsproxy: Arc<NsProxy>,
+    /// The new non-user namespace set when any non-user namespace is joined;
+    /// ours alone until the commit
+    nsproxy: Option<Arc<NsProxy>>,
+    /// Prepared credentials when joining a user namespace (`CLONE_NEWUSER`)
+    cred: Option<crate::task::cred::PreparedCred>,
     /// The fs context a mount namespace moves to its root: the
     /// caller's when only a mount namespace is joined, else a copy
     /// committed at the end
@@ -54,11 +56,23 @@ fn may_install() -> KernelResult<()> {
 }
 
 impl NsSet {
-    /// Linux prepare_nsset: a copy of the caller's namespaces, and of
-    /// its fs context if a mount namespace is joined with others
+    /// Linux prepare_nsset: a copy of the caller's namespaces, prepared
+    /// credentials when joining a user namespace, and a copy of its fs
+    /// context if a mount namespace is joined with others
     fn prepare(flags: u64) -> KernelResult<Self> {
-        let cur = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
-        let nsproxy = try_arc(cur.dup())?;
+        let nsproxy = if flags & !CLONE_NEWUSER != 0 {
+            let cur = current()
+                .nsproxy()
+                .unwrap_or_else(|| init_nsproxy().clone());
+            Some(try_arc(cur.dup())?)
+        } else {
+            None
+        };
+        let cred = if flags & CLONE_NEWUSER != 0 {
+            Some(crate::task::cred::prepare_creds()?)
+        } else {
+            None
+        };
         let fs = if flags & CLONE_NEWNS == 0 {
             None
         } else if flags == CLONE_NEWNS {
@@ -68,12 +82,22 @@ impl NsSet {
                 .map(|f| f.copy())
                 .transpose()?
         };
-        Ok(Self { flags, nsproxy, fs })
+        Ok(Self {
+            flags,
+            nsproxy,
+            cred,
+            fs,
+        })
     }
 
     /// The new set, to change
     fn np(&mut self) -> &mut NsProxy {
-        Arc::get_mut(&mut self.nsproxy).expect("setns: the new nsproxy is shared")
+        Arc::get_mut(
+            self.nsproxy
+                .as_mut()
+                .expect("setns: non-user namespace without nsproxy"),
+        )
+        .expect("setns: the new nsproxy is shared")
     }
 
     /// Install `ns` into the set (Linux validate_ns -> ops->install)
@@ -84,14 +108,17 @@ impl NsSet {
                 // Linux userns_install: re-entering one's own user
                 // namespace would regain capabilities; a thread group
                 // and an fs context shared share a user namespace
-                if Arc::ptr_eq(u, &self.nsproxy.user_ns)
+                if Arc::ptr_eq(u, &super::current_user_ns())
                     || !crate::task::tasklist::thread_group_empty(&current())
                     || fs_shared()
                 {
                     return Err(KernelError::InvalidArgument);
                 }
                 may_install()?;
-                self.np().user_ns = u.clone();
+                self.cred
+                    .as_mut()
+                    .expect("setns: CLONE_NEWUSER without prepared cred")
+                    .user_ns = crate::task::cred::UserNsRef::from_arc(u.clone());
                 Ok(())
             }
             NsRef::Pid(p) => {
@@ -129,7 +156,7 @@ impl NsSet {
             }
             NsRef::Cgroup(c) => {
                 may_install()?;
-                if !Arc::ptr_eq(c, self.nsproxy.cgroup_ns.passive()) {
+                if !Arc::ptr_eq(c, self.np().cgroup_ns.passive()) {
                     self.np().cgroup_ns = NsActive::new_initial(c.clone());
                 }
                 Ok(())
@@ -151,8 +178,12 @@ impl NsSet {
             .nsproxy()
             .cloned()
             .ok_or(KernelError::NoProcess)?;
+        let target_user_ns = {
+            let g = crate::sync::rcu::read_lock();
+            t.cred_rcu(&g).user_ns()
+        };
         let order = [
-            (CLONE_NEWUSER, NsRef::User(nsp.user_ns.clone())),
+            (CLONE_NEWUSER, NsRef::User(target_user_ns)),
             (CLONE_NEWNS, NsRef::Mnt(nsp.mnt_ns.passive().clone())),
             (CLONE_NEWUTS, NsRef::Uts(nsp.uts_ns.passive().clone())),
             (CLONE_NEWIPC, NsRef::Ipc(nsp.ipc_ns.passive().clone())),
@@ -205,7 +236,12 @@ impl NsSet {
         if self.flags & CLONE_NEWIPC != 0 {
             crate::ipc::sem::exit_sem(&me);
         }
-        switch_task_namespaces(&me, self.nsproxy);
+        if let Some(cred) = self.cred {
+            crate::task::cred::commit_creds(cred);
+        }
+        if let Some(nsproxy) = self.nsproxy {
+            switch_task_namespaces(&me, nsproxy);
+        }
     }
 }
 
@@ -225,7 +261,7 @@ fn check_setns_flags(flags: u64) -> KernelResult<()> {
 /// EINVAL for any other file.
 pub fn sys_setns(fd: crate::task::Fd, flags: i32) -> KernelResult<()> {
     use crate::fs::filesystems::pseudo::nsfs;
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
     let flags = u64::from(flags as u32);
     if nsfs::proc_ns_file(&file) {
         let ns = file

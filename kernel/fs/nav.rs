@@ -7,7 +7,7 @@ use crate::task::current::current_fs;
 use crate::uaccess::{UserPtr, copy_to_user};
 use crate::util::error::KernelResult;
 
-use super::io::fget_raw;
+use crate::task::fdtable::fget_raw;
 
 /// chdir/fchdir/chroot target: a directory with search permission
 /// (MAY_EXEC | MAY_CHDIR)

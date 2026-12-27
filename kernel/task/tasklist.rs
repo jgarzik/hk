@@ -199,12 +199,6 @@ impl<'a> TaskView<'a> {
         self.task.thread_pid.protected(self.table)
     }
 
-    /// Its thread group's signal struct (Linux task->signal;
-    /// none for a kernel thread)
-    pub fn signal(&self) -> Option<&'a Arc<crate::signal::SignalStruct>> {
-        self.task.cpu_group()
-    }
-
     /// A reference to its signal handlers (none before fork
     /// attaches them or once it is released)
     pub fn sighand(&self) -> Option<Arc<crate::signal::SigHand>> {
@@ -226,12 +220,12 @@ impl<'a> TaskView<'a> {
 
     /// Its process group
     pub fn pgrp(&self) -> Option<&'a crate::task::pid::Pid> {
-        self.task.cpu_group()?.pgrp.protected(self.table)
+        self.task.signal()?.pgrp.protected(self.table)
     }
 
     /// Its session
     pub fn session(&self) -> Option<&'a crate::task::pid::Pid> {
-        self.task.cpu_group()?.session.protected(self.table)
+        self.task.signal()?.session.protected(self.table)
     }
 
     /// Its process group (root number), 0 for none (Linux
@@ -257,18 +251,6 @@ impl TaskViewMut<'_> {
     pub fn set_ptrace(&mut self, v: u32) {
         self.task.ptrace.store(v, Ordering::Relaxed);
     }
-
-    /// Its tracer becomes `p` (Linux __ptrace_link, __ptrace_unlink:
-    /// under tasklist_lock's write lock, which the view holds); `p` is
-    /// listed and not exiting, and the task is listed or joins the list
-    /// in this write section (the `Task` invariant)
-    pub fn set_tracer(&mut self, p: Option<&Task>) {
-        debug_assert!(p.is_none_or(|p| p.tasks_link.is_listed()));
-        // INVARIANT: the callers', under the write lock
-        self.task
-            .ptracer
-            .set(p.map_or(core::ptr::null(), core::ptr::from_ref));
-    }
 }
 
 // SAFETY: `new` is private to this module and called once, for TASKLIST
@@ -284,7 +266,7 @@ impl GlobalTaskTable {
     fn lookup(&self, tid: Tid) -> Option<&Task> {
         let nr = u32::try_from(tid).ok()?;
         let g = crate::sync::rcu::read_lock();
-        crate::task::pid::find_pid_ns(&crate::ns::INIT_PID_NS, nr, &g)?.task_locked(self)
+        crate::task::pid::find_pid_ns(crate::ns::init_pid_ns(), nr, &g)?.task_locked(self)
     }
 
     /// The task `pid` names (Linux pid_task under tasklist_lock)
@@ -510,7 +492,7 @@ impl GlobalTaskTable {
         &self,
         pid: Pid,
     ) -> Option<&crate::util::list::OwnedList<crate::task::ThreadNode>> {
-        Some(self.get(pid)?.signal()?.threads.access_a(self))
+        Some(self.get(pid)?.task.signal()?.threads.access_a(self))
     }
 
     /// The threads of process `pid` (Linux for_each_thread under
@@ -529,7 +511,7 @@ impl GlobalTaskTable {
     }
 
     /// The first thread of process `pid`
-    pub fn first_thread(&self, pid: Pid) -> Option<TaskRef> {
+    fn first_thread(&self, pid: Pid) -> Option<TaskRef> {
         match self.thread_list(pid) {
             Some(l) => l.front(),
             None => self.task(pid),
@@ -538,7 +520,7 @@ impl GlobalTaskTable {
 
     /// The thread after `t` in process `pid`'s list (Linux next_thread);
     /// None at the end or if `t` is not on it
-    pub fn next_thread(&self, pid: Pid, t: &Task) -> Option<TaskRef> {
+    fn next_thread(&self, pid: Pid, t: &Task) -> Option<TaskRef> {
         self.thread_list(pid)?.next(t)
     }
 
@@ -546,7 +528,7 @@ impl GlobalTaskTable {
     /// and its table's siglock `g` (Linux __unhash_process:
     /// list_del_rcu(&p->thread_node))
     fn unlink_thread(&mut self, t: &Task, g: &mut crate::signal::SigGuard<'_>) {
-        if let Some(s) = t.cpu_group() {
+        if let Some(s) = t.signal() {
             drop(s.threads.access_mut(self, g).remove(t));
         }
     }
@@ -565,12 +547,62 @@ impl GlobalTaskTable {
         Some(t)
     }
 
+    /// Task `t`'s tracer becomes `p` (Linux __ptrace_link, __ptrace_unlink:
+    /// under tasklist_lock's write lock); `p` is listed and not exiting,
+    /// and `t` is listed or joins the list in this write section (the
+    /// `Task` invariant). Maintains each tracer's `ptraced` list.
+    pub fn set_tracer(&mut self, t: &Task, p: Option<&Task>) {
+        debug_assert!(p.is_none_or(|p| p.tasks_link.is_listed()));
+        if let Some(old) = t.tracer_locked(self).map(task_ref) {
+            if let Some(i) = old.inner().access_mut(self).as_mut()
+                && let Some(removed) = i.ptraced.remove(t)
+            {
+                // `t` is still listed in `TASKS` (or held by caller), so
+                // dropping `removed` never frees `Task` under TASKLIST.
+                debug_assert!(Arc::strong_count(&removed) >= 2);
+                drop(removed);
+            }
+            // `old` is still listed in `TASKS`.
+            debug_assert!(Arc::strong_count(&old) >= 2);
+            drop(old);
+        }
+        // INVARIANT: the callers', under the write lock
+        t.ptracer
+            .set(p.map_or(core::ptr::null(), core::ptr::from_ref));
+        if let Some(tracer) = p {
+            let tr = task_ref(t);
+            if let Some(i) = tracer.inner().access_mut(self).as_mut() {
+                i.ptraced.push_back(tr);
+            }
+        }
+    }
+
+    /// True if `tracer` currently traces at least one task (O(1),
+    /// Linux `!list_empty(&current->ptraced)`).
+    pub fn has_ptraced(&self, tracer: &Task) -> bool {
+        self.view(tracer).is_some_and(|v| !v.ptraced.is_empty())
+    }
+
+    /// The tasks `tracer` currently traces (Linux `tracer->ptraced`,
+    /// under tasklist_lock).
+    pub fn ptraced<'a>(&'a self, tracer: &'a Task) -> impl Iterator<Item = TaskView<'a>> {
+        let list = self.view(tracer).map(|v| &v.inner.ptraced);
+        let mut cur = list.and_then(|l| l.first());
+        core::iter::from_fn(move || {
+            let t = cur?;
+            cur = list.and_then(|l| l.next_ref(t));
+            Some(view(self, t))
+        })
+    }
+
     /// Listed task `t` leaves the list (Linux __unhash_process); see
     /// [`remove_task`](Self::remove_task)
     pub(super) fn unhash(&mut self, t: &TaskRef, release: bool) {
         let t = t.clone();
         self.unlink_child(&t);
         self.orphan_children(&t);
+        self.set_tracer(&t, None);
+        self.orphan_ptraced(&t);
         self.detach_pids(&t);
         let thread_pid = t.thread_pid.get_protected(self);
         if let Some(p) = &thread_pid {
@@ -607,7 +639,7 @@ impl GlobalTaskTable {
         if let Some(h) = t.sighand.get_protected(self) {
             let mut g = crate::signal::SigGuard::lock(&h);
             self.unlink_thread(&t, &mut g);
-            if let Some(s) = t.cpu_group() {
+            if let Some(s) = t.signal() {
                 s.add_dead_times(self, crate::task::sched::cputime::task_cputime(&t));
             }
             h.leave(&t, None, self, &g);
@@ -649,12 +681,35 @@ impl GlobalTaskTable {
         }
     }
 
+    /// A task leaves the list with no tracees (Linux: exit detaches
+    /// them first, exit_ptrace). Any left is a bug, reported once as
+    /// TASK:FAIL; they are then unlinked and made to name no tracer,
+    /// so a `ptracer` link never outlives its target's listing (the
+    /// `Task` invariant `Task::tracer`'s RCU read rests on).
+    fn orphan_ptraced(&mut self, t: &Task) {
+        if self.inner_mut_of(t).ptraced.is_empty() {
+            return;
+        }
+        static REPORTED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, Ordering::Relaxed) {
+            crate::printkln!("TASK:FAIL tid {} left the task list with tracees", t.tid());
+        }
+        while let Some(c) = self.inner_mut_of(t).ptraced.pop_front() {
+            c.ptracer.set(core::ptr::null());
+            // Tracee `c` is still listed in `TASKS`, so dropping `c` never
+            // frees `Task` under TASKLIST.
+            debug_assert!(Arc::strong_count(&c) >= 2);
+            drop(c);
+        }
+    }
+
     /// Released leader `t`'s group is gone (Linux __unhash_process with
     /// group_dead: detach_pid PIDTYPE_TGID, PGID, SID): its group's pid
     /// and its group and session links clear, the references dropped a
     /// grace period later (an RCU reader may be on them)
     fn detach_group_pids(&mut self, t: &Task) {
-        if let Some(s) = t.cpu_group() {
+        if let Some(s) = t.signal() {
             s.leader_pid.replace(None, self).defer_put();
             s.pgrp.replace(None, self).defer_put();
             s.session.replace(None, self).defer_put();
@@ -671,7 +726,7 @@ impl GlobalTaskTable {
     /// back (Linux free_pid)
     pub(super) fn release_pids(&self, t: &Task) {
         if t.inner().access(self).is_some() {
-            let s = t.cpu_group();
+            let s = t.signal();
             let pids = [
                 t.thread_pid.protected(self),
                 s.and_then(|s| s.pgrp.protected(self)),
@@ -714,7 +769,7 @@ impl GlobalTaskTable {
     /// (Linux copy_process init_task_pid: under the write lock, so the
     /// creator's concurrent setpgid or setsid is not missed)
     pub fn inherit_pids(&mut self, s: &crate::signal::SignalStruct, parent: &Task) {
-        let Some(ps) = parent.cpu_group() else {
+        let Some(ps) = parent.signal() else {
             return;
         };
         let (pg, ses) = (ps.pgrp.get_protected(self), ps.session.get_protected(self));
@@ -731,7 +786,7 @@ impl GlobalTaskTable {
         Option<Arc<crate::task::pid::Pid>>,
         Option<Arc<crate::task::pid::Pid>>,
     ) {
-        t.cpu_group().map_or((None, None), |s| {
+        t.signal().map_or((None, None), |s| {
             (s.pgrp.get_protected(self), s.session.get_protected(self))
         })
     }
@@ -801,7 +856,7 @@ impl GlobalTaskTable {
         let Some(l) = self.task(pid) else {
             return [None, None];
         };
-        let Some(sig) = l.cpu_group().cloned() else {
+        let Some(sig) = l.signal().cloned() else {
             return [None, None];
         };
         let (before, before_s) = self.group_pids(&l);
@@ -833,7 +888,7 @@ pub static TASKLIST: SpinRwLock<GlobalTaskTable> = SpinRwLock::new(GlobalTaskTab
 
 /// A reference to task `tid` (a root number), found under RCU
 pub fn find_task(tid: Tid) -> Option<TaskRef> {
-    find_task_by_pid_ns(tid, &crate::ns::INIT_PID_NS)
+    find_task_by_pid_ns(tid, crate::ns::init_pid_ns())
 }
 
 /// The task `ns` numbers `nr`, no reference taken (Linux
@@ -872,4 +927,13 @@ pub fn find_task_by_vpid(nr: u64) -> Option<TaskRef> {
 pub fn get_pid_task(pid: &crate::task::pid::Pid) -> Option<TaskRef> {
     let g = crate::sync::rcu::read_lock();
     pid.task(&g).map(task_ref)
+}
+
+/// Get the total number of tasks in the system
+///
+/// This counts all tasks including zombies, used by sysinfo syscall.
+/// Acquires TASKLIST lock briefly.
+pub fn task_count() -> usize {
+    let table = TASKLIST.read();
+    table.len()
 }

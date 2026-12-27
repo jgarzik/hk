@@ -70,7 +70,7 @@ pub fn notify_parent_cldstop(
         Why::Continued => super::SIGCONT.nr() as i32,
         Why::Stopped => {
             let code = tsk
-                .cpu_group()
+                .signal()
                 .zip(super::lock_sighand_in(&tsk, table))
                 .map_or(0, |(s, g)| super::stop::stop_code(&g, s));
             (code & 0x7f) as i32
@@ -91,7 +91,7 @@ pub fn notify_parent_cldstop(
         // PIDTYPE_TGID); SIGCHLD flushes nothing
         let mut gone = super::SigPending::new();
         let info = SendInfo::Info(info);
-        let _ = super::send_task_in(
+        let _ = super::send::send_task_in(
             &parent,
             SIGCHLD,
             info,
@@ -107,7 +107,7 @@ pub fn notify_parent_cldstop(
 /// `parent`'s threads waiting for a child rechecks (Linux
 /// __wake_up_parent: its group's wait_chldexit)
 pub fn wake_up_parent(parent: &Task) {
-    if let Some(s) = parent.cpu_group() {
+    if let Some(s) = parent.signal() {
         s.wait_chldexit.wake_all();
     }
 }
@@ -286,7 +286,7 @@ pub fn notify(table: &GlobalTaskTable, z: Zombie) -> Told {
         // the last thread's release sends its leader's notice with its
         // own pid already detached)
         let info = SendInfo::Notice(info.with_sig(sig));
-        let _ = super::send_task_in(
+        let _ = super::send::send_task_in(
             &r.to,
             sig,
             info,
@@ -313,14 +313,14 @@ fn chld_notice(table: &GlobalTaskTable, tid: Tid, ns: &crate::ns::PidNamespace) 
     let crate::task::ExitState::Zombie(own) = t.exit_state() else {
         return None;
     };
-    let status = match t.task.cpu_group().map(|s| s.group_exit()) {
+    let status = match t.task.signal().map(|s| s.group_exit()) {
         Some(super::GroupExit::Exit(code)) => code,
         _ => own,
     };
     // Its raw samples and its group's exited threads' (Linux
     // do_notify_parent: task_cputime + signal->utime/stime)
     let mut c = crate::task::sched::cputime::task_cputime(t.task);
-    if let Some(s) = t.task.cpu_group() {
+    if let Some(s) = t.task.signal() {
         c = c + s.dead_times(table);
     }
     let (utime, stime) = (c.utime, c.stime);

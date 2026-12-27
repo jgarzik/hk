@@ -35,7 +35,7 @@ use hk_syscall::{
     sys_fork, sys_ftruncate, sys_futex, sys_open, sys_set_robust_list, sys_unlink, sys_wait4,
 };
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const EAGAIN: i64 = -11;
 const ETIMEDOUT: i64 = -110;
 

@@ -29,7 +29,7 @@ use hk_syscall::{
     sys_open, sys_pipe2, sys_read, sys_unlink, sys_wait4, sys_write,
 };
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const MAP_POPULATE: u32 = 0x8000;
 const MAP_NORESERVE: u32 = 0x4000;
 const ENOMEM: i64 = -12;

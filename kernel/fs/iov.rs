@@ -226,3 +226,55 @@ pub fn sys_pwritev2(
     };
     do_writev(fd, &segs, at, f, true)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::syscall::{
+        RWF_APPEND, RWF_ATOMIC, RWF_DONTCACHE, RWF_DSYNC, RWF_HIPRI, RWF_NOAPPEND, RWF_NOWAIT,
+        RWF_SYNC,
+    };
+
+    #[test]
+    fn rw_flags_validation_and_resolution() {
+        assert_eq!(rwf_check(0), Ok(RwFlags::empty()));
+
+        let f = rwf_check(RWF_HIPRI | RWF_DSYNC | RWF_NOWAIT | RWF_APPEND).unwrap();
+        assert!(f.contains(RwFlags::HIPRI));
+        assert!(f.contains(RwFlags::DSYNC));
+        assert!(f.contains(RwFlags::NOWAIT));
+        assert!(f.contains(RwFlags::APPEND));
+        assert!(!f.contains(RwFlags::SYNC));
+
+        // RWF_SYNC implies RWF_DSYNC
+        let sync = rwf_check(RWF_SYNC).unwrap();
+        assert!(sync.contains(RwFlags::SYNC | RwFlags::DSYNC));
+
+        // Conflicting APPEND + NOAPPEND is EINVAL
+        assert_eq!(
+            rwf_check(RWF_APPEND | RWF_NOAPPEND),
+            Err(KernelError::InvalidArgument)
+        );
+
+        // Unknown or unsupported bits are EOPNOTSUPP
+        assert_eq!(rwf_check(1 << 20), Err(KernelError::OperationNotSupported));
+        assert_eq!(
+            rwf_check(RWF_ATOMIC),
+            Err(KernelError::OperationNotSupported)
+        );
+        assert_eq!(
+            rwf_check(RWF_DONTCACHE),
+            Err(KernelError::OperationNotSupported)
+        );
+
+        // Resolution: file O_APPEND overridden by RWF_NOAPPEND
+        let resolved = RwFlags::resolve(RwFlags::DIRECT | RwFlags::APPEND, RwFlags::NOAPPEND);
+        assert!(resolved.contains(RwFlags::DIRECT));
+        assert!(!resolved.contains(RwFlags::APPEND));
+        assert!(!resolved.contains(RwFlags::NOAPPEND));
+
+        // Resolution: file O_DSYNC preserved with RWF_NOWAIT
+        let resolved = RwFlags::resolve(RwFlags::DIRECT | RwFlags::DSYNC, RwFlags::NOWAIT);
+        assert!(resolved.contains(RwFlags::DIRECT | RwFlags::DSYNC | RwFlags::NOWAIT));
+    }
+}

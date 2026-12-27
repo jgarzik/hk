@@ -11,7 +11,7 @@
 //! Socket Syscalls (socket, connect, read, write, etc.)
 //!         |
 //!         v
-//! Socket layer (socket.rs: sockfs + per-family ops; sock.rs: common state)
+//! Socket layer (socket.rs: sockfs + per-family ops; core/sock.rs: common state)
 //!         |
 //!         v
 //! Transport Layer (tcp/, udp/, inet/{raw,ping})
@@ -26,7 +26,7 @@
 //! Device core (core/dev.rs: netif_receive_skb, NAPI, softnet/N threads)
 //!         |
 //!         v
-//! Device Driver (modules/net/{virtio_net,e1000,e1000e,r8169}; loopback in net/netns.rs)
+//! Device Driver (modules/net/{virtio_net,e1000,e1000e,r8169}; loopback/dummy/veth in net/vdev.rs)
 //! ```
 //!
 //! Receive processing never runs in interrupt context: driver ISRs only
@@ -39,52 +39,37 @@
 //! Like Linux, interfaces start down and unconfigured (`lo` included; it
 //! gets 127.0.0.1/8 and ::1/128 when brought up). Userspace configures links,
 //! addresses and routes with NETLINK_ROUTE (`netlink/`) or SIOC* ioctls
-//! (`devioctl.rs`); all changes serialize on RTNL (`rtnl.rs`).
-
-use alloc::sync::Arc;
+//! (`core/devioctl.rs`); all changes serialize on RTNL (`core/rtnl.rs`).
 
 pub use crate::ns::current_net_ns;
-pub use netns::{INIT_NET_NS, NetNamespace, NetRef, init_net_ns};
+pub use core::netns::{NetNamespace, NetRef, init_net, init_net_ns};
 
 pub mod core;
-pub mod csum;
-pub mod device;
-pub mod devioctl;
-pub mod dgram;
 pub mod errqueue;
 pub mod ethernet;
 pub mod ethtool;
-pub mod gso;
 pub mod inet;
 pub mod inet6;
 pub mod mib;
 pub mod msg;
 pub mod netlink;
-pub mod netns;
 pub mod packet;
 pub mod proc;
-pub mod rtnl;
-pub mod skb;
-pub mod sock;
 pub mod sockcm;
 pub mod socket;
 pub mod syscall;
-pub mod sysctl;
 pub mod sysfs;
 pub mod tcp;
 pub mod uapi;
 pub mod udp;
 pub mod unix;
 pub mod vdev;
-pub mod wmem;
 
-pub use device::NetDevice;
+pub use core::device::NetDevice;
 pub use ethernet::EtherType;
 pub use inet::ipv4::Ipv4Addr;
 pub use inet6::ipv6::Ipv6Addr;
 pub use uapi::IpAddr;
-
-use crate::util::error::KernelError;
 
 /// May the network log another line (Linux net_ratelimit: one limit
 /// for all it says about packets)?
@@ -100,16 +85,57 @@ pub fn net_ratelimit() -> bool {
 /// Start the per-CPU softnet threads (after scheduling is enabled)
 pub fn start_threads() {
     core::dev::softnet_init();
-    netns::net_ns_start();
+    core::netns::net_ns_start();
     tcp::mem::start();
+}
+
+/// Register all built-in netdev and netns-exit lifecycle subscribers in
+/// deterministic Linux `netdev_chain` order (idempotent; also invoked by
+/// `net_ns_init` in host unit tests).
+pub(crate) fn register_builtin_notifiers() {
+    static REGISTERED: spin::Once<()> = spin::Once::new();
+    REGISTERED.call_once(|| {
+        core::dev::register_netdevice_notifier(inet::ifaddr::inetdev_event);
+        core::dev::register_netdevice_notifier(inet6::ifaddr::inet6dev_event);
+        core::dev::register_netdevice_notifier(inet::arp::arp_netdev_event);
+        core::dev::register_netdevice_notifier(inet6::ndisc::ndisc_netdev_event);
+        core::dev::register_netdevice_notifier(inet::fib::fib_netdev_event);
+        core::dev::register_netdevice_notifier(inet::nexthop::nh_netdev_event);
+        core::dev::register_netdevice_notifier(packet::packet_netdev_event);
+        core::dev::register_netdevice_notifier(core::fib_rules::fib_rules_netdev_event);
+        core::dev::register_netdevice_notifier(netlink::rtnetlink::rtnetlink_netdev_event);
+        core::dev::register_netns_exit_notifier(inet::arp::arp_netns_exit);
+        core::dev::register_netns_exit_notifier(inet6::ndisc::ndisc_netns_exit);
+    });
+}
+
+/// Register core and per-family NETLINK_ROUTE handlers and `IFLA_AF_SPEC`
+/// callbacks in deterministic order (`AF_INET` before `AF_INET6`; idempotent
+/// and serialized via `spin::Once` so parallel host tests cannot interleave
+/// family slot ordering).
+pub(crate) fn register_builtin_rtnl() {
+    static REGISTERED: spin::Once<()> = spin::Once::new();
+    REGISTERED.call_once(|| {
+        netlink::rtnetlink::init();
+        inet::rtnetlink::init();
+        inet::nexthop_nl::init();
+        inet6::rtnetlink::init();
+    });
 }
 
 /// Initialize the network subsystem
 pub fn init() {
     core::dev::net_dev_init();
+    core::sysctl::init();
+    inet::devioctl::init();
+    inet::sysctl::init();
+    inet6::sysctl::init();
+    unix::sysctl_init();
+    register_builtin_notifiers();
     netlink::init();
+    register_builtin_rtnl();
     core::link_watch::init();
-    netns::net_ns_init();
+    core::netns::net_ns_init();
     netlink::genetlink::init();
     ethtool::netlink::init();
     tcp::mem::init();
@@ -135,51 +161,33 @@ pub fn init() {
     core::dev::dev_add_tap(packet::tap);
 }
 
-/// A new physical device named from `template` ("eth%d"), with RTNL
-/// held until `register_netdev` lists it (Linux alloc_netdev +
-/// register_netdev: the name is chosen and the device registered under
-/// one RTNL hold, so concurrent probes cannot pick the same name)
-pub fn alloc_netdev(
-    template: &str,
-    mac: [u8; 6],
-    link: device::LinkInfo,
-    ops: Arc<dyn device::NetDeviceOps>,
-) -> (rtnl::RtnlGuard, Arc<NetDevice>) {
-    let r = rtnl::lock();
-    let name = init_net_ns().dev_alloc_name(template);
-    // Device probe has no failure path (boot-time driver init)
-    (r, NetDevice::new_arc_nofail(name, mac, link, ops))
-}
-
-/// Register a device from `alloc_netdev` in the init namespace and drop
-/// RTNL; it starts down and unconfigured
-pub fn register_netdev(rtnl: rtnl::RtnlGuard, dev: Arc<NetDevice>) {
-    let m = dev.mac();
-    crate::printkln!(
-        "net: registered {} (MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
-        dev.name(),
-        m[0],
-        m[1],
-        m[2],
-        m[3],
-        m[4],
-        m[5]
-    );
-    let net = init_net_ns();
-    net.passive().register_device(&rtnl, dev.clone());
-    // Linux register_netdevice's rtmsg_ifinfo(RTM_NEWLINK)
-    netlink::rtnetlink::notify_link(&net, &dev, !0);
-    drop(rtnl);
-}
-
-/// Unregister a driver's device (Linux unregister_netdev: takes RTNL;
-/// see `rtnl::unregister_netdevice`; the RTNL release waits until only
-/// the caller's reference is left, Linux netdev_run_todo). On return no
-/// driver callback runs for it again; the driver then stops its NAPI
-/// and frees the hardware.
-pub fn unregister_netdev(dev: &Arc<NetDevice>) {
-    let r = rtnl::lock();
-    rtnl::unregister_netdevice(&r, dev);
+/// Bring up a fresh network namespace with loopback (`127.0.0.1` + `::1`)
+/// and wire IPv4/IPv6 packet handlers once for synchronous loopback delivery
+/// in host unit tests.
+#[cfg(test)]
+pub(crate) fn net_with_lo() -> NetRef {
+    static INIT: spin::Once<()> = spin::Once::new();
+    INIT.call_once(|| {
+        crate::time::timer::init_cpu(0);
+        core::dev::net_dev_init();
+        core::netns::net_ns_init();
+        tcp::table::init();
+        tcp::tsq::init();
+        udp::init();
+        inet::arp::arp_init();
+        inet6::ndisc::ndisc_init();
+        static IP_PT: core::dev::PacketType =
+            core::dev::PacketType::new(EtherType::Ipv4.to_be(), inet::ipv4::ip_rcv);
+        static IPV6_PT: core::dev::PacketType =
+            core::dev::PacketType::new(EtherType::Ipv6.to_be(), inet6::ipv6::ipv6_rcv);
+        core::dev::dev_add_pack(&IP_PT);
+        core::dev::dev_add_pack(&IPV6_PT);
+    });
+    let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+    let lo = net.loopback().expect("loopback device");
+    let r = core::rtnl::lock();
+    lo.in6_dev().cnf.set(inet6::devconf::ci::DAD_TRANSMITS, 0);
+    core::dev::dev_change_flags(&r, &net, &lo, core::device::flags::IFF_UP).unwrap();
     drop(r);
-    crate::printkln!("net: unregistered {}", dev.name());
+    net
 }

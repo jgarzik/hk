@@ -12,7 +12,7 @@ use core::mem::MaybeUninit;
 
 use crate::drv_abi::{
     HkActiveBreak, HkAttrOps, HkBinAttrOps, HkBus, HkBusOps, HkClass, HkClassOps, HkDevice,
-    HkDeviceCreateArgs, HkDriver, HkDriverOps, HkKNode, HkSysBuf, HkUeventEnv,
+    HkDeviceCreateArgs, HkDriver, HkDriverOps, HkKNode, HkModWeak, HkSysBuf, HkUeventEnv,
     hk_active_break_drop, hk_bus_for_each_dev, hk_bus_hex_fields, hk_bus_register,
     hk_bus_unregister, hk_class_register, hk_class_unregister, hk_dev_break_active_protection,
     hk_dev_create_bin, hk_dev_create_file, hk_dev_create_link, hk_dev_remove_child,
@@ -23,6 +23,7 @@ use crate::drv_abi::{
     hk_sysbuf_write, hk_uevent_add,
 };
 use crate::err::{EINVAL, ENODEV, ENOMEM, ModResult, check};
+use crate::sync::ModuleOwner;
 use crate::{try_arc, try_box};
 
 /// Formatter writing into a kernel sysfs `SysBuf` during an attribute `show`.
@@ -714,7 +715,7 @@ unsafe impl Sync for Bus {}
 
 impl Bus {
     /// Register a dynamic bus backed by safe [`BusOps`].
-    pub fn register<B: BusOps>(name: &str, ops: B) -> ModResult<Self> {
+    pub fn register<B: BusOps>(name: &str, owner: Option<&ModuleOwner>, ops: B) -> ModResult<Self> {
         /// # Safety
         /// Invoked by driver core with live `ctx` (`Box<B>`), `dev`, and `drv`.
         unsafe extern "C" fn tramp_matches<B: BusOps>(
@@ -793,8 +794,10 @@ impl Bus {
             drv_attrs: Some(tramp_drv_attrs::<B>),
             drop_ctx: Some(tramp_drop_ctx::<B>),
         };
+        let owner_ptr = owner.map_or(core::ptr::null(), ModuleOwner::as_ptr);
         // SAFETY: `raw_ops` callbacks match `B`; `hk_bus_register` invokes `drop_ctx` on error.
-        let raw = unsafe { hk_bus_register(name.as_ptr(), name.len(), &raw const raw_ops) };
+        let raw =
+            unsafe { hk_bus_register(name.as_ptr(), name.len(), owner_ptr, &raw const raw_ops) };
         if raw.is_null() {
             return Err(ENOMEM);
         }
@@ -877,9 +880,11 @@ unsafe impl Sync for Class {}
 
 impl Class {
     /// Register a dynamic class with default behavior (no custom callbacks).
-    pub fn register_simple(name: &str) -> ModResult<Self> {
-        // SAFETY: null `ops` uses default class settings.
-        let raw = unsafe { hk_class_register(name.as_ptr(), name.len(), core::ptr::null()) };
+    pub fn register_simple(name: &str, owner: Option<&ModuleOwner>) -> ModResult<Self> {
+        let owner_ptr = owner.map_or(core::ptr::null(), ModuleOwner::as_ptr);
+        // SAFETY: null `ops` uses default class settings; `owner_ptr` is null or live.
+        let raw =
+            unsafe { hk_class_register(name.as_ptr(), name.len(), owner_ptr, core::ptr::null()) };
         if raw.is_null() {
             return Err(ENOMEM);
         }
@@ -887,7 +892,11 @@ impl Class {
     }
 
     /// Register a dynamic class backed by safe [`ClassOps`].
-    pub fn register<C: ClassOps>(name: &str, ops: C) -> ModResult<Self> {
+    pub fn register<C: ClassOps>(
+        name: &str,
+        owner: Option<&ModuleOwner>,
+        ops: C,
+    ) -> ModResult<Self> {
         /// # Safety
         /// Invoked by kernel `Class::devnode` with live `ctx` (`Box<C>`), `dev`, and out buffers.
         unsafe extern "C" fn tramp_devnode<C: ClassOps>(
@@ -954,8 +963,10 @@ impl Class {
             is_block: C::IS_BLOCK,
             _pad: [0; 7],
         };
+        let owner_ptr = owner.map_or(core::ptr::null(), ModuleOwner::as_ptr);
         // SAFETY: `raw_ops` callbacks match `C`; `hk_class_register` invokes `drop_ctx` on error.
-        let raw = unsafe { hk_class_register(name.as_ptr(), name.len(), &raw const raw_ops) };
+        let raw =
+            unsafe { hk_class_register(name.as_ptr(), name.len(), owner_ptr, &raw const raw_ops) };
         if raw.is_null() {
             return Err(ENOMEM);
         }
@@ -999,6 +1010,25 @@ impl Driver {
         name: &str,
         bus: &Bus,
         mod_name: Option<&str>,
+        owner: Option<&ModuleOwner>,
+        driver: D,
+    ) -> ModResult<Self> {
+        let owner_ptr = owner.map_or(core::ptr::null(), ModuleOwner::as_ptr);
+        // SAFETY: `owner_ptr` is null or a live `HkModWeak` borrowed from `owner`.
+        unsafe { Self::register_raw_owner(name, bus, mod_name, owner_ptr, driver) }
+    }
+
+    /// Register a dynamic driver on `bus` forwarding a raw `*const HkModWeak`
+    /// owner handle (used by loadable bus cores registering downstream drivers).
+    ///
+    /// # Safety
+    /// `owner` must be null or a valid live `*const HkModWeak` for the duration
+    /// of this call.
+    pub unsafe fn register_raw_owner<D: DriverOps>(
+        name: &str,
+        bus: &Bus,
+        mod_name: Option<&str>,
+        owner: *const HkModWeak,
         driver: D,
     ) -> ModResult<Self> {
         struct BoundWrap<D: DriverOps> {
@@ -1095,8 +1125,9 @@ impl Driver {
             Some(m) => (m.as_ptr(), m.len()),
             None => (core::ptr::null(), 0),
         };
-        // SAFETY: `raw_ops` callbacks match `D` and `BoundWrap<D>`; `hk_driver_register`
-        // invokes `drop_ctx` unconditionally on error.
+        // SAFETY: `raw_ops` callbacks match `D` and `BoundWrap<D>`; `owner` is
+        // null or live per caller contract; `hk_driver_register` invokes
+        // `drop_ctx` unconditionally on error.
         let raw = unsafe {
             hk_driver_register(
                 name.as_ptr(),
@@ -1104,6 +1135,7 @@ impl Driver {
                 bus.as_ptr(),
                 mptr,
                 mlen,
+                owner,
                 &raw const raw_ops,
             )
         };

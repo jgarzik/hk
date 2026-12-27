@@ -64,7 +64,7 @@ impl Clock for Monotonic {
 }
 
 /// Spin for at least `ns` nanoseconds on `clock`
-pub fn delay_on(clock: &mut impl Clock, ns: u64) {
+fn delay_on(clock: &mut impl Clock, ns: u64) {
     let start = clock.now_ns();
     while clock.now_ns().saturating_sub(start) < ns {
         clock.relax();
@@ -119,7 +119,7 @@ pub fn poll_timeout(
 }
 
 #[cfg(test)]
-pub mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Virtual time: each relax advances it by `step` ns
@@ -161,7 +161,7 @@ pub mod tests {
         });
         assert_eq!(r, Ok(()));
         // four 10 us intervals passed
-        assert!(c.now >= 40_000 && c.now < 1_000_000_000);
+        assert!(c.now >= 40_000 && c.now < crate::time::uapi::NSEC_PER_SEC as u64);
     }
 
     #[test]

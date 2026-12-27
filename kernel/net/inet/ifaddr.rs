@@ -36,14 +36,15 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::netconf;
+use crate::net::inet::rtnetlink as inet_rtnl;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
-use crate::net::rtnl::{self, RtnlGuard};
 use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
@@ -53,7 +54,7 @@ use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList, RcuUnlinked};
 
 /// Address flags (Linux IFA_F_*)
-pub const IFA_F_SECONDARY: u32 = 0x01;
+const IFA_F_SECONDARY: u32 = 0x01;
 pub const IFA_F_DEPRECATED: u32 = 0x20;
 pub const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 pub const IFA_F_PERMANENT: u32 = 0x80;
@@ -181,7 +182,7 @@ impl InIfaddr {
     }
 
     /// Update label under RTNL (Linux `inetdev_changename`).
-    pub fn set_label(&self, _rtnl: &RtnlGuard, label: IfaLabel) {
+    fn set_label(&self, _rtnl: &RtnlGuard, label: IfaLabel) {
         self.meta.write().label = label;
     }
 
@@ -344,7 +345,7 @@ impl InIfaddr {
     }
 
     /// Same subnet as `o` (Linux: equal ifa_mask, inet_ifa_match)
-    pub fn same_subnet(&self, o: &InIfaddr) -> bool {
+    fn same_subnet(&self, o: &InIfaddr) -> bool {
         self.prefixlen == o.prefixlen && self.matches(o.address)
     }
 }
@@ -379,7 +380,7 @@ pub struct InDevice {
     /// The registration of its net/ipv4/{conf,neigh}/<name> directories
     /// (Linux cnf.sysctl, arp_parms->sysctl_table): set and taken
     /// under RTNL, read by /proc lookups (spin leaf)
-    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::core::sysctl::DevSysctl>>>,
     /// IPv4 left the device: it is unregistered or its MTU is too small
     /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
     /// on the old value as one of Linux's on the old in_device.
@@ -395,7 +396,7 @@ pub struct InDevice {
 
 /// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
 /// inetdev_valid_mtu)
-pub const IPV4_MIN_MTU: u32 = 68;
+const IPV4_MIN_MTU: u32 = 68;
 
 impl Default for InDevice {
     fn default() -> Self {
@@ -444,7 +445,7 @@ impl InDevice {
     /// __devinet_sysctl_register), replacing any registration; without
     /// memory it has none (Linux fails the device's registration)
     pub fn sysctl_register(&self, name: &str) {
-        use crate::net::sysctl::DevSysctl;
+        use crate::net::core::sysctl::DevSysctl;
         let reg = crate::util::kalloc::try_arc(DevSysctl::new(alloc::string::String::from(name)));
         let old = core::mem::replace(&mut *self.sysctl.lock(), reg.ok());
         if let Some(o) = old {
@@ -462,7 +463,7 @@ impl InDevice {
     }
 
     /// Its registration, if any
-    pub fn sysctl_reg(&self) -> Option<Arc<crate::net::sysctl::DevSysctl>> {
+    pub fn sysctl_reg(&self) -> Option<Arc<crate::net::core::sysctl::DevSysctl>> {
         self.sysctl.lock().clone()
     }
 
@@ -665,7 +666,7 @@ pub fn inet_insert_ifa(
         list.insert_after(Arc::clone(&ifa), |x| core::ptr::eq(x, last_primary));
     }
     hash_chain(&ifa).push_back(Arc::clone(&ifa));
-    rtnetlink::notify_addr(net, dev, &ifa, rtnetlink::RTM_NEWADDR, nl);
+    inet_rtnl::notify_addr(net, dev, &ifa, rtnetlink::RTM_NEWADDR, nl);
     fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
     // Linux fib_inetaddr_event NETDEV_UP: recover multipath hops marked dead
     // when the device lost its last address while staying UP.
@@ -736,7 +737,7 @@ fn inet_unlink_ifa(
     let Some(gone) = ifa_unlink(dev, pick) else {
         return false;
     };
-    rtnetlink::notify_addr(net, dev, gone.ifa(), rtnetlink::RTM_DELADDR, nl);
+    inet_rtnl::notify_addr(net, dev, gone.ifa(), rtnetlink::RTM_DELADDR, nl);
     fib::fib_inetaddr_down(rtnl, net, dev, gone.ifa());
     addr_genid_bump(net);
     gone.free();
@@ -804,7 +805,7 @@ fn inet_del_ifa_inner(
         inet_unlink_ifa(rtnl, net, dev, |x| core::ptr::eq(x, ifa), nl);
         if let Some(prom) = secs.first() {
             prom.set_flags(prom.flags() & !IFA_F_SECONDARY);
-            rtnetlink::notify_addr(net, dev, prom, rtnetlink::RTM_NEWADDR, nl);
+            inet_rtnl::notify_addr(net, dev, prom, rtnetlink::RTM_NEWADDR, nl);
             for s in &secs {
                 fib::fib_add_ifaddr(rtnl, net, dev, s);
             }
@@ -850,7 +851,7 @@ pub fn inet_replace_ifa(
         x.set_rt_priority(new.rt_priority());
     }
     x.set_proto(new.proto());
-    rtnetlink::notify_addr(net, dev, &x, rtnetlink::RTM_NEWADDR, nl);
+    inet_rtnl::notify_addr(net, dev, &x, rtnetlink::RTM_NEWADDR, nl);
     if let Some(delay) = x.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check(delay);
     }
@@ -870,7 +871,7 @@ pub fn devconf_setall(dev: &NetDevice) {
 /// has its settings marked its own (`devconf_setall`) and gets
 /// 127.0.0.1/8 if it has no address; the link is told of the addresses
 /// with arp_notify; every address's routes are (re)installed
-pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if !dev.in_dev().is_on() {
         return;
     }
@@ -895,7 +896,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// `dev`'s MTU changed (Linux inetdev_event NETDEV_CHANGEMTU): below
 /// IPV4_MIN_MTU IPv4 leaves it, with its addresses, routes and
 /// settings; back above that it starts anew
-pub fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let in_dev = dev.in_dev();
     match (dev.mtu() >= IPV4_MIN_MTU, in_dev.is_on()) {
         (true, false) => {
@@ -938,7 +939,7 @@ fn ip_mc_down(rtnl: &RtnlGuard, dev: &NetDevice) {
 /// `dev` came up or has another MAC address: with arp_notify its link
 /// hears of its addresses (Linux inetdev_event NETDEV_UP,
 /// NETDEV_CHANGEADDR)
-pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_NOTIFY) != 0 {
         crate::net::inet::arp::send_gratuitous_arp(rtnl, dev);
     }
@@ -946,7 +947,7 @@ pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through
 /// it go, except host-scope (local) ones, and its ARP entries
-pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     ip_mc_down(rtnl, dev);
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, false);
     fib::fib_disable_ip(rtnl, net, dev, false, false);
@@ -955,7 +956,7 @@ pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) 
 /// Device unregistered (Linux inetdev_event NETDEV_UNREGISTER ->
 /// inetdev_destroy, then fib_netdev_event -> fib_disable_ip(force)):
 /// every address is deleted and announced, then every route through it
-pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     inetdev_off(rtnl, net, dev, true);
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
 }
@@ -978,7 +979,7 @@ fn inetdev_off(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, unreg
 /// `RTM_NEWADDR` for each (Linux `inetdev_changename`), then move its
 /// sysctl directories to the new name (`devinet_sysctl_unregister` +
 /// `devinet_sysctl_register`).
-pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
     if !dev.in_dev().is_on() {
         return;
     }
@@ -1011,7 +1012,7 @@ pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice)
             }
         }
         ifa.set_label(rtnl, IfaLabel(new_buf));
-        rtnetlink::notify_addr(net, dev, ifa, rtnetlink::RTM_NEWADDR, NlInfo::default());
+        inet_rtnl::notify_addr(net, dev, ifa, rtnetlink::RTM_NEWADDR, NlInfo::default());
     }
     let i = dev.in_dev();
     i.sysctl_unregister();
@@ -1058,7 +1059,7 @@ fn check_lifetimes() {
     let now = monotonic_ms();
     let mut next_delay: Option<u64> = None;
 
-    for net in crate::net::netns::all_net_ns() {
+    for net in crate::net::core::netns::all_net_ns() {
         for dev in net.devices() {
             let addrs = dev.in_dev().ifa_list.snapshot();
             for ifa in addrs {
@@ -1090,7 +1091,7 @@ fn check_lifetimes() {
                     && (flags & IFA_F_DEPRECATED) == 0
                 {
                     ifa.set_flags(flags | IFA_F_DEPRECATED);
-                    rtnetlink::notify_addr(
+                    inet_rtnl::notify_addr(
                         &net,
                         &dev,
                         &ifa,
@@ -1108,6 +1109,36 @@ fn check_lifetimes() {
         schedule_lifetime_check(delay);
     }
     drop(r);
+}
+
+/// Netdev lifecycle subscriber for IPv4 `InDevice` state (Linux
+/// `inetdev_event`).
+pub fn inetdev_event(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::Register => {
+            dev.in_dev().init(net, &dev.name());
+            crate::net::inet::netconf::notify_new(net, dev);
+        }
+        NetdevEvent::Up => inetdev_up(rtnl, net, dev),
+        NetdevEvent::Down => inetdev_down(rtnl, net, dev),
+        NetdevEvent::Unregister => inetdev_destroy(rtnl, net, dev),
+        NetdevEvent::ChangeMtu { old_mtu: _ } => inetdev_changemtu(rtnl, net, dev),
+        NetdevEvent::ChangeAddr => {
+            if dev.is_up() {
+                arp_notify(rtnl, net, dev);
+            }
+        }
+        NetdevEvent::ChangeName => inetdev_changename(rtnl, net, dev),
+        NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
+    }
 }
 
 #[cfg(test)]

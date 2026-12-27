@@ -384,3 +384,5 @@ pub unsafe extern "C" fn hk_scsi_host_put(host: *mut HkScsiHost) {
     }
 }
 hk_mod::export_symbol!(hk_scsi_host_put);
+
+hk_scsi_abi::scsi_syms!(@verify_exports(self));

@@ -19,12 +19,13 @@
 //! Writers are woken after it is released: a wakeup takes run-queue
 //! locks, and printk (so the console write) may run under one.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
 
 use super::TtyPort;
+use super::core::{ASYNC_CLOSING_WAIT_NONE, SerialStruct, WAKEUP_CHARS};
 use super::termios::{
     B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, HUPCL, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_DTR,
     TIOCM_RTS,
@@ -33,63 +34,7 @@ use crate::util::error::KernelError;
 use crate::util::kfifo::Kfifo;
 
 /// The transmit buffer's size (Linux UART_XMIT_SIZE, PAGE_SIZE)
-pub const UART_XMIT_SIZE: usize = crate::mm::PAGE_SIZE as usize;
-/// Writers are woken when fewer bytes than this are queued (Linux
-/// WAKEUP_CHARS)
-pub const WAKEUP_CHARS: usize = 256;
-
-/// struct serial_struct (Linux uapi/linux/serial.h), TIOCGSERIAL and
-/// TIOCSSERIAL
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SerialStruct {
-    pub type_: i32,
-    pub line: i32,
-    pub port: u32,
-    pub irq: i32,
-    pub flags: i32,
-    pub xmit_fifo_size: i32,
-    pub custom_divisor: i32,
-    pub baud_base: i32,
-    /// Centiseconds
-    pub close_delay: u16,
-    pub io_type: u8,
-    pub reserved_char: u8,
-    pub hub6: i32,
-    /// Centiseconds; ASYNC_CLOSING_WAIT_INF or _NONE
-    pub closing_wait: u16,
-    pub closing_wait2: u16,
-    _pad0: u32,
-    pub iomem_base: u64,
-    pub iomem_reg_shift: u16,
-    _pad1: u16,
-    pub port_high: u32,
-    pub iomap_base: u64,
-}
-crate::pod!(SerialStruct {
-    type_,
-    line,
-    port,
-    irq,
-    flags,
-    xmit_fifo_size,
-    custom_divisor,
-    baud_base,
-    close_delay,
-    io_type,
-    reserved_char,
-    hub6,
-    closing_wait,
-    closing_wait2,
-    _pad0,
-    iomem_base,
-    iomem_reg_shift,
-    _pad1,
-    port_high,
-    iomap_base,
-});
-
-pub const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
+const UART_XMIT_SIZE: usize = crate::mm::PAGE_SIZE as usize;
 
 /// Port types (Linux uapi/linux/serial.h, serial_core.h)
 pub const PORT_UNKNOWN: i32 = 0;
@@ -115,19 +60,19 @@ pub const UPIO_PORT: u8 = 0;
 pub const UPIO_MEM: u8 = 2;
 
 /// Port flags (Linux UPF_*, the ASYNC_* bits user space sees)
-pub const UPF_SPD_HI: u32 = 1 << 4;
-pub const UPF_SPD_VHI: u32 = 1 << 5;
+const UPF_SPD_HI: u32 = 1 << 4;
+const UPF_SPD_VHI: u32 = 1 << 5;
 #[cfg_attr(
     all(target_arch = "aarch64", not(test)),
     expect(dead_code, reason = "x86-64 only")
 )]
 pub const UPF_SKIP_TEST: u32 = 1 << 6;
-pub const UPF_SPD_SHI: u32 = 1 << 12;
-pub const UPF_SPD_WARP: u32 = UPF_SPD_HI | UPF_SPD_SHI;
-pub const UPF_SPD_MASK: u32 = 0x1030;
-pub const UPF_LOW_LATENCY: u32 = 1 << 13;
+const UPF_SPD_SHI: u32 = 1 << 12;
+const UPF_SPD_WARP: u32 = UPF_SPD_HI | UPF_SPD_SHI;
+const UPF_SPD_MASK: u32 = 0x1030;
+const UPF_LOW_LATENCY: u32 = 1 << 13;
 pub const UPF_BOOT_AUTOCONF: u32 = 1 << 28;
-pub const UPF_FIXED_PORT: u32 = 1 << 29;
+const UPF_FIXED_PORT: u32 = 1 << 29;
 /// What TIOCSSERIAL changes with CAP_SYS_ADMIN, and without
 const UPF_CHANGE_MASK: u32 = 0x17fff;
 const UPF_USR_MASK: u32 = UPF_SPD_MASK | UPF_LOW_LATENCY;
@@ -325,6 +270,9 @@ pub struct UartPort {
     /// `port`
     detached: AtomicBool,
     desc: UartDesc,
+    /// MMIO base address (Linux `uart_port.mapbase`), initialized from
+    /// `desc.mapbase` and optionally set once at boot from DT (`set_mapbase`).
+    mapbase: AtomicU64,
     /// Spin leaf, thread context: under the tty's `port` mutex (Linux
     /// port->mutex) for TIOCSSERIAL, alone for probe
     cfg: Spinlock<UartCfg>,
@@ -332,8 +280,10 @@ pub struct UartPort {
 
 impl UartPort {
     pub const fn new(desc: UartDesc, cfg: UartCfg) -> Self {
+        let mapbase = desc.mapbase;
         Self {
             desc,
+            mapbase: AtomicU64::new(mapbase),
             cfg: Spinlock::new(cfg),
             xmit: IrqSpinlock::new(Xmit {
                 fifo: Kfifo::new(0),
@@ -347,6 +297,19 @@ impl UartPort {
             irq: AtomicBool::new(false),
             detached: AtomicBool::new(false),
         }
+    }
+
+    /// MMIO base address (`uart_port.mapbase`).
+    #[inline]
+    pub fn mapbase(&self) -> u64 {
+        self.mapbase.load(Ordering::Relaxed)
+    }
+
+    /// Record the port's MMIO base address once discovered from firmware/DT.
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 DT UARTs"))]
+    #[inline]
+    pub fn set_mapbase(&self, base: u64) {
+        self.mapbase.store(base, Ordering::Relaxed);
     }
 
     /// The port's device goes (true) or comes (false) (Linux
@@ -405,7 +368,7 @@ impl UartPort {
 
     /// Update modem control outputs and write to hardware if changed (Linux
     /// `uart_update_mctrl`)
-    pub fn update_mctrl(&self, ops: &dyn UartOps, set: u32, clear: u32) {
+    fn update_mctrl(&self, ops: &dyn UartOps, set: u32, clear: u32) {
         let mut x = self.xmit.lock();
         let old = x.mctrl;
         x.mctrl = (old & !clear) | set;
@@ -732,7 +695,7 @@ impl UartPort {
     /// caller may go on (Linux returns 1: an unknown port type, or a
     /// failed startup for CAP_SYS_ADMIN, so setserial can reconfigure
     /// it); else the driver's error
-    pub fn port_startup(
+    fn port_startup(
         &self,
         ops: &dyn UartOps,
         tty: &super::Tty,
@@ -795,7 +758,7 @@ impl UartPort {
 
     /// TIOCGSERIAL (Linux uart_get_info), under the tty's `port`:
     /// ENODEV once the port's device is gone
-    pub fn get_info(&self, port: &TtyPort) -> Result<SerialStruct, KernelError> {
+    fn get_info(&self, port: &TtyPort) -> Result<SerialStruct, KernelError> {
         if self.gone() {
             return Err(KernelError::NoDevice);
         }
@@ -819,7 +782,7 @@ impl UartPort {
             custom_divisor: c.custom_divisor,
             io_type: d.iotype,
             iomem_reg_shift: d.regshift,
-            iomem_base: d.mapbase,
+            iomem_base: self.mapbase(),
             ..SerialStruct::default()
         })
     }
@@ -833,7 +796,7 @@ impl UartPort {
     /// they are taken), then brings it up again where it can (a port
     /// that does not start stays down, the tty's I/O failing with EIO
     /// until a new open: Linux TTY_IO_ERROR)
-    pub fn set_info(
+    fn set_info(
         &self,
         ops: &dyn UartOps,
         tty: &super::Tty,
@@ -866,7 +829,7 @@ impl UartPort {
         // registers would be iomem, which has no resource tree here
         // (BUGS.md "Resource tree gaps")
         let change_io = !fixed
-            && (ss.iomem_base != d.mapbase
+            && (ss.iomem_base != self.mapbase()
                 || ss.hub6 != 0
                 || ss.io_type != d.iotype
                 || ss.iomem_reg_shift != d.regshift);

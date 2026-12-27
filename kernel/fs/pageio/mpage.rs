@@ -25,11 +25,11 @@ use crate::block::bdev::{BlockDevice, submit_bio};
 use crate::block::bio::{Bio, BioOp, SECTOR_SHIFT};
 use crate::fs::inode::Inode;
 use crate::fs::pageio::buffer::{
-    self, BufferHead, GetBlock, folio_buffers, folio_end_read, folio_end_writeback,
+    self, BufferHead, GetBlock, MapBh, folio_buffers, folio_end_read, folio_end_writeback,
     folio_start_writeback, folio_wait_writeback, guard_bio_eod_folio, ring,
 };
 use crate::mm::PAGE_SIZE;
-use crate::mm::alloc::page::FolioLock;
+use crate::mm::alloc::folio::FolioLock;
 use crate::mm::cache::filemap;
 use crate::util::error::KernelError;
 
@@ -44,11 +44,7 @@ struct Run {
 /// Add `bh`'s mapping at block `page_block` of the page to `run`: the
 /// run, or None if the block does not follow it on the disk (Linux
 /// "Contiguous blocks?")
-fn run_add<'a>(
-    run: &'a mut Option<Run>,
-    bh: &BufferHead,
-    page_block: usize,
-) -> Option<&'a mut Run> {
+fn run_add<'a>(run: &'a mut Option<Run>, bh: &MapBh, page_block: usize) -> Option<&'a mut Run> {
     match run {
         Some(r) if r.first_block + page_block as u64 != bh.blocknr() => None,
         Some(r) => Some(r),
@@ -98,7 +94,7 @@ fn map_read(inode: &Inode, phys: u64, get_block: GetBlock) -> Option<(Option<Run
     let mut block_in_file = filemap::folio_pos(phys) >> blkbits;
     let last_block =
         (block_in_file + blocks_per_folio as u64).min(inode.get_size().div_ceil(1 << blkbits));
-    let map_bh = BufferHead::new_map(0);
+    let map_bh = MapBh::new(0);
     let mut first_hole = blocks_per_folio;
     let mut run: Option<Run> = None;
     let mut page_block = 0;
@@ -237,7 +233,7 @@ unsafe fn buffers_run(phys: u64, head: &BufferHead) -> Option<Run> {
         if first_unmapped != blocks_per_folio || !bh.dirty() || !bh.uptodate() {
             return None;
         }
-        run_add(&mut run, bh, page_block)?;
+        run_add(&mut run, bh.as_map(), page_block)?;
         page_block += 1;
     }
     // All unmapped: read over a hole by block_read_full_folio
@@ -254,7 +250,7 @@ fn map_write(inode: &Inode, phys: u64, get_block: GetBlock) -> Option<Run> {
     let i_size = inode.get_size();
     let first = filemap::folio_pos(phys) >> blkbits;
     let last_block = i_size.checked_sub(1)? >> blkbits;
-    let map_bh = BufferHead::new_map(0);
+    let map_bh = MapBh::new(0);
     let mut run: Option<Run> = None;
     for (block_in_file, page_block) in (first..=last_block).zip(0..blocks_per_folio) {
         map_bh.clear_state();

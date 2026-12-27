@@ -1,6 +1,9 @@
-//! Virtual network link kinds: `dummy` and `veth`
+//! Virtual network link kinds: `loopback`, `dummy`, and `veth`
 //!
-//! Linux equivalents: `drivers/net/dummy.c`, `drivers/net/veth.c`.
+//! Linux equivalents: `drivers/net/loopback.c`, `drivers/net/dummy.c`,
+//! `drivers/net/veth.c`.
+//!
+//! - `loopback`: per-namespace loopback interface (`lo`, ifindex 1, MTU 65536).
 //!
 //! - `dummy`: Ethernet-like blackhole interface (`IFF_BROADCAST | IFF_NOARP`,
 //!   `min_mtu = 0`, `max_mtu = 0`, drops all transmitted frames cleanly).
@@ -20,62 +23,85 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 
+use crate::net::core::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::core::features;
-use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
-use crate::net::ethernet::ETH_HLEN;
+use crate::net::core::skb::SkBuff;
+use crate::net::ethernet::{ETH_HLEN, ETH_MAX_MTU, eth_mac_addr};
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
-use crate::net::skb::SkBuff;
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{arc_nofail, try_arc};
 
-/// Linux `IFNAMSIZ`
-pub use crate::net::uapi::IFNAMSIZ;
-/// Linux `ETH_MAX_MTU`
-pub const ETH_MAX_MTU: u32 = 65535;
+/// Loopback device operations (Linux `drivers/net/loopback.c`).
+struct LoopbackOps;
 
-/// Generate a random locally-administered unicast Ethernet MAC address
-/// (Linux `eth_hw_addr_random`).
-pub fn eth_hw_addr_random() -> [u8; 6] {
-    let r0 = crate::random::get_random_u32().to_ne_bytes();
-    let r1 = crate::random::get_random_u32().to_ne_bytes();
-    let mut mac = [r0[0], r0[1], r0[2], r0[3], r1[0], r1[1]];
-    // Clear multicast bit (bit 0), set local-admin bit (bit 1).
-    mac[0] = (mac[0] & !0x01) | 0x02;
-    mac
-}
-
-/// Check that `addr` is a valid unicast Ethernet address (not multicast and
-/// not all zeroes; Linux `is_valid_ether_addr`).
-pub fn is_valid_ether_addr(addr: &[u8; 6]) -> bool {
-    (addr[0] & 0x01) == 0 && *addr != [0; 6]
-}
-
-/// `set_mac` of a device that takes any station's address, up or not
-/// (Linux eth_mac_addr with IFF_LIVE_ADDR_CHANGE)
-pub fn eth_mac_addr(mac: &[u8; 6]) -> Result<(), KernelError> {
-    if is_valid_ether_addr(mac) {
+impl NetDeviceOps for LoopbackOps {
+    /// Linux loopback_xmit: the frame comes straight back as received,
+    /// through this CPU's backlog (never processed synchronously, so the
+    /// transmit path never re-enters the receive path)
+    fn xmit(&self, mut skb: Box<SkBuff>) -> Result<(), KernelError> {
+        // Linux loopback_xmit: skb_orphan (a TX ring frame completes)
+        skb.orphan();
+        // Linux: skb->len once eth_type_trans took the Ethernet header off
+        let len = skb.len().saturating_sub(ETH_HLEN);
+        let dev = skb.dev.clone().ok_or(KernelError::NoDevice)?;
+        // Sent and received, or neither (Linux dev_lstats_add)
+        if crate::net::core::dev::netif_rx(skb) {
+            dev.stats.tx_sent(1, len as u64);
+            dev.stats.rx_packet(len);
+        }
         Ok(())
-    } else {
-        Err(KernelError::AddressNotAvailable)
+    }
+
+    fn features(&self) -> u64 {
+        features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
+    }
+
+    fn fixed_features(&self) -> u64 {
+        // Linux gen_lo_setup: hw_features is NETIF_F_GSO_SOFTWARE
+        features::SG | features::HW_CSUM | features::RXCSUM
+    }
+
+    fn mtu(&self) -> u32 {
+        65536 // Loopback has large MTU
+    }
+
+    fn max_mtu(&self) -> u32 {
+        0 // no limit (Linux loopback leaves max_mtu 0)
+    }
+
+    fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
+        eth_mac_addr(mac)
+    }
+
+    fn tso_max_size(&self) -> u32 {
+        crate::net::core::device::gso::GSO_MAX_SIZE
     }
 }
 
-/// Validate a network interface name (Linux `dev_valid_name`): non-empty,
-/// shorter than `IFNAMSIZ`, not `"."` or `".."`, and containing no `'/'`,
-/// `':'`, or ASCII whitespace.
-pub fn dev_valid_name(name: &str) -> bool {
-    if name.is_empty() || name.len() >= IFNAMSIZ || name == "." || name == ".." {
-        return false;
-    }
-    !name
-        .bytes()
-        .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
+/// Construct a new unregistered loopback device.
+pub fn new_loopback() -> Result<Arc<NetDevice>, KernelError> {
+    NetDevice::try_new_arc(
+        String::from("lo"),
+        [0; 6],
+        LinkInfo::LOOPBACK,
+        try_arc(LoopbackOps)?,
+    )
+}
+
+/// Construct the initial namespace's loopback device at boot (infallible).
+pub fn new_loopback_nofail() -> Arc<NetDevice> {
+    NetDevice::new_arc_nofail(
+        String::from("lo"),
+        [0; 6],
+        LinkInfo::LOOPBACK,
+        arc_nofail(LoopbackOps),
+    )
 }
 
 /// Driver operations for a `dummy` interface (Linux `drivers/net/dummy.c`).
-pub struct DummyOps;
+struct DummyOps;
 
 impl NetDeviceOps for DummyOps {
     /// Linux dummy_xmit
@@ -290,33 +316,23 @@ impl NetDeviceOps for VethOps {
             _ => Err(KernelError::OperationNotSupported),
         }
     }
+
+    fn tso_max_size(&self) -> u32 {
+        crate::net::core::device::gso::GSO_MAX_SIZE
+    }
 }
 
-/// Construct a connected, unregistered `veth` pair `(primary, peer)`. Both
-/// ends start with carrier off (Linux `veth_newlink` -> `netif_carrier_off`).
-pub fn new_veth_pair(
-    name: String,
-    mac: [u8; 6],
-    peer_name: String,
-    peer_mac: [u8; 6],
-) -> Result<(Arc<NetDevice>, Arc<NetDevice>), KernelError> {
-    let ops_a = try_arc(VethOps::new())?;
-    let ops_b = try_arc(VethOps::new())?;
-    let dev_a = NetDevice::try_new_arc(
+/// Construct one unregistered, unbound `veth` end with carrier off (Linux
+/// `veth_newlink` -> `netif_carrier_off`). Connect the pair with
+/// [`VethOps::set_peer`] after both ends are registered.
+pub fn new_veth(name: String, mac: [u8; 6]) -> Result<(Arc<NetDevice>, Arc<VethOps>), KernelError> {
+    let ops = try_arc(VethOps::new())?;
+    let dev = NetDevice::try_new_arc(
         name,
         mac,
         LinkInfo::ETHER,
-        Arc::clone(&ops_a) as Arc<dyn NetDeviceOps>,
+        Arc::clone(&ops) as Arc<dyn NetDeviceOps>,
     )?;
-    let dev_b = NetDevice::try_new_arc(
-        peer_name,
-        peer_mac,
-        LinkInfo::ETHER,
-        Arc::clone(&ops_b) as Arc<dyn NetDeviceOps>,
-    )?;
-    dev_a.init_carrier_off();
-    dev_b.init_carrier_off();
-    ops_a.set_peer(&dev_b);
-    ops_b.set_peer(&dev_a);
-    Ok((dev_a, dev_b))
+    dev.init_carrier_off();
+    Ok((dev, ops))
 }

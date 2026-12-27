@@ -12,6 +12,7 @@ use hk_mod::pci::{
     PciIrqHandler, PciIrqVectors,
 };
 use hk_mod::sync::{ModuleOwner, SleepMutex};
+use hk_mod::try_arc;
 
 use crate::ctrl::AhciController;
 use crate::regs::hflags;
@@ -208,7 +209,7 @@ impl Drop for BoundAhci {
 }
 
 struct AhciDriver {
-    owner: ModuleOwner,
+    owner: Arc<ModuleOwner>,
 }
 
 impl PciDriverOps for AhciDriver {
@@ -241,12 +242,14 @@ impl Drop for AhciMod {
 static AHCI_IDS: [PciId; 1] = [PciId::class(PCI_CLASS_STORAGE_SATA_AHCI, 0xFF_FFFF)];
 
 fn ahci_init() -> ModResult<AhciMod> {
+    let owner = try_arc(ModuleOwner::capture()?)?;
     let drv = PciDriver::register(
         "ahci",
         Some("ahci"),
         &AHCI_IDS,
+        Some(&owner),
         AhciDriver {
-            owner: ModuleOwner::capture(),
+            owner: Arc::clone(&owner),
         },
     )?;
     Ok(AhciMod { drv: Some(drv) })

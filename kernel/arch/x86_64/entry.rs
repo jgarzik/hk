@@ -210,6 +210,12 @@ idt_stub!(
     idt_common
 );
 idt_stub!(
+    irq_work_ipi,
+    super::interrupts::IRQ_WORK_VECTOR,
+    0,
+    idt_common
+);
+idt_stub!(
     call_function_ipi,
     super::interrupts::CALL_FUNCTION_VECTOR,
     0,

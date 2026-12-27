@@ -90,7 +90,7 @@ use crate::task::sched::get_ticks;
 // Work Flags
 
 /// Work item state flags
-pub mod work_flags {
+mod work_flags {
     /// Work is pending execution
     pub const WORK_PENDING: u32 = 1 << 0;
     /// Work is currently executing
@@ -107,11 +107,7 @@ pub mod work_flags {
 
 /// Workqueue flags
 pub mod wq_flags {
-    /// Queue can be used during memory reclaim (writeback)
-    pub const WQ_MEM_RECLAIM: u32 = 1 << 0;
-    /// Workers are not bound to specific CPUs
-    pub const WQ_UNBOUND: u32 = 1 << 1;
-    /// High priority queue
+    /// High priority queue (runs worker at nice -20)
     pub const WQ_HIGHPRI: u32 = 1 << 2;
 }
 
@@ -663,7 +659,7 @@ impl Workqueue {
         crate::sync::might_sleep();
         let was_pending = self.cancel_delayed_work(work);
         if work.lock().work.is_running() {
-            flush_workqueue_sync(self);
+            flush_workqueue(self);
         }
         was_pending
     }
@@ -829,7 +825,7 @@ pub static SYSTEM_WQ: Workqueue = Workqueue::new("system", 0);
 
 /// Workqueue of the work that items on `SYSTEM_WQ` may wait for (Linux
 /// system_unbound_wq, later system_dfl_wq)
-pub static SYSTEM_UNBOUND_WQ: Workqueue = Workqueue::new("unbound", wq_flags::WQ_UNBOUND);
+pub static SYSTEM_UNBOUND_WQ: Workqueue = Workqueue::new("unbound", 0);
 
 // Worker threads
 
@@ -846,9 +842,9 @@ impl Workqueue {
     /// worker pools)
     pub fn start(&'static self, cpu: Option<u32>) -> Result<(), crate::util::error::KernelError> {
         let class = if self.flags & wq_flags::WQ_HIGHPRI != 0 {
-            crate::task::KthreadClass::HighPri
+            crate::task::sched::KthreadClass::HighPri
         } else {
-            crate::task::KthreadClass::Normal
+            crate::task::sched::KthreadClass::Normal
         };
         let k = crate::task::kthread::kthread_run_class(self.name, cpu, class, move || {
             worker_thread_fn(self);
@@ -894,7 +890,7 @@ impl Workqueue {
     /// No callers may queue new work on `wq` after calling this function, and
     /// `wq` must have been returned by [`create_dynamic`](Self::create_dynamic).
     pub unsafe fn destroy_dynamic(wq: &'static Self) {
-        flush_workqueue_sync(wq);
+        flush_workqueue(wq);
         let kthread = wq.inner.lock().kthread.take();
         if let Some(k) = kthread {
             crate::task::kthread::kthread_stop(&k);
@@ -927,8 +923,15 @@ fn worker_thread_fn(wq: &'static Workqueue) {
         };
         wq.wait.wait_event_timeout(
             || {
+                // Check stop outside `wq.inner`: `kthread_should_stop()` locks
+                // `Task.kthread` (Spinlock, IRQs enabled), which must not nest
+                // under `Workqueue.inner` (WaitQueue.head -> Workqueue.inner
+                // runs from poll wakeups and IRQs).
+                if kthread_should_stop() {
+                    return true;
+                }
                 let i = wq.inner.lock();
-                i.has_work || i.delayed_gen != seen_gen || kthread_should_stop()
+                i.has_work || i.delayed_gen != seen_gen
             },
             timeout,
         );
@@ -1020,11 +1023,9 @@ pub fn init() {
     }
 }
 
-/// Flush all pending work on a workqueue
-///
-/// Waits for all currently pending work items to complete (runs them
-/// synchronously in the caller if the queue has no worker).
-pub fn flush_workqueue(wq: &'static Workqueue) {
+/// Drain pending work synchronously in the caller when a queue has no
+/// worker yet (boot/test fallback for [`flush_workqueue`]).
+fn drain(wq: &'static Workqueue) {
     while wq.has_pending() {
         wq.process_pending();
     }
@@ -1033,15 +1034,15 @@ pub fn flush_workqueue(wq: &'static Workqueue) {
 /// Synchronously flush `wq` (Linux `flush_workqueue`): queues a barrier item
 /// behind all currently pending items and sleeps until the worker completes it
 /// (or drains synchronously if the queue has no worker).
-pub fn flush_workqueue_sync(wq: &'static Workqueue) {
+pub fn flush_workqueue(wq: &'static Workqueue) {
     crate::sync::might_sleep();
     if !wq.is_initialized() {
-        flush_workqueue(wq);
+        drain(wq);
         return;
     }
     assert!(
         !wq.worker_is_current(),
-        "flush_workqueue_sync: the {} worker waits for its own queue",
+        "flush_workqueue: the {} worker waits for its own queue",
         wq.name
     );
     let done = arc_nofail(Completion::new());

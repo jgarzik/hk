@@ -101,7 +101,7 @@ pub fn attach(
 /// (`mnt_already_visible`), whose locked flags the new mount then takes
 pub fn mount_too_revealing(sb: &SuperBlock, mnt_flags: &mut u32) -> bool {
     let ns = crate::ns::current_mnt_ns();
-    if Arc::ptr_eq(&ns.user_ns, &crate::ns::INIT_USER_NS) {
+    if Arc::ptr_eq(&ns.user_ns, crate::ns::init_user_ns()) {
         return false;
     }
     if sb.fs_type.fs_flags & crate::fs::superblock::fs_flags::FS_USERNS_MOUNT_RESTRICTED == 0 {
@@ -964,4 +964,85 @@ pub(super) fn lookup_mnt(p: &Path) -> Option<MountRef> {
         drop(g);
         drop(put);
     }
+}
+
+/// Locate an `autofs` mount in the caller's mount namespace for
+/// `AUTOFS_DEV_IOCTL_OPENMOUNT` (Linux `find_autofs_mount`), even if a backing
+/// filesystem is currently mounted on top of it. Matches by `devid`
+/// (`new_encode_dev(major, minor)`) and/or mountpoint path.
+pub fn open_autofs_mount(devid: u32, path_hint: &[u8]) -> Result<Path, KernelError> {
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
+    let root = fs.get_root();
+    let ns_obj = crate::ns::current_mnt_ns();
+    let g = namespace_read();
+    let top = ns_obj.get_root().ok_or(KernelError::NotFound)?;
+
+    let mut fallback: Option<MountRef> = None;
+    for m in walk(&top, &*g) {
+        if m.sb.fs_type.name != "autofs" {
+            continue;
+        }
+        let (mp, reached) = crate::fs::dentry::d_path(&Path::new(m.clone(), m.root.clone()), &root);
+        if !reached {
+            continue;
+        }
+        let m_dev = m.sb.dev().to_user();
+        if devid != 0 && m_dev == devid {
+            if path_hint.is_empty() || mp.as_slice() == path_hint {
+                return Ok(Path::new(m.clone(), m.root.clone()));
+            }
+            fallback = Some(m);
+        } else if devid == 0 && !path_hint.is_empty() && mp.as_slice() == path_hint {
+            return Ok(Path::new(m.clone(), m.root.clone()));
+        }
+    }
+    if let Some(m) = fallback {
+        return Ok(Path::new(m.clone(), m.root.clone()));
+    }
+    Err(KernelError::NotFound)
+}
+
+/// Check if `path_bytes` is a mountpoint in the caller's mount namespace for
+/// `AUTOFS_DEV_IOCTL_ISMOUNTPOINT`. Returns `Ok(Some((devid, magic)))` if
+/// matched (honoring `req_type` when non-zero), or `Ok(None)` if not a
+/// mountpoint.
+pub fn is_mountpoint_at(
+    path_bytes: &[u8],
+    req_type: u32,
+) -> Result<Option<(u32, u32)>, KernelError> {
+    if path_bytes.is_empty() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let fs = crate::task::current::current_fs().ok_or(KernelError::NotFound)?;
+    let root = fs.get_root();
+    let ns_obj = crate::ns::current_mnt_ns();
+    let found_sb: Option<(u32, SbActive)> = {
+        let g = namespace_read();
+        let top = ns_obj.get_root().ok_or(KernelError::NotFound)?;
+        let mut matched: Option<(u32, SbActive)> = None;
+        for m in walk(&top, &*g) {
+            let (mp, reached) =
+                crate::fs::dentry::d_path(&Path::new(m.clone(), m.root.clone()), &root);
+            if !reached || mp.as_slice() != path_bytes {
+                continue;
+            }
+            if req_type != 0 {
+                let Some(t) = crate::fs::filesystems::autofs::sb_autofs_type(&m.sb) else {
+                    continue;
+                };
+                if t & req_type == 0 {
+                    continue;
+                }
+            }
+            let dev = m.sb.dev().to_user();
+            matched = Some((dev, m.sb.clone()));
+            // Keep scanning so the topmost matching mount at `path_bytes` wins.
+        }
+        matched
+    };
+    if let Some((dev, sb)) = found_sb {
+        let magic = sb.s_op.statfs(&sb).map_or(0, |st| st.f_type as u32);
+        return Ok(Some((dev, magic)));
+    }
+    Ok(None)
 }

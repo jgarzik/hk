@@ -8,7 +8,7 @@
 //! IMPORTANT: Do not modify these values - they must match Linux exactly.
 
 /// Number of control characters (Linux NCCS)
-pub const NCCS: usize = 19;
+const NCCS: usize = 19;
 
 /// Termios structure - terminal I/O settings (Linux ABI-compatible)
 ///
@@ -363,7 +363,7 @@ const fn baud_rate(cbaud: u32) -> u32 {
 }
 
 /// Number of control characters in a struct termio (Linux NCC)
-pub const NCC: usize = 8;
+const NCC: usize = 8;
 
 /// The old System V terminal settings (Linux struct termio, TCGETA,
 /// TCSETA): 16-bit flags. Size 18: one byte of tail padding, explicit
@@ -448,7 +448,7 @@ pub const VTIME: usize = 5;
 pub const VMIN: usize = 6;
 /// Switch character (unused)
 #[cfg(test)]
-pub const VSWTC: usize = 7;
+const VSWTC: usize = 7;
 /// Start character (Ctrl-Q, XON)
 pub const VSTART: usize = 8;
 /// Stop character (Ctrl-S, XOFF)
@@ -458,11 +458,11 @@ pub const VSUSP: usize = 10;
 /// End-of-line character
 pub const VEOL: usize = 11;
 /// Reprint character (Ctrl-R)
-pub const VREPRINT: usize = 12;
+const VREPRINT: usize = 12;
 /// Word erase character (Ctrl-W)
 pub const VWERASE: usize = 14;
 /// Literal next character (Ctrl-V)
-pub const VLNEXT: usize = 15;
+const VLNEXT: usize = 15;
 /// Second end-of-line character
 pub const VEOL2: usize = 16;
 
@@ -532,7 +532,7 @@ pub const HUPCL: u32 = 0x400;
 /// Ignore modem control lines
 pub const CLOCAL: u32 = 0x800;
 /// Extra baud rate mask
-pub const CBAUDEX: u32 = 0x1000;
+const CBAUDEX: u32 = 0x1000;
 /// Use custom baud rate
 pub const BOTHER: u32 = 0x1000;
 
@@ -540,73 +540,73 @@ pub const BOTHER: u32 = 0x1000;
 /// Hang up (0 baud)
 pub const B0: u32 = 0x00;
 /// 50 baud
-pub const B50: u32 = 0x01;
+const B50: u32 = 0x01;
 /// 75 baud
-pub const B75: u32 = 0x02;
+const B75: u32 = 0x02;
 /// 110 baud
-pub const B110: u32 = 0x03;
+const B110: u32 = 0x03;
 /// 134 baud
-pub const B134: u32 = 0x04;
+const B134: u32 = 0x04;
 /// 150 baud
-pub const B150: u32 = 0x05;
+const B150: u32 = 0x05;
 /// 200 baud
-pub const B200: u32 = 0x06;
+const B200: u32 = 0x06;
 /// 300 baud
-pub const B300: u32 = 0x07;
+const B300: u32 = 0x07;
 /// 600 baud
-pub const B600: u32 = 0x08;
+const B600: u32 = 0x08;
 /// 1200 baud
-pub const B1200: u32 = 0x09;
+const B1200: u32 = 0x09;
 /// 1800 baud
-pub const B1800: u32 = 0x0a;
+const B1800: u32 = 0x0a;
 /// 2400 baud
-pub const B2400: u32 = 0x0b;
+const B2400: u32 = 0x0b;
 /// 4800 baud
-pub const B4800: u32 = 0x0c;
+const B4800: u32 = 0x0c;
 /// 9600 baud
 pub const B9600: u32 = 0x0d;
 /// 19200 baud
-pub const B19200: u32 = 0x0e;
+const B19200: u32 = 0x0e;
 /// 38400 baud
-pub const B38400: u32 = 0x0f;
+const B38400: u32 = 0x0f;
 
 // Extended baud rates
 /// 57600 baud
-pub const B57600: u32 = 0x1001;
+const B57600: u32 = 0x1001;
 /// 115200 baud
 pub const B115200: u32 = 0x1002;
 /// 230400 baud
 pub const B230400: u32 = 0x1003;
 /// 460800 baud
-pub const B460800: u32 = 0x1004;
+const B460800: u32 = 0x1004;
 /// 500000 baud
-pub const B500000: u32 = 0x1005;
+const B500000: u32 = 0x1005;
 /// 576000 baud
-pub const B576000: u32 = 0x1006;
+const B576000: u32 = 0x1006;
 /// 921600 baud
-pub const B921600: u32 = 0x1007;
+const B921600: u32 = 0x1007;
 /// 1000000 baud
-pub const B1000000: u32 = 0x1008;
+const B1000000: u32 = 0x1008;
 /// 1152000 baud
-pub const B1152000: u32 = 0x1009;
+const B1152000: u32 = 0x1009;
 /// 1500000 baud
-pub const B1500000: u32 = 0x100a;
+const B1500000: u32 = 0x100a;
 /// 2000000 baud
-pub const B2000000: u32 = 0x100b;
+const B2000000: u32 = 0x100b;
 /// 2500000 baud
-pub const B2500000: u32 = 0x100c;
+const B2500000: u32 = 0x100c;
 /// 3000000 baud
-pub const B3000000: u32 = 0x100d;
+const B3000000: u32 = 0x100d;
 /// 3500000 baud
-pub const B3500000: u32 = 0x100e;
+const B3500000: u32 = 0x100e;
 /// 4000000 baud
-pub const B4000000: u32 = 0x100f;
+const B4000000: u32 = 0x100f;
 /// Input baud rate mask
 #[cfg(test)]
-pub const CIBAUD: u32 = 0x100f0000;
+const CIBAUD: u32 = 0x100f0000;
 
 /// Shift from CBAUD to CIBAUD
-pub const IBSHIFT: u32 = 16;
+const IBSHIFT: u32 = 16;
 /// Mark or space (stick) parity
 /// Address bit (RS-485 9-bit addressing; reset in `tty_set_termios`)
 pub const ADDRB: u32 = 0x20000000;
@@ -665,7 +665,7 @@ pub const ECHOKE: u32 = 0x800;
 pub const IEXTEN: u32 = 0x8000;
 /// External processing
 #[cfg(test)]
-pub const EXTPROC: u32 = 0x10000;
+const EXTPROC: u32 = 0x10000;
 
 // Line disciplines
 

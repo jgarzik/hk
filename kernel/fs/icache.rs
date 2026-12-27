@@ -60,7 +60,7 @@ use crate::util::hash::hash_64;
 crate::adapter!(pub HashA, Inode, i_hash_node);
 
 /// What `INODE_HASH_LOCK` guards: every bucket
-pub struct InodeHash(());
+struct InodeHash(());
 
 // SAFETY: one instance, `INODE_HASH_LOCK`'s, made here (the field is
 // private)
@@ -330,15 +330,6 @@ mod tests {
     struct DyingOps;
 
     impl InodeOps for DyingOps {
-        fn lookup(
-            &self,
-            _dir: &Inode,
-            _name: &[u8],
-            _flags: crate::fs::dentry::LookupBits,
-        ) -> Result<crate::fs::inode::Found, KernelError> {
-            Err(KernelError::NotFound)
-        }
-
         fn evict_inode(&self, inode: &Inode) {
             assert!(inode.state() & istate::I_FREEING != 0);
             let sb = inode.sb_ptr();

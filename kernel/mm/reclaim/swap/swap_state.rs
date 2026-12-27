@@ -13,7 +13,7 @@
 //! nodes). A lookup takes its page reference under it with
 //! get_page_unless_zero, so it never revives a page reclaim froze
 //! (refcount 0) to delete it. Adding and deleting a page happen with the
-//! page locked (`page::lock_page`); the slot count (`SwapInfo.map`) is
+//! page locked (`folio::lock_page`); the slot count (`SwapInfo.map`) is
 //! updated after the cache lock is dropped, never under it.
 
 use alloc::sync::Arc;
@@ -24,7 +24,9 @@ use super::swapfile::{
     SwapInfo, get_swap_device, swap_count, swap_read_page, swapcache_clear, swapcache_prepare,
 };
 use crate::FRAME_ALLOCATOR;
-use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags, PageGuard, phys_to_page};
+use crate::mm::alloc::folio::{Folio, LockedFolio, PageGuard};
+use crate::mm::alloc::page::PageFlags;
+use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::vma::fault::VmFault;
 use crate::util::error::KernelError;
 
@@ -65,7 +67,7 @@ pub fn add(e: SwapEntry, phys: u64) -> bool {
     // No index node allocated under the IRQ-safe lock (Linux
     // add_to_swap_cache: xas_nomem with the lock dropped)
     let stored =
-        crate::mm::cache::xarray::store_nomem(|| si.cache.lock(), e.offset(), phys, |_| Ok(()), ());
+        crate::util::xarray::store_nomem(|| si.cache.lock(), e.offset(), phys, |_| Ok(()), ());
     debug_assert!(stored.is_err() || stored == Ok(0));
     if stored.is_err() {
         unhash(pg);
@@ -252,10 +254,10 @@ fn read_new(e: SwapEntry) -> Result<LockedFolio, VmFault> {
 /// EINTR if a signal is pending while slots are still in use.
 pub fn try_to_unuse(si: &Arc<SwapInfo>) -> Result<(), KernelError> {
     while si.inuse.load(Ordering::Acquire) != 0 {
-        if crate::sync::waitqueue::signal_pending() {
+        if crate::signal::signal_pending() {
             return Err(KernelError::Interrupted);
         }
-        crate::mm::cache::filemap::unuse_shmem(si.swap_type)?;
+        crate::mm::cache::shmem::unuse_shmem(si.swap_type)?;
         unuse_mms(si.swap_type)?;
         drop_cache(si);
         crate::task::sched::cond_resched();
@@ -275,7 +277,7 @@ fn unuse_mms(ty: u8) -> Result<(), KernelError> {
     let mut cur = l.front();
     let mut prev = None;
     while let Some(mm) = cur {
-        if crate::sync::waitqueue::signal_pending() {
+        if crate::signal::signal_pending() {
             break;
         }
         let Some(user) = crate::mm::mmget_not_zero(&mm) else {

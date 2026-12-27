@@ -14,6 +14,80 @@ use crate::sync::LockedCell;
 use crate::util::bitmap;
 use crate::util::list::{Adapter, Link, List};
 
+/// Scheduling class for kernel threads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KthreadClass {
+    /// Per-CPU idle thread (`swapper`, `Class::Idle`).
+    Idle,
+    /// Ordinary kernel thread (`SCHED_NORMAL`, nice 0).
+    Normal,
+    /// High-priority workqueue worker (`SCHED_NORMAL`, nice -20).
+    HighPri,
+    /// Realtime kernel thread (`SCHED_FIFO` 1, e.g. `ktimers/N`, `rcu_gp`).
+    Rt,
+    /// Stop-machine thread (`Class::Stop`, `SCHED_FIFO` 99).
+    Stop,
+}
+
+/// Priority "which" values for getpriority/setpriority syscalls
+pub(super) const PRIO_PROCESS: i32 = 0;
+/// Get/set priority for all processes in a process group
+pub(super) const PRIO_PGRP: i32 = 1;
+/// Get/set priority for all processes owned by a user
+pub(super) const PRIO_USER: i32 = 2;
+
+/// Minimum nice value (highest priority)
+pub(super) const PRIO_MIN: i32 = -20;
+/// Maximum nice value (lowest priority)
+pub(super) const PRIO_MAX: i32 = 19;
+
+// Linux scheduling policy constants (from include/uapi/linux/sched.h)
+
+/// SCHED_NORMAL: Default CFS (Completely Fair Scheduler) policy
+pub const SCHED_NORMAL: i32 = 0;
+/// SCHED_FIFO: First-in, first-out real-time policy
+pub const SCHED_FIFO: i32 = 1;
+/// SCHED_RR: Round-robin real-time policy
+pub const SCHED_RR: i32 = 2;
+/// SCHED_BATCH: CPU-intensive batch processing
+pub const SCHED_BATCH: i32 = 3;
+/// SCHED_IDLE: Very low priority background tasks
+pub const SCHED_IDLE: i32 = 5;
+/// SCHED_DEADLINE: Deadline-based scheduling (not implemented)
+pub const SCHED_DEADLINE: i32 = 6;
+
+/// SCHED_RESET_ON_FORK: Reset scheduling policy on fork
+/// When set, child processes will not inherit privileged scheduling policies
+pub const SCHED_RESET_ON_FORK: i32 = 0x40000000;
+
+/// Maximum real-time priority (for SCHED_FIFO/RR; the minimum is 1)
+pub(super) const MAX_RT_PRIO: i32 = 99;
+
+/// sched_param structure for sched_setparam/sched_getparam
+/// Matches Linux struct sched_param layout
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SchedParam {
+    /// Scheduling priority (1-99 for SCHED_FIFO/RR, 0 for SCHED_NORMAL)
+    pub sched_priority: i32,
+}
+crate::pod!(SchedParam { sched_priority });
+
+/// Check if a scheduling policy is real-time
+pub fn is_rt_policy(policy: i32) -> bool {
+    let p = policy & !SCHED_RESET_ON_FORK;
+    p == SCHED_FIFO || p == SCHED_RR
+}
+
+/// Check if a scheduling policy is valid
+pub(super) fn is_valid_policy(policy: i32) -> bool {
+    let p = policy & !SCHED_RESET_ON_FORK;
+    matches!(
+        p,
+        SCHED_NORMAL | SCHED_FIFO | SCHED_RR | SCHED_BATCH | SCHED_IDLE
+    )
+}
+
 /// Scheduling class, highest first (Linux stop/rt/fair/idle_sched_class)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(u8)]
@@ -84,7 +158,7 @@ pub const RR_TICKS: u32 = 10;
 pub type TaskContext = <crate::arch::CurrentArch as crate::arch::ContextOps>::TaskContext;
 
 /// Number of priority levels (0-255)
-pub const NUM_PRIORITIES: usize = 256;
+const NUM_PRIORITIES: usize = 256;
 
 /// The fields of a task's entity owned by the lock of the run queue it
 /// is on (Linux plain sched_entity / sched_rt_entity fields under
@@ -361,7 +435,7 @@ pub fn update_se(t: &crate::task::Task, e: &mut SeRq, now: u64) -> u64 {
     // Under the rq lock: a load and a store (Linux
     // se->sum_exec_runtime += delta)
     crate::sync::Sole::sole_add(&t.se.sum_exec_runtime, delta);
-    if let Some(g) = t.cpu_group() {
+    if let Some(g) = t.signal() {
         g.cputimer.account_exec_runtime(delta);
     }
     delta

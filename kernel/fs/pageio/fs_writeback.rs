@@ -75,9 +75,9 @@ use crate::fs::inode::istate::{
 use crate::fs::inode::{ILocked, Inode, InodeList, InodeRef};
 use crate::fs::superblock::{SuperBlock, iterate_supers, super_trylock_shared};
 use crate::mm::cache::writeback::{BdiWriteback, WbLists};
-use crate::mm::cache::xarray::{MARK_DIRTY, MARK_WRITEBACK};
 use crate::sync::SpinlockGuard;
 use crate::util::error::KernelError;
+use crate::util::xarray::{MARK_DIRTY, MARK_WRITEBACK};
 
 crate::adapter!(pub IoListA, Inode, i_io_list);
 
@@ -183,7 +183,7 @@ pub fn mark_inode_dirty_sync(inode: &Inode) {
 /// page in its cache (Linux __folio_mark_dirty: its teardown waits for
 /// that lock, and the I_FREEING check here keeps one being freed off
 /// the lists); may run under a page lock, never a spinlock.
-pub fn __mark_inode_dirty(inode: &Inode, flags: u32) {
+fn __mark_inode_dirty(inode: &Inode, flags: u32) {
     // Linux smp_mb, paired with the one in __writeback_single_inode:
     // either this test sees the bits cleared or that one sees the
     // dirtying

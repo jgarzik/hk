@@ -42,13 +42,13 @@ use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_vec;
 
 /// Inode private data: the node
-pub struct KfInode(pub Arc<KNode>);
+struct KfInode(Arc<KNode>);
 
 /// A kernfs superblock's identity (Linux `struct kernfs_super_info`):
 /// its kernfs hierarchy root (`root`) and namespace tag (`ns`, 0 for untagged).
-pub struct KfSuper {
-    pub root: Arc<KernfsRoot>,
-    pub ns: u64,
+struct KfSuper {
+    root: Arc<KernfsRoot>,
+    ns: u64,
 }
 
 impl crate::fs::superblock::SuperBlockData for KfSuper {}
@@ -221,7 +221,7 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
     Ok(i)
 }
 
-pub struct KernfsIops;
+struct KernfsIops;
 
 impl InodeOps for KernfsIops {
     /// A mount point directory (Linux KERNFS_EMPTY_DIR)
@@ -339,30 +339,27 @@ impl InodeOps for KernfsIops {
     }
 }
 
-pub static KERNFS_IOPS: KernfsIops = KernfsIops;
+static KERNFS_IOPS: KernfsIops = KernfsIops;
 
 /// kernfs's dentry operations (Linux kernfs_dops)
-pub static KERNFS_DOPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
+static KERNFS_DOPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
     d_revalidate: Some(kernfs_revalidate),
     ..crate::fs::dentry::DentryOps::NONE
 };
 
-/// Linux kernfs_dop_revalidate: ECHILD in an RCU walk; a negative
-/// dentry is valid while its directory's revision is the one its
-/// lookup saw (kernfs_dir_changed); a positive one while its node is
-/// active, still the child of `dir`'s node, matches the mount's
-/// namespace tag (if tagged), and has the dentry's name (a node's name
-/// and namespace tag can change via `rename_ns`, e.g. netdev rename /
-/// netns move).
+/// Linux kernfs_dop_revalidate: ref-mode only (`d_revalidate_rcu` is `None`,
+/// so RCU walks fall back with `ECHILD`). A negative dentry is valid while
+/// its directory's revision is the one its lookup saw (`kernfs_dir_changed`);
+/// a positive one while its node is active, still the child of `dir`'s node,
+/// matches the mount's namespace tag (if tagged), and has the dentry's name
+/// (a node's name and namespace tag can change via `rename_ns`, e.g. netdev
+/// rename / netns move).
 fn kernfs_revalidate(
     dir: &Inode,
     d: &crate::fs::dentry::Dentry,
     inode: Option<&Inode>,
-    flags: crate::fs::dentry::LookupBits,
+    _flags: crate::fs::dentry::LookupBits,
 ) -> Result<bool, KernelError> {
-    if flags.contains(crate::fs::dentry::LookupBits::RCU) {
-        return Err(KernelError::NoChild);
-    }
     let parent = knode(dir);
     let Some(inode) = inode else {
         return Ok(parent.is_none_or(|p| p.rev() == d.d_time()));
@@ -432,7 +429,7 @@ impl OpenAttr {
     }
 }
 
-pub struct KernfsFops;
+struct KernfsFops;
 
 /// The node of an open binary attribute; None for any other file.
 /// Does NOT clone `Arc<dyn BinAttr>` outside `get_active()` so removal
@@ -542,10 +539,6 @@ impl KernfsFops {
 }
 
 impl FileOps for KernfsFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// Linux kernfs_fop_open: EACCES when the mode refuses the access
     /// (even for root)
     fn open(&self, file: &File) -> Result<(), KernelError> {
@@ -729,7 +722,7 @@ impl FileOps for KernfsFops {
     }
 }
 
-pub static KERNFS_FOPS: KernfsFops = KernfsFops;
+static KERNFS_FOPS: KernfsFops = KernfsFops;
 
 #[cfg(test)]
 mod tests {
@@ -819,7 +812,7 @@ mod tests {
             let sz = ino.get_size();
             let d = crate::fs::dentry::DentryRef::new(Dentry::new_root(ino, Arc::downgrade(&sb)))
                 .expect("dentry");
-            let f = File::new(d, None, fflags::O_RDONLY, &KERNFS_FOPS);
+            let f = File::try_alloc(d, None, fflags::O_RDONLY, &KERNFS_FOPS).expect("alloc file");
             KERNFS_FOPS.open(&f).expect("open");
             let mut out = Vec::new();
             let mut buf = [0u8; 1024];

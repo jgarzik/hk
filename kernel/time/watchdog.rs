@@ -50,10 +50,8 @@ fn touch(cpu: u32) {
 /// From this CPU's tick (interrupt context; Linux
 /// watchdog_timer_fn)
 pub fn tick() {
-    let thresh = u64::from(THRESH.load(Ordering::Relaxed)) * 1_000_000_000;
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        return;
-    };
+    let thresh = u64::from(THRESH.load(Ordering::Relaxed)) * crate::time::uapi::NSEC_PER_SEC as u64;
+    let cpu = crate::cpu::this_id();
     if thresh == 0 || !crate::time::TIMEKEEPER.is_initialized() {
         return;
     }
@@ -74,7 +72,7 @@ pub fn tick() {
         crate::printkln!(
             "BUG: soft lockup - CPU#{} stuck for {}s! [tid {}{}]",
             cpu,
-            stuck / 1_000_000_000,
+            stuck / crate::time::uapi::NSEC_PER_SEC as u64,
             me.tid(),
             if me.has_flag(crate::task::pf::KTHREAD) {
                 ", kernel thread"

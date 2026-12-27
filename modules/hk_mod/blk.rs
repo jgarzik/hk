@@ -4,12 +4,13 @@ use core::ffi::c_void;
 use core::mem::ManuallyDrop;
 
 use crate::abi::{
-    HkBdev, HkBh, hk_bdev_bread_raw, hk_bdev_breadahead, hk_bdev_find_get_block,
+    HkBdev, HkBh, HkMapBh, hk_bdev_bread_raw, hk_bdev_breadahead, hk_bdev_find_get_block,
     hk_bdev_find_get_block_nonatomic, hk_bdev_getblk_raw, hk_bdev_is_ro, hk_bdev_issue_flush,
     hk_bdev_logical_block_size, hk_bdev_size, hk_bdev_sync, hk_bforget, hk_bh_blocknr, hk_bh_get,
-    hk_bh_lock, hk_bh_map, hk_bh_mark_dirty, hk_bh_read, hk_bh_set_size, hk_bh_set_uptodate,
-    hk_bh_size, hk_bh_sync_dirty, hk_bh_unlock, hk_bh_uptodate, hk_bh_wait, hk_bh_write,
-    hk_bh_write_dirty, hk_bh_write_io_error, hk_bh_zero, hk_blk_plug_run, hk_brelse,
+    hk_bh_lock, hk_bh_map, hk_bh_mark_dirty, hk_bh_read, hk_bh_set_uptodate, hk_bh_size,
+    hk_bh_sync_dirty, hk_bh_unlock, hk_bh_uptodate, hk_bh_wait, hk_bh_write, hk_bh_write_dirty,
+    hk_bh_write_io_error, hk_bh_zero, hk_blk_plug_run, hk_brelse, hk_map_bh_set_size,
+    hk_map_bh_size,
 };
 use crate::err::{EIO, ModResult, check};
 
@@ -210,27 +211,27 @@ impl Drop for Bh {
     }
 }
 
-/// Borrowed buffer head passed into `get_block` / `get_block_bmap`.
+/// Borrowed block-mapping buffer passed into `get_block` / `get_block_bmap`.
 #[derive(Clone, Copy)]
-pub struct MapBh(*const HkBh);
+pub struct MapBh(*const HkMapBh);
 
 impl MapBh {
-    /// Wrap a borrowed `*const HkBh` from a `get_block` callback.
+    /// Wrap a borrowed `*const HkMapBh` from a `get_block` callback.
     ///
     /// # Safety
     /// `ptr` must be valid for the duration of the callback.
-    pub unsafe fn from_raw(ptr: *const HkBh) -> Self {
+    pub unsafe fn from_raw(ptr: *const HkMapBh) -> Self {
         Self(ptr)
     }
 
     pub fn size(self) -> usize {
         // SAFETY: `self.0` is valid.
-        unsafe { hk_bh_size(self.0) }
+        unsafe { hk_map_bh_size(self.0) }
     }
 
     pub fn set_size(self, size: usize) {
         // SAFETY: `self.0` is valid.
-        unsafe { hk_bh_set_size(self.0, size) };
+        unsafe { hk_map_bh_set_size(self.0, size) };
     }
 
     pub fn map(self, sb: crate::fs::Sb, block: u64, is_new: bool) -> ModResult<()> {

@@ -15,7 +15,7 @@ use hk_syscall::{
     O_DIRECT, O_RDONLY, Span, sys_close, sys_madvise, sys_mincore, sys_open, sys_pread64,
 };
 
-const PAGE: usize = 4096;
+use crate::helpers::PAGE_USIZE as PAGE;
 /// Bytes read: four pages, each its own bio segment
 const LEN: usize = 4 * PAGE;
 const CANARY: u8 = 0xc3;

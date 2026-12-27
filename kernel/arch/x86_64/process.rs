@@ -9,7 +9,7 @@ use super::percpu::{
 use crate::task::current::current;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
-use core::sync::atomic::{AtomicU8, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 /// arch_prctl(code, addr): architecture-specific thread state
 ///
@@ -32,12 +32,10 @@ pub fn sys_arch_prctl(code: i32, addr: u64) -> KernelResult<i64> {
     match code {
         ARCH_SET_FS => {
             // Set FS base - user TLS pointer
-            if !crate::arch::user_tls_ok(addr) {
+            if !percpu::fs_base_ok(addr) {
                 return Err(KernelError::NotPermitted);
             }
-            current()
-                .tls
-                .store(addr, core::sync::atomic::Ordering::Relaxed);
+            current().thread.set_fsbase(addr);
             write_fs_base(addr);
             Ok(0)
         }
@@ -58,19 +56,17 @@ pub fn sys_arch_prctl(code: i32, addr: u64) -> KernelResult<i64> {
             // The user GS base (the kernel's per-CPU base is swapped in
             // on entry): null selector, then the base, like Linux
             // do_arch_prctl_64
-            if !crate::arch::user_tls_ok(addr) {
+            if !percpu::fs_base_ok(addr) {
                 return Err(KernelError::NotPermitted);
             }
             percpu::load_user_gs_null();
-            crate::arch::write_user_gsbase(addr);
-            current()
-                .gsbase
-                .store(addr, core::sync::atomic::Ordering::Relaxed);
+            percpu::write_user_gsbase(addr);
+            current().thread.set_gsbase(addr);
             Ok(0)
         }
         ARCH_GET_GS => {
             // The live user base (`mov gs` may have changed it)
-            let gs = crate::arch::read_user_gsbase();
+            let gs = percpu::read_user_gsbase();
             out.write(&gs)?;
             Ok(0)
         }
@@ -129,8 +125,9 @@ fn set_iopl_emul(level: u8) {
     current().thread.set_iopl_emul(level);
 }
 
-/// A task's arch thread state (Linux struct thread_struct): x86-64
-/// emulated I/O privilege level (`iopl(2)`, Linux `thread.iopl_emul`).
+/// A task's arch thread state (Linux `struct thread_struct`): x86-64
+/// emulated I/O privilege level (`iopl(2)`, Linux `thread.iopl_emul`) and
+/// user FS/GS bases (`thread.fsbase`, `thread.gsbase`).
 /// The user FP state stays in the registers while the task is in the
 /// kernel and is saved on its own kernel stack across a switch
 /// (`context::context_switch`, `fpu`).
@@ -140,6 +137,12 @@ pub struct ThreadStruct {
     /// Written only by the task itself (`sys_iopl`) or its creator
     /// before it first runs (`dup_thread`).
     iopl_emul: AtomicU8,
+    /// User FS base / TLS register (`ARCH_SET_FS`, `CLONE_SETTLS`,
+    /// `wrfsbase`), saved on switch-out and loaded on switch-in.
+    fsbase: AtomicU64,
+    /// User GS base (`ARCH_SET_GS`, `mov gs`), saved on switch-out and
+    /// loaded on switch-in; inherited across fork, cleared on exec.
+    gsbase: AtomicU64,
 }
 
 impl ThreadStruct {
@@ -147,45 +150,129 @@ impl ThreadStruct {
     pub const fn new() -> Self {
         Self {
             iopl_emul: AtomicU8::new(0),
+            fsbase: AtomicU64::new(0),
+            gsbase: AtomicU64::new(0),
         }
     }
 
     /// Emulated I/O privilege level (0-3)
     #[inline]
-    pub fn iopl_emul(&self) -> u8 {
+    fn iopl_emul(&self) -> u8 {
         self.iopl_emul.load(Ordering::Relaxed)
     }
 
     /// Set emulated I/O privilege level (0-3)
     #[inline]
-    pub fn set_iopl_emul(&self, level: u8) {
+    fn set_iopl_emul(&self, level: u8) {
         self.iopl_emul.store(level, Ordering::Relaxed);
+    }
+
+    /// Saved user FS base (TLS pointer).
+    #[inline]
+    pub fn fsbase(&self) -> u64 {
+        self.fsbase.load(Ordering::Relaxed)
+    }
+
+    /// Update saved user FS base.
+    #[inline]
+    pub fn set_fsbase(&self, base: u64) {
+        self.fsbase.store(base, Ordering::Relaxed);
+    }
+
+    /// Saved user GS base.
+    #[inline]
+    pub fn gsbase(&self) -> u64 {
+        self.gsbase.load(Ordering::Relaxed)
+    }
+
+    /// Update saved user GS base.
+    #[inline]
+    pub fn set_gsbase(&self, base: u64) {
+        self.gsbase.store(base, Ordering::Relaxed);
     }
 }
 
-/// The arch part of a context switch (Linux __switch_to): `context_switch`
-/// does it
+/// The arch part of a context switch (Linux `__switch_to`): save the
+/// outgoing user task's live FS and GS bases (user code may have changed
+/// them without a syscall) and load `next`'s.
 ///
 /// # Safety
-/// As the arm64 one's: interrupts off, `current` the outgoing task, the
-/// switch to `next` follows.
-pub unsafe fn thread_switch(_next: &crate::task::Task) {}
-
-/// A fork child's thread state: inherit `iopl_emul` from the parent; the
-/// FP state goes below its pt_regs (`fpu::save_for_clone_child`).
-///
-/// # Safety
-/// As the arm64 one's: `child` made by the running task, not run.
-pub unsafe fn dup_thread(child: &crate::task::Task) {
-    child.thread.set_iopl_emul(current().thread.iopl_emul());
+/// Interrupts are off, `current` is the outgoing task, and the switch to
+/// `next` (not running) follows on this CPU.
+pub unsafe fn thread_switch(next: &crate::task::Task) {
+    let prev = current();
+    if !prev.has_flag(crate::task::pf::KTHREAD) {
+        prev.thread.set_fsbase(read_fs_base());
+        prev.thread.set_gsbase(percpu::read_user_gsbase());
+    }
+    write_fs_base(next.thread.fsbase());
+    percpu::write_user_gsbase(next.thread.gsbase());
 }
 
-/// A new program image's thread state: `entry::enter_user` loads the
-/// initial FP state
-pub fn flush_thread() {}
+/// A fork/clone child's thread state: inherit `iopl_emul`, user FS base
+/// (or set it from `CLONE_SETTLS`), and user GS base; the FP state goes
+/// below its pt_regs (`fpu::save_for_clone_child`).
+///
+/// # Safety
+/// `child` was made by the running task and has not run.
+pub unsafe fn dup_thread(child: &crate::task::Task, tls: Option<u64>) -> KernelResult<()> {
+    let fsbase = match tls {
+        Some(addr) => {
+            if !percpu::fs_base_ok(addr) {
+                return Err(KernelError::NotPermitted);
+            }
+            addr
+        }
+        None => read_fs_base(),
+    };
+    child.thread.set_fsbase(fsbase);
+    child.thread.set_gsbase(percpu::read_user_gsbase());
+    child.thread.set_iopl_emul(current().thread.iopl_emul());
+    Ok(())
+}
+
+/// A new program image's thread state (Linux `flush_thread` /
+/// `start_thread_common`): clear user FS and GS bases (`load_gs_index(0)`,
+/// `fsbase = gsbase = 0`); `entry::enter_user` loads the initial FP state.
+pub fn flush_thread() {
+    let _irq = crate::sync::local_irq_guard();
+    let me = current();
+    me.thread.set_fsbase(0);
+    me.thread.set_gsbase(0);
+    write_fs_base(0);
+    percpu::load_user_gs_null();
+    percpu::write_user_gsbase(0);
+}
 
 /// Thread flags of the arch work on the way to user mode: none
 pub const EXIT_WORK: u32 = 0;
 
 /// The arch work on the way to user mode: none
 pub fn exit_to_user_mode_work(_work: u32) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_struct_defaults_and_accessors() {
+        let ts = ThreadStruct::new();
+        assert_eq!(ts.iopl_emul(), 0);
+        assert_eq!(ts.fsbase(), 0);
+        assert_eq!(ts.gsbase(), 0);
+
+        ts.set_iopl_emul(3);
+        ts.set_fsbase(0x1234_5678);
+        ts.set_gsbase(0x9abc_def0);
+        assert_eq!(ts.iopl_emul(), 3);
+        assert_eq!(ts.fsbase(), 0x1234_5678);
+        assert_eq!(ts.gsbase(), 0x9abc_def0);
+
+        assert!(percpu::fs_base_ok(0));
+        assert!(percpu::fs_base_ok(
+            crate::arch::x86_64::paging::TASK_SIZE - 1
+        ));
+        assert!(!percpu::fs_base_ok(crate::arch::x86_64::paging::TASK_SIZE));
+        assert!(!percpu::fs_base_ok(u64::MAX));
+    }
+}

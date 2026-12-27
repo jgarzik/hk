@@ -7,13 +7,7 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use hk_mod::{define_module, export_symbol, printkln};
-
-/// Pair passed across the inter-module symbol boundary (layout hashed by DWARF CRC).
-#[repr(C)]
-pub struct ModTestPair {
-    pub lhs: u64,
-    pub rhs: u64,
-}
+use hk_modtest_abi::ModTestPair;
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
 
@@ -39,6 +33,8 @@ pub extern "C" fn hk_modtest_calls() -> u64 {
     CALLS.load(Ordering::Relaxed)
 }
 export_symbol!(hk_modtest_calls);
+
+hk_modtest_abi::modtest_syms!(@verify_exports(crate));
 
 struct ModTestDep;
 

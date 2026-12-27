@@ -19,17 +19,22 @@ pub enum OptKind {
     U32,
     /// Octal permission mode (`key=<octal>`, masked to `0o7777`).
     OctalMode,
+    /// Non-empty string value (`key=<str>`, Linux `fsparam_string`; rejects
+    /// bare `key` and empty `key=`).
+    Str,
 }
 
 /// Parsed value delivered to the [`fs_parse`] callback (Linux `struct fs_parse_result`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OptVal {
+pub enum OptVal<'a> {
     /// Valueless flag.
     Flag,
     /// Parsed `u32` decimal integer.
     U32(u32),
     /// Parsed octal mode masked to `0o7777`.
     OctalMode(u16),
+    /// Borrowed non-empty string value.
+    Str(&'a str),
 }
 
 /// Single entry in a filesystem's mount-option table (Linux `struct fs_parameter_spec`).
@@ -65,6 +70,14 @@ impl OptSpec {
             kind: OptKind::OctalMode,
         }
     }
+
+    /// String option (`key=<str>`, Linux `fsparam_string`).
+    pub const fn string(name: &'static str) -> Self {
+        Self {
+            name,
+            kind: OptKind::Str,
+        }
+    }
 }
 
 /// Policy for tokens not listed in `specs` (and not generic superblock flag
@@ -85,14 +98,14 @@ pub enum UnknownOptPolicy {
 /// according to its [`OptKind`], and invokes `on_opt(name, val)`. Returns
 /// `Err(KernelError::InvalidArgument)` on malformed values, missing/unexpected
 /// `=`, or unknown options under [`UnknownOptPolicy::Reject`].
-pub fn fs_parse<F>(
-    opts: &str,
+pub fn fs_parse<'a, F>(
+    opts: &'a str,
     specs: &[OptSpec],
     unknown: UnknownOptPolicy,
     mut on_opt: F,
 ) -> Result<(), KernelError>
 where
-    F: FnMut(&str, OptVal) -> Result<(), KernelError>,
+    F: FnMut(&'a str, OptVal<'a>) -> Result<(), KernelError>,
 {
     let opts = opts.split('\0').next().unwrap_or("");
     for token in opts.split(',').filter(|t| !t.is_empty()) {
@@ -122,7 +135,9 @@ where
                 let n = kstrtouint(v.as_bytes(), 8).map_err(|_| KernelError::InvalidArgument)?;
                 OptVal::OctalMode((n & 0o7777) as u16)
             }
-            (OptKind::U32 | OptKind::OctalMode, None) => {
+            (OptKind::Str, Some(v)) if !v.is_empty() => OptVal::Str(v),
+            (OptKind::Str, Some(_)) => return Err(KernelError::InvalidArgument),
+            (OptKind::U32 | OptKind::OctalMode | OptKind::Str, None) => {
                 return Err(KernelError::InvalidArgument);
             }
         };
@@ -133,14 +148,14 @@ where
 
 /// Convenience wrapper around [`fs_parse`] for raw NUL-terminated mount data
 /// bytes (`SuperOps::remount`, `FsContext::data`).
-pub fn fs_parse_bytes<F>(
-    data: &[u8],
+pub fn fs_parse_bytes<'a, F>(
+    data: &'a [u8],
     specs: &[OptSpec],
     unknown: UnknownOptPolicy,
     on_opt: F,
 ) -> Result<(), KernelError>
 where
-    F: FnMut(&str, OptVal) -> Result<(), KernelError>,
+    F: FnMut(&'a str, OptVal<'a>) -> Result<(), KernelError>,
 {
     let raw = data.split(|&c| c == 0).next().unwrap_or(b"");
     let s = core::str::from_utf8(raw).map_err(|_| KernelError::InvalidArgument)?;
@@ -242,20 +257,53 @@ mod tests {
     #[test]
     fn numbers_as_kstrtouint() {
         const SPECS: &[OptSpec] = &[OptSpec::u32("uid"), OptSpec::octal_mode("mode")];
-        let one = |opts: &str| {
+        fn one(opts: &str) -> Result<Option<OptVal<'_>>, KernelError> {
             let mut got = None;
             fs_parse(opts, SPECS, UnknownOptPolicy::Reject, |_, v| {
                 got = Some(v);
                 Ok(())
             })
             .map(|()| got)
-        };
+        }
         assert_eq!(one("uid=0x10"), Ok(Some(OptVal::U32(16))));
         assert_eq!(one("uid=010"), Ok(Some(OptVal::U32(8))));
         assert_eq!(one("uid=+7"), Ok(Some(OptVal::U32(7))));
         assert_eq!(one("mode=0755"), Ok(Some(OptVal::OctalMode(0o755))));
         for bad in ["uid=08", "uid=-1", "uid=4294967296", "uid=1 ", "mode=0x1ed"] {
             assert_eq!(one(bad), Err(KernelError::InvalidArgument), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn string_opt_rejects_empty_and_bare_key() {
+        const SPECS: &[OptSpec] = &[OptSpec::string("subset"), OptSpec::string("hidepid")];
+        assert_eq!(SPECS[0].kind, OptKind::Str);
+
+        let mut subset = None;
+        let mut hidepid = None;
+        fs_parse(
+            "subset=pid,hidepid=invisible",
+            SPECS,
+            UnknownOptPolicy::Reject,
+            |k, v| {
+                match (k, v) {
+                    ("subset", OptVal::Str(s)) => subset = Some(s),
+                    ("hidepid", OptVal::Str(s)) => hidepid = Some(s),
+                    _ => return Err(KernelError::InvalidArgument),
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(subset, Some("pid"));
+        assert_eq!(hidepid, Some("invisible"));
+
+        for bad in ["subset=", "subset", "hidepid=", "hidepid"] {
+            assert_eq!(
+                fs_parse(bad, SPECS, UnknownOptPolicy::Reject, |_, _| Ok(())),
+                Err(KernelError::InvalidArgument),
+                "expected EINVAL for {bad:?}"
+            );
         }
     }
 }

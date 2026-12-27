@@ -15,12 +15,13 @@ use core::sync::atomic::{
 };
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet::fib;
 use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet::nexthop_nl;
 use crate::net::inet::route::NhExceptions;
 use crate::net::netlink::{NlInfo, rtnetlink};
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTNH_F_ONLINK, RouteType};
 use crate::net::uapi::{RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
 use crate::sync::SpinRwLock;
@@ -481,7 +482,7 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
 
 /// `dev`'s MTU changed from `orig`: so do the path MTUs learned on the
 /// nexthop objects through it (Linux nexthop_sync_mtu)
-pub fn nexthop_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
+fn nexthop_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
     let g = crate::sync::rcu::read_lock();
     for n in net.nexthops.iter(&g) {
         if let NhKind::Single(e) = n.kind().as_ref()
@@ -546,7 +547,7 @@ pub fn nexthop_add(
         // Drop the previous Arc<NhKind> outside the leaf spinlock.
         let old = core::mem::replace(&mut *existing.inner.write(), new_kind);
         drop(old);
-        rtnetlink::notify_nexthop(net, &existing, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
+        nexthop_nl::notify_nexthop(net, &existing, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
         return Ok(existing);
     }
 
@@ -567,7 +568,7 @@ pub fn nexthop_add(
         .entries
         .insert_before(Arc::clone(&nh), |x| x.id > id);
     net.nexthops.base_seq_inc();
-    rtnetlink::notify_nexthop(net, &nh, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
+    nexthop_nl::notify_nexthop(net, &nh, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
     Ok(nh)
 }
 
@@ -645,7 +646,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
             // Drop the previous Arc<NhKind> outside the leaf spinlock.
             let old = core::mem::replace(&mut *grp_nh.inner.write(), updated);
             drop(old);
-            rtnetlink::notify_nexthop(net, &grp_nh, rtnetlink::RTM_NEWNEXTHOP, NlInfo::default());
+            nexthop_nl::notify_nexthop(net, &grp_nh, rtnetlink::RTM_NEWNEXTHOP, NlInfo::default());
         }
     }
 
@@ -655,7 +656,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
     // 4. Unlink `nh` from the table, notify `RTM_DELNEXTHOP`, defer RCU free.
     if let Some(unlinked) = net.nexthops.entries.remove_first(|x| x.id == id) {
         net.nexthops.base_seq_inc();
-        rtnetlink::notify_nexthop(net, unlinked.item(), rtnetlink::RTM_DELNEXTHOP, nl);
+        nexthop_nl::notify_nexthop(net, unlinked.item(), rtnetlink::RTM_DELNEXTHOP, nl);
         unlinked.defer();
     }
 }
@@ -695,5 +696,34 @@ pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
     }
     for nh in doomed {
         remove_nexthop(rtnl, net, &nh, NlInfo::default());
+    }
+}
+
+/// Netdev lifecycle subscriber for nexthop objects (Linux `nh_netdev_event`).
+pub fn nh_netdev_event(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    use crate::net::core::device::flags;
+    match event {
+        NetdevEvent::ChangeMtu { old_mtu } => nexthop_sync_mtu(rtnl, net, dev, old_mtu),
+        NetdevEvent::ChangeCarrier => {
+            if dev.get_flags() & (flags::IFF_RUNNING | flags::IFF_LOWER_UP) == 0 {
+                nexthop_flush_dev(rtnl, net, dev, false);
+            }
+        }
+        // Down and Unregister flush nexthops in `inetdev_event` together with
+        // IPv4 route teardown.
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeFeatures => {}
     }
 }

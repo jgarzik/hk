@@ -25,6 +25,7 @@ use alloc::sync::{Arc, Weak};
 use super::kiocb::{Base, Kiocb, Op};
 use crate::io::poll::{
     POLLERR, POLLHUP, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollWakeAction,
+    WakeCoalescer,
 };
 use crate::sync::IrqSpinlock;
 use crate::sync::Mutex;
@@ -80,23 +81,12 @@ impl PollQueue for AioPollSink<'_> {
     }
 }
 
-/// The work's state (Linux poll_iocb's flags, under the queue lock)
-#[derive(Default)]
-struct PollSt {
-    /// The work is queued or running (Linux work_scheduled)
-    scheduled: bool,
-    /// A wakeup came while it was (Linux work_need_resched)
-    resched: bool,
-    /// io_cancel or the context's end (Linux cancelled)
-    cancelled: bool,
-}
-
 /// A poll request's part (Linux struct poll_iocb)
 pub struct PollIocb {
     /// The events waited for, POLLERR and POLLHUP included
     events: u32,
     reg: Mutex<Option<PollReg>>,
-    st: IrqSpinlock<PollSt>,
+    st: IrqSpinlock<WakeCoalescer>,
     /// The request while it waits (its completion's reference)
     me: crate::sync::Spinlock<Option<Arc<Kiocb>>>,
     /// The request the work is for, set once it exists (`bind`)
@@ -119,7 +109,7 @@ impl PollIocb {
         Ok(Self {
             events,
             reg: Mutex::new(None),
-            st: IrqSpinlock::new(PollSt::default()),
+            st: IrqSpinlock::new(WakeCoalescer::default()),
             me: crate::sync::Spinlock::new(None),
             owner,
             work,
@@ -134,22 +124,22 @@ impl PollIocb {
 
     /// Queue the work, or have it run once more (any context)
     fn schedule(&self) {
-        {
-            let mut st = self.st.lock();
-            if st.scheduled {
-                st.resched = true;
-                return;
-            }
-            st.scheduled = true;
+        if self.st.lock().schedule() {
+            SYSTEM_WQ.queue_work(self.work.clone());
         }
-        SYSTEM_WQ.queue_work(self.work.clone());
     }
 
     /// Cancel the waiting request `k` (Linux aio_poll_cancel; it is off
     /// the cancellable list)
     pub fn cancel(&self, _k: &Arc<Kiocb>) {
-        self.st.lock().cancelled = true;
-        self.schedule();
+        let should_queue = {
+            let mut st = self.st.lock();
+            st.mark_cancelled();
+            st.schedule()
+        };
+        if should_queue {
+            SYSTEM_WQ.queue_work(self.work.clone());
+        }
     }
 }
 
@@ -166,7 +156,7 @@ fn poll_of(k: &Kiocb) -> &PollIocb {
 /// complete with the ready events
 fn complete_work(k: &Arc<Kiocb>) {
     let p = poll_of(k);
-    let cancelled = p.st.lock().cancelled;
+    let cancelled = p.st.lock().is_cancelled();
     let mask = if cancelled {
         0
     } else {
@@ -182,14 +172,12 @@ fn complete_work(k: &Arc<Kiocb>) {
         // `p.reg` completes it, with its own mask
         if mask == 0 && reg.is_some() {
             let mut st = p.st.lock();
-            if !st.cancelled {
-                if st.resched {
-                    st.resched = false;
-                    drop(st);
-                    drop(active);
+            if !st.is_cancelled() {
+                let requeue = st.finish_or_resched();
+                drop(st);
+                drop(active);
+                if requeue {
                     SYSTEM_WQ.queue_work(p.work.clone());
-                } else {
-                    st.scheduled = false;
                 }
                 return;
             }
@@ -266,7 +254,7 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
     {
         let mut active = ctx.active_lock();
         let mut cancel = false;
-        if queued && p.st.lock().scheduled {
+        if queued && p.st.lock().is_scheduled() {
             // A wakeup already queued the work: it completes the request
             // (Linux: a failed registration then cancels it)
             cancel = err.is_some();
@@ -281,7 +269,7 @@ pub fn aio_poll(b: Base, buf: u64, offset: i64, nbytes: u64, rw_flags: i32) -> K
             dropped_reg = reg_guard.take();
         } else if cancel {
             // The queued work completes it, cancelled
-            p.st.lock().cancelled = true;
+            p.st.lock().mark_cancelled();
         } else if queued {
             // Waiting, its work maybe already queued by a wakeup that
             // found nothing yet: cancellable until it completes (Linux

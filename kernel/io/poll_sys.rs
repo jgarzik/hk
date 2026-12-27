@@ -4,65 +4,32 @@ use alloc::vec::Vec;
 
 use crate::fs::KernelError;
 use crate::io::poll::PollFd;
-use crate::signal::SigSet;
 use crate::signal::restart::{RestartBlock, set_restart};
 use crate::time::uapi::{LinuxTimespec, LinuxTimeval};
 use crate::uaccess::UserPtr;
 use crate::util::bitmap;
 use crate::util::error::KernelResult;
 
-use crate::fs::syscall::current_fd_table;
-
-// Signal Mask Helpers for ppoll/pselect6
-
-/// Install ppoll/pselect6's temporary mask (TIF_RESTORE_SIGMASK);
-/// returns the old one
-fn set_poll_sigmask(new_mask: SigSet) -> Option<SigSet> {
-    crate::signal::set_temp_sigmask(new_mask)
-}
-
-/// Put the old mask back after ppoll/pselect6, unless a signal
-/// interrupted it (Linux poll_select_finish ->
-/// restore_saved_sigmask_unless)
-fn restore_poll_sigmask(result: &KernelResult<usize>) {
-    crate::signal::restore_saved_sigmask_unless(*result == Err(KernelError::RestartNoHand));
-}
+use crate::task::fdtable::current_fd_table;
 
 // Poll sleep helpers
 
 use crate::time::{Deadline, deadline_ms as poll_deadline};
 
-/// Write the remaining time back to a user `LinuxTimespec` (Linux
+/// Write the remaining time back to a user timespec or timeval (Linux
 /// `poll_select_finish`): skipped for a zero timeout; a fault turns a restart
 /// into `-EINTR` (the restart could not see the time left).
-fn poll_finish_ts(
+fn poll_finish<T: crate::util::pod::IntoBytes>(
     deadline: Deadline,
-    uptr: UserPtr<LinuxTimespec>,
+    uptr: UserPtr<T>,
+    from_ns: fn(u64) -> T,
     ret: KernelResult<usize>,
 ) -> KernelResult<usize> {
     let Some(end) = deadline.filter(|&d| d != 0 && !uptr.is_null()) else {
         return ret;
     };
     let left = end.saturating_sub(crate::time::monotonic_ns());
-    if uptr.write(&LinuxTimespec::from_ns(left)).is_err() && ret == Err(KernelError::RestartNoHand)
-    {
-        return Err(KernelError::Interrupted);
-    }
-    ret
-}
-
-/// Write the remaining time back to a user `LinuxTimeval` (Linux
-/// `poll_select_finish`).
-fn poll_finish_tv(
-    deadline: Deadline,
-    uptr: UserPtr<LinuxTimeval>,
-    ret: KernelResult<usize>,
-) -> KernelResult<usize> {
-    let Some(end) = deadline.filter(|&d| d != 0 && !uptr.is_null()) else {
-        return ret;
-    };
-    let left = end.saturating_sub(crate::time::monotonic_ns());
-    if uptr.write(&LinuxTimeval::from_ns(left)).is_err() && ret == Err(KernelError::RestartNoHand) {
+    if uptr.write(&from_ns(left)).is_err() && ret == Err(KernelError::RestartNoHand) {
         return Err(KernelError::Interrupted);
     }
     ret
@@ -75,7 +42,7 @@ fn poll_finish_tv(
 /// `Ok(0)` at the deadline (Linux do_poll's order).
 fn poll_sleep(deadline: Deadline, error: Option<KernelError>) -> Option<KernelResult<usize>> {
     use crate::task::sched::{SleepState, set_current_state};
-    let stop = if crate::sync::waitqueue::signal_pending() {
+    let stop = if crate::signal::signal_pending() {
         Some(KernelError::RestartNoHand)
     } else {
         error
@@ -278,16 +245,7 @@ pub fn sys_ppoll(
         .map(|ts| ts.to_poll_deadline())
         .transpose()?;
 
-    // Handle signal mask atomically
-    let saved_mask = if !sigmask_ptr.is_null() {
-        // Validate sigsetsize - must be 8 bytes (64-bit sigset_t)
-        if sigsetsize != 8 {
-            return Err(KernelError::InvalidArgument);
-        }
-        set_poll_sigmask(SigSet::from_bits(sigmask_ptr.read()?))
-    } else {
-        None
-    };
+    crate::signal::set_user_sigmask(sigmask_ptr.addr(), sigsetsize)?;
 
     let result = do_poll_internal(fds, nfds, deadline);
 
@@ -296,10 +254,8 @@ pub fn sys_ppoll(
     // restores saved_sigmask (Linux: restore_saved_sigmask_unless()).
     // Decided before the time left is written back, which may turn the
     // restart into -EINTR (Linux poll_select_finish, in that order).
-    if saved_mask.is_some() {
-        restore_poll_sigmask(&result);
-    }
-    poll_finish_ts(deadline, tmo_p, result)
+    crate::signal::restore_saved_sigmask_unless(result == Err(KernelError::RestartNoHand));
+    poll_finish(deadline, tmo_p, LinuxTimespec::from_ns, result)
 }
 
 // Select Syscalls
@@ -325,7 +281,7 @@ pub fn sys_select(
 
     // select() doesn't change signal mask, so don't return EINTR for most signals
     let r = do_select_internal(nfds, readfds, writefds, exceptfds, deadline);
-    poll_finish_tv(deadline, timeout, r)
+    poll_finish(deadline, timeout, LinuxTimeval::from_ns, r)
 }
 
 /// pselect6 - synchronous I/O multiplexing with timespec and signal mask
@@ -348,21 +304,11 @@ pub fn sys_pselect6(
     // Handle signal mask atomically
     // The sigmask parameter in pselect6 is a pointer to a struct:
     // struct { const sigset_t *ss; size_t ss_len; }
-    let saved_mask = if !sigmask.is_null() {
+    if !sigmask.is_null() {
         // The pointer to the sigset_t and its size, read whole
         let [ss_ptr, ss_len] = sigmask.read()?;
-        let ss = UserPtr::<u64>::new(ss_ptr);
-        if !ss.is_null() {
-            if ss_len != 8 {
-                return Err(KernelError::InvalidArgument);
-            }
-            set_poll_sigmask(SigSet::from_bits(ss.read()?))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+        crate::signal::set_user_sigmask(ss_ptr, ss_len)?;
+    }
 
     let result = do_select_internal(nfds, readfds, writefds, exceptfds, deadline);
 
@@ -371,10 +317,8 @@ pub fn sys_pselect6(
     // restores saved_sigmask (Linux: restore_saved_sigmask_unless()).
     // Decided before the time left is written back, which may turn the
     // restart into -EINTR (Linux poll_select_finish, in that order).
-    if saved_mask.is_some() {
-        restore_poll_sigmask(&result);
-    }
-    poll_finish_ts(deadline, timeout, result)
+    crate::signal::restore_saved_sigmask_unless(result == Err(KernelError::RestartNoHand));
+    poll_finish(deadline, timeout, LinuxTimespec::from_ns, result)
 }
 
 /// Internal select implementation (see [`Deadline`])

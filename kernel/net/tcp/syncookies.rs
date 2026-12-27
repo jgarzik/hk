@@ -44,9 +44,9 @@ const HZ: u64 = 1000;
 const INITIAL_JIFFIES: u32 = (-300 * HZ as i32) as u32;
 
 /// The MSS values a cookie encodes, sorted (Linux IPv4 msstab)
-pub const MSSTAB: [u16; 4] = [536, 1300, 1440, 1460];
+const MSSTAB: [u16; 4] = [536, 1300, 1440, 1460];
 /// The MSS values an IPv6 cookie encodes, sorted (Linux IPv6 msstab)
-pub const MSSTAB6: [u16; 4] = [1220, 1420, 1440, 8940];
+const MSSTAB6: [u16; 4] = [1220, 1420, 1440, 8940];
 
 fn msstab_for(t: &Tuple) -> &'static [u16; 4] {
     match t.canonical().family() {
@@ -110,7 +110,7 @@ fn cookie_hash(t: &Tuple, count: u32, c: usize) -> u32 {
 }
 
 /// Linux tcp_cookie_time: the counter, one per period
-pub fn cookie_time(now: u64) -> u32 {
+fn cookie_time(now: u64) -> u32 {
     ((now + u64::from(INITIAL_JIFFIES)) / SYNCOOKIE_PERIOD) as u32
 }
 

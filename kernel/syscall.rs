@@ -18,7 +18,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult, SysRet};
 
 /// Convert a raw 64-bit syscall argument register into a typed handler parameter.
-pub trait FromReg {
+trait FromReg {
     fn from_reg(raw: u64) -> Self;
 }
 
@@ -93,7 +93,7 @@ impl<T> FromReg for UserPtr<T> {
 }
 
 /// Convert a syscall handler's return value into the raw 64-bit return register.
-pub trait IntoSysRet {
+trait IntoSysRet {
     fn into_sys_ret(self) -> u64;
 }
 
@@ -129,7 +129,7 @@ where
 }
 
 /// Invoke a typed syscall handler function from raw register arguments `[u64; 6]`.
-pub trait SyscallHandler<Args> {
+trait SyscallHandler<Args> {
     fn invoke(self, a: [u64; 6]) -> u64;
 }
 
@@ -383,8 +383,8 @@ define_syscalls! {
     ClockGettime         => (228, 113, crate::time::time_syscall::sys_clock_gettime),
     ClockNanosleep       => (230, 115, crate::time::time_syscall::sys_clock_nanosleep),
     ClockSettime         => (227, 112, crate::time::time_syscall::sys_clock_settime),
-    Clone                => ( 56, 220, crate::task::proc::sys_clone),
-    Clone3               => (435, 435, crate::task::proc::sys_clone3),
+    Clone                => ( 56, 220, crate::task::fork::sys_clone),
+    Clone3               => (435, 435, crate::task::fork::sys_clone3),
     Close                => (  3,  57, crate::fs::syscall::sys_close),
     CloseRange           => (436, 436, crate::fs::syscall::sys_close_range),
     Connect              => ( 42, 203, crate::net::syscall::sys_connect),
@@ -404,8 +404,8 @@ define_syscalls! {
     Eventfd2             => (290,  19, crate::io::eventfd::sys_eventfd2),
     Execve               => ( 59, 221, crate::task::exec::sys_execve),
     Execveat             => (322, 281, crate::task::exec::sys_execveat),
-    Exit                 => ( 60,  93, crate::task::proc::sys_exit),
-    ExitGroup            => (231,  94, crate::task::proc::sys_exit_group),
+    Exit                 => ( 60,  93, crate::task::exit::sys_exit),
+    ExitGroup            => (231,  94, crate::task::exit::sys_exit_group),
     Faccessat            => (269,  48, crate::fs::syscall::sys_faccessat),
     Faccessat2           => (439, 439, crate::fs::syscall::sys_faccessat2),
     Fadvise64            => (221, 223, crate::fs::syscall::sys_fadvise64),
@@ -424,7 +424,7 @@ define_syscalls! {
     FinitModule          => (313, 273, crate::module::syscall::sys_finit_module),
     Flistxattr           => (196,  13, crate::fs::syscall::sys_flistxattr),
     Flock                => ( 73,  32, crate::fs::flock::sys_flock),
-    Fork                 => ( 57,   -, crate::task::proc::sys_fork),
+    Fork                 => ( 57,   -, crate::task::fork::sys_fork),
     Fremovexattr         => (199,  16, crate::fs::syscall::sys_fremovexattr),
     Fsconfig             => (431, 431, crate::fs::mount::mount_api::sys_fsconfig),
     Fsetxattr            => (190,   7, crate::fs::syscall::sys_fsetxattr),
@@ -511,29 +511,29 @@ define_syscalls! {
     Mkdirat              => (258,  34, crate::fs::syscall::sys_mkdirat),
     Mknod                => (133,   -, crate::fs::syscall::sys_mknod),
     Mknodat              => (259,  33, crate::fs::syscall::sys_mknodat),
-    Mlock                => (149, 228, crate::mm::vma::syscall::sys_mlock),
-    Mlock2               => (325, 284, crate::mm::vma::syscall::sys_mlock2),
-    Mlockall             => (151, 230, crate::mm::vma::syscall::sys_mlockall),
+    Mlock                => (149, 228, crate::mm::vma::mlock::sys_mlock),
+    Mlock2               => (325, 284, crate::mm::vma::mlock::sys_mlock2),
+    Mlockall             => (151, 230, crate::mm::vma::mlock::sys_mlockall),
     Mmap                 => (  9, 222, crate::mm::vma::syscall::sys_mmap),
     Mount                => (165,  40, crate::fs::syscall::sys_mount),
     MountSetattr         => (442, 442, crate::fs::mount::mount_api::sys_mount_setattr),
     MoveMount            => (429, 429, crate::fs::mount::mount_api::sys_move_mount),
     MovePages            => (279, 239, crate::mm::vma::mempolicy::sys_move_pages),
-    Mprotect             => ( 10, 226, crate::mm::vma::syscall::sys_mprotect),
+    Mprotect             => ( 10, 226, crate::mm::vma::mprotect::sys_mprotect),
     MqGetsetattr         => (245, 185, crate::ipc::sys_mq_getsetattr),
     MqNotify             => (244, 184, crate::ipc::sys_mq_notify),
     MqOpen               => (240, 180, crate::ipc::sys_mq_open),
     MqTimedreceive       => (243, 183, crate::ipc::sys_mq_timedreceive),
     MqTimedsend          => (242, 182, crate::ipc::sys_mq_timedsend),
     MqUnlink             => (241, 181, crate::ipc::sys_mq_unlink),
-    Mremap               => ( 25, 216, crate::mm::vma::syscall::sys_mremap),
+    Mremap               => ( 25, 216, crate::mm::vma::mremap::sys_mremap),
     Msgctl               => ( 71, 187, crate::ipc::sys_msgctl),
     Msgget               => ( 68, 186, crate::ipc::sys_msgget),
     Msgrcv               => ( 70, 188, crate::ipc::sys_msgrcv),
     Msgsnd               => ( 69, 189, crate::ipc::sys_msgsnd),
     Msync                => ( 26, 227, crate::mm::vma::syscall::sys_msync),
-    Munlock              => (150, 229, crate::mm::vma::syscall::sys_munlock),
-    Munlockall           => (152, 231, crate::mm::vma::syscall::sys_munlockall),
+    Munlock              => (150, 229, crate::mm::vma::mlock::sys_munlock),
+    Munlockall           => (152, 231, crate::mm::vma::mlock::sys_munlockall),
     Munmap               => ( 11, 215, crate::mm::vma::syscall::sys_munmap),
     NameToHandleAt       => (303, 264, crate::fs::fhandle::sys_name_to_handle_at),
     Nanosleep            => ( 35, 101, crate::time::time_syscall::sys_nanosleep),
@@ -599,7 +599,7 @@ define_syscalls! {
     SchedSetaffinity     => (203, 122, crate::task::sched::schedsys::sys_sched_setaffinity),
     SchedSetparam        => (142, 118, crate::task::sched::schedsys::sys_sched_setparam),
     SchedSetscheduler    => (144, 119, crate::task::sched::schedsys::sys_sched_setscheduler),
-    SchedYield           => ( 24, 124, crate::task::proc::sys_sched_yield),
+    SchedYield           => ( 24, 124, crate::task::sched::schedsys::sys_sched_yield),
     Seccomp              => (317, 277, crate::seccomp::sys_seccomp),
     Select               => ( 23,   -, crate::io::poll_sys::sys_select),
     Semctl               => ( 66, 191, crate::ipc::sys_semctl),
@@ -612,7 +612,7 @@ define_syscalls! {
     Sendto               => ( 44, 206, crate::net::syscall::sys_sendto),
     SetMempolicy         => (238, 237, crate::mm::vma::mempolicy::sys_set_mempolicy),
     SetRobustList        => (273,  99, crate::task::futex::sys_set_robust_list),
-    SetTidAddress        => (218,  96, crate::task::proc::sys_set_tid_address),
+    SetTidAddress        => (218,  96, crate::task::fork::sys_set_tid_address),
     Setdomainname        => (171, 162, crate::ns::uts::sys_setdomainname),
     Setfsgid             => (123, 152, crate::task::id::sys_setfsgid),
     Setfsuid             => (122, 151, crate::task::id::sys_setfsuid),
@@ -656,7 +656,7 @@ define_syscalls! {
     SyncFileRange        => (277,  84, crate::fs::syscall::sys_sync_file_range),
     Syncfs               => (306, 267, crate::fs::syscall::sys_syncfs),
     Sysinfo              => ( 99, 179, crate::task::rusage::sys_sysinfo),
-    Syslog               => (103, 116, crate::kmsg::sys_syslog),
+    Syslog               => (103, 116, crate::printk::kmsg::sys_syslog),
     Tee                  => (276,  77, crate::fs::splice::sys_tee),
     Tgkill               => (234, 131, crate::signal::syscall::sys_tgkill),
     Time                 => (201,   -, crate::time::time_syscall::sys_time),
@@ -680,11 +680,11 @@ define_syscalls! {
     Utime                => (132,   -, crate::fs::syscall::sys_utime),
     Utimensat            => (280,  88, crate::fs::syscall::sys_utimensat),
     Utimes               => (235,   -, crate::fs::syscall::sys_utimes),
-    Vfork                => ( 58,   -, crate::task::proc::sys_vfork),
+    Vfork                => ( 58,   -, crate::task::fork::sys_vfork),
     Vhangup              => (153,  58, crate::tty::sys_vhangup),
     Vmsplice             => (278,  75, crate::fs::splice::sys_vmsplice),
-    Wait4                => ( 61, 260, crate::task::proc::sys_wait4),
-    Waitid               => (247,  95, crate::task::proc::sys_waitid),
+    Wait4                => ( 61, 260, crate::task::exit::sys_wait4),
+    Waitid               => (247,  95, crate::task::exit::sys_waitid),
     Write                => (  1,  64, crate::fs::syscall::sys_write),
     Writev               => ( 20,  66, crate::fs::syscall::sys_writev),
 }

@@ -168,7 +168,7 @@ fn show_pte(addr: u64) {
     printkln!("[{addr:016x}] {name} table {table:#x} (TTBR {ttbr:#x})");
     for (level, shift) in [39, 30, 21, 12].into_iter().enumerate() {
         // A damaged entry must not lead the walk out of RAM
-        if !crate::mm::alloc::page::pfn_valid(crate::mm::PhysAddr::new(table).pfn()) {
+        if !crate::mm::alloc::sparse::pfn_valid(crate::mm::PhysAddr::new(table).pfn()) {
             printkln!("  L{level}: table {table:#x} is not RAM");
             return;
         }
@@ -210,22 +210,13 @@ extern "C" fn handle_el1_irq(_frame: *mut Aarch64TrapFrame) {
 
 /// An interrupt, from EL0 (`user`) or EL1
 fn irq_body(user: bool) {
-    // Where it came from, for the tick (Linux set_irq_regs; arm64
-    // el0_interrupt vs el1_interrupt)
-    let old = super::percpu::irq_regs_enter(user);
-    // In an interrupt handler from here to the end (in_atomic(), the
-    // signal-context check)
-    let depth = super::percpu::try_current_cpu().map(|p| &p.common.interrupt_depth);
-    if let Some(d) = depth {
-        super::percpu::this_cpu_add(d, 1);
-    }
+    // Single irq_enter/irq_exit for every hardware interrupt and SGI
+    // (Linux irq_enter_rcu / set_irq_regs)
+    let old = crate::irq::irq_enter(user);
     // On this CPU's IRQ stack, from either level (Linux
     // do_interrupt_handler)
     crate::irq_stack::run(irq_dispatch);
-    if let Some(d) = depth {
-        super::percpu::this_cpu_add(d, u32::MAX);
-    }
-    super::percpu::irq_regs_exit(old);
+    crate::irq::irq_exit(old);
 }
 
 /// Acknowledge, handle and end one interrupt

@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering::Relaxed;
 
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, flags as dev_flags};
+use crate::net::core::device::{NetDevice, flags as dev_flags};
 use crate::net::inet6::devconf;
 use crate::net::inet6::ifaddr::{ipv6_chk_addr, ipv6_dev_get_saddr};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
@@ -30,7 +30,7 @@ pub struct Flowi6 {
     pub uid: u32,
 }
 
-impl crate::net::sock::OutKey {
+impl crate::net::core::sock::OutKey {
     /// Build an IPv6 routing lookup key from this family-neutral socket key.
     pub fn flow6(&self, daddr: Ipv6Addr, saddr: Ipv6Addr, oif: u32) -> Flowi6 {
         Flowi6 {
@@ -277,14 +277,16 @@ pub fn ip6_route_input(
     daddr: Ipv6Addr,
     tclass: u8,
     flowlabel: u32,
+    looped: bool,
 ) -> Input6 {
     if daddr.is_multicast() {
         let scope = daddr.octets()[1] & 0x0f;
-        if scope == 0 || (scope == 1 && !in_dev.is_loopback()) {
+        let local_ok = in_dev.is_loopback() || looped;
+        if scope == 0 || (scope == 1 && !local_ok) {
             return Input6::Drop;
         }
         if daddr == Ipv6Addr::ALL_NODES_LINK_LOCAL
-            || (daddr == Ipv6Addr::ALL_NODES_IF_LOCAL && in_dev.is_loopback())
+            || (daddr == Ipv6Addr::ALL_NODES_IF_LOCAL && local_ok)
             || in_dev.in6_dev().mc_check(daddr)
         {
             return Input6::Local;

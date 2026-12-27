@@ -24,18 +24,21 @@
 //!
 //! Ownership: the pages of a range are mapped and unmapped only through
 //! its [`VmArea`] (Linux vm_struct), which only the range's allocator
-//! (this file's `AREA`, `mm::alloc::vmstack`'s slots) makes.
+//! (this file's `VMAP`, `mm::alloc::vmstack`'s `VMAP`) makes.
 //!
-//! Locking: `AREA` is a spin leaf, thread context (bitmap updates only:
-//! no mapping, flush or allocation under it); `FLUSH` (sleeping) keeps
-//! one purge at a time; mapping takes `ioremap::KTABLES` and the frame
-//! allocator outside both.
+//! Locking: `LazyVmap` pairs a spin-leaf bitmap lock (`map`, thread
+//! context; bitmap updates only: no mapping, flush or allocation under it)
+//! with a sleeping purge mutex (`flush`, keeping one purge at a time).
+//! Each `LazyVmap` instance (`vmalloc`, `vmstack`, `module::mem`) gets its
+//! own named lockdep classes; mapping takes `ioremap::KTABLES` and the
+//! frame allocator outside both.
 
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::arch::paging::{VMALLOC_AREA, VMALLOC_AREA_SIZE};
 use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
+use crate::sync::lockdep::Class;
 use crate::util::bitmap;
 
 /// Pages in the area
@@ -43,9 +46,6 @@ const PAGES: usize = (VMALLOC_AREA_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;
 /// Freed pages that may wait for a purge (Linux lazy_max_pages: 32 MiB)
 const LAZY_MAX_PAGES: usize = (32 << 20) / PAGE_SIZE as usize;
-
-/// End of the area
-const AREA_END: u64 = VMALLOC_AREA + VMALLOC_AREA_SIZE;
 
 /// Page bookkeeping over `W`-word bitmaps: `used` pages belong to an
 /// allocation (or its guard page); dirty pages were freed since the last
@@ -63,6 +63,8 @@ pub(crate) struct Map<const W: usize> {
 }
 
 impl<const W: usize> Map<W> {
+    const TOTAL: usize = W * 64;
+
     pub(crate) const fn new() -> Self {
         Self {
             used: [0; W],
@@ -73,6 +75,32 @@ impl<const W: usize> Map<W> {
         }
     }
 
+    /// New map with index 0 permanently reserved (e.g. `vmstack` guard gap
+    /// below slot 1).
+    const fn new_reserved_first() -> Self {
+        let mut used = [0; W];
+        if W > 0 {
+            used[0] = 1;
+        }
+        Self {
+            used,
+            dirty: [[0; W]; 2],
+            cur: 0,
+            nr_dirty: [0; 2],
+            hint: 0,
+        }
+    }
+
+    /// Clear all bookkeeping back to an empty map (used by `ioremap::init`).
+    pub(crate) fn reset(&mut self) {
+        self.used.fill(0);
+        self.dirty[0].fill(0);
+        self.dirty[1].fill(0);
+        self.cur = 0;
+        self.nr_dirty = [0; 2];
+        self.hint = 0;
+    }
+
     fn busy_word(&self, w: usize) -> u64 {
         self.used[w] | self.dirty[0][w] | self.dirty[1][w]
     }
@@ -81,15 +109,15 @@ impl<const W: usize> Map<W> {
         self.busy_word(p / 64) & (1 << (p % 64)) != 0
     }
 
-    /// Pages waiting for a purge
+    /// Units waiting for a purge
     pub(crate) fn nr_dirty(&self) -> usize {
         self.nr_dirty[0] + self.nr_dirty[1]
     }
 
-    /// `n` contiguous clean free pages, searching from `hint` and
+    /// `n` contiguous clean free units, searching from `hint` and
     /// wrapping once; marked used
     pub(crate) fn take(&mut self, n: usize) -> Option<usize> {
-        let total = W * 64;
+        let total = Self::TOTAL;
         if n == 0 || n > total {
             return None;
         }
@@ -107,6 +135,32 @@ impl<const W: usize> Map<W> {
                     wrapped = true;
                     start = 0;
                 }
+                Err(_) => return None,
+            }
+        }
+    }
+
+    /// Lowest `n` contiguous clean free units, searching from index 0;
+    /// marked used (used by `vmstack` so page tables stay packed low).
+    fn take_lowest(&mut self, n: usize) -> Option<usize> {
+        let total = Self::TOTAL;
+        if n == 0 || n > total {
+            return None;
+        }
+        if n == 1 {
+            let w = (0..W).find(|&w| self.busy_word(w) != u64::MAX)?;
+            let bit = (!self.busy_word(w)).trailing_zeros() as usize;
+            self.used[w] |= 1 << bit;
+            return Some(w * 64 + bit);
+        }
+        let mut start = 0;
+        loop {
+            match self.run_from(start, n, total) {
+                Ok(p) => {
+                    self.set_used(p, n, true);
+                    return Some(p);
+                }
+                Err(next) if next + n <= total => start = next,
                 Err(_) => return None,
             }
         }
@@ -139,7 +193,7 @@ impl<const W: usize> Map<W> {
         }
     }
 
-    /// Free `n` pages at `p`: dirty until a purge
+    /// Free `n` units at `p`: dirty until a purge
     pub(crate) fn put(&mut self, p: usize, n: usize) {
         self.set_used(p, n, false);
         let c = self.cur;
@@ -147,18 +201,158 @@ impl<const W: usize> Map<W> {
         self.nr_dirty[c] += n;
     }
 
-    /// Start a purge: later frees go to the other bitmap; the pages
+    /// Free `n` already-flushed units at `p` immediately back to clean
+    /// (used by `ioremap`, which flushes every CPU before freeing); out-of-range
+    /// indices are ignored and `hint` moves back to `p` if lower.
+    pub(crate) fn put_clean(&mut self, p: usize, n: usize) {
+        if p >= Self::TOTAL {
+            return;
+        }
+        self.set_used(p, n.min(Self::TOTAL - p), false);
+        self.hint = self.hint.min(p);
+    }
+
+    /// Start a purge: later frees go to the other bitmap; the units
     /// dirty now are the ones the flush will cover
-    pub(crate) fn begin_purge(&mut self) -> usize {
+    fn begin_purge(&mut self) -> usize {
         let old = self.cur;
         self.cur ^= 1;
         old
     }
 
-    /// The flush is done: the pages dirty at `begin_purge` are clean
-    pub(crate) fn end_purge(&mut self, old: usize) {
+    /// The flush is done: the units dirty at `begin_purge` are clean
+    fn end_purge(&mut self, old: usize) {
         self.dirty[old].fill(0);
         self.nr_dirty[old] = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_hint(&mut self, hint: usize) {
+        self.hint = hint;
+    }
+}
+
+/// Bitmap-backed virtual address window with lazy cross-CPU TLB purge
+/// (shared by `vmalloc`, `vmstack`, and `module::mem`).
+///
+/// Each unit covers `granule` bytes starting at `base`. Freed units stay
+/// dirty until `lazy_max` units accumulate or no clean range fits, at which
+/// point one flusher under `flush` (sleeping `Mutex`) flips the double
+/// dirty bitmap, calls `flush_tlb_kernel_range(base, end)`, and clears the
+/// flushed half.
+pub(crate) struct LazyVmap<const W: usize> {
+    base: u64,
+    granule: u64,
+    lazy_max: usize,
+    lowest_first: bool,
+    map: Spinlock<Map<W>>,
+    flush: crate::sync::Mutex<()>,
+}
+
+impl<const W: usize> LazyVmap<W> {
+    /// Construct a static `LazyVmap` with distinct named lockdep classes
+    /// (`(name, 0)` for `map`, `(name, 1)` for `flush`).
+    pub(crate) const fn new(
+        name: &'static str,
+        base: u64,
+        granule: u64,
+        lazy_max: usize,
+        lowest_first: bool,
+        reserve_first: bool,
+    ) -> Self {
+        let map = if reserve_first {
+            Map::new_reserved_first()
+        } else {
+            Map::new()
+        };
+        Self {
+            base,
+            granule,
+            lazy_max,
+            lowest_first,
+            map: Spinlock::new_with_class(map, Class::from_named(name, 0)),
+            flush: crate::sync::Mutex::new_with_class((), Class::from_named(name, 1)),
+        }
+    }
+
+    /// Exclusive end address of the window.
+    #[inline]
+    pub(crate) const fn end(&self) -> u64 {
+        self.base + (W * 64) as u64 * self.granule
+    }
+
+    /// Virtual address of unit index `idx`.
+    #[inline]
+    pub(crate) const fn va(&self, idx: usize) -> u64 {
+        self.base + idx as u64 * self.granule
+    }
+
+    /// Unit index of virtual address `va` inside this window.
+    #[inline]
+    pub(crate) const fn index(&self, va: u64) -> usize {
+        ((va - self.base) / self.granule) as usize
+    }
+
+    /// True if `va` lies within `[base, end)`.
+    #[inline]
+    pub(crate) fn contains(&self, va: u64) -> bool {
+        (self.base..self.end()).contains(&va)
+    }
+
+    fn take_from(&self, m: &mut Map<W>, n: usize) -> Option<usize> {
+        if self.lowest_first {
+            m.take_lowest(n)
+        } else {
+            m.take(n)
+        }
+    }
+
+    /// Allocate `n` contiguous clean units, purging dirty units across all
+    /// CPUs first when `nr_dirty >= lazy_max` or no clean run fits.
+    pub(crate) fn take(&self, n: usize) -> Option<usize> {
+        {
+            let mut m = self.map.lock();
+            if m.nr_dirty() < self.lazy_max
+                && let Some(p) = self.take_from(&mut m, n)
+            {
+                return Some(p);
+            }
+            if m.nr_dirty() == 0 {
+                return None;
+            }
+        }
+        let _one = self.flush.lock();
+        let old = {
+            let mut m = self.map.lock();
+            if m.nr_dirty() < self.lazy_max
+                && let Some(p) = self.take_from(&mut m, n)
+            {
+                return Some(p);
+            }
+            if m.nr_dirty() == 0 {
+                return self.take_from(&mut m, n);
+            }
+            m.begin_purge()
+        };
+        crate::mm::pgtable::tlb::flush_tlb_kernel_range(self.base, self.end());
+        let mut m = self.map.lock();
+        m.end_purge(old);
+        self.take_from(&mut m, n)
+    }
+
+    /// Allocate `n` contiguous clean units and return their base virtual address.
+    pub(crate) fn take_va(&self, n: usize) -> Option<u64> {
+        self.take(n).map(|i| self.va(i))
+    }
+
+    /// Mark `n` units starting at `idx` dirty until the next purge.
+    pub(crate) fn put(&self, idx: usize, n: usize) {
+        self.map.lock().put(idx, n);
+    }
+
+    /// Mark `n` units starting at `va` dirty until the next purge.
+    pub(crate) fn put_va(&self, va: u64, n: usize) {
+        self.put(self.index(va), n);
     }
 }
 
@@ -233,13 +427,26 @@ impl VmArea {
         crate::arch::tlb::local_flush_one(va);
         Some(pa)
     }
+
+    /// Unmap and free the first `pages` pages of this area; this CPU's
+    /// stale TLB entries go now, other CPUs' before the range is reused.
+    pub(crate) fn unmap_and_free(&mut self, pages: usize) {
+        for i in 0..pages {
+            if let Some(pa) = self.unmap(i) {
+                crate::FRAME_ALLOCATOR.free(pa);
+            }
+        }
+    }
 }
 
-static AREA: Spinlock<Map<WORDS>> = Spinlock::new(Map::new());
-
-/// One purge at a time: a second one must not clean, from an older
-/// snapshot, pages freed again after the first flush
-static FLUSH: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+static VMAP: LazyVmap<WORDS> = LazyVmap::new(
+    "vmalloc",
+    VMALLOC_AREA,
+    PAGE_SIZE,
+    LAZY_MAX_PAGES,
+    false,
+    false,
+);
 
 /// Areas freed from interrupt handlers, waiting for thread context
 /// (a Treiber stack threaded through the areas' own first bytes)
@@ -251,42 +458,9 @@ struct Deferred {
     pages: usize,
 }
 
-fn page_of(va: u64) -> usize {
-    ((va - VMALLOC_AREA) / PAGE_SIZE) as usize
-}
-
-fn va_of(page: usize) -> u64 {
-    VMALLOC_AREA + page as u64 * PAGE_SIZE
-}
-
 /// `va` lies in the vmalloc area
 pub fn contains(va: u64) -> bool {
-    (VMALLOC_AREA..AREA_END).contains(&va)
-}
-
-/// Purge: flush the area on every CPU, then the dirty pages are clean
-fn purge() {
-    let _one = FLUSH.lock();
-    let old = AREA.lock().begin_purge();
-    crate::mm::pgtable::tlb::flush_tlb_kernel_range(VMALLOC_AREA, AREA_END);
-    AREA.lock().end_purge(old);
-}
-
-/// `n` clean pages, purging first when too many wait or none fit
-fn take_range(n: usize) -> Option<usize> {
-    {
-        let mut a = AREA.lock();
-        if a.nr_dirty() < LAZY_MAX_PAGES
-            && let Some(p) = a.take(n)
-        {
-            return Some(p);
-        }
-        if a.nr_dirty() == 0 {
-            return None;
-        }
-    }
-    purge();
-    AREA.lock().take(n)
+    VMAP.contains(va)
 }
 
 /// Free the areas interrupt handlers left
@@ -327,15 +501,15 @@ pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
     // theirs may be the only room there will be
     let p = loop {
         drain_deferred();
-        match take_range(pages + 1) {
+        match VMAP.take(pages + 1) {
             Some(p) => break p,
             None if nofail => wait_tick(),
             None => return core::ptr::null_mut(),
         }
     };
-    // SAFETY: the pages (and guard page) just taken from AREA, ours
+    // SAFETY: the pages (and guard page) just taken from VMAP, ours
     // alone until put back
-    let mut area = unsafe { VmArea::new(va_of(p), pages) };
+    let mut area = unsafe { VmArea::new(VMAP.va(p), pages) };
     // The heap's large blocks (its only user), as its slab pages:
     // one GFP rule for both (GFP_KERNEL here, where the caller may
     // sleep; reclaim's reserves are the page allocator's to give)
@@ -354,8 +528,8 @@ pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
                 break;
             }
             if !nofail {
-                unmap(&mut area, i);
-                AREA.lock().put(p, pages + 1);
+                area.unmap_and_free(i);
+                VMAP.put(p, pages + 1);
                 return core::ptr::null_mut();
             }
             wait_tick();
@@ -398,10 +572,10 @@ impl VmUser {
         }
         let mut frames = crate::util::kmem::KVec::try_with_capacity(pages).ok()?;
         drain_deferred();
-        let p = take_range(pages + 1)?;
-        // SAFETY: the pages (and guard page) just taken from AREA, ours
+        let p = VMAP.take(pages + 1)?;
+        // SAFETY: the pages (and guard page) just taken from VMAP, ours
         // alone until put back
-        let area = unsafe { VmArea::new(va_of(p), pages) };
+        let area = unsafe { VmArea::new(VMAP.va(p), pages) };
         let mut v = Self {
             area,
             frames: alloc::vec::Vec::new(),
@@ -414,7 +588,7 @@ impl VmUser {
                 return None;
             };
             // SAFETY: a fresh frame of ours, not yet shared
-            unsafe { crate::mm::alloc::page::clear_page(crate::mm::PhysAddr::new(pa)) };
+            unsafe { crate::mm::alloc::folio::clear_page(crate::mm::PhysAddr::new(pa)) };
             // SAFETY: a fresh frame, ours, handed to the area
             if !unsafe { v.area.map(i, pa) } {
                 crate::FRAME_ALLOCATOR.free(pa);
@@ -449,17 +623,7 @@ impl Drop for VmUser {
                 crate::FRAME_ALLOCATOR.decref(pa);
             }
         }
-        AREA.lock()
-            .put(page_of(self.area.base()), self.area.pages() + 1);
-    }
-}
-
-/// Unmap and free the first `pages` pages of `area`
-fn unmap(area: &mut VmArea, pages: usize) {
-    for i in 0..pages {
-        if let Some(pa) = area.unmap(i) {
-            crate::FRAME_ALLOCATOR.free(pa);
-        }
+        VMAP.put_va(self.area.base(), self.area.pages() + 1);
     }
 }
 
@@ -467,8 +631,8 @@ fn unmap(area: &mut VmArea, pages: usize) {
 /// back
 fn release(mut area: VmArea) {
     let pages = area.pages();
-    unmap(&mut area, pages);
-    AREA.lock().put(page_of(area.base()), area.pages() + 1);
+    area.unmap_and_free(pages);
+    VMAP.put_va(area.base(), pages + 1);
 }
 
 /// Free `size` bytes at `ptr` (from `alloc(size)`), from any context
@@ -539,5 +703,35 @@ mod tests {
         assert!(m.take(200).is_none());
         assert_eq!(m.take(123), Some(133));
         assert_eq!(m.take(130), Some(0));
+    }
+
+    #[test]
+    fn take_lowest_and_reserved_first() {
+        let mut m: Map<2> = Map::new_reserved_first();
+        assert_eq!(m.take_lowest(1), Some(1));
+        assert_eq!(m.take_lowest(1), Some(2));
+        // Slot 1 freed: dirty, so not reused before a purge
+        m.put(1, 1);
+        assert_eq!(m.take_lowest(1), Some(3));
+        assert_eq!(m.nr_dirty(), 1);
+        let old = m.begin_purge();
+        m.end_purge(old);
+        assert_eq!(m.nr_dirty(), 0);
+        assert_eq!(m.take_lowest(1), Some(1));
+        for i in 4..64 {
+            assert_eq!(m.take_lowest(1), Some(i));
+        }
+        assert_eq!(m.take_lowest(1), Some(64));
+    }
+
+    #[test]
+    fn put_clean_reuses_immediately_without_purge() {
+        let mut m: Map<2> = Map::new();
+        assert_eq!(m.take(3), Some(0));
+        assert_eq!(m.take(5), Some(3));
+        m.put_clean(0, 3);
+        assert_eq!(m.nr_dirty(), 0);
+        assert_eq!(m.take(2), Some(0));
+        assert_eq!(m.take(2), Some(8));
     }
 }

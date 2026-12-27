@@ -161,7 +161,7 @@ impl RwFlags {
     }
 
     /// The file flags' part (Linux iocb_flags)
-    pub const fn from_file(f: u32) -> Self {
+    const fn from_file(f: u32) -> Self {
         let mut r = Self::empty();
         if f & flags::O_APPEND != 0 {
             r = r.union(Self::APPEND);
@@ -206,6 +206,9 @@ bitflags::bitflags! {
         const PREAD = 1 << 3;
         /// File supports positioned `pwrite` (Linux `FMODE_PWRITE`)
         const PWRITE = 1 << 4;
+        /// File's `f_op->open` succeeded (or pseudo file completed setup);
+        /// gates `f_op->release` in `__fput` (Linux `FMODE_OPENED`).
+        const OPENED = 1 << 11;
         /// File is open `O_PATH` only (Linux `FMODE_PATH`)
         const PATH = 1 << 14;
         /// Position updates are serialized by `f_pos_lock` (Linux `FMODE_ATOMIC_POS`)
@@ -226,7 +229,7 @@ bitflags::bitflags! {
 impl FMode {
     /// Base `FMode` bits derived from open flags and dentry inode type
     /// (`READ`, `WRITE`, `PATH`, `ATOMIC_POS`).
-    pub fn from_open_flags(open_flags: u32, dentry: &DentryRef) -> Self {
+    fn from_open_flags(open_flags: u32, dentry: &DentryRef) -> Self {
         if open_flags & flags::O_PATH != 0 {
             return Self::PATH;
         }
@@ -459,11 +462,18 @@ pub fn nowait_rw(file: &File, at: Option<u64>, flags: RwFlags) -> Result<bool, K
     Ok(flags.nowait() || file.get_flags() & self::flags::O_NONBLOCK != 0)
 }
 
-/// File operations trait - filesystem-specific behavior for open files
-pub trait FileOps: Send + Sync {
-    /// Returns self as Any for downcasting to concrete types
-    fn as_any(&self) -> &dyn core::any::Any;
+/// Directory `read_iter` returning `EISDIR` (Linux `generic_read_dir`).
+pub fn generic_read_dir(
+    _file: &File,
+    _to: &mut IovDest<'_>,
+    _at: Option<u64>,
+    _flags: RwFlags,
+) -> Result<usize, KernelError> {
+    Err(KernelError::IsDirectory)
+}
 
+/// File operations trait - filesystem-specific behavior for open files
+pub trait FileOps: core::any::Any + Send + Sync {
     /// Called once when the file is opened, before the descriptor
     /// exists (Linux f_op->open): may refuse the open or set
     /// `file.private`
@@ -473,7 +483,8 @@ pub trait FileOps: Send + Sync {
 
     /// Read into `to` at `at`, or at the file position (advancing it)
     /// when None (Linux f_op->read_iter). Data already copied wins over
-    /// a later error. Default: EINVAL from read(2) (no read), ESPIPE
+    /// a later error. Default: `EISDIR` for directories (Linux
+    /// `generic_read_dir`), `EINVAL` from read(2) (no read), `ESPIPE`
     /// positioned.
     fn read_iter(
         &self,
@@ -482,7 +493,10 @@ pub trait FileOps: Send + Sync {
         at: Option<u64>,
         flags: RwFlags,
     ) -> Result<usize, KernelError> {
-        let _ = (file, to);
+        if file.is_dir() {
+            return generic_read_dir(file, to, at, flags);
+        }
+        let _ = to;
         no_rw(at, flags)
     }
 
@@ -738,8 +752,14 @@ pub struct File {
     /// f_task_work / f_llist): on one list at a time, once
     f_task_work: CallbackHead,
 
+    /// Bound character device resolved once at open (Linux `cdev_get` in
+    /// `chrdev_open`): pinned for the lifetime of the open file so I/O,
+    /// ioctl, poll, and mmap never re-query `CHARDEV_REGISTRY` and survive
+    /// `unregister_chardev`. Dropped after `release()` and before `mod_ref`.
+    pub(crate) f_cdev: Option<Arc<dyn CharDevice>>,
+
     /// Owning loadable module pinned across the lifetime of this open file
-    /// (dropped last in `File::drop`, after `release()` and `private`).
+    /// (dropped last in `File::drop`, after `release()`, `private`, and `f_cdev`).
     pub(crate) mod_ref: Option<crate::module::ModuleRef>,
 }
 
@@ -776,50 +796,6 @@ impl File {
             (None, Some(i)) => super::dac::want_write(&i),
             (None, None) => Ok(super::superblock::WriteAccess::none()),
         }
-    }
-
-    /// Create a new file on `dentry` in mount `mnt` (None: an internal
-    /// object), whose reference keeps the mount busy for umount while
-    /// this file is open
-    pub fn new(
-        dentry: DentryRef,
-        mnt: Option<MountRef>,
-        flags: u32,
-        f_op: &'static dyn FileOps,
-    ) -> Self {
-        let base_mode = FMode::from_open_flags(flags, &dentry);
-        let mut f = Self {
-            dentry,
-            mnt,
-            pos: AtomicU64::new(0),
-            f_pos_lock: sync::Mutex::new(()),
-            f_ep: Spinlock::new(crate::util::list::ArcList::new()),
-            f_lock: Spinlock::new(flags),
-            f_iocb: AtomicU32::new(RwFlags::from_file(flags).bits()),
-            f_mode: base_mode,
-            f_op,
-            f_mapping: spin::Once::new(),
-            f_owner: spin::Once::new(),
-            write_access: None,
-            i_write: None,
-            f_cred: crate::task::current_cred_arc(),
-            private: spin::Once::new(),
-            f_wb_err: AtomicU32::new(0),
-            f_sb_err: AtomicU32::new(0),
-            f_task_work: CallbackHead::new(____fput),
-            mod_ref: None,
-        };
-        if !base_mode.contains(FMode::PATH) {
-            f.f_mode |= f.ops_mode();
-        }
-        f.sampled()
-    }
-
-    /// With the writeback errors of its mapping and filesystem sampled
-    /// (Linux do_dentry_open: filemap_sample_wb_err, file_sample_sb_err)
-    fn sampled(self) -> Self {
-        self.sample_wb_err();
-        self
     }
 
     /// Sample its mapping's and filesystem's writeback errors: what came
@@ -859,26 +835,22 @@ impl File {
         advance(&sb.s_wb_err, &self.f_sb_err, &self.f_lock)
     }
 
-    /// A file whose shared state lives in `private` (Linux
-    /// anon_inode_getfile priv, alloc_file_pseudo): the ops stay static,
-    /// and the state goes with the last reference to the file; `mnt` is
-    /// its pseudo filesystem's mount
-    pub fn new_anon(
-        dentry: DentryRef,
-        mnt: Option<MountRef>,
-        flags: u32,
-        f_op: &'static dyn FileOps,
-        private: Arc<dyn core::any::Any + Send + Sync>,
-    ) -> Self {
-        let mut f = Self::new(dentry, mnt, flags, f_op);
-        f.private.call_once(|| private);
-        f.refresh_f_mode();
-        f
-    }
-
     /// The per-open state, if it is a `T`
     pub fn private_ref<T: core::any::Any>(&self) -> Option<&T> {
         self.private.get()?.downcast_ref::<T>()
+    }
+
+    /// Bound character device for a chrdev file (resolved once at open).
+    #[inline]
+    pub fn cdev(&self) -> Option<&Arc<dyn CharDevice>> {
+        self.f_cdev.as_ref()
+    }
+
+    /// Bound character device downcast to concrete type `T`.
+    #[inline]
+    pub fn cdev_as<T: core::any::Any>(&self) -> Option<&T> {
+        let any: &dyn core::any::Any = self.f_cdev.as_deref()?;
+        any.downcast_ref::<T>()
     }
 
     /// A reference to the per-open state, if it is a `T`
@@ -1012,15 +984,22 @@ impl File {
         self.f_mode
     }
 
-    /// Recompute `f_mode` before the file is shared (e.g. after `->open` or
-    /// `prepare_file` populates `file.private`).
+    /// Mark this file as having completed `->open` (Linux `FMODE_OPENED`),
+    /// enabling `f_op.release` when dropped.
+    pub fn set_opened(&mut self) {
+        self.f_mode |= FMode::OPENED;
+    }
+
+    /// Recompute `f_mode` before the file is shared (e.g. after `f_cdev` is
+    /// bound or `->open` populates `file.private`).
     pub fn refresh_f_mode(&mut self) {
+        let opened = self.f_mode & FMode::OPENED;
         let open_flags = *self.f_lock.get_mut();
         let base = FMode::from_open_flags(open_flags, &self.dentry);
         self.f_mode = if base.contains(FMode::PATH) {
             base
         } else {
-            base | self.ops_mode()
+            base | self.ops_mode() | opened
         };
     }
 
@@ -1165,12 +1144,7 @@ impl File {
 
     /// Write `buf` at `at` (None: the file position, which advances);
     /// see [`File::write_iter`].
-    pub fn write_at(
-        &self,
-        buf: &[u8],
-        at: Option<u64>,
-        flags: RwFlags,
-    ) -> Result<usize, KernelError> {
+    fn write_at(&self, buf: &[u8], at: Option<u64>, flags: RwFlags) -> Result<usize, KernelError> {
         self.write_iter(&mut IovSource::kernel(buf), at, flags)
     }
 
@@ -1256,8 +1230,12 @@ impl File {
         if self.get_flags() & flags::O_ASYNC != 0 {
             let _ = self.f_op.fasync(self, -1, false);
         }
-        // Call release on file operations to allow cleanup (e.g., decrement pipe reader/writer counts)
-        let _ = self.f_op.release(self);
+        // Call release on file operations only if open completed (Linux
+        // `FMODE_OPENED` check in `__fput`), so a failed `->open` never
+        // triggers `->release`.
+        if self.f_mode.contains(FMode::OPENED) {
+            let _ = self.f_op.release(self);
+        }
 
         // The open file description is gone: its flock and OFD locks go (Linux
         // __fput -> locks_remove_file). POSIX locks are the closer's,
@@ -1314,6 +1292,7 @@ impl File {
                 f_wb_err: AtomicU32::new(0),
                 f_sb_err: AtomicU32::new(0),
                 f_task_work: CallbackHead::new(____fput),
+                f_cdev: None,
                 mod_ref: None,
             });
         }
@@ -1333,6 +1312,9 @@ impl File {
             }
             return Err(e);
         }
+        if !base_mode.contains(FMode::PATH) {
+            f_mut.f_mode |= FMode::OPENED;
+        }
         // SAFETY: `f_count` is constructed by `FileObj::ctor`; publish with Release.
         unsafe { (*obj).f_count.store(1, Ordering::Release) };
         // SAFETY: `obj` is non-null.
@@ -1351,36 +1333,26 @@ impl File {
         Self::try_alloc_with(dentry, mnt, flags, f_op, |_| Ok(()))
     }
 
-    /// Put the new file in the file cache with its first reference
-    /// (Linux alloc_empty_file: kmem_cache_zalloc(filp_cache), init_file
-    /// setting f_ref to one last): the one way to a [`FileRef`]; ENOMEM
-    /// (the file dropped: released as never opened)
-    pub fn alloc(self) -> Result<FileRef, KernelError> {
-        let obj = crate::mm::alloc::slab::FILP_CACHE.alloc().cast::<FileObj>();
-        if obj.is_null() {
-            return Err(KernelError::OutOfMemory);
-        }
-        // SAFETY: an object of the file cache, ours: no reference names
-        // it, and an RCU reader that loaded its address while it was an
-        // older file touches only its count, outside `f`
-        unsafe { (&raw mut (*obj).f).cast::<File>().write(self) };
-        // SAFETY: as above; the count is constructed (`FileObj::ctor`)
-        let c = unsafe { &(*obj).f_count };
-        // The count last, Release: a reader that wins a count from it
-        // (Acquire) sees the file written (Linux init_file: f_ref last,
-        // as the cache is SLAB_TYPESAFE_BY_RCU)
-        c.store(1, Ordering::Release);
-        // INVARIANT: the one count of a file in the cache
-        // SAFETY: not null (checked)
-        Ok(FileRef(unsafe {
-            core::ptr::NonNull::new_unchecked(obj.cast())
-        }))
+    /// Allocate a file in `FILP_CACHE` whose shared state lives in `private`
+    /// (Linux `alloc_file_pseudo` / `anon_inode_getfile` priv).
+    pub fn try_alloc_anon(
+        dentry: DentryRef,
+        mnt: Option<MountRef>,
+        flags: u32,
+        f_op: &'static dyn FileOps,
+        private: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Result<FileRef, KernelError> {
+        Self::try_alloc_with(dentry, mnt, flags, f_op, |f| {
+            f.private.call_once(|| private);
+            f.refresh_f_mode();
+            Ok(())
+        })
     }
 }
 
 /// A file is released when it goes: by its last `fput` for one in the
-/// file cache (`release`, which drops it there), or as dropped before
-/// `alloc` (an open that failed)
+/// file cache (`release`, which drops it there), or if `init` fails in
+/// `File::try_alloc_with` (dropped in place before publication).
 /// Linux __fput's tail too: what the file holds goes before its dentry
 /// and mount (the fields' own drops, in order), so none holds its
 /// inode past the mount: the filesystem's per-open data (freed by
@@ -1393,6 +1365,7 @@ impl Drop for File {
         drop(core::mem::take(&mut self.f_mapping));
         drop(self.i_write.take());
         drop(self.write_access.take());
+        drop(self.f_cdev.take());
         drop(self.mod_ref.take());
     }
 }
@@ -1548,7 +1521,7 @@ impl core::ops::Deref for Last {
 // cache, whose objects' counts are type-stable (`FileObj`) until a
 // grace period after they are freed; `get_rcu` touches only that count
 // and takes one only from a nonzero count, which a file reusing the
-// memory sets after its fields (Release, `File::alloc`); the release's
+// memory sets after its fields (Release, `File::try_alloc_with`); the release's
 // drop of the fields borrows `f` alone, never the count
 unsafe impl crate::util::rcuslots::RcuRef for FileRef {
     type Target = File;
@@ -1808,11 +1781,7 @@ pub fn generic_write_sync(
 /// empty_fops): none, as no I/O reaches it
 pub struct EmptyFileOps;
 
-impl FileOps for EmptyFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
+impl FileOps for EmptyFileOps {}
 
 pub static EMPTY_FOPS: EmptyFileOps = EmptyFileOps;
 
@@ -1821,10 +1790,6 @@ pub static EMPTY_FOPS: EmptyFileOps = EmptyFileOps;
 pub struct NoOpenFileOps;
 
 impl FileOps for NoOpenFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, _file: &File) -> Result<(), KernelError> {
         Err(KernelError::NoDeviceOrAddress)
     }
@@ -1886,27 +1851,25 @@ pub fn generic_file_write_iter(
 
 // Character Device File Operations
 
-use crate::fs::chardev::{CharDevice, get_chardev};
+use crate::fs::chardev::CharDevice;
 
 /// Character device file operations.
 ///
-/// Routes VFS file operations to the CharDevice trait via the chardev registry.
-/// Device is looked up by major/minor stored in the inode's rdev field.
+/// Routes VFS file operations to the `CharDevice` bound onto `file.f_cdev`
+/// once at open (Linux `chrdev_open`), without re-querying `CHARDEV_REGISTRY`.
 pub struct CharDevFileOps;
 
 impl CharDevFileOps {
-    /// The device `file` was opened on (ENXIO once it is unregistered)
-    fn dev(file: &File) -> Result<Arc<dyn CharDevice>, KernelError> {
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        get_chardev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)
+    /// The device bound to `file` at open (ENXIO if unbound)
+    #[inline]
+    fn dev(file: &File) -> Result<&dyn CharDevice, KernelError> {
+        file.cdev()
+            .map(Arc::as_ref)
+            .ok_or(KernelError::NoDeviceOrAddress)
     }
 }
 
 impl FileOps for CharDevFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         Self::dev(file)?.open(file)
     }
@@ -2017,19 +1980,11 @@ mod tests {
     use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS, Timespec};
 
     struct DefaultFops;
-    impl FileOps for DefaultFops {
-        fn as_any(&self) -> &dyn core::any::Any {
-            self
-        }
-    }
+    impl FileOps for DefaultFops {}
     static DEFAULT_FOPS: DefaultFops = DefaultFops;
 
     struct PollableFops;
     impl FileOps for PollableFops {
-        fn as_any(&self) -> &dyn core::any::Any {
-            self
-        }
-
         fn f_mode(&self, _file: &File) -> FMode {
             FMode::CAN_POLL
         }
@@ -2051,13 +2006,14 @@ mod tests {
         let inode = test_inode(1, InodeMode::regular(0o644), Some(&DEFAULT_FOPS));
         let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
 
-        let default_file = File::new(dentry.clone(), None, flags::O_RDWR, &DEFAULT_FOPS);
+        let default_file =
+            File::try_alloc(dentry.clone(), None, flags::O_RDWR, &DEFAULT_FOPS).unwrap();
         assert!(!default_file.f_mode().contains(FMode::CAN_POLL));
         assert!(!default_file.can_poll());
         assert!(default_file.is_readable());
         assert!(default_file.is_writable());
 
-        let poll_file = File::new(dentry, None, flags::O_RDONLY, &POLLABLE_FOPS);
+        let poll_file = File::try_alloc(dentry, None, flags::O_RDONLY, &POLLABLE_FOPS).unwrap();
         assert!(poll_file.f_mode().contains(FMode::CAN_POLL));
         assert!(poll_file.can_poll());
         assert!(poll_file.is_readable());
@@ -2069,21 +2025,20 @@ mod tests {
     #[test]
     fn inode_i_fop_dispatch_without_sb_file_ops() {
         let custom = test_inode(10, InodeMode::regular(0o644), Some(&POLLABLE_FOPS));
-        assert!(custom.i_fop().as_any().is::<PollableFops>());
+        assert!((custom.i_fop() as &dyn core::any::Any).is::<PollableFops>());
 
         let default_reg = test_inode(11, InodeMode::regular(0o644), None);
-        assert!(default_reg.i_fop().as_any().is::<NoOpenFileOps>());
+        assert!((default_reg.i_fop() as &dyn core::any::Any).is::<NoOpenFileOps>());
 
         let fifo = test_inode(12, InodeMode::fifo(0o600), None);
-        assert!(fifo.i_fop().as_any().is::<crate::io::pipe::FifoFileOps>());
+        assert!((fifo.i_fop() as &dyn core::any::Any).is::<crate::io::pipe::PipeFileOps>());
 
         let chr = test_inode(13, InodeMode::chardev(0o600), None);
-        assert!(chr.i_fop().as_any().is::<CharDevFileOps>());
+        assert!((chr.i_fop() as &dyn core::any::Any).is::<CharDevFileOps>());
 
         let blk = test_inode(14, InodeMode::blockdev(0o600), None);
         assert!(
-            blk.i_fop()
-                .as_any()
+            (blk.i_fop() as &dyn core::any::Any)
                 .is::<crate::fs::pageio::blkdev_ops::BlockFileOps>()
         );
     }
@@ -2100,7 +2055,7 @@ mod tests {
         ))
         .unwrap();
 
-        let file = File::new(dentry, None, flags::O_RDWR, &DEFAULT_FOPS);
+        let file = File::try_alloc(dentry, None, flags::O_RDWR, &DEFAULT_FOPS).unwrap();
         assert!(InodeRef::ptr_eq(
             &file.mapping_inode().unwrap(),
             &node_inode
@@ -2124,5 +2079,106 @@ mod tests {
         assert!(!cleared.contains(RwFlags::APPEND));
         assert!(!cleared.contains(RwFlags::NOAPPEND));
         assert!(cleared.contains(RwFlags::DIRECT));
+    }
+
+    /// `CharDevFileOps` dispatches through `File.f_cdev` bound at open rather
+    /// than querying `CHARDEV_REGISTRY`, so I/O continues to work even after
+    /// the device is unregistered from the registry.
+    #[test]
+    fn chardev_file_ops_uses_bound_cdev_after_unregister() {
+        use crate::chrdev::mem::NullCharDevice;
+        use crate::fs::chardev::{DevId, register_chardev, unregister_chardev};
+
+        let devt = DevId::new(240, 7);
+        let dev: Arc<dyn CharDevice> = Arc::new(NullCharDevice);
+        register_chardev(devt, dev.clone()).unwrap();
+
+        let inode = Inode::alloc(Inode::new_device(
+            30,
+            InodeMode::chardev(0o666),
+            0,
+            0,
+            devt,
+            Timespec::ZERO,
+            None,
+            &NULL_INODE_OPS,
+        ))
+        .unwrap();
+        let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
+
+        let file = File::try_alloc_with(dentry, None, flags::O_RDWR, &CHAR_FILE_OPS, |f| {
+            f.f_cdev = Some(dev);
+            f.f_op.open(f)?;
+            f.refresh_f_mode();
+            Ok(())
+        })
+        .unwrap();
+
+        // Unregister from the global registry; open file must still work via `f_cdev`.
+        assert!(unregister_chardev(devt).is_some());
+        assert!(file.cdev_as::<NullCharDevice>().is_some());
+        assert!(file.f_op.positional(&file));
+        let mut buf = [0u8; 4];
+        let mut dst = IovDest::kernel(&mut buf);
+        assert_eq!(
+            file.f_op.read_iter(&file, &mut dst, None, RwFlags::empty()),
+            Ok(0)
+        );
+        let mut src = IovSource::kernel(b"hello");
+        assert_eq!(
+            file.f_op
+                .write_iter(&file, &mut src, None, RwFlags::empty()),
+            Ok(5)
+        );
+    }
+
+    /// Failed `try_alloc_with` init before `set_opened` must NOT invoke
+    /// `FileOps::release`, whereas failure after `set_opened` (matching Linux
+    /// `FMODE_OPENED` before `O_DIRECT` check) MUST invoke `release`.
+    #[test]
+    fn failed_open_respects_fmode_opened_for_release() {
+        static RELEASES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        struct TrackReleaseOps;
+        impl FileOps for TrackReleaseOps {
+            fn release(&self, _file: &File) -> Result<(), KernelError> {
+                RELEASES.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        static OPS: TrackReleaseOps = TrackReleaseOps;
+
+        let inode = test_inode(31, InodeMode::regular(0o644), Some(&OPS));
+        let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
+
+        let before = RELEASES.load(Ordering::Relaxed);
+        assert!(
+            File::try_alloc_with(dentry.clone(), None, flags::O_RDONLY, &OPS, |_| {
+                Err(KernelError::Busy)
+            })
+            .is_err()
+        );
+        assert_eq!(
+            RELEASES.load(Ordering::Relaxed),
+            before,
+            "release must not run when open failed before FMode::OPENED"
+        );
+
+        assert!(
+            File::try_alloc_with(dentry.clone(), None, flags::O_RDONLY, &OPS, |f| {
+                f.set_opened();
+                Err(KernelError::InvalidArgument)
+            })
+            .is_err()
+        );
+        assert_eq!(
+            RELEASES.load(Ordering::Relaxed),
+            before + 1,
+            "release must run when failure occurs after FMode::OPENED"
+        );
+
+        let f = File::try_alloc(dentry, None, flags::O_RDONLY, &OPS).unwrap();
+        assert!(f.f_mode().contains(FMode::OPENED));
+        fput_close_sync(f);
+        assert_eq!(RELEASES.load(Ordering::Relaxed), before + 2);
     }
 }

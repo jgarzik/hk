@@ -13,7 +13,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 
-use hk_mod::drv_abi::{HkDevice, HkModWeak};
+use hk_mod::drv_abi::HkModWeak;
 
 // ============================================================================
 // SCSI protocol constants
@@ -512,18 +512,33 @@ pub struct HkScsiHostOps {
 // Symbols exported by `scsi.ko` (`__ksymtab`)
 // ============================================================================
 
-unsafe extern "C" {
-    pub fn hk_scsi_host_alloc(
-        proc_name: *const u8,
-        proc_name_len: usize,
-        ops: *const HkScsiHostOps,
-        err_out: *mut i32,
-    ) -> *mut HkScsiHost;
-    pub fn hk_scsi_host_add(host: *mut HkScsiHost, parent: *const HkDevice) -> i32;
-    pub fn hk_scsi_host_scan(host: *mut HkScsiHost) -> i32;
-    pub fn hk_scsi_host_remove(host: *mut HkScsiHost);
-    pub fn hk_scsi_host_put(host: *mut HkScsiHost);
+#[doc(hidden)]
+pub use hk_mod as __hk_mod;
+
+/// Single-source C-ABI symbol table exported by `scsi.ko` (`__ksymtab`).
+#[macro_export]
+macro_rules! scsi_syms {
+    ($($mode:tt)+) => {
+        $crate::__hk_mod::__hk_abi::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_scsi_host_alloc(
+                proc_name: *const u8,
+                proc_name_len: usize,
+                ops: *const $crate::HkScsiHostOps,
+                err_out: *mut i32,
+            ) -> *mut $crate::HkScsiHost;
+            unsafe fn hk_scsi_host_add(
+                host: *mut $crate::HkScsiHost,
+                parent: *const $crate::__hk_mod::drv_abi::HkDevice,
+            ) -> i32;
+            unsafe fn hk_scsi_host_scan(host: *mut $crate::HkScsiHost) -> i32;
+            unsafe fn hk_scsi_host_remove(host: *mut $crate::HkScsiHost);
+            unsafe fn hk_scsi_host_put(host: *mut $crate::HkScsiHost);
+        }
+    };
 }
+
+scsi_syms!(@extern_imports);
 
 #[cfg(test)]
 mod tests {

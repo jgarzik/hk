@@ -29,9 +29,9 @@ use crate::util::error::KernelError;
 // Lock type constants (Linux ABI)
 
 /// Read (shared) lock
-pub const F_RDLCK: i16 = 0;
+const F_RDLCK: i16 = 0;
 /// Write (exclusive) lock
-pub const F_WRLCK: i16 = 1;
+const F_WRLCK: i16 = 1;
 /// Unlock
 pub const F_UNLCK: i16 = 2;
 
@@ -81,7 +81,7 @@ pub enum PosixLockType {
 
 impl PosixLockType {
     /// Convert from flock l_type field
-    pub fn from_flock(l_type: i16) -> Option<Self> {
+    fn from_flock(l_type: i16) -> Option<Self> {
         match l_type {
             F_RDLCK => Some(PosixLockType::Read),
             F_WRLCK => Some(PosixLockType::Write),
@@ -90,7 +90,7 @@ impl PosixLockType {
     }
 
     /// Convert to flock l_type field
-    pub fn to_flock(self) -> i16 {
+    fn to_flock(self) -> i16 {
         match self {
             PosixLockType::Read => F_RDLCK,
             PosixLockType::Write => F_WRLCK,
@@ -125,7 +125,7 @@ impl PosixLock {
     /// Same owner can always modify their own locks.
     /// Read locks don't conflict with read locks.
     /// All other combinations conflict.
-    pub fn conflicts_with(&self, other_type: PosixLockType, other_owner: u64) -> bool {
+    fn conflicts_with(&self, other_type: PosixLockType, other_owner: u64) -> bool {
         // Same owner can always modify their own locks
         if self.owner == other_owner {
             return false;
@@ -534,7 +534,7 @@ const OFD_PID: u64 = (-1i64) as u64;
 /// tagged with bit 62 so it can never collide with `current_owner()` (which
 /// uses fd-table IDs < 2^62 or `pid | (1 << 63)`).
 #[inline]
-pub fn ofd_owner(file: &File) -> u64 {
+fn ofd_owner(file: &File) -> u64 {
     core::ptr::from_ref::<File>(file) as u64 | (1 << 62)
 }
 

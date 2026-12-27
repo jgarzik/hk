@@ -145,9 +145,10 @@ pub fn cpu_online(cpu: u32) {
 /// comes after the grace period began, which this CPU saw (`GP_SEQ`
 /// odd, Acquire), as did a context switch that recorded it.
 fn report(now: bool) {
-    let Some(cpu) = crate::cpu::try_this_id() else {
+    if cfg!(test) {
         return;
-    };
+    }
+    let cpu = crate::cpu::this_id();
     let g = GP_SEQ.load(Ordering::Acquire);
     if g & 1 == 0 || !(now || SWITCHED.get(cpu).load(Ordering::Relaxed) == g) {
         return;
@@ -174,19 +175,21 @@ fn report(now: bool) {
 /// rcu_sched_clock_irq)
 pub fn clock_irq() {
     use crate::arch::{CurrentArch, PerCpuOps};
+    if cfg!(test) {
+        return;
+    }
     let quiet = crate::arch::preempt_count() == 0 && CurrentArch::interrupt_depth() == 1;
     report(quiet);
-    if let Some(cpu) = crate::cpu::try_this_id() {
-        cbs_ready_irq(cpu);
-    }
+    cbs_ready_irq(crate::cpu::this_id());
 }
 
 /// A context switch passed a quiescent state (Linux
 /// rcu_note_context_switch; rq lock held: reported later)
 pub fn note_context_switch() {
-    let Some(cpu) = crate::cpu::try_this_id() else {
+    if cfg!(test) {
         return;
-    };
+    }
+    let cpu = crate::cpu::this_id();
     let g = GP_SEQ.load(Ordering::Acquire);
     if g & 1 != 0 {
         SWITCHED.get(cpu).store(g, Ordering::Relaxed);
@@ -279,7 +282,7 @@ pub fn start() {
     match crate::task::kthread::kthread_run_class(
         "rcu_gp",
         None,
-        crate::task::KthreadClass::Rt,
+        crate::task::sched::KthreadClass::Rt,
         gp_kthread,
     ) {
         Ok(_) => STARTED.store(true, Ordering::Release),
@@ -933,11 +936,10 @@ pub unsafe fn call_rcu(h: &RcuHead, func: RcuFn, arg: *const ()) {
     }
 }
 
-/// Callbacks can be queued here: false in host unit tests and at the
-/// start of boot (no CPU id yet), when no other CPU runs a reader, so a
-/// release may happen at once
+/// Callbacks can be queued here: false in host unit tests, where no
+/// other CPU runs a reader so a release may happen at once.
 pub fn can_queue() -> bool {
-    !cfg!(test) && crate::cpu::try_this_id().is_some()
+    !cfg!(test)
 }
 
 /// Release one reference to `a` after a grace period (Linux
@@ -1234,14 +1236,9 @@ pub fn rcu_barrier() {
 
 /// Boot check: a grace period ends, and a version replaced is released
 /// only after it, waiting for it or by a callback
-pub fn selftest() -> bool {
-    let a = crate::util::kalloc::try_arc(1u32).ok();
-    let Some(a) = a else {
-        return false;
-    };
-    let Ok(b) = crate::util::kalloc::try_arc(2u32) else {
-        return false;
-    };
+pub fn selftest() -> crate::selftest::TestResult {
+    let a = crate::util::kalloc::try_arc(1u32).map_err(|_| ("rcu_grace_period", 1))?;
+    let b = crate::util::kalloc::try_arc(2u32).map_err(|_| ("rcu_grace_period", 2))?;
     let cell = RcuArc::new(a.clone());
     let before = GP_SEQ.load(Ordering::Acquire);
     let read_ok = {
@@ -1252,7 +1249,11 @@ pub fn selftest() -> bool {
     let after = GP_SEQ.load(Ordering::Acquire);
     // Only our reference is left; with several CPUs a grace period ran
     let gp_ok = ONLINE.snapshot().count() <= 1 || done(after, snap(before));
-    read_ok && Arc::strong_count(&a) == 1 && *cell.get() == 2 && gp_ok && callback_selftest()
+    if read_ok && Arc::strong_count(&a) == 1 && *cell.get() == 2 && gp_ok && callback_selftest() {
+        Ok(())
+    } else {
+        Err(("rcu_grace_period", 0))
+    }
 }
 
 /// The callback half of [`selftest`]: a version retired with `defer`

@@ -137,10 +137,12 @@ impl Kiocb {
 
     /// Record the result: bytes, or an error (a restart code is EINTR:
     /// Linux aio_rw_done, no restart of one of many requests)
-    pub fn set_res(&self, r: Result<usize, KernelError>) {
+    fn set_res(&self, r: Result<usize, KernelError>) {
         let v = match r {
             Ok(n) => i64::try_from(n).unwrap_or(i64::MAX),
-            Err(e) => crate::io::kiocb::restart_to_eintr(e).to_errno_neg().into(),
+            Err(e) => crate::io::async_io::restart_to_eintr(e)
+                .to_errno_neg()
+                .into(),
         };
         self.res.store(v, Ordering::Relaxed);
     }
@@ -185,7 +187,7 @@ impl Kiocb {
     /// `put` in any context, hardirq included: the request, if
     /// released, goes to its context's reap list for release in thread
     /// context (an earlier put leaves nothing behind to release)
-    pub fn put_any(self: Arc<Self>) {
+    fn put_any(self: Arc<Self>) {
         if let Some(k) = self.put() {
             let ctx = k.ctx().clone();
             ctx.defer(k);

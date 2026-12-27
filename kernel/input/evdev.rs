@@ -47,9 +47,7 @@ const EVDEV_MINORS: usize = 32;
 /// Per-client event ring capacity (power of 2).
 const CLIENT_RING_CAP: usize = 64;
 
-const CLOCK_REALTIME: i32 = 0;
-const CLOCK_MONOTONIC: i32 = 1;
-const CLOCK_BOOTTIME: i32 = 7;
+use crate::time::uapi::{CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME};
 
 /// Sample `(tv_sec, tv_usec)` for the client's selected clock ID.
 fn sample_timestamp(clk_type: u8) -> (i64, i64) {

@@ -14,7 +14,7 @@ use crate::fs::filesystems::kernfs::{self, KNode, KernfsRoot};
 use crate::fs::superblock::{FileSystemType, StatFs, SuperBlock, SuperOps, fs_flags};
 
 /// Linux SYSFS_MAGIC
-pub const SYSFS_MAGIC: u64 = 0x6265_6572;
+const SYSFS_MAGIC: u64 = 0x6265_6572;
 
 static ROOT: Once<Arc<KernfsRoot>> = Once::new();
 
@@ -41,14 +41,7 @@ struct SysfsSops;
 
 impl SuperOps for SysfsSops {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok({
-            StatFs {
-                f_type: SYSFS_MAGIC,
-                f_bsize: crate::mm::PAGE_SIZE,
-                f_namelen: 255,
-                ..StatFs::default()
-            }
-        })
+        crate::fs::libfs::simple_statfs(SYSFS_MAGIC)
     }
 }
 

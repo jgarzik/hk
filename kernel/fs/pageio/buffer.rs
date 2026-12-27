@@ -59,33 +59,33 @@ use crate::block::bio::{Bio, BioOp, SECTOR_SHIFT, bio_io_error};
 use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
-use crate::mm::alloc::page::{FolioLock, LockedFolio, zero_frame_racy};
+use crate::mm::alloc::folio::{FolioLock, LockedFolio, page_wait_queue, zero_frame_racy};
 use crate::mm::cache::filemap::{self, AddressSpace};
 use crate::mm::{PAGE_SIZE, offset_in_page};
 use crate::sync::IrqSpinlock;
-use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
+use crate::sync::waitqueue::var_waitqueue;
 use crate::util::error::KernelError;
 
 // State bits (Linux enum bh_state_bits)
 
 /// Contains valid data
-pub const BH_UPTODATE: u32 = 1 << 0;
+const BH_UPTODATE: u32 = 1 << 0;
 /// Is dirty
-pub const BH_DIRTY: u32 = 1 << 1;
+const BH_DIRTY: u32 = 1 << 1;
 /// Is locked
-pub const BH_LOCK: u32 = 1 << 2;
+const BH_LOCK: u32 = 1 << 2;
 /// Has been submitted for I/O
-pub const BH_REQ: u32 = 1 << 3;
+const BH_REQ: u32 = 1 << 3;
 /// Has a disk mapping
-pub const BH_MAPPED: u32 = 1 << 4;
+const BH_MAPPED: u32 = 1 << 4;
 /// Disk mapping was newly created by get_block
-pub const BH_NEW: u32 = 1 << 5;
+const BH_NEW: u32 = 1 << 5;
 /// Is under end_buffer_async_read I/O
 const BH_ASYNC_READ: u32 = 1 << 6;
 /// Is under end_buffer_async_write I/O
 const BH_ASYNC_WRITE: u32 = 1 << 7;
 /// I/O error on write
-pub const BH_WRITE_EIO: u32 = 1 << 8;
+const BH_WRITE_EIO: u32 = 1 << 8;
 
 /// Buffers a page holds at most (Linux MAX_BUF_PER_PAGE)
 const MAX_BUF_PER_PAGE: usize = PAGE_SIZE as usize / 512;
@@ -93,92 +93,56 @@ const MAX_BUF_PER_PAGE: usize = PAGE_SIZE as usize / 512;
 /// The block mapping of a filesystem (Linux get_block_t): map block
 /// `iblock` of `inode` into `bh` (b_bdev, b_blocknr, BH_Mapped), with
 /// `create` allocating it (and setting BH_New) if it has none; `bh`'s
-/// size in, the bytes mapped from there out (a map buffer's, from
-/// `BufferHead::new_map`, may span blocks)
+/// size in, the bytes mapped from there out (a standalone [`MapBh`]
+/// may span blocks)
 pub type GetBlock =
-    fn(inode: &Inode, iblock: u64, bh: &BufferHead, create: bool) -> Result<(), KernelError>;
+    fn(inode: &Inode, iblock: u64, bh: &MapBh, create: bool) -> Result<(), KernelError>;
 
-// struct buffer_head
+// struct map_bh & struct buffer_head
 
-/// One block of a page-cache page (Linux struct buffer_head)
+/// Block-mapping result for a filesystem's [`GetBlock`] (Linux's
+/// stack-allocated `struct buffer_head` used by `mpage` / `bmap` /
+/// `direct-io`, and the mapping core embedded in every [`BufferHead`]).
 ///
-/// # Invariants
-/// - Alive from `folio_alloc_buffers` to `free_buffer_head`, which only
-///   `try_to_free_buffers` (no buffer of the ring busy, page lock and
-///   `i_private_lock` held, ring detached) and the unwinding of a ring
-///   never attached call. A map buffer (`new_map`) is its owner's
-///   value instead, of no page and no ring, never shared: the rest
-///   holds for a page's buffers.
-/// - `b_this_page` links the ring of its page; set before the ring is
-///   attached, fixed until it is freed.
-/// - `b_folio` and `b_data` are fixed; while alive, its page is held by
-///   the ring's page reference. `b_size` is the block size, which a
-///   get_block may store again (Linux map_bh) but never changes.
-/// - `b_bdev` is null or a `Weak<BlockDevice>` from `Weak::into_raw`,
-///   owned by the buffer. It changes only while BH_Mapped is clear
-///   (under the page lock) or under the buffer lock (`discard_buffer`),
-///   so a locked, mapped buffer's `b_bdev` is stable.
-pub struct BufferHead {
+/// Unlike a page [`BufferHead`], a standalone `MapBh` has no page, no
+/// ring, no reference count, no buffer lock, and no I/O submission
+/// methods — it carries only the block mapping (`b_state`, `b_blocknr`,
+/// `b_size`, `b_bdev`).
+pub struct MapBh {
     /// BH_* bits (Linux b_state)
     b_state: AtomicU32,
-    /// Users (Linux b_count): `BhRef`s, the LRU's
-    b_count: AtomicU32,
-    /// Next buffer of the page (Linux b_this_page)
-    b_this_page: AtomicPtr<BufferHead>,
-    /// The page (physical address; Linux b_folio)
-    b_folio: u64,
     /// Start block number, in units of `b_size` (Linux b_blocknr)
     b_blocknr: AtomicU64,
     /// Size of the mapping (Linux b_size)
     b_size: AtomicU32,
-    /// Offset of the data in the page (Linux b_data - folio address)
-    b_data: u32,
-    /// The device (Linux b_bdev), a `Weak` (see Invariants)
+    /// The device (Linux b_bdev), a `Weak` (see `BufferHead` Invariants)
     b_bdev: AtomicPtr<BlockDevice>,
-    /// Link on a `MappingMetadataBhs` list (Linux b_assoc_buffers)
-    b_assoc_buffers: AssocLink,
-    /// The list it is on, or null (Linux b_mmb)
-    b_mmb: AtomicPtr<MappingMetadataBhs>,
-    /// Serializes async I/O completion of the page's buffers; the
-    /// first buffer's is used (Linux b_uptodate_lock)
-    b_uptodate_lock: IrqSpinlock<()>,
 }
 
-impl Drop for BufferHead {
+impl Drop for MapBh {
     /// Its `b_bdev` Weak goes with it
     fn drop(&mut self) {
         put_bdev(*self.b_bdev.get_mut());
     }
 }
 
-impl BufferHead {
-    /// A buffer of no page, for a get_block to map up to `size` bytes
-    /// into (Linux a buffer_head on the stack: mpage's map_bh,
-    /// generic_block_bmap's): never in a ring, locked or submitted
-    pub fn new_map(size: usize) -> Self {
-        Self::new(0, 0, size)
-    }
-
-    /// Forget a map buffer's mapping before the next get_block (Linux
-    /// map_bh->b_state = 0)
-    pub fn clear_state(&self) {
-        self.b_state.store(0, Ordering::Relaxed);
-    }
-
-    fn new(folio: u64, offset: usize, size: usize) -> Self {
+impl MapBh {
+    /// A standalone mapping buffer of up to `size` bytes (Linux a
+    /// `buffer_head` on the stack: mpage's `map_bh`, `generic_block_bmap`,
+    /// `direct_io`): never in a ring, locked, or submitted.
+    pub fn new(size: usize) -> Self {
         Self {
             b_state: AtomicU32::new(0),
-            b_count: AtomicU32::new(0),
-            b_this_page: AtomicPtr::new(null_mut()),
-            b_folio: folio,
             b_blocknr: AtomicU64::new(u64::MAX),
             b_size: AtomicU32::new(size as u32),
-            b_data: offset as u32,
             b_bdev: AtomicPtr::new(null_mut()),
-            b_assoc_buffers: AssocLink::new(),
-            b_mmb: AtomicPtr::new(null_mut()),
-            b_uptodate_lock: IrqSpinlock::new(()),
         }
+    }
+
+    /// Forget a map buffer's mapping before the next `get_block` (Linux
+    /// `map_bh->b_state = 0`).
+    pub fn clear_state(&self) {
+        self.b_state.store(0, Ordering::Relaxed);
     }
 
     #[inline]
@@ -222,22 +186,6 @@ impl BufferHead {
         }
     }
 
-    pub fn clear_uptodate(&self) {
-        self.clear(BH_UPTODATE);
-    }
-
-    pub fn dirty(&self) -> bool {
-        self.test(BH_DIRTY)
-    }
-
-    pub fn clear_dirty(&self) {
-        self.clear(BH_DIRTY);
-    }
-
-    pub fn locked(&self) -> bool {
-        self.b_state.load(Ordering::Acquire) & BH_LOCK != 0
-    }
-
     pub fn mapped(&self) -> bool {
         self.test(BH_MAPPED)
     }
@@ -252,10 +200,6 @@ impl BufferHead {
 
     pub fn set_new(&self) {
         self.set(BH_NEW);
-    }
-
-    pub fn write_io_error(&self) -> bool {
-        self.test(BH_WRITE_EIO)
     }
 
     /// Start block number (Linux b_blocknr)
@@ -273,10 +217,178 @@ impl BufferHead {
         self.b_size.load(Ordering::Relaxed) as usize
     }
 
-    /// The bytes a get_block mapped (Linux bh->b_size = ...): a page
-    /// buffer's block size again, under its page lock
+    /// The bytes a get_block mapped (Linux bh->b_size = ...)
     pub fn set_size(&self, size: usize) {
         self.b_size.store(size as u32, Ordering::Relaxed);
+    }
+
+    /// Set the device (get_block, while unmapped under the page lock;
+    /// Linux bh->b_bdev = bdev)
+    pub fn set_bdev(&self, bdev: &Arc<BlockDevice>) {
+        let new = Weak::into_raw(Arc::downgrade(bdev)).cast_mut();
+        put_bdev(self.b_bdev.swap(new, Ordering::AcqRel));
+    }
+
+    /// Its device, if set and still there
+    pub(crate) fn bdev(&self) -> Option<Arc<BlockDevice>> {
+        let p = self.b_bdev.load(Ordering::Acquire);
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: non-null `b_bdev` is a Weak owned by the buffer, stable
+        // for a locked, mapped buffer or exclusive `MapBh` (type invariant:
+        // the callers' case); borrowed, not consumed
+        let w = core::mem::ManuallyDrop::new(unsafe { Weak::from_raw(p) });
+        w.upgrade()
+    }
+
+    /// Its device is `bdev` (an identity test: the Weak keeps the
+    /// allocation, so the address is never another device's)
+    fn on_bdev(&self, bdev: &BlockDevice) -> bool {
+        core::ptr::eq(self.b_bdev.load(Ordering::Relaxed), bdev)
+    }
+}
+
+/// One block of a page-cache page (Linux struct buffer_head)
+///
+/// # Invariants
+/// - Alive from `folio_alloc_buffers` to `free_buffer_head`, which only
+///   `try_to_free_buffers` (no buffer of the ring busy, page lock and
+///   `i_private_lock` held, ring detached) and the unwinding of a ring
+///   never attached call. Only `folio_alloc_buffers` creates one:
+///   standalone `get_block` callers use [`MapBh`] instead.
+/// - `b_this_page` links the ring of its page; set before the ring is
+///   attached, fixed until it is freed.
+/// - `b_folio` and `b_data` are fixed; while alive, its page is held by
+///   the ring's page reference. `map.b_size` is the block size, which a
+///   get_block may store again (Linux map_bh) but never changes.
+/// - `map.b_bdev` is null or a `Weak<BlockDevice>` from `Weak::into_raw`,
+///   owned by the buffer (dropped by `MapBh::drop`). It changes only
+///   while BH_Mapped is clear (under the page lock) or under the buffer
+///   lock (`discard_buffer`), so a locked, mapped buffer's `b_bdev` is
+///   stable.
+pub struct BufferHead {
+    /// Block mapping state (`b_state`, `b_blocknr`, `b_size`, `b_bdev`)
+    map: MapBh,
+    /// Users (Linux b_count): `BhRef`s, the LRU's
+    b_count: AtomicU32,
+    /// Next buffer of the page (Linux b_this_page)
+    b_this_page: AtomicPtr<BufferHead>,
+    /// The page (physical address; Linux b_folio)
+    b_folio: u64,
+    /// Offset of the data in the page (Linux b_data - folio address)
+    b_data: u32,
+    /// Link on a `MappingMetadataBhs` list (Linux b_assoc_buffers)
+    b_assoc_buffers: AssocLink,
+    /// The list it is on, or null (Linux b_mmb)
+    b_mmb: AtomicPtr<MappingMetadataBhs>,
+    /// Serializes async I/O completion of the page's buffers; the
+    /// first buffer's is used (Linux b_uptodate_lock)
+    b_uptodate_lock: IrqSpinlock<()>,
+}
+
+impl BufferHead {
+    /// Borrow this page buffer's embedded [`MapBh`] for [`GetBlock`] / [`map_bh`].
+    #[inline]
+    pub fn as_map(&self) -> &MapBh {
+        &self.map
+    }
+
+    fn new(folio: u64, offset: usize, size: usize) -> Self {
+        Self {
+            map: MapBh::new(size),
+            b_count: AtomicU32::new(0),
+            b_this_page: AtomicPtr::new(null_mut()),
+            b_folio: folio,
+            b_data: offset as u32,
+            b_assoc_buffers: AssocLink::new(),
+            b_mmb: AtomicPtr::new(null_mut()),
+            b_uptodate_lock: IrqSpinlock::new(()),
+        }
+    }
+
+    #[inline]
+    fn test(&self, bit: u32) -> bool {
+        self.map.test(bit)
+    }
+
+    /// Set `bit` if clear (Linux set_buffer_*: no cache-line write when
+    /// it is already set)
+    #[inline]
+    fn set(&self, bit: u32) {
+        self.map.set(bit);
+    }
+
+    #[inline]
+    fn clear(&self, bit: u32) {
+        self.map.clear(bit);
+    }
+
+    #[inline]
+    fn test_set(&self, bit: u32) -> bool {
+        self.map.test_set(bit)
+    }
+
+    #[inline]
+    fn test_clear(&self, bit: u32) -> bool {
+        self.map.test_clear(bit)
+    }
+
+    /// Its data is valid (Linux buffer_uptodate: smp_load_acquire)
+    pub fn uptodate(&self) -> bool {
+        self.map.uptodate()
+    }
+
+    /// Linux set_buffer_uptodate: the data is published before the bit
+    pub fn set_uptodate(&self) {
+        self.map.set_uptodate();
+    }
+
+    fn clear_uptodate(&self) {
+        self.clear(BH_UPTODATE);
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.test(BH_DIRTY)
+    }
+
+    pub fn clear_dirty(&self) {
+        self.clear(BH_DIRTY);
+    }
+
+    pub fn locked(&self) -> bool {
+        self.map.b_state.load(Ordering::Acquire) & BH_LOCK != 0
+    }
+
+    pub fn mapped(&self) -> bool {
+        self.map.mapped()
+    }
+
+    pub fn set_mapped(&self) {
+        self.map.set_mapped();
+    }
+
+    pub fn new_block(&self) -> bool {
+        self.map.new_block()
+    }
+
+    pub fn write_io_error(&self) -> bool {
+        self.test(BH_WRITE_EIO)
+    }
+
+    /// Start block number (Linux b_blocknr)
+    pub fn blocknr(&self) -> u64 {
+        self.map.blocknr()
+    }
+
+    /// Set the block number (get_block, under the page lock)
+    pub fn set_blocknr(&self, block: u64) {
+        self.map.set_blocknr(block);
+    }
+
+    /// Size in bytes (Linux b_size)
+    pub fn size(&self) -> usize {
+        self.map.size()
     }
 
     /// Offset of its data in its page (Linux bh_offset)
@@ -301,27 +413,18 @@ impl BufferHead {
     /// Set the device (get_block, while unmapped under the page lock;
     /// Linux bh->b_bdev = bdev)
     pub fn set_bdev(&self, bdev: &Arc<BlockDevice>) {
-        let new = Weak::into_raw(Arc::downgrade(bdev)).cast_mut();
-        put_bdev(self.b_bdev.swap(new, Ordering::AcqRel));
+        self.map.set_bdev(bdev);
     }
 
     /// Its device, if set and still there
     pub(crate) fn bdev(&self) -> Option<Arc<BlockDevice>> {
-        let p = self.b_bdev.load(Ordering::Acquire);
-        if p.is_null() {
-            return None;
-        }
-        // SAFETY: non-null `b_bdev` is a Weak owned by the buffer, stable
-        // for a locked, mapped buffer (type invariant: the callers'
-        // case); borrowed, not consumed
-        let w = core::mem::ManuallyDrop::new(unsafe { Weak::from_raw(p) });
-        w.upgrade()
+        self.map.bdev()
     }
 
     /// Its device is `bdev` (an identity test: the Weak keeps the
     /// allocation, so the address is never another device's)
     fn on_bdev(&self, bdev: &BlockDevice) -> bool {
-        core::ptr::eq(self.b_bdev.load(Ordering::Relaxed), bdev)
+        self.map.on_bdev(bdev)
     }
 
     /// Copy `dst.len()` bytes of its data from byte `off` (racing
@@ -331,7 +434,7 @@ impl BufferHead {
         // SAFETY: the page is held by the ring (type invariant) while
         // the buffer lives; the range lies in the buffer, inside the page
         unsafe {
-            crate::mm::alloc::page::copy_from_frame_racy(
+            crate::mm::alloc::folio::copy_from_frame_racy(
                 dst,
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
@@ -344,7 +447,7 @@ impl BufferHead {
         assert!(off.checked_add(src.len()).is_some_and(|e| e <= self.size()));
         // SAFETY: as `read_data`; page-cache data, not kernel memory
         unsafe {
-            crate::mm::alloc::page::copy_to_frame_racy(
+            crate::mm::alloc::folio::copy_to_frame_racy(
                 PhysAddr::new(self.b_folio),
                 self.offset() + off,
                 src,
@@ -471,19 +574,19 @@ pub fn bforget(bh: BhRef) {
 /// Busy: referenced, dirty or locked (Linux buffer_busy)
 fn buffer_busy(bh: &BufferHead) -> bool {
     bh.b_count.load(Ordering::Acquire) != 0
-        || bh.b_state.load(Ordering::Acquire) & (BH_DIRTY | BH_LOCK) != 0
+        || bh.map.b_state.load(Ordering::Acquire) & (BH_DIRTY | BH_LOCK) != 0
 }
 
 // Buffer lock (Linux lock_buffer, unlock_buffer, wait_on_buffer)
 
 /// The wait queue of a buffer's lock bit (Linux bit_waitqueue)
 fn bh_waitqueue(bh: &BufferHead) -> &'static crate::sync::waitqueue::WaitQueue {
-    var_waitqueue(core::ptr::from_ref(&bh.b_state).addr())
+    var_waitqueue(core::ptr::from_ref(&bh.map.b_state).addr())
 }
 
 /// Lock the buffer if free (Linux trylock_buffer)
-pub fn trylock_buffer(bh: &BufferHead) -> bool {
-    bh.b_state.fetch_or(BH_LOCK, Ordering::Acquire) & BH_LOCK == 0
+fn trylock_buffer(bh: &BufferHead) -> bool {
+    bh.map.b_state.fetch_or(BH_LOCK, Ordering::Acquire) & BH_LOCK == 0
 }
 
 /// Lock the buffer, sleeping while another holds it (Linux
@@ -501,7 +604,7 @@ pub fn lock_buffer(bh: &BufferHead) {
 /// be freed at once)
 pub fn unlock_buffer(bh: &BufferHead) {
     let q = bh_waitqueue(bh);
-    bh.b_state.fetch_and(!BH_LOCK, Ordering::Release);
+    bh.map.b_state.fetch_and(!BH_LOCK, Ordering::Release);
     fence(Ordering::SeqCst);
     q.wake_all();
 }
@@ -517,7 +620,7 @@ pub fn wait_on_buffer(bh: &BufferHead) {
 /// RAII guard holding `BH_LOCK` on a [`BufferHead`] (Linux `lock_buffer` /
 /// `unlock_buffer`). Dropping the guard unlocks the buffer and wakes waiters.
 #[must_use = "dropping a BufferGuard immediately unlocks the buffer"]
-pub struct BufferGuard<'a> {
+struct BufferGuard<'a> {
     bh: &'a BufferHead,
     armed: bool,
     _not_send: core::marker::PhantomData<*const ()>,
@@ -525,7 +628,7 @@ pub struct BufferGuard<'a> {
 
 impl<'a> BufferGuard<'a> {
     /// Lock `bh` and return an RAII guard (Linux `lock_buffer`).
-    pub fn lock(bh: &'a BufferHead) -> Self {
+    fn lock(bh: &'a BufferHead) -> Self {
         lock_buffer(bh);
         Self {
             bh,
@@ -535,7 +638,7 @@ impl<'a> BufferGuard<'a> {
     }
 
     /// Try to lock `bh` without sleeping (Linux `trylock_buffer`).
-    pub fn try_lock(bh: &'a BufferHead) -> Option<Self> {
+    fn try_lock(bh: &'a BufferHead) -> Option<Self> {
         // Lazy `then` (never `then_some`) so a failed try_lock never drops an armed guard.
         trylock_buffer(bh).then(|| Self {
             bh,
@@ -546,14 +649,14 @@ impl<'a> BufferGuard<'a> {
 
     /// The locked buffer head.
     #[inline]
-    pub fn bh(&self) -> &'a BufferHead {
+    fn bh(&self) -> &'a BufferHead {
         self.bh
     }
 
     /// Transfer ownership of `BH_LOCK` (e.g. to an async bio completion)
     /// without unlocking on drop.
     #[inline]
-    pub fn disarm(mut self) {
+    fn disarm(mut self) {
         self.armed = false;
     }
 }
@@ -575,7 +678,7 @@ pub(crate) fn folio_end_read(phys: u64, uptodate: bool) {
     if uptodate {
         filemap::set_uptodate(phys);
     }
-    crate::mm::alloc::page::unlock_page(PhysAddr::new(phys));
+    crate::mm::alloc::folio::unlock_page(PhysAddr::new(phys));
 }
 
 /// The locked page `phys` goes under writeback (Linux
@@ -601,7 +704,7 @@ pub(crate) fn folio_wait_writeback(phys: u64) {
 // Bio submission and completion (Linux bh_submit, bh_end_*)
 
 /// Buffer completion handler type (Linux `bh_end_io_t`).
-pub trait BhEndIo: crate::block::bio::BioRefCb<BufferHead> {}
+trait BhEndIo: crate::block::bio::BioRefCb<BufferHead> {}
 
 /// Truncate `bio` to `bdev`'s end, returning the bytes kept if it ran past EOD.
 fn bio_eod_keep(bdev: &BlockDevice, bio: &Bio) -> Option<usize> {
@@ -662,7 +765,7 @@ fn guard_bio_eod_bh(bdev: &BlockDevice, bio: &mut Bio, bh: &BufferHead) {
 /// block in one bio, `C::complete` called in the completion. The device is
 /// the caller's to keep until then (a mounted filesystem's, or one the
 /// caller holds while it waits).
-pub fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
+fn bh_submit<C: BhEndIo>(bh: &BufferHead, op: BioOp) {
     assert!(
         bh.locked() && bh.mapped(),
         "bh_submit: unlocked or unmapped buffer"
@@ -721,7 +824,7 @@ fn buffer_io_error(bh: &BufferHead, msg: &str) {
 
 /// A buffer read through a path of its own ended (Linux
 /// end_buffer_read_sync)
-pub fn end_buffer_read_sync(bh: &BufferHead, uptodate: bool) {
+fn end_buffer_read_sync(bh: &BufferHead, uptodate: bool) {
     if uptodate {
         bh.set_uptodate();
     } else {
@@ -877,7 +980,7 @@ fn end_buffer_async_write(bh: &BufferHead, ok: bool) {
 /// `s_wb_err` (Linux mapping_set_error). Any context (a bio
 /// completion): the mappings are reached under an RCU read guard and
 /// the superblocks without a reference (`filemap::mapping_set_error_raw`)
-pub fn mark_buffer_write_io_error(bh: &BufferHead) {
+fn mark_buffer_write_io_error(bh: &BufferHead) {
     bh.set(BH_WRITE_EIO);
     let g = crate::sync::rcu::read_lock();
     // SAFETY: a page's buffer, its page held by the ring's reference
@@ -887,8 +990,8 @@ pub fn mark_buffer_write_io_error(bh: &BufferHead) {
             // SAFETY: a locked buffer of a page in `m`: the teardown of
             // `m`'s inode waits for its lock before it drops `i_data`,
             // then its superblock
-            unsafe { filemap::mapping_set_error_raw(m, KernelError::Io) };
-        } else if let Some(i) = filemap::host_igrab(m) {
+            unsafe { filemap::mapping_set_error_raw(m.assume_live(), KernelError::Io) };
+        } else if let Some(i) = m.host_igrab() {
             // Not under I/O: a caller in thread context (an unlocked
             // buffer pins no inode), with a reference taken
             // SAFETY: the reference keeps the inode whole
@@ -1023,7 +1126,7 @@ unsafe fn create_empty_buffers<'a>(
     // SAFETY: the new ring, not yet shared
     let h = unsafe { &*head };
     for bh in ring(h) {
-        bh.b_state.fetch_or(b_state, Ordering::Relaxed);
+        bh.map.b_state.fetch_or(b_state, Ordering::Relaxed);
     }
     {
         let _g = m.i_private_lock.lock();
@@ -1052,7 +1155,7 @@ unsafe fn create_empty_buffers<'a>(
 /// The caller holds the page lock for `'a`.
 unsafe fn folio_create_buffers<'a>(inode: &Inode, phys: u64, b_state: u32) -> &'a BufferHead {
     assert!(
-        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+        crate::mm::alloc::sparse::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
     );
     // SAFETY: the caller holds the page lock
     if let Some(h) = unsafe { folio_buffers(phys) } {
@@ -1229,7 +1332,7 @@ fn ring_find(bdev: &BlockDevice, inode: &Inode, head: &BufferHead, block: u64) -
             "__find_get_block_slow() failed. block={}, b_blocknr={}, b_state={:#010x}, b_size={}, device {} blocksize: {}",
             block,
             head.blocknr(),
-            head.b_state.load(Ordering::Relaxed),
+            head.map.b_state.load(Ordering::Relaxed),
             head.size(),
             bdev.name,
             inode.blocksize()
@@ -1277,7 +1380,7 @@ pub fn bdev_getblk(bdev: &Arc<BlockDevice>, block: u64, size: usize) -> Result<B
 
 /// Read the locked buffer (Linux __bh_read): with `wait`, until done
 /// (EIO if it failed). Ownership of `BH_LOCK` transfers to `BhEndRead`.
-pub fn bh_read_locked(guard: BufferGuard<'_>, wait: bool) -> Result<(), KernelError> {
+fn bh_read_locked(guard: BufferGuard<'_>, wait: bool) -> Result<(), KernelError> {
     let bh = guard.bh();
     assert!(bh.locked());
     guard.disarm();
@@ -1298,7 +1401,7 @@ fn bh_read_nowait(bh: &BufferHead) {
 
 /// Start reading the buffer unless it is uptodate or locked (Linux
 /// bh_readahead)
-pub fn bh_readahead(bh: &BufferHead) {
+fn bh_readahead(bh: &BufferHead) {
     if !bh.uptodate()
         && let Some(guard) = BufferGuard::try_lock(bh)
         && !bh.uptodate()
@@ -1360,7 +1463,7 @@ pub fn sb_getblk(sb: &SuperBlock, block: u64) -> Result<BhRef, KernelError> {
 
 /// A get_block's mapping of `bh` to block `block` of the filesystem's
 /// device, one block long (Linux map_bh)
-pub fn map_bh(bh: &BufferHead, sb: &SuperBlock, block: u64) -> Result<(), KernelError> {
+pub fn map_bh(bh: &MapBh, sb: &SuperBlock, block: u64) -> Result<(), KernelError> {
     bh.set_bdev(sb_bdev(sb)?);
     bh.set_mapped();
     bh.set_blocknr(block);
@@ -1371,8 +1474,15 @@ pub fn map_bh(bh: &BufferHead, sb: &SuperBlock, block: u64) -> Result<(), Kernel
 // Dirtying (Linux mark_buffer_dirty, block_dirty_folio)
 
 /// Mark the uptodate buffer dirty, and its page and the page's inode
-/// (Linux mark_buffer_dirty): never sleeps
-pub fn mark_buffer_dirty(bh: &BufferHead) {
+/// (Linux mark_buffer_dirty): never sleeps.
+///
+/// # Safety
+/// The caller must guarantee that the host inode of `bh`'s page cannot enter
+/// `destroy_inode` while this runs (e.g. by holding the page lock
+/// [`FolioLock`] — prefer [`mark_buffer_dirty_locked`] — or by keeping the
+/// owning mounted `SuperBlock` / open `BlockDevice` alive for metadata
+/// buffers).
+pub unsafe fn mark_buffer_dirty(bh: &BufferHead) {
     debug_assert!(bh.uptodate(), "mark_buffer_dirty: buffer not uptodate");
     // The already-dirty case, its last check not before the caller's
     // change of the data
@@ -1394,12 +1504,25 @@ pub fn mark_buffer_dirty(bh: &BufferHead) {
         // SAFETY: a page's buffer, its page held by the ring's reference
         // (a map buffer has no page and is never passed here)
         if let Some(m) = unsafe { filemap::folio_mapping(phys, &g) } {
+            // SAFETY: caller contract keeps the host inode live before
+            // `destroy_inode` (page lock blocks `evict`'s `truncate_final`,
+            // or mounted superblock/open bdev pins `bd_inode`).
+            let m = unsafe { m.assume_live() };
             filemap::account_dirtied(m, phys);
             if let Some(inode) = filemap::host_inode(m) {
                 crate::fs::pageio::fs_writeback::mark_inode_dirty_pages(inode);
             }
         }
     }
+}
+
+/// Safe wrapper around [`mark_buffer_dirty`] when the caller holds `page`'s
+/// [`FolioLock`], which blocks `evict`'s `truncate_final` before `destroy_inode`.
+fn mark_buffer_dirty_locked(bh: &BufferHead, page: &FolioLock<'_>) {
+    debug_assert_eq!(bh.folio(), page.phys_u64());
+    // SAFETY: holding `FolioLock` on `bh`'s page prevents `truncate_final`
+    // from completing and entering `destroy_inode`.
+    unsafe { mark_buffer_dirty(bh) };
 }
 
 /// Dirty a buffered page: every buffer it has, then the page (Linux
@@ -1464,8 +1587,9 @@ const BUFFER_FLAGS_DISCARD: u32 = BH_MAPPED | BH_NEW | BH_REQ;
 fn discard_buffer(bh: &BufferHead) {
     let _guard = BufferGuard::lock(bh);
     bh.clear_dirty();
-    put_bdev(bh.b_bdev.swap(null_mut(), Ordering::AcqRel));
-    bh.b_state
+    put_bdev(bh.map.b_bdev.swap(null_mut(), Ordering::AcqRel));
+    bh.map
+        .b_state
         .fetch_and(!BUFFER_FLAGS_DISCARD, Ordering::Relaxed);
 }
 
@@ -1527,7 +1651,7 @@ fn drop_buffers(phys: u64, head: &BufferHead) -> bool {
 /// clean too. `m`: its mapping (None: removed from it). Never sleeps.
 pub fn try_to_free_buffers(m: Option<&AddressSpace>, phys: u64) -> bool {
     debug_assert!(
-        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+        crate::mm::alloc::sparse::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
     );
     if filemap::writeback(phys) {
         return false;
@@ -1623,7 +1747,7 @@ pub fn block_read_full_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetB
         }
         if !bh.mapped() {
             let mut err = false;
-            if this < lblock && get_block(inode, this, bh, false).is_err() {
+            if this < lblock && get_block(inode, this, bh.as_map(), false).is_err() {
                 err = true;
                 page_error = true;
             }
@@ -1674,7 +1798,7 @@ pub fn block_read_full_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetB
 /// synchronous and keeps the page locked: where Linux unlocks it after
 /// submitting, this waits for the writeback to end. EIO if a write
 /// failed (its buffer marked by `mark_buffer_write_io_error`).
-pub fn block_write_full_folio_locked(
+fn block_write_full_folio_locked(
     inode: &Inode,
     page: &FolioLock<'_>,
     get_block: GetBlock,
@@ -1695,13 +1819,13 @@ pub fn block_write_full_folio_locked(
             bh.set_uptodate();
         } else if !bh.mapped() && bh.dirty() {
             debug_assert_eq!(bh.size() as u64, blocksize);
-            if let Err(e) = get_block(inode, block, bh, true) {
+            if let Err(e) = get_block(inode, block, bh.as_map(), true) {
                 err = Err(e);
                 break;
             }
             if bh.test_clear(BH_NEW) {
                 // Block device mappings never come here
-                clean_bdev_bh_alias(bh);
+                clean_bdev_bh_alias(bh.as_map());
             }
         }
     }
@@ -1797,7 +1921,7 @@ pub fn block_write_full_folio(
 
 /// A newly allocated block's device-cache alias stops being written
 /// (Linux clean_bdev_bh_alias)
-pub(crate) fn clean_bdev_bh_alias(bh: &BufferHead) {
+pub(crate) fn clean_bdev_bh_alias(bh: &MapBh) {
     if let Some(b) = bh.bdev() {
         clean_bdev_aliases(&b, bh.blocknr(), 1);
     }
@@ -1806,7 +1930,7 @@ pub(crate) fn clean_bdev_bh_alias(bh: &BufferHead) {
 /// New buffers of the locked page in [from, to) are zeroed if the page
 /// is not uptodate, marked uptodate and dirty, and no longer new (Linux
 /// folio_zero_new_buffers)
-pub fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
+fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
@@ -1822,7 +1946,7 @@ pub fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
                 bh.set_uptodate();
             }
             bh.clear(BH_NEW);
-            mark_buffer_dirty(bh);
+            mark_buffer_dirty_locked(bh, page);
         }
         block_start = block_end;
     }
@@ -1874,16 +1998,16 @@ pub fn block_write_begin_int(
         }
         bh.clear(BH_NEW);
         if !bh.mapped() {
-            if let Err(e) = get_block(inode, this, bh, true) {
+            if let Err(e) = get_block(inode, this, bh.as_map(), true) {
                 err = Err(e);
                 break;
             }
             if bh.new_block() {
-                clean_bdev_bh_alias(bh);
+                clean_bdev_bh_alias(bh.as_map());
                 if folio_up {
                     bh.clear(BH_NEW);
                     bh.set_uptodate();
-                    mark_buffer_dirty(bh);
+                    mark_buffer_dirty_locked(bh, page);
                     continue;
                 }
                 if be > to || bs < from {
@@ -1918,7 +2042,7 @@ pub fn block_write_begin_int(
 /// Bytes [from, to) of the locked `page` were written: their buffers are
 /// uptodate and dirty, and the page uptodate if every buffer now is
 /// (Linux block_commit_write)
-pub fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
+fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
     let phys = page.phys_u64();
     // SAFETY: `page` holds the page lock
     let Some(head) = (unsafe { folio_buffers(phys) }) else {
@@ -1935,7 +2059,7 @@ pub fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
             }
         } else {
             bh.set_uptodate();
-            mark_buffer_dirty(bh);
+            mark_buffer_dirty_locked(bh, page);
         }
         bh.clear(BH_NEW);
         block_start = block_end;
@@ -2099,7 +2223,7 @@ pub fn block_truncate_page(
         .expect("a page's buffers cover it");
     let r = (|| {
         if !bh.mapped() {
-            get_block(inode, iblock, bh, false)?;
+            get_block(inode, iblock, bh.as_map(), false)?;
             // Unmapped? It's a hole - nothing to do
             if !bh.mapped() {
                 return Ok(());
@@ -2116,7 +2240,7 @@ pub fn block_truncate_page(
             }
         }
         page.zero_range(offset, blocksize - length);
-        mark_buffer_dirty(bh);
+        mark_buffer_dirty_locked(bh, page.as_lock());
         Ok(())
     })();
     drop(page);
@@ -2126,7 +2250,7 @@ pub fn block_truncate_page(
 /// The device block of file block `block` through `get_block`, without
 /// allocating; 0 for a hole or an error (Linux generic_block_bmap)
 pub fn generic_block_bmap(inode: &Inode, block: u64, get_block: GetBlock) -> u64 {
-    let tmp = BufferHead::new_map(buffer_size(inode));
+    let tmp = MapBh::new(buffer_size(inode));
     let _ = get_block(inode, block, &tmp, false);
     if tmp.mapped() { tmp.blocknr() } else { 0 }
 }
@@ -2388,7 +2512,7 @@ fn remove_assoc_queue(bh: &BufferHead) {
 }
 
 /// Buffers are on the list (Linux mmb_has_buffers)
-pub fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
+fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
     !mmb.lock.lock().list.is_empty()
 }
 
@@ -2396,12 +2520,16 @@ pub fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
 /// mmb_mark_buffer_dirty); a buffer on another list stays there
 ///
 /// # Safety
-/// `mmb` stays at its address while buffers are on it, and its memory
-/// is freed only by its drop (which waits a grace period) or a grace
-/// period after an `mmb_invalidate` (Linux frees the inode holding it
-/// by RCU).
+/// - `mmb` stays at its address while buffers are on it, and its memory
+///   is freed only by its drop (which waits a grace period) or a grace
+///   period after an `mmb_invalidate` (Linux frees the inode holding it
+///   by RCU).
+/// - The host inode of `bh`'s page must stay live (e.g. a mounted
+///   superblock's block device) so `mark_buffer_dirty` cannot race
+///   `destroy_inode`.
 pub unsafe fn mmb_mark_buffer_dirty(bh: &BufferHead, mmb: &MappingMetadataBhs) {
-    mark_buffer_dirty(bh);
+    // SAFETY: caller contract keeps `bh`'s host inode live.
+    unsafe { mark_buffer_dirty(bh) };
     if !bh.b_mmb.load(Ordering::Acquire).is_null() {
         return;
     }
@@ -2789,6 +2917,37 @@ mod tests {
         // SAFETY: on `tmp`
         unsafe { h.next().b_assoc_buffers.del() };
         assert!(tmp.is_empty() && !h.b_assoc_buffers.is_listed());
+        free(head);
+    }
+
+    #[test]
+    fn map_bh_lifecycle() {
+        let map = MapBh::new(4096);
+        assert_eq!(map.size(), 4096);
+        assert_eq!(map.blocknr(), u64::MAX);
+        assert!(!map.mapped() && !map.new_block() && !map.uptodate());
+        assert!(map.bdev().is_none());
+
+        map.set_mapped();
+        map.set_new();
+        map.set_uptodate();
+        map.set_blocknr(42);
+        map.set_size(8192);
+        assert!(map.mapped() && map.new_block() && map.uptodate());
+        assert_eq!(map.blocknr(), 42);
+        assert_eq!(map.size(), 8192);
+
+        map.clear_state();
+        assert!(!map.mapped() && !map.new_block() && !map.uptodate());
+
+        // Embedded MapBh shares state with its owning BufferHead.
+        let head = ring_of(0x6000, 1024);
+        // SAFETY: the test's ring
+        let h = unsafe { &*head };
+        h.as_map().set_mapped();
+        h.as_map().set_blocknr(99);
+        assert!(h.mapped());
+        assert_eq!(h.blocknr(), 99);
         free(head);
     }
 }

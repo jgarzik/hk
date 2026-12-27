@@ -1,11 +1,11 @@
 //! netlink message and attribute encoding (Linux include/net/netlink.h,
 //! lib/nlattr.c)
 //!
-//! `Msg` builds one message (header, fixed family header, attributes,
-//! nests); `NlBuf` appends messages to a buffer allocated beforehand,
-//! EMSGSIZE when full (nlmsg_put/nla_put into an skb); `parse` splits a
-//! request's attributes into a table indexed by type, rejecting
-//! malformed ones like Linux's deprecated (liberal) validation.
+//! `NlBuf` appends messages to a buffer allocated beforehand (`nlmsg_new`),
+//! returning `EMSGSIZE` when full (`nlmsg_put`/`nla_put` into an skb);
+//! `Attrs::parse` splits a request's attributes into a table indexed by
+//! type, rejecting malformed ones like Linux's deprecated (liberal)
+//! validation.
 
 use crate::util::string::strnlen;
 use alloc::vec::Vec;
@@ -53,100 +53,6 @@ impl Hdr {
             #[cfg(test)]
             pid: u32_at(12),
         })
-    }
-}
-
-/// One message under construction
-pub struct Msg {
-    buf: Vec<u8>,
-}
-
-impl Msg {
-    /// Start a message: header with the given type/flags/seq/portid
-    pub fn new(ty: u16, flags: u16, seq: u32, pid: u32) -> Self {
-        let mut buf = Vec::with_capacity(256);
-        buf.extend_from_slice(&0u32.to_ne_bytes());
-        buf.extend_from_slice(&ty.to_ne_bytes());
-        buf.extend_from_slice(&flags.to_ne_bytes());
-        buf.extend_from_slice(&seq.to_ne_bytes());
-        buf.extend_from_slice(&pid.to_ne_bytes());
-        Self { buf }
-    }
-
-    /// Append raw bytes (fixed headers), padded to 4
-    pub fn put(&mut self, data: &[u8]) -> &mut Self {
-        self.buf.extend_from_slice(data);
-        self.pad();
-        self
-    }
-
-    fn pad(&mut self) {
-        while !self.buf.len().is_multiple_of(4) {
-            self.buf.push(0);
-        }
-    }
-
-    /// Attribute with a raw payload (skipped if it cannot be encoded,
-    /// like nla_put's EMSGSIZE)
-    pub fn attr(&mut self, ty: u16, data: &[u8]) -> &mut Self {
-        if self.hdr(ty, data.len()) {
-            self.put(data);
-        }
-        self
-    }
-
-    /// Attribute header for a `len`-byte payload; false (nothing
-    /// written) if nla_len cannot hold it
-    fn hdr(&mut self, ty: u16, len: usize) -> bool {
-        let Ok(len) = u16::try_from(NLA_HDRLEN + len) else {
-            return false;
-        };
-        self.buf.extend_from_slice(&len.to_ne_bytes());
-        self.buf.extend_from_slice(&ty.to_ne_bytes());
-        true
-    }
-
-    pub fn u8(&mut self, ty: u16, v: u8) -> &mut Self {
-        self.attr(ty, &[v])
-    }
-
-    pub fn u32(&mut self, ty: u16, v: u32) -> &mut Self {
-        self.attr(ty, &v.to_ne_bytes())
-    }
-
-    /// NUL-terminated string attribute
-    pub fn str(&mut self, ty: u16, s: &str) -> &mut Self {
-        if self.hdr(ty, s.len() + 1) {
-            self.buf.extend_from_slice(s.as_bytes());
-            self.put(&[0]);
-        }
-        self
-    }
-
-    /// Open a nested attribute; returns its offset for `nest_end`
-    pub fn nest_start(&mut self, ty: u16) -> usize {
-        let off = self.buf.len();
-        self.attr(ty | NLA_F_NESTED, &[]);
-        off
-    }
-
-    /// Close a nest opened at `off`. A nest past nla_len's 16 bits is
-    /// cancelled (trimmed off) and EMSGSIZE (Linux nla_nest_end_safe,
-    /// then nla_nest_cancel), never written with a truncated length.
-    pub fn nest_end(&mut self, off: usize) -> Result<(), KernelError> {
-        let Ok(len) = u16::try_from(self.buf.len() - off) else {
-            self.buf.truncate(off);
-            return Err(KernelError::MessageTooLong);
-        };
-        self.buf[off..off + 2].copy_from_slice(&len.to_ne_bytes());
-        Ok(())
-    }
-
-    /// Finish: set nlmsg_len and return the bytes (length 4-aligned)
-    pub fn finish(mut self) -> Vec<u8> {
-        let len = self.buf.len() as u32;
-        self.buf[..4].copy_from_slice(&len.to_ne_bytes());
-        self.buf
     }
 }
 
@@ -276,6 +182,11 @@ impl<'a> NlBuf<'a> {
             let v = u16::from_ne_bytes([f[0], f[1]]) | flags;
             f.copy_from_slice(&v.to_ne_bytes());
         }
+    }
+
+    /// A u8 attribute (Linux nla_put_u8)
+    pub fn put_u8(&mut self, ty: u16, v: u8) -> Result<(), KernelError> {
+        self.put(ty, &[v])
     }
 
     /// A u16 attribute (Linux nla_put_u16)
@@ -507,12 +418,16 @@ mod tests {
 
     #[test]
     fn build_and_parse() {
-        let mut m = Msg::new(16, 2, 7, 9);
-        m.put(&[1, 2, 3]).u32(4, 1500).str(3, "eth0");
-        let n = m.nest_start(26);
-        m.u8(1, 5);
-        m.nest_end(n).unwrap();
-        let b = m.finish();
+        let sz = msg_size(3) + attr_size(4) + attr_size(5) + NLA_HDRLEN + attr_size(1);
+        let mut b = nlmsg_new(sz).unwrap();
+        let mut nb = NlBuf::new(&mut b, sz);
+        let m = nb.msg_put(16, 2, 7, 9, &[1, 2, 3]).unwrap();
+        nb.put_u32(4, 1500).unwrap();
+        nb.put_str(3, "eth0").unwrap();
+        let n = nb.nest_start(26 | NLA_F_NESTED).unwrap();
+        nb.put_u8(1, 5).unwrap();
+        nb.nest_end(n).unwrap();
+        nb.msg_end(m);
         assert_eq!(b.len() % 4, 0);
         let h = Hdr::parse(&b).unwrap();
         assert_eq!(h.len as usize, b.len());
@@ -526,18 +441,21 @@ mod tests {
 
     #[test]
     fn nest_overflow_cancels() {
-        let mut m = Msg::new(16, 0, 0, 0);
-        m.u32(4, 1);
-        let before = m.buf.len();
-        let n = m.nest_start(26);
-        let big = alloc::vec![0u8; 60_000];
-        m.attr(1, &big).attr(2, &big);
-        assert_eq!(m.nest_end(n), Err(KernelError::MessageTooLong));
-        assert_eq!(m.buf.len(), before);
-        let b = m.finish();
-        let a = Attrs::parse(&b[NLMSG_HDRLEN..], 30).unwrap();
-        assert_eq!(a.u32(4).unwrap(), Some(1));
-        assert!(a.get(26).is_none());
+        let cap = 130_000;
+        let mut b = nlmsg_new(cap).unwrap();
+        let mut nb = NlBuf::new(&mut b, cap);
+        let m = nb.msg_put(16, 0, 0, 0, &[]).unwrap();
+        let res = (|| -> Result<(), KernelError> {
+            nb.put_u32(4, 1)?;
+            let n = nb.nest_start(26 | NLA_F_NESTED)?;
+            let big = alloc::vec![0u8; 60_000];
+            nb.put(1, &big)?;
+            nb.put(2, &big)?;
+            nb.nest_end(n)
+        })();
+        assert_eq!(res, Err(KernelError::MessageTooLong));
+        assert_eq!(nb.msg_close(m, res), Err(KernelError::MessageTooLong));
+        assert!(b.is_empty());
     }
 
     /// Messages fill the buffer up to its limit; what does not fit is

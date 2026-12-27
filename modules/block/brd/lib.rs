@@ -173,12 +173,13 @@ fn brd_init() -> ModResult<BrdModuleState> {
     let bytes = u64::from(rd_size_kb) * 1024;
     let sectors = bytes >> SECTOR_SHIFT;
 
+    let owner = ModuleOwner::capture()?;
+
     if let Err(e) = register_blkdev(major::RAMDISK, "ramdisk") {
         printkln!("brd: register_blkdev failed: {}", e);
         return Err(e);
     }
 
-    let owner = ModuleOwner::capture();
     let limits = HkQueueLimits {
         rotational: false,
         nowait: true,

@@ -16,8 +16,8 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::net::device::{LinkWatchList, NetDevice};
-use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::core::device::{LinkWatchList, NetDevice};
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::sync::IrqSpinlock;
 use crate::task::sched::{TICK_MS, get_ticks};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
@@ -160,5 +160,10 @@ fn do_dev(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
 /// RTM_NEWLINK (Linux netif_state_change)
 fn state_change(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     let Some(net) = dev.net() else { return };
-    rtnl::call_netdevice_notifiers(rtnl, &net, dev, rtnl::NetdevEvent::ChangeCarrier);
+    crate::net::core::dev::call_netdevice_notifiers(
+        rtnl,
+        &net,
+        dev,
+        crate::net::core::dev::NetdevEvent::ChangeCarrier,
+    );
 }

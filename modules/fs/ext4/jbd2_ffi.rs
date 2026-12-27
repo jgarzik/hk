@@ -4,52 +4,31 @@
 //! `depends=jbd2` + DWARF CRCs in `ext4.ko`, and `depmod(8)` to write
 //! `kernel/fs/ext4/ext4.ko: kernel/fs/jbd2/jbd2.ko` into `modules.dep`.
 
-use core::ffi::c_void;
-use core::sync::atomic::{AtomicPtr, Ordering};
-
-use hk_mod::abi::HkBdev;
-use hk_mod::blk::Bdev;
-use hk_mod::err::{EIO, ENOMEM, ModResult, check};
-
-#[repr(C)]
-pub struct Jbd2Journal {
-    _opaque: [u8; 0],
-}
-
-#[repr(C)]
-pub struct Jbd2Handle {
-    _opaque: [u8; 0],
-}
-
 #[cfg(not(test))]
-unsafe extern "C" {
-    fn jbd2_journal_init_inode(
-        bdev: *const HkBdev,
-        blocksize: u32,
-        num_blocks: u64,
-        map_cb: extern "C" fn(*mut c_void, u64) -> u64,
-        map_ctx: *mut c_void,
-    ) -> *mut Jbd2Journal;
-    fn jbd2_journal_load(j: *mut Jbd2Journal, ro: bool) -> i32;
-    fn jbd2_journal_is_dirty(j: *const Jbd2Journal) -> bool;
-    fn jbd2_journal_start(j: *mut Jbd2Journal) -> *mut Jbd2Handle;
-    fn jbd2_journal_dirty_metadata(
-        h: *mut Jbd2Handle,
-        fs_block: u64,
-        data: *const u8,
-        len: usize,
-    ) -> i32;
-    fn jbd2_journal_stop(h: *mut Jbd2Handle) -> i32;
-    fn jbd2_journal_force_commit(j: *mut Jbd2Journal) -> i32;
-    fn jbd2_journal_destroy(j: *mut Jbd2Journal) -> i32;
-}
+use core::ffi::c_void;
+use core::sync::atomic::AtomicPtr;
+#[cfg(not(test))]
+use core::sync::atomic::Ordering;
+
+use hk_jbd2_abi::{HkJbd2Handle, HkJbd2Journal};
+#[cfg(not(test))]
+use hk_jbd2_abi::{
+    jbd2_journal_destroy, jbd2_journal_dirty_metadata, jbd2_journal_force_commit,
+    jbd2_journal_init_inode, jbd2_journal_is_dirty, jbd2_journal_load, jbd2_journal_start,
+    jbd2_journal_stop,
+};
+use hk_mod::blk::Bdev;
+#[cfg(not(test))]
+use hk_mod::err::check;
+use hk_mod::err::{EIO, ENOMEM, ModResult};
 
 /// Owned JBD2 journal instance attached to an `Ext4Sb`.
 pub struct Journal {
-    raw: AtomicPtr<Jbd2Journal>,
+    #[cfg_attr(test, allow(dead_code))]
+    raw: AtomicPtr<HkJbd2Journal>,
 }
 
-// SAFETY: `Jbd2Journal` serializes all access internally with its kernel `SleepMutex`.
+// SAFETY: `HkJbd2Journal` serializes all access internally with its kernel `SleepMutex`.
 unsafe impl Send for Journal {}
 // SAFETY: same internal serialization.
 unsafe impl Sync for Journal {}
@@ -183,7 +162,8 @@ impl Drop for Journal {
 
 /// Active JBD2 transaction handle (`Drop` calls `jbd2_journal_stop`).
 pub struct TxHandle {
-    raw: *mut Jbd2Handle,
+    #[cfg_attr(test, allow(dead_code))]
+    raw: *mut HkJbd2Handle,
 }
 
 impl TxHandle {

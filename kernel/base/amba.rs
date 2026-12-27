@@ -27,7 +27,7 @@ use crate::util::kalloc::{box_nofail, try_arc};
     all(target_arch = "x86_64", not(test)),
     expect(dead_code, reason = "aarch64 only")
 )]
-pub const AMBA_CID: u32 = 0xb105_f00d;
+const AMBA_CID: u32 = 0xb105_f00d;
 
 /// One match entry for an AMBA driver (`(dev.periphid & mask) == id`, Linux
 /// `struct amba_id`).
@@ -128,7 +128,7 @@ fn amba_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
     all(target_arch = "x86_64", not(test)),
     expect(dead_code, reason = "aarch64 only")
 )]
-pub unsafe fn read_primecell_ids(base: *const u8, size: usize) -> (u32, u32) {
+unsafe fn read_primecell_ids(base: *const u8, size: usize) -> (u32, u32) {
     if size < 0x1000 || !size.is_multiple_of(4) || !(base as usize).is_multiple_of(4) {
         return (0, 0);
     }
@@ -191,7 +191,7 @@ pub fn amba_device_register(
         name,
         bus: Some(amba_bus().clone()),
         data: Some(data),
-        attrs: Some(amba_attrs),
+        attrs: Some(&amba_attrs),
         ..Default::default()
     })
 }

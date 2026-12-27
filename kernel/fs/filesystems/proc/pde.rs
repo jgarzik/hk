@@ -20,9 +20,7 @@ use spin::Once;
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{
-    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link, current_time,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeRef, Link, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqBuf, SeqFile, SeqOps, try_generate};
 use crate::fs::superblock::SuperBlock;
@@ -30,13 +28,16 @@ use crate::io::poll::{DEFAULT_POLLMASK, PollTable};
 use crate::sync::RwSem;
 use crate::util::kalloc::try_arc;
 
-use super::{ProcPid, ProcfsInodeData, opts, pid, pid_ino, proc_setattr, proc_sysctl, set_data};
+use super::{
+    PROC_FILE_IOPS, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, base, opts, pid_ino,
+    proc_sysctl, set_data,
+};
 
 /// Root `/proc` inode number (Linux `PROC_ROOT_INO`).
-pub(super) const PROC_ROOT_INO: u64 = 1;
+const PROC_ROOT_INO: u64 = 1;
 
 /// Inode slot of `/proc/self` (`pid_ino(0, SELF_INO_SLOT)`).
-pub(super) const SELF_INO_SLOT: u64 = 999;
+const SELF_INO_SLOT: u64 = 999;
 
 /// First readdir position of PID entries in `/proc` root (Linux
 /// `FIRST_PROCESS_ENTRY`): static entries sit below it.
@@ -344,7 +345,7 @@ pub(super) fn instantiate_pde(
                     0,
                     current_time(),
                     sb,
-                    &PDE_FILE_IOPS,
+                    &PROC_FILE_IOPS,
                 )
                 .with_fop(&PDE_FILE_FOPS),
             )?;
@@ -457,7 +458,7 @@ fn create_self_link(parent: &Inode) -> Result<InodeRef, KernelError> {
 /// Inode operations for `/proc` PDE directories (both root and subdirectories).
 pub(super) struct PdeDirIops;
 
-impl InodeOps for PdeDirIops {
+impl ProcInodeOps for PdeDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let Some(ProcfsInodeData::Pde(pde)) = dir.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
@@ -481,38 +482,20 @@ impl InodeOps for PdeDirIops {
                 && let Some(t) = p.task()
                 && opts::with(dir, |o| o.visible(&t)).unwrap_or(true)
             {
-                return Ok(Found::positive(pid::create_pid_dir_inode(dir, p, &t)?));
+                return Ok(Found::positive(base::create_pid_dir_inode(dir, p, &t)?));
             }
         }
 
         Err(KernelError::NotFound)
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-pub(super) static PDE_DIR_IOPS: PdeDirIops = PdeDirIops;
+pub(super) static PDE_DIR_IOPS: ProcIops<PdeDirIops> = ProcIops(PdeDirIops);
 
 /// File operations for `/proc` PDE directories (both root and subdirectories).
 pub(super) struct PdeDirFops;
 
 impl FileOps for PdeDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let Some(ProcfsInodeData::Pde(pde)) = inode.data::<ProcfsInodeData>() else {
@@ -602,30 +585,11 @@ fn readdir_emit_pids(root: &Inode, ctx: &mut DirContext<'_>) -> Result<(), Kerne
     Ok(())
 }
 
-/// Inode operations for registered `/proc` regular files.
-pub(super) struct PdeFileIops;
-
-impl InodeOps for PdeFileIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
-}
-
-pub(super) static PDE_FILE_IOPS: PdeFileIops = PdeFileIops;
-
 /// File operations for registered `/proc` regular files (`Single`,
 /// `Seq`, `File`), backed by [`SeqFile`].
 pub(super) struct PdeFileFops;
 
 impl FileOps for PdeFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// PDE files fail `mmap` with `EIO` (Linux `pde_mmap`).
     fn mmap(
         &self,
@@ -716,13 +680,9 @@ impl FileOps for PdeFileFops {
 pub(super) static PDE_FILE_FOPS: PdeFileFops = PdeFileFops;
 
 /// Inode operations for fixed `/proc` symlinks (`/proc/mounts`, `/proc/net`).
-pub(super) struct PdeLinkIops;
+struct PdeLinkIops;
 
-impl InodeOps for PdeLinkIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for PdeLinkIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
         let Some(ProcfsInodeData::Pde(pde)) = inode.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
@@ -733,47 +693,33 @@ impl InodeOps for PdeLinkIops {
         }
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         self.readlink(inode).map(Link::Text)
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-pub(super) static PDE_LINK_IOPS: PdeLinkIops = PdeLinkIops;
+static PDE_LINK_IOPS: ProcIops<PdeLinkIops> = ProcIops(PdeLinkIops);
 
 /// Inode operations for `/proc/self` (supports RCU `get_link`).
-pub(super) struct ProcSelfIops;
+struct ProcSelfIops;
 
-impl InodeOps for ProcSelfIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for ProcSelfIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
-        pid::self_link(inode)
+        base::self_link(inode)
     }
 
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return match inode.data::<ProcfsInodeData>() {
-                Some(ProcfsInodeData::SelfLink { opts }) => {
-                    pid::self_link_rcu(opts.as_deref()).map(Link::Text)
-                }
-                _ => Err(KernelError::NoChild),
-            };
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
+        base::self_link(inode).map(Link::Text)
+    }
+
+    fn get_link_rcu(&self, inode: crate::fs::inode::RcuInode<'_>) -> Result<Link, KernelError> {
+        match inode.data::<ProcfsInodeData>() {
+            Some(ProcfsInodeData::SelfLink { opts }) => {
+                base::self_link_rcu(opts.as_deref()).map(Link::Text)
+            }
+            _ => Err(KernelError::NoChild),
         }
-        pid::self_link(inode).map(Link::Text)
-    }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
     }
 }
 
-pub(super) static PROC_SELF_IOPS: ProcSelfIops = ProcSelfIops;
+static PROC_SELF_IOPS: ProcIops<ProcSelfIops> = ProcIops(ProcSelfIops);

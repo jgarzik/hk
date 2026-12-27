@@ -24,7 +24,33 @@ use super::cb::{DSACK_SEEN, Out, Seq, TcpCb, flags, skb_mstamp_us};
 use super::output::{SACK_BASE, SACK_PERBLOCK};
 use super::recovery::{CaState, flag, seglen, tag};
 use crate::net::mib::*;
-use crate::net::skb::{NUM_SACKS, Sacks};
+
+/// Most SACK blocks an option carries (Linux TCP_NUM_SACKS)
+pub const NUM_SACKS: usize = 4;
+
+/// The blocks of a SACK option, [start, end) each, in option order
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sacks {
+    pub n: u8,
+    pub b: [(Seq, Seq); NUM_SACKS],
+}
+
+impl Sacks {
+    pub fn blocks(&self) -> &[(Seq, Seq)] {
+        &self.b[..usize::from(self.n).min(NUM_SACKS)]
+    }
+
+    /// Append a block; returns false if full (`NUM_SACKS`).
+    pub fn push(&mut self, blk: (Seq, Seq)) -> bool {
+        let i = usize::from(self.n);
+        if i >= NUM_SACKS {
+            return false;
+        }
+        self.b[i] = blk;
+        self.n += 1;
+        true
+    }
+}
 
 /// Option space of a header (Linux MAX_TCP_OPTION_SPACE)
 const MAX_OPTION_SPACE: u32 = 40;
@@ -53,7 +79,7 @@ impl Dsack {
 }
 
 /// Linux tcp_sack_extend: grow `sp` over [`seq`, `end`) if they touch
-pub(super) fn sack_extend(sp: &mut (Seq, Seq), seq: Seq, end: Seq) -> bool {
+fn sack_extend(sp: &mut (Seq, Seq), seq: Seq, end: Seq) -> bool {
     if seq.before_eq(sp.1) && sp.0.before_eq(end) {
         if seq.before(sp.0) {
             sp.0 = seq;
@@ -78,7 +104,7 @@ impl TcpCb {
     }
 
     /// Count a D-SACK started for [`seq`, ..) (Linux tcp_dsack_set's MIB)
-    pub(super) fn dsack_count(&self, seq: Seq) {
+    fn dsack_count(&self, seq: Seq) {
         self.net_stat(if seq.before(self.rcv_nxt) {
             LINUX_MIB_TCPDSACKOLDSENT
         } else {

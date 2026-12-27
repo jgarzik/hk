@@ -43,7 +43,7 @@ fn canary_wait(phase: u64) -> bool {
 /// another frame (`ioremap::retarget`: clear, flush_tlb_kernel_range,
 /// map): the reader must see the new frame. A missed cross-CPU flush
 /// leaves it reading the old one through its TLB (x86 under KVM).
-pub(super) fn run() -> Result<(), (&'static str, u64)> {
+pub(super) fn run() -> TestResult {
     const OLD: u64 = 0x01d0_1d01_d01d_0001;
     const NEW: u64 = 0x0ee0_0ee0_0ee0_0002;
     let me = crate::cpu::this_id();

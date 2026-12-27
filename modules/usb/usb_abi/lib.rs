@@ -21,7 +21,7 @@ use core::mem::MaybeUninit;
 
 #[cfg(not(test))]
 use hk_mod::dev::DeviceRef;
-use hk_mod::drv_abi::{HkBus, HkDevice};
+use hk_mod::drv_abi::HkDevice;
 #[cfg(not(test))]
 use hk_mod::err::{EINVAL, ENODEV, ENOMEM, ModResult};
 #[cfg(not(test))]
@@ -796,91 +796,124 @@ pub struct HkUsbIntfInfo {
 // Symbols exported by `usbcore.ko` (`__ksymtab`)
 // ============================================================================
 
-unsafe extern "C" {
-    pub fn hk_usb_bus() -> *const HkBus;
+#[doc(hidden)]
+pub use hk_mod as __hk_mod;
 
-    // HCD side (`xhci_hcd.ko`)
-    pub fn hk_usb_hcd_alloc(ops: *const HkUsbHcdOps, err_out: *mut i32) -> *mut HkUsbHcd;
-    pub fn hk_usb_hcd_remove(hcd: *mut HkUsbHcd);
-    pub fn hk_usb_hcd_put(hcd: *mut HkUsbHcd);
-    pub fn hk_usb_register_root_hub(
-        hcd: *mut HkUsbHcd,
-        hcd_dev: *const HkDevice,
-        super_speed: bool,
-        rh_ports: *const u8,
-        rh_ports_len: usize,
-        err_out: *mut i32,
-    ) -> *mut HkUsbRootHub;
-    pub fn hk_usb_unregister_root_hub(rh: *mut HkUsbRootHub);
-    pub fn hk_usb_urb_get(urb: *const HkUsbUrb) -> *mut HkUsbUrb;
-    pub fn hk_usb_urb_put(urb: *mut HkUsbUrb);
-    pub fn hk_usb_urb_mark_unlinked(urb: *const HkUsbUrb, status_code: i32) -> i32;
-    pub fn hk_usb_hcd_giveback_urb(urb: *mut HkUsbUrb, status_code: i32, actual_length: usize);
+/// Single-source C-ABI symbol table exported by `usbcore.ko` (`__ksymtab`).
+#[macro_export]
+macro_rules! usb_syms {
+    ($($mode:tt)+) => {
+        $crate::__hk_mod::__hk_abi::__hk_syms_expand! {
+            $($mode)+;
+            safe fn hk_usb_bus() -> *const $crate::__hk_mod::drv_abi::HkBus;
 
-    // Driver & interface side (`usb_storage.ko`, `ftdi_sio.ko`, `usbhid.ko`)
-    pub fn hk_usb_driver_register(
-        name: *const u8,
-        name_len: usize,
-        mod_name: *const u8,
-        mod_name_len: usize,
-        ids: *const UsbDeviceId,
-        id_count: usize,
-        ops: *const HkUsbDriverOps,
-    ) -> *mut HkUsbDrv;
-    pub fn hk_usb_driver_unregister(drv: *mut HkUsbDrv);
-    pub fn hk_usb_intf_from_device(dev: *const HkDevice) -> *mut HkUsbIntf;
-    pub fn hk_usb_intf_get(intf: *const HkUsbIntf) -> *mut HkUsbIntf;
-    pub fn hk_usb_intf_put(intf: *mut HkUsbIntf);
-    pub fn hk_usb_intf_info(intf: *const HkUsbIntf, out: *mut HkUsbIntfInfo) -> bool;
+            // HCD side (`xhci_hcd.ko`)
+            unsafe fn hk_usb_hcd_alloc(
+                ops: *const $crate::HkUsbHcdOps,
+                err_out: *mut i32,
+            ) -> *mut $crate::HkUsbHcd;
+            unsafe fn hk_usb_hcd_remove(hcd: *mut $crate::HkUsbHcd);
+            unsafe fn hk_usb_hcd_put(hcd: *mut $crate::HkUsbHcd);
+            unsafe fn hk_usb_register_root_hub(
+                hcd: *mut $crate::HkUsbHcd,
+                hcd_dev: *const $crate::__hk_mod::drv_abi::HkDevice,
+                super_speed: bool,
+                rh_ports: *const u8,
+                rh_ports_len: usize,
+                err_out: *mut i32,
+            ) -> *mut $crate::HkUsbRootHub;
+            unsafe fn hk_usb_unregister_root_hub(rh: *mut $crate::HkUsbRootHub);
+            unsafe fn hk_usb_urb_get(urb: *const $crate::HkUsbUrb) -> *mut $crate::HkUsbUrb;
+            unsafe fn hk_usb_urb_put(urb: *mut $crate::HkUsbUrb);
+            unsafe fn hk_usb_urb_mark_unlinked(
+                urb: *const $crate::HkUsbUrb,
+                status_code: i32,
+            ) -> i32;
+            unsafe fn hk_usb_hcd_giveback_urb(
+                urb: *mut $crate::HkUsbUrb,
+                status_code: i32,
+                actual_length: usize,
+            );
 
-    // Synchronous & async transfers
-    pub fn hk_usb_control_msg(
-        intf: *const HkUsbIntf,
-        setup: *const SetupPacket,
-        data: *mut u8,
-        data_len: usize,
-        timeout_ms: u64,
-        actual_out: *mut usize,
-    ) -> i32;
-    pub fn hk_usb_bulk_msg(
-        intf: *const HkUsbIntf,
-        ep: u8,
-        is_in: bool,
-        data: *mut u8,
-        data_len: usize,
-        timeout_ms: u64,
-        actual_out: *mut usize,
-    ) -> i32;
-    pub fn hk_usb_clear_halt(intf: *const HkUsbIntf, ep: u8, is_in: bool, timeout_ms: u64) -> i32;
-    pub fn hk_usb_urb_new(
-        intf: *const HkUsbIntf,
-        ep_type: EndpointType,
-        ep_addr: u8,
-        setup: *const SetupPacket,
-        buf_size: usize,
-        complete: unsafe extern "C" fn(ctx: *mut c_void, urb: *const HkUsbUrb),
-        complete_ctx: *mut c_void,
-        drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
-    ) -> *mut HkUsbUrb;
-    pub fn hk_usb_urb_fill(
-        urb: *const HkUsbUrb,
-        data: *const u8,
-        len: usize,
-        filled_out: *mut usize,
-    ) -> i32;
-    pub fn hk_usb_urb_copy_out(
-        urb: *const HkUsbUrb,
-        dst: *mut u8,
-        dst_len: usize,
-        copied_out: *mut usize,
-    ) -> i32;
-    pub fn hk_usb_urb_submit(urb: *const HkUsbUrb) -> i32;
-    pub fn hk_usb_urb_unlink(urb: *const HkUsbUrb) -> i32;
-    pub fn hk_usb_urb_kill(urb: *const HkUsbUrb);
-    pub fn hk_usb_urb_poison(urb: *const HkUsbUrb);
-    pub fn hk_usb_urb_status(urb: *const HkUsbUrb) -> i32;
-    pub fn hk_usb_urb_actual_length(urb: *const HkUsbUrb) -> usize;
+            // Driver & interface side (`usb_storage.ko`, `ftdi_sio.ko`, `usbhid.ko`)
+            unsafe fn hk_usb_driver_register(
+                name: *const u8,
+                name_len: usize,
+                mod_name: *const u8,
+                mod_name_len: usize,
+                ids: *const $crate::UsbDeviceId,
+                id_count: usize,
+                owner: *const $crate::__hk_mod::drv_abi::HkModWeak,
+                ops: *const $crate::HkUsbDriverOps,
+            ) -> *mut $crate::HkUsbDrv;
+            unsafe fn hk_usb_driver_unregister(drv: *mut $crate::HkUsbDrv);
+            unsafe fn hk_usb_intf_from_device(
+                dev: *const $crate::__hk_mod::drv_abi::HkDevice,
+            ) -> *mut $crate::HkUsbIntf;
+            unsafe fn hk_usb_intf_get(intf: *const $crate::HkUsbIntf) -> *mut $crate::HkUsbIntf;
+            unsafe fn hk_usb_intf_put(intf: *mut $crate::HkUsbIntf);
+            unsafe fn hk_usb_intf_info(
+                intf: *const $crate::HkUsbIntf,
+                out: *mut $crate::HkUsbIntfInfo,
+            ) -> bool;
+
+            // Synchronous & async transfers
+            unsafe fn hk_usb_control_msg(
+                intf: *const $crate::HkUsbIntf,
+                setup: *const $crate::SetupPacket,
+                data: *mut u8,
+                data_len: usize,
+                timeout_ms: u64,
+                actual_out: *mut usize,
+            ) -> i32;
+            unsafe fn hk_usb_bulk_msg(
+                intf: *const $crate::HkUsbIntf,
+                ep: u8,
+                is_in: bool,
+                data: *mut u8,
+                data_len: usize,
+                timeout_ms: u64,
+                actual_out: *mut usize,
+            ) -> i32;
+            unsafe fn hk_usb_clear_halt(
+                intf: *const $crate::HkUsbIntf,
+                ep: u8,
+                is_in: bool,
+                timeout_ms: u64,
+            ) -> i32;
+            unsafe fn hk_usb_urb_new(
+                intf: *const $crate::HkUsbIntf,
+                ep_type: $crate::EndpointType,
+                ep_addr: u8,
+                setup: *const $crate::SetupPacket,
+                buf_size: usize,
+                complete: unsafe extern "C" fn(ctx: *mut core::ffi::c_void, urb: *const $crate::HkUsbUrb),
+                complete_ctx: *mut core::ffi::c_void,
+                drop_ctx: Option<unsafe extern "C" fn(ctx: *mut core::ffi::c_void)>,
+            ) -> *mut $crate::HkUsbUrb;
+            unsafe fn hk_usb_urb_fill(
+                urb: *const $crate::HkUsbUrb,
+                data: *const u8,
+                len: usize,
+                filled_out: *mut usize,
+            ) -> i32;
+            unsafe fn hk_usb_urb_copy_out(
+                urb: *const $crate::HkUsbUrb,
+                dst: *mut u8,
+                dst_len: usize,
+                copied_out: *mut usize,
+            ) -> i32;
+            unsafe fn hk_usb_urb_submit(urb: *const $crate::HkUsbUrb) -> i32;
+            unsafe fn hk_usb_urb_unlink(urb: *const $crate::HkUsbUrb) -> i32;
+            unsafe fn hk_usb_urb_kill(urb: *const $crate::HkUsbUrb);
+            unsafe fn hk_usb_urb_poison(urb: *const $crate::HkUsbUrb);
+            unsafe fn hk_usb_urb_status(urb: *const $crate::HkUsbUrb) -> i32;
+            unsafe fn hk_usb_urb_actual_length(urb: *const $crate::HkUsbUrb) -> usize;
+        }
+    };
 }
+
+usb_syms!(@extern_imports);
 
 // ============================================================================
 // Safe Rust driver registration wrapper for USB interface drivers
@@ -924,6 +957,7 @@ impl UsbDriverReg {
         name: &str,
         mod_name: Option<&str>,
         ids: &[UsbDeviceId],
+        owner: Option<&hk_mod::sync::ModuleOwner>,
         driver: D,
     ) -> ModResult<Self> {
         struct BoundWrap<D: UsbDriverOps> {
@@ -1020,8 +1054,9 @@ impl UsbDriverReg {
             Some(m) => (m.as_ptr(), m.len()),
             None => (core::ptr::null(), 0),
         };
-        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `usbcore.ko`
-        // invokes `drop_ctx` unconditionally on error.
+        let owner_ptr = owner.map_or(core::ptr::null(), hk_mod::sync::ModuleOwner::as_ptr);
+        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `owner_ptr` is
+        // null or live; `usbcore.ko` invokes `drop_ctx` unconditionally on error.
         let raw = unsafe {
             hk_usb_driver_register(
                 name.as_ptr(),
@@ -1030,6 +1065,7 @@ impl UsbDriverReg {
                 mlen,
                 ids.as_ptr(),
                 ids.len(),
+                owner_ptr,
                 &raw const ops,
             )
         };

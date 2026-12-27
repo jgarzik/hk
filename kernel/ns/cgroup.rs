@@ -17,7 +17,6 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use spin::LazyLock;
 
 use crate::cgroup::{CGROUP_ROOT, Cgroup};
 
@@ -46,7 +45,7 @@ impl CgroupNamespace {
                 .root_cgroup()
                 .expect("cgroup: cgroup_init_early runs first"),
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::CGROUP_INIT)),
-            user_ns: super::INIT_USER_NS.clone(),
+            user_ns: super::init_user_ns().clone(),
         });
         // Linux cgroup_init: ns_tree_add(&init_cgroup_ns)
         super::tree::add(
@@ -91,5 +90,26 @@ impl CgroupNamespace {
 }
 
 /// Initial (root) cgroup namespace
-pub static INIT_CGROUP_NS: LazyLock<Arc<CgroupNamespace>> =
-    LazyLock::new(CgroupNamespace::new_init);
+static INIT_CGROUP_NS: spin::Once<Arc<CgroupNamespace>> = spin::Once::new();
+
+/// Initialize the initial cgroup namespace at boot (after `cgroup_init_early`).
+pub fn init() {
+    INIT_CGROUP_NS.call_once(CgroupNamespace::new_init);
+}
+
+/// Borrow the initial (root) cgroup namespace (Linux `&init_cgroup_ns`).
+pub fn init_cgroup_ns() -> &'static Arc<CgroupNamespace> {
+    #[cfg(not(test))]
+    {
+        INIT_CGROUP_NS
+            .get()
+            .expect("ns: init_cgroup_ns accessed before ns::init")
+    }
+    #[cfg(test)]
+    {
+        INIT_CGROUP_NS.call_once(|| {
+            crate::cgroup::cgroup_init_early();
+            CgroupNamespace::new_init()
+        })
+    }
+}

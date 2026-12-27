@@ -31,27 +31,27 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::csum::{csum, finish};
-use crate::net::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::csum::{csum, finish};
+use crate::net::core::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::skb::SkBuff;
+use crate::net::core::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP};
 use crate::net::inet::icmp::{IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    self, IPPROTO_ICMPV6, IPV6_MTU, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f,
-    parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
+    self, IPV6_MTU, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f, parse_sin6,
+    parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::{ICMPV6_HLEN, Icmp6Err, ty as icmp6_ty};
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
 use crate::net::inet6::route::ip6_route_output;
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_OOB, MSG_PROBE, MSG_TRUNC, RecvMsg, SendMsg};
-use crate::net::skb::SkBuff;
-use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
-    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOL_SOCKET, shut_bits,
+    AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, shut_bits,
 };
-use crate::net::uapi::{Family, RouteType};
-use crate::net::{IpAddr, NetNamespace, udp};
+use crate::net::uapi::{Family, IPPROTO_ICMPV6, RouteType};
+use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
 use crate::util::error::KernelError;
@@ -88,7 +88,7 @@ struct Ping6 {
 }
 
 /// A dual-stack family-aware ping socket (`AF_INET` or `AF_INET6`).
-pub struct PingSock {
+struct PingSock {
     sk: Sock,
     family: Family,
     /// Every ping socket's (Linux inet_sock): an `AF_INET` socket's
@@ -159,7 +159,7 @@ pub fn create6() -> Result<Arc<dyn ProtoOps>, KernelError> {
 
 fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
     let inet6 = Inet6::new(&net);
-    let sk = Sock::new(net, AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    let sk = Sock::new(net, AF_INET6, SOCK_DGRAM, i32::from(IPPROTO_ICMPV6));
     // INET_PROTOSW_REUSE
     sk.set_flag(sf::REUSEADDR, true);
     try_arc_cyclic(|me| PingSock {
@@ -364,7 +364,7 @@ impl PingSock {
             return Err(KernelError::InvalidArgument);
         }
         let daddr = self.dest4(inet, m)?;
-        let c = udp::tx_cmsgs(&self.sk, &m.control)?;
+        let c = af_inet::tx_cmsgs(&self.sk, &m.control)?;
         let a = inet.get();
         let oif = if c.oif != 0 {
             c.oif
@@ -497,7 +497,18 @@ impl PingSock {
             .unwrap_or_else(|| inet6.unicast_hops(rt.hoplimit));
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
         self.sk.net.mib.icmp6_out_count(icmp6_ty::ECHO_REQUEST);
-        ipv6::ip6_output(&self.sk.net, &rt, skb, NEXTHDR_ICMP, hops, tclass, 0)?;
+        ipv6::ip6_output(
+            &self.sk.net,
+            &rt,
+            skb,
+            ipv6::Ip6Tx {
+                nexthdr: NEXTHDR_ICMP,
+                hop_limit: hops,
+                tclass,
+                flow_label: 0,
+                mc_loop: inet6.flag(ip6f::MC_LOOP),
+            },
+        )?;
         Ok(len)
     }
 }
@@ -578,43 +589,28 @@ impl ProtoOps for PingSock {
                 self.connected.store(false, Ordering::Release);
                 Ok(())
             }
-            Some(Ping6 { addr, .. }) => {
-                let inet = &self.inet;
-                let sa = parse_sin6(a)?;
-                let scope = if sa.addr.needs_scope_id() {
-                    if sa.scope_id == 0 {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
-                        return Err(KernelError::NoDevice);
-                    }
-                    sa.scope_id
-                } else {
-                    0
-                };
-                if !sa.addr.is_unspecified() && !can_nonlocal_bind(&self.sk.net, inet) {
-                    let dev = (scope != 0)
-                        .then(|| self.sk.net.dev_get_by_index(scope))
-                        .flatten();
-                    if !crate::net::inet6::ifaddr::ipv6_chk_addr(
-                        &self.sk.net,
-                        sa.addr,
-                        dev.as_deref(),
-                        false,
-                    ) {
-                        return Err(KernelError::AddressNotAvailable);
-                    }
-                }
+            Some(Ping6 { inet6, addr }) => {
+                let b = af_inet6::bind_check(
+                    &self.sk,
+                    &self.inet,
+                    Some(inet6),
+                    a,
+                    af_inet6::Bind6Opts {
+                        check_port: false,
+                        allow_multicast: false,
+                        v4_mapped: af_inet6::V4MappedBind::RejectInvalid,
+                    },
+                )?;
                 let mut g = self.op.lock();
                 if addr.lock().bound {
                     return Err(KernelError::InvalidArgument);
                 }
                 {
                     let mut st = addr.lock();
-                    st.laddr = sa.addr;
-                    st.lscope = scope;
+                    st.laddr = b.addr;
+                    st.lscope = b.scope_id;
                 }
-                let id = match self.get_port(&mut g, sa.port) {
+                let id = match self.get_port(&mut g, b.port) {
                     Ok(id) => id,
                     Err(e) => {
                         let mut st = addr.lock();
@@ -629,8 +625,8 @@ impl ProtoOps for PingSock {
                     st.raddr = Ipv6Addr::UNSPECIFIED;
                     st.rscope = 0;
                     st.bound = true;
-                    st.addr_lock = !sa.addr.is_unspecified();
-                    st.port_lock = sa.port != 0;
+                    st.addr_lock = !b.addr.is_unspecified();
+                    st.port_lock = b.port != 0;
                 }
                 self.connected.store(false, Ordering::Release);
                 Ok(())
@@ -771,7 +767,7 @@ impl ProtoOps for PingSock {
         }
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         if level == SOL_SOCKET {
             return None;
         }
@@ -882,54 +878,56 @@ impl Default for PingNet {
 /// state ESTABLISHED (1) when connected, else CLOSE (7), lines padded
 /// to 127 columns; the pointer column 0 (kptr_restrict); generated
 /// under RCU into a buffer that never grows.
-pub fn proc_net_icmp(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_icmp(
+    net: &NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
     use core::fmt::Write;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        m.setwidth(127);
-        let _ = write!(
-            m,
-            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        m.pad('\n');
-        let raw = |a: crate::net::Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
-        let g = crate::sync::rcu::read_lock();
-        for (i, head) in PING_TABLE.hash.iter().enumerate() {
-            for s in head
-                .iter(&g)
-                .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet)
-            {
-                let a = s.inet.get();
-                let st = if s.connected.load(Ordering::Acquire) {
-                    1
-                } else {
-                    7
-                };
-                m.setwidth(127);
-                let _ = write!(
-                    m,
-                    "{:5}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
-                    i,
-                    raw(a.rcv_saddr),
-                    a.sport,
-                    raw(a.daddr),
-                    a.dport,
-                    st,
-                    0,
-                    s.rxq.rmem(),
-                    0,
-                    0,
-                    0,
-                    s.sk.cred.euid,
-                    0,
-                    s.sk.ino.load(Ordering::Relaxed),
-                    2,
-                    0,
-                    s.sk.drops.load(Ordering::Relaxed)
-                );
-                m.pad('\n');
-            }
+    m.setwidth(127);
+    let _ = write!(
+        m,
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    );
+    m.pad('\n');
+    let raw = |a: crate::net::Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
+    let g = crate::sync::rcu::read_lock();
+    for (i, head) in PING_TABLE.hash.iter().enumerate() {
+        for s in head
+            .iter(&g)
+            .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet)
+        {
+            let a = s.inet.get();
+            let st = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            m.setwidth(127);
+            let _ = write!(
+                m,
+                "{:5}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
+                i,
+                raw(a.rcv_saddr),
+                a.sport,
+                raw(a.daddr),
+                a.dport,
+                st,
+                0,
+                s.rxq.rmem(),
+                0,
+                0,
+                0,
+                s.sk.cred.euid,
+                0,
+                s.sk.ino.load(Ordering::Relaxed),
+                2,
+                0,
+                s.sk.drops.load(Ordering::Relaxed)
+            );
+            m.pad('\n');
         }
-    })
+    }
+    Ok(())
 }
 
 /// Family-aware `ping_hashslot`: the identifier plus the namespace's random
@@ -1143,22 +1141,9 @@ mod tests {
     use super::*;
     use crate::bpf::classic::*;
     use crate::net::EtherType;
-    use crate::net::core::filter::{Filter, Insn};
-    use crate::net::skb::{Ip4Meta, Ip6Meta};
+    use crate::net::core::filter::{Filter, jmp, stmt};
+    use crate::net::core::skb::{Ip4Meta, Ip6Meta};
     use crate::net::socket::ProtoOps;
-
-    fn stmt(code: u16, k: u32) -> Insn {
-        Insn {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
-        Insn { code, jt, jf, k }
-    }
 
     fn make_echo6_reply(
         saddr: Ipv6Addr,
@@ -1181,7 +1166,6 @@ mod tests {
             daddr,
             hop_limit: 42,
             tclass: 0x10,
-            orig_nexthdr: NEXTHDR_ICMP,
         });
         skb
     }
@@ -1216,7 +1200,7 @@ mod tests {
     /// replies and exposes `EtherType::Ipv6` (`0x86DD`) to `SKF_AD_PROTOCOL`.
     #[test]
     fn ipv6_ping_cbpf_filter_blocks_and_accepts() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone()).unwrap();
         s.bind(&encode_sin6(Ipv6Addr::UNSPECIFIED, 0x2233, 0, 0))
             .unwrap();
@@ -1230,7 +1214,8 @@ mod tests {
             stmt(RET | K, 0x7fff_ffff),
             stmt(RET | K, 0),
         ];
-        s.sk.filter.write().prog = Some(Arc::new(Filter::new(prog).unwrap()));
+        s.sk.set_filter(Some(Arc::new(Filter::new(prog).unwrap())))
+            .unwrap();
 
         let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 10]);
         let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 20]);
@@ -1255,7 +1240,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(s.rxq.rmem(), 0);
-        if let crate::net::skb::SkbCb::Inet(cb) = got.cb {
+        if let crate::net::core::skb::SkbCb::Inet(cb) = got.cb {
             assert_eq!(cb.info.saddr, IpAddr::V6(src));
             assert_eq!(cb.info.daddr, IpAddr::V6(dst));
             assert_eq!(cb.info.ttl, 42);
@@ -1272,8 +1257,8 @@ mod tests {
     /// collision checking rejects duplicate binds when `SO_REUSEADDR` is off.
     #[test]
     fn ping_dual_stack_netns_isolation_and_atomic_ident() {
-        let net_a = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
-        let net_b = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net_a = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let net_b = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
 
         let v4_a = create_v4_in(net_a.clone()).unwrap();
         let v6_a = create_v6_in(net_a.clone()).unwrap();
@@ -1326,7 +1311,10 @@ mod tests {
         assert!(!v6_b.rxq.readable());
 
         // /proc/net/icmp only reports IPv4 ping sockets in net_a.
-        let icmp_proc = alloc::string::String::from_utf8(proc_net_icmp(&net_a)).unwrap();
+        let icmp_proc = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| proc_net_icmp(&net_a, m)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(icmp_proc.lines().count(), 2);
         assert!(icmp_proc.contains(":4455"));
 
@@ -1340,7 +1328,7 @@ mod tests {
     /// overflow drops for IPv6 ping sockets.
     #[test]
     fn ipv6_ping_rxq_rmem_accounting_and_overflow() {
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let s = create_v6_in(net.clone()).unwrap();
         s.bind(&encode_sin6(Ipv6Addr::UNSPECIFIED, 0x7788, 0, 0))
             .unwrap();

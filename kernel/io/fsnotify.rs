@@ -121,7 +121,7 @@ impl<E> NotifQueue<E> {
 
     /// Queue the overflow event unless it is queued (Linux
     /// fsnotify_queue_overflow)
-    pub fn queue_overflow(&mut self) -> bool {
+    fn queue_overflow(&mut self) -> bool {
         if self.overflow.is_some() {
             return false;
         }

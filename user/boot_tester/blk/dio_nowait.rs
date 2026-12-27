@@ -16,7 +16,7 @@ use hk_syscall::{IoOut, O_RDONLY, sys_close, sys_open, sys_preadv2};
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const RWF_NOWAIT: i32 = 8;
 const EOPNOTSUPP: i64 = -95;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 
 pub fn run_tests() {
     if host_mode() {

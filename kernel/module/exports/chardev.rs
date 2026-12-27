@@ -1,0 +1,359 @@
+//! Character device (`fs/chardev.rs`) exports for loadable `.ko` modules.
+
+use alloc::sync::Arc;
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicPtr, Ordering};
+
+use crate::export_symbol;
+use crate::fs::File;
+use crate::fs::chardev::{self, CharDevice, DevId};
+use crate::fs::file::{FileOps, RwFlags};
+use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::io::poll::PollTable;
+use crate::module::Module;
+use crate::util::error::KernelError;
+use crate::util::kalloc::try_arc;
+
+use super::super::drv_abi::*;
+use super::super::fs_abi::HkFile;
+use super::{DropCtx, errno_to_err, owner_upgrade, str_from_raw};
+
+// Character devices (`fs/chardev.rs`)
+
+struct ModCharDev {
+    ops: HkCharDevOps,
+    /// Placed last so `ops.drop_ctx` runs before `Arc<Module>` drops (keeping `.ko` mapped
+    /// even if a concurrent `open()` holds the last `Arc<ModCharDev>` past `delete_module`).
+    owner: Option<Arc<Module>>,
+}
+
+// SAFETY: module warrants character device context is Send + Sync.
+unsafe impl Send for ModCharDev {}
+// SAFETY: module warrants character device context is Send + Sync.
+unsafe impl Sync for ModCharDev {}
+
+impl Drop for ModCharDev {
+    fn drop(&mut self) {
+        if let Some(f) = self.ops.drop_ctx {
+            // SAFETY: module drop callback matches `ops.ctx`.
+            unsafe { f(self.ops.ctx) };
+        }
+    }
+}
+
+/// Per-open private pointer slot stored in `File.private` for `ModCharDev`
+/// opens (`hk_file_set_private` / `hk_file_get_private`). The `ModCharDev`
+/// itself is pinned directly on `File.f_cdev` by `bind_chrdev`.
+struct ModCharPriv(AtomicPtr<c_void>);
+
+struct ModCharFileOps;
+
+static MOD_CHAR_FILE_OPS: ModCharFileOps = ModCharFileOps;
+
+impl FileOps for ModCharFileOps {
+    fn open(&self, file: &File) -> Result<(), KernelError> {
+        let cdev = file
+            .cdev_as::<ModCharDev>()
+            .ok_or(KernelError::NoDeviceOrAddress)?;
+        // Install the per-open private pointer slot BEFORE `open_fn` runs so
+        // `hk_file_set_private` works inside the module's open callback.
+        let slot = try_arc(ModCharPriv(AtomicPtr::new(core::ptr::null_mut())))?;
+        file.private.call_once(|| slot);
+        if let Some(open_fn) = cdev.ops.open {
+            // SAFETY: `file` is valid for the duration of `open_fn`.
+            let rc = unsafe { open_fn(cdev.ops.ctx, core::ptr::from_ref(file).cast::<HkFile>()) };
+            if rc != 0 {
+                return Err(errno_to_err(rc));
+            }
+        }
+        Ok(())
+    }
+
+    fn release(&self, file: &File) -> Result<(), KernelError> {
+        if let Some(cdev) = file.cdev_as::<ModCharDev>()
+            && let Some(rel_fn) = cdev.ops.release
+        {
+            // SAFETY: `file` and `cdev` are live; `File.f_cdev` and `File.mod_ref`
+            // drop after `release`.
+            unsafe { rel_fn(cdev.ops.ctx, core::ptr::from_ref(file).cast::<HkFile>()) };
+        }
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        flags: RwFlags,
+    ) -> Result<usize, KernelError> {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        if (at.is_some() && !cdev.ops.positional) || flags.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let Some(read_fn) = cdev.ops.read else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut n = 0usize;
+        // SAFETY: `file`, `to`, and `n` are valid for the duration of `read_fn`.
+        let rc = unsafe {
+            read_fn(
+                cdev.ops.ctx,
+                core::ptr::from_ref(file).cast::<HkFile>(),
+                core::ptr::from_mut(to).cast::<HkIovDest>(),
+                at.is_some(),
+                at.unwrap_or(0),
+                &raw mut n,
+            )
+        };
+        if rc == 0 {
+            Ok(n)
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn write_iter(
+        &self,
+        file: &File,
+        from: &mut IovSource<'_>,
+        at: Option<u64>,
+        flags: RwFlags,
+    ) -> Result<usize, KernelError> {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        if (at.is_some() && !cdev.ops.positional) || flags.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let Some(write_fn) = cdev.ops.write else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut n = 0usize;
+        // SAFETY: `file`, `from`, and `n` are valid for the duration of `write_fn`.
+        let rc = unsafe {
+            write_fn(
+                cdev.ops.ctx,
+                core::ptr::from_ref(file).cast::<HkFile>(),
+                core::ptr::from_mut(from).cast::<HkIovSource>(),
+                at.is_some(),
+                at.unwrap_or(0),
+                &raw mut n,
+            )
+        };
+        if rc == 0 {
+            Ok(n)
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    /// With the module's llseek, once `open` has bound the device
+    fn seekable(&self, file: &File) -> bool {
+        file.cdev_as::<ModCharDev>()
+            .is_some_and(|cdev| cdev.ops.llseek.is_some())
+    }
+
+    fn positional(&self, file: &File) -> bool {
+        file.cdev_as::<ModCharDev>()
+            .is_some_and(|cdev| cdev.ops.positional)
+    }
+
+    fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        let Some(llseek_fn) = cdev.ops.llseek else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        let mut new_pos = 0u64;
+        // SAFETY: `file` and `new_pos` are valid for the duration of `llseek_fn`.
+        let rc = unsafe {
+            llseek_fn(
+                cdev.ops.ctx,
+                core::ptr::from_ref(file).cast::<HkFile>(),
+                offset,
+                whence,
+                &raw mut new_pos,
+            )
+        };
+        if rc == 0 {
+            Ok(new_pos)
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        let Some(ioctl_fn) = cdev.ops.ioctl else {
+            return Err(KernelError::NotTty);
+        };
+        let mut ret = 0i64;
+        // SAFETY: `file` and `ret` are valid for the duration of `ioctl_fn`.
+        let rc = unsafe {
+            ioctl_fn(
+                cdev.ops.ctx,
+                core::ptr::from_ref(file).cast::<HkFile>(),
+                cmd.raw(),
+                arg,
+                &raw mut ret,
+            )
+        };
+        if rc == 0 {
+            Ok(ret)
+        } else {
+            Err(errno_to_err(rc))
+        }
+    }
+
+    fn poll<'f>(&self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        let Some(cdev) = file.cdev_as::<ModCharDev>() else {
+            return crate::io::poll::POLLERR | crate::io::poll::POLLHUP;
+        };
+        let Some(poll_fn) = cdev.ops.poll else {
+            return crate::io::poll::POLLIN
+                | crate::io::poll::POLLRDNORM
+                | crate::io::poll::POLLOUT
+                | crate::io::poll::POLLWRNORM;
+        };
+        let pt_ptr = match pt {
+            Some(t) => core::ptr::from_mut(t).cast::<HkPollTable>(),
+            None => core::ptr::null_mut(),
+        };
+        // SAFETY: `file` and optional `pt_ptr` are valid for the duration of `poll_fn`.
+        unsafe {
+            poll_fn(
+                cdev.ops.ctx,
+                core::ptr::from_ref(file).cast::<HkFile>(),
+                pt_ptr,
+            )
+        }
+    }
+
+    fn f_mode(&self, file: &File) -> crate::fs::FMode {
+        if file
+            .cdev_as::<ModCharDev>()
+            .is_some_and(|cdev| cdev.ops.can_poll)
+        {
+            crate::fs::FMode::CAN_POLL
+        } else {
+            crate::fs::FMode::empty()
+        }
+    }
+}
+
+impl CharDevice for ModCharDev {
+    fn fops(&self) -> Option<&'static dyn FileOps> {
+        Some(&MOD_CHAR_FILE_OPS)
+    }
+
+    fn can_poll(&self) -> bool {
+        self.ops.can_poll
+    }
+
+    fn positional(&self) -> bool {
+        self.ops.positional
+    }
+
+    fn owner(&self) -> Option<Arc<Module>> {
+        self.owner.clone()
+    }
+
+    fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    fn write(&self, _file: &File, _from: &mut IovSource<'_>) -> Result<usize, KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+}
+
+/// Register a dynamic module character device at `(major, minor)`.
+///
+/// # Safety
+/// `name[..name_len]` must be valid UTF-8; `owner` must be null or valid;
+/// `ops` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_register_chardev(
+    major: u16,
+    minor: u16,
+    name: *const u8,
+    name_len: usize,
+    owner: *const HkModWeak,
+    ops: *const HkCharDevOps,
+) -> i32 {
+    if ops.is_null() {
+        return KernelError::InvalidArgument.to_errno_neg();
+    }
+    // SAFETY: caller contract.
+    let ops_val = unsafe { *ops };
+    let mut ctx_guard = DropCtx {
+        ptr: ops_val.ctx,
+        drop_fn: ops_val.drop_ctx,
+    };
+    // The name has no reader in the kernel; it is still checked, so a
+    // module that passes a bad one fails as before
+    // SAFETY: caller contract.
+    if let Err(e) = unsafe { str_from_raw(name, name_len) } {
+        return e.to_errno_neg();
+    }
+    // SAFETY: caller contract.
+    let owner_arc = unsafe { owner_upgrade(owner) };
+    ctx_guard.disarm();
+    let cdev = match try_arc(ModCharDev {
+        ops: ops_val,
+        owner: owner_arc,
+    }) {
+        Ok(a) => a,
+        Err(e) => return e.to_errno_neg(),
+    };
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        return KernelError::InvalidArgument.to_errno_neg();
+    };
+    if let Err(e) = chardev::register_chardev(devt, cdev) {
+        return e.to_errno_neg();
+    }
+    0
+}
+export_symbol!(hk_register_chardev);
+
+/// Unregister a module character device at `(major, minor)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn hk_unregister_chardev(major: u16, minor: u16) {
+    // Nothing was registered under a number that is no dev_t
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        return;
+    };
+    chardev::unregister_chardev(devt);
+}
+export_symbol!(hk_unregister_chardev);
+
+/// Store a module per-open private pointer on a `ModCharDev` `File`.
+///
+/// # Safety
+/// `file` must be a valid `*const HkFile` opened on a `ModCharDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_file_set_private(file: *const HkFile, priv_ptr: *mut c_void) {
+    if file.is_null() {
+        return;
+    }
+    // SAFETY: caller contract.
+    let f = unsafe { &*file.cast::<File>() };
+    if let Some(st) = f.private_ref::<ModCharPriv>() {
+        st.0.store(priv_ptr, Ordering::Release);
+    }
+}
+export_symbol!(hk_file_set_private);
+
+/// Retrieve the module per-open private pointer stored on a `ModCharDev` `File`.
+///
+/// # Safety
+/// `file` must be a valid `*const HkFile` opened on a `ModCharDev`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_file_get_private(file: *const HkFile) -> *mut c_void {
+    if file.is_null() {
+        return core::ptr::null_mut();
+    }
+    // SAFETY: caller contract.
+    let f = unsafe { &*file.cast::<File>() };
+    f.private_ref::<ModCharPriv>()
+        .map_or(core::ptr::null_mut(), |st| st.0.load(Ordering::Acquire))
+}
+export_symbol!(hk_file_get_private);

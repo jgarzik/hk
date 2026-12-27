@@ -35,14 +35,13 @@ use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
 use crate::task::{Task, Tid};
 use crate::time::hrtimer::{HrClock, HrTimer};
-use crate::time::time_syscall::CLOCK_REALTIME;
 use crate::time::uapi::{ITimerSpec, ITimerVal, SigEvent, sigev_notify};
 use alloc::boxed::Box;
 
 /// timer_settime flags
-pub mod timer_flags {
+mod timer_flags {
     /// Use absolute time
-    pub const TIMER_ABSTIME: i32 = 1;
+    pub use crate::time::uapi::TIMER_ABSTIME;
 }
 
 /// timer_t type (opaque timer ID)
@@ -222,7 +221,7 @@ impl PosixTimer {
         };
         let target = u32::try_from(nr)
             .ok()
-            .and_then(|n| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, n));
+            .and_then(|n| crate::task::pid::find_pid(crate::ns::init_pid_ns(), n));
         Self {
             itimer: false,
             clockid,
@@ -244,7 +243,7 @@ impl PosixTimer {
 
     /// Point its timer at it, in its Arc
     fn own_data(timer: Arc<Self>) -> Arc<Self> {
-        timer.timer.set_data(Arc::as_ptr(&timer) as usize);
+        timer.timer.set_owner(Arc::as_ptr(&timer));
         timer
     }
 
@@ -574,7 +573,7 @@ impl PosixTimer {
 
     /// The last delivered signal's overrun count (Linux
     /// timer_getoverrun: it_overrun_last)
-    pub fn getoverrun(&self) -> i32 {
+    fn getoverrun(&self) -> i32 {
         overrun_int(self.inner.lock().overrun_last)
     }
 
@@ -778,7 +777,8 @@ pub fn sig_unignore(
 /// ITIMER_REAL that is not running rearms a whole number of periods
 /// on (Linux posixtimer_rearm_itimer)
 pub fn rearm_itimer_real() {
-    let Some(sig) = crate::signal::get_task_signal_struct(&current()) else {
+    let me = current();
+    let Some(sig) = me.signal() else {
         return;
     };
     let t = &sig.itimers.real;
@@ -811,8 +811,8 @@ fn cpu_value(inner: &mut PosixTimerInner, now: u64) -> ITimerSpec {
 
 /// A POSIX timer expired (`ktimers/N`)
 fn posix_timer_fire(t: &HrTimer) {
-    // SAFETY: `data` is the PosixTimer owning `t` (see `PosixTimer::timer`)
-    unsafe { &*(crate::util::addr::word::<PosixTimer>(t.data() as u64).cast_const()) }.on_expire();
+    // SAFETY: `owner` is the PosixTimer owning `t` (see `PosixTimer::timer`)
+    unsafe { &*t.owner::<PosixTimer>() }.on_expire();
 }
 
 /// A registry node, allocated before the registry lock is taken
@@ -967,7 +967,7 @@ pub fn drop_timers(sig: &mut crate::signal::SignalStruct) {
 
 /// The timers of task `t`'s thread group (its SignalStruct's)
 fn with_timers<R>(t: &Task, f: impl FnOnce(&mut PosixTimerRegistry) -> R) -> Option<R> {
-    let sig = crate::signal::get_task_signal_struct(t)?;
+    let sig = t.signal()?;
     let r = f(&mut sig.posix_timers.lock());
     Some(r)
 }
@@ -978,7 +978,7 @@ fn with_timers<R>(t: &Task, f: impl FnOnce(&mut PosixTimerRegistry) -> R) -> Opt
 /// registry lock, the timer made and the id copied out with no lock
 /// held, then the timer made visible, or the placeholder removed on an
 /// error (the id is never visible as a timer that does not exist)
-pub fn create_posix_timer(
+fn create_posix_timer(
     me: &Task,
     clockid: i32,
     sigevent: Option<SigEvent>,
@@ -987,19 +987,25 @@ pub fn create_posix_timer(
     // Realtime, monotonic, boottime and TAI; the alarm clocks need
     // CAP_WAKE_ALARM (EPERM); CPU clocks of the caller's own process or
     // its threads (Linux also takes other processes': BUGS.md)
-    use crate::time::time_syscall::{
-        CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME_ALARM, CLOCK_TAI,
-    };
-    let mut cpu = None;
-    match clockid {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => {}
-        CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => {
+    use crate::time::time_syscall::PosixClock;
+    let clock = PosixClock::decode(clockid).ok_or(KernelError::InvalidArgument)?;
+    let cpu = match clock {
+        PosixClock::Realtime | PosixClock::Monotonic | PosixClock::Boottime | PosixClock::Tai => {
+            None
+        }
+        PosixClock::RealtimeAlarm | PosixClock::BoottimeAlarm => {
             if !crate::task::capable(crate::task::CAP_WAKE_ALARM) {
                 return Err(KernelError::NotPermitted);
             }
+            None
         }
-        _ => cpu = Some(own_cpu_clock(clockid).ok_or(KernelError::InvalidArgument)?),
-    }
+        PosixClock::Cpu { pid, thread, which } => {
+            Some(own_cpu_clock(pid, thread, which).ok_or(KernelError::InvalidArgument)?)
+        }
+        PosixClock::MonotonicRaw | PosixClock::RealtimeCoarse | PosixClock::MonotonicCoarse => {
+            return Err(KernelError::OperationNotSupported);
+        }
+    };
 
     // Linux good_sigevent: SIGEV_THREAD_ID names a thread of the
     // caller's group; a signalling timer a valid signal (SIGEV_THREAD
@@ -1092,16 +1098,11 @@ fn make_timer(
     Ok(t)
 }
 
-/// CPU clock `clockid` if it is the caller's own process or one of its
+/// Decoded CPU clock if it is the caller's own process or one of its
 /// threads (pid 0, its own pid or tid; a thread clock any thread of its
 /// group)
-fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
+fn own_cpu_clock(pid: u64, thread: bool, which: u8) -> Option<crate::time::cpu_timer::CpuClock> {
     use crate::task::current::{current_pid, current_tid};
-    let crate::time::time_syscall::PosixClock::Cpu { pid, thread, which } =
-        crate::time::time_syscall::PosixClock::decode(clockid)?
-    else {
-        return None;
-    };
     let pid = crate::time::time_syscall::clock_pid(pid)?;
     let sample = crate::time::cpu_timer::Sample::of(which);
     if thread {
@@ -1109,7 +1110,7 @@ fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
         // Under RCU (Linux pid_for_clock: find_task_by_vpid,
         // same_thread_group)
         let g = crate::sync::rcu::read_lock();
-        let same = crate::task::tasklist::pid_ns_task(tid, &crate::ns::INIT_PID_NS, &g)
+        let same = crate::task::tasklist::pid_ns_task(tid, crate::ns::init_pid_ns(), &g)
             .is_some_and(|t| t.pid == current_pid());
         return same.then_some(crate::time::cpu_timer::CpuClock {
             thread: Some(tid),
@@ -1130,7 +1131,16 @@ fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
 /// left is returned with the error (a relative sleep reports it).
 pub fn cpu_nanosleep(clockid: i32, abs: bool, value_ns: u64) -> Result<(), (KernelErrorT, u64)> {
     use crate::task::current::current_pid;
-    let Some(c) = own_cpu_clock(clockid).filter(|c| c.thread.is_none()) else {
+    use crate::time::time_syscall::PosixClock;
+    let Some(PosixClock::Cpu {
+        pid,
+        thread: false,
+        which,
+    }) = PosixClock::decode(clockid)
+    else {
+        return Err((crate::util::error::KernelError::InvalidArgument, 0));
+    };
+    let Some(c) = own_cpu_clock(pid, false, which) else {
         return Err((crate::util::error::KernelError::InvalidArgument, 0));
     };
     let me = crate::task::current::current();
@@ -1167,7 +1177,7 @@ pub fn cpu_nanosleep(clockid: i32, abs: bool, value_ns: u64) -> Result<(), (Kern
 type KernelErrorT = crate::util::error::KernelError;
 
 /// Task `t`'s POSIX timer `timer_id`
-pub fn get_posix_timer(t: &Task, timer_id: TimerT) -> Option<Arc<PosixTimer>> {
+fn get_posix_timer(t: &Task, timer_id: TimerT) -> Option<Arc<PosixTimer>> {
     with_timers(t, |reg| reg.get(timer_id)).flatten()
 }
 
@@ -1180,7 +1190,7 @@ fn user_timer(t: &Task, timer_id: TimerT) -> Option<Arc<PosixTimer>> {
 }
 
 /// Delete task `t`'s POSIX timer: EINVAL if there is none
-pub fn delete_posix_timer(t: &Task, timer_id: TimerT) -> Result<(), KernelError> {
+fn delete_posix_timer(t: &Task, timer_id: TimerT) -> Result<(), KernelError> {
     let node = with_timers(t, |reg| reg.remove(timer_id, |t| !t.sleeper)).flatten();
     let timer = node.and_then(node_timer);
     timer.ok_or(KernelError::InvalidArgument)?.delete();
@@ -1246,7 +1256,7 @@ pub fn sys_timer_settime(
     }) = timer.cpu
         && crate::task::tasklist::pid_ns_task(
             t,
-            &crate::ns::INIT_PID_NS,
+            crate::ns::init_pid_ns(),
             &crate::sync::rcu::read_lock(),
         )
         .is_none()
@@ -1340,7 +1350,7 @@ impl ITimers {
     /// Point ITIMER_REAL's hrtimer at `sig`, the SignalStruct holding
     /// these, in its Arc (before it can be armed)
     pub fn own(&self, sig: *const crate::signal::SignalStruct) {
-        self.real.timer.set_data(sig as usize);
+        self.real.timer.set_owner(sig);
     }
 
     /// Itimer `which` (a valid one)
@@ -1357,11 +1367,9 @@ impl ITimers {
 /// the kernel to the group's leader pid; an interval one rearms when
 /// it is dequeued (`rearm_itimer_real`)
 fn it_real_fn(t: &HrTimer) {
-    // SAFETY: `data` is the SignalStruct embedding `t` (`ITimers::own`),
+    // SAFETY: `owner` is the SignalStruct embedding `t` (`ITimers::own`),
     // whose Drop waits out this callback before anything in it goes
-    let sig = unsafe {
-        &*(crate::util::addr::word::<crate::signal::SignalStruct>(t.data() as u64).cast_const())
-    };
+    let sig = unsafe { &*t.owner::<crate::signal::SignalStruct>() };
     if !sig.itimers.real.expire() {
         return;
     }
@@ -1377,7 +1385,8 @@ fn it_real_fn(t: &HrTimer) {
 /// `f` on the current process's itimer `which` (a valid one); None for
 /// a task with no SignalStruct (never a syscall's caller)
 fn with_itimer<R>(which: i32, f: impl FnOnce(&PosixTimer) -> R) -> Option<R> {
-    let sig = crate::signal::get_task_signal_struct(&current())?;
+    let me = current();
+    let sig = me.signal()?;
     Some(f(sig.itimers.get(which)))
 }
 
@@ -1443,5 +1452,30 @@ mod tests {
         let mut next = -5;
         let id = next_free(&mut next, |_| false);
         assert!(id.is_some_and(|id| id >= 0));
+    }
+
+    #[test]
+    fn raw_and_coarse_clocks_return_eopnotsupp() {
+        use crate::time::time_syscall::{
+            CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME_COARSE,
+        };
+        let me = crate::task::current::current();
+        let mut id: TimerT = 0;
+        let ptr = UserPtr::new(&raw mut id as u64);
+        for clk in [
+            CLOCK_MONOTONIC_RAW,
+            CLOCK_REALTIME_COARSE,
+            CLOCK_MONOTONIC_COARSE,
+        ] {
+            assert_eq!(
+                create_posix_timer(&me, clk, None, ptr),
+                Err(KernelError::OperationNotSupported),
+                "clock {clk} must return EOPNOTSUPP"
+            );
+        }
+        assert_eq!(
+            create_posix_timer(&me, 999, None, ptr),
+            Err(KernelError::InvalidArgument)
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! Module management syscalls: `init_module(2)`, `finit_module(2)`, and
 //! `delete_module(2)` (Linux `kernel/module/main.c`).
 
-use crate::fs::io::fget;
+use crate::task::fdtable::fget;
 use crate::uaccess::{UserPtr, copy_from_user, strndup_user_bytes};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kmem::KVec;
@@ -16,12 +16,7 @@ const MAX_PARAM_LEN: usize = 4096;
 
 /// `init_module(module_image, len, param_values)`
 pub fn sys_init_module(uimg: UserPtr<u8>, len: usize, uargs: UserPtr<u8>) -> KernelResult<()> {
-    if !crate::task::capable(crate::task::CAP_SYS_MODULE) {
-        return Err(KernelError::NotPermitted);
-    }
-    if super::modules_disabled() {
-        return Err(KernelError::NotPermitted);
-    }
+    super::loader::may_init_module()?;
     if len == 0 || len > MAX_MODULE_SIZE {
         return Err(KernelError::InvalidArgument);
     }
@@ -33,12 +28,7 @@ pub fn sys_init_module(uimg: UserPtr<u8>, len: usize, uargs: UserPtr<u8>) -> Ker
 
 /// `finit_module(fd, param_values, flags)`
 pub fn sys_finit_module(fd: crate::task::Fd, uargs: UserPtr<u8>, flags: u32) -> KernelResult<()> {
-    if !crate::task::capable(crate::task::CAP_SYS_MODULE) {
-        return Err(KernelError::NotPermitted);
-    }
-    if super::modules_disabled() {
-        return Err(KernelError::NotPermitted);
-    }
+    super::loader::may_init_module()?;
     let file = fget(fd)?;
     let inode = file.get_inode().ok_or(KernelError::InvalidArgument)?;
     if !inode.mode().is_file() {
@@ -64,12 +54,7 @@ pub fn sys_finit_module(fd: crate::task::Fd, uargs: UserPtr<u8>, flags: u32) -> 
 
 /// `delete_module(name, flags)`
 pub fn sys_delete_module(name_ptr: UserPtr<u8>, flags: u32) -> KernelResult<()> {
-    if !crate::task::capable(crate::task::CAP_SYS_MODULE) {
-        return Err(KernelError::NotPermitted);
-    }
-    if super::modules_disabled() {
-        return Err(KernelError::NotPermitted);
-    }
+    super::loader::may_init_module()?;
     let raw = strndup_user_bytes(name_ptr.addr(), MODULE_NAME_LEN)?;
     let name = core::str::from_utf8(&raw).map_err(|_| KernelError::InvalidArgument)?;
     delete_module(name, flags)

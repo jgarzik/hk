@@ -5,15 +5,15 @@
 
 use super::current::{Cur, current, current_pt_regs};
 use super::sched::{
-    self, TaskContext, attach_asleep, install_boot_init_task, policy_class, set_idle,
+    self, KthreadClass, TaskContext, attach_asleep, install_boot_init_task, policy_class, set_idle,
     set_kthread_class, wake_up_new_task,
 };
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
+use super::ucount::NprocCharge;
 use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, SchedArch};
 use crate::printkln;
-use crate::task::{
-    Cred, KthreadClass, NprocCharge, Pid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Tid,
-};
+use crate::task::{Cred, Pid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Tid};
+use crate::uaccess::UserPtr;
 use crate::util::cpumask::CpuSet;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -97,42 +97,42 @@ pub struct InitUserConfig {
 }
 
 /// Clone configuration for do_clone
-pub struct CloneConfig {
+struct CloneConfig {
     /// Clone flags (CLONE_VM, CLONE_THREAD, etc.)
-    pub flags: u64,
+    flags: u64,
     /// Child's user stack top (required for CLONE_VM, 0: the parent's)
-    pub child_stack: u64,
+    child_stack: u64,
     /// User address to store parent TID (CLONE_PARENT_SETTID)
-    pub parent_tidptr: u64,
+    parent_tidptr: u64,
     /// User address to store child TID (CLONE_CHILD_SETTID/CLEARTID)
-    pub child_tidptr: u64,
+    child_tidptr: u64,
     /// TLS pointer for child (CLONE_SETTLS)
-    pub tls: u64,
+    tls: u64,
     /// User address to store pidfd (CLONE_PIDFD)
-    pub pidfd_ptr: u64,
+    pidfd_ptr: u64,
     /// Exit signal for child (SIGCHLD for fork; a thread's is
     /// ExitSignal::THREAD whatever this says)
-    pub exit_signal: crate::signal::ExitSignal,
+    exit_signal: crate::signal::ExitSignal,
     /// Cgroup file descriptor (CLONE_INTO_CGROUP, clone3 only)
-    pub cgroup_fd: i32,
+    cgroup_fd: i32,
     /// clone3 set_tid: the child's number in the innermost
     /// `set_tid_size` levels of its pid namespace, its own first
-    pub set_tid: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize],
-    pub set_tid_size: usize,
+    set_tid: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize],
+    set_tid_size: usize,
     /// An io thread (`create_io_thread`): the child runs this in the
     /// kernel instead of returning to user mode
-    pub io_thread: Option<crate::task::IoThreadFn>,
+    io_thread: Option<crate::task::IoThreadFn>,
 }
 
 impl CloneConfig {
     /// No set_tid
-    pub const NO_SET_TID: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize] =
+    const NO_SET_TID: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize] =
         [0; crate::ns::pid::MAX_PID_NS_LEVEL as usize];
 }
 
 /// Typed specification for [`copy_process`], unifying idle task, kernel
 /// thread, usermode helper, boot init, and `fork`/`clone`/`clone3` creation.
-pub enum CopySpec<'a> {
+enum CopySpec<'a> {
     /// Per-CPU idle thread (`swapper`, TID 0, outside `TASKLIST`).
     Idle { cpu: u32, entry: usize },
     /// Kernel thread (`PF_KTHREAD`, bound to `cpu`, created asleep).
@@ -155,7 +155,7 @@ pub enum CopySpec<'a> {
 }
 
 /// Unattached signal objects carried by [`UnpublishedTask`] until publication.
-pub(crate) enum PendingSignal {
+enum PendingSignal {
     /// Fork/clone signal objects (`ForkSignal` + `ForkDelay`).
     Fork {
         signal: crate::signal::ForkSignal,
@@ -172,7 +172,7 @@ pub(crate) enum PendingSignal {
 }
 
 /// Publication strategy for [`UnpublishedTask::publish`].
-pub(crate) enum PublishMode<'a> {
+enum PublishMode<'a> {
     /// Install as `cpu`'s idle task (outside `TASKLIST`, no PID).
     Idle { cpu: u32 },
     /// Insert into `TASKLIST` and attach asleep (no signal/fs/files).
@@ -207,7 +207,7 @@ pub(crate) enum PublishMode<'a> {
 /// automatically unwinds EVERY acquired resource in reverse-acquisition order
 /// (Linux `copy_process` `bad_fork_*` unwinding without manual rollback
 /// ladders).
-pub(crate) struct UnpublishedTask {
+struct UnpublishedTask {
     task: Option<TaskRef>,
     pid: Option<crate::task::pid::NewPid>,
     nproc: Option<NprocCharge>,
@@ -224,7 +224,7 @@ pub(crate) struct UnpublishedTask {
 
 impl UnpublishedTask {
     /// Wrap a newly allocated, unshared [`TaskRef`].
-    pub(crate) fn new(task: TaskRef) -> Self {
+    fn new(task: TaskRef) -> Self {
         Self {
             task: Some(task),
             pid: None,
@@ -242,19 +242,19 @@ impl UnpublishedTask {
     }
 
     /// Borrow the unpublished task.
-    pub(crate) fn task(&self) -> &TaskRef {
+    fn task(&self) -> &TaskRef {
         self.task.as_ref().expect("UnpublishedTask: missing task")
     }
 
     /// Exclusive access to the unpublished, unshared task.
-    pub(crate) fn task_mut(&mut self) -> &mut Task {
+    fn task_mut(&mut self) -> &mut Task {
         Arc::get_mut(self.task.as_mut().expect("UnpublishedTask: missing task"))
             .expect("UnpublishedTask: unlisted task is unshared")
     }
 
     /// Allocate and attach a kernel stack (`VmStack`); freed automatically
     /// when `self` drops unpublished.
-    pub(crate) fn alloc_stack(&mut self) -> KernelResult<u64> {
+    fn alloc_stack(&mut self) -> KernelResult<u64> {
         let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
         let top = stack.top();
         let t = self.task_mut();
@@ -265,7 +265,7 @@ impl UnpublishedTask {
 
     /// Assign an allocated `Pid` to the unpublished task and arm `NewPid`
     /// rollback until publication.
-    pub(crate) fn assign_pid(&mut self, pid: Arc<crate::task::pid::Pid>, is_thread: bool) {
+    fn assign_pid(&mut self, pid: Arc<crate::task::pid::Pid>, is_thread: bool) {
         let tid = Tid::from(pid.nr());
         let new_pid = crate::task::pid::NewPid::new(&pid);
         let t = self.task_mut();
@@ -279,44 +279,44 @@ impl UnpublishedTask {
     }
 
     /// Record an already-acquired `NprocCharge`.
-    pub(crate) fn set_nproc(&mut self, nproc: NprocCharge) {
+    fn set_nproc(&mut self, nproc: NprocCharge) {
         self.nproc = Some(nproc);
     }
 
     /// Acquire and track a `Ucount::Nproc` charge for `ucounts`.
-    pub(crate) fn charge_nproc(&mut self, ucounts: crate::task::UcountsRef) {
+    fn charge_nproc(&mut self, ucounts: crate::task::UcountsRef) {
         self.nproc = Some(NprocCharge::new(ucounts));
     }
 
     /// Track a fork signal delay node (unlinked on drop if unpublished).
-    pub(crate) fn set_delay(&mut self, delay: crate::signal::ForkDelay) {
+    fn set_delay(&mut self, delay: crate::signal::ForkDelay) {
         self.delay = Some(delay);
     }
 
     /// Track a pending descriptor table (installed after publication).
-    pub(crate) fn set_files(&mut self, files: Arc<crate::task::fdtable::Files>) {
+    fn set_files(&mut self, files: Arc<crate::task::fdtable::Files>) {
         self.files = Some(files);
     }
 
     /// Track a pending filesystem context (shared `users` decremented on drop
     /// if unpublished).
-    pub(crate) fn set_fs(&mut self, fs: crate::fs::fsstruct::ForkFs) {
+    fn set_fs(&mut self, fs: crate::fs::fsstruct::ForkFs) {
         self.fs = Some(fs);
     }
 
     /// Borrow the pending `FsStruct`, if any.
-    pub(crate) fn fs_ref(&self) -> Option<&crate::fs::FsStruct> {
+    fn fs_ref(&self) -> Option<&crate::fs::FsStruct> {
         self.fs.as_ref().map(|f| f.as_fs())
     }
 
     /// Track pending signal objects (`Fork` or `Fresh`).
-    pub(crate) fn set_signal(&mut self, signal: PendingSignal) {
+    fn set_signal(&mut self, signal: PendingSignal) {
         self.signal = Some(signal);
     }
 
     /// Mark the pending fork `SignalStruct` as `SIGNAL_UNKILLABLE` (namespace
     /// init).
-    pub(crate) fn set_signal_unkillable(&self) {
+    fn set_signal_unkillable(&self) {
         match &self.signal {
             Some(PendingSignal::Fork { signal, .. }) => signal.set_unkillable(),
             Some(PendingSignal::Fresh { signal, .. }) => signal.set_unkillable(),
@@ -325,33 +325,29 @@ impl UnpublishedTask {
     }
 
     /// Track a pending namespace proxy (installed after publication).
-    pub(crate) fn set_nsproxy(&mut self, ns: Arc<crate::ns::NsProxy>) {
+    fn set_nsproxy(&mut self, ns: Arc<crate::ns::NsProxy>) {
         self.nsproxy = Some(ns);
     }
 
     /// Borrow the pending namespace proxy, if any.
-    pub(crate) fn nsproxy_ref(&self) -> Option<&Arc<crate::ns::NsProxy>> {
+    fn nsproxy_ref(&self) -> Option<&Arc<crate::ns::NsProxy>> {
         self.nsproxy.as_ref()
     }
 
     /// Track a pending I/O context (installed after publication).
-    pub(crate) fn set_io_context(&mut self, io: Arc<crate::block::ioprio::IoContext>) {
+    fn set_io_context(&mut self, io: Arc<crate::block::ioprio::IoContext>) {
         self.io_context = Some(io);
     }
 
     /// Track a reserved `CLONE_PIDFD` slot and file (released on drop if
     /// unpublished).
-    pub(crate) fn set_pidfd(
-        &mut self,
-        fd: crate::task::fdtable::UnusedFd,
-        file: crate::fs::FileRef,
-    ) {
+    fn set_pidfd(&mut self, fd: crate::task::fdtable::UnusedFd, file: crate::fs::FileRef) {
         self.pidfd = Some((fd, file));
     }
 
     /// Track cgroup admission and controller charges (cancelled on drop if
     /// unpublished).
-    pub(crate) fn set_cgroup(&mut self, cg: crate::cgroup::ForkCg) {
+    fn set_cgroup(&mut self, cg: crate::cgroup::ForkCg) {
         self.cgroup = Some(cg);
     }
 
@@ -362,9 +358,7 @@ impl UnpublishedTask {
     /// If any pre-publication check fails (e.g. dead PID namespace or pending
     /// fatal signal on the forking parent), returns `Err` and `Drop` unwinds
     /// every acquired resource cleanly.
-    pub(crate) fn publish(mut self, mode: PublishMode<'_>) -> KernelResult<TaskRef> {
-        use crate::task::clone_flags::*;
-
+    fn publish(mut self, mode: PublishMode<'_>) -> KernelResult<TaskRef> {
         if let PublishMode::Idle { cpu } = mode {
             let task = self.task.take().expect("UnpublishedTask: missing task");
             set_idle(cpu, &task);
@@ -381,131 +375,150 @@ impl UnpublishedTask {
         // leaves every guard armed for `Drop` to unwind.
         {
             let mut table = TASKLIST.write();
-            if !crate::task::pid::ns_adding(self.task().pid_ns()) {
-                return Err(KernelError::OutOfMemory);
-            }
-            if let PublishMode::Fork { parent, .. } = &mode
-                && crate::signal::task_fatal_pending(parent)
-            {
-                return Err(KernelError::Interrupted);
-            }
-
-            // --- Point of no return: everything below is infallible ---
-            let task = self.task().clone();
-            match &mode {
-                PublishMode::Idle { .. } => unreachable!(),
-                PublishMode::Kthread => {
-                    table.insert(task);
-                    if let Some(pid) = self.pid.take() {
-                        pid.attached();
-                    }
-                }
-                PublishMode::Umh => {
-                    table.insert(task.clone());
-                    if let Some(pid) = self.pid.take() {
-                        pid.attached();
-                    }
-                    if let Some(PendingSignal::Fresh {
-                        sighand,
-                        signal,
-                        pgrp,
-                        session,
-                        unkillable,
-                    }) = self.signal.take()
-                    {
-                        crate::signal::init_fresh_signal_locked(
-                            &mut table,
-                            &task,
-                            sighand,
-                            signal,
-                            [pgrp, session],
-                            unkillable,
-                        );
-                    }
-                }
-                PublishMode::InitUser { .. } => {
-                    table.insert(task.clone());
-                    if let Some(pid) = self.pid.take() {
-                        pid.attached();
-                    }
-                    crate::task::pidns::attach_init(&mut table, &task);
-                    if let Some(PendingSignal::Fresh {
-                        sighand,
-                        signal,
-                        pgrp,
-                        session,
-                        unkillable,
-                    }) = self.signal.take()
-                    {
-                        crate::signal::init_fresh_signal_locked(
-                            &mut table,
-                            &task,
-                            sighand,
-                            signal,
-                            [pgrp, session],
-                            unkillable,
-                        );
-                    }
-                }
-                PublishMode::Fork {
-                    parent,
-                    flags,
-                    trace,
-                    child_init,
-                    ..
-                } => {
-                    if *child_init {
-                        crate::task::pidns::attach_init(&mut table, &task);
-                    }
-                    if flags & (CLONE_PARENT | CLONE_THREAD) != 0 {
-                        let cur = table
-                            .view(parent)
-                            .map(|v| (v.real_parent().map(task_ref), v.parent_exec_id));
-                        if let Some((rp, eid)) = cur {
-                            task.set_parent(rp.as_deref(), &mut table);
-                            table.inner_mut_of(&task).parent_exec_id = eid;
-                        }
-                    } else if table.view(parent).is_some() {
-                        task.set_parent(Some(parent), &mut table);
-                    }
-                    table.insert(task.clone());
-                    if let Some(pid) = self.pid.take() {
-                        pid.attached();
-                    }
-                    if let Some(PendingSignal::Fork { signal, delay }) = self.signal.take() {
-                        crate::signal::install_fork_signal(&mut table, &task, signal, delay);
-                    }
-                    if flags & (CLONE_PTRACE | CLONE_UNTRACED) == CLONE_PTRACE || *trace != 0 {
-                        inherit_ptrace_locked(&mut table, parent, &task);
-                    }
-                    if flags & CLONE_THREAD != 0 {
-                        crate::signal::stop::join_group_stop(parent, &task);
-                    } else {
-                        table.link_child(&task);
-                    }
-                }
-            }
+            self.publish_locked(&mut table, &mode)?;
         }
 
         // Published in TASKLIST: disarm Drop unwind and install remaining
         // resources (all infallible).
         self.published = true;
         let task = self.task.take().expect("UnpublishedTask: missing task");
+        self.install_resources(&task);
+        Self::finish_publish(&task, mode);
+        Ok(task)
+    }
 
+    fn publish_locked(
+        &mut self,
+        table: &mut crate::task::tasklist::GlobalTaskTable,
+        mode: &PublishMode<'_>,
+    ) -> KernelResult<()> {
+        if !crate::task::pid::ns_adding(self.task().pid_ns()) {
+            return Err(KernelError::OutOfMemory);
+        }
+        if let PublishMode::Fork { parent, .. } = mode
+            && crate::signal::task_fatal_pending(parent)
+        {
+            return Err(KernelError::Interrupted);
+        }
+
+        // --- Point of no return: everything below is infallible ---
+        let task = self.task().clone();
+        match mode {
+            PublishMode::Idle { .. } => unreachable!(),
+            PublishMode::Kthread => {
+                table.insert(task);
+                if let Some(pid) = self.pid.take() {
+                    pid.attached();
+                }
+            }
+            PublishMode::Umh => {
+                table.insert(task.clone());
+                if let Some(pid) = self.pid.take() {
+                    pid.attached();
+                }
+                self.attach_fresh_signal_locked(table, &task);
+            }
+            PublishMode::InitUser { .. } => {
+                table.insert(task.clone());
+                if let Some(pid) = self.pid.take() {
+                    pid.attached();
+                }
+                crate::task::pidns::attach_init(table, &task);
+                self.attach_fresh_signal_locked(table, &task);
+            }
+            PublishMode::Fork {
+                parent,
+                flags,
+                trace,
+                child_init,
+                ..
+            } => {
+                self.publish_fork_locked(table, &task, parent, *flags, *trace, *child_init);
+            }
+        }
+        Ok(())
+    }
+
+    fn attach_fresh_signal_locked(
+        &mut self,
+        table: &mut crate::task::tasklist::GlobalTaskTable,
+        task: &TaskRef,
+    ) {
+        if let Some(PendingSignal::Fresh {
+            sighand,
+            signal,
+            pgrp,
+            session,
+            unkillable,
+        }) = self.signal.take()
+        {
+            crate::signal::init_fresh_signal_locked(
+                table,
+                task,
+                sighand,
+                signal,
+                [pgrp, session],
+                unkillable,
+            );
+        }
+    }
+
+    fn publish_fork_locked(
+        &mut self,
+        table: &mut crate::task::tasklist::GlobalTaskTable,
+        task: &TaskRef,
+        parent: &Task,
+        flags: u64,
+        trace: u32,
+        child_init: bool,
+    ) {
+        use crate::task::clone_flags::*;
+        if child_init {
+            crate::task::pidns::attach_init(table, task);
+        }
+        if flags & (CLONE_PARENT | CLONE_THREAD) != 0 {
+            let cur = table
+                .view(parent)
+                .map(|v| (v.real_parent().map(task_ref), v.parent_exec_id));
+            if let Some((rp, eid)) = cur {
+                task.set_parent(rp.as_deref(), table);
+                table.inner_mut_of(task).parent_exec_id = eid;
+            }
+        } else if table.view(parent).is_some() {
+            task.set_parent(Some(parent), table);
+        }
+        table.insert(task.clone());
+        if let Some(pid) = self.pid.take() {
+            pid.attached();
+        }
+        if let Some(PendingSignal::Fork { signal, delay }) = self.signal.take() {
+            crate::signal::install_fork_signal(table, task, signal, delay);
+        }
+        if flags & (CLONE_PTRACE | CLONE_UNTRACED) == CLONE_PTRACE || trace != 0 {
+            inherit_ptrace_locked(table, parent, task);
+        }
+        if flags & CLONE_THREAD != 0 {
+            crate::signal::stop::join_group_stop(parent, task);
+        } else {
+            table.link_child(task);
+        }
+    }
+
+    fn install_resources(&mut self, task: &TaskRef) {
         if let Some(fs) = self.fs.take() {
-            fs.install(&task);
+            fs.install(task);
         }
         if let Some(files) = self.files.take() {
-            crate::task::fdtable::init_task_fd(&task, files);
+            crate::task::fdtable::init_task_fd(task, files);
         }
         if let Some(ns) = self.nsproxy.take() {
-            crate::ns::init_task_ns(&task, ns);
+            crate::ns::init_task_ns(task, ns);
         }
         if let Some(fc) = self.cgroup.take() {
-            fc.post_fork(&task);
+            fc.post_fork(task);
         }
         if let Some(io) = self.io_context.take() {
-            crate::block::ioprio::set_task_io_context(&task, io);
+            crate::block::ioprio::set_task_io_context(task, io);
         }
         if let Some((fd, file)) = self.pidfd.take() {
             fd.install(file);
@@ -513,14 +526,17 @@ impl UnpublishedTask {
         if let Some(nproc) = self.nproc.take() {
             nproc.keep();
         }
+    }
 
+    fn finish_publish(task: &TaskRef, mode: PublishMode<'_>) {
+        use crate::task::clone_flags::*;
         match mode {
             PublishMode::Idle { .. } => unreachable!(),
             PublishMode::Kthread | PublishMode::Umh => {
-                attach_asleep(&task);
+                attach_asleep(task);
             }
             PublishMode::InitUser { cpu } => {
-                install_boot_init_task(cpu, &task);
+                install_boot_init_task(cpu, task);
                 printkln!("USER_TASK_CREATED: pid={} tid={}", task.pid, task.tid());
             }
             PublishMode::Fork {
@@ -531,20 +547,18 @@ impl UnpublishedTask {
                 ..
             } => {
                 if flags & CLONE_THREAD != 0 {
-                    crate::signal::zap_new_thread(parent, &task);
+                    crate::signal::zap_new_thread(parent, task);
                 }
                 if flags & CLONE_SYSVSEM != 0 {
-                    crate::ipc::sem::clone_task_semundo(parent, &task, true);
+                    crate::ipc::sem::clone_task_semundo(parent, task, true);
                 }
-                install_clone_tid_ptrs(&task, task.tid(), flags, child_tidptr);
+                install_clone_tid_ptrs(task, task.tid(), flags, child_tidptr);
                 parent.clear_flag(crate::task::pf::NPROC_EXCEEDED);
                 if let Some(f) = io_thread {
-                    init_io_worker_task(&task, parent.tid(), f);
+                    init_io_worker_task(task, parent.tid(), f);
                 }
             }
         }
-
-        Ok(task)
     }
 }
 
@@ -595,15 +609,20 @@ fn inherit_ptrace_locked(
                 v.ptracer_cred.clone(),
             ))
         });
-    let seized = if let Some((pt, opts, tr, tr_cred)) = cur
-        && let Some(mut c) = table.view_mut(child)
-    {
+    let seized = if let Some((pt, opts, tr, tr_cred)) = cur {
         let pt = pt & !(PT_SYSCALL_TRACE | PT_SINGLESTEP);
-        c.set_ptrace(pt);
-        c.ptrace_options = opts;
-        c.set_tracer(Some(&tr));
-        c.ptracer_cred = tr_cred;
-        Some(pt & PT_SEIZED != 0)
+        let linked = if let Some(mut c) = table.view_mut(child) {
+            c.set_ptrace(pt);
+            c.ptrace_options = opts;
+            c.ptracer_cred = tr_cred;
+            true
+        } else {
+            false
+        };
+        linked.then(|| {
+            table.set_tracer(child, Some(&tr));
+            pt & PT_SEIZED != 0
+        })
     } else {
         None
     };
@@ -674,9 +693,7 @@ fn clone_flags_ok(config: &CloneConfig, me: &Cur) -> KernelResult<()> {
     }
     // A pid namespace's init cannot make a sibling (CLONE_PARENT with
     // SIGNAL_UNKILLABLE)
-    if flags & CLONE_PARENT != 0
-        && crate::signal::get_task_signal_struct(me).is_some_and(|s| s.unkillable())
-    {
+    if flags & CLONE_PARENT != 0 && me.signal().is_some_and(|s| s.unkillable()) {
         return Err(KernelError::InvalidArgument);
     }
     // A thread stays in its group's pid namespace: CLONE_THREAD with
@@ -753,7 +770,7 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
                 sig: crate::signal::TaskSignalState::new(),
                 inner: TaskInner {
                     user_ns: Some(crate::ns::NsActive::new_initial(
-                        crate::ns::INIT_USER_NS.clone(),
+                        crate::ns::init_user_ns().clone(),
                     )),
                     exit_signal: crate::signal::ExitSignal::NONE,
                     ..TaskInner::new(ArchPageTable::kernel_root())
@@ -778,7 +795,7 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
                 sig: crate::signal::TaskSignalState::new(),
                 inner: TaskInner {
                     user_ns: Some(crate::ns::NsActive::new_initial(
-                        crate::ns::INIT_USER_NS.clone(),
+                        crate::ns::init_user_ns().clone(),
                     )),
                     exit_signal: crate::signal::ExitSignal::SIGCHLD,
                     ..TaskInner::new(pgd)
@@ -867,7 +884,13 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
 fn fork_creds(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<NprocCharge> {
     use crate::task::clone_flags::*;
     let parent_cred = me.cred_arc();
-    let cred = crate::task::copy_creds(flags, &parent_cred)?;
+    let mut cred = crate::task::copy_creds(flags, &parent_cred)?;
+    if flags & CLONE_NEWUSER != 0 {
+        let user_ns = crate::ns::UserNamespace::clone_ns(&parent_cred.user_ns())?;
+        Arc::get_mut(&mut cred)
+            .expect("CLONE_NEWUSER excludes CLONE_THREAD")
+            .user_ns = crate::task::cred::UserNsRef::from_arc(user_ns);
+    }
     // Its keyrings, made before it is visible
     let parent_keys = me.keyrings.lock().clone();
     let keys = crate::keys::keyring::fork_keyrings(
@@ -880,8 +903,8 @@ fn fork_creds(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<NprocCharge> {
     // Every task, threads included, is charged to its real uid until
     // it is released
     let nproc = NprocCharge::new(cred.ucounts.clone());
-    t.cred = crate::task::TaskCred::new(cred);
-    if crate::task::nproc_over(&nproc.ucounts) {
+    t.cred = super::cred::TaskCred::new(cred);
+    if super::ucount::nproc_over(&nproc.ucounts) {
         return Err(KernelError::WouldBlock);
     }
     Ok(nproc)
@@ -895,8 +918,8 @@ fn sched_fork(t: &Task, me: &Cur) {
     let p = me.se.params();
     let (mut policy, mut prio, mut rt) = (p.policy(), p.static_prio(), p.rt_priority());
     if me.se.reset_on_fork() {
-        if crate::task::is_rt_policy(policy) {
-            (policy, prio, rt) = (crate::task::SCHED_NORMAL, sched::DEFAULT_PRIO, 0);
+        if sched::is_rt_policy(policy) {
+            (policy, prio, rt) = (sched::SCHED_NORMAL, sched::DEFAULT_PRIO, 0);
         } else if prio < sched::DEFAULT_PRIO {
             prio = sched::DEFAULT_PRIO;
         }
@@ -925,16 +948,17 @@ fn copy_mm(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<()> {
 
 /// Linux copy_thread: the child's user registers, those of the
 /// caller's syscall returning 0 on its own stack unless it shares the
-/// caller's (fork: child_stack 0), its inherited FP/SIMD state, the
-/// context its first switch starts from, and its TLS and GS bases
+/// caller's (fork: child_stack 0), its inherited arch thread state
+/// (TLS/GS/IOPL/FP/SIMD via `arch::dup_thread`), and the context its
+/// first switch starts from.
 fn copy_thread(t: &Task, config: &CloneConfig) -> KernelResult<()> {
     use crate::arch::Arch;
     use crate::task::clone_flags::CLONE_SETTLS;
-    // A TLS base the register cannot take (Linux set_new_tls ->
-    // do_arch_prctl_64)
-    if config.flags & CLONE_SETTLS != 0 && !crate::arch::user_tls_ok(config.tls) {
-        return Err(KernelError::NotPermitted);
-    }
+    let tls = (config.flags & CLONE_SETTLS != 0).then_some(config.tls);
+    // Validate CLONE_SETTLS and copy arch thread registers / lazy FP state
+    // before touching the child's kernel stack.
+    // SAFETY: `t` is our unpublished child, not yet on any run queue.
+    unsafe { crate::arch::dup_thread(t, tls)? };
     // The TrapFrame at the top of the child's kernel stack (its
     // pt_regs), the inherited FP/SIMD state below it if the arch keeps
     // that apart (loaded by clone_child_entry before it returns to user
@@ -969,19 +993,6 @@ fn copy_thread(t: &Task, config: &CloneConfig) -> KernelResult<()> {
     };
     // SAFETY: not on a run queue yet
     unsafe { *t.se.ctx() = context };
-    // CLONE_SETTLS: its TLS pointer, loaded by clone_child_entry into
-    // the arch's register (FS base on x86_64, TPIDR_EL0 on aarch64);
-    // else the parent's, as every other user register (Linux
-    // copy_thread: fsbase / tpidr_el0) ...
-    let tls = if config.flags & CLONE_SETTLS != 0 {
-        config.tls
-    } else {
-        crate::arch::read_user_tls()
-    };
-    t.tls.store(tls, Ordering::Relaxed);
-    // ... and its user GS base (Linux copy_thread: gsbase)
-    t.gsbase
-        .store(crate::arch::read_user_gsbase(), Ordering::Relaxed);
     Ok(())
 }
 
@@ -995,62 +1006,26 @@ fn alloc_fork_pid(
     crate::task::pid::alloc_pid_nr(ns.pid_ns.passive(), set_tid)
 }
 
-/// Unified Linux-shaped `copy_process` entry point for ALL task creation:
-/// idle tasks, kernel threads, usermode helpers, boot init PID 1, and
-/// `fork`/`clone`/`clone3`/`create_io_thread`.
-///
-/// Every acquired resource is tracked inside an [`UnpublishedTask`] guard; any
-/// error at any stage unwinds automatically on drop without manual rollback
-/// ladders.
-pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
-    use crate::task::clone_flags::*;
-
-    // 1. Pre-flight validation
-    match &spec {
+/// Stage 1 of [`copy_process`]: validate caller arguments before allocating.
+fn validate_copy_spec(spec: &CopySpec<'_>) -> KernelResult<()> {
+    match spec {
         CopySpec::Kthread { cpu, .. } => {
             if !sched::cpu_has_scheduler(*cpu) {
                 return Err(KernelError::InvalidArgument);
             }
         }
-        CopySpec::Fork { config, .. } => {
-            clone_flags_ok(config, &current())?;
-        }
+        CopySpec::Fork { config, .. } => clone_flags_ok(config, &current())?,
         CopySpec::Idle { .. } | CopySpec::Umh { .. } | CopySpec::InitUser(_) => {}
     }
+    Ok(())
+}
 
-    // 2. Register fork signal delay before allocating the child
-    let fork_delay = if let CopySpec::Fork { config, .. } = &spec {
-        Some(crate::signal::fork_signals_begin(
-            &current(),
-            config.flags & CLONE_THREAD != 0,
-        )?)
-    } else {
-        None
-    };
-
-    // 3. Allocate `Task` in place and wrap in RAII unwind guard
-    let mut guard = alloc_task_struct(&spec)?;
-    if let Some(delay) = fork_delay {
-        guard.set_delay(delay);
-    }
-
-    // 4. Allocate kernel stack (boot init brings its pre-allocated stack)
-    if !matches!(spec, CopySpec::InitUser(_)) {
-        guard.alloc_stack()?;
-    }
-    if matches!(spec, CopySpec::Fork { .. }) {
-        // SAFETY: our unpublished child, not yet on a run queue
-        unsafe { crate::arch::dup_thread(guard.task()) };
-    }
-
-    // 5. Credentials, keyrings, RLIMIT_NPROC charge, and scheduling class
-    match &spec {
-        CopySpec::Idle { .. } => {
-            set_kthread_class(&guard.task().se, KthreadClass::Idle);
-        }
-        CopySpec::Kthread { class, .. } => {
-            set_kthread_class(&guard.task().se, *class);
-        }
+/// Stage 5 of [`copy_process`]: credentials, keyrings, RLIMIT_NPROC charge, and
+/// scheduling class/priority inheritance.
+fn setup_creds_and_sched(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> KernelResult<()> {
+    match spec {
+        CopySpec::Idle { .. } => set_kthread_class(&guard.task().se, KthreadClass::Idle),
+        CopySpec::Kthread { class, .. } => set_kthread_class(&guard.task().se, *class),
         CopySpec::Umh { .. } | CopySpec::InitUser(_) => {
             let ucounts = guard.task().ucounts();
             guard.charge_nproc(ucounts);
@@ -1062,88 +1037,108 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
             sched_fork(guard.task(), &me);
         }
     }
+    Ok(())
+}
 
-    // 6. Per-process / shared resources (files, fs, signals, mm, nsproxy, io)
-    match &spec {
-        CopySpec::Idle { .. } | CopySpec::Kthread { .. } => {}
-        CopySpec::Umh { .. } => {
-            guard.set_files(crate::task::fdtable::try_create_empty_fd_table()?);
-            let fs = crate::fs::FsStruct::new_init_root().ok_or(KernelError::NotFound)?;
-            guard.set_fs(crate::fs::fsstruct::ForkFs::owned(fs));
-            guard.set_signal(PendingSignal::Fresh {
-                sighand: try_arc(crate::signal::SigHand::new())?,
-                signal: crate::signal::SignalStruct::alloc()?,
-                pgrp: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0),
-                session: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, 0),
-                unkillable: false,
-            });
-            guard.set_nsproxy(crate::ns::INIT_NSPROXY.clone());
+/// Stage 6a of [`copy_process`]: initialize fresh resources for UMH or PID 1.
+fn init_fresh_resources(
+    guard: &mut UnpublishedTask,
+    fs: Option<Arc<crate::fs::FsStruct>>,
+    pgid: u64,
+    sid: u64,
+    unkillable: bool,
+) -> KernelResult<()> {
+    guard.set_files(crate::task::fdtable::try_create_empty_fd_table()?);
+    if let Some(fs) = fs {
+        guard.set_fs(crate::fs::fsstruct::ForkFs::owned(fs));
+    }
+    guard.set_signal(PendingSignal::Fresh {
+        sighand: try_arc(crate::signal::SigHand::new())?,
+        signal: crate::signal::SignalStruct::alloc()?,
+        pgrp: crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), pgid),
+        session: crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), sid),
+        unkillable,
+    });
+    guard.set_nsproxy(crate::ns::init_nsproxy().clone());
+    Ok(())
+}
+
+/// Stage 6b of [`copy_process`]: copy or share parent resources for fork/clone.
+fn copy_fork_resources(guard: &mut UnpublishedTask, config: &CloneConfig) -> KernelResult<()> {
+    use crate::task::clone_flags::*;
+    let me = current();
+    if config.flags & CLONE_SYSVSEM != 0 {
+        crate::ipc::sem::get_or_create_undo_list(&me)?;
+    }
+    guard.set_files(crate::task::fdtable::fork_task_fd(
+        config.flags & CLONE_FILES != 0,
+    )?);
+    if let Some(fs) = crate::fs::fsstruct::fork_fs(config.flags & CLONE_FS != 0)? {
+        guard.set_fs(fs);
+    }
+    let child_signal = crate::signal::fork_signal(
+        &me,
+        guard.task_mut(),
+        config.flags & CLONE_SIGHAND != 0,
+        config.flags & CLONE_THREAD != 0,
+        config.flags & CLONE_CLEAR_SIGHAND != 0,
+        config.flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM,
+    )?;
+    let t = guard.task_mut();
+    if config.child_tidptr != 0 {
+        let priv_state = t.private.get_mut();
+        if config.flags & CLONE_CHILD_SETTID != 0 && config.flags & CLONE_VM == 0 {
+            priv_state.set_child_tid = config.child_tidptr;
         }
-        CopySpec::InitUser(cfg) => {
-            guard.set_files(crate::task::fdtable::try_create_empty_fd_table()?);
-            if let Some(fs) = crate::fs::FsStruct::new_root() {
-                guard.set_fs(crate::fs::fsstruct::ForkFs::owned(fs));
-            }
-            guard.set_signal(PendingSignal::Fresh {
-                sighand: try_arc(crate::signal::SigHand::new())?,
-                signal: crate::signal::SignalStruct::alloc()?,
-                pgrp: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, cfg.pgid),
-                session: crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, cfg.sid),
-                unkillable: true,
-            });
-            guard.set_nsproxy(crate::ns::INIT_NSPROXY.clone());
-        }
-        CopySpec::Fork { config, .. } => {
-            let me = current();
-            if config.flags & CLONE_SYSVSEM != 0 {
-                crate::ipc::sem::get_or_create_undo_list(&me)?;
-            }
-            guard.set_files(crate::task::fdtable::fork_task_fd(
-                config.flags & CLONE_FILES != 0,
-            )?);
-            if let Some(fs) = crate::fs::fsstruct::fork_fs(config.flags & CLONE_FS != 0)? {
-                guard.set_fs(fs);
-            }
-            let child_signal = crate::signal::fork_signal(
-                &me,
-                guard.task_mut(),
-                config.flags & CLONE_SIGHAND != 0,
-                config.flags & CLONE_THREAD != 0,
-                config.flags & CLONE_CLEAR_SIGHAND != 0,
-                config.flags & (CLONE_VM | CLONE_VFORK) == CLONE_VM,
-            )?;
-            let t = guard.task_mut();
-            if config.child_tidptr != 0 {
-                let priv_state = t.private.get_mut();
-                if config.flags & CLONE_CHILD_SETTID != 0 && config.flags & CLONE_VM == 0 {
-                    priv_state.set_child_tid = config.child_tidptr;
-                }
-                if config.flags & CLONE_CHILD_CLEARTID != 0 {
-                    priv_state.clear_child_tid = config.child_tidptr;
-                }
-            }
-            let delay = guard
-                .delay
-                .take()
-                .expect("copy_process: fork missing ForkDelay");
-            guard.set_signal(PendingSignal::Fork {
-                signal: child_signal,
-                delay,
-            });
-            copy_mm(guard.task_mut(), &me, config.flags)?;
-            let child_ns = crate::ns::fork_nsproxy(config.flags, guard.fs_ref())?;
-            if let Some(inner) = guard.task_mut().inner.get_mut() {
-                inner.user_ns = Some(crate::ns::NsActive::new_initial(child_ns.user_ns.clone()));
-            }
-            guard.set_nsproxy(child_ns);
-            if let Some(io) = crate::block::ioprio::fork_io(config.flags & CLONE_IO != 0)? {
-                guard.set_io_context(io);
-            }
+        if config.flags & CLONE_CHILD_CLEARTID != 0 {
+            priv_state.clear_child_tid = config.child_tidptr;
         }
     }
+    let delay = guard
+        .delay
+        .take()
+        .expect("copy_process: fork missing ForkDelay");
+    guard.set_signal(PendingSignal::Fork {
+        signal: child_signal,
+        delay,
+    });
+    copy_mm(guard.task_mut(), &me, config.flags)?;
+    let child_user_ns = guard.task().cred_arc().user_ns();
+    let child_ns = crate::ns::fork_nsproxy(config.flags, &child_user_ns, guard.fs_ref())?;
+    if let Some(inner) = guard.task_mut().inner.get_mut() {
+        inner.user_ns = Some(crate::ns::NsActive::new_initial(child_user_ns));
+    }
+    guard.set_nsproxy(child_ns);
+    if let Some(io) = crate::block::ioprio::fork_io(config.flags & CLONE_IO != 0)? {
+        guard.set_io_context(io);
+    }
+    Ok(())
+}
 
-    // 7. Execution context (kernel thread entry or user TrapFrame/TLS/FPU)
-    match &spec {
+/// Stage 6 of [`copy_process`]: per-process or shared files, fs, signals, mm,
+/// nsproxy, and io_context.
+fn copy_resources(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> KernelResult<()> {
+    match spec {
+        CopySpec::Idle { .. } | CopySpec::Kthread { .. } => Ok(()),
+        CopySpec::Umh { .. } => {
+            let fs = crate::fs::FsStruct::new_init_root().ok_or(KernelError::NotFound)?;
+            init_fresh_resources(guard, Some(fs), 0, 0, false)
+        }
+        CopySpec::InitUser(cfg) => init_fresh_resources(
+            guard,
+            crate::fs::FsStruct::new_root(),
+            cfg.pgid,
+            cfg.sid,
+            true,
+        ),
+        CopySpec::Fork { config, .. } => copy_fork_resources(guard, config),
+    }
+}
+
+/// Stage 7 of [`copy_process`]: execution context (kernel thread entry or user
+/// TrapFrame/TLS/FPU).
+fn setup_exec_context(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> KernelResult<()> {
+    match spec {
         CopySpec::Idle { entry, .. } | CopySpec::Kthread { entry, .. } => {
             let top = guard.task().kstack_top;
             // SAFETY: unpublished task, not on any run queue yet
@@ -1160,28 +1155,32 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
             }
         }
         CopySpec::InitUser(_) => {}
-        CopySpec::Fork { config, .. } => {
-            copy_thread(guard.task(), config)?;
-        }
+        CopySpec::Fork { config, .. } => copy_thread(guard.task(), config)?,
     }
+    Ok(())
+}
 
-    // 8. PID allocation, CLONE_PIDFD, and cgroup admission
-    let child_init = match &spec {
-        CopySpec::Idle { .. } => false,
+/// Stage 8 of [`copy_process`]: PID allocation, `CLONE_PIDFD`, and cgroup
+/// admission. Returns `true` if the new task is a PID namespace's init.
+fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> KernelResult<bool> {
+    use crate::task::clone_flags::*;
+    match spec {
+        CopySpec::Idle { .. } => Ok(false),
         CopySpec::Kthread { .. } | CopySpec::Umh { .. } => {
-            let pid = crate::task::pid::alloc_pid(&crate::ns::INIT_PID_NS)?;
+            let pid = crate::task::pid::alloc_pid(crate::ns::init_pid_ns())?;
             guard.assign_pid(pid, false);
-            false
+            Ok(false)
         }
         CopySpec::InitUser(_) => {
-            let pid =
-                crate::task::pid::alloc_pid_nr(&crate::ns::INIT_PID_NS, &[1]).inspect_err(|e| {
+            let pid = crate::task::pid::alloc_pid_nr(crate::ns::init_pid_ns(), &[1]).inspect_err(
+                |e| {
                     if *e == KernelError::AlreadyExists {
                         printkln!("init: pid 1 taken");
                     }
-                })?;
+                },
+            )?;
             guard.assign_pid(pid, false);
-            true
+            Ok(true)
         }
         CopySpec::Fork { config, .. } => {
             let ns = guard
@@ -1199,18 +1198,52 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
                 guard.set_pidfd(fd, file);
             }
             let into_cgroup = if config.flags & CLONE_INTO_CGROUP != 0 {
-                Some(crate::task::cgroup_from_fd(config.cgroup_fd)?)
+                Some(crate::cgroup::cgroupfs::cgroup_from_fd(config.cgroup_fd)?)
             } else {
                 None
             };
             if let Some(fc) = crate::cgroup::can_fork(into_cgroup)? {
                 guard.set_cgroup(fc);
             }
-            is_init
+            Ok(is_init)
         }
+    }
+}
+
+/// Unified Linux-shaped `copy_process` entry point for ALL task creation:
+/// idle tasks, kernel threads, usermode helpers, boot init PID 1, and
+/// `fork`/`clone`/`clone3`/`create_io_thread`.
+///
+/// Every acquired resource is tracked inside an [`UnpublishedTask`] guard; any
+/// error at any stage unwinds automatically on drop without manual rollback
+/// ladders.
+fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
+    use crate::task::clone_flags::CLONE_THREAD;
+
+    validate_copy_spec(&spec)?;
+
+    let fork_delay = if let CopySpec::Fork { config, .. } = &spec {
+        Some(crate::signal::fork_signals_begin(
+            &current(),
+            config.flags & CLONE_THREAD != 0,
+        )?)
+    } else {
+        None
     };
 
-    // 9. Atomic publication
+    let mut guard = alloc_task_struct(&spec)?;
+    if let Some(delay) = fork_delay {
+        guard.set_delay(delay);
+    }
+    if !matches!(spec, CopySpec::InitUser(_)) {
+        guard.alloc_stack()?;
+    }
+
+    setup_creds_and_sched(&mut guard, &spec)?;
+    copy_resources(&mut guard, &spec)?;
+    setup_exec_context(&mut guard, &spec)?;
+    let child_init = assign_pid_and_cgroup(&mut guard, &spec)?;
+
     let me = current();
     let mode = match spec {
         CopySpec::Idle { cpu, .. } => PublishMode::Idle { cpu },
@@ -1277,7 +1310,7 @@ pub fn spawn_init_user(config: InitUserConfig) -> KernelResult<TaskRef> {
 /// CLONE_PARENT_SETTID, then woken; with CLONE_VFORK the caller waits
 /// until the child execs or exits. Returns the child's pid as the
 /// caller numbers it (the child returns 0 when scheduled).
-pub fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
+fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
     use crate::task::clone_flags::*;
     use crate::task::ptrace::{self, PTRACE_EVENT_CLONE, PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK};
 
@@ -1407,7 +1440,7 @@ fn clone_pidfd(
 ) -> KernelResult<(crate::task::fdtable::UnusedFd, crate::fs::FileRef)> {
     use crate::task::pidfd::pidfd_flags::PIDFD_THREAD;
     let flags = if thread { PIDFD_THREAD } else { 0 };
-    let fd = crate::fs::io::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     let file = crate::task::pidfd::pidfd_file(pid, flags)?;
     crate::uaccess::put_user::<i32>(ptr, fd.fd().raw()).map_err(|_| KernelError::BadAddress)?;
     Ok((fd, file))
@@ -1456,7 +1489,7 @@ extern "C" fn io_thread_entry() -> ! {
     if let Some((f, arg)) = work {
         f(arg);
     }
-    crate::task::proc::do_exit(0)
+    super::exit::do_exit(0)
 }
 
 /// "iou-wrk-<tid>" (Linux io_wq_worker: "iou-wrk-%d"), cut to 15 bytes
@@ -1481,6 +1514,300 @@ fn io_thread_name(out: &mut [u8; 16], tid: Tid) {
         out[n] = digits[k];
         n += 1;
     }
+}
+
+/// sys_clone - create a new thread or process
+///
+/// `child_stack` is the child's stack pointer (0: the caller's own
+/// value). `parent_tidptr` takes the child's tid
+/// (CLONE_PARENT_SETTID) or its pidfd (CLONE_PIDFD). `arg3` and `arg4`
+/// are the child tid pointer (CLONE_CHILD_SETTID, CLONE_CHILD_CLEARTID)
+/// and the TLS value (CLONE_SETTLS), in the architecture's order
+/// (`CLONE_BACKWARDS`).
+///
+/// The child gets a copy of the caller's user registers (its pt_regs)
+/// and returns 0; the caller gets the child's tid.
+pub fn sys_clone(
+    flags: u64,
+    child_stack: u64,
+    parent_tidptr: UserPtr<i32>,
+    arg3: u64,
+    arg4: u64,
+) -> KernelResult<i64> {
+    let (child_tidptr, tls): (UserPtr<i32>, u64) = if crate::arch::CLONE_BACKWARDS {
+        (UserPtr::new(arg4), arg3)
+    } else {
+        (UserPtr::new(arg3), arg4)
+    };
+    // Legacy clone() only takes the low 32 flag bits (kernel/fork.c:
+    // lower_32_bits(clone_flags)); higher flags such as CLONE_CLEAR_SIGHAND
+    // are only reachable through clone3().
+    let flags = flags & 0xffff_ffff;
+
+    // exit_signal: the low 8 bits of flags (CSIGNAL), as given (Linux
+    // kernel_clone checks no legacy clone's)
+    let exit_signal = crate::signal::ExitSignal::csignal(flags as u8);
+
+    // CLONE_PIDFD stores the pidfd at parent_tid (Linux sys_clone: one
+    // pointer for both), so CLONE_PARENT_SETTID with it is EINVAL
+    // (kernel_clone)
+    use super::clone_flags::{CLONE_PARENT_SETTID, CLONE_PIDFD};
+    let pidfd_ptr = if flags & CLONE_PIDFD != 0 {
+        if flags & CLONE_PARENT_SETTID != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        parent_tidptr.addr()
+    } else {
+        0
+    };
+
+    clone(CloneConfig {
+        flags: flags & !0xff, // Remove signal bits from flags
+        child_stack,
+        parent_tidptr: parent_tidptr.addr(),
+        child_tidptr: child_tidptr.addr(),
+        tls,
+        pidfd_ptr,
+        exit_signal,
+        cgroup_fd: -1, // CLONE_INTO_CGROUP only supported via clone3
+        set_tid: CloneConfig::NO_SET_TID,
+        set_tid_size: 0,
+        io_thread: None,
+    })
+}
+
+/// Create the task described by `config` (do_clone with the global
+/// frame allocator): the child's tid
+fn clone(config: CloneConfig) -> KernelResult<i64> {
+    Ok(do_clone(config)? as i64)
+}
+
+/// sys_fork - create a new process with a copy of the caller's address
+/// space. Returns the child's pid to the caller, 0 in the child.
+pub fn sys_fork() -> KernelResult<i64> {
+    // fork() is clone() with no CLONE_* flags and child_stack = 0 (inherit parent stack)
+    clone(CloneConfig {
+        flags: 0,       // No sharing flags = fork semantics
+        child_stack: 0, // 0 = inherit parent's stack pointer
+        parent_tidptr: 0,
+        child_tidptr: 0,
+        tls: 0,
+        pidfd_ptr: 0,
+        exit_signal: crate::signal::ExitSignal::SIGCHLD, // fork sends SIGCHLD on exit
+        cgroup_fd: -1,
+        set_tid: CloneConfig::NO_SET_TID,
+        set_tid_size: 0,
+        io_thread: None,
+    })
+}
+
+/// sys_vfork - create a child process and block until it exec()s or _exit()s
+///
+/// vfork() is similar to fork() but:
+/// 1. The child shares the parent's address space (CLONE_VM)
+/// 2. The parent is suspended until the child calls exec() or _exit()
+///
+/// The user-space contract (not a Rust one):
+/// The child MUST NOT:
+/// - Return from the function containing vfork()
+/// - Modify any data except the vfork() return value
+/// - Call exit() (only _exit() is safe)
+///
+/// Returns the child's pid to the caller once the child has exec'd or
+/// exited, 0 in the child.
+pub fn sys_vfork() -> KernelResult<i64> {
+    use super::clone_flags::{CLONE_VFORK, CLONE_VM};
+
+    // vfork() = clone(CLONE_VM | CLONE_VFORK, parent_stack)
+    // Child shares address space and parent blocks until child exec()s or _exit()s
+    clone(CloneConfig {
+        flags: CLONE_VM | CLONE_VFORK,
+        child_stack: current_pt_regs().sp(), // the parent's (CLONE_VM needs one)
+        parent_tidptr: 0,
+        child_tidptr: 0,
+        tls: 0,
+        pidfd_ptr: 0,
+        exit_signal: crate::signal::ExitSignal::SIGCHLD, // vfork sends SIGCHLD on exit
+        cgroup_fd: -1,
+        set_tid: CloneConfig::NO_SET_TID,
+        set_tid_size: 0,
+        io_thread: None,
+    })
+}
+
+/// sys_set_tid_address - Set pointer for thread ID clearing on exit
+///
+/// Sets the `clear_child_tid` address for the calling thread. When the thread
+/// exits:
+/// 1. The kernel writes 0 to this address
+/// 2. The kernel performs futex(FUTEX_WAKE, 1) on this address
+///
+/// This mechanism is used by pthread libraries to implement thread joining.
+/// The thread library stores a futex here and the parent waits on it.
+///
+/// Returns the caller's thread ID.
+pub fn sys_set_tid_address(tidptr: UserPtr<i32>) -> i64 {
+    let me = current();
+    me.with_private_mut(|p| p.clear_child_tid = tidptr.addr());
+    me.tid() as i64
+}
+
+// clone3 syscall - Modern extensible process/thread creation
+
+/// clone_args structure for clone3 syscall (matches Linux struct clone_args)
+///
+/// The structure is versioned by size, allowing future extensions.
+/// Fields are 64-bit aligned as required by Linux ABI.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CloneArgs {
+    /// Clone flags (CLONE_* constants, except CSIGNAL bits)
+    pub flags: u64,
+    /// File descriptor for pidfd (CLONE_PIDFD)
+    pub pidfd: u64,
+    /// Address to store child TID in child's memory (CLONE_CHILD_SETTID)
+    pub child_tid: u64,
+    /// Address to store child TID in parent's memory (CLONE_PARENT_SETTID)
+    pub parent_tid: u64,
+    /// Exit signal for child (replaces low bits of clone() flags)
+    pub exit_signal: u64,
+    /// Lowest address of the stack (stack grows down on x86/arm)
+    pub stack: u64,
+    /// Size of the stack in bytes
+    pub stack_size: u64,
+    /// TLS pointer for child (CLONE_SETTLS)
+    pub tls: u64,
+    /// The child's pid in each innermost level (an array of pid_t)
+    pub set_tid: u64,
+    /// Size of set_tid array
+    pub set_tid_size: u64,
+    /// The cgroup's directory fd (CLONE_INTO_CGROUP)
+    pub cgroup: u64,
+}
+
+crate::pod!(CloneArgs {
+    flags,
+    pidfd,
+    child_tid,
+    parent_tid,
+    exit_signal,
+    stack,
+    stack_size,
+    tls,
+    set_tid,
+    set_tid_size,
+    cgroup,
+});
+
+/// Size of clone_args version 0 (flags through tls)
+const CLONE_ARGS_SIZE_VER0: usize = 64;
+/// Size of clone_args version 2 (adds cgroup)
+const CLONE_ARGS_SIZE_VER2: usize = 88;
+
+/// Signal mask for exit signal
+const CSIGNAL: u64 = 0x000000ff;
+
+/// sys_clone3 - create a new process or thread from a `struct
+/// clone_args` of `size` bytes (versioned by its size). Returns the
+/// child's pid or tid to the caller, 0 in the child.
+pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
+    use crate::uaccess::copy_struct_from_user;
+
+    // Linux clone3: more than a page is E2BIG, less than VER0 EINVAL
+    if size > crate::mm::PAGE_SIZE {
+        return Err(KernelError::ArgListTooLong);
+    }
+    if size < CLONE_ARGS_SIZE_VER0 as u64 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // A larger struct than this kernel's must be zero past it (E2BIG)
+    let args = match copy_struct_from_user::<CloneArgs>(uargs.addr(), size as usize) {
+        Ok(a) => a,
+        Err(None) => return Err(KernelError::ArgListTooLong),
+        Err(Some(_)) => return Err(KernelError::BadAddress),
+    };
+
+    // Validate clone3-specific constraints
+
+    // exit_signal: CSIGNAL bits only, then a signal or 0 (Linux
+    // copy_clone_args_from_user, clone3_args_valid: valid_signal)
+    if (args.exit_signal & !CSIGNAL) != 0 || args.exit_signal > u64::from(crate::signal::NSIG) {
+        return Err(KernelError::InvalidArgument);
+    }
+    // 0..=NSIG: fits the CSIGNAL byte
+    let exit_signal = crate::signal::ExitSignal::csignal(args.exit_signal as u8);
+
+    // CLONE_INTO_CGROUP requires cgroup fd and VER2 size
+    let cgroup_fd = if (args.flags & super::clone_flags::CLONE_INTO_CGROUP) != 0 {
+        if size < CLONE_ARGS_SIZE_VER2 as u64 {
+            return Err(KernelError::InvalidArgument);
+        }
+        args.cgroup as i32
+    } else {
+        -1
+    };
+
+    // set_tid: at most MAX_PID_NS_LEVEL numbers, a pointer exactly
+    // when a size (EINVAL), copied in now (EFAULT); checked against the
+    // child's namespace at clone (Linux copy_clone_args_from_user)
+    let size_ok = args.set_tid_size <= u64::from(crate::ns::pid::MAX_PID_NS_LEVEL);
+    if !size_ok || (args.set_tid == 0) != (args.set_tid_size == 0) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let n = args.set_tid_size as usize;
+    let mut set_tid = CloneConfig::NO_SET_TID;
+    if n > 0 {
+        let mut b = [0u8; 4 * crate::ns::pid::MAX_PID_NS_LEVEL as usize];
+        crate::uaccess::copy_from_user(&mut b[..n * 4], args.set_tid, n * 4)?;
+        for (t, c) in set_tid.iter_mut().zip(b[..n * 4].as_chunks::<4>().0) {
+            *t = u32::from_ne_bytes(*c);
+        }
+    }
+
+    // Validate stack - if stack is provided, stack_size must also be provided
+    if args.stack != 0 && args.stack_size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if args.stack == 0 && args.stack_size != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // The pidfd and the parent's tid cannot share one place (Linux
+    // kernel_clone)
+    let both = super::clone_flags::CLONE_PIDFD | super::clone_flags::CLONE_PARENT_SETTID;
+    if args.flags & both == both && args.pidfd == args.parent_tid {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // CLONE_THREAD or CLONE_PARENT cannot have exit_signal
+    let clone_thread = super::clone_flags::CLONE_THREAD;
+    let clone_parent = super::clone_flags::CLONE_PARENT;
+    if (args.flags & (clone_thread | clone_parent)) != 0 && args.exit_signal != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // Calculate actual child stack pointer
+    // clone3 provides stack base and size; we need to compute the stack top
+    let child_stack = if args.stack != 0 {
+        // Stack grows down, so stack top = stack + stack_size
+        args.stack.wrapping_add(args.stack_size)
+    } else {
+        0 // Inherit parent stack (for fork-like behavior)
+    };
+
+    clone(CloneConfig {
+        flags: args.flags,
+        child_stack,
+        parent_tidptr: args.parent_tid,
+        child_tidptr: args.child_tid,
+        tls: args.tls,
+        pidfd_ptr: args.pidfd,
+        exit_signal,
+        cgroup_fd,
+        set_tid,
+        set_tid_size: n,
+        io_thread: None,
+    })
 }
 
 #[cfg(test)]
@@ -1508,7 +1835,7 @@ mod tests {
 
     #[test]
     fn unpublished_task_drop_unwinds_pid_and_ucounts() {
-        let ns = &crate::ns::INIT_PID_NS;
+        let ns = crate::ns::init_pid_ns();
         let ucounts = alloc_ucounts(Uid::new(51_001)).expect("alloc_ucounts");
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
 
@@ -1560,7 +1887,7 @@ mod tests {
 
     #[test]
     fn unpublished_task_publish_commits_resources_cleanly() {
-        let ns = &crate::ns::INIT_PID_NS;
+        let ns = crate::ns::init_pid_ns();
         let ucounts = alloc_ucounts(Uid::new(51_002)).expect("alloc_ucounts");
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
 
@@ -1604,7 +1931,7 @@ mod tests {
             let table = TASKLIST.read();
             let view = table.get(tid).expect("task listed in TASKLIST");
             assert!(view.sighand().is_some());
-            assert!(view.signal().is_some());
+            assert!(view.task.signal().is_some());
         }
 
         // Clean up global state created by this test.
@@ -1624,7 +1951,7 @@ mod tests {
     #[test]
     fn unpublished_task_publish_error_unwinds_pid_and_ucounts() {
         let child_ns =
-            crate::ns::PidNamespace::clone_ns(&crate::ns::INIT_PID_NS, &crate::ns::INIT_USER_NS)
+            crate::ns::PidNamespace::clone_ns(crate::ns::init_pid_ns(), crate::ns::init_user_ns())
                 .expect("clone_ns");
         let ucounts = alloc_ucounts(Uid::new(51_003)).expect("alloc_ucounts");
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
@@ -1658,7 +1985,7 @@ mod tests {
         assert!(matches!(res, Err(KernelError::OutOfMemory)));
 
         // Both namespace levels' PIDs and the Nproc charge must be unwound.
-        assert!(crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, root_nr).is_none());
+        assert!(crate::task::pid::find_pid(crate::ns::init_pid_ns(), root_nr).is_none());
         assert!(crate::task::pid::find_pid(&child_ns, child_nr).is_none());
         assert_eq!(ucounts.get(Ucount::Nproc), 0);
         assert!(TASKLIST.read().get(Tid::from(root_nr)).is_none());
@@ -1701,7 +2028,7 @@ mod tests {
         use crate::bpf::classic::{self, Insn};
         use crate::seccomp::{SECCOMP_MODE_FILTER, SECCOMP_RET_ALLOW, SeccompFilter};
 
-        let ns = &crate::ns::INIT_PID_NS;
+        let ns = crate::ns::init_pid_ns();
         let ucounts = alloc_ucounts(Uid::new(51_010)).expect("alloc_ucounts");
         let mut cred = Cred::root();
         cred.uid = Uid::new(51_010);
@@ -1776,9 +2103,9 @@ mod tests {
         {
             let rcu = crate::sync::rcu::read_lock();
             let g = crate::signal::lock_task_sighand(&parent, &rcu).expect("lock_task_sighand");
-            crate::signal::sig_of(&parent, &g)
-                .seccomp_filter
-                .replace(filter);
+            // SAFETY: `g` is `parent`'s `siglock` in this test.
+            let old = unsafe { parent.seccomp_filter.replace_locked(filter, &g) };
+            assert!(old.is_none());
             parent.set_no_new_privs();
             parent
                 .seccomp_mode
@@ -1793,7 +2120,7 @@ mod tests {
             .expect("fork_signal");
 
         assert_eq!(child.seccomp_mode(), SECCOMP_MODE_FILTER);
-        assert!(child.sig.get_mut().seccomp_filter.is_some());
+        assert!(!child.seccomp_filter.is_none());
         assert!(
             child.no_new_privs(),
             "child inherited seccomp filter without no_new_privs"

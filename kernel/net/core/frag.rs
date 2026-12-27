@@ -54,7 +54,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
+use crate::net::core::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
 use crate::sync::rcu::{HasRcuPuts, RcuPuts};
 use crate::sync::{Spinlock, SpinlockGuard};
 use crate::time::timer::ArcTimer;
@@ -64,7 +64,7 @@ use crate::util::siphash::SipHasher;
 
 /// Maximum fragments per reassembly queue (a 64 KiB datagram over the minimum
 /// 68-byte IPv4 MTU needs 1366).
-pub const MAX_FRAGS: usize = 2048;
+const MAX_FRAGS: usize = 2048;
 
 /// Where a queued fragment's payload lies (Linux `FRAG_CB`'s
 /// `ip_defrag_offset`): payload bytes `[off, end)` of the datagram, after its
@@ -441,7 +441,7 @@ impl<K, M> FragQueue<K, M> {
 }
 
 /// Intrusive hash adapter for [`FragQueue<K, M>`].
-pub struct FragHash<K, M>(PhantomData<fn() -> (K, M)>);
+struct FragHash<K, M>(PhantomData<fn() -> (K, M)>);
 
 // SAFETY: `link`, `link_ptr`, and `item` name `FragQueue::link` via `offset_of!`.
 unsafe impl<K, M> NullsAdapter for FragHash<K, M> {
@@ -501,7 +501,7 @@ impl FqDir {
     }
 
     /// Release `bytes` previously charged to this namespace.
-    pub fn sub_mem(&self, bytes: usize) {
+    fn sub_mem(&self, bytes: usize) {
         if bytes != 0 {
             self.mem.fetch_sub(bytes, Ordering::Relaxed);
         }
@@ -928,13 +928,13 @@ mod tests {
     fn expiry_timer_fires_and_net_exit_cancels() {
         let _guard = crate::time::timer::TEST_SOFT_TIMER_LOCK.lock().unwrap();
         crate::time::timer::init_cpu(0);
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         TEST_CACHE.init();
         TEST_DIR.dead.store(false, Ordering::SeqCst);
         EXPIRED_COUNT.store(0, Ordering::SeqCst);
         EXPIRED_TAG.store(0, Ordering::SeqCst);
 
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let q = TEST_CACHE
             .find_or_create(&TEST_DIR, net.passive(), &TestKey(1), 4 << 20, 10, || {
                 TestMeta { tag: 0x55aa }

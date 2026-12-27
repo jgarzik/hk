@@ -6,8 +6,9 @@ use core::sync::atomic::Ordering;
 
 use super::rcv::{PACKET_AUXDATA, SOL_PACKET};
 use super::{PacketSock, pf, ring};
-use crate::net::rtnl;
-use crate::net::socket::{OptIn, OptOut, SOL_SOCKET};
+use crate::net::core::rtnl;
+use crate::net::core::sock::SOL_SOCKET;
+use crate::net::socket::{OptIn, OptOut};
 use crate::util::error::KernelError;
 
 const PACKET_ADD_MEMBERSHIP: i32 = 1;
@@ -331,21 +332,16 @@ fn dev_mc(
     match m.ty {
         PACKET_MR_MULTICAST => dev.mc_change(r, addr()?, add)?,
         PACKET_MR_UNICAST => dev.uc_change(r, addr()?, add)?,
-        PACKET_MR_PROMISC => rtnl::dev_set_promiscuity(r, dev, inc),
+        PACKET_MR_PROMISC => crate::net::core::dev::dev_set_promiscuity(r, dev, inc),
         PACKET_MR_ALLMULTI => dev.set_allmulti(r, inc),
         _ => {}
     }
     Ok(())
 }
 
-/// getsockopt: SOL_PACKET options; `v` the caller's buffer, when known
-/// (PACKET_HDRLEN reads it)
-pub fn get(
-    s: &PacketSock,
-    level: i32,
-    opt: i32,
-    v: Option<OptIn>,
-) -> Option<Result<OptOut, KernelError>> {
+/// getsockopt: SOL_PACKET options; `v` the caller's buffer (PACKET_HDRLEN
+/// reads it)
+pub fn get(s: &PacketSock, level: i32, opt: i32, v: OptIn) -> Option<Result<OptOut, KernelError>> {
     match (level, opt) {
         (SOL_SOCKET, _) => None,
         (SOL_PACKET, _) => Some(get_packet(s, opt, v)),
@@ -354,7 +350,7 @@ pub fn get(
 }
 
 /// Linux packet_getsockopt
-fn get_packet(s: &PacketSock, opt: i32, v: Option<OptIn>) -> Result<OptOut, KernelError> {
+fn get_packet(s: &PacketSock, opt: i32, v: OptIn) -> Result<OptOut, KernelError> {
     let flag = |f| Ok(OptOut::Int(i32::from(s.flag(f))));
     let int = |a: &core::sync::atomic::AtomicU32| Ok(OptOut::Int(a.load(Ordering::Acquire) as i32));
     match opt {
@@ -395,8 +391,7 @@ fn stats(s: &PacketSock) -> Vec<u8> {
 
 /// PACKET_HDRLEN: the header size of the version in the caller's int
 /// (Linux: a longer buffer counts as an int, a shorter one EINVAL)
-fn hdrlen(v: Option<OptIn>) -> Result<OptOut, KernelError> {
-    let v = v.ok_or(KernelError::InvalidArgument)?;
+fn hdrlen(v: OptIn) -> Result<OptOut, KernelError> {
     if v.len < 4 {
         return Err(KernelError::InvalidArgument);
     }

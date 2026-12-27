@@ -10,11 +10,11 @@
 //! - `cgroup.events` (core): shows whether it is frozen
 
 use crate::util::kalloc::try_arc;
-use alloc::format;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::any::Any;
+use core::fmt::Write;
 
+use crate::fs::seq_file::SeqBuf;
 use crate::util::error::KernelError;
 
 use super::CgroupSubsysState;
@@ -25,7 +25,7 @@ use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 /// CGROUP_MUTEX); no task is stopped by it yet (BUGS "cgroup
 /// controller application")
 #[derive(Default)]
-pub struct FreezerState;
+struct FreezerState;
 
 impl CssPrivate for FreezerState {
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
@@ -68,9 +68,10 @@ static FREEZER_FILES: [ControlFile; 1] = [ControlFile {
 
 /// Read cgroup.freeze: this cgroup's own setting (Linux
 /// cgrp->freezer.freeze, ancestors aside)
-fn freeze_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
+fn freeze_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelError> {
     let cgroup = css.cgroup().ok_or(KernelError::Io)?;
-    Ok(format!("{}\n", u8::from(cgroup.self_frozen())).into_bytes())
+    let _ = writeln!(out, "{}", u8::from(cgroup.self_frozen()));
+    Ok(())
 }
 
 /// Write cgroup.freeze ("0" or "1"); the cgroupfs write holds

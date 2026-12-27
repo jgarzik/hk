@@ -132,7 +132,7 @@ impl GroupCputimer {
     }
 
     /// The group's CPU time, if kept (Linux proc_sample_cputime_atomic)
-    pub fn totals(&self) -> Option<TaskCputime> {
+    fn totals(&self) -> Option<TaskCputime> {
         self.active.load(Ordering::Acquire).then(|| TaskCputime {
             utime: self.sums[0].load(Ordering::Relaxed),
             stime: self.sums[1].load(Ordering::Relaxed),
@@ -206,7 +206,7 @@ pub fn cpu_clock_sample(t: &crate::task::Task, s: Sample) -> u64 {
 }
 
 /// Thread `tid`'s clock `s` now, if it is alive
-pub fn thread_sample(tid: Tid, s: Sample) -> Option<u64> {
+fn thread_sample(tid: Tid, s: Sample) -> Option<u64> {
     let me = crate::task::current::current();
     if me.tid() == tid {
         return Some(cpu_clock_sample(&me, s));
@@ -214,7 +214,7 @@ pub fn thread_sample(tid: Tid, s: Sample) -> Option<u64> {
     // Found and sampled under RCU (Linux cpu_timer_task_rcu,
     // cpu_clock_sample under rcu_read_lock)
     let g = crate::sync::rcu::read_lock();
-    crate::task::tasklist::pid_ns_task(tid, &crate::ns::INIT_PID_NS, &g)
+    crate::task::tasklist::pid_ns_task(tid, crate::ns::init_pid_ns(), &g)
         .map(|t| cpu_clock_sample(t, s))
 }
 
@@ -274,7 +274,7 @@ pub fn tick(t: &crate::task::Task) {
     let armed = t.cpu_next.iter().any(|n| n.load(Ordering::Relaxed) != NONE);
     let mut due = armed && past(&crate::task::sched::cputime::task_cputime(t), &t.cpu_next);
     if !due {
-        due = t.cpu_group().is_some_and(|g| g.cputimer.due());
+        due = t.signal().is_some_and(|g| g.cputimer.due());
     }
     if due {
         t.set_tif(crate::task::tif::NOTIFY_RESUME);
@@ -291,7 +291,7 @@ pub fn run() {
     use crate::task::current;
     let me = current::current();
     let tid = me.tid();
-    let Some(sig) = me.cpu_group().cloned() else {
+    let Some(sig) = me.signal().cloned() else {
         return;
     };
     // Its samples as of the last charge (Linux check_thread_timers:
@@ -401,7 +401,7 @@ fn rlimit_cpu(
     next: &mut u64,
 ) -> bool {
     use crate::task::rlimit::{RLIM_INFINITY, RLIMIT_CPU};
-    const SEC: u64 = 1_000_000_000;
+    const SEC: u64 = crate::time::uapi::NSEC_PER_SEC as u64;
     let Some(r) = sig.get_rlimit(RLIMIT_CPU) else {
         return false;
     };

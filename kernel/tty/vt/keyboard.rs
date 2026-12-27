@@ -43,29 +43,29 @@ use super::{FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, switch, vt_tty_ptr};
 
 // Linux uapi keyboard constants (`include/uapi/linux/kd.h`)
 
-pub const K_RAW: i32 = 0x00;
-pub const K_XLATE: i32 = 0x01;
-pub const K_MEDIUMRAW: i32 = 0x02;
-pub const K_UNICODE: i32 = 0x03;
-pub const K_OFF: i32 = 0x04;
+const K_RAW: i32 = 0x00;
+const K_XLATE: i32 = 0x01;
+const K_MEDIUMRAW: i32 = 0x02;
+const K_UNICODE: i32 = 0x03;
+const K_OFF: i32 = 0x04;
 
-pub const K_METABIT: i32 = 0x03;
-pub const K_ESCPREFIX: i32 = 0x04;
+const K_METABIT: i32 = 0x03;
+const K_ESCPREFIX: i32 = 0x04;
 
-pub const LED_SHOW_FLAGS: u8 = 0;
-pub const LED_SHOW_IOCTL: u8 = 1;
+const LED_SHOW_FLAGS: u8 = 0;
+const LED_SHOW_IOCTL: u8 = 1;
 
 /// Bit positions in `kbd.ledflagstate` (matching `LED_SCR=1`, `LED_NUM=2`, `LED_CAP=4`).
-pub const VC_SCROLLOCK: u8 = 0;
-pub const VC_NUMLOCK: u8 = 1;
-pub const VC_CAPSLOCK: u8 = 2;
+const VC_SCROLLOCK: u8 = 0;
+const VC_NUMLOCK: u8 = 1;
+const VC_CAPSLOCK: u8 = 2;
 
 /// Bit positions in `KBD_MODEFLAGS[vc]`.
 pub const VC_APPLIC: u8 = 0;
 pub const VC_CKMODE: u8 = 1;
-pub const VC_REPEAT: u8 = 2;
+const VC_REPEAT: u8 = 2;
 pub const VC_CRLF: u8 = 3;
-pub const VC_META: u8 = 4;
+const VC_META: u8 = 4;
 
 const KBD_DEFMODE: u8 = (1 << VC_REPEAT) | (1 << VC_META);
 
@@ -80,26 +80,26 @@ const KEY_BRL_DOT10: u16 = 0x1fa;
 /// Linux `struct kbentry` (include/uapi/linux/kd.h).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct KbEntry {
-    pub kb_table: u8,
-    pub kb_index: u8,
-    pub kb_value: u16,
+struct KbEntry {
+    kb_table: u8,
+    kb_index: u8,
+    kb_value: u16,
 }
 
 /// Linux `struct kbkeycode` (include/uapi/linux/kd.h).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct KbKeycode {
-    pub scancode: u32,
-    pub keycode: u32,
+struct KbKeycode {
+    scancode: u32,
+    keycode: u32,
 }
 
 /// Linux `struct kbd_repeat` (include/uapi/linux/kd.h).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct KbdRepeat {
-    pub delay: i32,
-    pub period: i32,
+struct KbdRepeat {
+    delay: i32,
+    period: i32,
 }
 
 crate::pod!(
@@ -112,7 +112,7 @@ crate::pod!(
 
 /// Per-VC keyboard translation mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum KbdMode {
+enum KbdMode {
     Raw,
     Xlate,
     MediumRaw,
@@ -122,7 +122,7 @@ pub enum KbdMode {
 
 impl KbdMode {
     #[inline]
-    pub const fn to_uapi(self) -> i32 {
+    const fn to_uapi(self) -> i32 {
         match self {
             Self::Raw => K_RAW,
             Self::Xlate => K_XLATE,
@@ -133,7 +133,7 @@ impl KbdMode {
     }
 
     #[inline]
-    pub const fn from_uapi(v: u64) -> Option<Self> {
+    const fn from_uapi(v: u64) -> Option<Self> {
         match v {
             0 => Some(Self::Raw),
             1 => Some(Self::Xlate),
@@ -196,7 +196,7 @@ static KBD_MODEFLAGS: [AtomicU8; MAX_NR_CONSOLES] =
     [const { AtomicU8::new(KBD_DEFMODE) }; MAX_NR_CONSOLES];
 
 #[inline]
-pub fn get_kbd_mode_bit(vc_idx: usize, bit: u8) -> bool {
+fn get_kbd_mode_bit(vc_idx: usize, bit: u8) -> bool {
     if vc_idx >= MAX_NR_CONSOLES {
         return false;
     }

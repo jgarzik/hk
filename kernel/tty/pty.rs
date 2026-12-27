@@ -283,7 +283,7 @@ fn open_peer(_master_file: &File, pair: &Arc<PtyPair>, raw_flags: u32) -> Result
         0
     };
     let slave_file = crate::fs::open::dentry_open_chrdev(&path, raw_flags)?;
-    let fd = crate::fs::io::fd_install(slave_file, cloexec)?;
+    let fd = crate::task::fdtable::fd_install(slave_file, cloexec)?;
     Ok(i64::from(fd))
 }
 

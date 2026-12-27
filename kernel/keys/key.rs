@@ -23,17 +23,17 @@ pub type KeyPerm = u32;
 
 // Possessor permissions (bits 24-29)
 /// Possessor can change key attributes
-pub const KEY_POS_SETATTR: u32 = 0x20000000;
+const KEY_POS_SETATTR: u32 = 0x20000000;
 /// All possessor permissions
 pub const KEY_POS_ALL: u32 = 0x3f000000;
 
 // User (owner) permissions (bits 16-21)
 /// Owner can view key attributes
-pub const KEY_USR_VIEW: u32 = 0x00010000;
+const KEY_USR_VIEW: u32 = 0x00010000;
 /// Owner can read key payload
-pub const KEY_USR_READ: u32 = 0x00020000;
+const KEY_USR_READ: u32 = 0x00020000;
 /// Owner can link key to keyring
-pub const KEY_USR_LINK: u32 = 0x00100000;
+const KEY_USR_LINK: u32 = 0x00100000;
 /// All owner permissions
 pub const KEY_USR_ALL: u32 = 0x003f0000;
 
@@ -62,7 +62,7 @@ pub const KEY_NEED_SETATTR: u32 = 0x20;
 
 /// Deepest a keyring search or reachability walk goes (Linux
 /// KEYRING_SEARCH_MAX_DEPTH): bounds recursion over nested keyrings
-pub(crate) const KEYRING_SEARCH_MAX_DEPTH: u32 = 6;
+const KEYRING_SEARCH_MAX_DEPTH: u32 = 6;
 
 /// Serializes linking keyrings into keyrings, from the cycle check to
 /// the link (Linux keyring_serialise_link_lock; sleeping, above
@@ -134,7 +134,7 @@ pub struct Key {
     keyring_keys: RwSem<Vec<Arc<Key>>>,
 
     /// Key type reference for polymorphic operations
-    key_type: Arc<dyn KeyType>,
+    key_type: &'static dyn KeyType,
 
     /// The user charged for this key and the bytes charged (Linux
     /// key_user quota). 0 bytes: not charged (internal keys). Set once
@@ -147,7 +147,7 @@ impl Key {
     /// A new key, to be placed in an `Arc` (fallibly or not)
     pub fn new(
         serial: KeySerial,
-        key_type: Arc<dyn KeyType>,
+        key_type: &'static dyn KeyType,
         description: String,
         uid: u32,
         gid: u32,
@@ -406,8 +406,8 @@ impl Key {
     }
 
     /// Get the key type
-    pub fn key_type(&self) -> &Arc<dyn KeyType> {
-        &self.key_type
+    pub fn key_type(&self) -> &'static dyn KeyType {
+        self.key_type
     }
 
     // Keyring-specific operations
@@ -727,16 +727,7 @@ mod tests {
     #[test]
     fn deep_keyring_chain_drops() {
         let ty = super::super::types::keyring_key_type();
-        let make = |n: i32| {
-            Arc::new(Key::new(
-                n,
-                ty.clone(),
-                alloc::string::String::from("k"),
-                0,
-                0,
-                0,
-            ))
-        };
+        let make = |n: i32| Arc::new(Key::new(n, ty, alloc::string::String::from("k"), 0, 0, 0));
         let top = make(1);
         let mut cur = top.clone();
         for n in 2..200_000 {
@@ -797,14 +788,7 @@ mod tests {
         let ty = super::super::types::keyring_key_type();
         let make = || {
             super::super::alloc_key(|serial| {
-                Key::new(
-                    serial,
-                    ty.clone(),
-                    alloc::string::String::from("k"),
-                    0,
-                    0,
-                    0,
-                )
+                Key::new(serial, ty, alloc::string::String::from("k"), 0, 0, 0)
             })
             .unwrap()
         };

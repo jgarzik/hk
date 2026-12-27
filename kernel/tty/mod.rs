@@ -52,8 +52,7 @@ pub use chardev::{
     TtyCharNode, TtyOpenPolicy, init_tty_chardevs, tty_chardev, tty_class, tty_register_device,
 };
 pub use console::{TtyConsole, console_active_changed};
-pub use core::{Tty, TtyPort, sys_vhangup};
+pub use core::{SerialStruct, Tty, TtyPort, sys_vhangup};
 pub use driver::TtyDriver;
 pub(crate) use redirect::{Redirect, Via, tty_hung_up_p};
-pub use serial_core::SerialStruct;
 pub use termios::{Termios, Winsize};

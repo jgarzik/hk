@@ -35,7 +35,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 
 /// Eventfd flags
-pub mod efd_flags {
+mod efd_flags {
     /// Semaphore mode - read returns 1 and decrements by 1
     pub const EFD_SEMAPHORE: i32 = 1;
     /// Set close-on-exec flag
@@ -185,15 +185,11 @@ impl Eventfd {
 }
 
 /// File operations for eventfd
-pub struct EventfdFileOps;
+struct EventfdFileOps;
 
 static EVENTFD_FOPS: EventfdFileOps = EventfdFileOps;
 
 impl FileOps for EventfdFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         crate::fs::file::noop_llseek(file, offset, whence)
     }
@@ -260,7 +256,7 @@ impl FileOps for EventfdFileOps {
 }
 
 /// Create an eventfd file with counter `initval`; `efd_flags` are EFD_*
-pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelError> {
+fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelError> {
     let eventfd = Eventfd::new(initval, efd_flags)?;
 
     // Create dummy dentry for eventfd
@@ -302,5 +298,5 @@ pub fn sys_eventfd2(initval: u32, flags: i32) -> crate::util::error::KernelResul
     } else {
         0
     };
-    crate::fs::io::fd_install(file, fd_flags)
+    crate::task::fdtable::fd_install(file, fd_flags)
 }

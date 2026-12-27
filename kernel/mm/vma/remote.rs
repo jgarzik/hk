@@ -249,7 +249,7 @@ fn write_tracked(
             // SAFETY: `p` is a live mapped page-cache frame and we just
             // acquired one reference via `incref`.
             folio = Some(unsafe {
-                crate::mm::alloc::page::Folio::from_raw(crate::mm::PhysAddr::new(p))
+                crate::mm::alloc::folio::Folio::from_raw(crate::mm::PhysAddr::new(p))
             });
         }
         r

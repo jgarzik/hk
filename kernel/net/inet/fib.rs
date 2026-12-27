@@ -43,14 +43,15 @@ use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList, RcuRef, RcuUnlinked};
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, InIfaddr, inet_make_mask};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::{HashShare, Nexthop, SelectedNh};
 use crate::net::inet::route::NhExceptions;
+use crate::net::inet::rtnetlink as inet_rtnl;
 use crate::net::netlink::NlInfo;
 use crate::net::netlink::rtnetlink;
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
 use crate::util::error::KernelError;
 
@@ -1145,7 +1146,7 @@ pub fn fib_table_insert(
     }
     let e = fib_create_info(net, cfg)?;
     let e = net.fib.insert(e, cfg.nlflags)?;
-    rtnetlink::notify_route(net, &e, rtnetlink::RTM_NEWROUTE, cfg.nl);
+    inet_rtnl::notify_route(net, &e, rtnetlink::RTM_NEWROUTE, cfg.nl);
     Ok(())
 }
 
@@ -1192,7 +1193,7 @@ pub fn fib_table_delete(
     let Some(e) = removed else {
         return Err(KernelError::NoProcess);
     };
-    rtnetlink::notify_route(net, e.item(), rtnetlink::RTM_DELROUTE, cfg.nl);
+    inet_rtnl::notify_route(net, e.item(), rtnetlink::RTM_DELROUTE, cfg.nl);
     e.defer();
     Ok(())
 }
@@ -1570,7 +1571,7 @@ fn fib_sync_down_dev(
 /// `dev`'s MTU changed from `orig`: so do the path MTUs learned on the
 /// nexthops through it (Linux fib_sync_mtu; nexthop objects:
 /// `nexthop_sync_mtu`)
-pub fn fib_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
+fn fib_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
     let new = dev.mtu();
     let g = crate::sync::rcu::read_lock();
     for e in net.fib.entries(&g) {
@@ -1619,7 +1620,7 @@ fn fib_flush(_rtnl: &RtnlGuard, net: &NetNamespace, announce: usize) {
     let _ = pfsrc.try_reserve_exact(announce);
     net.fib.flush(&mut pfsrc);
     for u in pfsrc {
-        rtnetlink::notify_route(net, u.item(), rtnetlink::RTM_DELROUTE, NlInfo::default());
+        inet_rtnl::notify_route(net, u.item(), rtnetlink::RTM_DELROUTE, NlInfo::default());
         u.defer();
     }
 }
@@ -1650,6 +1651,31 @@ pub fn fib_inetaddr_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
     fib_del_ifaddr(rtnl, net, dev, ifa, None);
     if !dev.in_dev().has_addrs() {
         fib_disable_ip(rtnl, net, dev, true, false);
+    }
+}
+
+/// Netdev lifecycle subscriber for IPv4 FIB path MTU synchronization
+/// (Linux `fib_netdev_event`).
+pub fn fib_netdev_event(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::ChangeMtu { old_mtu } => fib_sync_mtu(rtnl, net, dev, old_mtu),
+        // Up/Down/Unregister IPv4 route updates run in `inetdev_event`
+        // together with address installation and `fib_disable_ip`.
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
     }
 }
 

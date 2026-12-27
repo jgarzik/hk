@@ -16,12 +16,13 @@ use alloc::boxed::Box;
 
 use super::KernelError;
 use super::dentry::{Dentry, DentryRef};
-mod api;
 pub mod mntput;
 pub mod mount_api;
 pub mod ns;
 pub mod pnode;
 pub mod syscall;
+#[cfg(test)]
+mod tests;
 mod tree;
 mod umount;
 
@@ -30,11 +31,12 @@ use crate::task::task_work::CallbackHead;
 use crate::util::ida::Ida;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::percpu_alloc::PcpSlot;
-pub use api::*;
 use core::sync::atomic::AtomicBool;
 pub use mntput::MountRef;
 use mntput::{__cleanup_mnt, MNT_NS_INTERNAL, MntOwned};
 pub use ns::{MntNamespace, mnt_ns_same_owner};
+#[cfg(test)]
+pub(in crate::fs) use tests::{test_mnt, test_mnt_root};
 pub use tree::*;
 use tree::{
     KNULLFS, KNULLFS_FILE, check_for_nsfs_mounts, detach_mnt, graft, has_locked_children,
@@ -64,18 +66,18 @@ pub const MNT_READONLY: u32 = 0x40;
 pub const MNT_NOSYMFOLLOW: u32 = 0x80;
 /// The flags mount(2) sets (Linux MNT_USER_SETTABLE_MASK): a remount
 /// replaces these and keeps the rest
-pub const MNT_USER_SETTABLE_MASK: u32 =
+const MNT_USER_SETTABLE_MASK: u32 =
     MNT_NOSUID | MNT_NODEV | MNT_NOEXEC | MNT_ATIME_MASK | MNT_READONLY | MNT_NOSYMFOLLOW;
 /// New write access through the mount waits (Linux MNT_WRITE_HOLD):
 /// set only under MOUNT_LOCK while writers are counted, never seen by
 /// [`Mount::flags`]
 const MNT_WRITE_HOLD: u32 = 0x200;
 /// Cannot be bind-mounted (Linux T_UNBINDABLE, in `t_flags`)
-pub const T_UNBINDABLE: u32 = 0x1;
+const T_UNBINDABLE: u32 = 0x1;
 /// Anonymous detached mount created by `fsmount(2)` or `open_tree(OPEN_TREE_CLONE)`
 /// (Linux `MNT_NS_INTERNAL`/anonymous `mnt_ns` before `move_mount(2)` attaches it).
 /// Cleared under `NAMESPACE_SEM` write when attached to a namespace.
-pub const T_DETACHED: u32 = 0x2;
+const T_DETACHED: u32 = 0x2;
 /// A copy for a less privileged user namespace keeps its atime flags
 /// (Linux MNT_LOCK_ATIME), and each lock below the flag it names, set
 /// then: a remount may not drop it (lock_mnt_tree). Set under
@@ -751,7 +753,8 @@ impl Mount {
         let mp = child.get_mountpoint(&*g)?;
         let ino = {
             let rcu = crate::sync::rcu::read_lock();
-            mp.d_inode_rcu(&rcu).map_or(1, |i| i.ino)
+            mp.d_inode_rcu(&rcu)
+                .map_or(1, crate::fs::inode::RcuInode::ino)
         };
         Some((mp.name().to_vec(), ino))
     }
@@ -1156,7 +1159,7 @@ impl<S: Stable> Iterator for Walk<'_, S> {
 /// walk, its source and copy cursors climbing together); `copy` makes
 /// each one, or None to leave it out with what is under it (Linux
 /// skip_mnt_tree). Under NAMESPACE_SEM write.
-pub(super) fn copy_below(
+fn copy_below(
     ns: &mut NsTree,
     src: &MountRef,
     top: &MountRef,

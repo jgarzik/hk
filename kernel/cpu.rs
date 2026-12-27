@@ -34,29 +34,20 @@ pub fn set_num_online_cpus(n: u32) {
     NUM_ONLINE.store(n.clamp(1, nr_cpu_ids()), Ordering::Release);
 }
 
-/// The calling CPU's logical id (Linux smp_processor_id); 0 before
-/// per-CPU data exists, when only the boot CPU runs
+/// The calling CPU's logical id (Linux smp_processor_id). In kernel
+/// builds `ArchPerCpu` is installed at the start of early boot; in host
+/// unit tests (`cfg(test)`), multiple test threads run in user space and
+/// share slot 0.
 #[inline]
 pub fn this_id() -> u32 {
-    try_this_id().unwrap_or(0)
-}
-
-/// The calling CPU's id once its per-CPU data exists; None before (the
-/// boot CPU early, or a CPU coming up): per-CPU caches (slab, page
-/// lists) must not be used then
-#[cfg(not(test))]
-#[inline]
-pub fn try_this_id() -> Option<u32> {
-    CurrentArch::try_current_cpu_id()
-}
-
-/// Host unit tests run in user space, where the per-CPU base register
-/// is out of reach (arm64 TPIDR_EL1 traps at EL0): no per-CPU data, so
-/// everything uses slot 0
-#[cfg(test)]
-#[inline]
-pub fn try_this_id() -> Option<u32> {
-    None
+    #[cfg(not(test))]
+    {
+        CurrentArch::current_common().id()
+    }
+    #[cfg(test)]
+    {
+        0
+    }
 }
 
 /// One `T` per possible CPU (Linux DEFINE_PER_CPU): declared with
@@ -340,11 +331,19 @@ macro_rules! percpu {
 
 /// The calling CPU's slot in an array of `len` per-CPU slots where CPUs
 /// past it share slot 0 (one made before SMP bring-up), if the slot is
-/// this CPU's alone: None for an unknown CPU (no per-CPU data yet) or
-/// for slot 0 while other CPUs share it
+/// this CPU's alone: None in host tests (parallel test threads share slot 0)
+/// or for slot 0 while other CPUs share it
 pub fn own_slot(len: usize) -> Option<usize> {
-    let cpu = try_this_id()? as usize;
-    (cpu < len && (cpu != 0 || len >= nr_cpu_ids() as usize)).then_some(cpu)
+    #[cfg(test)]
+    {
+        let _ = len;
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let cpu = this_id() as usize;
+        (cpu < len && (cpu != 0 || len >= nr_cpu_ids() as usize)).then_some(cpu)
+    }
 }
 
 /// A 64-bit per-CPU counter word (Linux this_cpu_add /
@@ -364,7 +363,8 @@ pub trait LocalWord {
     /// # Safety
     /// As [`local_add`](Self::local_add).
     unsafe fn local_add_return(&self, v: i64) -> i64;
-    /// Add `v` atomically, for a word CPUs share; the new value
+    /// Add `v` atomically, for host unit tests where threads share slot 0; the new value
+    #[cfg(test)]
     fn atomic_add_return(&self, v: i64) -> i64;
 }
 
@@ -390,12 +390,16 @@ impl<T: LocalWord> PerCpu<T> {
     /// calling CPU (remote CPUs may only read it atomically).
     #[inline]
     pub unsafe fn this_add_return(&self, v: i64) -> i64 {
-        match try_this_id() {
+        #[cfg(not(test))]
+        {
             // SAFETY: a static per-CPU variable's word of the calling
             // CPU, which only it writes (caller's contract); nothing
             // schedules before the add
-            Some(c) => unsafe { self.get(c).local_add_return(v) },
-            None => self.get(0).atomic_add_return(v),
+            unsafe { self.get(this_id()).local_add_return(v) }
+        }
+        #[cfg(test)]
+        {
+            self.get(0).atomic_add_return(v)
         }
     }
 }
@@ -418,6 +422,7 @@ macro_rules! local_word {
                 (old as i64).wrapping_add(v)
             }
 
+            #[cfg(test)]
             #[inline]
             fn atomic_add_return(&self, v: i64) -> i64 {
                 let old = self.fetch_add(v as $v, core::sync::atomic::Ordering::Relaxed);

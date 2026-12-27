@@ -466,6 +466,7 @@ pub unsafe extern "C" fn hk_virtio_register_driver(
     mod_name_len: usize,
     ids: *const HkVirtioId,
     id_count: usize,
+    owner: *const hk_mod::drv_abi::HkModWeak,
     ops: *const HkVirtioDriverOps,
     err_out: *mut i32,
 ) -> *mut HkVirtioDrv {
@@ -518,7 +519,8 @@ pub unsafe extern "C" fn hk_virtio_register_driver(
         ids: id_vec,
         ops: ops_val,
     };
-    let drv = match Driver::register(name_str, &g.bus, mod_str, dctx) {
+    // SAFETY: caller passes null or a valid live `HkModWeak` for the driver module.
+    let drv = match unsafe { Driver::register_raw_owner(name_str, &g.bus, mod_str, owner, dctx) } {
         Ok(d) => d,
         Err(e) => {
             set_err(err_out, e);
@@ -896,6 +898,8 @@ pub unsafe extern "C" fn hk_virtio_dev_irqs(vdev: *const HkVirtioDev) -> u64 {
     .unwrap_or(0)
 }
 
+hk_virtio_abi::virtio_syms!(@verify_exports(crate));
+
 #[cfg(not(test))]
 mod ksym {
     use super::*;
@@ -937,8 +941,9 @@ impl Drop for VirtioMod {
 }
 
 fn virtio_init() -> ModResult<VirtioMod> {
+    let owner = hk_mod::sync::ModuleOwner::capture()?;
     let ida = Ida::try_new()?;
-    let bus = Bus::register("virtio", VirtioBus)?;
+    let bus = Bus::register("virtio", Some(&owner), VirtioBus)?;
     let g = try_box(VirtioGlobals { bus, ida })?;
     GLOBALS.store(core::ptr::from_ref(&*g).cast_mut(), Ordering::Release);
     Ok(VirtioMod { _globals: g })

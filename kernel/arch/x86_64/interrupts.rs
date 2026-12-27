@@ -6,9 +6,9 @@ use ::core::mem::size_of;
 use ::core::sync::atomic::{AtomicU64, Ordering};
 
 use super::PtRegs;
+use super::apic::lapic;
 use super::cpu::KERNEL_CODE_SELECTOR;
 use super::entry;
-use super::lapic;
 use super::pic;
 use crate::arch::UserFrame;
 use crate::mm::vma::fault::{Access, VmFault};
@@ -259,7 +259,9 @@ fn populate_idt(idt: &mut [IdtEntry; IDT_ENTRIES]) {
             GATE_INTERRUPT,
         );
 
-        // IPIs (mm::pgtable::tlb shootdown, smp calls, remote wakeups)
+        // IPIs (mm::pgtable::tlb shootdown, smp calls, remote wakeups, irq_work)
+        idt[IRQ_WORK_VECTOR as usize]
+            .set_handler(entry::irq_work_ipi as *const () as u64, GATE_INTERRUPT);
         idt[CALL_FUNCTION_VECTOR as usize]
             .set_handler(entry::call_function_ipi as *const () as u64, GATE_INTERRUPT);
         idt[RESCHEDULE_VECTOR as usize]
@@ -322,8 +324,9 @@ pub extern "C" fn idt_dispatch(regs: &UserFrame, vector: u64) {
         // Exceptions stay on the stack they hit
         0..=31 => handle_exception(regs, vector),
         v => {
-            // Where it came from, for the tick (Linux set_irq_regs)
-            let old = super::percpu::irq_regs_enter(user);
+            // Single irq_enter/irq_exit for every hardware interrupt and IPI
+            // (Linux irq_enter_rcu / set_irq_regs)
+            let old = crate::irq::irq_enter(user);
             // From user mode the task stack is empty: interrupts run
             // there (Linux run_irq_on_irqstack_cond,
             // run_sysvec_on_irqstack_cond)
@@ -332,7 +335,7 @@ pub extern "C" fn idt_dispatch(regs: &UserFrame, vector: u64) {
             } else {
                 crate::irq_stack::run(|| handle_interrupt(v));
             }
-            super::percpu::irq_regs_exit(old);
+            crate::irq::irq_exit(old);
         }
     }
     // Back to user mode: its pending work first (Linux
@@ -350,18 +353,19 @@ fn handle_interrupt(vector: u64) {
     match vector {
         32..=47 => handle_irq(vector - 32),
         v if v == u64::from(LAPIC_TIMER_VECTOR) => handle_lapic_timer(),
+        v if v == u64::from(IRQ_WORK_VECTOR) => handle_irq_work(),
         v if v == u64::from(CALL_FUNCTION_VECTOR) => handle_call_function(),
         v if v == u64::from(RESCHEDULE_VECTOR) => handle_reschedule(),
-        v if v == u64::from(lapic::ERROR_APIC_VECTOR) => in_irq(handle_apic_error),
-        v if v >= u64::from(super::ioapic::FIRST_IOAPIC_VECTOR)
+        v if v == u64::from(lapic::ERROR_APIC_VECTOR) => handle_apic_error(),
+        v if v >= u64::from(super::apic::ioapic::FIRST_IOAPIC_VECTOR)
             && v < u64::from(super::irq::FIRST_DEV_VECTOR) =>
         {
-            handle_ioapic_irq((v - u64::from(super::ioapic::FIRST_IOAPIC_VECTOR)) as u32);
+            handle_ioapic_irq((v - u64::from(super::apic::ioapic::FIRST_IOAPIC_VECTOR)) as u32);
         }
         // Vectors are below 256: `as u8` keeps them
         v => match super::irq::vector_irq(v as u8) {
             Some(irq) => handle_msi(irq),
-            None => in_irq(|| handle_spurious(v as u8)),
+            None => handle_spurious(v as u8),
         },
     }
 }
@@ -370,21 +374,16 @@ fn handle_interrupt(vector: u64) {
 /// so level-triggered PCI INTx sources clear their interrupt line before LAPIC
 /// broadcasts EOI to the I/O APIC.
 fn handle_ioapic_irq(irq: u32) {
-    in_irq(|| {
-        crate::irq::handle_irq(irq);
-    });
+    crate::irq::handle_irq(irq);
     lapic::eoi();
 }
 
 /// An MSI line's interrupt (Linux common_interrupt, handle_edge_irq):
 /// edge-triggered, so acknowledged first; one raised while the handlers
-/// run comes again. Its handlers run as an interrupt (`in_irq`: the
-/// interrupt depth, which the heap's atomic choice and lockdep read)
+/// run comes again.
 fn handle_msi(irq: u32) {
     lapic::eoi();
-    in_irq(|| {
-        crate::irq::handle_irq(irq);
-    });
+    crate::irq::handle_irq(irq);
 }
 
 /// si_code for a user x87 (#MF) or SIMD (#XM) floating-point exception
@@ -598,7 +597,7 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
 fn die(frame: &PtRegs, vector: u8, error_code: u64, cr2: u64) -> ! {
     crate::printk::set_oops_in_progress();
     let name = EXCEPTION_NAMES.get(vector as usize).copied().unwrap_or("?");
-    let cpu = crate::cpu::try_this_id().map_or(-1, i64::from);
+    let cpu = crate::cpu::this_id();
     printkln!(
         "Oops: {} (#{}) error {:#x} CPU {} tid {}",
         name,
@@ -777,32 +776,31 @@ fn handle_page_fault(ec: u64, addr: u64) -> Result<(), VmFault> {
     crate::mm::vma::fault::handle_mm_fault(&mm, addr, access)
 }
 
+/// Self-IPI vector for deferred `irq_work` callbacks (Linux `IRQ_WORK_VECTOR`)
+pub const IRQ_WORK_VECTOR: u8 = 0xfb;
 /// Call-function IPI vector (Linux CALL_FUNCTION_VECTOR)
 pub const CALL_FUNCTION_VECTOR: u8 = 0xfc;
 /// Reschedule IPI vector (Linux RESCHEDULE_VECTOR)
 pub const RESCHEDULE_VECTOR: u8 = 0xfd;
 
-/// Run `f` as an interrupt handler: interrupt depth and lockdep's
-/// interrupt context account for it
-fn in_irq(f: impl FnOnce()) {
-    super::percpu::irq_depth_enter();
-    crate::sync::lockdep::irq_enter();
-    f();
-    crate::sync::lockdep::irq_exit();
-    super::percpu::irq_depth_exit();
+/// Self-IPI for `irq_work` (Linux `sysvec_irq_work`): EOI first so work
+/// queued while this pass runs raises the vector again.
+fn handle_irq_work() {
+    lapic::eoi();
+    crate::irq_work::run();
 }
 
 /// Call-function IPI (Linux sysvec_call_function): EOI first, so a call
 /// queued while this one runs raises the vector again
 fn handle_call_function() {
     lapic::eoi();
-    in_irq(crate::smp::call_function_interrupt);
+    crate::smp::call_function_interrupt();
 }
 
 /// Reschedule IPI (Linux sysvec_reschedule_ipi)
 fn handle_reschedule() {
     lapic::eoi();
-    in_irq(crate::smp::reschedule_interrupt);
+    crate::smp::reschedule_interrupt();
 }
 
 /// Spurious interrupts so far (Linux IRQ_COUNT_SPURIOUS)
@@ -818,7 +816,7 @@ fn report_irq(count: &AtomicU64) -> bool {
 /// handle_spurious_interrupt): the LAPIC's spurious vector is never
 /// acknowledged (SDM vol 3); any other is acknowledged if in service
 fn handle_spurious(vector: u8) {
-    let cpu = crate::cpu::try_this_id().map_or(-1, i64::from);
+    let cpu = crate::cpu::this_id();
     let report = report_irq(&SPURIOUS_COUNT);
     if vector == lapic::SPURIOUS_APIC_VECTOR {
         if report {
@@ -861,7 +859,7 @@ fn handle_apic_error() {
     if !report_irq(&APIC_ERROR_COUNT) {
         return;
     }
-    let cpu = crate::cpu::try_this_id().map_or(-1, i64::from);
+    let cpu = crate::cpu::this_id();
     printk!("APIC error on CPU{}: {:02x}", cpu, esr & 0xff);
     for (i, why) in REASONS.iter().enumerate() {
         if esr & (1 << i) != 0 {
@@ -873,19 +871,9 @@ fn handle_apic_error() {
 
 /// LAPIC timer interrupt
 fn handle_lapic_timer() {
-    // Track interrupt nesting depth
-    let Some(percpu) = super::percpu::try_current_cpu() else {
-        // Per-CPU not set up yet: re-arm the one-shot timer, EOI
-        lapic::set_next_event(crate::task::sched::TICK_NS);
-        lapic::eoi();
-        return;
-    };
-
-    super::percpu::irq_depth_enter();
-
     // Update global timekeeper (only on CPU 0 to avoid contention)
-    if percpu.id() == 0 {
-        crate::time::TIMEKEEPER.update(super::tsc::read_tsc);
+    if super::percpu::current_cpu().id() == 0 {
+        crate::time::TIMEKEEPER.update();
     }
 
     // Due timers (the scheduler tick among them), the next event
@@ -893,20 +881,12 @@ fn handle_lapic_timer() {
 
     // Send EOI to LAPIC (must be done before any potential context switch)
     lapic::eoi();
-
-    super::percpu::irq_depth_exit();
 }
 
 /// Legacy PIC interrupt `irq` (0-15)
 fn handle_irq(irq: u64) {
     let irq = irq as u8;
-
-    // Dispatch to registered handlers, in interrupt context (`in_irq`:
-    // the interrupt depth the heap and lockdep read; arm64's irq_body
-    // raises it for every interrupt)
-    in_irq(|| {
-        crate::irq::handle_irq(u32::from(irq));
-    });
+    crate::irq::handle_irq(u32::from(irq));
 
     // Send End of Interrupt
     pic::send_eoi(irq);

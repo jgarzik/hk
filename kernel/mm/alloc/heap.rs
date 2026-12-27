@@ -15,7 +15,7 @@
 //! The arena's lock is an `IrqSpinlock` leaf, like the slab locks, so
 //! the heap is IRQ-safe; vmalloc frees from interrupts are deferred.
 //! A vmalloc block is not physically contiguous: heap memory handed to
-//! a device must come from the DMA API (`hw::dma` asserts), or from
+//! a device must come from the DMA API (`mm::dma` asserts), or from
 //! [`kzalloc`], which has no fallback (skb heads and fragments).
 
 use crate::mm::PAGE_SIZE;

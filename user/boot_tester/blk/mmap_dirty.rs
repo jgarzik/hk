@@ -19,7 +19,7 @@ use hk_syscall::{
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 /// Pages of vda3 these tests write (9 MiB + 448 KiB on), put back after
 const OFF: u64 = (9 << 20) + 7 * 65536;
 

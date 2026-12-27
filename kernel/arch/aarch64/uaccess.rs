@@ -4,13 +4,12 @@
 //! protection. On ARMv8.1+, PAN prevents kernel from accidentally accessing
 //! user memory without explicit permission.
 
-use core::sync::atomic::{AtomicBool, Ordering};
-
+use crate::sync::BootFlag;
 use crate::uaccess::UaccessArch;
 
 /// PAN is implemented and enabled (set once by the boot CPU; every CPU of
 /// a system has the same feature set)
-static PAN_ENABLED: AtomicBool = AtomicBool::new(false);
+static PAN_ENABLED: BootFlag = BootFlag::new();
 
 // `msr pan, #imm` (ARMv8.1 FEAT_PAN) as raw encodings, so the kernel
 // assembles for a v8.0 baseline: MSR (immediate), op1=0, op2=4, CRm=imm
@@ -26,21 +25,27 @@ macro_rules! msr_pan_1 {
 }
 
 /// Enable PAN (Privileged Access Never) on this CPU if implemented
-/// (Linux: cpu_enable_pan)
+/// (Linux: cpu_enable_pan). `bsp == true` probes `ID_AA64MMFR1_EL1.PAN`
+/// and records [`PAN_ENABLED`] once; APs follow the BSP's flag.
 ///
 /// With PSTATE.PAN set, EL1 loads/stores to EL0-accessible pages fault,
 /// so only the uaccess helpers (which clear PAN around the copy) can touch
 /// user memory. SCTLR_EL1.SPAN=0 makes every exception entry to EL1 set
 /// PAN, and ERET restores the interrupted context's PAN from SPSR.
 /// Call on each CPU before it runs user tasks.
-pub fn pan_init_cpu() {
-    let mmfr1: u64;
-    // SAFETY: reading an ID register has no side effects
-    unsafe {
-        core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack));
-    }
-    // ID_AA64MMFR1_EL1.PAN, bits [23:20]: 0 = not implemented
-    if (mmfr1 >> 20) & 0xf == 0 {
+pub fn pan_init_cpu(bsp: bool) {
+    if bsp {
+        let mmfr1: u64;
+        // SAFETY: reading an ID register has no side effects
+        unsafe {
+            core::arch::asm!("mrs {}, id_aa64mmfr1_el1", out(reg) mmfr1, options(nomem, nostack));
+        }
+        // ID_AA64MMFR1_EL1.PAN, bits [23:20]: 0 = not implemented
+        if (mmfr1 >> 20) & 0xf == 0 {
+            return;
+        }
+        PAN_ENABLED.enable();
+    } else if !PAN_ENABLED.is_enabled() {
         return;
     }
     // SAFETY: clearing SCTLR_EL1.SPAN (bit 23) and setting PSTATE.PAN only
@@ -57,12 +62,11 @@ pub fn pan_init_cpu() {
             options(nostack),
         );
     }
-    PAN_ENABLED.store(true, Ordering::Relaxed);
 }
 
 /// Whether PAN is enabled (for diagnostics)
 pub fn pan_enabled() -> bool {
-    PAN_ENABLED.load(Ordering::Relaxed)
+    PAN_ENABLED.is_enabled()
 }
 
 /// AArch64 user access implementation
@@ -89,7 +93,7 @@ impl UaccessArch for Aarch64Uaccess {
 
         // Clear PSTATE.PAN so EL1 may access user pages (ARMv8.1+; no-op
         // on CPUs without PAN, e.g. cortex-a72)
-        if PAN_ENABLED.load(Ordering::Relaxed) {
+        if PAN_ENABLED.is_enabled() {
             // SAFETY: re-set by user_access_end()
             unsafe {
                 core::arch::asm!(msr_pan_0!(), options(nostack, preserves_flags));
@@ -128,7 +132,7 @@ impl UaccessArch for Aarch64Uaccess {
         }
 
         // Set PSTATE.PAN again: user pages are off limits to EL1
-        if PAN_ENABLED.load(Ordering::Relaxed) {
+        if PAN_ENABLED.is_enabled() {
             // SAFETY: setting PAN only restricts EL1 accesses
             unsafe {
                 core::arch::asm!(msr_pan_1!(), options(nostack, preserves_flags));

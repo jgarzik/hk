@@ -6,11 +6,10 @@
 use crate::fs::dentry::{Dentry, LookupBits, d_exchange, d_move};
 use crate::fs::namei::{
     Last, Parent, create_entry, delete_entry, filename_create, filename_lookup, filename_parentat,
-    getname,
+    getname, lock_rename, lock_rename_children,
 };
 use crate::fs::{
-    InodeRef, KernelError, LookupFlags, MAY_WRITE, Path, dac, is_subdir, lock_rename,
-    lock_rename_children, lookup_excl, lookup_one,
+    InodeRef, KernelError, LookupFlags, MAY_WRITE, Path, dac, is_subdir, lookup_excl, lookup_one,
 };
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::KernelResult;
@@ -220,10 +219,7 @@ pub fn sys_unlinkat(dirfd: i32, pathname_ptr: UserPtr<u8>, flags: i32) -> Kernel
 
 // rename, renameat, renameat2 syscalls
 
-/// renameat2 flags (Linux include/uapi/linux/fs.h)
-pub const RENAME_NOREPLACE: u32 = 1 << 0;
-pub const RENAME_EXCHANGE: u32 = 1 << 1;
-pub const RENAME_WHITEOUT: u32 = 1 << 2;
+pub use crate::fs::uapi::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 
 /// Flag check of renameat2, before anything else (Linux
 /// filename_renameat2): unknown flags, and EXCHANGE with NOREPLACE or

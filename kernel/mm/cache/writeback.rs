@@ -24,7 +24,7 @@ use crate::fs::inode::InodeList;
 use crate::fs::pageio::fs_writeback::IoListA;
 use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
-use crate::task::workqueue::{DelayedWork, Workqueue, wq_flags};
+use crate::task::workqueue::{DelayedWork, Workqueue};
 
 /// The periodic writeback's interval in scheduler ticks
 /// (vm.dirty_writeback_centisecs); 0 when it is off
@@ -40,10 +40,8 @@ fn periodic() -> bool {
     WRITEBACK_CS.load(Ordering::Relaxed) != 0
 }
 
-/// The writeback workqueue (Linux bdi_wq: WQ_MEM_RECLAIM, so writeback
-/// proceeds under memory pressure)
-pub static BDI_WORKQUEUE: Workqueue =
-    Workqueue::new("bdi", wq_flags::WQ_MEM_RECLAIM | wq_flags::WQ_UNBOUND);
+/// The writeback workqueue (Linux bdi_wq: dedicated pre-spawned worker)
+static BDI_WORKQUEUE: Workqueue = Workqueue::new("bdi", 0);
 
 /// Start the writeback workqueue's worker (Linux default_bdi_init, a
 /// subsys_initcall allocating bdi_wq): before any disk is registered,
@@ -295,11 +293,11 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
     // Linux drop_caches_sysctl_handler: 1 drops clean page cache, 2
     // the reclaimable slab (unused dentries, and the inodes only they
     // held), 3 both; 4 only silences the log
-    crate::sysctl::Ctl {
-        path: "vm/drop_caches",
-        mode: 0o200,
-        show: || alloc::vec![DROP_CACHES.load(Ordering::Relaxed) as i64],
-        store: |v| {
+    crate::sysctl::Ctl::ints(
+        "vm/drop_caches",
+        0o200,
+        || alloc::vec![DROP_CACHES.load(Ordering::Relaxed) as i64],
+        |v| {
             crate::sysctl::range(v[0], 1, 4)?;
             DROP_CACHES.store(v[0] as u64, Ordering::Relaxed);
             if v[0] & 1 != 0 {
@@ -310,52 +308,43 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
             }
             Ok(())
         },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "vm/dirty_background_ratio",
-        mode: 0o644,
-        show: || alloc::vec![show_ratio(&BG_LIMIT)],
-        store: |v| set_packed_limit(&BG_LIMIT, false, v[0], 0, 100),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "vm/dirty_background_bytes",
-        mode: 0o644,
-        show: || alloc::vec![show_bytes(&BG_LIMIT)],
-        store: |v| set_packed_limit(&BG_LIMIT, true, v[0], 1, i64::MAX),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "vm/dirty_ratio",
-        mode: 0o644,
-        show: || alloc::vec![show_ratio(&DIRTY_LIMIT)],
-        store: |v| set_packed_limit(&DIRTY_LIMIT, false, v[0], 0, 100),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "vm/dirty_bytes",
-        mode: 0o644,
-        show: || alloc::vec![show_bytes(&DIRTY_LIMIT)],
-        store: |v| set_packed_limit(&DIRTY_LIMIT, true, v[0], 2 * PAGE_SIZE as i64, i64::MAX),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "vm/dirty_expire_centisecs",
-        mode: 0o644,
-        show: || alloc::vec![EXPIRE_CS.load(Ordering::Relaxed) as i64],
-        store: |v| {
-            crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
-            EXPIRE_CS.store(v[0] as u64, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "vm/dirty_writeback_centisecs",
-        mode: 0o644,
-        show: || alloc::vec![WRITEBACK_CS.load(Ordering::Relaxed) as i64],
-        store: |v| {
+    ),
+    crate::sysctl::Ctl::ints(
+        "vm/dirty_background_ratio",
+        0o644,
+        || alloc::vec![show_ratio(&BG_LIMIT)],
+        |v| set_packed_limit(&BG_LIMIT, false, v[0], 0, 100),
+    ),
+    crate::sysctl::Ctl::ints(
+        "vm/dirty_background_bytes",
+        0o644,
+        || alloc::vec![show_bytes(&BG_LIMIT)],
+        |v| set_packed_limit(&BG_LIMIT, true, v[0], 1, i64::MAX),
+    ),
+    crate::sysctl::Ctl::ints(
+        "vm/dirty_ratio",
+        0o644,
+        || alloc::vec![show_ratio(&DIRTY_LIMIT)],
+        |v| set_packed_limit(&DIRTY_LIMIT, false, v[0], 0, 100),
+    ),
+    crate::sysctl::Ctl::ints(
+        "vm/dirty_bytes",
+        0o644,
+        || alloc::vec![show_bytes(&DIRTY_LIMIT)],
+        |v| set_packed_limit(&DIRTY_LIMIT, true, v[0], 2 * PAGE_SIZE as i64, i64::MAX),
+    ),
+    crate::sysctl::Ctl::u64(
+        "vm/dirty_expire_centisecs",
+        0o644,
+        &EXPIRE_CS,
+        0,
+        i32::MAX as u64,
+    ),
+    crate::sysctl::Ctl::ints(
+        "vm/dirty_writeback_centisecs",
+        0o644,
+        || alloc::vec![WRITEBACK_CS.load(Ordering::Relaxed) as i64],
+        |v| {
             crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
             let old = WRITEBACK_CS.swap(v[0] as u64, Ordering::Relaxed);
             // A new interval takes effect at once; 0 turns periodic
@@ -365,8 +354,7 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
             }
             Ok(())
         },
-        text: None,
-    },
+    ),
 ];
 
 /// Write back everything (sync(2), Linux ksys_sync): every

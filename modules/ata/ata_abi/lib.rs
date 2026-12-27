@@ -11,7 +11,7 @@ pub mod fis;
 
 use core::ffi::c_void;
 
-use hk_mod::drv_abi::{HkDevice, HkModWeak};
+use hk_mod::drv_abi::HkModWeak;
 
 pub use fis::{AtaDevClass, AtaProtocol, AtaTaskfile, PioSetup, RegD2H, RegH2D, SetDevBits};
 
@@ -122,17 +122,28 @@ pub struct HkAtaHostOps {
 // Symbols exported by `ata.ko` (`__ksymtab`)
 // ============================================================================
 
-unsafe extern "C" {
-    pub fn hk_ata_host_register(
-        name: *const u8,
-        name_len: usize,
-        parent: *const HkDevice,
-        ops: *const HkAtaHostOps,
-        err_out: *mut i32,
-    ) -> *mut HkAtaHost;
+#[doc(hidden)]
+pub use hk_mod as __hk_mod;
 
-    pub fn hk_ata_host_unregister(host: *mut HkAtaHost);
+/// Single-source C-ABI symbol table exported by `ata.ko` (`__ksymtab`).
+#[macro_export]
+macro_rules! ata_syms {
+    ($($mode:tt)+) => {
+        $crate::__hk_mod::__hk_abi::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_ata_host_register(
+                name: *const u8,
+                name_len: usize,
+                parent: *const $crate::__hk_mod::drv_abi::HkDevice,
+                ops: *const $crate::HkAtaHostOps,
+                err_out: *mut i32,
+            ) -> *mut $crate::HkAtaHost;
+            unsafe fn hk_ata_host_unregister(host: *mut $crate::HkAtaHost);
+        }
+    };
 }
+
+ata_syms!(@extern_imports);
 
 #[cfg(test)]
 mod tests {

@@ -21,9 +21,67 @@ use crate::util::kalloc::try_arc;
 
 use super::driver::TtyDriver;
 use super::redirect::{Redirect, Via, tty_hung_up_p};
-use super::serial_core::{self, SerialStruct};
 use super::termios::{HUPCL, IXON, KTermios, TOSTOP, Termios, Winsize};
 use super::{flip, ioctl, jobctrl, n_tty, pty};
+
+/// Writers are woken when fewer bytes than this are queued (Linux
+/// `WAKEUP_CHARS`).
+pub(super) use hk_abi::drv::HK_TTY_WAKEUP_CHARS as WAKEUP_CHARS;
+
+/// `closing_wait` sentinel meaning do not wait for output to drain on
+/// close (Linux `uapi/linux/serial.h`).
+pub(super) const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
+
+/// `struct serial_struct` (Linux `uapi/linux/serial.h`), `TIOCGSERIAL` and
+/// `TIOCSSERIAL`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SerialStruct {
+    pub type_: i32,
+    pub line: i32,
+    pub port: u32,
+    pub irq: i32,
+    pub flags: i32,
+    pub xmit_fifo_size: i32,
+    pub custom_divisor: i32,
+    pub baud_base: i32,
+    /// Centiseconds
+    pub close_delay: u16,
+    pub io_type: u8,
+    pub reserved_char: u8,
+    pub hub6: i32,
+    /// Centiseconds; `ASYNC_CLOSING_WAIT_INF` or `ASYNC_CLOSING_WAIT_NONE`
+    pub closing_wait: u16,
+    pub closing_wait2: u16,
+    pub(super) _pad0: u32,
+    pub iomem_base: u64,
+    pub iomem_reg_shift: u16,
+    pub(super) _pad1: u16,
+    pub port_high: u32,
+    pub iomap_base: u64,
+}
+crate::pod!(SerialStruct {
+    type_,
+    line,
+    port,
+    irq,
+    flags,
+    xmit_fifo_size,
+    custom_divisor,
+    baud_base,
+    close_delay,
+    io_type,
+    reserved_char,
+    hub6,
+    closing_wait,
+    closing_wait2,
+    _pad0,
+    iomem_base,
+    iomem_reg_shift,
+    _pad1,
+    port_high,
+    iomap_base,
+});
 
 /// A port's state (Linux `struct tty_port`: `close_delay` and
 /// `closing_wait` in ticks, set by `TIOCSSERIAL`; the `initialized` flag).
@@ -215,7 +273,7 @@ impl Tty {
         end: Arc<pty::PtyEnd>,
     ) -> Result<Arc<Self>, KernelError> {
         let mut port = TtyPort::new();
-        port.closing_wait = u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE);
+        port.closing_wait = u32::from(ASYNC_CLOSING_WAIT_NONE);
         Self::try_new(
             Cow::Borrowed(name),
             dev,
@@ -692,7 +750,7 @@ impl Tty {
                 let me = crate::task::current::current_tid();
                 let pid = u32::try_from(me)
                     .ok()
-                    .and_then(|n| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, n))
+                    .and_then(|n| crate::task::pid::find_pid(crate::ns::init_pid_ns(), n))
                     .ok_or(KernelError::NoProcess)?;
                 (pid, PidType::Tgid)
             }
@@ -728,9 +786,10 @@ impl Tty {
     /// `tty_lock`); then it may become the controlling tty. In exclusive
     /// mode a reopen, by any path, needs `CAP_SYS_ADMIN` (Linux
     /// `tty_reopen`: `EBUSY`), the file left unlisted and not pointed at
-    /// the tty. A listed file is pointed at it: a later failure (the
-    /// activation) fails the open, and the file's release undoes it
-    /// (Linux `tty_open`'s `tty_release`).
+    /// the tty. If port activation fails, `opened` drops `files` and calls
+    /// `self.release(&r)` itself before returning the error (Linux
+    /// `tty_open` calls `tty_release`), because `File::__fput` invokes
+    /// `FileOps::release` only once `FMode::OPENED` is set.
     pub(super) fn opened(
         &self,
         r: Arc<Redirect>,
@@ -750,11 +809,15 @@ impl Tty {
         }
         let any: Arc<dyn core::any::Any + Send + Sync> = r.clone();
         file.private.call_once(|| any);
-        f.list.push(r);
+        f.list.push(r.clone());
         self.open_count
             .store(f.list.len() as u32, Ordering::Release);
         f.port_count += 1;
-        self.port_open()?;
+        if let Err(e) = self.port_open() {
+            drop(f);
+            self.release(&r);
+            return Err(e);
+        }
         f.hupped = false;
         if via == Via::Node && file.get_flags() & O_NOCTTY == 0 {
             jobctrl::open_set_tty(tty, file);
@@ -849,11 +912,11 @@ impl Tty {
             self.flush_output();
         }
         let wait = self.port.lock().closing_wait;
-        if wait != u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE) {
+        if wait != u32::from(ASYNC_CLOSING_WAIT_NONE) {
             self.wait_until_sent(u64::from(wait));
         }
         self.flush_input();
-        let console = crate::console::console_ttys()
+        let console = crate::printk::console::console_ttys()
             .iter()
             .flatten()
             .any(|t| core::ptr::eq(Arc::as_ptr(t), self));
@@ -1088,7 +1151,7 @@ impl Tty {
         if self.other_closed() || tty_hung_up_p(file) {
             mask |= POLLHUP;
         }
-        if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
+        if self.chars_in_buffer() < WAKEUP_CHARS && self.write_room() > 0 {
             mask |= POLLOUT | POLLWRNORM;
         }
         mask
@@ -1106,4 +1169,95 @@ pub fn sys_vhangup() -> crate::util::error::KernelResult<()> {
         tty.hangup(false);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::dentry::{Dentry, DentryRef};
+    use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS};
+    use crate::time::Timespec;
+    use core::sync::atomic::AtomicUsize;
+
+    struct FailActivateDriver {
+        installs: AtomicUsize,
+        uninstalls: AtomicUsize,
+    }
+
+    impl TtyDriver for FailActivateDriver {
+        fn write(&self, _tty: &Tty, data: &[u8]) -> Result<usize, KernelError> {
+            Ok(data.len())
+        }
+        fn send_xchar(&self, _tty: &Tty, _ch: u8) {}
+        fn console_write(&self, _data: &[u8]) {}
+        fn install(&self, _tty: &Tty) -> Result<(), KernelError> {
+            self.installs.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+        fn uninstall(&self, _tty: &Tty) {
+            self.uninstalls.fetch_add(1, Ordering::SeqCst);
+        }
+        fn activate(&self, _tty: &Tty, _admin: bool) -> Result<bool, KernelError> {
+            Err(KernelError::NoDeviceOrAddress)
+        }
+    }
+
+    /// Regression test: if `port_open` (`driver.activate`) fails inside
+    /// `Tty::opened`, `opened` must release the `Redirect` itself so
+    /// `open_count`, `port_count`, `files.list`, and `driver.uninstall` all
+    /// roll back cleanly (since `File::__fput` skips `release` when
+    /// `FMode::OPENED` is unset).
+    #[test]
+    fn failed_port_open_releases_redirect_and_uninstalls() {
+        let drv = Arc::new(FailActivateDriver {
+            installs: AtomicUsize::new(0),
+            uninstalls: AtomicUsize::new(0),
+        });
+        let tty = Tty::new_arc("test0", DevId::new(4, 64), drv.clone());
+        let inode = Inode::alloc(Inode::new(
+            200,
+            InodeMode::chardev(0o600),
+            0,
+            0,
+            0,
+            Timespec::ZERO,
+            None,
+            &NULL_INODE_OPS,
+        ))
+        .expect("alloc test tty inode");
+        let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
+        let file = File::try_alloc(
+            dentry,
+            None,
+            crate::fs::file::flags::O_RDWR,
+            &crate::fs::file::CHAR_FILE_OPS,
+        )
+        .expect("alloc test FileRef");
+
+        let err = Redirect::open(&file, tty.clone(), Via::Node).unwrap_err();
+        assert_eq!(err, KernelError::NoDeviceOrAddress);
+
+        let weak_redirect = Arc::downgrade(
+            &file
+                .private_arc::<Redirect>()
+                .expect("file.private holds Redirect until file drops"),
+        );
+
+        assert_eq!(drv.installs.load(Ordering::SeqCst), 1);
+        assert_eq!(drv.uninstalls.load(Ordering::SeqCst), 1);
+        assert_eq!(tty.open_count.load(Ordering::Acquire), 0);
+        {
+            let f = tty.files.lock();
+            assert!(f.list.is_empty());
+            assert_eq!(f.port_count, 0);
+        }
+        // Close `file` synchronously (with `FMode::OPENED` never set, so
+        // `FileOps::release` does not run): `Redirect` must not be pinned by
+        // `tty.files.list` and must free immediately.
+        crate::fs::file::fput_close_sync(file);
+        assert!(
+            weak_redirect.upgrade().is_none(),
+            "failed tty open leaked Redirect"
+        );
+    }
 }

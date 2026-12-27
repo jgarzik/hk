@@ -12,39 +12,43 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::pde::emit_dots;
-use super::{ProcPid, ProcfsInodeData, pid, pid_ino, proc_setattr, set_data, task_nsproxy};
+use super::{
+    PROC_FILE_IOPS, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, base, pid_ino, set_data,
+    task_nsproxy,
+};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{
-    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, current_time,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::seq_file::SeqFile;
+use crate::fs::seq_file::{SeqBuf, SeqFile, try_generate};
 use crate::net::{NetNamespace, NetRef};
 use crate::task::tasklist::TaskRef;
 use crate::util::kalloc::try_arc;
 
 /// A `/proc/<pid>/net` file's content generator for a network namespace.
-pub type NetGen = fn(&NetNamespace) -> Vec<u8>;
+pub type NetGen = fn(&NetNamespace, &mut SeqBuf) -> Result<(), KernelError>;
 
 /// The files of a `/proc/<pid>/net` directory (read-only).
 const NET_FILES: [(&str, NetGen); 21] = [
     ("arp", crate::net::inet::arp::proc_net_arp),
     ("dev", crate::net::proc::proc_net_dev),
-    ("fib_trie", crate::net::proc::proc_net_fib_trie),
-    ("fib_triestat", crate::net::proc::proc_net_fib_triestat),
+    ("fib_trie", crate::net::inet::proc::proc_net_fib_trie),
+    (
+        "fib_triestat",
+        crate::net::inet::proc::proc_net_fib_triestat,
+    ),
     ("icmp", crate::net::inet::ping::proc_net_icmp),
     ("if_inet6", crate::net::inet6::proc::proc_net_if_inet6),
     ("ipv6_route", crate::net::inet6::proc::proc_net_ipv6_route),
-    ("netstat", crate::net::proc::proc_net_netstat),
+    ("netstat", crate::net::inet::proc::proc_net_netstat),
     ("packet", crate::net::packet::proc_net_packet),
     ("raw", crate::net::inet::raw::proc_net_raw),
     ("raw6", crate::net::inet::raw::proc_net_raw6),
-    ("route", crate::net::proc::proc_net_route),
-    ("snmp", crate::net::proc::proc_net_snmp),
+    ("route", crate::net::inet::proc::proc_net_route),
+    ("snmp", crate::net::inet::proc::proc_net_snmp),
     ("snmp6", crate::net::inet6::proc::proc_net_snmp6),
-    ("sockstat", crate::net::proc::proc_net_sockstat),
+    ("sockstat", crate::net::inet::proc::proc_net_sockstat),
     ("sockstat6", crate::net::inet6::proc::proc_net_sockstat6),
     ("tcp", crate::net::tcp::info::proc_net_tcp),
     ("tcp6", crate::net::tcp::info::proc_net_tcp6),
@@ -75,7 +79,7 @@ struct NetOpen {
 /// Inode operations for `/proc/<pid>/net`.
 pub(super) struct NetDirIops;
 
-impl InodeOps for NetDirIops {
+impl ProcInodeOps for NetDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir_pid(dir).ok_or(KernelError::Io)?;
@@ -96,40 +100,22 @@ impl InodeOps for NetDirIops {
                 0,
                 current_time(),
                 Some(sb),
-                &NET_FILE_IOPS,
+                &PROC_FILE_IOPS,
             )
             .with_fop(&NET_FILE_FOPS),
         )?;
         set_data(&inode, ProcfsInodeData::NetFile { net, generator })?;
-        pid::pid_update_inode(&inode);
+        base::pid_update_inode(&inode);
         Ok(Found::positive(inode))
-    }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
     }
 }
 
-pub(super) static NET_DIR_IOPS: NetDirIops = NetDirIops;
+pub(super) static NET_DIR_IOPS: ProcIops<NetDirIops> = ProcIops(NetDirIops);
 
 /// File operations for `/proc/<pid>/net`.
 pub(super) struct NetDirFops;
 
 impl FileOps for NetDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let p = dir_pid(&inode).ok_or(KernelError::NotDirectory)?;
@@ -156,29 +142,10 @@ impl FileOps for NetDirFops {
 
 pub(super) static NET_DIR_FOPS: NetDirFops = NetDirFops;
 
-/// Inode operations for `/proc/<pid>/net/*` files.
-struct NetFileIops;
-
-impl InodeOps for NetFileIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
-}
-
-static NET_FILE_IOPS: NetFileIops = NetFileIops;
-
 /// File operations for `/proc/<pid>/net/*` files.
 struct NetFileFops;
 
 impl FileOps for NetFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// PDE/net files fail `mmap` with `EIO` (Linux `pde_mmap`).
     fn mmap(
         &self,
@@ -222,8 +189,9 @@ impl FileOps for NetFileFops {
         let open = file
             .private_arc::<NetOpen>()
             .ok_or(KernelError::NoDeviceOrAddress)?;
-        open.seq
-            .read_iter(file, to, at, rw, || Ok(generator(&open.net)))
+        open.seq.read_iter(file, to, at, rw, || {
+            try_generate(|m| generator(&open.net, m))
+        })
     }
 
     fn write_iter(

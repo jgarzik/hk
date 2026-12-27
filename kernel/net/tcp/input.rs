@@ -17,16 +17,17 @@
 
 use super::ack::SegLen;
 use super::cb::{
-    Ins, MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, Seq, TCP_URG_NOTYET,
-    TCP_URG_READ, TCP_URG_VALID, TS_LEN, TcpCb, TcpState, Tmr, flags, skb_mstamp_us, wake,
+    OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, Seq, TCP_URG_NOTYET, TCP_URG_READ,
+    TCP_URG_VALID, TS_LEN, TcpCb, TcpState, Tmr, flags, skb_mstamp_us, wake,
 };
 use super::cong::AckSample;
-use super::mem;
+use super::mem::{self, MemKind};
+use super::ofo::Ins;
 use super::output::HLEN;
 use super::recovery::{CaState, Rexmit, flag, tag};
 use super::sack::SackState;
+use crate::net::core::skb::SkBuff;
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use alloc::boxed::Box;
 
@@ -399,7 +400,7 @@ impl TcpCb {
 
     /// Linux __tcp_fast_path_on: predict segments with our header
     /// length, ACK alone and the window field `wnd`
-    pub(super) fn fast_path_on(&mut self, wnd: u32) {
+    fn fast_path_on(&mut self, wnd: u32) {
         self.pred_flags = ((self.tcp_header_len() / 4) << 28) | (u32::from(flags::ACK) << 16) | wnd;
     }
 

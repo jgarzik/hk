@@ -37,15 +37,15 @@ use crate::util::kalloc::try_arc;
 use crate::util::list::OwnedList;
 
 use super::gc::{self, Edge, VEntry, Vertex};
+use crate::net::core::sock::SOL_SOCKET;
 use crate::net::msg::{MSG_CMSG_CLOEXEC, RecvMsg, cmsgs};
-use crate::net::socket::SOL_SOCKET;
 use crate::task::ucount::{Ucount, UcountsRef};
 use crate::util::error::KernelError;
 
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_CREDENTIALS: i32 = 2;
 /// A pidfd of the sender (Linux SCM_PIDFD)
-pub const SCM_PIDFD: i32 = 4;
+const SCM_PIDFD: i32 = 4;
 /// Most files in one message (Linux SCM_MAX_FD)
 pub const SCM_MAX_FD: usize = 253;
 /// struct cmsghdr
@@ -80,7 +80,7 @@ impl Creds {
         let (uid, gid) = crate::task::with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
         Self {
             pid: crate::task::pid::find_pid(
-                &crate::ns::INIT_PID_NS,
+                crate::ns::init_pid_ns(),
                 crate::task::current::current_pid() as u32,
             ),
             uid,
@@ -422,7 +422,7 @@ fn put_fds(m: &mut RecvMsg<'_>, fpl: FpList) {
         // Linux receive_fd: reserved, its number copied out, then
         // installed (here once the control data is copied out)
         for f in files.iter().take(want) {
-            match crate::fs::io::get_unused_fd_flags(fl) {
+            match crate::task::fdtable::get_unused_fd_flags(fl) {
                 Ok(fd) => {
                     let n = m.cmsg.defer_install(fd, f.clone());
                     fds.extend_from_slice(&n.to_ne_bytes());

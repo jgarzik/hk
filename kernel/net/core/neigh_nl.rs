@@ -11,9 +11,9 @@ use alloc::sync::Arc;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
 use crate::net::core::pneigh::PneighEntry;
-use crate::net::device::NetDevice;
 use crate::net::inet::arp::arp_tbl;
 use crate::net::inet6::ndisc::nd_tbl;
 use crate::net::netlink::attr::{Attrs, NlBuf, align, attr_size, msg_size, nlmsg_new};
@@ -28,7 +28,7 @@ use crate::util::kalloc::with_gfp;
 pub const RTM_NEWNEIGH: u16 = 28;
 pub const RTM_DELNEIGH: u16 = 29;
 /// Multicast group (Linux RTNLGRP_NEIGH)
-pub const RTNLGRP_NEIGH: u32 = 3;
+const RTNLGRP_NEIGH: u32 = 3;
 
 use crate::net::uapi::{AF_INET, AF_INET6};
 
@@ -46,11 +46,11 @@ const NDA_VNI: u16 = 7;
 const NDA_NH_ID: u16 = 13;
 const NDA_FDB_EXT_ATTRS: u16 = 14;
 const NDA_FLAGS_EXT: u16 = 15;
-pub const NDA_MAX: u16 = 16;
+const NDA_MAX: u16 = 16;
 
 // NTF_* (ndm_flags) and NTF_EXT_* (NDA_FLAGS_EXT, above bit 8)
-pub const NTF_USE: u32 = 0x01;
-pub const NTF_PROXY: u32 = 0x08;
+const NTF_USE: u32 = 0x01;
+const NTF_PROXY: u32 = 0x08;
 const NTF_EXT_SHIFT: u32 = 8;
 /// What ndm_flags holds
 const NTF_OLD_MASK: u32 = 0xff;
@@ -82,14 +82,14 @@ static NDA_POLICY: Policy = Policy {
 };
 
 /// struct ndmsg
-pub const NDMSG_LEN: usize = 12;
+const NDMSG_LEN: usize = 12;
 /// Longest hardware or protocol address (Linux MAX_ADDR_LEN)
 const MAX_ADDR_LEN: usize = 32;
 /// Ethernet address length (hk neighbours are on Ethernet-like links)
 const ETH_ALEN: usize = 6;
 /// The ARP / NDP table key length for `family`.
 fn key_len_for(family: u8) -> usize {
-    if family == AF_INET6 { 16 } else { 4 }
+    if u16::from(family) == AF_INET6 { 16 } else { 4 }
 }
 
 /// An RTM_*NEIGH message (Linux neigh_nlmsg_size: DST, LLADDR,
@@ -105,7 +105,7 @@ const NEIGH_NLMSG_SIZE: usize = msg_size(
 
 /// Neighbour table for `family` (Linux `neigh_find_table`).
 fn tbl_for(family: u8) -> Result<&'static NeighTable, KernelError> {
-    match family {
+    match u16::from(family) {
         AF_INET => Ok(arp_tbl()),
         AF_INET6 => Ok(nd_tbl()),
         _ => Err(KernelError::AddressFamilyNotSupported),
@@ -553,7 +553,7 @@ impl NeighFilter {
 
     /// Linux neigh_ifindex_filtered + neigh_master_filtered: hk devices
     /// have no master
-    pub fn filtered(&self, dev: Option<&NetDevice>) -> bool {
+    fn filtered(&self, dev: Option<&NetDevice>) -> bool {
         if self.dev_idx != 0 && dev.is_none_or(|d| d.ifindex() != self.dev_idx) {
             return true;
         }

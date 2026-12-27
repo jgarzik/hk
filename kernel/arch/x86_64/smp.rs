@@ -4,14 +4,11 @@
 //! The Bootstrap Processor (BSP) uses INIT-SIPI-SIPI to wake each AP, which then
 //! executes a trampoline to transition from real mode to long mode.
 
-use ::core::sync::atomic::{AtomicU32, Ordering};
-
+use super::apic::lapic::LocalApic;
 use super::cpu;
-use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
 use super::percpu;
 use crate::arch::HwCpuId;
-use crate::mm::PAGE_SIZE;
 use crate::printkln;
 use crate::util::cpumask::NR_CPUS;
 
@@ -21,9 +18,6 @@ const TRAMPOLINE_ADDR: u64 = 0x8000;
 
 /// SIPI vector (address / 0x1000)
 const SIPI_VECTOR: u8 = (TRAMPOLINE_ADDR / 0x1000) as u8;
-
-/// Stack size for each AP (16KB)
-const AP_STACK_SIZE: usize = 16 * 1024;
 
 // External symbols from trampoline.S (linked via linker script)
 unsafe extern "C" {
@@ -37,9 +31,6 @@ unsafe extern "C" {
     static __ap_data_apic_id: u32;
 }
 
-/// Flag set by AP when it's ready
-static AP_READY: AtomicU32 = AtomicU32::new(0);
-
 /// Initialize SMP - bring up the APs among `cpus` (their APIC ids)
 ///
 /// Returns the total number of CPUs online (including BSP).
@@ -49,8 +40,8 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     let lapic = LocalApic::get();
     let bsp_apic_id = lapic.id();
 
-    // Initialize BSP per-CPU data
-    percpu::init_bsp(bsp_apic_id);
+    // Finalize BSP APIC ID and NUMA topology (ArchPerCpu was installed in `_start`)
+    percpu::init_bsp_late(bsp_apic_id);
     printkln!("SMP_CPU_ONLINE: cpu=0 apic={}", bsp_apic_id);
     // Its IRQ stack, before it takes interrupts (Linux init_IRQ)
     if !crate::irq_stack::init(0) {
@@ -60,7 +51,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     // Enable LAPIC on BSP; prefer MADT I/O APIC routing when present, falling
     // back to legacy 8259 PIC virtual-wire mode otherwise.
     lapic.enable();
-    if super::ioapic::init(bsp_apic_id) {
+    if super::apic::ioapic::init(bsp_apic_id) {
         super::pic::disable_all();
     } else {
         lapic.enable_pic_virtual_wire();
@@ -90,18 +81,19 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
             break;
         }
 
-        // Its stack, IST stacks (in its TSS before it loads it) and IRQ
-        // stack (Linux irq_init_percpu_irqstack at bringup): all or none
+        // Its stack (vmstack with guard page), IST stacks (in its TSS before
+        // it loads it) and IRQ stack (Linux irq_init_percpu_irqstack at
+        // bringup): all or none
         let irq = crate::mm::alloc::vmstack::alloc();
-        let stack = allocate_ap_stack();
+        let stack = crate::mm::alloc::vmstack::alloc();
         let ist = stack.is_some() && cpu::alloc_ist(cpu_id);
         let (Some(irq), Some(stack)) = (irq.filter(|_| ist), stack) else {
             printkln!("SMP: Failed to allocate stacks for APIC {}", apic_id);
             continue;
         };
         crate::irq_stack::set(cpu_id, irq);
-        let stack_base = phys_to_virt(stack.into_raw_u64()) as u64;
-        let stack_top = stack_base + AP_STACK_SIZE as u64;
+        // The CPU's for good (`trampoline_pgd()` shares swapper's VMSTACK PDPT)
+        let stack_top = stack.leak() + crate::mm::alloc::vmstack::THREAD_SIZE as u64;
 
         // Set up trampoline data for this AP
         // SAFETY: BSP brings up APs sequentially; the trampoline page at
@@ -130,7 +122,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
         }
 
         // Clear ready flag and start AP
-        AP_READY.store(0, Ordering::SeqCst);
+        crate::smp::prepare_secondary();
 
         if start_ap(&lapic, apic_id) {
             printkln!("SMP_CPU_ONLINE: cpu={} apic={}", cpu_id, apic_id);
@@ -143,17 +135,6 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
     let total = percpu::online_cpu_count() as usize;
     printkln!("SMP_INIT_COMPLETE: {} CPUs online", total);
     total
-}
-
-/// Allocate a zeroed stack for an AP (physically contiguous, used through
-/// the direct map).
-fn allocate_ap_stack() -> Option<crate::mm::alloc::page::OwnedFrame> {
-    const AP_STACK_ORDER: u32 = (AP_STACK_SIZE / PAGE_SIZE as usize).trailing_zeros();
-    const { assert!(AP_STACK_SIZE == (PAGE_SIZE as usize) << AP_STACK_ORDER) };
-    let mut frame = crate::FRAME_ALLOCATOR
-        .alloc_order(AP_STACK_ORDER, crate::mm::alloc::page_alloc::Gfp::KERNEL)?;
-    frame.clear();
-    Some(frame)
 }
 
 /// Start an AP using INIT-SIPI-SIPI sequence
@@ -179,7 +160,7 @@ fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
     lapic.send_sipi(apic_id, SIPI_VECTOR);
 
     // Wait up to 200ms for AP to respond
-    if wait_for_ap(200) {
+    if crate::smp::wait_online(200) {
         return true;
     }
 
@@ -187,19 +168,7 @@ fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
     lapic.send_sipi(apic_id, SIPI_VECTOR);
 
     // Wait up to 1 second for AP
-    wait_for_ap(1000)
-}
-
-/// Wait up to `timeout_ms` for the AP being started to signal ready
-fn wait_for_ap(timeout_ms: u32) -> bool {
-    let span = super::tsc::Span::ms(timeout_ms);
-    while !span.over() {
-        if AP_READY.load(Ordering::Acquire) != 0 {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    AP_READY.load(Ordering::Acquire) != 0
+    crate::smp::wait_online(1000)
 }
 
 /// Copy trampoline code to low memory
@@ -218,15 +187,6 @@ fn copy_trampoline() {
     }
 }
 
-/// Flag indicating BSP has finished timer calibration and scheduling is ready
-static SCHEDULING_ENABLED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Called by BSP after timer calibration to enable AP scheduling
-pub fn enable_ap_scheduling() {
-    SCHEDULING_ENABLED.store(true, core::sync::atomic::Ordering::Release);
-}
-
 /// AP entry point - called from trampoline in 64-bit mode
 ///
 /// Called only from the trampoline, with the CPU partly initialized.
@@ -240,7 +200,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     }
 
     // Set up per-CPU GS base BEFORE loading GDT/IDT so any early exception,
-    // panic, or printk sees a valid `MSR_GS_BASE` while `PERCPU_UP == true`.
+    // panic, or printk sees a valid `MSR_GS_BASE` from the start.
     let cpu_id = percpu::init_ap(apic_id);
     debug_assert_eq!(cpu_id, boot_cpu_id);
 
@@ -257,49 +217,13 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     // syscall_init): SMEP/SMAP in CR4 and the SYSCALL MSRs (EFER.SCE,
     // STAR, LSTAR, SFMASK); EFER.NXE comes from the trampoline
     super::uaccess::enable_smep();
-    super::uaccess::enable_smap();
+    super::uaccess::enable_smap(false);
     super::syscall::init();
 
     // Enable local APIC for this AP, in the mode the BSP chose
-    let lapic = super::lapic::LocalApic::get();
+    let lapic = super::apic::lapic::LocalApic::get();
     lapic.setup_mode();
     lapic.enable();
 
-    // Signal that we're ready (BSP will print our status)
-    AP_READY.store(1, Ordering::Release);
-
-    // Wait for BSP to finish timer calibration before starting our timer
-    while !SCHEDULING_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
-
-    // Start LAPIC timer on this AP (using BSP's calibration)
-    super::lapic::start_timer_on_ap(
-        super::interrupts::LAPIC_TIMER_VECTOR,
-        10, // 10ms = 100Hz
-    );
-
-    // Enable interrupts so timer can fire
-    super::interrupts::enable();
-
-    // From now on this CPU answers IPIs
-    crate::smp::set_active(cpu_id);
-
-    // Enter idle loop
-    ap_idle_loop()
-}
-
-/// AP idle loop - waits for work
-fn ap_idle_loop() -> ! {
-    loop {
-        // Once the BSP gave this CPU a scheduler (idle task), switch into it
-        // for good; until then just take interrupts
-        crate::task::sched::try_schedule();
-
-        // If no task was scheduled, wait for next interrupt
-        // SAFETY: `hlt` halts this AP in ring 0 until an interrupt arrives.
-        unsafe {
-            ::core::arch::asm!("hlt", options(nostack));
-        }
-    }
+    crate::smp::secondary_start(cpu_id)
 }

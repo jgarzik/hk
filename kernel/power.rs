@@ -111,29 +111,17 @@ pub fn set_cad_pid(pid: Arc<Pid>) {
 
 /// /proc/sys/kernel/ctrl-alt-del and cad_pid (Linux kern_table)
 pub static CAD_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/ctrl-alt-del",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(C_A_D.load(Ordering::Relaxed))],
-        // An int, kept as written (Linux proc_dointvec: EINVAL past
-        // its range)
-        store: |v| {
-            let c = i32::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
-            C_A_D.store(c, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/cad_pid",
-        mode: 0o600,
-        show: || {
+    // An int, kept as written (Linux proc_dointvec: EINVAL past its range)
+    crate::sysctl::Ctl::i32("kernel/ctrl-alt-del", 0o644, &C_A_D, i32::MIN, i32::MAX),
+    crate::sysctl::Ctl::ints(
+        "kernel/cad_pid",
+        0o600,
+        || {
             let p = CAD_PID.lock().clone();
             alloc::vec![p.map_or(0, |p| i64::from(p.vnr()))]
         },
-        store: cad_pid_store,
-        text: None,
-    },
+        cad_pid_store,
+    ),
 ];
 
 /// kernel.cad_pid written: the process numbered so in the writer's

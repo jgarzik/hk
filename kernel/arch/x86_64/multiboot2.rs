@@ -4,28 +4,28 @@
 //! `set_boot` records it once, and everything else reads it as a byte
 //! slice (through the direct map) with bounds-checked accesses.
 
+use crate::sync::BootOnce;
 use crate::util::string::until_nul;
-use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::phys_to_virt;
 
 /// Tag types
-pub const TAG_END: u32 = 0;
-pub const TAG_CMDLINE: u32 = 1;
-pub const TAG_MODULE: u32 = 3;
-pub const TAG_MEMORY_MAP: u32 = 6;
-pub const TAG_FRAMEBUFFER: u32 = 8;
-pub const TAG_ACPI_OLD: u32 = 14;
-pub const TAG_ACPI_NEW: u32 = 15;
+const TAG_END: u32 = 0;
+const TAG_CMDLINE: u32 = 1;
+const TAG_MODULE: u32 = 3;
+const TAG_MEMORY_MAP: u32 = 6;
+const TAG_FRAMEBUFFER: u32 = 8;
+const TAG_ACPI_OLD: u32 = 14;
+const TAG_ACPI_NEW: u32 = 15;
 
 /// Memory types
 pub const MEMORY_AVAILABLE: u32 = 1;
 
 /// Framebuffer type: direct RGB (the only one supported)
-pub const FRAMEBUFFER_TYPE_RGB: u8 = 1;
+const FRAMEBUFFER_TYPE_RGB: u8 = 1;
 
 /// Physical address of the info structure (0: none)
-static INFO_PHYS: AtomicU64 = AtomicU64::new(0);
+static INFO_PHYS: BootOnce<u64> = BootOnce::new();
 
 /// Record the bootloader's info structure
 ///
@@ -35,12 +35,12 @@ static INFO_PHYS: AtomicU64 = AtomicU64::new(0);
 /// reserved for the kernel's life (`boot_ranges`), but for the
 /// initramfs, freed once unpacked (`initrd_range`).
 pub unsafe fn set_boot(pa: u64) {
-    INFO_PHYS.store(pa, Ordering::Relaxed);
+    INFO_PHYS.set(pa);
 }
 
 /// The info structure's physical address (0: none)
 pub fn boot_phys() -> u64 {
-    INFO_PHYS.load(Ordering::Relaxed)
+    INFO_PHYS.get_or(0)
 }
 
 /// The info structure as bytes: `total_size` long, clamped to [8, 1MB]
@@ -160,8 +160,8 @@ const INITRD: &str = "initramfs";
 /// The framebuffer the bootloader set up, if it is direct RGB.
 /// Tag layout: header(8) addr(8) pitch(4) width(4) height(4) bpp(1)
 /// type(1) reserved(2), then the color info (positions and sizes).
-pub fn get_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
-    use crate::gfx::{FramebufferInfo, PixelFormat};
+pub fn get_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
+    use crate::gfx::fb::{FramebufferInfo, PixelFormat};
 
     let t = tags_of(TAG_FRAMEBUFFER).next()?;
     let addr = le64(t, 8)?;

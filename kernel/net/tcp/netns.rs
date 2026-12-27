@@ -35,7 +35,7 @@ static MAX_TW_DEFAULT: AtomicI32 = AtomicI32::new(512);
 pub fn set_max_tw_default(ehash: usize) {
     let v = (ehash / 2).min(i32::MAX as usize) as i32;
     MAX_TW_DEFAULT.store(v, Ordering::Relaxed);
-    crate::net::INIT_NET_NS
+    crate::net::init_net()
         .tcp_net
         .max_tw_buckets
         .store(v, Ordering::Relaxed);

@@ -231,7 +231,12 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
     };
     crate::task::with_current_cred(|cred| {
         crate::fs::dac::owner_or_capable(cred, &inode)
-            || crate::fs::dac::generic_permission(cred, &inode, crate::fs::dac::MAY_WRITE).is_ok()
+            || crate::fs::dac::generic_permission(
+                cred,
+                crate::fs::inode::PermInode::Ref(&inode),
+                crate::fs::dac::MAY_WRITE,
+            )
+            .is_ok()
     })
 }
 
@@ -350,7 +355,7 @@ fn own_page(e: &AtomicU64, anon_only: bool, pageout: bool, has_swap: bool) -> Op
         return None;
     }
     let phys = paging::pte_addr(pte);
-    crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
+    crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys))
         .filter(|pg| {
             if pg.mapcount() != 1 {
                 return false;

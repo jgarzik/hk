@@ -16,10 +16,9 @@
 //!   with `KNode::remove` active-ref draining during `rmdir` and
 //!   `cgroup.subtree_control` controller teardown.
 
-use alloc::format;
-use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::fmt::Write;
 
 use crate::cgroup::{
     CGROUP_MUTEX, CGROUP_ROOT, CGROUP_THREADGROUP_RWSEM, Cgroup, CgroupHierarchy, CgroupSubsysOps,
@@ -37,10 +36,10 @@ use crate::util::kstrtox::kstrtoint;
 use crate::util::string::{strim, until_nul};
 
 /// Cgroup2 superblock magic (Linux `CGROUP2_SUPER_MAGIC`)
-pub const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
+const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
 
 /// Cgroup2 hierarchy mount flags (Linux `CGRP_ROOT_*`)
-pub mod cgrp_flags {
+mod cgrp_flags {
     pub const NS_DELEGATE: u32 = 1 << 0;
     pub const FAVOR_DYNMODS: u32 = 1 << 1;
     pub const MEMORY_LOCAL_EVENTS: u32 = 1 << 2;
@@ -73,7 +72,7 @@ pub(crate) fn cgroup_of_kn(kn: &KNode) -> Option<Arc<Cgroup>> {
 /// Resolve the live `Cgroup` from a VFS inode (for `CLONE_INTO_CGROUP`, Linux
 /// `cgroup_get_from_file`): `EBADF` if `inode` is not a cgroup2 directory,
 /// `ENOENT` if the cgroup has been removed.
-pub fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
+fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
     let kn = kernfs::vfs::knode(inode).ok_or(KernelError::BadFd)?;
     if !kn.is_dir() {
         return Err(KernelError::BadFd);
@@ -89,11 +88,24 @@ pub fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
         .ok_or(KernelError::NotFound)
 }
 
+/// The cgroup the caller's CLONE_INTO_CGROUP fd names (Linux
+/// cgroup_get_from_file): EBADF for no file or a file that is not a
+/// cgroup directory, ENOENT for a removed one
+/// (css_tryget_online_from_dir)
+pub fn cgroup_from_fd(fd: i32) -> Result<Arc<Cgroup>, KernelError> {
+    let file = crate::task::current::current()
+        .files()
+        .and_then(|t| t.lock().get(crate::task::Fd::from_raw(fd)))
+        .ok_or(KernelError::BadFd)?;
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    cgroup_from_inode(&inode)
+}
+
 // Core Control Files & Controller Files (kernfs Attrs)
 
 /// Built-in cgroup2 control file types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CgroupControlFileType {
+enum CgroupControlFileType {
     /// `cgroup.procs` - list/migrate processes (TGIDs)
     Procs,
     /// `cgroup.controllers` - available controllers
@@ -110,7 +122,7 @@ pub enum CgroupControlFileType {
 
 impl CgroupControlFileType {
     /// Filename for this control file type
-    pub fn filename(&self) -> &'static str {
+    fn filename(&self) -> &'static str {
         match self {
             Self::Procs => "cgroup.procs",
             Self::Controllers => "cgroup.controllers",
@@ -122,7 +134,7 @@ impl CgroupControlFileType {
     }
 
     /// Permission mode bits
-    pub fn mode(&self) -> u16 {
+    fn mode(&self) -> u16 {
         match self {
             Self::Procs | Self::SubtreeControl => 0o644,
             Self::Controllers | Self::Events | Self::Type | Self::Stat => 0o444,
@@ -130,7 +142,7 @@ impl CgroupControlFileType {
     }
 
     /// All built-in core control files
-    pub fn all() -> &'static [Self] {
+    fn all() -> &'static [Self] {
         &[
             Self::Procs,
             Self::Controllers,
@@ -155,9 +167,7 @@ impl Attr for ControlAttr {
             .upgrade()
             .filter(|c| !c.is_dead())
             .ok_or(KernelError::NoDevice)?;
-        let content = generate_control_file_content(&cg, self.file_type)?;
-        let _ = out.write_bytes(&content);
-        Ok(())
+        show_control_file_content(&cg, self.file_type, out)
     }
 
     fn store_node(&self, kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
@@ -205,9 +215,7 @@ impl Attr for SubsysAttr {
             .upgrade()
             .filter(|c| !c.is_dead())
             .ok_or(KernelError::NoDevice)?;
-        let content = generate_subsys_file_content(&cg, self.controller, self.file_name)?;
-        let _ = out.write_bytes(&content);
-        Ok(())
+        show_subsys_file_content(&cg, self.controller, self.file_name, out)
     }
 
     fn store_node(&self, kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
@@ -305,7 +313,7 @@ pub(crate) fn populate_subsys_files(
 
 /// Remove the kernfs files for `controller` from `cg.kn()` (Linux
 /// `cgroup_addrm_files(..., is_add = false)`).
-pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
+fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
     let ops = CGROUP_ROOT.get_controller(controller);
     let dir = cg.kn();
     for cf in ops.control_files() {
@@ -315,25 +323,12 @@ pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
 
 // Content Generation & Write Handlers
 
-/// `nrs` in decimal, one per line (cgroup.procs); ENOMEM
-fn nr_lines<T: core::fmt::Display>(
-    nrs: impl ExactSizeIterator<Item = T>,
-) -> Result<Vec<u8>, KernelError> {
-    use core::fmt::Write;
-    // A 64-bit number's twenty digits and the newline at most: room
-    // for every line
-    let mut out = SeqBuf::try_with_size(nrs.len().saturating_mul(21))?;
-    for nr in nrs {
-        let _ = writeln!(out, "{nr}");
-    }
-    Ok(out.into_vec())
-}
-
-/// Generate content for a built-in control file
-fn generate_control_file_content(
+/// Format content for a built-in control file into `out`
+fn show_control_file_content(
     cgroup: &Arc<Cgroup>,
     file_type: CgroupControlFileType,
-) -> Result<Vec<u8>, KernelError> {
+    out: &mut SeqBuf,
+) -> Result<(), KernelError> {
     match file_type {
         CgroupControlFileType::Procs => {
             // Each member process once (its threads share a tgid), as
@@ -347,50 +342,54 @@ fn generate_control_file_content(
             })?;
             procs.sort_unstable();
             procs.dedup_by_key(|p| p.0);
-            nr_lines(procs.iter().map(|p| p.1))
+            for (_, nr) in procs {
+                let _ = writeln!(out, "{nr}");
+            }
+            Ok(())
         }
         CgroupControlFileType::Controllers => {
-            let mut content = String::new();
             let controllers = CGROUP_ROOT.registered_controllers();
             for (i, ctrl) in controllers.iter().enumerate() {
                 if i > 0 {
-                    content.push(' ');
+                    let _ = out.write_char(' ');
                 }
-                content.push_str(ctrl.name());
+                let _ = out.write_str(ctrl.name());
             }
-            content.push('\n');
-            Ok(content.into_bytes())
+            let _ = out.write_char('\n');
+            Ok(())
         }
         CgroupControlFileType::SubtreeControl => {
-            let mut content = String::new();
             let mut first = true;
             for ctrl in ControllerType::all() {
                 if cgroup.subtree_control_enabled(*ctrl) {
                     if !first {
-                        content.push(' ');
+                        let _ = out.write_char(' ');
                     }
-                    content.push_str(ctrl.name());
+                    let _ = out.write_str(ctrl.name());
                     first = false;
                 }
             }
-            content.push('\n');
-            Ok(content.into_bytes())
+            let _ = out.write_char('\n');
+            Ok(())
         }
         CgroupControlFileType::Events => {
             let populated = u8::from(cgroup.is_populated());
             let frozen = u8::from(cgroup.is_frozen());
-            let content = format!("populated {}\nfrozen {}\n", populated, frozen);
-            Ok(content.into_bytes())
+            let _ = writeln!(out, "populated {populated}\nfrozen {frozen}");
+            Ok(())
         }
-        CgroupControlFileType::Type => Ok(String::from("domain\n").into_bytes()),
+        CgroupControlFileType::Type => {
+            let _ = out.write_str("domain\n");
+            Ok(())
+        }
         CgroupControlFileType::Stat => {
             let nr_descendants = cgroup.children().len();
             let nr_dying_descendants = 0u64;
-            let content = format!(
-                "nr_descendants {}\nnr_dying_descendants {}\n",
-                nr_descendants, nr_dying_descendants
+            let _ = writeln!(
+                out,
+                "nr_descendants {nr_descendants}\nnr_dying_descendants {nr_dying_descendants}"
             );
-            Ok(content.into_bytes())
+            Ok(())
         }
     }
 }
@@ -565,19 +564,20 @@ fn handle_subtree_control_write(
     Ok(())
 }
 
-/// Generate content for a controller-specific file
-fn generate_subsys_file_content(
+/// Format content for a controller-specific file into `out`
+fn show_subsys_file_content(
     cgroup: &Arc<Cgroup>,
     controller: ControllerType,
     file_name: &str,
-) -> Result<Vec<u8>, KernelError> {
+    out: &mut SeqBuf,
+) -> Result<(), KernelError> {
     let css = cgroup.css(controller).ok_or(KernelError::NotFound)?;
 
     for cf in CGROUP_ROOT.get_controller(controller).control_files() {
         if cf.name == file_name
             && let Some(read_fn) = cf.read
         {
-            return read_fn(&css);
+            return read_fn(&css, out);
         }
     }
 
@@ -686,16 +686,11 @@ fn format_cgroup_options(flags: u32, out: &mut Vec<u8>) {
 }
 
 /// Cgroupfs super ops
-pub struct CgroupfsSuperOps;
+struct CgroupfsSuperOps;
 
 impl SuperOps for CgroupfsSuperOps {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok(StatFs {
-            f_type: CGROUP2_SUPER_MAGIC,
-            f_bsize: crate::mm::PAGE_SIZE,
-            f_namelen: 255,
-            ..StatFs::default()
-        })
+        crate::fs::libfs::simple_statfs(CGROUP2_SUPER_MAGIC)
     }
 
     fn remount(&self, sb: &SuperBlock, ro: bool, data: &[u8]) -> Result<(), KernelError> {
@@ -726,7 +721,7 @@ impl SuperOps for CgroupfsSuperOps {
 }
 
 /// Static cgroupfs super ops
-pub static CGROUPFS_SUPER_OPS: CgroupfsSuperOps = CgroupfsSuperOps;
+static CGROUPFS_SUPER_OPS: CgroupfsSuperOps = CgroupfsSuperOps;
 
 /// Mount cgroup2 (Linux `cgroup_get_tree` -> `kernfs_get_tree`): one shared
 /// `SuperBlock` keyed on `CGROUP_ROOT.kernfs_root()`, filled if new; each mount
@@ -804,9 +799,9 @@ mod tests {
             .unlock()
     }
 
-    fn open_kernfs_file(dentry: &DentryRef, flags: u32) -> File {
+    fn open_kernfs_file(dentry: &DentryRef, flags: u32) -> crate::fs::FileRef {
         let inode = dentry.get_inode().expect("positive dentry");
-        let f = File::new(dentry.clone(), None, flags, inode.i_fop());
+        let f = File::try_alloc(dentry.clone(), None, flags, inode.i_fop()).expect("alloc file");
         f.f_op.open(&f).expect("kernfs open");
         f
     }

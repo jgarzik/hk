@@ -8,21 +8,21 @@
 //! - priority 32766 (`0x7ffe`) -> `RT_TABLE_MAIN` (254)
 
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::fib_rules::{
     FR_ACT_TO_TBL, FRA_DSCP, FRA_DSCP_MASK, FRA_DST, FRA_FLOWLABEL, FRA_FLOWLABEL_MASK, FRA_SRC,
     FibRule, FibRules, RuleFlow, RuleHdr, RulesOps,
 };
-use crate::net::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::inet6::route::Flowi6;
 use crate::net::netlink::ExtAck;
 use crate::net::netlink::attr::{Attrs, NlBuf, attr_size};
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{AF_INET6, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::util::error::KernelError;
 
 /// Multicast group (`RTNLGRP_IPV6_RULE`).
-pub const RTNLGRP_IPV6_RULE: u32 = 19;
+const RTNLGRP_IPV6_RULE: u32 = 19;
 /// Upper 6 bits of IPv6 traffic class (`INET_DSCP_MASK`).
 const INET_DSCP_MASK: u8 = 0xfc;
 /// Low 20 bits of an IPv6 flow label (`IPV6_FLOWLABEL_MASK` in host order).
@@ -49,8 +49,8 @@ pub struct Fib6Rule {
 pub type Rule = FibRule<Fib6Rule>;
 
 /// The IPv6 rules' operations (Linux `fib6_rules_ops_template`).
-pub static FIB6_RULES_OPS: RulesOps<Fib6Rule> = RulesOps {
-    family: AF_INET6,
+static FIB6_RULES_OPS: RulesOps<Fib6Rule> = RulesOps {
+    family: AF_INET6 as u8,
     addr_size: 16,
     nlgroup: RTNLGRP_IPV6_RULE,
     configure: fib6_rule_configure,
@@ -338,7 +338,7 @@ mod tests {
 
     fn hdr6(action: u8) -> RuleHdr {
         RuleHdr {
-            family: AF_INET6,
+            family: AF_INET6 as u8,
             action,
             ..Default::default()
         }

@@ -27,8 +27,8 @@
 //!
 //! - Linux kernel ipc/util.c, ipc/shm.c, ipc/sem.c, ipc/msg.c
 
-pub mod mqueue;
-pub mod msg;
+mod mqueue;
+mod msg;
 pub mod sem;
 pub mod shm;
 mod util;
@@ -37,7 +37,6 @@ use crate::util::error::KernelResult;
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, AtomicU64};
-use spin::LazyLock;
 
 pub use mqueue::{
     sys_mq_getsetattr, sys_mq_notify, sys_mq_open, sys_mq_timedreceive, sys_mq_timedsend,
@@ -137,7 +136,7 @@ impl IpcNamespace {
             shm_tot: AtomicU64::new(0),
             shm_ctlmni: 4096, // SHMMNI
             ns: crate::ns::NsCommon::init(crate::ns::inum::Inum::fixed(crate::ns::inum::IPC_INIT)),
-            user_ns: crate::ns::INIT_USER_NS.clone(),
+            user_ns: crate::ns::init_user_ns().clone(),
         }
     }
 
@@ -189,7 +188,9 @@ impl IpcNamespace {
 }
 
 /// Initial (root) IPC namespace
-pub static INIT_IPC_NS: LazyLock<Arc<IpcNamespace>> = LazyLock::new(|| {
+static INIT_IPC_NS: spin::Once<Arc<IpcNamespace>> = spin::Once::new();
+
+fn new_init_registered() -> Arc<IpcNamespace> {
     let ns = arc_nofail(IpcNamespace::new_init());
     // Linux ipc_init: ns_tree_add(&init_ipc_ns)
     crate::ns::tree::add(
@@ -197,7 +198,26 @@ pub static INIT_IPC_NS: LazyLock<Arc<IpcNamespace>> = LazyLock::new(|| {
         crate::ns::tree::Nodes::nofail(),
     );
     ns
-});
+}
+
+/// Initialize the initial IPC namespace at boot.
+pub fn init() {
+    INIT_IPC_NS.call_once(new_init_registered);
+}
+
+/// Borrow the initial (root) IPC namespace (Linux `&init_ipc_ns`).
+pub fn init_ipc_ns() -> &'static Arc<IpcNamespace> {
+    #[cfg(not(test))]
+    {
+        INIT_IPC_NS
+            .get()
+            .expect("ipc: init_ipc_ns accessed before ns::init_early")
+    }
+    #[cfg(test)]
+    {
+        INIT_IPC_NS.call_once(new_init_registered)
+    }
+}
 
 // User-space ABI structures (must match Linux exactly)
 
@@ -321,6 +341,6 @@ pub fn current_ipc_ns() -> Arc<IpcNamespace> {
     if let Some(ns_proxy) = crate::task::current::current().nsproxy() {
         ns_proxy.ipc_ns.passive().clone()
     } else {
-        INIT_IPC_NS.clone()
+        init_ipc_ns().clone()
     }
 }

@@ -30,13 +30,14 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::sync::waitqueue::WaitQueue;
+use crate::task::Tid;
 use crate::task::current::current_tid;
 use crate::task::fork::spawn_kthread;
+use crate::task::sched::KthreadClass;
 use crate::task::sched::{
     SleepState, WakeMode, cpu_has_scheduler, schedule, set_current_state, try_to_wake_up,
 };
 use crate::task::tasklist::TaskRef;
-use crate::task::{KthreadClass, Tid};
 use crate::util::error::KernelError;
 
 /// Kernel thread control block (Linux struct kthread)
@@ -69,7 +70,7 @@ impl KThread {
 static NEXT_CPU: AtomicU32 = AtomicU32::new(0);
 
 /// Control block of the current task, if it is a kthread
-pub fn current_kthread() -> Option<Arc<KThread>> {
+fn current_kthread() -> Option<Arc<KThread>> {
     crate::task::current::current().kthread.lock().clone()
 }
 

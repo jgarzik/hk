@@ -25,66 +25,66 @@ use core::sync::atomic::Ordering;
 // Ptrace request codes (from Linux include/uapi/linux/ptrace.h)
 
 /// Indicate that this process is to be traced by its parent
-pub const PTRACE_TRACEME: i64 = 0;
+const PTRACE_TRACEME: i64 = 0;
 /// Read word at addr in tracee's memory
-pub const PTRACE_PEEKTEXT: i64 = 1;
+const PTRACE_PEEKTEXT: i64 = 1;
 /// Read word at addr in tracee's memory (same as PEEKTEXT on Linux)
-pub const PTRACE_PEEKDATA: i64 = 2;
+const PTRACE_PEEKDATA: i64 = 2;
 /// Read word at addr in tracee's USER area
-pub const PTRACE_PEEKUSER: i64 = 3;
+const PTRACE_PEEKUSER: i64 = 3;
 /// Write word at addr in tracee's memory
-pub const PTRACE_POKETEXT: i64 = 4;
+const PTRACE_POKETEXT: i64 = 4;
 /// Write word at addr in tracee's memory (same as POKETEXT on Linux)
-pub const PTRACE_POKEDATA: i64 = 5;
+const PTRACE_POKEDATA: i64 = 5;
 /// Write word at addr in tracee's USER area
-pub const PTRACE_POKEUSER: i64 = 6;
+const PTRACE_POKEUSER: i64 = 6;
 /// Continue the tracee
-pub const PTRACE_CONT: i64 = 7;
+const PTRACE_CONT: i64 = 7;
 /// Kill the tracee
-pub const PTRACE_KILL: i64 = 8;
+const PTRACE_KILL: i64 = 8;
 /// Single-step the tracee
-pub const PTRACE_SINGLESTEP: i64 = 9;
+const PTRACE_SINGLESTEP: i64 = 9;
 /// Get all general-purpose registers (x86-64)
-pub const PTRACE_GETREGS: i64 = 12;
+const PTRACE_GETREGS: i64 = 12;
 /// Set all general-purpose registers (x86-64)
-pub const PTRACE_SETREGS: i64 = 13;
+const PTRACE_SETREGS: i64 = 13;
 /// Get floating-point registers (x86-64)
-pub const PTRACE_GETFPREGS: i64 = 14;
+const PTRACE_GETFPREGS: i64 = 14;
 /// Set floating-point registers (x86-64)
-pub const PTRACE_SETFPREGS: i64 = 15;
+const PTRACE_SETFPREGS: i64 = 15;
 /// Attach to a process
-pub const PTRACE_ATTACH: i64 = 16;
+const PTRACE_ATTACH: i64 = 16;
 /// Detach from a process
-pub const PTRACE_DETACH: i64 = 17;
+const PTRACE_DETACH: i64 = 17;
 /// Continue but stop at next syscall entry/exit
-pub const PTRACE_SYSCALL: i64 = 24;
+const PTRACE_SYSCALL: i64 = 24;
 /// Set ptrace options
-pub const PTRACE_SETOPTIONS: i64 = 0x4200;
+const PTRACE_SETOPTIONS: i64 = 0x4200;
 /// Get last event message
-pub const PTRACE_GETEVENTMSG: i64 = 0x4201;
+const PTRACE_GETEVENTMSG: i64 = 0x4201;
 /// Get siginfo for last signal
-pub const PTRACE_GETSIGINFO: i64 = 0x4202;
+const PTRACE_GETSIGINFO: i64 = 0x4202;
 /// Set siginfo for next signal
-pub const PTRACE_SETSIGINFO: i64 = 0x4203;
+const PTRACE_SETSIGINFO: i64 = 0x4203;
 /// Get register set
-pub const PTRACE_GETREGSET: i64 = 0x4204;
+const PTRACE_GETREGSET: i64 = 0x4204;
 /// Set register set
-pub const PTRACE_SETREGSET: i64 = 0x4205;
+const PTRACE_SETREGSET: i64 = 0x4205;
 /// Attach without stopping the tracee
-pub const PTRACE_SEIZE: i64 = 0x4206;
+const PTRACE_SEIZE: i64 = 0x4206;
 /// Interrupt tracee
-pub const PTRACE_INTERRUPT: i64 = 0x4207;
+const PTRACE_INTERRUPT: i64 = 0x4207;
 /// Listen for events (after PTRACE_SEIZE)
-pub const PTRACE_LISTEN: i64 = 0x4208;
+const PTRACE_LISTEN: i64 = 0x4208;
 /// Peek at siginfo
-pub const PTRACE_PEEKSIGINFO: i64 = 0x4209;
+const PTRACE_PEEKSIGINFO: i64 = 0x4209;
 /// Get syscall info
-pub const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
+const PTRACE_GET_SYSCALL_INFO: i64 = 0x420e;
 
 // Ptrace flags (stored in task->ptrace)
 
 /// Task is being ptraced
-pub const PT_PTRACED: u32 = 1 << 0;
+const PT_PTRACED: u32 = 1 << 0;
 /// Task was seized (PTRACE_SEIZE vs PTRACE_ATTACH)
 pub const PT_SEIZED: u32 = 1 << 1;
 /// Syscall tracing active (PTRACE_SYSCALL)
@@ -95,28 +95,28 @@ pub const PT_SINGLESTEP: u32 = 1 << 3;
 // Ptrace options (set via PTRACE_SETOPTIONS)
 
 /// Add 0x80 to signal number on syscall stop
-pub const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
+const PTRACE_O_TRACESYSGOOD: u32 = 1 << 0;
 /// Stop on fork
-pub const PTRACE_O_TRACEFORK: u32 = 1 << 1;
+const PTRACE_O_TRACEFORK: u32 = 1 << 1;
 /// Stop on vfork
-pub const PTRACE_O_TRACEVFORK: u32 = 1 << 2;
+const PTRACE_O_TRACEVFORK: u32 = 1 << 2;
 /// Stop on clone
-pub const PTRACE_O_TRACECLONE: u32 = 1 << 3;
+const PTRACE_O_TRACECLONE: u32 = 1 << 3;
 /// Stop on exec
-pub const PTRACE_O_TRACEEXEC: u32 = 1 << 4;
+const PTRACE_O_TRACEEXEC: u32 = 1 << 4;
 /// Stop on vfork done
-pub const PTRACE_O_TRACEVFORKDONE: u32 = 1 << 5;
+const PTRACE_O_TRACEVFORKDONE: u32 = 1 << 5;
 /// Stop on exit
-pub const PTRACE_O_TRACEEXIT: u32 = 1 << 6;
+const PTRACE_O_TRACEEXIT: u32 = 1 << 6;
 /// Stop on seccomp event
-pub const PTRACE_O_TRACESECCOMP: u32 = 1 << 7;
+const PTRACE_O_TRACESECCOMP: u32 = 1 << 7;
 /// Don't stop when tracee exits
-pub const PTRACE_O_EXITKILL: u32 = 1 << 20;
+const PTRACE_O_EXITKILL: u32 = 1 << 20;
 /// Send SIGKILL to tracee if tracer exits
-pub const PTRACE_O_SUSPEND_SECCOMP: u32 = 1 << 21;
+const PTRACE_O_SUSPEND_SECCOMP: u32 = 1 << 21;
 
 /// All supported ptrace options
-pub const PTRACE_O_MASK: u32 = PTRACE_O_TRACESYSGOOD
+const PTRACE_O_MASK: u32 = PTRACE_O_TRACESYSGOOD
     | PTRACE_O_TRACEFORK
     | PTRACE_O_TRACEVFORK
     | PTRACE_O_TRACECLONE
@@ -136,7 +136,7 @@ pub const PTRACE_EVENT_VFORK: u32 = 2;
 /// Clone event
 pub const PTRACE_EVENT_CLONE: u32 = 3;
 /// Exec event
-pub const PTRACE_EVENT_EXEC: u32 = 4;
+const PTRACE_EVENT_EXEC: u32 = 4;
 /// Vfork done event
 pub const PTRACE_EVENT_VFORK_DONE: u32 = 5;
 /// Exit event
@@ -162,14 +162,12 @@ fn ptrace_may_access(t: &Task) -> bool {
 /// Linux ptrace_attach's first refusals (EPERM): a kernel thread, or a
 /// thread of the caller's own thread group
 fn attach_refused(t: &Task) -> bool {
-    let table = TASKLIST.read();
-    table.view(t).is_none_or(|v| {
+    !t.pid_alive()
         // Not a kernel thread nor an io thread (Linux ptrace_attach:
         // PF_KTHREAD, PF_IO_WORKER)
-        v.task.has_flag(crate::task::pf::KTHREAD)
-            || v.task.has_flag(crate::task::pf::IO_WORKER)
-            || v.task.pid == current::current_pid()
-    })
+        || t.has_flag(crate::task::pf::KTHREAD)
+        || t.has_flag(crate::task::pf::IO_WORKER)
+        || t.pid == current::current_pid()
 }
 
 /// The thread `pid` names in the caller's pid namespace (Linux
@@ -331,13 +329,13 @@ fn ptrace_traceme() -> KernelResult<i64> {
             .map(tasklist::task_ref)
     };
     let mut old_cred = None;
-    if let Some(p) = &parent
-        && let Some(mut task) = table.view_mut(&me)
-    {
-        // The parent becomes the tracer
-        task.set_ptrace(PT_PTRACED);
-        task.set_tracer(Some(&**p));
-        old_cred = task.ptracer_cred.replace(my_cred);
+    if let Some(p) = &parent {
+        if let Some(mut task) = table.view_mut(&me) {
+            // The parent becomes the tracer
+            task.set_ptrace(PT_PTRACED);
+            old_cred = task.ptracer_cred.replace(my_cred);
+        }
+        table.set_tracer(&me, Some(&**p));
     }
     drop(table);
     drop(old_cred);
@@ -368,19 +366,21 @@ fn ptrace_attach(target_pid: Pid) -> KernelResult<i64> {
     let mut gone = signal::SigPending::new();
     let old_cred = {
         let mut table = TASKLIST.write();
-        let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
+        let old = {
+            let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
 
-        // Not a task that has exited, nor one already traced (Linux
-        // ptrace_attach: exit_state, ptrace)
-        if target.is_zombie() || target.task.ptrace() != 0 {
-            return Err(KernelError::NotPermitted);
-        }
+            // Not a task that has exited, nor one already traced (Linux
+            // ptrace_attach: exit_state, ptrace)
+            if target.is_zombie() || target.task.ptrace() != 0 {
+                return Err(KernelError::NotPermitted);
+            }
 
-        // Set up tracing: the caller, running, is listed and not
-        // exiting (Linux ptrace_link to current)
-        target.set_ptrace(PT_PTRACED);
-        target.set_tracer(Some(&*current::current()));
-        let old = target.ptracer_cred.replace(tracer_cred);
+            // Set up tracing: the caller, running, is listed and not
+            // exiting (Linux ptrace_link to current)
+            target.set_ptrace(PT_PTRACED);
+            target.ptracer_cred.replace(tracer_cred)
+        };
+        table.set_tracer(&task, Some(&*current::current()));
 
         // SIGSTOP to stop it, in the section that attached (Linux
         // ptrace_attach: send_signal_locked(SIGSTOP, SEND_SIG_PRIV)
@@ -454,18 +454,20 @@ fn ptrace_seize(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64> {
     let tracer_cred = Task::cred_arc(&current::current());
     let old_cred = {
         let mut table = TASKLIST.write();
-        let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
+        let old = {
+            let mut target = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
 
-        // Not a task that has exited, nor one already traced
-        if target.is_zombie() || target.task.ptrace() != 0 {
-            return Err(KernelError::NotPermitted);
-        }
+            // Not a task that has exited, nor one already traced
+            if target.is_zombie() || target.task.ptrace() != 0 {
+                return Err(KernelError::NotPermitted);
+            }
 
-        // Set up tracing with SEIZED flag
-        target.set_ptrace(PT_PTRACED | PT_SEIZED);
-        target.set_tracer(Some(&*current::current()));
-        let old = target.ptracer_cred.replace(tracer_cred);
-        target.ptrace_options = options;
+            // Set up tracing with SEIZED flag
+            target.set_ptrace(PT_PTRACED | PT_SEIZED);
+            target.ptrace_options = options;
+            target.ptracer_cred.replace(tracer_cred)
+        };
+        table.set_tracer(&task, Some(&*current::current()));
         // A task in a group stop re-traps for its tracer
         signal::stop::attach_stopped(&task);
         old
@@ -499,8 +501,8 @@ fn ptrace_detach(target_pid: Pid, signal: u32) -> KernelResult<i64> {
     // __ptrace_detach's wakeup, under tasklist_lock)
     let old_cred = {
         let mut table = TASKLIST.write();
-        let mut t = table.view_mut(&task).ok_or(KernelError::NoProcess)?;
         {
+            let t = table.view(&task).ok_or(KernelError::NoProcess)?;
             let rcu = crate::sync::rcu::read_lock();
             if let Some(g) = signal::lock_task_sighand(t.task, &rcu) {
                 let mut s = signal::sig_of(t.task, &g);
@@ -508,7 +510,7 @@ fn ptrace_detach(target_pid: Pid, signal: u32) -> KernelResult<i64> {
                 s.ptrace_code = sig.map_or(0, Signal::nr);
             }
         }
-        ptrace_unlink(&mut t)
+        ptrace_unlink(&mut table, &task)
     };
     frozen.disarm();
     drop(old_cred);
@@ -627,10 +629,7 @@ fn ptrace_interrupt(target_pid: Pid) -> KernelResult<i64> {
         return Err(KernelError::NoProcess);
     }
     // Linux: !seized || !lock_task_sighand
-    let Some(sig_struct) = task
-        .cpu_group()
-        .filter(|_| v.task.ptrace() & PT_SEIZED != 0)
-    else {
+    let Some(sig_struct) = task.signal().filter(|_| v.task.ptrace() & PT_SEIZED != 0) else {
         return Err(KernelError::Io);
     };
     let sg = signal::lock_sighand_in(&task, &table).ok_or(KernelError::Io)?;
@@ -858,7 +857,7 @@ fn ptrace_peeksiginfo(target_pid: Pid, addr: u64, data: u64) -> KernelResult<i64
             };
         }
         copied += 1;
-        if crate::sync::waitqueue::signal_pending() {
+        if crate::signal::signal_pending() {
             break;
         }
     }
@@ -918,7 +917,7 @@ fn ptrace_setregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
 /// wait with `code`, and the task sleeps until the tracer resumes it,
 /// detaches or exits, or SIGKILL. Returns the signal the tracer left to
 /// deliver (none when killed); untraced, `code` read as one.
-pub fn ptrace_stop(
+fn ptrace_stop(
     code: u32,
     info: Option<crate::signal::SigInfo>,
 ) -> (Option<Signal>, Option<crate::signal::SigInfo>) {
@@ -949,7 +948,7 @@ pub fn ptrace_stop_why(
         let Some(sg) = signal::lock_sighand_in(&me, &table) else {
             return (None, info);
         };
-        let sig_struct = me.cpu_group().cloned();
+        let sig_struct = me.signal().cloned();
         let mut g = sig_struct.as_ref().map(|s| s.jobctl(&sg));
         let mut s = signal::sig_of(&me, &sg);
         // Untraced, or killed: no stop (Linux: !current->ptrace ||
@@ -1234,14 +1233,20 @@ pub fn ptrace_signal(info: &mut crate::signal::SigInfo, sig: Signal) -> Option<S
 /// `ptracer_cred` to drop after TASKLIST is released.
 #[must_use]
 pub(crate) fn ptrace_unlink(
-    t: &mut tasklist::TaskViewMut<'_>,
+    table: &mut tasklist::GlobalTaskTable,
+    t: &Task,
 ) -> Option<alloc::sync::Arc<crate::task::Cred>> {
-    t.set_ptrace(0);
-    t.set_tracer(None);
-    t.ptrace_options = 0;
-    t.task.clear_tif(crate::task::tif::SYSCALL_TRACE);
-    signal::stop::unlink(t.task);
-    t.ptracer_cred.take()
+    let cred = if let Some(mut v) = table.view_mut(t) {
+        v.set_ptrace(0);
+        v.ptrace_options = 0;
+        v.ptracer_cred.take()
+    } else {
+        None
+    };
+    table.set_tracer(t, None);
+    t.clear_tif(crate::task::tif::SYSCALL_TRACE);
+    signal::stop::unlink(t);
+    cred
 }
 
 /// The exiting task's tracees are detached (Linux exit_ptrace), one per
@@ -1249,12 +1254,8 @@ pub(crate) fn ptrace_unlink(
 /// ones are killed; then the zombies ([`crate::task::exit::detach_zombies`])
 pub fn exit_ptrace() {
     let me = current::current();
-    // Most tasks trace nothing: look under the read lock first
-    let traces = TASKLIST
-        .read()
-        .iter()
-        .any(|t| t.task.ptrace() != 0 && t.traced_by(&me));
-    if !traces {
+    // Most tasks trace nothing: O(1) check on our own `ptraced` list
+    if !TASKLIST.read().has_ptraced(&me) {
         return;
     }
     while detach_live(&me) {}
@@ -1271,7 +1272,7 @@ fn detach_live(me: &crate::task::Task) -> bool {
     // SIGKILL flushes nothing; declared first, dropped after TASKLIST
     let mut gone = signal::SigPending::new();
     let mut table = TASKLIST.write();
-    let Some(v) = table.find(|t| t.task.ptrace() != 0 && t.traced_by(me) && !t.is_zombie()) else {
+    let Some(v) = table.ptraced(me).find(|t| !t.is_zombie()) else {
         return false;
     };
     let exitkill = v.ptrace_options & PTRACE_O_EXITKILL != 0;
@@ -1281,11 +1282,7 @@ fn detach_live(me: &crate::task::Task) -> bool {
         let kernel = signal::SendInfo::Kernel;
         let _ = signal::send_sig_info_in(&t, SIGKILL, kernel, signal::PidType::Pid, &mut gone);
     }
-    let old_cred = if let Some(mut v) = table.view_mut(&t) {
-        ptrace_unlink(&mut v)
-    } else {
-        None
-    };
+    let old_cred = ptrace_unlink(&mut table, &t);
     drop(table);
     drop(old_cred);
     true
@@ -1368,7 +1365,7 @@ pub fn may_access_task(t: &Task, fscreds: bool) -> bool {
 /// the same signal_struct, which a task keeps until it is freed)
 pub(crate) fn same_thread_group(t: &Task) -> bool {
     let me = current::current();
-    match (t.cpu_group(), me.cpu_group()) {
+    match (t.signal(), me.signal()) {
         (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
         _ => me.is(t),
     }

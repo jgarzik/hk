@@ -17,11 +17,13 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::csum::{csum, finish};
+use crate::net::core::device::{NetDevice, flags as dev_flags};
 use crate::net::core::neigh::{
     self, HASH_RND, Key, Lladdr, NeighOps, NeighTable, Neighbour, nud, upd,
 };
-use crate::net::csum::{csum, finish};
-use crate::net::device::{NetDevice, flags as dev_flags};
+use crate::net::core::rtnl::RtnlGuard;
+use crate::net::core::skb::{Ip6Meta, SkBuff};
 use crate::net::ethernet::{ETH_ALEN, EtherType, eth_header};
 use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, IP6_RT_PRIO_ADDRCONF, rtf};
@@ -33,8 +35,6 @@ use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, mc_map, pseudo_header_checksum,
 };
 use crate::net::mib::*;
-use crate::net::rtnl::RtnlGuard;
-use crate::net::skb::{Ip6Meta, SkBuff};
 use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
@@ -63,7 +63,7 @@ const PIO_FLAG_ONLINK: u8 = 0x80;
 const PIO_FLAG_AUTOCONF: u8 = 0x40;
 
 /// ND neighbour table operations (Linux `nd_tbl`).
-pub static ND_OPS: NeighOps = NeighOps {
+static ND_OPS: NeighOps = NeighOps {
     family: 10,
     key_len: 16,
     key: |dev, key| if dev.is_loopback() { [0; 16] } else { *key },
@@ -220,7 +220,7 @@ fn send_nd_frame(
 }
 
 /// Send Neighbor Solicitation (RFC 4861 section 4.3).
-pub fn ndisc_send_ns(
+fn ndisc_send_ns(
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     target: Ipv6Addr,
@@ -300,7 +300,6 @@ fn ndisc_send_na(
         daddr,
         hop_limit: 255,
         tclass: 0,
-        orig_nexthdr: NEXTHDR_ICMP,
     });
     skb.dev = Some(Arc::clone(dev));
     net.mib.icmp6_out_count(icmp6_ty::NEIGHBOR_ADVERTISEMENT);
@@ -311,7 +310,7 @@ fn ndisc_send_na(
 }
 
 /// Send Router Solicitation to `ff02::2` (RFC 4861 section 4.1).
-pub fn ndisc_send_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn ndisc_send_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
     let saddr = ipv6_dev_get_saddr(net, Some(dev), Ipv6Addr::ALL_ROUTERS_LINK_LOCAL)
         .unwrap_or(Ipv6Addr::UNSPECIFIED);
     let mut msg = [0u8; 16];
@@ -783,7 +782,7 @@ fn ra_work(dev: &Weak<NetDevice>) {
         let Some(ra) = dev.in6_dev().ra_queue.lock().pop() else {
             return;
         };
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         if let Some(net) = dev.net() {
             apply_ra(&rtnl, &net, &dev, &ra);
         }
@@ -1007,7 +1006,7 @@ fn dad_timeout(dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr>, run: u32) {
     let Some(net) = dev.net() else {
         return;
     };
-    let rtnl = crate::net::rtnl::lock();
+    let rtnl = crate::net::core::rtnl::lock();
     let idev = dev.in6_dev();
     let ready = dev.is_up() && idev.if_flags() & if_flags::READY != 0;
     let listed = idev
@@ -1059,6 +1058,68 @@ pub fn start_dad(net: &NetNamespace, dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr
         SYSTEM_WQ.queue_delayed_work(w, crate::task::sched::ms_to_ticks(retrans_ms));
     } else if ifa.dad_end(run) {
         dad_completed(net, dev, ifa);
+    }
+}
+
+/// Netdev lifecycle subscriber for the IPv6 Neighbour Discovery table
+/// (Linux `ndisc_netdev_event`).
+pub fn ndisc_netdev_event(
+    _rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    use crate::net::core::device::flags;
+    match event {
+        NetdevEvent::ChangeAddr => {
+            if let Some(tbl6) = nd_tbl_get() {
+                tbl6.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeFlags {
+            old_flags,
+            new_flags,
+        } => {
+            if dev.is_up()
+                && (old_flags ^ new_flags) & flags::IFF_NOARP != 0
+                && let Some(tbl6) = nd_tbl_get()
+            {
+                tbl6.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeCarrier => {
+            if !dev.carrier_ok()
+                && net
+                    .devconf6_all
+                    .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
+                    != 0
+                && dev
+                    .in6_dev()
+                    .cnf
+                    .get(crate::net::inet6::devconf::ci::NDISC_EVICT_NOCARRIER)
+                    != 0
+                && let Some(tbl6) = nd_tbl_get()
+            {
+                tbl6.carrier_down(dev);
+            }
+        }
+        // Down and Unregister flush ND entries inside `inet6dev_down` /
+        // `inet6dev_destroy` (invoked by `inet6dev_event` and `disable_ipv6`).
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
+/// Remove device-less proxy NDP entries belonging to `net` on netns exit.
+pub fn ndisc_netns_exit(_rtnl: &crate::net::core::rtnl::RtnlGuard, net: &Arc<NetNamespace>) {
+    if let Some(tbl6) = nd_tbl_get() {
+        tbl6.phash.net_exit(net.id);
     }
 }
 

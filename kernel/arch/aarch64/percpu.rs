@@ -102,8 +102,8 @@ pub static CPU_COUNT: AtomicU32 = AtomicU32::new(0);
 /// Set the `TPIDR_EL1` register to point to per-CPU data
 ///
 /// # Safety
-/// `addr` is 0 or this CPU's element of `PERCPU_ARRAY`:
-/// `try_current_cpu` turns it into `&ArchPerCpu`.
+/// `addr` is this CPU's element of `PERCPU_ARRAY`:
+/// `current_cpu` turns it into `&ArchPerCpu`.
 #[inline]
 unsafe fn set_tpidr_el1(addr: u64) {
     // SAFETY: a system register write; no memory access (the caller
@@ -119,7 +119,7 @@ unsafe fn set_tpidr_el1(addr: u64) {
 
 /// Read the `TPIDR_EL1` register
 #[inline]
-pub fn read_tpidr_el1() -> u64 {
+fn read_tpidr_el1() -> u64 {
     let val: u64;
     // SAFETY: reading `tpidr_el1` is a pure per-CPU register read at EL1.
     unsafe {
@@ -170,42 +170,46 @@ pub fn get_percpu(cpu_id: u32) -> &'static ArchPerCpu {
     &PERCPU_ARRAY[cpu_id as usize]
 }
 
-/// Try to get current CPU data (returns `None` if `TPIDR_EL1` not set up)
+/// Current CPU's per-CPU data from `TPIDR_EL1` (safe because
+/// `init_bsp_early()` installs CPU 0's `TPIDR_EL1` at the start of
+/// `_start_rust` before any lock, printk, or interrupt, and every AP runs
+/// `init_ap()` first). Under host tests (`cfg(test)`), returns CPU 0's
+/// static slot because `TPIDR_EL1` traps at EL0.
 #[inline]
-pub fn try_current_cpu() -> Option<&'static ArchPerCpu> {
-    // Host unit tests run in user mode, where TPIDR_EL1 cannot be read
-    if cfg!(test) {
-        return None;
+pub fn current_cpu() -> &'static ArchPerCpu {
+    #[cfg(test)]
+    {
+        &PERCPU_ARRAY[0]
     }
-    let tpidr = read_tpidr_el1();
-    if tpidr == 0 {
-        return None;
-    }
-    // The register holds the pointer `set_tpidr_el1` put there
-    // (doc/UNSAFE.md rule 7: where a register's value becomes one)
-    // SAFETY: TPIDR_EL1 is 0 or this CPU's element of the static
-    // PERCPU_ARRAY (`set_tpidr_el1`), only ever shared
-    unsafe {
-        Some(&*core::ptr::with_exposed_provenance::<ArchPerCpu>(
-            tpidr as usize,
-        ))
+    #[cfg(not(test))]
+    {
+        let tpidr = read_tpidr_el1();
+        // The register holds the pointer `set_tpidr_el1` put there
+        // (doc/UNSAFE.md rule 7: where a register's value becomes one)
+        // SAFETY: `init_bsp_early()` (in `_start_rust`) and `init_ap()`
+        // (in `ap_rust_entry`) set `TPIDR_EL1` to this CPU's element of the
+        // static `PERCPU_ARRAY`, only ever shared (`&`).
+        unsafe { &*core::ptr::with_exposed_provenance::<ArchPerCpu>(tpidr as usize) }
     }
 }
 
-/// Initialize per-CPU data for the BSP (CPU 0)
-///
-/// This must be called early in boot, before any per-CPU access.
-pub fn init_bsp(mpidr: u64) {
+/// Initialize per-CPU data for the BSP (CPU 0) at the very start of
+/// `_start_rust`, before any lock, printk, or interrupt.
+pub fn init_bsp_early() {
+    let mpidr = super::cpu::hw_id();
     let percpu = get_percpu(0);
     percpu.init(0, mpidr);
 
     // SAFETY: CPU 0's element, and this is CPU 0
     unsafe { set_tpidr_el1(percpu.as_ptr() as u64) };
-    crate::task::current::PERCPU_UP.store(true, Ordering::Release);
 
     // Mark BSP as online
     percpu.set_online();
     CPU_COUNT.store(1, Ordering::SeqCst);
+}
+
+/// Register CPU 0 with NUMA topology during `smp::init`.
+pub fn init_bsp_late(mpidr: u64) {
     crate::mm::alloc::numa::cpu_up(0, mpidr);
 }
 
@@ -250,8 +254,9 @@ pub fn this_cpu_add(c: &AtomicU32, v: u32) {
 /// Disable preemption on the current CPU
 #[inline]
 pub fn preempt_disable() {
-    if let Some(percpu) = try_current_cpu() {
-        this_cpu_add(&percpu.common.preempt_count, 1);
+    #[cfg(not(test))]
+    {
+        this_cpu_add(&current_cpu().common.preempt_count, 1);
         // Linux preempt_disable's barrier(): the section stays after it
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
@@ -260,7 +265,9 @@ pub fn preempt_disable() {
 /// Enable preemption on the current CPU
 #[inline]
 pub fn preempt_enable() {
-    if let Some(percpu) = try_current_cpu() {
+    #[cfg(not(test))]
+    {
+        let percpu = current_cpu();
         debug_assert!(
             percpu.common.preempt_count() > 0,
             "preempt_enable called with preempt_count == 0"
@@ -271,17 +278,23 @@ pub fn preempt_enable() {
     }
 }
 
-/// Entering an interrupt that came from user mode or not (Linux `set_irq_regs`)
+/// Enter interrupt context on this CPU (`interrupt_depth` + 1)
 #[inline]
-pub fn irq_regs_enter(user: bool) -> bool {
-    try_current_cpu().is_some_and(|p| p.common.irq_regs_enter(user))
+pub fn irq_depth_enter() {
+    #[cfg(not(test))]
+    {
+        this_cpu_add(&current_cpu().common.interrupt_depth, 1);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
 }
 
-/// Leaving the interrupt: restore the interrupted context's value
+/// Leave interrupt context on this CPU (`interrupt_depth` - 1)
 #[inline]
-pub fn irq_regs_exit(old: bool) {
-    if let Some(p) = try_current_cpu() {
-        p.common.irq_regs_exit(old);
+pub fn irq_depth_exit() {
+    #[cfg(not(test))]
+    {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        this_cpu_add(&current_cpu().common.interrupt_depth, u32::MAX);
     }
 }
 
@@ -289,8 +302,8 @@ pub fn irq_regs_exit(old: bool) {
 
 impl PerCpuOps for Aarch64Arch {
     #[inline]
-    fn try_current_common() -> Option<&'static PerCpuCommon> {
-        try_current_cpu().map(|p| &p.common)
+    fn current_common() -> &'static PerCpuCommon {
+        &current_cpu().common
     }
 
     #[inline]
@@ -308,6 +321,16 @@ impl PerCpuOps for Aarch64Arch {
         preempt_enable();
     }
 
+    #[inline]
+    fn irq_depth_enter() {
+        irq_depth_enter();
+    }
+
+    #[inline]
+    fn irq_depth_exit() {
+        irq_depth_exit();
+    }
+
     #[inline(always)]
     unsafe fn local_add_u64(p: *mut u64, v: u64) {
         // SAFETY: caller upholds `PerCpuOps::local_add_u64` invariants.
@@ -318,16 +341,6 @@ impl PerCpuOps for Aarch64Arch {
     unsafe fn local_xadd_u64(p: *mut u64, v: u64) -> u64 {
         // SAFETY: caller upholds `PerCpuOps::local_xadd_u64` invariants.
         unsafe { local_xadd_u64(p, v) }
-    }
-
-    #[inline]
-    fn read_user_tls() -> u64 {
-        read_tpidr_el0()
-    }
-
-    #[inline]
-    fn user_tls_ok(addr: u64) -> bool {
-        tpidr_ok(addr)
     }
 }
 

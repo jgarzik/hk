@@ -22,27 +22,34 @@
 //! area stay those of the stacks in use (they are never freed).
 //!
 //! A stack is a [`VmStack`], its slot's ownership token: dropping it
-//! frees the stack, so only its holder can (a task holds its own in a
-//! [`StackSlot`] until its exit hands it to the next task to free).
+//! parks up to [`NR_CACHED_STACKS`] mapped stacks in the calling CPU's
+//! lock-free [`CACHED_STACKS`] cache (Linux `cached_stacks` in
+//! `kernel/fork.c`) so the common fork/exit cycle avoids global `VMAP`
+//! contention, frame allocation, page-table updates, and TLB shootdowns
+//! (the cached slot keeps its exact VA->PA mapping). Only when the
+//! per-CPU cache is empty (`alloc`) or full (`drop`) does it fall back
+//! to `VMAP`. A task holds its own stack in a [`StackSlot`] until its
+//! exit hands it to the next task to free.
 //!
-//! Locking: `SLOTS` is a spin leaf, thread context only (a stack may be
-//! freed with interrupts off; no interrupt handler takes it); frames are
-//! allocated, mapped and freed outside it.
+//! Locking: `CACHED_STACKS` is lock-free per-CPU (`AtomicU64` slots with
+//! `swap`/`compare_exchange`, safe against preemption/reentrancy; skipped
+//! only before per-CPU init). `VMAP` (`vmalloc::LazyVmap`) pairs a spin-leaf
+//! bitmap lock (thread context only: a stack may be freed with interrupts
+//! off, never from an interrupt handler) with a sleeping purge mutex; frames
+//! are allocated, mapped and freed outside both.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use super::vmalloc::VmArea;
+use super::vmalloc::{LazyVmap, VmArea};
 use crate::arch::paging::VMSTACK_START;
 use crate::mm::PAGE_SIZE;
-use crate::sync::Spinlock;
-use crate::util::bitmap;
 
 /// Kernel stack size (Linux THREAD_SIZE on x86-64 and arm64)
 pub const THREAD_SIZE: usize = 16 * 1024;
 
 /// Slot size: the stack, then the unmapped gap the next stack's
 /// overflow lands in (arm64's entry check needs 64KB alignment)
-pub const SLOT_SIZE: u64 = 64 * 1024;
+const SLOT_SIZE: u64 = 64 * 1024;
 
 /// Slots in the area (512MB: at most this many kernel stacks)
 const NR_SLOTS: usize = 8192;
@@ -51,112 +58,65 @@ const NR_SLOTS: usize = 8192;
 /// lazy_max_pages)
 const DIRTY_MAX: usize = 64;
 
+/// Mapped stacks cached per CPU (Linux `NR_CACHED_STACKS` in `kernel/fork.c`).
+const NR_CACHED_STACKS: usize = 2;
+
 const WORDS: usize = NR_SLOTS / 64;
 
 /// Pages of one stack
 const STACK_PAGES: usize = THREAD_SIZE / PAGE_SIZE as usize;
 
 /// End of the stack area
+#[cfg(test)]
 const VMSTACK_END: u64 = VMSTACK_START + NR_SLOTS as u64 * SLOT_SIZE;
 
-/// Slot bookkeeping: `used` slots hold a stack; `dirty` ones were freed
-/// since the last flush and may still be cached in some TLB;
-/// `flushing` the dirty ones a flush in progress covers (written by
-/// `FLUSH`'s holder only; kept here, not copied onto its stack)
-struct Slots {
-    used: [u64; WORDS],
-    dirty: [u64; WORDS],
-    flushing: [u64; WORDS],
-    nr_dirty: usize,
-}
+/// Lock-free per-CPU cache of already-mapped [`VmStack`] base addresses
+/// (0 = empty slot). Keeping the exact VA->PA mapping avoids TLB flushes
+/// and global `VMAP` locking on the common fork/exit path.
+struct StackCache([AtomicU64; NR_CACHED_STACKS]);
 
-static SLOTS: Spinlock<Slots> = Spinlock::new(Slots::new());
-
-/// One flusher at a time (sleeping, thread context): a second one must
-/// not clean, from an older snapshot, a slot freed again after the first
-/// flush (it would be reused with stale TLB entries)
-static FLUSH: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
-
-impl Slots {
+impl StackCache {
     const fn new() -> Self {
-        let mut used = [0; WORDS];
-        used[0] = 1; // slot 0: never used
-        Self {
-            used,
-            dirty: [0; WORDS],
-            flushing: [0; WORDS],
-            nr_dirty: 0,
+        Self([const { AtomicU64::new(0) }; NR_CACHED_STACKS])
+    }
+
+    fn pop(&self) -> Option<u64> {
+        for slot in &self.0 {
+            if slot.load(Ordering::Relaxed) != 0 {
+                let base = slot.swap(0, Ordering::AcqRel);
+                if base != 0 {
+                    return Some(base);
+                }
+            }
         }
-    }
-
-    /// Take the lowest clean free slot
-    fn take(&mut self) -> Option<usize> {
-        let w = (0..WORDS).find(|&w| self.used[w] | self.dirty[w] != u64::MAX)?;
-        let bit = (!(self.used[w] | self.dirty[w])).trailing_zeros() as usize;
-        self.used[w] |= 1 << bit;
-        Some(w * 64 + bit)
-    }
-
-    /// Free `slot`: dirty until the next flush
-    fn put(&mut self, slot: usize) {
-        bitmap::clear_bit(&mut self.used, slot);
-        bitmap::set_bit(&mut self.dirty, slot);
-        self.nr_dirty += 1;
-    }
-
-    /// A flush starts: it covers what is dirty now (what is freed
-    /// during it stays dirty until the next one)
-    fn start_flush(&mut self) {
-        self.flushing.copy_from_slice(&self.dirty);
-    }
-
-    /// The slots the flush covered are clean again
-    fn clean(&mut self) {
-        for (w, f) in self.dirty.iter_mut().zip(&self.flushing) {
-            self.nr_dirty -= (*w & f).count_ones() as usize;
-            *w &= !f;
-        }
-    }
-}
-
-fn slot_base(i: usize) -> u64 {
-    VMSTACK_START + i as u64 * SLOT_SIZE
-}
-
-/// A clean slot, flushing the area first if `DIRTY_MAX` slots wait for
-/// it or only dirty ones are left
-fn take_slot() -> Option<usize> {
-    if let Some(i) = try_clean_slot() {
-        return Some(i);
-    }
-    let _flusher = FLUSH.lock();
-    {
-        let mut s = SLOTS.lock();
-        if s.nr_dirty < DIRTY_MAX
-            && let Some(i) = s.take()
-        {
-            return Some(i);
-        }
-        if s.nr_dirty == 0 {
-            return s.take();
-        }
-        s.start_flush();
-    }
-    crate::mm::pgtable::tlb::flush_tlb_kernel_range(VMSTACK_START, VMSTACK_END);
-    let mut s = SLOTS.lock();
-    s.clean();
-    s.take()
-}
-
-/// A clean slot while fewer than `DIRTY_MAX` wait for a flush
-fn try_clean_slot() -> Option<usize> {
-    let mut s = SLOTS.lock();
-    if s.nr_dirty < DIRTY_MAX {
-        s.take()
-    } else {
         None
     }
+
+    fn push(&self, base: u64) -> bool {
+        debug_assert_ne!(base, 0);
+        for slot in &self.0 {
+            if slot.load(Ordering::Relaxed) == 0
+                && slot
+                    .compare_exchange(0, base, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
+
+crate::percpu! {
+    /// Per-CPU mapped stack cache (Linux `DEFINE_PER_CPU(cached_stacks)`).
+    static CACHED_STACKS: StackCache = StackCache::new();
+}
+
+/// Kernel-stack slot allocator with lazy cross-CPU TLB purge: slot 0 is
+/// permanently reserved (guard below slot 1) and slots are allocated
+/// lowest-first so page tables stay packed.
+static VMAP: LazyVmap<WORDS> =
+    LazyVmap::new("vmstack", VMSTACK_START, SLOT_SIZE, DIRTY_MAX, true, true);
 
 /// A kernel stack from [`alloc`], owned: dropping it unmaps and frees
 /// its pages (code that runs on it, through its address, is `unsafe`
@@ -205,12 +165,17 @@ impl VmStack {
 }
 
 impl Drop for VmStack {
-    /// Free it; this CPU's stale TLB entries go now, the other CPUs'
-    /// before the slot is reused
+    /// Park in this CPU's lock-free stack cache if a slot is free (keeping
+    /// its VA->PA mapping intact, no TLB flush needed); otherwise unmap and
+    /// free its pages and mark its `VMAP` slot dirty for lazy cross-CPU purge.
     fn drop(&mut self) {
         let base = self.base();
-        unmap(&mut self.0, STACK_PAGES);
-        release(((base - VMSTACK_START) / SLOT_SIZE) as usize);
+        if !cfg!(test) && CACHED_STACKS.this().push(base) {
+            return;
+        }
+        debug_assert!(!crate::sync::in_interrupt());
+        self.0.unmap_and_free(STACK_PAGES);
+        VMAP.put_va(base, 1);
     }
 }
 
@@ -258,11 +223,36 @@ impl Drop for StackSlot {
     }
 }
 
-/// Allocate a zeroed kernel stack. Thread context (may flush every
-/// CPU's TLB).
+/// Allocate a zeroed kernel stack: first try this CPU's lock-free
+/// [`CACHED_STACKS`] cache, falling back to `VMAP` + frame allocation.
+/// Thread context (slow path may flush every CPU's TLB).
 pub fn alloc() -> Option<VmStack> {
-    let slot = take_slot()?;
-    let base = slot_base(slot);
+    let stack = if !cfg!(test)
+        && let Some(base) = CACHED_STACKS.this().pop()
+    {
+        // SAFETY: `base` was parked in `CACHED_STACKS` by `VmStack::drop`
+        // with its `STACK_PAGES` frames still mapped and exclusively owned,
+        // and claimed once by `StackCache::pop`'s atomic swap.
+        unsafe { VmStack::from_base(base) }
+    } else {
+        alloc_fresh()?
+    };
+    // SAFETY: `stack`'s `THREAD_SIZE` bytes are mapped RW and exclusively owned.
+    unsafe {
+        core::ptr::write_bytes(
+            crate::util::addr::vmalloc::<u8>(stack.base()),
+            0,
+            THREAD_SIZE,
+        )
+    };
+    Some(stack)
+}
+
+/// Slow path of [`alloc`]: reserve a fresh `VMAP` slot and map `STACK_PAGES`
+/// newly allocated frames.
+fn alloc_fresh() -> Option<VmStack> {
+    let slot = VMAP.take(1)?;
+    let base = VMAP.va(slot);
     // SAFETY: the stack pages of the slot just taken, ours alone until
     // released
     let mut area = unsafe { VmArea::new(base, STACK_PAGES) };
@@ -276,36 +266,19 @@ pub fn alloc() -> Option<VmStack> {
             ok
         });
         if !mapped {
-            unmap(&mut area, i);
-            release(slot);
+            area.unmap_and_free(i);
+            VMAP.put(slot, 1);
             return None;
         }
     }
-    // SAFETY: the pages just mapped
-    unsafe { core::ptr::write_bytes(crate::util::addr::vmalloc::<u8>(base), 0, THREAD_SIZE) };
     // INVARIANT: the slot's stack pages, all mapped, ours alone
     Some(VmStack(area))
-}
-
-/// Unmap and free the first `pages` pages of the stack `area`; this
-/// CPU's stale entries go now, the other CPUs' before the slot is reused
-fn unmap(area: &mut VmArea, pages: usize) {
-    for i in 0..pages {
-        if let Some(pa) = area.unmap(i) {
-            crate::FRAME_ALLOCATOR.free(pa);
-        }
-    }
-}
-
-/// The slot is free, but dirty until the next flush
-fn release(slot: usize) {
-    SLOTS.lock().put(slot);
 }
 
 /// `addr` lies in the kernel stack area (not in the linear map: no
 /// virt_to_phys, no DMA)
 pub fn contains(addr: u64) -> bool {
-    (VMSTACK_START..VMSTACK_END).contains(&addr)
+    VMAP.contains(addr)
 }
 
 /// `addr` lies in a guard gap: a stack overflowed into it
@@ -339,28 +312,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn slots_lowest_clean_first() {
-        let mut s = Slots::new();
-        assert_eq!(s.take(), Some(1));
-        assert_eq!(s.take(), Some(2));
-        // Slot 1 freed: dirty, so not handed out again before a flush
-        s.put(1);
-        assert_eq!(s.take(), Some(3));
-        assert_eq!(s.nr_dirty, 1);
-        s.start_flush();
-        s.clean();
-        assert_eq!(s.nr_dirty, 0);
-        assert_eq!(s.take(), Some(1));
-        // Every word full: the next word
-        for i in 4..64 {
-            assert_eq!(s.take(), Some(i));
-        }
-        assert_eq!(s.take(), Some(64));
-    }
-
-    #[test]
     fn guard_gaps() {
-        let b = slot_base(5);
+        let b = VMAP.va(5);
         assert!(!in_guard(b));
         assert!(!in_guard(b + THREAD_SIZE as u64 - 1));
         assert!(in_guard(b + THREAD_SIZE as u64));
@@ -368,9 +321,33 @@ mod tests {
         assert!(!contains(VMSTACK_END));
         // An overflow below slot 5's stack is slot 5's
         assert_eq!(overflowed(b - 8), Some(b));
-        assert_eq!(overflowed(b + THREAD_SIZE as u64), Some(slot_base(6)));
+        assert_eq!(overflowed(b + THREAD_SIZE as u64), Some(VMAP.va(6)));
         assert_eq!(overflowed(b), None);
         assert_eq!(bounds(b + 100), Some(b..b + THREAD_SIZE as u64));
         assert_eq!(bounds(b - 8), None);
+    }
+
+    #[test]
+    fn stack_cache_push_pop_and_full() {
+        let cache = StackCache::new();
+        assert_eq!(cache.pop(), None);
+
+        let s1 = VMAP.va(1);
+        let s2 = VMAP.va(2);
+        let s3 = VMAP.va(3);
+        assert!(cache.push(s1));
+        assert!(cache.push(s2));
+        // Cache full (NR_CACHED_STACKS = 2): caller falls back to unmap+VMAP.put
+        assert!(!cache.push(s3));
+
+        let mut got = [cache.pop().unwrap(), cache.pop().unwrap()];
+        got.sort_unstable();
+        assert_eq!(got, [s1, s2]);
+        assert_eq!(cache.pop(), None);
+
+        // Slots are reusable after pop
+        assert!(cache.push(s3));
+        assert_eq!(cache.pop(), Some(s3));
+        assert_eq!(cache.pop(), None);
     }
 }

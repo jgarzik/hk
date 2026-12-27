@@ -101,7 +101,7 @@ pub fn sys_add_key(
     let key = alloc_key(|serial| {
         let key = Key::new(
             serial,
-            key_type.clone(),
+            key_type,
             description,
             fsuid,
             fsgid,

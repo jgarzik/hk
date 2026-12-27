@@ -83,15 +83,11 @@ impl Pidfd {
     }
 }
 
-pub struct PidfdFileOps;
+struct PidfdFileOps;
 
 static PIDFD_FOPS: PidfdFileOps = PidfdFileOps;
 
 impl FileOps for PidfdFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }
@@ -127,7 +123,7 @@ impl FileOps for PidfdFileOps {
 /// pidfd_open's pidfd for task `pid` (Linux pidfd_prepare): ESRCH
 /// once its task is released, ENOENT for a thread that does not lead
 /// its group unless PIDFD_THREAD asks for a thread's
-pub fn open_pidfd(pid: Pid, file_flags: u32) -> Result<FileRef, KernelError> {
+fn open_pidfd(pid: Pid, file_flags: u32) -> Result<FileRef, KernelError> {
     // The caller's number (Linux pidfd_open: find_get_pid)
     let nr = u32::try_from(pid).map_err(|_| KernelError::NoProcess)?;
     let p = crate::task::pid::find_vpid(nr).ok_or(KernelError::NoProcess)?;
@@ -151,7 +147,7 @@ pub fn open_pidfd(pid: Pid, file_flags: u32) -> Result<FileRef, KernelError> {
 pub fn pidfd_prepare(
     pid: Arc<crate::task::pid::Pid>,
 ) -> Result<(crate::task::fdtable::UnusedFd, FileRef), KernelError> {
-    let fd = crate::fs::io::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     Ok((fd, pidfd_file(pid, 0)?))
 }
 
@@ -224,7 +220,7 @@ pub fn show_fdinfo(
 /// A pidfd's task (Linux pidfd_get_task: get_pid_task, under RCU):
 /// from its struct pid, never by number, so a reused number never
 /// reaches another process; EBADF for another file, ESRCH once gone
-pub fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelError> {
+fn pidfd_task(file: &File) -> Result<crate::task::tasklist::TaskRef, KernelError> {
     let pidfd = get_pidfd(file).ok_or(KernelError::BadFd)?;
     crate::task::tasklist::get_pid_task(&pidfd.pid).ok_or(KernelError::NoProcess)
 }
@@ -244,7 +240,7 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> crate::util::error::KernelResult<
         return Err(KernelError::InvalidArgument);
     }
     let pidfd_file = open_pidfd(pid as Pid, flags)?;
-    crate::fs::io::fd_install(pidfd_file, super::FD_CLOEXEC)
+    crate::task::fdtable::fd_install(pidfd_file, super::FD_CLOEXEC)
 }
 
 /// sys_pidfd_send_signal - send signal `sig` to the process a pidfd
@@ -273,18 +269,18 @@ pub fn sys_pidfd_send_signal(
             let nr =
                 u32::try_from(super::current::current_tid()).map_err(|_| KernelError::NoProcess)?;
             let p =
-                super::pid::find_pid(&crate::ns::INIT_PID_NS, nr).ok_or(KernelError::NoProcess)?;
+                super::pid::find_pid(crate::ns::init_pid_ns(), nr).ok_or(KernelError::NoProcess)?;
             (p, true)
         }
         PIDFD_SELF_THREAD_GROUP => {
             let nr =
                 u32::try_from(super::current::current_pid()).map_err(|_| KernelError::NoProcess)?;
             let p =
-                super::pid::find_pid(&crate::ns::INIT_PID_NS, nr).ok_or(KernelError::NoProcess)?;
+                super::pid::find_pid(crate::ns::init_pid_ns(), nr).ok_or(KernelError::NoProcess)?;
             (p, false)
         }
         _ => {
-            let file = crate::fs::io::fget(pidfd)?;
+            let file = crate::task::fdtable::fget(pidfd)?;
             let (p, thread) = if let Some(pfd) = get_pidfd(&file) {
                 (pfd.pid_ref().clone(), pfd.thread())
             } else if let Some(p) = crate::fs::filesystems::proc::tgid_pidfd_to_pid(&file) {
@@ -398,11 +394,11 @@ pub fn sys_pidfd_getfd(
     if flags != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let pidfd_file = crate::fs::io::fget(pidfd)?;
+    let pidfd_file = crate::task::fdtable::fget(pidfd)?;
     let target_file = pidfd_fget(&pidfd_file, targetfd)?;
     // A new fd in the caller's table with FD_CLOEXEC, exec_update
     // dropped (Linux pidfd_getfd: receive_fd after __pidfd_fget)
-    crate::fs::io::fd_install(target_file, super::FD_CLOEXEC)
+    crate::task::fdtable::fd_install(target_file, super::FD_CLOEXEC)
 }
 
 /// File `targetfd` of the process `pidfd_file` refers to (Linux

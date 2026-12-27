@@ -24,10 +24,10 @@ use super::cache::cache_clean_range;
 use super::dtb::ItsDtInfo;
 use super::gic;
 use super::paging::phys_to_virt;
-use crate::hw::mmio::IoMem;
 use crate::irq::MsiMsg;
 use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::mm::pgtable::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 use crate::util::bitmap;
 use crate::util::cpumask::NR_CPUS;
@@ -58,7 +58,7 @@ const GITS_BASER: usize = 0x0100;
 const GITS_BASER_COUNT: usize = 8;
 
 /// GICv3 ITS translation-frame doorbell register offset from ITS base.
-pub const GITS_TRANSLATER: u64 = 0x1_0040;
+const GITS_TRANSLATER: u64 = 0x1_0040;
 
 /// GITS_CTLR bits.
 const GITS_CTLR_ENABLED: u32 = 1 << 0;
@@ -114,12 +114,12 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Encoded 32-byte ITS command packet (4 little-endian 64-bit words).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ItsCmd(pub [u64; 4]);
+struct ItsCmd([u64; 4]);
 
 impl ItsCmd {
     /// `MAPC`: map collection `icid` to redistributor target `rd_base_field`
     /// (bits `[51:16]` already positioned in place).
-    pub const fn mapc(icid: u16, rd_base_field: u64) -> Self {
+    const fn mapc(icid: u16, rd_base_field: u64) -> Self {
         Self([
             CMD_MAPC,
             0,
@@ -130,7 +130,7 @@ impl ItsCmd {
 
     /// `MAPD`: map `dev_id` to an Interrupt Translation Table at `itt_phys`
     /// (256-byte aligned) with `size_bits = event_id_bits - 1`.
-    pub const fn mapd(dev_id: u32, size_bits: u8, itt_phys: u64) -> Self {
+    const fn mapd(dev_id: u32, size_bits: u8, itt_phys: u64) -> Self {
         Self([
             CMD_MAPD | ((dev_id as u64) << 32),
             (size_bits as u64) & 0x1f,
@@ -141,7 +141,7 @@ impl ItsCmd {
 
     /// `MAPTI`: map `(dev_id, event_id)` to physical LPI `lpi_intid` and
     /// collection `icid`.
-    pub const fn mapti(dev_id: u32, event_id: u32, lpi_intid: u32, icid: u16) -> Self {
+    const fn mapti(dev_id: u32, event_id: u32, lpi_intid: u32, icid: u16) -> Self {
         Self([
             CMD_MAPTI | ((dev_id as u64) << 32),
             (event_id as u64) | ((lpi_intid as u64) << 32),
@@ -151,22 +151,22 @@ impl ItsCmd {
     }
 
     /// `DISCARD`: unmap `(dev_id, event_id)`.
-    pub const fn discard(dev_id: u32, event_id: u32) -> Self {
+    const fn discard(dev_id: u32, event_id: u32) -> Self {
         Self([CMD_DISCARD | ((dev_id as u64) << 32), event_id as u64, 0, 0])
     }
 
     /// `INV`: invalidate cached LPI configuration for `(dev_id, event_id)`.
-    pub const fn inv(dev_id: u32, event_id: u32) -> Self {
+    const fn inv(dev_id: u32, event_id: u32) -> Self {
         Self([CMD_INV | ((dev_id as u64) << 32), event_id as u64, 0, 0])
     }
 
     /// `INVALL`: invalidate all cached LPI configurations for collection `icid`.
-    pub const fn invall(icid: u16) -> Self {
+    const fn invall(icid: u16) -> Self {
         Self([CMD_INVALL, 0, icid as u64, 0])
     }
 
     /// `SYNC`: synchronize all prior commands targeting `rd_base_field`.
-    pub const fn sync(rd_base_field: u64) -> Self {
+    const fn sync(rd_base_field: u64) -> Self {
         Self([CMD_SYNC, 0, rd_base_field & 0x000f_ffff_ffff_0000, 0])
     }
 }
@@ -174,7 +174,7 @@ impl ItsCmd {
 /// Compute `RDbase` field (bits `[51:16]`) for `MAPC`/`SYNC` from `pta`
 /// (`GITS_TYPER.PTA`), the redistributor's physical base address, and
 /// `GICR_TYPER`.
-pub const fn compute_rd_target(pta: bool, gicr_phys: u64, gicr_typer: u64) -> u64 {
+const fn compute_rd_target(pta: bool, gicr_phys: u64, gicr_typer: u64) -> u64 {
     if pta {
         gicr_phys & 0x000f_ffff_ffff_0000
     } else {
@@ -185,7 +185,7 @@ pub const fn compute_rd_target(pta: bool, gicr_phys: u64, gicr_typer: u64) -> u6
 
 /// Compute `MAPD` `Size` field (`event_id_bits - 1`) for a 4 KiB ITT page given
 /// hardware `itt_entry_size` in bytes.
-pub const fn itt_size_bits(itt_entry_size: usize) -> (u8, usize) {
+const fn itt_size_bits(itt_entry_size: usize) -> (u8, usize) {
     let esz = if itt_entry_size == 0 {
         8
     } else {
@@ -208,7 +208,7 @@ pub const fn itt_size_bits(itt_entry_size: usize) -> (u8, usize) {
 }
 
 /// Translate a PCI Requester ID using the DTB `msi-map` tuple.
-pub const fn translate_dev_id(info: &ItsDtInfo, rid: u32) -> Option<u32> {
+const fn translate_dev_id(info: &ItsDtInfo, rid: u32) -> Option<u32> {
     let Some(off) = rid.checked_sub(info.rid_base) else {
         return None;
     };
@@ -380,7 +380,7 @@ static ITS_LOCK: IrqSpinlock<ItsState> = IrqSpinlock::new(ItsState::new());
 
 /// Allocate zeroed physically contiguous memory of `order` pages (`4096 << order`
 /// bytes, aligned to its size) and clean its dcache lines to PoC.
-fn alloc_zeroed_table(order: u32) -> Option<crate::mm::alloc::page::OwnedFrame> {
+fn alloc_zeroed_table(order: u32) -> Option<crate::mm::alloc::folio::OwnedFrame> {
     let mut frame = crate::FRAME_ALLOCATOR.alloc_order(order, Gfp::KERNEL)?;
     frame.clear();
     let va = phys_to_virt(frame.phys_u64());
@@ -394,7 +394,7 @@ fn alloc_zeroed_table(order: u32) -> Option<crate::mm::alloc::page::OwnedFrame> 
 fn setup_baser(
     regs: &IoMem,
     idx: usize,
-) -> Option<(u64, usize, crate::mm::alloc::page::OwnedFrame)> {
+) -> Option<(u64, usize, crate::mm::alloc::folio::OwnedFrame)> {
     let off = GITS_BASER + idx * 8;
     let orig = regs.read64(off);
     let ty = (orig >> 56) & 0x7;
@@ -432,7 +432,7 @@ fn setup_baser(
 /// Clear all programmed `GITS_BASERn` slots and free their allocations.
 fn rollback_basers(
     regs: &IoMem,
-    basers: &mut [Option<(usize, crate::mm::alloc::page::OwnedFrame)>],
+    basers: &mut [Option<(usize, crate::mm::alloc::folio::OwnedFrame)>],
 ) {
     for slot in basers {
         if let Some((idx, frame)) = slot.take() {
@@ -474,7 +474,7 @@ pub fn init(nr_cpus: u32) {
     let pta = typer & GITS_TYPER_PTA != 0;
 
     // Allocate and program Device and Collection tables.
-    let mut basers: [Option<(usize, crate::mm::alloc::page::OwnedFrame)>; GITS_BASER_COUNT] =
+    let mut basers: [Option<(usize, crate::mm::alloc::folio::OwnedFrame)>; GITS_BASER_COUNT] =
         [const { None }; GITS_BASER_COUNT];
     let mut baser_cnt = 0usize;
     let mut max_dev_cap = 0usize;
@@ -512,7 +512,7 @@ pub fn init(nr_cpus: u32) {
     cache_clean_range(phys_to_virt(prop_phys), PROP_SIZE);
 
     let cpu_count = (nr_cpus as usize).min(NR_CPUS);
-    let mut pend_tables: [Option<crate::mm::alloc::page::OwnedFrame>; NR_CPUS] =
+    let mut pend_tables: [Option<crate::mm::alloc::folio::OwnedFrame>; NR_CPUS] =
         [const { None }; NR_CPUS];
     for (cpu, slot) in pend_tables[..cpu_count].iter_mut().enumerate() {
         let Some(pend) = alloc_zeroed_table(PEND_ORDER) else {

@@ -136,7 +136,7 @@ fn mnt_ns_adjoined_fd(
     usize: usize,
 ) -> Result<i64, KernelError> {
     let next = mnt_ns_adjoined(m.id(), previous)?;
-    let fd = crate::fs::io::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     let file = ns_file(NsRef::Mnt(next.clone()))?;
     copy_ns_info(&next, to, usize)?;
     Ok(i64::from(fd.install(file)))
@@ -144,13 +144,9 @@ fn mnt_ns_adjoined_fd(
 
 /// A namespace file's operations (Linux ns_file_operations): it opens,
 /// has no read or write (EINVAL), and answers the NS_GET_* ioctls
-pub struct NsFileOps;
+struct NsFileOps;
 
 impl FileOps for NsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn seekable(&self, _file: &File) -> bool {
         false
     }
@@ -269,7 +265,7 @@ fn pidns_get_parent(ns: &crate::ns::PidNamespace) -> Result<NsRef, KernelError> 
 /// A new O_CLOEXEC descriptor of `ns`'s file, opened read-only (Linux
 /// open_related_ns)
 fn open_related_ns(ns: NsRef) -> Result<i64, KernelError> {
-    let fd = crate::fs::io::fd_install(ns_file(ns)?, crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::fd_install(ns_file(ns)?, crate::task::FD_CLOEXEC)?;
     Ok(i64::from(fd))
 }
 
@@ -285,7 +281,7 @@ fn ns_file(ns: NsRef) -> Result<crate::fs::FileRef, KernelError> {
     )
 }
 
-pub static NS_FILE_OPS: NsFileOps = NsFileOps;
+static NS_FILE_OPS: NsFileOps = NsFileOps;
 
 /// nsfs's dentry operations (Linux ns_dentry_operations): its names
 /// are plain bytes; a dentry's kill clears its namespace's stash
@@ -313,15 +309,6 @@ impl NsInode {
 struct NsInodeOps;
 
 impl InodeOps for NsInodeOps {
-    fn lookup(
-        &self,
-        _dir: &Inode,
-        _name: &[u8],
-        _flags: crate::fs::dentry::LookupBits,
-    ) -> Result<crate::fs::inode::Found, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     fn evict_inode(&self, inode: &Inode) {
         let ns = inode.data::<NsInode>().and_then(|n| n.0.lock().take());
         drop(ns);
@@ -343,7 +330,7 @@ pub fn get_proc_ns(inode: &Inode) -> Option<NsRef> {
 
 /// `file` is a namespace file (Linux proc_ns_file: its f_op)
 pub fn proc_ns_file(file: &File) -> bool {
-    file.f_op.as_any().is::<NsFileOps>()
+    (file.f_op as &dyn core::any::Any).is::<NsFileOps>()
 }
 
 /// `d` is an nsfs dentry (Linux d_op == &ns_dentry_operations)

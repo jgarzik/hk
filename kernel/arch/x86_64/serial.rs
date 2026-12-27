@@ -5,8 +5,8 @@
 //! This provides the hardware interface for serial ports like /dev/ttyS0.
 
 use super::io::PortRange;
-use crate::console::{ConsoleDriver, register_console};
 use crate::irq::{IrqRegistration, IrqReturn};
+use crate::printk::console::{ConsoleDriver, register_console};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box};
@@ -158,7 +158,7 @@ mod fcr {
 /// claims them) or a range `request_port` claimed, until
 /// `release_port` gives it back. No other address is ever stored, so
 /// no register access leaves the range.
-pub struct SerialTty {
+struct SerialTty {
     /// I/O port base of its registers (Linux uport->iobase as far as
     /// the driver claimed it), [`NO_PORT`] while it has none (a port
     /// of unknown type, a move in progress). A word read with no lock
@@ -192,7 +192,7 @@ impl SerialTty {
     /// # Safety
     /// Ports `port..port + 8` are a UART's registers, which the
     /// platform gives to this driver: it drives them from here on.
-    pub const unsafe fn new(line: i32, port: u16, irq: i32, poll: &'static TimerList) -> Self {
+    const unsafe fn new(line: i32, port: u16, irq: i32, poll: &'static TimerList) -> Self {
         assert!(port <= u16::MAX - (UART_PORTS - 1));
         Self {
             // INVARIANT: the UART's registers (the caller), in range
@@ -228,7 +228,7 @@ impl SerialTty {
     }
 
     /// Initialize the UART hardware for `baud_rate` (such as 115200)
-    pub fn init_hardware(&self, baud_rate: u32) {
+    fn init_hardware(&self, baud_rate: u32) {
         // Calculate divisor: 115200 base clock / baud_rate
         let divisor = 115200 / baud_rate;
 
@@ -653,7 +653,7 @@ impl ConsoleDriver for SerialConsole {
 }
 
 /// Standard COM port addresses
-pub mod ports {
+mod ports {
     /// COM1 - Primary serial port
     pub const COM1: u16 = 0x3F8;
     /// COM2 - Secondary serial port
@@ -717,7 +717,7 @@ pub fn init_serial_hardware() {
 /// Selection against `console=` and log replay via `CON_PRINTBUFFER` are
 /// handled by `console::register_console`.
 pub fn init_serial_console() {
-    use crate::console::ConsoleFlags;
+    use crate::printk::console::ConsoleFlags;
 
     register_console(&SERIAL_CONSOLE_S0, ConsoleFlags::PRINTBUFFER);
 }
@@ -812,7 +812,7 @@ impl crate::base::Bound for Serial8250 {
             tty.hangup(false);
         }
         for tty in serial_ttys().iter().rev() {
-            crate::console::unregister_console(tty.name());
+            crate::printk::console::unregister_console(tty.name());
         }
         for tty in serial_ttys() {
             tty.port_remove();
@@ -853,13 +853,13 @@ fn serial8250_probe(
     // uart_add_one_port's uart_configure_port -> register_console)
     register_console(
         &SERIAL_CONSOLE_S0,
-        crate::console::ConsoleFlags::PRINTBUFFER,
+        crate::printk::console::ConsoleFlags::PRINTBUFFER,
     );
     // COM2 is set up as COM1 was at boot (Linux serial8250_config_port)
     SERIAL_DRIVER_S1.init_hardware(115200);
     register_console(
         &SERIAL_CONSOLE_S1,
-        crate::console::ConsoleFlags::PRINTBUFFER,
+        crate::printk::console::ConsoleFlags::PRINTBUFFER,
     );
     // COM1's interrupt as the device names it (Linux 8250_pnp)
     if let Some(irq) = crate::base::platform::pdev(dev).and_then(|p| p.irq) {

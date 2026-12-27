@@ -31,6 +31,7 @@ pub mod watchdog;
 use ::core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
+use crate::time::uapi::NSEC_PER_SEC;
 
 /// Filesystem timestamp (seconds + nanoseconds since Unix epoch)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,14 +53,14 @@ impl Timespec {
 
     /// Create timestamp from nanoseconds
     pub fn from_nanos(ns: i128) -> Self {
-        let sec = (ns / 1_000_000_000) as i64;
-        let nsec = (ns % 1_000_000_000) as u32;
+        let sec = (ns / i128::from(NSEC_PER_SEC)) as i64;
+        let nsec = (ns % i128::from(NSEC_PER_SEC)) as u32;
         Self { sec, nsec }
     }
 
     /// Convert to total nanoseconds
     pub fn to_nanos(self) -> i128 {
-        i128::from(self.sec) * 1_000_000_000 + i128::from(self.nsec)
+        i128::from(self.sec) * i128::from(NSEC_PER_SEC) + i128::from(self.nsec)
     }
 }
 
@@ -78,20 +79,8 @@ pub enum ClockId {
 impl ClockId {
     /// Current time of this clock in nanoseconds (clamped to `[0, KTIME_MAX]`).
     pub fn now_ns(self) -> u64 {
-        match self {
-            ClockId::Monotonic => monotonic_ns(),
-            ClockId::Realtime => realtime_ns(),
-            ClockId::Tai => {
-                let ts = TIMEKEEPER.read(ClockId::Tai, TIMEKEEPER.get_read_cycles());
-                timespec_to_ns(ts.sec, i64::from(ts.nsec))
-            }
-        }
+        clamp_ktime(TIMEKEEPER.read_ns(self))
     }
-}
-
-/// The cycle reader before `TimeKeeper::init` installs the clock's
-fn null_read_tsc() -> u64 {
-    0
 }
 
 /// Clock ticks per second of the user ABI (Linux USER_HZ): times(),
@@ -100,7 +89,7 @@ pub const USER_HZ: u64 = 100;
 
 /// Nanoseconds to user clock ticks (Linux nsec_to_clock_t)
 pub fn ns_to_clock_t(ns: u64) -> u64 {
-    ns / (1_000_000_000 / USER_HZ)
+    ns / (NSEC_PER_SEC as u64 / USER_HZ)
 }
 
 /// Milliseconds to user clock ticks (Linux jiffies_to_clock_t of
@@ -245,15 +234,6 @@ impl TimeKeeper {
         }
     }
 
-    /// Get the stored read_cycles function
-    ///
-    /// This returns the function pointer that was passed to `init()`.
-    /// Useful for code that needs to call `read()` but doesn't have
-    /// direct access to architecture-specific modules.
-    pub fn get_read_cycles(&self) -> fn() -> u64 {
-        self.config.get().map_or(null_read_tsc, |c| c.read_cycles)
-    }
-
     /// The cycle counter's frequency (0 before [`init`](Self::init))
     pub fn tsc_hz(&self) -> u64 {
         self.config.get().map_or(0, |c| c.tsc_freq_hz)
@@ -267,14 +247,14 @@ impl TimeKeeper {
         // Using fixed-point: ns = (cycles * mult) >> shift
         // Choose shift=32 for good precision
         let shift = 32u32;
-        let mult = ((1_000_000_000u128) << shift) / u128::from(tsc_freq_hz);
+        let mult = ((NSEC_PER_SEC as u128) << shift) / u128::from(tsc_freq_hz);
 
         let now_cycles = read_tsc();
 
         // Realtime offset = RTC time in nanoseconds
         // At init: monotonic = 0, realtime = rtc_time
         // So offset = rtc_time_ns - 0 = rtc_time_ns
-        let realtime_offset = rtc_time_secs * 1_000_000_000;
+        let realtime_offset = rtc_time_secs * NSEC_PER_SEC;
 
         // Publish bases before publishing `config` so any reader seeing
         // `config.get().is_some()` observes initialized bases.
@@ -303,7 +283,7 @@ impl TimeKeeper {
     ///
     /// This keeps the cycle_base reasonably fresh so that delta calculations
     /// don't overflow for very long uptimes.
-    pub fn update(&self, read_tsc: fn() -> u64) {
+    pub fn update(&self) {
         let Some(cfg) = self.config.get() else {
             return;
         };
@@ -312,7 +292,7 @@ impl TimeKeeper {
         // SAFETY: `self.lock` serializes all writers of `self.seq`.
         let _seq = unsafe { self.seq.write() };
 
-        let now_cycles = read_tsc();
+        let now_cycles = (cfg.read_cycles)();
         let cycle_base = self.cycle_base.load(Ordering::Relaxed);
         let mono_base = self.mono_base_ns.load(Ordering::Relaxed);
 
@@ -324,12 +304,14 @@ impl TimeKeeper {
             .store(mono_base.wrapping_add(delta_ns), Ordering::Relaxed);
     }
 
-    /// Read time for a given clock (seqlock reader)
+    /// Read time for a given clock in nanoseconds (seqlock reader, Linux
+    /// `ktime_get` core).
     ///
-    /// This is lock-free but may retry if a write is in progress.
-    pub fn read(&self, clock_id: ClockId, read_tsc: fn() -> u64) -> Timespec {
+    /// Lock-free; retries if a write is in progress. Returns `0` before
+    /// [`init`](Self::init).
+    pub fn read_ns(&self, clock_id: ClockId) -> i128 {
         let Some(cfg) = self.config.get() else {
-            return Timespec::ZERO;
+            return 0;
         };
 
         loop {
@@ -342,7 +324,7 @@ impl TimeKeeper {
             let tai = self.tai_offset.load(Ordering::Relaxed);
 
             // Read current TSC
-            let now_cycles = read_tsc();
+            let now_cycles = (cfg.read_cycles)();
 
             if self.seq.read_retry(seq) {
                 ::core::hint::spin_loop();
@@ -354,18 +336,21 @@ impl TimeKeeper {
             let delta_ns = ((u128::from(delta_cycles) * u128::from(cfg.mult)) >> cfg.shift) as u64;
             let mono_ns = mono_base.wrapping_add(delta_ns);
 
-            let ns = match clock_id {
+            return match clock_id {
                 ClockId::Monotonic => i128::from(mono_ns),
                 ClockId::Realtime => i128::from(mono_ns) + i128::from(realtime_offset),
                 ClockId::Tai => {
                     i128::from(mono_ns)
                         + i128::from(realtime_offset)
-                        + i128::from(tai) * 1_000_000_000
+                        + i128::from(tai) * i128::from(NSEC_PER_SEC)
                 }
             };
-
-            return Timespec::from_nanos(ns);
         }
+    }
+
+    /// Read time for a given clock as a [`Timespec`] (seqlock reader)
+    pub fn read(&self, clock_id: ClockId) -> Timespec {
+        Timespec::from_nanos(self.read_ns(clock_id))
     }
 
     /// Set the wall clock: CLOCK_REALTIME reads `new_time` from now on,
@@ -427,9 +412,8 @@ impl TimeKeeper {
         if !self.is_initialized() {
             return false;
         }
-        let read_tsc = self.get_read_cycles();
         let g = self.lock.lock();
-        let now = self.read(ClockId::Realtime, read_tsc).to_nanos();
+        let now = self.read_ns(ClockId::Realtime);
         if !settod_valid(&Timespec::from_nanos(now + i128::from(delta_ns))) {
             return false;
         }
@@ -449,7 +433,7 @@ impl TimeKeeper {
     /// and may set a new TAI offset; returns the NTP state, the TAI
     /// offset and CLOCK_REALTIME as they are after it
     pub fn ntp_update(&self, f: impl FnOnce(&mut Ntp) -> Option<i32>) -> (Ntp, i32, Timespec) {
-        let secs = self.read(ClockId::Monotonic, self.get_read_cycles()).sec;
+        let secs = self.read(ClockId::Monotonic).sec;
         let mut g = self.lock.lock();
         g.age(u64::try_from(secs).unwrap_or(0));
         if let Some(tai) = f(&mut g) {
@@ -457,7 +441,7 @@ impl TimeKeeper {
             let _seq = unsafe { self.seq.write() };
             self.tai_offset.store(tai, Ordering::Release);
         }
-        let now = self.read(ClockId::Realtime, self.get_read_cycles());
+        let now = self.read(ClockId::Realtime);
         (*g, self.tai_offset.load(Ordering::Relaxed), now)
     }
 }
@@ -472,11 +456,11 @@ fn cycles_delta(now: u64, base: u64) -> u64 {
 
 /// Largest settable CLOCK_REALTIME second (Linux TIME_SETTOD_SEC_MAX:
 /// KTIME_SEC_MAX less 30 years of uptime, so realtime ns never overflow)
-pub const TIME_SETTOD_SEC_MAX: i64 = (KTIME_MAX / 1_000_000_000) as i64 - 30 * 365 * 24 * 3600;
+const TIME_SETTOD_SEC_MAX: i64 = (KTIME_MAX / NSEC_PER_SEC as u64) as i64 - 30 * 365 * 24 * 3600;
 
 /// A wall-clock time that may be set (Linux timespec64_valid_settod)
-pub fn settod_valid(t: &Timespec) -> bool {
-    t.sec >= 0 && t.sec < TIME_SETTOD_SEC_MAX && t.nsec < 1_000_000_000
+fn settod_valid(t: &Timespec) -> bool {
+    t.sec >= 0 && t.sec < TIME_SETTOD_SEC_MAX && t.nsec < NSEC_PER_SEC as u32
 }
 
 /// CLOCK_REALTIME was set (Linux clock_was_set; thread context, no
@@ -513,7 +497,7 @@ pub fn timespec_to_ns(sec: i64, nsec: i64) -> u64 {
         return 0;
     }
     (sec as u64)
-        .checked_mul(1_000_000_000)
+        .checked_mul(NSEC_PER_SEC as u64)
         .and_then(|ns| ns.checked_add(nsec as u64))
         .map_or(KTIME_MAX, |ns| ns.min(KTIME_MAX))
 }
@@ -536,9 +520,15 @@ pub fn deadline_ms(ms: i32) -> Deadline {
     }
 }
 
+/// Clamp signed nanoseconds to `[0, KTIME_MAX]`.
+#[inline]
+fn clamp_ktime(ns: i128) -> u64 {
+    ns.clamp(0, i128::from(KTIME_MAX)) as u64
+}
+
 /// CLOCK_REALTIME now (Linux ktime_get_real_ts64)
 pub fn realtime_ts() -> Timespec {
-    TIMEKEEPER.read(ClockId::Realtime, TIMEKEEPER.get_read_cycles())
+    TIMEKEEPER.read(ClockId::Realtime)
 }
 
 /// CLOCK_REALTIME now in whole seconds (Linux ktime_get_real_seconds)
@@ -548,18 +538,13 @@ pub fn realtime_secs() -> i64 {
 
 /// CLOCK_REALTIME now in ns (0 before the epoch)
 pub fn realtime_ns() -> u64 {
-    let ts = realtime_ts();
-    if ts.sec < 0 {
-        return 0;
-    }
-    timespec_to_ns(ts.sec, i64::from(ts.nsec))
+    clamp_ktime(TIMEKEEPER.read_ns(ClockId::Realtime))
 }
 
-/// Get current monotonic time in nanoseconds
+/// Get current monotonic time in nanoseconds (Linux `ktime_get`)
 ///
 /// Returns the current monotonic clock time since boot in nanoseconds.
 /// Suitable for process start times and precise timing measurements.
 pub fn monotonic_ns() -> u64 {
-    let ts = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
-    timespec_to_ns(ts.sec, i64::from(ts.nsec))
+    clamp_ktime(TIMEKEEPER.read_ns(ClockId::Monotonic))
 }

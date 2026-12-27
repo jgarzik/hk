@@ -9,10 +9,12 @@
 //! - `BPF_MAP_TYPE_HASH`: Hash table with arbitrary keys
 //! - `BPF_MAP_TYPE_ARRAY`: Fixed-size array indexed by u32
 
+use crate::util::idr::{Idr, IdrAllocError};
 use crate::util::kalloc::try_arc;
-use alloc::sync::Arc;
+use crate::util::xarray::Preload;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
@@ -29,11 +31,11 @@ pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
 
 /// Create new element or update existing
 #[cfg(test)]
-pub const BPF_ANY: u64 = 0;
+const BPF_ANY: u64 = 0;
 /// Create new element only if it doesn't exist
-pub const BPF_NOEXIST: u64 = 1;
+const BPF_NOEXIST: u64 = 1;
 /// Update existing element only
-pub const BPF_EXIST: u64 = 2;
+const BPF_EXIST: u64 = 2;
 /// Update under the value's bpf_spin_lock
 pub const BPF_F_LOCK: u64 = 4;
 /// Percpu maps: the CPU in the upper 32 bits / every CPU
@@ -54,9 +56,9 @@ fn update_flags_ok(flags: u64) -> Result<(), KernelError> {
 /// Maximum key size in bytes
 pub const BPF_MAX_KEY_SIZE: u32 = 256;
 /// Maximum value size in bytes
-pub const BPF_MAX_VALUE_SIZE: u32 = 65536;
+const BPF_MAX_VALUE_SIZE: u32 = 65536;
 /// Maximum number of entries
-pub const BPF_MAX_ENTRIES: u32 = 1 << 20; // 1M entries
+const BPF_MAX_ENTRIES: u32 = 1 << 20; // 1M entries
 
 // Map Operations Trait
 
@@ -253,7 +255,7 @@ impl Drop for MapCharge {
 
 /// Hash map (Linux BPF_MAP_TYPE_HASH, kernel/bpf/hashtab.c): a
 /// preallocated chained table of byte-string keys and values
-pub struct BpfHashMap {
+struct BpfHashMap {
     /// The table, every element preallocated at create (Linux htab
     /// prealloc_init): an update takes one from the free list and copies
     /// in, so nothing allocates under the lock
@@ -333,7 +335,7 @@ impl BpfHashMap {
     }
 
     /// Create a new hash map
-    pub fn new(key_size: u32, value_size: u32, max_entries: u32) -> Result<Arc<Self>, KernelError> {
+    fn new(key_size: u32, value_size: u32, max_entries: u32) -> Result<Arc<Self>, KernelError> {
         if key_size == 0 || key_size > BPF_MAX_KEY_SIZE {
             return Err(KernelError::InvalidArgument);
         }
@@ -568,13 +570,19 @@ impl BpfMapOps for BpfHashMap {
 
 // BPF Array Map
 
-/// Array map implementation
+/// Maximum lock shards for [`BpfArrayMap`] so per-CPU counter arrays do not
+/// contend on a single lock while keeping per-map lock overhead bounded.
+const ARRAY_MAX_SHARDS: usize = 64;
+
+/// Array map implementation (Linux `bpf_array`)
 ///
-/// Entries are accessed by u32 index (stored in key). The array is
-/// pre-allocated to max_entries size, with each entry zero-initialized.
-pub struct BpfArrayMap {
-    /// The array data - each entry is protected by its own lock
-    data: Vec<IrqSpinlock<Vec<u8>>>,
+/// Entries are accessed by u32 index (stored in key). Values are pre-allocated
+/// zero-initialized across up to `ARRAY_MAX_SHARDS` striped `IrqSpinlock<Vec<u8>>`
+/// shards (`shard = index % shards.len()`, `local = index / shards.len()`) so
+/// distinct indices/CPUs do not serialize on one lock.
+pub(super) struct BpfArrayMap {
+    /// Striped value shards (`sum(shard.len()) == max_entries * value_size`)
+    shards: alloc::boxed::Box<[IrqSpinlock<Vec<u8>>]>,
     /// Value size in bytes
     value_size: u32,
     /// Number of entries (key is always u32)
@@ -584,9 +592,7 @@ pub struct BpfArrayMap {
 impl BpfArrayMap {
     /// Preallocated byte footprint of an array map with these dimensions.
     fn charge_bytes(value_size: u32, max_entries: u32) -> u64 {
-        let entry = core::mem::size_of::<IrqSpinlock<Vec<u8>>>() as u64
-            + u64::from(value_size).next_power_of_two().max(16);
-        u64::from(max_entries).saturating_mul(entry)
+        u64::from(max_entries).saturating_mul(u64::from(value_size))
     }
 
     /// Create a new array map
@@ -600,21 +606,38 @@ impl BpfArrayMap {
             return Err(KernelError::InvalidArgument);
         }
 
-        let mut data = Vec::new();
-        data.try_reserve_exact(max_entries as usize)
+        // Guard total footprint against usize overflow before slicing into shards.
+        let _total = (max_entries as usize)
+            .checked_mul(value_size as usize)
+            .ok_or(KernelError::OutOfMemory)?;
+        let num_shards = (max_entries as usize).min(ARRAY_MAX_SHARDS);
+        let mut shards = Vec::new();
+        shards
+            .try_reserve_exact(num_shards)
             .map_err(|_| KernelError::OutOfMemory)?;
-        for _ in 0..max_entries {
-            data.push(IrqSpinlock::new(crate::util::kmem::try_vec(
-                value_size as usize,
-                0u8,
-            )?));
+        for s in 0..num_shards {
+            let count = (max_entries as usize - 1 - s) / num_shards + 1;
+            let bytes = count * value_size as usize;
+            let buf = crate::util::kmem::try_vec(bytes, 0u8)?;
+            shards.push(IrqSpinlock::new(buf));
         }
 
         try_arc(Self {
-            data,
+            shards: shards.into_boxed_slice(),
             value_size,
             max_entries,
         })
+    }
+
+    /// Shard reference and byte offset of `index` inside that shard
+    /// (caller validated `index < self.max_entries`).
+    #[inline]
+    fn slot_loc(&self, index: u32) -> (&IrqSpinlock<Vec<u8>>, usize) {
+        let n = self.shards.len();
+        let idx = index as usize;
+        let shard = &self.shards[idx % n];
+        let base = (idx / n) * self.value_size as usize;
+        (shard, base)
     }
 
     /// Convert key bytes to index
@@ -632,11 +655,12 @@ impl BpfMapOps for BpfArrayMap {
         let Some(index) = self.key_to_index(key) else {
             return false;
         };
-        let v = self.data[index as usize].lock();
-        if out.len() != v.len() {
+        if out.len() != self.value_size as usize {
             return false;
         }
-        out.copy_from_slice(&v);
+        let (shard, base) = self.slot_loc(index);
+        let buf = shard.lock();
+        out.copy_from_slice(&buf[base..base + self.value_size as usize]);
         true
     }
 
@@ -651,8 +675,9 @@ impl BpfMapOps for BpfArrayMap {
         if slot >= self.max_entries || end > self.value_size as usize {
             return false;
         }
-        let v = self.data[slot as usize].lock();
-        out.copy_from_slice(&v[off..end]);
+        let (shard, base) = self.slot_loc(slot);
+        let buf = shard.lock();
+        out.copy_from_slice(&buf[base + off..base + end]);
         true
     }
 
@@ -663,8 +688,9 @@ impl BpfMapOps for BpfArrayMap {
         if slot >= self.max_entries || end > self.value_size as usize {
             return false;
         }
-        let mut v = self.data[slot as usize].lock();
-        v[off..end].copy_from_slice(data);
+        let (shard, base) = self.slot_loc(slot);
+        let mut buf = shard.lock();
+        buf[base + off..base + end].copy_from_slice(data);
         true
     }
 
@@ -676,8 +702,9 @@ impl BpfMapOps for BpfArrayMap {
         if end > self.value_size as usize {
             return None;
         }
-        let mut v = self.data[slot as usize].lock();
-        Some(apply_slot_atomic(&mut v[off..end], op))
+        let (shard, base) = self.slot_loc(slot);
+        let mut buf = shard.lock();
+        Some(apply_slot_atomic(&mut buf[base + off..base + end], op))
     }
 
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result<(), KernelError> {
@@ -693,8 +720,9 @@ impl BpfMapOps for BpfArrayMap {
             return Err(KernelError::AlreadyExists);
         }
 
-        let mut entry = self.data[index as usize].lock();
-        entry.copy_from_slice(value);
+        let (shard, base) = self.slot_loc(index);
+        let mut buf = shard.lock();
+        buf[base..base + self.value_size as usize].copy_from_slice(value);
         Ok(())
     }
 
@@ -736,12 +764,18 @@ impl BpfMapOps for BpfArrayMap {
 
 // BPF Map Container
 
-/// Global map ID counter
-static NEXT_MAP_ID: AtomicU32 = AtomicU32::new(1);
+/// Maximum BPF map ID (`INT_MAX`; Linux `bpf_map_alloc_id`).
+const BPF_MAP_MAX_ID: u32 = i32::MAX as u32;
+
+/// Global BPF map ID allocator and table (Linux `map_idr` / `map_idr_lock`).
+///
+/// Stores `Weak::into_raw(Arc::downgrade(&map)) as u64` for every live
+/// [`BpfMap`]; entries are removed in [`BpfMap::drop`].
+static MAP_IDR: IrqSpinlock<Idr> = IrqSpinlock::new(Idr::new());
 
 /// Container for a BPF map with metadata
 pub struct BpfMap {
-    /// Unique map ID
+    /// Unique map ID (`1..=INT_MAX`, or `0` if ID allocation has not published)
     pub id: u32,
     /// The underlying map operations
     ops: Arc<dyn BpfMapOps>,
@@ -764,19 +798,73 @@ impl core::fmt::Debug for BpfMap {
 }
 
 impl BpfMap {
-    /// Create a new map container
+    /// Create a new map container and register a unique cyclic ID in `MAP_IDR`
+    /// (Linux `bpf_map_alloc_id`).
     pub fn new(
         ops: Arc<dyn BpfMapOps>,
         flags: u32,
         charge: MapCharge,
     ) -> Result<Arc<Self>, KernelError> {
-        let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed);
-        try_arc(Self {
-            id,
+        let mut map = try_arc(Self {
+            id: 0,
             ops,
             flags,
             _charge: charge,
-        })
+        })?;
+        let mut pre = None;
+        loop {
+            let mut idr = MAP_IDR.lock();
+            match idr.alloc_cyclic_with(1, BPF_MAP_MAX_ID, pre.as_mut(), |id| {
+                Arc::get_mut(&mut map)
+                    .expect("BpfMap::new: unique Arc before IDR publish")
+                    .id = id;
+                Weak::into_raw(Arc::downgrade(&map)) as u64
+            }) {
+                Ok(_) => return Ok(map),
+                Err(IdrAllocError::NoSpace) => return Err(KernelError::NoSpace),
+                Err(IdrAllocError::NeedPreload) => {
+                    drop(idr);
+                    if pre.is_some() {
+                        return Err(KernelError::OutOfMemory);
+                    }
+                    pre = Some(Preload::new().ok_or(KernelError::OutOfMemory)?);
+                }
+            }
+        }
+    }
+
+    /// Look up a live BPF map by ID (Linux `bpf_map_get_curr_or_next` /
+    /// `BPF_MAP_GET_FD_BY_ID`).
+    #[cfg(test)]
+    pub fn find_by_id(id: u32) -> Option<Arc<Self>> {
+        if id == 0 {
+            return None;
+        }
+        let idr = MAP_IDR.lock();
+        let raw = idr.find(id)?;
+        let ptr = crate::util::addr::word::<Self>(raw).cast_const();
+        // SAFETY: `raw` is a `Weak::into_raw` owned by `MAP_IDR` while the
+        // lock is held; `ManuallyDrop` borrows it without consuming the
+        // table's weak reference, and `upgrade` fails atomically if the last
+        // strong reference already dropped.
+        let weak = core::mem::ManuallyDrop::new(unsafe { Weak::from_raw(ptr) });
+        weak.upgrade()
+    }
+}
+
+impl Drop for BpfMap {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        let (old, retired) = MAP_IDR.lock().remove(self.id);
+        drop(retired);
+        if let Some(raw) = old {
+            // SAFETY: `raw` is the `Weak::into_raw` inserted by `BpfMap::new`
+            // and removed once here; the dropping `Arc`'s implicit weak ref
+            // keeps the allocation alive until `BpfMap::drop` returns.
+            drop(unsafe { Weak::from_raw(crate::util::addr::word::<Self>(raw).cast_const()) });
+        }
     }
 }
 
@@ -941,8 +1029,37 @@ mod tests {
         assert!(map.lookup(&key, &mut out));
         assert_eq!(out, value);
 
+        // Adjacent slots stay isolated in the flat buffer
+        let mut neighbor = [0xffu8; 8];
+        assert!(map.lookup(&4u32.to_ne_bytes(), &mut neighbor));
+        assert_eq!(neighbor, [0u8; 8]);
+        assert!(map.lookup(&6u32.to_ne_bytes(), &mut neighbor));
+        assert_eq!(neighbor, [0u8; 8]);
+        assert_eq!(BpfArrayMap::charge_bytes(8, 10), 80);
+
         // Linux array_map_delete_elem returns EINVAL
         assert_eq!(map.delete(&key), Err(KernelError::InvalidArgument));
+
+        // Multi-shard array map (> ARRAY_MAX_SHARDS) isolates every entry across
+        // striped shards and wraps cleanly at shard boundaries.
+        let big = BpfArrayMap::new(8, 130).unwrap();
+        assert_eq!(big.shards.len(), ARRAY_MAX_SHARDS);
+        for i in 0u32..130 {
+            let v = u64::from(i) * 17 + 1;
+            big.update(&i.to_ne_bytes(), &v.to_ne_bytes(), BPF_ANY)
+                .unwrap();
+        }
+        for i in 0u32..130 {
+            let mut got = [0u8; 8];
+            assert!(big.lookup(&i.to_ne_bytes(), &mut got));
+            assert_eq!(u64::from_ne_bytes(got), u64::from(i) * 17 + 1);
+            assert_eq!(
+                big.atomic_slot(i, 0, 8, SlotAtomic::Add(1)),
+                Some(u64::from(i) * 17 + 1)
+            );
+            assert!(big.read_slot(i, 0, &mut got));
+            assert_eq!(u64::from_ne_bytes(got), u64::from(i) * 17 + 2);
+        }
     }
 
     #[test]
@@ -994,5 +1111,21 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(USED.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_map_idr_alloc_find_and_drop() {
+        let m1 = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4, 0).unwrap();
+        let m2 = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4, 0).unwrap();
+        assert!(m1.id >= 1 && m2.id >= 1 && m1.id != m2.id);
+        let found = BpfMap::find_by_id(m1.id).unwrap();
+        assert!(Arc::ptr_eq(&found, &m1));
+        assert!(BpfMap::find_by_id(0).is_none());
+        let id1 = m1.id;
+        drop(found);
+        drop(m1);
+        assert!(BpfMap::find_by_id(id1).is_none());
+        assert!(BpfMap::find_by_id(m2.id).is_some());
+        drop(m2);
     }
 }

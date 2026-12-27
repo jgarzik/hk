@@ -174,7 +174,7 @@ fn test_mutex_handoff() {
     t.done();
 }
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const PAGES: u64 = 16;
 /// Locker iterations a call may span: a front waiter may be passed over
 /// until its handoff timeout (Linux RWSEM_WAIT_TIMEOUT, a tick or 4 ms),

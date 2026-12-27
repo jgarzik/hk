@@ -86,28 +86,27 @@ fn unpriv_store(v: &[i64]) -> Result<(), KernelError> {
     Ok(())
 }
 
-pub static BPF_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "kernel/unprivileged_bpf_disabled",
-    mode: 0o644,
-    show: || alloc::vec![i64::from(UNPRIV_DISABLED.load(Ordering::Relaxed))],
-    store: unpriv_store,
-    text: None,
-}];
+pub static BPF_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::ints(
+    "kernel/unprivileged_bpf_disabled",
+    0o644,
+    || alloc::vec![i64::from(UNPRIV_DISABLED.load(Ordering::Relaxed))],
+    unpriv_store,
+)];
 
 // BPF Commands (Linux ABI)
 
 /// Create a BPF map
-pub const BPF_MAP_CREATE: i32 = 0;
+const BPF_MAP_CREATE: i32 = 0;
 /// Look up an element in a BPF map
-pub const BPF_MAP_LOOKUP_ELEM: i32 = 1;
+const BPF_MAP_LOOKUP_ELEM: i32 = 1;
 /// Update an element in a BPF map
-pub const BPF_MAP_UPDATE_ELEM: i32 = 2;
+const BPF_MAP_UPDATE_ELEM: i32 = 2;
 /// Delete an element from a BPF map
-pub const BPF_MAP_DELETE_ELEM: i32 = 3;
+const BPF_MAP_DELETE_ELEM: i32 = 3;
 /// Get the next key in a BPF map
-pub const BPF_MAP_GET_NEXT_KEY: i32 = 4;
+const BPF_MAP_GET_NEXT_KEY: i32 = 4;
 /// Load a BPF program
-pub const BPF_PROG_LOAD: i32 = 5;
+const BPF_PROG_LOAD: i32 = 5;
 /// Copy `n` instructions from user `ptr`, fallibly (ENOMEM past the
 /// heap's cap)
 fn copy_insns(ptr: u64, n: usize) -> Result<Vec<BpfInsn>, KernelError> {
@@ -122,7 +121,7 @@ fn copy_insns(ptr: u64, n: usize) -> Result<Vec<BpfInsn>, KernelError> {
 }
 
 /// Get object info by fd
-pub const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
+const BPF_OBJ_GET_INFO_BY_FD: i32 = 15;
 
 // BPF Program Types (Linux ABI)
 
@@ -132,86 +131,86 @@ pub const BPF_PROG_TYPE_SOCKET_FILTER: u32 = 1;
 // BPF Attribute Structures (Linux ABI)
 
 /// Size of bpf_attr union (must match Linux)
-pub const BPF_ATTR_SIZE: usize = 152;
+const BPF_ATTR_SIZE: usize = 152;
 
 /// Map creation attributes
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MapCreateAttr {
+struct MapCreateAttr {
     /// Map type (BPF_MAP_TYPE_*)
-    pub map_type: u32,
+    map_type: u32,
     /// Size of keys in bytes
-    pub key_size: u32,
+    key_size: u32,
     /// Size of values in bytes
-    pub value_size: u32,
+    value_size: u32,
     /// Maximum number of entries
-    pub max_entries: u32,
+    max_entries: u32,
     /// Map flags
-    pub map_flags: u32,
+    map_flags: u32,
     /// Inner map fd (for map-in-map)
-    pub inner_map_fd: u32,
+    inner_map_fd: u32,
     /// NUMA node (if BPF_F_NUMA_NODE set)
-    pub numa_node: u32,
+    numa_node: u32,
     /// Map name (16 bytes max)
-    pub map_name: [u8; 16],
+    map_name: [u8; 16],
 }
 
 /// Map element operation attributes
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MapElemAttr {
+struct MapElemAttr {
     /// Map file descriptor
-    pub map_fd: u32,
+    map_fd: u32,
     /// Padding
-    pub _pad0: u32,
+    _pad0: u32,
     /// Pointer to key
-    pub key: u64,
+    key: u64,
     /// Pointer to value or next_key
-    pub value: u64,
+    value: u64,
     /// Flags (BPF_ANY, BPF_NOEXIST, BPF_EXIST)
-    pub flags: u64,
+    flags: u64,
 }
 
 /// Program load attributes
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ProgLoadAttr {
+struct ProgLoadAttr {
     /// Program type
-    pub prog_type: u32,
+    prog_type: u32,
     /// Number of instructions
-    pub insn_cnt: u32,
+    insn_cnt: u32,
     /// Pointer to instructions
-    pub insns: u64,
+    insns: u64,
     /// Pointer to license string
-    pub license: u64,
+    license: u64,
     /// Verifier log level
-    pub log_level: u32,
+    log_level: u32,
     /// Size of log buffer
-    pub log_size: u32,
+    log_size: u32,
     /// Pointer to log buffer
-    pub log_buf: u64,
+    log_buf: u64,
     /// Kernel version (not used)
-    pub kern_version: u32,
+    kern_version: u32,
     /// Program flags
-    pub prog_flags: u32,
+    prog_flags: u32,
     /// Program name (16 bytes max)
-    pub prog_name: [u8; 16],
+    prog_name: [u8; 16],
     /// ifindex
-    pub prog_ifindex: u32,
+    prog_ifindex: u32,
     /// Expected attach type
-    pub expected_attach_type: u32,
+    expected_attach_type: u32,
 }
 
 /// Object info request attributes
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ObjGetInfoAttr {
+struct ObjGetInfoAttr {
     /// Object file descriptor
-    pub bpf_fd: u32,
+    bpf_fd: u32,
     /// Size of info structure
-    pub info_len: u32,
+    info_len: u32,
     /// Pointer to info structure
-    pub info: u64,
+    info: u64,
 }
 
 crate::pod!(
@@ -228,74 +227,74 @@ crate::pod!(
 /// the map's own fields, the rest stays as the caller's or zero
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct BpfMapInfo {
-    pub map_type: u32,
-    pub id: u32,
-    pub key_size: u32,
-    pub value_size: u32,
-    pub max_entries: u32,
-    pub map_flags: u32,
-    pub name: [u8; 16],
-    pub ifindex: u32,
-    pub btf_vmlinux_value_type_id: u32,
-    pub netns_dev: u64,
-    pub netns_ino: u64,
-    pub btf_id: u32,
-    pub btf_key_type_id: u32,
-    pub btf_value_type_id: u32,
-    pub btf_vmlinux_id: u32,
-    pub map_extra: u64,
+struct BpfMapInfo {
+    map_type: u32,
+    id: u32,
+    key_size: u32,
+    value_size: u32,
+    max_entries: u32,
+    map_flags: u32,
+    name: [u8; 16],
+    ifindex: u32,
+    btf_vmlinux_value_type_id: u32,
+    netns_dev: u64,
+    netns_ino: u64,
+    btf_id: u32,
+    btf_key_type_id: u32,
+    btf_value_type_id: u32,
+    btf_vmlinux_id: u32,
+    map_extra: u64,
     /// Where to store the map's hash (only frozen maps with a hash op)
-    pub hash: u64,
-    pub hash_size: u32,
-    pub _pad: u32,
+    hash: u64,
+    hash_size: u32,
+    _pad: u32,
 }
 
 /// struct bpf_prog_info (Linux uapi); hk has no JIT, BTF, maps used by
 /// a program or run statistics, so those read as none
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct BpfProgInfo {
-    pub prog_type: u32,
-    pub id: u32,
-    pub tag: [u8; 8],
-    pub jited_prog_len: u32,
-    pub xlated_prog_len: u32,
-    pub jited_prog_insns: u64,
-    pub xlated_prog_insns: u64,
-    pub load_time: u64,
-    pub created_by_uid: u32,
-    pub nr_map_ids: u32,
-    pub map_ids: u64,
-    pub name: [u8; 16],
-    pub ifindex: u32,
+struct BpfProgInfo {
+    prog_type: u32,
+    id: u32,
+    tag: [u8; 8],
+    jited_prog_len: u32,
+    xlated_prog_len: u32,
+    jited_prog_insns: u64,
+    xlated_prog_insns: u64,
+    load_time: u64,
+    created_by_uid: u32,
+    nr_map_ids: u32,
+    map_ids: u64,
+    name: [u8; 16],
+    ifindex: u32,
     /// gpl_compatible:1, then padding bits
-    pub gpl_flags: u32,
-    pub netns_dev: u64,
-    pub netns_ino: u64,
-    pub nr_jited_ksyms: u32,
-    pub nr_jited_func_lens: u32,
-    pub jited_ksyms: u64,
-    pub jited_func_lens: u64,
-    pub btf_id: u32,
-    pub func_info_rec_size: u32,
-    pub func_info: u64,
-    pub nr_func_info: u32,
-    pub nr_line_info: u32,
-    pub line_info: u64,
-    pub jited_line_info: u64,
-    pub nr_jited_line_info: u32,
-    pub line_info_rec_size: u32,
-    pub jited_line_info_rec_size: u32,
-    pub nr_prog_tags: u32,
-    pub prog_tags: u64,
-    pub run_time_ns: u64,
-    pub run_cnt: u64,
-    pub recursion_misses: u64,
-    pub verified_insns: u32,
-    pub attach_btf_obj_id: u32,
-    pub attach_btf_id: u32,
-    pub _pad: u32,
+    gpl_flags: u32,
+    netns_dev: u64,
+    netns_ino: u64,
+    nr_jited_ksyms: u32,
+    nr_jited_func_lens: u32,
+    jited_ksyms: u64,
+    jited_func_lens: u64,
+    btf_id: u32,
+    func_info_rec_size: u32,
+    func_info: u64,
+    nr_func_info: u32,
+    nr_line_info: u32,
+    line_info: u64,
+    jited_line_info: u64,
+    nr_jited_line_info: u32,
+    line_info_rec_size: u32,
+    jited_line_info_rec_size: u32,
+    nr_prog_tags: u32,
+    prog_tags: u64,
+    run_time_ns: u64,
+    run_cnt: u64,
+    recursion_misses: u64,
+    verified_insns: u32,
+    attach_btf_obj_id: u32,
+    attach_btf_id: u32,
+    _pad: u32,
 }
 
 crate::pod!(

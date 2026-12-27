@@ -33,13 +33,13 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::netlink::attr::{Attrs, NlBuf, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Attr, Kind, LIBERAL, Policy, table, with};
 use crate::net::netlink::{
     ExtAck, NETLINK_ROUTE, NlInfo, kernel_skb, notify as nl_notify, set_err,
 };
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC, IFNAMSIZ, NLM_F_EXCL};
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::util::error::KernelError;
@@ -52,7 +52,7 @@ pub const RTM_DELRULE: u16 = 33;
 /// Rule actions (Linux FR_ACT_*)
 pub const FR_ACT_TO_TBL: u8 = 1;
 pub const FR_ACT_GOTO: u8 = 2;
-pub const FR_ACT_NOP: u8 = 3;
+const FR_ACT_NOP: u8 = 3;
 pub const FR_ACT_BLACKHOLE: u8 = 6;
 pub const FR_ACT_UNREACHABLE: u8 = 7;
 pub const FR_ACT_PROHIBIT: u8 = 8;
@@ -61,34 +61,34 @@ pub const FR_ACT_PROHIBIT: u8 = 8;
 pub const FIB_RULE_PERMANENT: u32 = 0x1;
 pub const FIB_RULE_INVERT: u32 = 0x2;
 pub const FIB_RULE_UNRESOLVED: u32 = 0x4;
-pub const FIB_RULE_IIF_DETACHED: u32 = 0x8;
-pub const FIB_RULE_OIF_DETACHED: u32 = 0x10;
+const FIB_RULE_IIF_DETACHED: u32 = 0x8;
+const FIB_RULE_OIF_DETACHED: u32 = 0x10;
 
 // FRA_*
 pub const FRA_DST: u16 = 1;
 pub const FRA_SRC: u16 = 2;
-pub const FRA_IIFNAME: u16 = 3;
+const FRA_IIFNAME: u16 = 3;
 pub const FRA_GOTO: u16 = 4;
 pub const FRA_PRIORITY: u16 = 6;
-pub const FRA_FWMARK: u16 = 10;
+const FRA_FWMARK: u16 = 10;
 pub const FRA_FLOW: u16 = 11;
-pub const FRA_TUN_ID: u16 = 12;
-pub const FRA_SUPPRESS_IFGROUP: u16 = 13;
-pub const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
+const FRA_TUN_ID: u16 = 12;
+const FRA_SUPPRESS_IFGROUP: u16 = 13;
+const FRA_SUPPRESS_PREFIXLEN: u16 = 14;
 pub const FRA_TABLE: u16 = 15;
-pub const FRA_FWMASK: u16 = 16;
-pub const FRA_OIFNAME: u16 = 17;
-pub const FRA_L3MDEV: u16 = 19;
-pub const FRA_UID_RANGE: u16 = 20;
-pub const FRA_PROTOCOL: u16 = 21;
-pub const FRA_IP_PROTO: u16 = 22;
-pub const FRA_SPORT_RANGE: u16 = 23;
-pub const FRA_DPORT_RANGE: u16 = 24;
+const FRA_FWMASK: u16 = 16;
+const FRA_OIFNAME: u16 = 17;
+const FRA_L3MDEV: u16 = 19;
+const FRA_UID_RANGE: u16 = 20;
+const FRA_PROTOCOL: u16 = 21;
+const FRA_IP_PROTO: u16 = 22;
+const FRA_SPORT_RANGE: u16 = 23;
+const FRA_DPORT_RANGE: u16 = 24;
 pub const FRA_DSCP: u16 = 25;
 pub const FRA_FLOWLABEL: u16 = 26;
 pub const FRA_FLOWLABEL_MASK: u16 = 27;
-pub const FRA_SPORT_MASK: u16 = 28;
-pub const FRA_DPORT_MASK: u16 = 29;
+const FRA_SPORT_MASK: u16 = 28;
+const FRA_DPORT_MASK: u16 = 29;
 pub const FRA_DSCP_MASK: u16 = 30;
 const FRA_MAX: u16 = 30;
 
@@ -278,11 +278,11 @@ impl<A: Default> FibRule<A> {
 }
 
 impl<A> FibRule<A> {
-    pub fn iifindex(&self) -> i32 {
+    fn iifindex(&self) -> i32 {
         self.iifindex.load(Relaxed)
     }
 
-    pub fn oifindex(&self) -> i32 {
+    fn oifindex(&self) -> i32 {
         self.oifindex.load(Relaxed)
     }
 
@@ -678,14 +678,14 @@ impl<A: Default + Send + Sync + 'static> FibRules<A> {
 
 /// Linux `fib_rules_event` (`NETDEV_REGISTER`, `NETDEV_CHANGENAME`): attach
 /// `dev` across every registered rule family (RTNL held).
-pub fn attach_dev(net: &NetNamespace, dev: &NetDevice) {
+fn attach_dev(net: &NetNamespace, dev: &NetDevice) {
     net.fib.rules.attach(dev);
     net.fib6.rules.attach(dev);
 }
 
 /// Linux `fib_rules_event` (`NETDEV_UNREGISTER`, `NETDEV_CHANGENAME`): detach
 /// `dev` across every registered rule family (RTNL held).
-pub fn detach_dev(net: &NetNamespace, dev: &NetDevice) {
+fn detach_dev(net: &NetNamespace, dev: &NetDevice) {
     net.fib.rules.detach(dev);
     net.fib6.rules.detach(dev);
 }
@@ -1006,7 +1006,7 @@ fn rule_matches<A>(r: &FibRule<A>, nl: &FibRule<A>, user_pref: bool) -> bool {
 
 /// Whether `family` has a registered rule table (Linux lookup_rules_ops).
 fn family_supported(family: u8) -> bool {
-    matches!(family, AF_INET | AF_INET6)
+    matches!(u16::from(family), AF_INET | AF_INET6)
 }
 
 /// Parsed header and policy-validated attributes of a rule request.
@@ -1040,7 +1040,7 @@ pub fn newrule(
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
     let req = parse_rule_req(p, ext)?;
-    match req.h.family {
+    match u16::from(req.h.family) {
         AF_INET => net.fib.rules.newrule_req(r, net, nlflags, &req, nl, ext),
         AF_INET6 => net.fib6.rules.newrule_req(r, net, nlflags, &req, nl, ext),
         _ => {
@@ -1060,7 +1060,7 @@ pub fn delrule(
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
     let req = parse_rule_req(p, ext)?;
-    match req.h.family {
+    match u16::from(req.h.family) {
         AF_INET => net.fib.rules.delrule_req(net, &req, nl, ext),
         AF_INET6 => net.fib6.rules.delrule_req(net, &req, nl, ext),
         _ => {
@@ -1257,10 +1257,36 @@ pub fn dump_req(p: &[u8], strict: bool) -> Result<(), (KernelError, Option<&'sta
             ));
         }
     }
-    match p.first() {
-        Some(&AF_UNSPEC) | None => Ok(()),
-        Some(&f) if family_supported(f) => Ok(()),
+    match p.first().copied() {
+        None => Ok(()),
+        Some(f) if u16::from(f) == AF_UNSPEC || family_supported(f) => Ok(()),
         Some(_) => Err((KernelError::AddressFamilyNotSupported, None)),
+    }
+}
+
+/// Netdev lifecycle subscriber for IPv4 + IPv6 policy routing rules
+/// (Linux `fib_rules_event`).
+pub fn fib_rules_netdev_event(
+    _rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    match event {
+        NetdevEvent::Register => attach_dev(net, dev),
+        NetdevEvent::Unregister => detach_dev(net, dev),
+        NetdevEvent::ChangeName => {
+            detach_dev(net, dev);
+            attach_dev(net, dev);
+        }
+        NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeAddr
+        | NetdevEvent::ChangeFlags { .. }
+        | NetdevEvent::ChangeCarrier
+        | NetdevEvent::ChangeFeatures => {}
     }
 }
 

@@ -60,12 +60,13 @@ pub mod ack;
 pub mod af_ops;
 pub mod buf;
 pub mod cb;
-pub mod collapse;
+mod collapse;
 pub mod cong;
 mod connect;
 pub mod cubic;
 pub(crate) mod diag;
 pub mod fastopen;
+pub mod handshake;
 pub mod info;
 pub mod input;
 mod listen;
@@ -73,6 +74,7 @@ pub mod mem;
 pub mod metrics;
 mod mtup;
 pub mod netns;
+pub mod ofo;
 mod ops;
 pub mod output;
 pub mod recovery;
@@ -88,6 +90,8 @@ pub mod timer;
 pub mod timewait;
 mod tsorted;
 pub mod tsq;
+
+pub use tsorted::SentLink;
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
@@ -105,8 +109,11 @@ use self::table::Ent;
 use self::timewait::{TimeWait, TwCb, TwInit};
 use crate::io::fasync::{POLL_HUP, POLL_IN, POLL_OUT};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::skb_data::View;
+use crate::net::core::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::core::sock_reuseport::ReuseCb;
-use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP, Inet, ipf};
+use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
 use crate::net::inet::ipv4::{self, Ipv4Addr, pmtu};
 use crate::net::inet::port::BindInfo;
@@ -114,15 +121,13 @@ use crate::net::inet6::af_inet6::{self, Inet6, ip6f};
 use crate::net::inet6::icmpv6::{self, Icmp6Err};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::skb::data::View;
-use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::socket::{AF_INET, AF_INET6, ProtoOps, SOCK_STREAM};
-use crate::net::uapi::Family;
-use crate::net::{IpAddr, KernelError, NetNamespace};
+use crate::net::uapi::{Family, SOL_TCP as PROTO_TCP};
+use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
 use crate::time::monotonic_ms;
 use crate::time::timer::ArcTimer;
+use crate::util::error::KernelError;
 use crate::util::hlist_nulls::NullsLink;
 use crate::util::kalloc::with_gfp;
 use crate::util::list::{Link, OwnedList, Owner};
@@ -1170,7 +1175,7 @@ impl TcpSock {
     fn tcp_filter(
         &self,
         skb: &mut SkBuff,
-        dev: Option<&Arc<crate::net::device::NetDevice>>,
+        dev: Option<&Arc<crate::net::core::device::NetDevice>>,
     ) -> bool {
         if !self.sk.has_filter() || skb.len() < 20 {
             return true;
@@ -1198,7 +1203,7 @@ impl TcpSock {
         &self,
         mut skb: Box<SkBuff>,
         t: Tuple,
-        dev: Option<&Arc<crate::net::device::NetDevice>>,
+        dev: Option<&Arc<crate::net::core::device::NetDevice>>,
     ) {
         if !self.tcp_filter(&mut skb, dev) {
             return;
@@ -1397,7 +1402,7 @@ fn tcp_demux(
     mut skb: Box<SkBuff>,
     s: Seg,
     t: Tuple,
-    dev: Option<Arc<crate::net::device::NetDevice>>,
+    dev: Option<Arc<crate::net::core::device::NetDevice>>,
     dif: u32,
     wire_ops: &'static dyn TcpAfOps,
 ) {
@@ -1477,7 +1482,7 @@ pub fn tcp6_rcv(skb: Box<SkBuff>) {
     }
     let csum = |seg: View<'_>| {
         let init = pseudo_header_checksum(saddr, daddr, NEXTHDR_TCP, seg.len() as u32);
-        crate::net::csum::finish(init, crate::net::csum::csum_view(seg))
+        crate::net::core::csum::finish(init, crate::net::core::csum::csum_view(seg))
     };
     let tuple = |s: &Seg| Tuple::v6(daddr, s.dport, saddr, s.sport);
     rcv(&net, skb, csum, tuple, &IPV6_SPECIFIC);

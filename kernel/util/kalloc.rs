@@ -89,7 +89,7 @@ const NAMED: u64 = 1 << 63;
 /// where the GFP fails.
 pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
     use crate::arch::{CurrentArch, PerCpuOps};
-    if gfp.contains(Gfp::RECLAIM) || cfg!(test) || crate::cpu::try_this_id().is_none() {
+    if gfp.contains(Gfp::RECLAIM) || cfg!(test) {
         return f();
     }
     crate::arch::preempt_disable();
@@ -108,7 +108,10 @@ pub fn with_gfp<R>(gfp: Gfp, f: impl FnOnce() -> R) -> R {
 /// The GFP named by a [`with_gfp`] around this allocation, if any
 pub fn named_gfp() -> Option<Gfp> {
     use crate::arch::{CurrentArch, PerCpuOps};
-    let cx = GFP_CX.get(crate::cpu::try_this_id()?).load(Relaxed);
+    if cfg!(test) {
+        return None;
+    }
+    let cx = GFP_CX.this().load(Relaxed);
     let depth = u64::from(CurrentArch::interrupt_depth());
     if cx & NAMED == 0 || (cx >> 32) & 0x7fff_ffff != depth {
         return None;
@@ -124,7 +127,7 @@ pub fn named_gfp() -> Option<Gfp> {
 /// (`pf::KMALLOC_MAYFAIL`); an interrupt handler's allocations cannot
 /// wait in any case. `f` is the allocating call alone.
 pub fn may_fail<R>(f: impl FnOnce() -> R) -> R {
-    if cfg!(test) || crate::cpu::try_this_id().is_none() || crate::sync::in_interrupt() {
+    if cfg!(test) || crate::sync::in_interrupt() {
         return f();
     }
     crate::mm::memalloc_scope(crate::task::pf::KMALLOC_MAYFAIL, f)
@@ -132,7 +135,7 @@ pub fn may_fail<R>(f: impl FnOnce() -> R) -> R {
 
 /// This heap allocation is one of a [`may_fail`] scope
 pub fn in_may_fail() -> bool {
-    crate::cpu::try_this_id().is_some()
+    !cfg!(test)
         && !crate::sync::in_interrupt()
         && crate::task::current::current().has_flag(crate::task::pf::KMALLOC_MAYFAIL)
 }
@@ -276,7 +279,7 @@ fn fill<T>(slot: &mut core::mem::MaybeUninit<T>, f: impl FnOnce() -> T) {
 
 /// `Arc::<[T]>::from(s)`, or ENOMEM (a refcounted copy of a slice:
 /// Linux's external_name)
-pub fn try_arc_slice<T: Copy>(s: &[T]) -> Result<Arc<[T]>, KernelError> {
+fn try_arc_slice<T: Copy>(s: &[T]) -> Result<Arc<[T]>, KernelError> {
     let counts = Layout::new::<[AtomicUsize; 2]>();
     let data = Layout::array::<T>(s.len()).map_err(|_| KernelError::OutOfMemory)?;
     let (l, _) = counts.extend(data).map_err(|_| KernelError::OutOfMemory)?;
@@ -344,9 +347,8 @@ fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelErro
     if crate::mm::alloc::fault_inject::should_failslab() {
         return Err(KernelError::OutOfMemory);
     }
-    // Host tests (std's allocator) and CPUs without per-CPU data yet
-    // (early boot) allocate directly
-    if cfg!(test) || crate::cpu::try_this_id().is_none() {
+    // Host tests (std's allocator) allocate directly
+    if cfg!(test) {
         return Ok(make());
     }
     // ArcInner layouts are never zero-sized (the counts)
@@ -391,7 +393,10 @@ fn reserved<R>(layout: Layout, make: impl FnOnce() -> R) -> Result<R, KernelErro
 /// the caller set none.
 #[inline]
 pub fn take_reserved(layout: Layout) -> Option<*mut u8> {
-    let r = RESERVE.get(crate::cpu::try_this_id()?);
+    if cfg!(test) {
+        return None;
+    }
+    let r = RESERVE.this();
     if r.ptr.load(Relaxed).is_null()
         || !crate::sync::irqs_disabled()
         || r.size.load(Relaxed) != layout.size()
@@ -408,7 +413,7 @@ pub fn take_reserved(layout: Layout) -> Option<*mut u8> {
 }
 
 /// Boot check that `Arc` takes the reserved block for a few layouts
-pub fn selftest() -> bool {
+pub fn selftest() -> crate::selftest::TestResult {
     #[repr(align(64))]
     struct Big([u8; 200]);
     let ok = try_arc(1u8).is_ok()
@@ -424,16 +429,22 @@ pub fn selftest() -> bool {
         })
         .is_ok();
     // Nothing left over (a leftover panics in debug builds already)
-    ok && Big([1; 200]).0[0] == 1
+    let pass = ok
+        && Big([1; 200]).0[0] == 1
         && RESERVE.this().ptr.load(Relaxed).is_null()
         && UNTAKEN.load(Relaxed) == 0
-        && gfp_selftest()
+        && gfp_selftest();
+    if pass {
+        Ok(())
+    } else {
+        Err(("kalloc_arc_reserve", UNTAKEN.load(Relaxed) as u64))
+    }
 }
 
 /// Boot check that an interrupt handler's `Arc` is served from the
 /// block reserved for it, as a thread's: made on another CPU, in its
 /// call-function interrupt (none to ask on a single CPU)
-pub fn irq_selftest() -> bool {
+pub fn irq_selftest() -> crate::selftest::TestResult {
     /// 0: not run, 1: an Arc was made in an interrupt handler, 2: not
     static MADE: AtomicUsize = AtomicUsize::new(0);
     fn make() {
@@ -453,7 +464,11 @@ pub fn irq_selftest() -> bool {
         crate::smp::smp_call_function_many(&one, make, true);
     }
     crate::arch::preempt_enable();
-    cpu.is_none() || (MADE.load(Relaxed) == 1 && UNTAKEN.load(Relaxed) == 0)
+    if cpu.is_none() || (MADE.load(Relaxed) == 1 && UNTAKEN.load(Relaxed) == 0) {
+        Ok(())
+    } else {
+        Err(("kalloc_arc_irq", MADE.load(Relaxed) as u64))
+    }
 }
 
 /// Boot check of named GFPs: nesting, the default, and a named
@@ -474,13 +489,17 @@ fn gfp_selftest() -> bool {
 /// Boot check of the heap's GFP in reclaim: the context's, as any
 /// other task's (the page allocator knows a PF_MEMALLOC task and
 /// gives it the reserves; Linux passes GFP_KERNEL there too)
-pub fn reclaim_gfp_selftest() -> bool {
+pub fn reclaim_gfp_selftest() -> crate::selftest::TestResult {
     use crate::mm::alloc::slab::heap_gfp;
     let reclaim = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, heap_gfp);
     let named = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
         with_gfp(Gfp::NOWAIT, heap_gfp)
     });
-    reclaim == Gfp::KERNEL && named == Gfp::NOWAIT && heap_gfp() == Gfp::KERNEL
+    if reclaim == Gfp::KERNEL && named == Gfp::NOWAIT && heap_gfp() == Gfp::KERNEL {
+        Ok(())
+    } else {
+        Err(("heap_gfp_reclaim", 0))
+    }
 }
 
 #[cfg(test)]

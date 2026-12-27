@@ -11,8 +11,8 @@
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 
-use crate::console::{ConsoleDriver, ConsoleFlags, register_console};
-use crate::hw::mmio::IoMem;
+use crate::mm::pgtable::mmio::IoMem;
+use crate::printk::console::{ConsoleDriver, ConsoleFlags, register_console};
 use crate::sync::IrqSpinlock;
 use crate::tty::vt::consw::{BlankMode, Consw, ScrollDir};
 use crate::tty::vt::font::{FontSetResult, KD_FONT_FLAG_DONT_RECALC, VtFont};
@@ -32,8 +32,8 @@ const VGA_FONT_MAP_BYTES: usize = 0x8000;
 const VGA_FONT_WIDTH: u32 = 8;
 
 /// Standard VGA text dimensions.
-pub const VGA_WIDTH: usize = 80;
-pub const VGA_HEIGHT: usize = 25;
+const VGA_WIDTH: usize = 80;
+const VGA_HEIGHT: usize = 25;
 const VGA_MAP_BYTES: usize = 0x8000;
 #[cfg(test)]
 const VGA_BUFFER_BYTES: usize = VGA_WIDTH * VGA_HEIGHT * 2;
@@ -240,7 +240,7 @@ fn probe_vga_buffer(io: &IoMem) -> bool {
 /// Map and probe the legacy `0xB8000` VGA text aperture (returns `None` when a
 /// linear firmware framebuffer is active or VGA RAM does not respond).
 fn probe_legacy_vga() -> Option<IoMem> {
-    if crate::gfx::has_boot_framebuffer() {
+    if crate::gfx::fb::has_boot_framebuffer() {
         return None;
     }
     let base = NonNull::new(super::paging::phys_to_virt(VGA_BUFFER_PHYS))?;

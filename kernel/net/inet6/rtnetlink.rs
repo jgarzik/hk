@@ -7,11 +7,12 @@
 //! `net::core::fib_rules`.)
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl;
+use crate::net::inet::fib;
 use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, IFA_F_PERMANENT};
 use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, Fib6Entry, IP6_RT_PRIO_USER};
@@ -19,63 +20,355 @@ use crate::net::inet6::ifaddr::{IFA_F_NODAD, Inet6Ifaddr, inet6_del_ifa, inet6_i
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::inet6::route::{Flowi6, ip6_route_output};
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size, nlmsg_new};
-use crate::net::netlink::rtnetlink::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE};
-use crate::net::netlink::{ExtAck, NETLINK_ROUTE, NlInfo, NlSock, kernel_skb, notify as nl_notify};
-use crate::net::rtnl;
-use crate::net::uapi::INFINITY_LIFE_TIME;
-use crate::net::uapi::{
-    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType,
+use crate::net::netlink::policy::{DEPRECATED_STRICT, Kind, Policy, table};
+use crate::net::netlink::rtnetlink::{
+    DumpCtx, DumpCursor, DumpStart, RTM_DELADDR, RTM_DELROUTE, RTM_GETADDR, RTM_GETROUTE,
+    RTM_NEWADDR, RTM_NEWROUTE, RTNL_FLAG_NONE, RtnlAfOps, fill_netconf_dev, reply,
+    rtnl_af_register, rtnl_handler, rtnl_register_many,
 };
+use crate::net::netlink::{
+    ExtAck, NETLINK_ROUTE, NLM_F_DUMP_FILTERED, NlInfo, NlSock, kernel_skb, notify as nl_notify,
+    sflags,
+};
+use crate::net::uapi::{
+    IFA_ADDRESS, IFA_CACHEINFO, IFA_FLAGS, IFA_LOCAL, IFA_MAX, IFA_PROTO, IFA_RT_PRIORITY,
+    IFA_TARGET_NETNSID, INFINITY_LIFE_TIME, NETCONFA_FORWARDING, NETCONFA_IFINDEX,
+    NETCONFA_IFINDEX_ALL as NETCONFA_ALL, NETCONFA_IFINDEX_DEFAULT as NETCONFA_DEFAULT,
+    NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN, NETCONFA_MC_FORWARDING, NETCONFA_PROXY_NEIGH,
+    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTA_CACHEINFO, RTA_DST, RTA_GATEWAY,
+    RTA_IIF, RTA_MARK, RTA_MAX, RTA_METRICS, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SRC,
+    RTA_TABLE, RTM_DELNETCONF, RTM_GETNETCONF, RTM_NEWNETCONF, RTPROT_KERNEL, RouteType,
+};
+use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 
-pub use crate::net::uapi::AF_INET6;
-pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
-pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
+use crate::net::uapi::AF_INET6;
+const RTNLGRP_IPV6_IFADDR: u32 = 9;
+const RTNLGRP_IPV6_ROUTE: u32 = 11;
 pub const RTNLGRP_IPV6_NETCONF: u32 = 25;
-
-// IFA_*
-const IFA_ADDRESS: u16 = 1;
-const IFA_LOCAL: u16 = 2;
-const IFA_CACHEINFO: u16 = 6;
-const IFA_FLAGS: u16 = 8;
-const IFA_RT_PRIORITY: u16 = 9;
-const IFA_PROTO: u16 = 11;
-const IFA_MAX: u16 = 12;
-
-// RTA_*
-const RTA_DST: u16 = 1;
-const RTA_SRC: u16 = 2;
-const RTA_IIF: u16 = 3;
-const RTA_OIF: u16 = 4;
-const RTA_GATEWAY: u16 = 5;
-const RTA_PRIORITY: u16 = 6;
-const RTA_PREFSRC: u16 = 7;
-const RTA_METRICS: u16 = 8;
-const RTA_CACHEINFO: u16 = 12;
-const RTA_TABLE: u16 = 15;
-const RTA_MARK: u16 = 16;
-const RTA_MAX: u16 = 30;
 
 // RTAX_*
 const RTAX_MTU: u16 = 2;
 const RTAX_HOPLIMIT: u16 = 10;
-
-// NETCONFA_*
-const NETCONFA_IFINDEX: u16 = 1;
-const NETCONFA_FORWARDING: u16 = 2;
-const NETCONFA_MC_FORWARDING: u16 = 4;
-const NETCONFA_PROXY_NEIGH: u16 = 5;
-const NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN: u16 = 6;
-const NETCONFA_ALL: i32 = -1;
-const NETCONFA_DEFAULT: i32 = -2;
 
 // IFLA_INET6_*
 const IFLA_INET6_FLAGS: u16 = 1;
 const IFLA_INET6_CONF: u16 = 2;
 const IFLA_INET6_ADDR_GEN_MODE: u16 = 8;
 
+const RTM_F_CLONED: u32 = 0x200;
+const RTM_F_PREFIX: u32 = 0x800;
+
+static ADDR6_DUMP_POLICY: Policy = Policy::new(&table::<{ IFA_MAX as usize + 1 }>(&[(
+    IFA_TARGET_NETNSID,
+    Kind::S32,
+)]));
+
+static ROUTE6_DUMP_POLICY: Policy = Policy::new(&table::<{ RTA_MAX as usize + 1 }>(&[
+    (RTA_OIF, Kind::U32),
+    (RTA_TABLE, Kind::U32),
+]));
+
+/// Register `AF_INET6` rtnetlink handlers and `IFLA_AF_SPEC` callbacks.
+pub fn init() {
+    rtnl_af_register(
+        AF_INET6,
+        RtnlAfOps {
+            validate_link_af: |b, _ext| validate_link_af6(b),
+            set_link_af: |_r, _net, dev, b, _ext| set_link_af6(dev, b),
+        },
+    );
+    rtnl_register_many(&[
+        rtnl_handler(
+            AF_INET6,
+            RTM_NEWADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(newaddr6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_DELADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(deladdr6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETADDR,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(dump_start_addr6),
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_NEWROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(newroute6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_DELROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(delroute6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETROUTE,
+            None,
+            RTNL_FLAG_NONE,
+            Some(getroute6),
+            Some(dump_start_route6),
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETNETCONF,
+            None,
+            RTNL_FLAG_NONE,
+            Some(getnetconf6),
+            Some(dump_start_netconf6),
+        ),
+    ]);
+}
+
+struct Addr6Cursor {
+    only: u32,
+}
+
+impl DumpCursor for Addr6Cursor {
+    fn fill(
+        &mut self,
+        sk: &NlSock,
+        nb: &mut NlBuf<'_>,
+        ctx: &mut DumpCtx,
+    ) -> Result<bool, KernelError> {
+        let net = sk.net();
+        let (f, seq, pid, only) = (ctx.flags, ctx.seq, ctx.pid, self.only);
+        let g = crate::sync::rcu::read_lock();
+        let addrs6 = net
+            .devices_rcu(&g)
+            .filter(|d| only == 0 || d.ifindex() == only)
+            .flat_map(|d| d.in6_dev().addrs_rcu(&g).map(move |a| (d, a)))
+            .map(|(d, a)| ([d.ifindex(), 0, 0, 0], (d, a)));
+        ctx.take(nb, addrs6, |nb, (d, a)| {
+            fill_addr6(nb, d, a, RTM_NEWADDR, f, seq, pid)
+        })
+    }
+}
+
+fn dump_start_addr6(
+    sk: &NlSock,
+    _h: &Hdr,
+    _family: u8,
+    p: &[u8],
+) -> Result<DumpStart, KernelError> {
+    use KernelError::InvalidArgument as E;
+    if !sk.has_flag(sflags::STRICT_CHK) {
+        return DumpStart::new(Addr6Cursor { only: 0 }, 0);
+    }
+    if p.len() < 8 {
+        return DumpStart::bad(E, "ipv6: Invalid header for address dump request");
+    }
+    if p[1] != 0 || p[2] != 0 || p[3] != 0 {
+        return DumpStart::bad(E, "ipv6: Invalid values in header for address dump request");
+    }
+    let ifindex = u32::from_ne_bytes([p[4], p[5], p[6], p[7]]);
+    let extra = if ifindex != 0 { NLM_F_DUMP_FILTERED } else { 0 };
+    let ext = ExtAck::default();
+    match Attrs::checked(&p[8..], &ADDR6_DUMP_POLICY, DEPRECATED_STRICT, &ext) {
+        Err(e) => return DumpStart::error(e, ext.get_msg()),
+        Ok(a) if a.has(IFA_TARGET_NETNSID) => {
+            return DumpStart::bad(E, "ipv6: Invalid target network namespace id");
+        }
+        Ok(a) if (1..=IFA_MAX).any(|t| a.has(t)) => {
+            return DumpStart::bad(E, "ipv6: Unsupported attribute in dump request");
+        }
+        Ok(_) => {}
+    }
+    if ifindex != 0 && sk.net().dev_get_by_index(ifindex).is_none() {
+        return DumpStart::error(KernelError::NoDevice, None);
+    }
+    DumpStart::new(Addr6Cursor { only: ifindex }, extra)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Route6Filter {
+    table: u32,
+    protocol: u8,
+    rtype: u8,
+    oif: u32,
+}
+
+impl Route6Filter {
+    fn matches(&self, e: &Fib6Entry) -> bool {
+        (self.protocol == 0 || e.proto == self.protocol)
+            && (self.rtype == 0 || e.rtype as u8 == self.rtype)
+            && (self.oif == 0 || e.dev.as_ref().is_some_and(|d| d.ifindex() == self.oif))
+    }
+}
+
+fn route6_pos(table: u32, dst_len: u8) -> [u32; 4] {
+    [
+        fib::table_pos(table),
+        128 - u32::from(dst_len.min(128)),
+        0,
+        0,
+    ]
+}
+
+struct Route6Cursor {
+    filter: Route6Filter,
+}
+
+impl DumpCursor for Route6Cursor {
+    fn fill(
+        &mut self,
+        sk: &NlSock,
+        nb: &mut NlBuf<'_>,
+        ctx: &mut DumpCtx,
+    ) -> Result<bool, KernelError> {
+        let net = sk.net();
+        let (f, seq, pid, rf) = (ctx.flags, ctx.seq, ctx.pid, self.filter);
+        let g = crate::sync::rcu::read_lock();
+        let rts6 = net
+            .fib6
+            .tables(&g)
+            .filter(|t| rf.table == 0 || t.id == rf.table)
+            .flat_map(|t| {
+                t.entries(&g)
+                    .filter(|e| !e.is_dead())
+                    .filter(move |e| rf.matches(e))
+                    .map(move |e| (route6_pos(t.id, e.dst_len), e))
+            });
+        ctx.take(nb, rts6, |nb, e| {
+            fill_route6(nb, e, RTM_NEWROUTE, f, seq, pid)
+        })
+    }
+}
+
+fn dump_start_route6(
+    sk: &NlSock,
+    _h: &Hdr,
+    _family: u8,
+    p: &[u8],
+) -> Result<DumpStart, KernelError> {
+    use KernelError::InvalidArgument as E;
+    let rtm_flags = if p.len() >= 12 {
+        u32::from_ne_bytes([p[8], p[9], p[10], p[11]])
+    } else {
+        0
+    };
+    if !sk.has_flag(sflags::STRICT_CHK) {
+        return if rtm_flags & RTM_F_PREFIX != 0 {
+            DumpStart::empty()
+        } else {
+            DumpStart::new(
+                Route6Cursor {
+                    filter: Route6Filter::default(),
+                },
+                0,
+            )
+        };
+    }
+    if p.len() < 12 {
+        return DumpStart::bad(E, "Invalid header for FIB dump request");
+    }
+    if p[1] != 0 || p[2] != 0 || p[3] != 0 || p[6] != 0 {
+        return DumpStart::bad(E, "Invalid values in header for FIB dump request");
+    }
+    if rtm_flags & !(RTM_F_CLONED | RTM_F_PREFIX) != 0 {
+        return DumpStart::bad(E, "Invalid flags for FIB dump request");
+    }
+    let ext = ExtAck::default();
+    let a = match Attrs::checked(&p[12..], &ROUTE6_DUMP_POLICY, DEPRECATED_STRICT, &ext) {
+        Ok(a) => a,
+        Err(e) => return DumpStart::error(e, ext.get_msg()),
+    };
+    let mut rf = Route6Filter {
+        table: u32::from(p[4]),
+        protocol: p[5],
+        rtype: p[7],
+        oif: 0,
+    };
+    for t in (1..=RTA_MAX).filter(|&t| a.has(t)) {
+        match t {
+            RTA_TABLE => match a.u32(t) {
+                Ok(v) => rf.table = v.unwrap_or(0),
+                Err(e) => return DumpStart::error(e, ext.get_msg()),
+            },
+            RTA_OIF => match a.u32(t) {
+                Ok(v) => {
+                    rf.oif = v.unwrap_or(0);
+                    if sk.net().dev_get_by_index(rf.oif).is_none() {
+                        return DumpStart::error(KernelError::NoDevice, None);
+                    }
+                }
+                Err(e) => return DumpStart::error(e, ext.get_msg()),
+            },
+            _ => return DumpStart::bad(E, "Unsupported attribute in dump request"),
+        }
+    }
+    if rtm_flags & (RTM_F_PREFIX | RTM_F_CLONED) != 0 {
+        return DumpStart::empty();
+    }
+    DumpStart::new(Route6Cursor { filter: rf }, NLM_F_DUMP_FILTERED)
+}
+
+struct Netconf6Cursor;
+
+impl DumpCursor for Netconf6Cursor {
+    fn fill(
+        &mut self,
+        sk: &NlSock,
+        nb: &mut NlBuf<'_>,
+        ctx: &mut DumpCtx,
+    ) -> Result<bool, KernelError> {
+        let net = sk.net();
+        let (f, seq, pid) = (ctx.flags, ctx.seq, ctx.pid);
+        fill_netconf_dev(
+            net,
+            nb,
+            ctx,
+            |d| &d.in6_dev().cnf,
+            &net.devconf6_all,
+            &net.devconf6_dflt,
+            |nb, ifindex, c| fill_netconf6(nb, ifindex, c, f, seq, pid),
+        )
+    }
+}
+
+fn dump_start_netconf6(
+    sk: &NlSock,
+    _h: &Hdr,
+    _family: u8,
+    p: &[u8],
+) -> Result<DumpStart, KernelError> {
+    if sk.has_flag(sflags::STRICT_CHK) {
+        if p.is_empty() {
+            return DumpStart::bad(
+                KernelError::InvalidArgument,
+                "ipv6: Invalid header for netconf dump request",
+            );
+        }
+        if p.len() > 4 {
+            return DumpStart::bad(
+                KernelError::InvalidArgument,
+                "ipv6: Invalid data after header in netconf dump request",
+            );
+        }
+    }
+    DumpStart::new(Netconf6Cursor, 0)
+}
+
 /// Serialize one IPv6 address as an `RTM_NEWADDR`/`RTM_DELADDR` message.
-pub fn fill_addr6(
+fn fill_addr6(
     nb: &mut NlBuf<'_>,
     dev: &NetDevice,
     ifa: &Inet6Ifaddr,
@@ -86,7 +379,7 @@ pub fn fill_addr6(
 ) -> Result<(), KernelError> {
     let flags = ifa.flags();
     let mut h = [0u8; 8];
-    h[0] = AF_INET6;
+    h[0] = AF_INET6 as u8;
     h[1] = ifa.prefixlen;
     h[2] = (flags & 0xff) as u8;
     h[3] = ifa.scope;
@@ -137,13 +430,7 @@ pub fn notify_addr6(net: &NetNamespace, dev: &NetDevice, ifa: &Inet6Ifaddr, ty: 
 }
 
 /// `RTM_NEWADDR` (`AF_INET6`).
-pub fn newaddr6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    _ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn newaddr6(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
     if p.len() < 8 {
         return Err(KernelError::InvalidArgument);
     }
@@ -230,7 +517,7 @@ pub fn newaddr6(
 }
 
 /// `RTM_DELADDR` (`AF_INET6`).
-pub fn deladdr6(sk: &NlSock, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
+fn deladdr6(sk: &NlSock, _h: &Hdr, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
     if p.len() < 8 {
         return Err(KernelError::InvalidArgument);
     }
@@ -267,7 +554,7 @@ fn cacheinfo6(e: &Fib6Entry) -> [u8; 32] {
 }
 
 /// Serialize one IPv6 FIB entry as `RTM_NEWROUTE`/`RTM_DELROUTE`.
-pub fn fill_route6(
+fn fill_route6(
     nb: &mut NlBuf<'_>,
     e: &Fib6Entry,
     ty: u16,
@@ -276,7 +563,7 @@ pub fn fill_route6(
     pid: u32,
 ) -> Result<(), KernelError> {
     let mut h = [0u8; 12];
-    h[0] = AF_INET6;
+    h[0] = AF_INET6 as u8;
     h[1] = e.dst_len;
     h[2] = e.src_len;
     h[4] = if e.table < 256 { e.table as u8 } else { 0 };
@@ -400,13 +687,7 @@ fn parse_route6_cfg(net: &NetNamespace, p: &[u8]) -> Result<Fib6Config, KernelEr
 }
 
 /// `RTM_NEWROUTE` (`AF_INET6`).
-pub fn newroute6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    _ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn newroute6(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
     let rtnl = rtnl::lock();
     let net = sk.net();
     let mut cfg = parse_route6_cfg(net, p)?;
@@ -445,7 +726,13 @@ pub fn newroute6(
 }
 
 /// `RTM_DELROUTE` (`AF_INET6`).
-pub fn delroute6(sk: &NlSock, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
+fn delroute6(
+    sk: &NlSock,
+    _h: &Hdr,
+    p: &[u8],
+    nl: NlInfo,
+    _ext: &ExtAck,
+) -> Result<(), KernelError> {
     let rtnl = rtnl::lock();
     let net = sk.net();
     let mut cfg = parse_route6_cfg(net, p)?;
@@ -459,7 +746,13 @@ pub fn delroute6(sk: &NlSock, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(),
 }
 
 /// `RTM_GETROUTE` single-destination lookup (`ip -6 route get <dst>`).
-pub fn getroute6(sk: &NlSock, h: &Hdr, p: &[u8]) -> Result<Vec<u8>, KernelError> {
+fn getroute6(
+    sk: &NlSock,
+    h: &Hdr,
+    p: &[u8],
+    _nl: NlInfo,
+    _ext: &ExtAck,
+) -> Result<(), KernelError> {
     if p.len() < 12 {
         return Err(KernelError::InvalidArgument);
     }
@@ -500,11 +793,12 @@ pub fn getroute6(sk: &NlSock, h: &Hdr, p: &[u8]) -> Result<Vec<u8>, KernelError>
     let mut buf = nlmsg_new(cap)?;
     let mut nb = NlBuf::new(&mut buf, cap);
     fill_route6(&mut nb, &e, RTM_NEWROUTE, 0, h.seq, sk.portid())?;
-    Ok(buf)
+    reply(sk, buf);
+    Ok(())
 }
 
 /// Serialize one `RTM_NEWNETCONF` (`AF_INET6`) message.
-pub fn fill_netconf6(
+fn fill_netconf6(
     nb: &mut NlBuf<'_>,
     ifindex: i32,
     cnf: &devconf::DevConf6,
@@ -512,8 +806,7 @@ pub fn fill_netconf6(
     seq: u32,
     pid: u32,
 ) -> Result<(), KernelError> {
-    const RTM_NEWNETCONF: u16 = 80;
-    let h = [AF_INET6, 0, 0, 0];
+    let h = [AF_INET6 as u8, 0, 0, 0];
     let m = nb.msg_put(RTM_NEWNETCONF, nlflags, seq, pid, &h)?;
     let r = (|| {
         nb.put_u32(NETCONFA_IFINDEX, ifindex as u32)?;
@@ -573,9 +866,9 @@ pub fn notify_netconf6_del(net: &NetNamespace, dev: &NetDevice) {
         return;
     };
     let mut nb = NlBuf::new(&mut buf, cap);
-    let h = [AF_INET6, 0, 0, 0];
+    let h = [AF_INET6 as u8, 0, 0, 0];
     let ok = nb
-        .msg_put(crate::net::inet::netconf::RTM_DELNETCONF, 0, 0, 0, &h)
+        .msg_put(RTM_DELNETCONF, 0, 0, 0, &h)
         .and_then(|m| {
             let r = nb.put_u32(NETCONFA_IFINDEX, dev.ifindex());
             nb.msg_close(m, r)
@@ -592,15 +885,19 @@ pub fn notify_netconf6_del(net: &NetNamespace, dev: &NetDevice) {
 }
 
 /// `RTM_GETNETCONF` single-entry get (`AF_INET6`).
-pub fn getnetconf6(
-    net: &NetNamespace,
+fn getnetconf6(
+    sk: &NlSock,
+    h: &Hdr,
     p: &[u8],
-    seq: u32,
-    pid: u32,
-) -> Result<Vec<u8>, KernelError> {
+    _nl: NlInfo,
+    _ext: &ExtAck,
+) -> Result<(), KernelError> {
     if p.len() < 4 {
         return Err(KernelError::InvalidArgument);
     }
+    let net = sk.net();
+    let seq = h.seq;
+    let pid = sk.portid();
     let a = Attrs::parse(&p[4..], 8)?;
     let ifindex = a
         .u32(NETCONFA_IFINDEX)?
@@ -621,11 +918,12 @@ pub fn getnetconf6(
         }
         _ => return Err(KernelError::InvalidArgument),
     }
-    Ok(buf)
+    reply(sk, buf);
+    Ok(())
 }
 
 /// Validate `IFLA_AF_SPEC` -> `AF_INET6` attributes in `RTM_NEWLINK`/`RTM_SETLINK`.
-pub fn validate_link_af6(b: &[u8]) -> Result<(), KernelError> {
+fn validate_link_af6(b: &[u8]) -> Result<(), KernelError> {
     let a = Attrs::parse(b, 12)?;
     if let Some(m) = a.u8(IFLA_INET6_ADDR_GEN_MODE)?
         && m > 3
@@ -636,7 +934,7 @@ pub fn validate_link_af6(b: &[u8]) -> Result<(), KernelError> {
 }
 
 /// Apply `IFLA_AF_SPEC` -> `AF_INET6` attributes (`IFLA_INET6_ADDR_GEN_MODE`, `IFLA_INET6_CONF`).
-pub fn set_link_af6(dev: &NetDevice, b: &[u8]) -> Result<(), KernelError> {
+fn set_link_af6(dev: &NetDevice, b: &[u8]) -> Result<(), KernelError> {
     let a = Attrs::parse(b, 12)?;
     if let Some(m) = a.u8(IFLA_INET6_ADDR_GEN_MODE)? {
         dev.in6_dev().cnf.set(ci::ADDR_GEN_MODE, i32::from(m));

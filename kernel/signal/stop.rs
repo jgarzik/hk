@@ -30,7 +30,7 @@ use crate::task::Task;
 use crate::task::sched::WakeMode;
 
 /// SignalStruct.flags' stop bits (Linux SIGNAL_STOP_*, SIGNAL_CLD_*)
-pub mod flags {
+mod flags {
     /// The group stop is complete (Linux SIGNAL_STOP_STOPPED)
     pub const STOP_STOPPED: u32 = 1 << 0;
     /// SIGCONT ended a stop: WCONTINUED reports it once (Linux
@@ -131,7 +131,7 @@ pub fn clear_pending(s: &mut TaskSignalState, mask: u32) {
 
 /// End JOBCTL_TRAPPING, waking an attach waiting for it (Linux
 /// task_clear_jobctl_trapping: wake_up_bit)
-pub fn clear_trapping(s: &mut TaskSignalState) {
+fn clear_trapping(s: &mut TaskSignalState) {
     if s.jobctl & TRAPPING != 0 {
         s.jobctl &= !TRAPPING;
         trapping_wq(s).wake_all();
@@ -167,7 +167,7 @@ fn participate(g: &mut Group<'_>, s: &mut TaskSignalState) -> bool {
 /// interruptible sleep; a fatal one also ends a job-control or ptrace
 /// stop (unless its tracer's request holds that) and wakes a killable
 /// sleep
-pub fn signal_wake_up(t: &Task, s: &mut TaskSignalState, fatal: bool) {
+fn signal_wake_up(t: &Task, s: &mut TaskSignalState, fatal: bool) {
     t.set_sigpending(true);
     let mode = if fatal && !s.frozen() {
         s.jobctl &= !STOPPED;
@@ -176,7 +176,7 @@ pub fn signal_wake_up(t: &Task, s: &mut TaskSignalState, fatal: bool) {
     } else {
         WakeMode::Interruptible
     };
-    super::signal_wake_task(t, mode);
+    super::send::signal_wake_task(t, mode);
 }
 
 /// A tracee has a trap or the end of its tracer to act on (Linux
@@ -191,7 +191,7 @@ pub fn ptrace_signal_wake_up(t: &Task, s: &mut TaskSignalState, resume: bool) {
     } else {
         WakeMode::Interruptible
     };
-    super::signal_wake_task(t, mode);
+    super::send::signal_wake_task(t, mode);
 }
 
 /// A seized tracee is to report a job-control change in a trap (Linux
@@ -286,7 +286,7 @@ pub fn end_for_kill(g: &mut Group<'_>) {
 pub fn do_signal_stop(signr: Option<Signal>) -> bool {
     use crate::task::sched::{SleepState, set_current_state};
     let me = crate::task::current::current();
-    let Some(sig_struct) = me.cpu_group().cloned() else {
+    let Some(sig_struct) = me.signal().cloned() else {
         return false;
     };
     let table = crate::task::tasklist::TASKLIST.read();
@@ -369,10 +369,10 @@ pub fn do_signal_stop(signr: Option<Signal>) -> bool {
 /// A ptrace trap for a job-control event (Linux do_jobctl_trap): a
 /// seized tracee stops with PTRACE_EVENT_STOP (SIGTRAP once the stop is
 /// over), another as for the stop signal
-pub fn do_jobctl_trap() {
+fn do_jobctl_trap() {
     use crate::task::ptrace::{PT_SEIZED, PTRACE_EVENT_STOP};
     let me = crate::task::current::current();
-    let Some(sig_struct) = me.cpu_group().cloned() else {
+    let Some(sig_struct) = me.signal().cloned() else {
         return;
     };
     let seized = {
@@ -427,7 +427,7 @@ pub fn notify_cld() {
     // The task's own reference: nothing is cloned on the common pass
     // with no notice due (Linux tests signal->flags under the siglock
     // get_signal holds)
-    let Some(sig_struct) = me.cpu_group() else {
+    let Some(sig_struct) = me.signal() else {
         return;
     };
     let why = {
@@ -472,7 +472,7 @@ pub fn exit_participate() {
         return;
     };
     let (notify, gone) = {
-        let mut g = me.cpu_group().map(|s| s.jobctl(&sg));
+        let mut g = me.signal().map(|s| s.jobctl(&sg));
         let mut s = sig_of(&me, &sg);
         me.set_flag(crate::task::pf::EXITING);
         let gone = core::mem::take(&mut s.pending);
@@ -497,7 +497,7 @@ pub fn exit_participate() {
 /// SIGNAL_STOP_STOPPED, as has_stopped_jobs reads it), under TASKLIST
 /// (`table`) and its siglock
 pub fn group_stopped(t: &Task, table: &crate::task::tasklist::GlobalTaskTable) -> bool {
-    let Some(s) = t.cpu_group() else {
+    let Some(s) = t.signal() else {
         return false;
     };
     super::lock_sighand_in(t, table)
@@ -543,7 +543,7 @@ pub fn stop_code(sg: &SigGuard<'_>, s: &SignalStruct) -> u32 {
 /// writing: if it is in a group stop it leaves it for a STOP trap
 /// (TRAPPING until the trap is entered, which the attach waits for)
 pub fn attach_stopped(t: &Task) {
-    let Some(sig_struct) = t.cpu_group() else {
+    let Some(sig_struct) = t.signal() else {
         return;
     };
     let rcu = crate::sync::rcu::read_lock();
@@ -564,7 +564,7 @@ pub fn attach_stopped(t: &Task) {
 /// trap pending, an attached one's SIGSTOP pending, so it stops before
 /// its first instruction
 pub fn ptrace_init_child(t: &Task, seized: bool) {
-    let Some(sig_struct) = t.cpu_group() else {
+    let Some(sig_struct) = t.signal() else {
         return;
     };
     let rcu = crate::sync::rcu::read_lock();
@@ -595,7 +595,7 @@ pub fn unlink(t: &Task) {
     let Some(sg) = super::lock_task_sighand(t, &rcu) else {
         return;
     };
-    let sig_struct = t.cpu_group().cloned();
+    let sig_struct = t.signal().cloned();
     let g = sig_struct.as_ref().map(|s| s.jobctl(&sg));
     let mut s = sig_of(t, &sg);
     s.jobctl &= !PTRACE_FROZEN;
@@ -647,7 +647,7 @@ pub fn stop_applies(sig: Signal) -> bool {
     }
     let me = crate::task::current::current();
     let pg = me
-        .cpu_group()
+        .signal()
         .and_then(|s| s.pgrp.get(&crate::sync::rcu::read_lock()));
     pg.is_none_or(|pg| !crate::task::pgrp::pgrp_orphaned(&pg))
 }
@@ -656,7 +656,7 @@ pub fn stop_applies(sig: Signal) -> bool {
 /// progress (counted) or completed (Linux task_join_group_stop), under
 /// TASKLIST's write lock (the clone's insert)
 pub fn join_group_stop(parent: &Task, child: &Task) {
-    let Some(sig_struct) = parent.cpu_group() else {
+    let Some(sig_struct) = parent.signal() else {
         return;
     };
     // One table: CLONE_THREAD shares it

@@ -5,27 +5,25 @@
 //! VGA text console)
 
 pub mod acpi;
+pub mod apic;
 pub mod barrier;
-pub mod context;
+mod context;
 pub mod cpu;
 pub mod cpuinfo;
 pub mod entry;
 pub mod fpu;
 pub mod interrupts;
 pub mod io;
-pub mod ioapic;
 pub mod ioremap;
-pub mod ipi;
 pub mod irq;
 pub mod irq_stack;
-pub mod irqflags;
+mod irqflags;
 pub mod kmap;
-pub mod lapic;
-pub mod module;
+mod module;
 pub mod msr;
 pub mod multiboot2;
 pub mod paging;
-pub mod pci_conf;
+mod pci_conf;
 pub mod percpu;
 pub mod pic;
 pub mod pit;
@@ -33,13 +31,13 @@ pub mod power;
 pub mod process;
 pub mod ptrace;
 pub mod qspin;
-pub mod rtc;
+mod rtc;
 /// The PC's 8250/16550 UARTs: port I/O, so compiled on x86-64 only
 pub mod serial;
 pub mod signal;
 pub mod smp;
 pub mod syscall;
-pub mod tlb;
+mod tlb;
 pub mod tsc;
 pub mod uaccess;
 pub mod uapi;
@@ -208,8 +206,8 @@ impl SchedArch for X86_64Arch {
 // Kernel Initialization Trait Implementations
 
 use crate::arch::{
-    ArchBusOps, EarlyConOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps, LocalTimerOps,
-    MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps,
+    ArchBusOps, EarlyConOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps, PlatformInfo,
+    PlatformOps, PowerOps, SmpOps, TimekeeperOps,
 };
 
 impl HaltOps for X86_64Arch {
@@ -268,6 +266,9 @@ impl EarlyConOps for X86_64Arch {
     }
 }
 
+/// Physical base address of the Local APIC discovered from ACPI MADT.
+static LAPIC_BASE: crate::sync::BootOnce<u64> = crate::sync::BootOnce::new();
+
 impl PlatformOps for X86_64Arch {
     fn numa_init() -> bool {
         // No SRAT: one node
@@ -277,22 +278,40 @@ impl PlatformOps for X86_64Arch {
         })
     }
 
-    fn boot_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
+    fn boot_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
         multiboot2::get_framebuffer()
     }
 
     fn platform_info() -> Option<PlatformInfo> {
         let info = acpi::parse_acpi().ok()?;
+        LAPIC_BASE.set(info.lapic_base);
+        if let Some(ref p) = info.power_info {
+            power::init(p);
+        }
         Some(PlatformInfo {
-            interrupt_controller_base: info.lapic_base,
             cpus: info
                 .cpus
                 .iter()
                 .filter(|c| c.enabled)
                 .map(|c| HwCpuId::from(c.apic_id))
                 .collect(),
-            power_info: info.power_info,
         })
+    }
+
+    fn current_hw_cpu_id() -> HwCpuId {
+        HwCpuId::from(apic::lapic::current_apic_id())
+    }
+
+    fn irq_init() {
+        let lapic_phys = *LAPIC_BASE.expect("LAPIC base not discovered from ACPI");
+        // SAFETY: the Local APIC MMIO page from ACPI MADT
+        let ic_virt =
+            unsafe { crate::mm::pgtable::ioremap::ioremap(lapic_phys, crate::mm::PAGE_SIZE) }
+                .unwrap_or_else(|e| panic!("cannot map the local APIC: {e:?}"));
+        // SAFETY: the LAPIC MMIO page just mapped, on the BSP, once
+        unsafe {
+            apic::lapic::LocalApic::init(ic_virt as u64);
+        }
     }
 }
 
@@ -300,41 +319,19 @@ impl SmpOps for X86_64Arch {
     fn smp_init(platform: &PlatformInfo) -> usize {
         smp::init(&platform.cpus)
     }
-
-    fn enable_ap_scheduling() {
-        smp::enable_ap_scheduling();
-    }
-}
-
-impl LocalTimerOps for X86_64Arch {
-    const TIMER_VECTOR: u8 = interrupts::LAPIC_TIMER_VECTOR;
-
-    unsafe fn init_local_interrupt_controller(base_virt: u64) {
-        // SAFETY: caller guarantees `base_virt` is the mapped LAPIC MMIO
-        // page, on the boot CPU before the others start
-        unsafe {
-            lapic::LocalApic::init(base_virt);
-        }
-    }
-
-    fn current_hw_cpu_id() -> HwCpuId {
-        HwCpuId::from(lapic::current_apic_id())
-    }
-
-    fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32 {
-        lapic::calibrate_and_start_timer(vector, interval_ms)
-    }
 }
 
 impl TimekeeperOps for X86_64Arch {
-    type ClockSource = tsc::TscClockSource;
-
-    fn init_clock_source() -> Option<Self::ClockSource> {
-        tsc::TscClockSource::new()
+    fn timer_init(interval_ms: u32) -> u32 {
+        apic::lapic::calibrate_and_start_timer(interrupts::LAPIC_TIMER_VECTOR, interval_ms)
     }
 
-    fn clock_frequency(source: &Self::ClockSource) -> u64 {
-        source.frequency_hz()
+    fn timer_start_ap(interval_ms: u32) {
+        apic::lapic::start_timer_on_ap(interrupts::LAPIC_TIMER_VECTOR, interval_ms);
+    }
+
+    fn clock_freq() -> Option<u64> {
+        Some(tsc::clock_freq())
     }
 
     fn read_cycles() -> u64 {
@@ -347,10 +344,6 @@ impl TimekeeperOps for X86_64Arch {
 }
 
 impl PowerOps for X86_64Arch {
-    fn power_init(info: &PowerInfo) {
-        power::init(info);
-    }
-
     fn power_enable() {
         power::enable();
     }
@@ -436,12 +429,6 @@ impl MemoryLayoutOps for X86_64Arch {
     }
 }
 
-impl ExceptionOps for X86_64Arch {
-    fn init_exceptions() {
-        // No-op on x86_64 - exception handling (IDT, PIC) is done in early_init()
-    }
-}
-
 impl InitramfsOps for X86_64Arch {
     fn get_initramfs() -> crate::fs::filesystems::ramfs::cpio::Initrd {
         let (start, end) = crate::arch::x86_64::multiboot2::initrd_range()
@@ -461,6 +448,10 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     // SAFETY: first thing on the boot CPU: nothing used a per-CPU
     // variable yet
     unsafe { crate::cpu::setup_boot_area() };
+    // GDT must precede `percpu::init_bsp_early()` because `init_gdt()`
+    // loads `gs` with `KERNEL_DATA_SELECTOR`, which zeroes `MSR_GS_BASE`.
+    cpu::init_gdt();
+    percpu::init_bsp_early();
     // SAFETY: the bootloader's info structure (RDI), in memory the boot
     // tables map; it and its modules are reserved (memblock_init)
     unsafe { multiboot2::set_boot(multiboot_info) };
@@ -477,7 +468,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
 
     // Initialize COM1 hardware so earlycon (if requested) and panic fallback work.
     serial::init_serial_hardware();
-    crate::console::init_earlycon();
+    crate::printk::console::init_earlycon();
     vgacon::init_early_vgacon();
 
     // Messages before real console attach are buffered (or sent to earlycon)
@@ -492,7 +483,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     // Register serial console (VT console with vgacon/fbcon attaches in kmain)
     serial::init_serial_console();
 
-    // Initialize architecture-specific code (GDT, IDT, PIC, PIT)
+    // Initialize architecture-specific code (CPU features, IDT, PIC, PIT)
     early_init();
 
     // Continue to main kernel
@@ -501,11 +492,11 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
 
 /// Early architecture initialization (before heap)
 pub fn early_init() {
-    // Initialize GDT and TSS (includes IST stacks)
-    cpu::init_gdt();
-
-    // Verify CPU features (x86-64, SSE2, NX)
+    // Verify CPU features (x86-64, SSE2, NX, RDTSCP)
     cpu::check_cpu_features();
+
+    // Now that RDTSCP support is verified, program BSP's IA32_TSC_AUX
+    percpu::set_tsc_aux_bsp();
 
     // Enable NX bit support in page tables (requires EFER.NXE)
     cpu::enable_nx();
@@ -515,7 +506,7 @@ pub fn early_init() {
     // SMEP: prevents kernel from executing user pages
     // SMAP: prevents kernel from accessing user pages without explicit stac/clac
     uaccess::enable_smep();
-    uaccess::enable_smap();
+    uaccess::enable_smap(true);
 
     // Enable x87/SSE(/AVX) for user tasks; pick XSAVE or FXSAVE
     fpu::init_cpu(true);

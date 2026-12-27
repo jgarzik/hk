@@ -68,11 +68,11 @@
 //! - Wakeups (`Sock.wq`, `peer_wait`) happen after unlocking; queued
 //!   messages and their files are always dropped with no lock held.
 
-pub mod dgram;
+mod dgram;
 mod diag;
 pub mod gc;
 pub mod scm;
-pub mod stream;
+mod stream;
 
 use crate::util::kalloc::{try_arc, try_arc_cyclic, try_box};
 use crate::util::string::strnlen;
@@ -85,17 +85,19 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering}
 
 use crate::sync::{SpinRwLock, Spinlock, SpinlockGuard};
 
-use crate::fs::filesystems::proc::seq::SeqBuf;
 use crate::fs::path_ref::Path;
+use crate::fs::seq_file::SeqBuf;
 use crate::io::fasync::{POLL_HUP, POLL_IN};
 use crate::io::poll::{POLLOUT, POLLWRBAND, POLLWRNORM};
+use crate::net::core::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
+use crate::net::core::sock::{
+    RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, SO_INQ, SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD,
+    SO_RIGHTS_NOTRUNC, SOL_SOCKET, Sock, WakeHow, peercred_bytes, sf,
+};
 use crate::net::msg::{RecvMsg, SendMsg};
-use crate::net::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
-use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::socket::{
-    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SO_INQ, SO_PEERCRED,
-    SO_PEERGROUPS, SO_PEERPIDFD, SO_RIGHTS_NOTRUNC, SOCK_DGRAM, SOCK_RAW, SOCK_SEQPACKET,
-    SOCK_STREAM, SOL_SOCKET,
+    AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
+    SOCK_SEQPACKET, SOCK_STREAM,
 };
 use crate::net::{NetNamespace, NetRef};
 use crate::sync::Mutex as SMutex;
@@ -106,11 +108,11 @@ use core::pin::Pin;
 
 use scm::{Creds, FpList};
 
-pub const PF_UNIX: i32 = 1;
+const PF_UNIX: i32 = 1;
 /// offsetof(struct sockaddr_un, sun_path)
 pub const SUN_PATH: usize = 2;
 /// sizeof(struct sockaddr_un)
-pub const SOCKADDR_UN_LEN: usize = 110;
+const SOCKADDR_UN_LEN: usize = 110;
 
 /// Socket states (Linux reuses the TCP numbers)
 pub const ESTABLISHED: u8 = 1;
@@ -156,7 +158,7 @@ impl PeerCred {
             crate::task::with_current_cred(|c| (c.euid.raw(), c.egid.raw(), c.groups.clone()));
         Self {
             pid: crate::task::pid::find_pid(
-                &crate::ns::INIT_PID_NS,
+                crate::ns::init_pid_ns(),
                 crate::task::current::current_pid() as u32,
             ),
             uid,
@@ -166,27 +168,13 @@ impl PeerCred {
     }
 }
 
-/// A sender's buffer charge for one message, returned when the skb is
-/// freed (Linux skb->sk + sock_wfree, the skb destructor)
-pub struct Wmem {
-    /// The sender (its address is the message's source)
-    pub from: Arc<UnixSock>,
-    truesize: usize,
-}
-
-impl Drop for Wmem {
-    /// Linux sock_wfree: return the charge, wake a blocked writer
-    fn drop(&mut self) {
-        self.from.wfree(self.truesize);
-    }
-}
-
 /// What a queued AF_UNIX message keeps beside its bytes (Linux UNIXCB
 /// and the skb's owner). Queued messages and the files they carry are
-/// freed only with no spin lock held: their drop returns the charge
-/// (waking writers) and may release sockets.
+/// freed only with no spin lock held: their drop returns the `SkBuff.sk`
+/// charge (waking writers) and may release sockets.
 pub struct UnixCb {
-    pub wmem: Wmem,
+    /// The sender (its address is the message's source)
+    pub from: Arc<UnixSock>,
     pub creds: Option<Creds>,
     /// The files (Linux UNIXCB.fp): changed only by the `iolock`
     /// holder (the reader that takes them, a peek that copies them);
@@ -202,18 +190,13 @@ pub struct UnixCb {
     pub embryo: Option<Arc<UnixSock>>,
 }
 
-/// A message from `from` of `data`, charged to it (call `wmem_wait`
-/// first), allocated directly inside its `Arc` so the ~400 B `SkBuff`
-/// never sits on the syscall stack.
+/// A message from `from` of `data`, charged to it via `SkBuff::set_owner_w`
+/// (call `sk.wmem_wait` first), allocated directly inside its `Arc` so the
+/// ~400 B `SkBuff` never sits on the syscall stack.
 fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<Arc<SkBuff>, KernelError> {
     let truesize = data.len() + SKB_OVERHEAD;
-    from.wmem.fetch_add(truesize, Ordering::AcqRel);
-    let wmem = Wmem {
-        from: from.clone(),
-        truesize,
-    };
     let cb = try_box(UnixCb {
-        wmem,
+        from: from.clone(),
         creds: None,
         fp: Spinlock::new(None),
         consumed: AtomicUsize::new(0),
@@ -224,7 +207,10 @@ fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<Arc<SkBuff>, KernelEr
         crate::util::kalloc::try_arc_gfp_with(crate::mm::alloc::page_alloc::Gfp::KERNEL, || {
             SkBuff::from_vec(data)
         })?;
-    Arc::get_mut(&mut skb).expect("unix_skb: unshared").cb = SkbCb::Unix(cb);
+    let raw = Arc::get_mut(&mut skb).expect("unix_skb: unshared");
+    raw.set_truesize(truesize);
+    raw.set_owner_w(from.clone());
+    raw.cb = SkbCb::Unix(cb);
     Ok(skb)
 }
 
@@ -322,8 +308,6 @@ pub struct UnixSock {
     /// (0 = none; Linux peer_wake.private): set under that socket's
     /// `relay`, cleared under it or by the relay wakeup
     peer_wake_to: AtomicUsize,
-    /// Bytes charged for our messages not yet consumed (sk_wmem_alloc)
-    wmem: AtomicUsize,
     /// Released (Linux SOCK_DEAD), set under `st`
     dead: AtomicBool,
     /// Queue length limit (Linux sk_max_ack_backlog)
@@ -543,7 +527,7 @@ fn find_bsd(inode: &crate::fs::Inode) -> Option<Arc<UnixSock>> {
             // bucket's spin lock (Linux d_backing_inode == i)
             p.dentry
                 .d_inode_rcu(&crate::sync::rcu::read_lock())
-                .is_some_and(|i| core::ptr::eq(i, inode))
+                .is_some_and(|i| i.ptr_eq(inode))
         })
     });
     drop(b);
@@ -573,7 +557,6 @@ impl UnixSock {
             peer_wait: WaitQueue::new(),
             relay: Spinlock::new(()),
             peer_wake_to: AtomicUsize::new(0),
-            wmem: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             backlog: AtomicU32::new(qlen),
             inq_cmsg: AtomicBool::new(false),
@@ -674,39 +657,7 @@ impl UnixSock {
 
     /// Linux unix_writable: under a quarter of sndbuf in flight
     fn writable(&self) -> bool {
-        self.state() != LISTEN && self.wmem.load(Ordering::Acquire) * 4 <= self.sk.sndbuf() as usize
-    }
-
-    /// Linux sock_wfree + unix_write_space
-    fn wfree(&self, truesize: usize) {
-        self.wmem.fetch_sub(truesize, Ordering::AcqRel);
-        if self.writable() {
-            self.sk.write_space();
-        }
-    }
-
-    /// Wait until a message may be charged (Linux sock_alloc_send_pskb):
-    /// a pending error first, EPIPE after SHUT_WR, then room below
-    /// sndbuf (one message may overshoot it); SO_SNDTIMEO starts anew
-    /// with each call
-    fn wmem_wait(&self, nonblock: bool) -> Result<(), KernelError> {
-        let mut timeo = self.sk.snd_timeo(nonblock);
-        loop {
-            if let Some(e) = self.sk.take_err() {
-                return Err(e);
-            }
-            if self.sk.shutdown() & SEND_SHUTDOWN != 0 {
-                return Err(KernelError::BrokenPipe);
-            }
-            if self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize {
-                return Ok(());
-            }
-            timeo = self.sk.wait_room(timeo, || {
-                self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize
-                    || self.sk.has_err()
-                    || self.sk.shutdown() & SEND_SHUTDOWN != 0
-            })?;
-        }
+        self.state() != LISTEN && self.sk.wmem() * 4 <= self.sk.sndbuf() as usize
     }
 
     /// Lock two sockets' `st` in address order (Linux
@@ -896,6 +847,7 @@ impl UnixSock {
         drop(q);
         self.relay_wake();
         drop(path);
+        self.sk.free();
         gc::schedule(None);
     }
 
@@ -947,7 +899,7 @@ impl UnixSock {
         // visible, an unmapped id the overflow id (Linux cred_to_ucred:
         // pid_vnr, from_kuid_munged, from_kgid_munged)
         let ns = crate::ns::current_user_ns();
-        OptOut::Bytes(crate::net::socket::peercred_bytes(c.map(|c| {
+        OptOut::Bytes(peercred_bytes(c.map(|c| {
             let pid = c.pid.as_ref().map_or(0, |p| p.vnr()) as i32;
             (pid, ns.from_kuid_munged(c.uid), ns.from_kgid_munged(c.gid))
         })))
@@ -1081,8 +1033,8 @@ fn find_other(net: &NetNamespace, a: &[u8], stype: i32) -> Result<Arc<UnixSock>,
             .ok_or(KernelError::ConnectionRefused);
     }
     let (path, _) = bsd_name(a)?;
-    let d = crate::fs::namei::lookup_path(&path)?;
-    let inode = d.get_inode().ok_or(KernelError::NotFound)?;
+    let p = crate::fs::namei::kern_path(&path, crate::fs::LookupFlags::open())?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     crate::task::with_current_cred(|c| {
         crate::fs::dac::permission_as(c, &inode, crate::fs::MAY_WRITE)
     })?;
@@ -1168,7 +1120,7 @@ impl ProtoOps for UnixSock {
 
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
-            SIOCOUTQ => self.wmem.load(Ordering::Acquire),
+            SIOCOUTQ => self.sk.wmem(),
             SIOCINQ => self.inq_len()?,
             SIOCATMARK => usize::from(self.atmark()?),
             SIOCUNIXFILE => return self.open_file().map(i64::from),
@@ -1226,7 +1178,7 @@ impl ProtoOps for UnixSock {
 
     /// Linux: no proto getsockopt (EOPNOTSUPP), SO_PEERCRED and
     /// SO_PEERGROUPS from the connection
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         if level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
@@ -1277,20 +1229,31 @@ impl ProtoOps for UnixSock {
     }
 
     /// Linux unix_set_peek_off: serialize with readers under `iolock`
-    fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
-        let _g = self.iolock.lock();
-        self.sk.set_peek_off(val);
-        Some(Ok(()))
-    }
-
-    fn has_set_peek_off(&self) -> bool {
-        true
+    fn peek_off(&self, set: Option<i32>) -> Result<i32, KernelError> {
+        if let Some(val) = set {
+            let _g = self.iolock.lock();
+            self.sk.set_peek_off(val);
+        }
+        Ok(self.sk.peek_off.load(Ordering::Relaxed))
     }
 
     /// Only stream sockets raise SIGPIPE (Linux unix_stream_sendmsg;
     /// datagram EPIPE comes from sock_alloc_send_pskb without one)
     fn sigpipe(&self) -> bool {
         self.sk.stype == SOCK_STREAM
+    }
+}
+
+impl crate::net::core::wmem::SkbSock for UnixSock {
+    fn sk(&self) -> &Sock {
+        &self.sk
+    }
+
+    fn wfree(&self) {
+        // Linux unix_write_space: quarter-of-sndbuf threshold and !LISTEN
+        if self.writable() {
+            self.sk.write_space();
+        }
     }
 }
 
@@ -1343,11 +1306,13 @@ fn proc_line(m: &mut SeqBuf, s: &UnixSock, refs: usize) {
 }
 
 /// `/proc/net/unix` of `net` (Linux unix_seq_show)
-pub fn proc_net_unix(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = m.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
-        net.unix.show(m);
-    })
+pub fn proc_net_unix(
+    net: &crate::net::NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
+    let _ = m.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    net.unix.show(m);
+    Ok(())
 }
 
 /// `n` as five lower-case hex digits (Linux "%05x"), into `out`
@@ -1406,6 +1371,18 @@ fn scm_recv(s: &UnixSock, m: &mut RecvMsg<'_>, creds: Option<Creds>, fds: Option
     scm::put(m, s.passcred(), s.sk.flag(sf::PASSPIDFD), creds, fds);
 }
 
+/// Register AF_UNIX sysctls (`net/unix/max_dgram_qlen`, Linux `unix_table`).
+pub fn sysctl_init() {
+    use crate::net::core::sysctl::{self, NetCtl};
+    static UNIX_NET_CTLS: &[NetCtl] = &[NetCtl::i32(
+        "net/unix/max_dgram_qlen",
+        |s| &s.unix_max_dgram_qlen,
+        0,
+        i32::MAX,
+    )];
+    sysctl::register_table(UNIX_NET_CTLS);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1436,7 +1413,7 @@ mod tests {
     /// never one whose memory is going
     #[test]
     fn the_table_holds_a_socket_until_its_release() {
-        let s = UnixSock::new(crate::net::netns::INIT_NET_NS.clone(), SOCK_DGRAM).unwrap();
+        let s = UnixSock::new(crate::net::init_net_ns(), SOCK_DGRAM).unwrap();
         let w = Arc::downgrade(&s);
         assert!(s.node.is_linked());
         drop(s);

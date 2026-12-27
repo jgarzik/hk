@@ -13,7 +13,7 @@ fn dup_and_reorder() {
 /// counts follow
 #[test]
 fn ooo_coalesces() {
-    use crate::net::tcp::cb::{Ins, Ooo};
+    use crate::net::tcp::ofo::{Ins, Ooo};
     let mut o = Ooo::default();
     assert_eq!(o.insert(piece(100, 10, 1), None).0, Ins::Queued);
     assert_eq!(o.insert(piece(110, 1000, 2), None).0, Ins::Merged);
@@ -47,7 +47,7 @@ fn ooo_coalesces() {
 /// covers; partial overlaps are trimmed as they reach RCV.NXT
 #[test]
 fn ooo_insert_and_take() {
-    use crate::net::tcp::cb::{Ins, Ooo};
+    use crate::net::tcp::ofo::{Ins, Ooo};
     use crate::net::tcp::sack::Dsack;
     let mut o = Ooo::default();
     let q = |o: &mut Ooo, s| o.insert(s, None).0;
@@ -98,7 +98,7 @@ fn ooo_insert_and_take() {
 
 #[test]
 fn ooo_prune_from_the_top() {
-    use crate::net::tcp::cb::Ooo;
+    use crate::net::tcp::ofo::Ooo;
     let mut o = Ooo::default();
     o.insert(piece(110, 10, 1), None);
     o.insert(piece(130, 10, 3), None);
@@ -176,7 +176,7 @@ fn covered_ooo_intervals_do_not_block_fin() {
 
 #[test]
 fn ooo_truesize() {
-    use crate::net::tcp::cb::Ooo;
+    use crate::net::tcp::ofo::Ooo;
     let mut o = Ooo::default();
     // Many tiny scattered segments: each charged its truesize
     let ts = piece(0, 1, 1).truesize();

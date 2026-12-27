@@ -190,7 +190,7 @@ impl ExecUpdateRead {
     /// Take task `t`'s (none once it is reaped or for a task without a
     /// SignalStruct)
     pub fn lock(t: &Task) -> Self {
-        let s = get_task_signal_struct(t);
+        let s = t.signal().cloned();
         if let Some(s) = &s {
             s.exec_update.down_read();
         }
@@ -233,7 +233,7 @@ impl CredGuard {
     /// gives ERESTARTNOINTR (the syscall restarts once the signal is
     /// handled).
     pub fn lock(t: &Task) -> Result<Self, crate::util::error::KernelError> {
-        let s = get_task_signal_struct(t);
+        let s = t.signal().cloned();
         if let Some(s) = &s {
             s.cred_guard
                 .lock_raw_interruptible()
@@ -712,19 +712,13 @@ impl Drop for SignalStruct {
 /// The calling process's signal struct (Linux current->signal); None
 /// for a kernel thread without one
 pub fn current_signal() -> Option<Arc<SignalStruct>> {
-    crate::task::current::current().cpu_group().cloned()
+    crate::task::current::current().signal().cloned()
 }
 
 /// `f` on the calling process's signal struct, borrowed: no reference
 /// taken (Linux reads current->signal in place)
 pub fn with_current_signal<R>(f: impl FnOnce(&SignalStruct) -> R) -> Option<R> {
-    crate::task::current::current().cpu_group().map(|s| f(s))
-}
-
-/// Task `t`'s signal struct (Linux t->signal: fixed for the task's
-/// life; none for a kernel thread)
-pub fn get_task_signal_struct(t: &Task) -> Option<Arc<SignalStruct>> {
-    t.cpu_group().cloned()
+    crate::task::current::current().signal().map(|s| f(s))
 }
 
 /// A new task's signal struct for fork/clone, and whether it is the
@@ -737,9 +731,9 @@ pub(super) fn fork_signal_struct(
     parent: &Task,
     share_signal: bool,
 ) -> Result<(Arc<SignalStruct>, bool), KernelError> {
-    match get_task_signal_struct(parent) {
+    match parent.signal() {
         // CLONE_THREAD: share the same SignalStruct
-        Some(s) if share_signal => Ok((s, true)),
+        Some(s) if share_signal => Ok((s.clone(), true)),
         // Fork: deep clone
         Some(s) => Ok((s.deep_clone()?, false)),
         None => Ok((SignalStruct::alloc()?, false)),

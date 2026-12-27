@@ -40,11 +40,7 @@ fn is_reaper(table: &GlobalTaskTable, ns: &PidNamespace, t: &TaskRef) -> bool {
 /// group as init's thread exits. The reference it replaces is the
 /// caller's to drop after unlocking.
 #[must_use]
-pub fn set_reaper(
-    table: &mut GlobalTaskTable,
-    ns: &PidNamespace,
-    t: &TaskRef,
-) -> Option<Weak<Task>> {
+fn set_reaper(table: &mut GlobalTaskTable, ns: &PidNamespace, t: &TaskRef) -> Option<Weak<Task>> {
     ns.reaper.access_mut(table).replace(Arc::downgrade(t))
 }
 
@@ -107,7 +103,7 @@ fn zap_pid_ns_processes(me: &TaskRef, ns: &PidNamespace) {
     // A reboot(2) inside sets what its parent sees
     let code = *ns.reboot.access(&TASKLIST.read());
     if code != 0
-        && let Some(s) = crate::signal::get_task_signal_struct(me)
+        && let Some(s) = me.signal()
     {
         s.set_exit_code(code);
     }
@@ -139,7 +135,7 @@ pub fn reboot_pid_ns(cmd: u32) -> Option<crate::util::error::KernelError> {
     if let Some(r) = reaper {
         let _ = crate::signal::send_sig_info(&r, SIGKILL, SendInfo::Kernel);
     }
-    crate::task::proc::do_exit(0)
+    crate::task::exit::do_exit(0)
 }
 
 /// The live tasks numbered in `ns` but those of process `pid` (Linux:
@@ -186,7 +182,7 @@ fn reap_ns(me: &TaskRef, ns: &PidNamespace, init_pids: u32) {
     use crate::task::exit::{has_children, reap_zombie_child_times};
     use crate::task::sched::{SleepState, schedule};
     use crate::task::wait_options::__WALL;
-    let Some(sig) = me.cpu_group().cloned() else {
+    let Some(sig) = me.signal().cloned() else {
         return;
     };
     let wq = &sig.wait_chldexit;

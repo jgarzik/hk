@@ -83,6 +83,7 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::signal::signal_pending_state;
 use crate::sync::IrqSpinlock;
 use crate::task::sched::{
     MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, schedule_timeout, set_current_state, try_to_wake_up,
@@ -90,19 +91,19 @@ use crate::task::sched::{
 use crate::task::tasklist::Wakee;
 use crate::time::hrtimer::HrClock;
 use crate::util::error::KernelError;
-use crate::util::hash::{hash_64, hash_long};
+use crate::util::hash::hash_long;
 use crate::util::list::{Link, List};
 
 /// Woken one at a time (Linux WQ_FLAG_EXCLUSIVE): appended, and a
 /// `wake_one` stops after waking one
-pub const WQ_EXCLUSIVE: u8 = 1;
+const WQ_EXCLUSIVE: u8 = 1;
 /// Unlinked by the waker that woke it (Linux autoremove_wake_function)
-pub const WQ_AUTOREMOVE: u8 = 2;
+const WQ_AUTOREMOVE: u8 = 2;
 /// Unlinked by the wakeup that calls it, whatever its function returns
 /// (a one-shot relay such as AF_UNIX `peer_wake_relay`, which Linux
 /// has remove itself). The function runs first: the entry stays
 /// claimed until it has returned, so its owner cannot go meanwhile
-pub const WQ_ONCE: u8 = 4;
+const WQ_ONCE: u8 = 4;
 
 /// Outcome of a wait-queue entry's wake callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,7 +255,7 @@ impl<'q> WaitEntry<'q> {
     }
 
     /// Linked on a queue (Linux !list_empty_careful)
-    pub fn is_queued(&self) -> bool {
+    fn is_queued(&self) -> bool {
         !self.wq.load(Ordering::Acquire).is_null()
     }
 
@@ -297,41 +298,6 @@ fn default_wake(e: &WaitEntry<'_>, mode: WakeMode, _key: usize) -> WakeOutcome {
 pub struct WaitQueue {
     /// Waiters: non-exclusive ones first, exclusive ones FIFO
     head: IrqSpinlock<List<EntryAdapter>>,
-}
-
-/// True if the current task has a deliverable signal pending, or
-/// callbacks to run (TIF_NOTIFY_SIGNAL: the sleep ends, the syscall
-/// restarts after them; Linux signal_pending)
-pub fn signal_pending() -> bool {
-    use crate::task::tif;
-    crate::task::current::current().has_tif(tif::SIGPENDING | tif::NOTIFY_SIGNAL)
-}
-
-/// A deliverable signal is pending; callbacks queued on the task alone
-/// (TIF_NOTIFY_SIGNAL) run here and the sleep goes on (call with the
-/// task's state set for the sleep: it is Running on return, and the
-/// caller's loop sets it again). For sleeps whose interruption is
-/// reported as EINTR only for a signal (sigtimedwait), or taken up again
-/// with the same deadline anyway (futex and nanosleep timeouts).
-pub fn signal_pending_run_work() -> bool {
-    use crate::task::tif;
-    let me = crate::task::current::current();
-    if me.has_tif(tif::NOTIFY_SIGNAL) && !me.sigpending() {
-        crate::task::sched::set_current_state(crate::task::sched::SleepState::Running);
-        crate::task::task_work::task_work_run();
-    }
-    me.sigpending()
-}
-
-/// A pending signal ends a sleep in `state`: any signal an
-/// interruptible one, SIGKILL a killable one (Linux
-/// signal_pending_state)
-pub fn signal_pending_state(state: SleepState) -> bool {
-    match state {
-        SleepState::Interruptible => signal_pending(),
-        SleepState::Killable => crate::signal::fatal_signal_pending(),
-        _ => false,
-    }
 }
 
 impl WaitQueue {
@@ -386,7 +352,7 @@ impl WaitQueue {
 
     /// `prepare_to_wait` for an exclusive waiter (Linux
     /// prepare_to_wait_exclusive)
-    pub fn prepare_to_wait_exclusive<'q>(&'q self, w: Pin<&WaitEntry<'q>>, state: SleepState) {
+    fn prepare_to_wait_exclusive<'q>(&'q self, w: Pin<&WaitEntry<'q>>, state: SleepState) {
         let mut list = self.head.lock();
         self.link(&mut list, w, WQ_AUTOREMOVE | WQ_EXCLUSIVE);
         set_current_state(state);
@@ -397,7 +363,7 @@ impl WaitQueue {
     /// kind live in objects and use [`Self::add_wait_queue_unbound`];
     /// the host tests link stack entries
     #[cfg(test)]
-    pub fn add_wait_queue<'q>(&'q self, w: Pin<&WaitEntry<'q>>) {
+    fn add_wait_queue<'q>(&'q self, w: Pin<&WaitEntry<'q>>) {
         let mut list = self.head.lock();
         self.link(&mut list, w, 0);
     }
@@ -789,28 +755,6 @@ impl Drop for WaitQueue {
     }
 }
 
-// Page Wait Table (Linux folio_wait_table pattern)
-
-/// Number of buckets in the page wait hash table
-const PAGE_WAIT_TABLE_BITS: u32 = 8;
-const PAGE_WAIT_TABLE_SIZE: usize = 1 << PAGE_WAIT_TABLE_BITS;
-
-/// Global page wait hash table
-///
-/// Like Linux's `folio_wait_table`, this provides a fixed number of wait queues
-/// for page locking. Pages hash to a bucket to find their wait queue.
-/// This is more memory-efficient than per-page wait queues.
-static PAGE_WAIT_TABLE: [WaitQueue; PAGE_WAIT_TABLE_SIZE] =
-    [const { WaitQueue::new() }; PAGE_WAIT_TABLE_SIZE];
-
-/// Get the wait queue for a page address
-///
-/// The bucket is the address's hash (Linux folio_waitqueue: hash_ptr of
-/// the folio).
-pub fn page_wait_queue(page_addr: u64) -> &'static WaitQueue {
-    &PAGE_WAIT_TABLE[hash_64(page_addr, PAGE_WAIT_TABLE_BITS) as usize]
-}
-
 /// Shared wait queues for waiting on a variable's value (Linux
 /// bit_wait_table behind wait_var_event / wake_up_var): an object with
 /// rare waiters (an inode's direct I/O count) needs no queue of its own.
@@ -827,172 +771,6 @@ const VAR_WAIT_TABLE_SIZE: usize = 1 << VAR_WAIT_TABLE_BITS;
 pub fn var_waitqueue(addr: usize) -> &'static WaitQueue {
     // Linux hash_ptr
     &VAR_WAIT_TABLE[hash_long(addr, VAR_WAIT_TABLE_BITS) as usize]
-}
-
-// Locking Self-Tests
-
-/// Run all locking infrastructure self-tests
-///
-/// These tests verify that the locking primitives work correctly:
-/// - Preemption count tracking across architectures
-/// - Wait queue basic operations
-/// - Page wait table hash distribution
-///
-/// Should be called right before jumping to user mode, after all subsystems
-/// are initialized.
-pub fn run_locking_tests() {
-    use crate::printkln;
-
-    printkln!("Running locking infrastructure self-tests...");
-    test_preempt_count_tracking();
-    test_wait_queue_operations();
-    test_page_wait_table_hash();
-    test_page_guard_try_lock();
-    printkln!("All locking tests passed!");
-}
-
-/// Verify that a failed `PageGuard::try_lock` leaves an already-held page lock intact.
-fn test_page_guard_try_lock() {
-    use crate::mm::alloc::page::{PageGuard, phys_to_page};
-    use crate::printkln;
-
-    let frame = crate::FRAME_ALLOCATOR
-        .alloc_frame()
-        .expect("page guard selftest frame alloc");
-    let pa = frame.phys();
-    let pg = phys_to_page(pa).expect("page guard selftest struct page");
-    assert!(!pg.is_locked(), "fresh frame must be unlocked");
-
-    {
-        let _guard = PageGuard::lock(pa);
-        assert!(pg.is_locked(), "PageGuard::lock must set PG_LOCKED");
-        assert!(
-            PageGuard::try_lock(pa).is_none(),
-            "PageGuard::try_lock must fail on a locked page"
-        );
-        assert!(
-            pg.is_locked(),
-            "failed PageGuard::try_lock must not unlock a held page"
-        );
-    }
-    assert!(!pg.is_locked(), "dropping PageGuard must unlock the page");
-
-    {
-        let _guard = PageGuard::try_lock(pa).expect("PageGuard::try_lock on unlocked page");
-        assert!(pg.is_locked(), "PageGuard::try_lock must set PG_LOCKED");
-    }
-    assert!(
-        !pg.is_locked(),
-        "dropping PageGuard from try_lock must unlock the page"
-    );
-
-    drop(frame);
-    printkln!("  PageGuard::try_lock: OK");
-}
-
-/// Test that IrqSpinlock correctly tracks preempt_count
-fn test_preempt_count_tracking() {
-    use crate::printkln;
-
-    use crate::arch::{preempt_count, preempt_disable, preempt_enable};
-
-    // Get initial preempt_count
-    let initial_count = preempt_count();
-
-    // Test manual preempt_disable/enable
-    preempt_disable();
-    let after_disable = preempt_count();
-    assert!(
-        after_disable == initial_count + 1,
-        "preempt_disable should increment preempt_count"
-    );
-
-    preempt_enable();
-    let after_enable = preempt_count();
-    assert!(
-        after_enable == initial_count,
-        "preempt_enable should restore preempt_count"
-    );
-
-    // Test IrqSpinlock preempt tracking
-    let test_lock = crate::sync::IrqSpinlock::new(42u32);
-    let before_lock = preempt_count();
-
-    {
-        let _guard = test_lock.lock();
-        let during_lock = preempt_count();
-        assert!(
-            during_lock == before_lock + 1,
-            "IrqSpinlock::lock should increment preempt_count"
-        );
-    }
-
-    let after_drop = preempt_count();
-    assert!(
-        after_drop == before_lock,
-        "IrqSpinlock guard drop should restore preempt_count"
-    );
-
-    printkln!("  preempt_count tracking: OK");
-}
-
-/// Test basic WaitQueue operations
-fn test_wait_queue_operations() {
-    use crate::printkln;
-
-    let wq = WaitQueue::new();
-
-    // Initially empty
-    assert!(wq.is_empty(), "New WaitQueue should be empty");
-    assert!(wq.is_empty(), "New WaitQueue should have len 0");
-
-    // wake_one on empty queue returns false
-    assert!(
-        !wq.wake_one(),
-        "wake_one on empty queue should return false"
-    );
-
-    // wake_all on empty queue returns 0
-    assert!(
-        wq.wake_all() == 0,
-        "wake_all on empty queue should return 0"
-    );
-
-    printkln!("  wait queue basic ops: OK");
-}
-
-/// Test page wait table hash distribution
-fn test_page_wait_table_hash() {
-    use crate::printkln;
-
-    // Test that different page addresses hash to different buckets
-    let wq1 = page_wait_queue(0x1000); // Page 1
-    let wq2 = page_wait_queue(0x2000); // Page 2
-    let wq3 = page_wait_queue(0x3000); // Page 3
-
-    // These should be different wait queues (different bucket indices)
-    // We test by checking their addresses are different
-    let addr1 = core::ptr::from_ref::<WaitQueue>(wq1) as usize;
-    let addr2 = core::ptr::from_ref::<WaitQueue>(wq2) as usize;
-    let addr3 = core::ptr::from_ref::<WaitQueue>(wq3) as usize;
-
-    // At least 2 of 3 should be different (with good hash)
-    let different_count = (if addr1 != addr2 { 1 } else { 0 })
-        + (if addr2 != addr3 { 1 } else { 0 })
-        + (if addr1 != addr3 { 1 } else { 0 });
-    assert!(
-        different_count >= 2,
-        "Page wait hash should distribute across buckets"
-    );
-
-    // Verify the hash function is consistent
-    let wq1_again = page_wait_queue(0x1000);
-    assert!(
-        core::ptr::eq(wq1, wq1_again),
-        "Same page address should hash to same bucket"
-    );
-
-    printkln!("  page wait table hash: OK");
 }
 
 #[cfg(test)]

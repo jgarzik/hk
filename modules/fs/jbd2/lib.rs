@@ -22,6 +22,7 @@ mod runtime {
     use alloc::vec::Vec;
     use core::ffi::c_void;
 
+    use hk_jbd2_abi::{HkJbd2Handle, HkJbd2Journal};
     use hk_mod::abi::HkBdev;
     use hk_mod::blk::Bdev;
     use hk_mod::err::{EFSCORRUPTED, EINVAL, ENOMEM, EROFS, ModResult};
@@ -238,7 +239,7 @@ mod runtime {
         num_blocks: u64,
         map_cb: extern "C" fn(*mut c_void, u64) -> u64,
         map_ctx: *mut c_void,
-    ) -> *mut Jbd2Journal {
+    ) -> *mut HkJbd2Journal {
         if bdev.is_null() || blocksize < 1024 || num_blocks < 2 {
             return core::ptr::null_mut();
         }
@@ -294,7 +295,7 @@ mod runtime {
         }) else {
             return core::ptr::null_mut();
         };
-        Box::into_raw(j)
+        Box::into_raw(j).cast::<HkJbd2Journal>()
     }
     hk_mod::export_symbol!(jbd2_journal_init_inode);
 
@@ -304,12 +305,12 @@ mod runtime {
     /// # Safety
     /// `j` must be a valid pointer returned by `jbd2_journal_init_inode`.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn jbd2_journal_load(j: *mut Jbd2Journal, ro: bool) -> i32 {
+    pub unsafe extern "C" fn jbd2_journal_load(j: *mut HkJbd2Journal, ro: bool) -> i32 {
         if j.is_null() {
             return EINVAL;
         }
-        // SAFETY: caller guarantees `j` is live.
-        let jr = unsafe { &*j };
+        // SAFETY: caller guarantees `j` is a live `Jbd2Journal` from `jbd2_journal_init_inode`.
+        let jr = unsafe { &*j.cast::<Jbd2Journal>() };
         let mut st = jr.state.lock();
         if st.jsb.start != 0 {
             if ro {
@@ -330,12 +331,12 @@ mod runtime {
     /// # Safety
     /// `j` must be valid.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn jbd2_journal_is_dirty(j: *const Jbd2Journal) -> bool {
+    pub unsafe extern "C" fn jbd2_journal_is_dirty(j: *const HkJbd2Journal) -> bool {
         if j.is_null() {
             return false;
         }
-        // SAFETY: caller guarantees `j` is live.
-        let jr = unsafe { &*j };
+        // SAFETY: caller guarantees `j` is a live `Jbd2Journal`.
+        let jr = unsafe { &*j.cast::<Jbd2Journal>() };
         jr.state.lock().jsb.start != 0
     }
     hk_mod::export_symbol!(jbd2_journal_is_dirty);
@@ -345,15 +346,16 @@ mod runtime {
     /// # Safety
     /// `j` must be valid.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn jbd2_journal_start(j: *mut Jbd2Journal) -> *mut Jbd2Handle {
+    pub unsafe extern "C" fn jbd2_journal_start(j: *mut HkJbd2Journal) -> *mut HkJbd2Handle {
         if j.is_null() {
             return core::ptr::null_mut();
         }
-        // SAFETY: caller guarantees `j` is live.
-        let jr = unsafe { &*j };
+        let j_ptr = j.cast::<Jbd2Journal>();
+        // SAFETY: caller guarantees `j` is a live `Jbd2Journal`.
+        let jr = unsafe { &*j_ptr };
         jr.state.lock().active_handles += 1;
-        match hk_mod::try_box(Jbd2Handle { journal: j }) {
-            Ok(h) => Box::into_raw(h),
+        match hk_mod::try_box(Jbd2Handle { journal: j_ptr }) {
+            Ok(h) => Box::into_raw(h).cast::<HkJbd2Handle>(),
             Err(_) => {
                 jr.state.lock().active_handles -= 1;
                 core::ptr::null_mut()
@@ -368,7 +370,7 @@ mod runtime {
     /// `h` must be a valid handle from `jbd2_journal_start`; `data[..len]` must be readable.
     #[unsafe(no_mangle)]
     pub unsafe extern "C" fn jbd2_journal_dirty_metadata(
-        h: *mut Jbd2Handle,
+        h: *mut HkJbd2Handle,
         fs_block: u64,
         data: *const u8,
         len: usize,
@@ -376,8 +378,8 @@ mod runtime {
         if h.is_null() || data.is_null() {
             return EINVAL;
         }
-        // SAFETY: `h` and `h.journal` are valid.
-        let jr = unsafe { &*(*h).journal };
+        // SAFETY: `h` is a live `Jbd2Handle` and `h.journal` is valid.
+        let jr = unsafe { &*(*h.cast::<Jbd2Handle>()).journal };
         if len != jr.blocksize as usize {
             return EINVAL;
         }
@@ -397,12 +399,12 @@ mod runtime {
     /// # Safety
     /// `h` must be an owned handle from `jbd2_journal_start` and must not be used after.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn jbd2_journal_stop(h: *mut Jbd2Handle) -> i32 {
+    pub unsafe extern "C" fn jbd2_journal_stop(h: *mut HkJbd2Handle) -> i32 {
         if h.is_null() {
             return 0;
         }
-        // SAFETY: caller transfers ownership of `h`.
-        let handle = unsafe { Box::from_raw(h) };
+        // SAFETY: caller transfers ownership of `h` (allocated in `jbd2_journal_start`).
+        let handle = unsafe { Box::from_raw(h.cast::<Jbd2Handle>()) };
         // SAFETY: `handle.journal` is valid while handle is active.
         let jr = unsafe { &*handle.journal };
         let mut st = jr.state.lock();
@@ -427,12 +429,12 @@ mod runtime {
     /// # Safety
     /// `j` must be valid.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn jbd2_journal_force_commit(j: *mut Jbd2Journal) -> i32 {
+    pub unsafe extern "C" fn jbd2_journal_force_commit(j: *mut HkJbd2Journal) -> i32 {
         if j.is_null() {
             return EINVAL;
         }
-        // SAFETY: caller guarantees `j` is live.
-        let jr = unsafe { &*j };
+        // SAFETY: caller guarantees `j` is a live `Jbd2Journal`.
+        let jr = unsafe { &*j.cast::<Jbd2Journal>() };
         loop {
             let mut st = jr.state.lock();
             if st.active_handles == 0 {
@@ -452,12 +454,12 @@ mod runtime {
     /// # Safety
     /// `j` must be an owned pointer from `jbd2_journal_init_inode` with no active handles.
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn jbd2_journal_destroy(j: *mut Jbd2Journal) -> i32 {
+    pub unsafe extern "C" fn jbd2_journal_destroy(j: *mut HkJbd2Journal) -> i32 {
         if j.is_null() {
             return 0;
         }
-        // SAFETY: caller transfers ownership of `j`.
-        let jr = unsafe { Box::from_raw(j) };
+        // SAFETY: caller transfers ownership of `j` (allocated in `jbd2_journal_init_inode`).
+        let jr = unsafe { Box::from_raw(j.cast::<Jbd2Journal>()) };
         let rc = {
             let mut st = jr.state.lock();
             match jr.commit_locked(&mut st) {
@@ -470,6 +472,8 @@ mod runtime {
         rc
     }
     hk_mod::export_symbol!(jbd2_journal_destroy);
+
+    hk_jbd2_abi::jbd2_syms!(@verify_exports(self));
 
     struct Jbd2Mod;
 

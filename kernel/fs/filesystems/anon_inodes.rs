@@ -25,9 +25,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Once;
 
 use crate::fs::FileRef;
-use crate::fs::dentry::LookupBits;
 use crate::fs::file::{File, FileOps};
-use crate::fs::inode::{Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Timespec};
+use crate::fs::inode::{Iattr, Inode, InodeMode, InodeOps, InodeRef, Timespec};
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
 
@@ -62,10 +61,6 @@ pub fn get_next_ino() -> u64 {
 struct AnonInodeOps;
 
 impl InodeOps for AnonInodeOps {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-
     fn setattr(&self, _inode: &InodeRef, _attr: &Iattr) -> Result<(), KernelError> {
         Err(KernelError::OperationNotSupported)
     }
@@ -107,9 +102,12 @@ pub fn anon_inode_getfile(
     let inode = ANON_INODE.get().cloned().ok_or(KernelError::NoDevice)?;
     let p = crate::fs::filesystems::pseudo::ANON_INODEFS.path(name, inode)?;
     let (mnt, dentry) = p.into_parts();
-    let mut f = File::new_anon(dentry, Some(mnt), flags, f_op, private);
-    // Linux file_init_path (used by anon_inode_getfile): FMODE_PREAD and
-    // FMODE_PWRITE are never set on anonymous-inode files.
-    f.clear_f_mode(crate::fs::FMode::PREAD | crate::fs::FMode::PWRITE);
-    f.alloc()
+    File::try_alloc_with(dentry, Some(mnt), flags, f_op, |f| {
+        f.private.call_once(|| private);
+        f.refresh_f_mode();
+        // Linux file_init_path (used by anon_inode_getfile): FMODE_PREAD and
+        // FMODE_PWRITE are never set on anonymous-inode files.
+        f.clear_f_mode(crate::fs::FMode::PREAD | crate::fs::FMode::PWRITE);
+        Ok(())
+    })
 }

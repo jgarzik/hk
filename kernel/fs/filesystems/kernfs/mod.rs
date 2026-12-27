@@ -193,7 +193,7 @@ pub trait BinAttr: Send + Sync {
 }
 
 /// Read-only attribute from a closure
-pub struct ShowFn<F>(pub F);
+struct ShowFn<F>(F);
 
 impl<F: Fn(&mut SeqBuf) + Send + Sync> Attr for ShowFn<F> {
     fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
@@ -427,7 +427,7 @@ impl KNode {
     }
 
     /// A new root directory with private data attached (Linux `kernfs_node.priv`)
-    pub fn new_root_priv(priv_data: Arc<dyn core::any::Any + Send + Sync>) -> Arc<Self> {
+    fn new_root_priv(priv_data: Arc<dyn core::any::Any + Send + Sync>) -> Arc<Self> {
         arc_nofail(Self::new_full(
             b"",
             0o755,

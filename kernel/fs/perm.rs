@@ -14,8 +14,8 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
 use super::file::flags::{AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
-use super::io::fget;
 use super::namei::user_path_at;
+use crate::task::fdtable::fget;
 
 // access, faccessat, faccessat2 syscalls
 

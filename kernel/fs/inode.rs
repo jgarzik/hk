@@ -65,7 +65,7 @@ pub enum FileType {
 
 impl FileType {
     /// Convert from raw mode bits
-    pub fn from_mode(mode: u16) -> Option<Self> {
+    fn from_mode(mode: u16) -> Option<Self> {
         match mode & 0o170000 {
             0o100000 => Some(FileType::Regular),
             0o040000 => Some(FileType::Directory),
@@ -271,10 +271,12 @@ pub trait InodeOps: Send + Sync {
     /// autofs indirect mounts, `LookupBits::CREATE` / `LookupBits::RENAME_TARGET`).
     fn lookup(
         &self,
-        dir: &Inode,
-        name: &[u8],
-        flags: super::dentry::LookupBits,
-    ) -> Result<Found, KernelError>;
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: super::dentry::LookupBits,
+    ) -> Result<Found, KernelError> {
+        Err(KernelError::NotDirectory)
+    }
 
     /// A directory that is permanently empty (Linux is_empty_dir_inode:
     /// make_empty_dir_inode's operations), so a mount on it hides
@@ -284,10 +286,12 @@ pub trait InodeOps: Send + Sync {
     }
 
     /// Access check for `mask` (MAY_* bits) by `cred` (Linux
-    /// ->permission). With MAY_NOT_BLOCK an RCU walk asks, as for
-    /// `DentryOps::d_revalidate`'s LOOKUP_RCU. Default: generic_permission (mode bits plus
-    /// capability overrides); /proc/sys overrides it with sysctl_perm.
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    /// ->permission). In an RCU walk `inode` is [`PermInode::Rcu`] and
+    /// `mask` includes `MAY_NOT_BLOCK`, restricting access to drop-glue-free
+    /// fields (enforced by the type of [`RcuInode`]); return `ECHILD` when
+    /// ref-mode access is required. Default: `generic_permission` (mode bits
+    /// plus capability overrides); `/proc/sys` overrides it with `sysctl_perm`.
+    fn permission(&self, inode: PermInode<'_>, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         super::dac::generic_permission(cred, inode, mask)
     }
 
@@ -367,21 +371,22 @@ pub trait InodeOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// Follow symlink `inode` (Linux ->get_link; never asked of one
-    /// with an `i_link`): its text, or for a magic link the object it
-    /// jumps to (nd_jump_link), which RESOLVE_NO_MAGICLINKS refuses
-    /// (ELOOP) and a scoped walk never takes (EXDEV). With `rcu` an RCU
-    /// walk asks (Linux get_link with a NULL dentry): `inode` is
-    /// borrowed as for `DentryOps::d_revalidate`'s LOOKUP_RCU, nothing may
-    /// sleep, and
-    /// ECHILD sends the walk to ref mode to ask again. Default: ECHILD
-    /// in RCU mode, else the text `readlink` gives; procfs's fd, cwd,
-    /// root, exe and namespace links jump.
-    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<Link, KernelError> {
-        if rcu {
-            return Err(KernelError::NoChild);
-        }
+    /// Follow symlink `inode` in ref mode (Linux `->get_link` with a dentry;
+    /// never asked of one with an `i_link`): its text, or for a magic link
+    /// the object it jumps to (`nd_jump_link`), which `RESOLVE_NO_MAGICLINKS`
+    /// refuses (`ELOOP`) and a scoped walk never takes (`EXDEV`). Default:
+    /// the text `readlink` gives; procfs's fd, cwd, root, exe and namespace
+    /// links jump.
+    fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
         Ok(Link::Text(self.readlink(inode)?))
+    }
+
+    /// Follow symlink `inode` in RCU walk mode (Linux `->get_link` with a
+    /// NULL dentry): `inode` is an [`RcuInode`] restricted to drop-glue-free
+    /// fields, nothing may sleep, and `ECHILD` sends the walk to ref mode to
+    /// call [`InodeOps::get_link`]. Default: `ECHILD`.
+    fn get_link_rcu(&self, _inode: RcuInode<'_>) -> Result<Link, KernelError> {
+        Err(KernelError::NoChild)
     }
 
     /// Create a symbolic link
@@ -571,7 +576,7 @@ impl InodeTime {
 }
 
 /// Bits of `Inode.i_flags`
-pub mod iflags {
+mod iflags {
     /// Append-only file (Linux `S_APPEND`): attribute changes and truncate refused
     pub const S_APPEND: u32 = 1 << 2;
     /// Immutable file (Linux `S_IMMUTABLE`): no writes or attribute changes
@@ -661,6 +666,13 @@ impl InodeRef {
     /// The inode's address (its identity)
     pub fn as_ptr(this: &Self) -> *const Inode {
         this.0.as_ptr()
+    }
+
+    /// View this live inode as an [`RcuInode`] (preserving raw allocation
+    /// provenance from `self.0`).
+    #[inline]
+    pub fn as_rcu(&self) -> RcuInode<'_> {
+        RcuInode(self.0, core::marker::PhantomData)
     }
 
     /// Its references (Linux icount_read): exact only where none can be
@@ -858,7 +870,7 @@ impl<A: list::Adapter<Item = Inode>> InodeList<A> {
     ///
     /// # Safety
     /// `inode` is on this list.
-    pub unsafe fn iter_after(&self, inode: &Inode) -> impl Iterator<Item = &Inode> + '_ {
+    unsafe fn iter_after(&self, inode: &Inode) -> impl Iterator<Item = &Inode> + '_ {
         // SAFETY: on this list (the caller)
         let first = unsafe { self.list.next(inode) };
         // SAFETY: each is on this list, which the borrow keeps unchanged
@@ -1441,7 +1453,7 @@ impl Inode {
     }
 
     /// Immutable inode (Linux `IS_IMMUTABLE`)
-    pub fn is_immutable(&self) -> bool {
+    fn is_immutable(&self) -> bool {
         self.iflag(iflags::S_IMMUTABLE)
     }
 
@@ -1451,7 +1463,7 @@ impl Inode {
     }
 
     /// Append-only inode (Linux `IS_APPEND`)
-    pub fn is_append(&self) -> bool {
+    fn is_append(&self) -> bool {
         self.iflag(iflags::S_APPEND)
     }
 
@@ -1618,33 +1630,9 @@ impl Inode {
         mnt.put_write();
     }
 
-    /// An access through `mnt` would change the atime (Linux
-    /// atime_needs_update)
-    pub fn atime_needs_update(&self, mnt: &super::mount::Mount) -> bool {
-        self.atime_update(mnt).is_some()
-    }
-
     /// The new atime an access through `mnt` sets, if any
     fn atime_update(&self, mnt: &super::mount::Mount) -> Option<Timespec> {
-        use super::mount::{MNT_NOATIME, MNT_NODIRATIME, MNT_RELATIME};
-        let f = mnt.flags();
-        if f & MNT_NOATIME != 0
-            || (f & MNT_NODIRATIME != 0 && self.mode().is_dir())
-            || mnt.is_readonly()
-        {
-            return None;
-        }
-        let now = current_time();
-        let atime = self.atime();
-        let stale = |t: Timespec| (t.sec, t.nsec) >= (atime.sec, atime.nsec);
-        let relatime_ok = stale(self.mtime())
-            || stale(self.ctime())
-            || now.sec.wrapping_sub(atime.sec) >= 24 * 60 * 60;
-        if (f & MNT_RELATIME != 0 && !relatime_ok) || (now.sec, now.nsec) == (atime.sec, atime.nsec)
-        {
-            return None;
-        }
-        Some(now)
+        atime_update_fields(self.mode(), self.atime(), self.mtime(), self.ctime(), mnt)
     }
 
     /// ctime becomes the current time (Linux inode_set_ctime_current).
@@ -1869,7 +1857,7 @@ impl Inode {
     }
 
     /// Direct I/Os in flight (Linux inode_dio_finished's count)
-    pub fn dio_count(&self) -> u32 {
+    fn dio_count(&self) -> u32 {
         self.i_dio_count.load(Ordering::Acquire)
     }
 
@@ -1919,19 +1907,10 @@ impl Drop for InodeLockShared<'_> {
     }
 }
 
-/// Null inode ops - returns errors for all operations
+/// Null inode ops - uses default error implementations for all operations
 pub struct NullInodeOps;
 
-impl InodeOps for NullInodeOps {
-    fn lookup(
-        &self,
-        _dir: &Inode,
-        _name: &[u8],
-        _flags: super::dentry::LookupBits,
-    ) -> Result<Found, KernelError> {
-        Err(KernelError::OperationNotSupported)
-    }
-}
+impl InodeOps for NullInodeOps {}
 
 /// Static null inode ops instance
 pub static NULL_INODE_OPS: NullInodeOps = NullInodeOps;
@@ -1958,7 +1937,7 @@ pub enum TimeUpdate {
 ///    e. `ATTR_TOUCH`: owner or `CAP_FOWNER`, else `MAY_WRITE` -> `EACCES` / `EROFS`
 /// 5. `ATTR_SIZE`: [`Inode::newsize_ok`] (`RLIMIT_FSIZE` -> `SIGXFSZ`+`EFBIG`,
 ///    `s_maxbytes` -> `EFBIG`, `S_SWAPFILE` -> `ETXTBSY`)
-pub fn setattr_prepare_as(c: &Cred, inode: &Inode, attr: &Iattr) -> Result<(), KernelError> {
+fn setattr_prepare_as(c: &Cred, inode: &Inode, attr: &Iattr) -> Result<(), KernelError> {
     if inode.is_immutable() {
         return Err(KernelError::NotPermitted);
     }
@@ -2038,7 +2017,7 @@ pub fn setattr_copy(inode: &Inode, attr: &Iattr) {
 /// validates via [`setattr_prepare`], rejects size changes with
 /// `OperationNotSupported`, and copies the remaining attributes via
 /// [`setattr_copy`].
-pub fn simple_setattr(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
+fn simple_setattr(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
     setattr_prepare(inode, attr)?;
     if attr.size.is_some() {
         return Err(KernelError::OperationNotSupported);
@@ -2338,6 +2317,11 @@ unsafe fn evict(p: NonNull<Inode>) {
             i.i_lock.lock(),
         ));
         super::icache::evict(i);
+        // Linux evict: truncate_inode_pages_final runs on shared `&AddressSpace`
+        // while `i` is still live, before `destroy_inode` drops `i_data`'s
+        // fields — so `AddressSpace` needs no `Drop` impl that would fabricate
+        // `&mut AddressSpace` over `host`/`wb_err` concurrently with RCU readers.
+        crate::mm::cache::filemap::truncate_final(i.i_mapping());
         if i.superblock().is_some_and(|sb| sb.shut_down()) {
             overlapped();
         }
@@ -2478,6 +2462,301 @@ const _: () = {
     assert!(!core::mem::needs_drop::<Inode>());
 };
 
+/// RCU-borrowed view of an [`Inode`] restricted to fields that outlive
+/// `destroy_inode` (Linux RCU walk reading `d_inode` / `mapping->host`
+/// without a reference).
+///
+/// `destroy_inode` runs `drop_in_place` on `i_data`, `fsnotify`, `i_flctx`,
+/// `i_wb`, `i_pipe`, and `sb` immediately on eviction, while freeing the
+/// allocation (and dropping `i_link` / `i_private`) only in `i_callback`
+/// after an RCU grace period. Constructing `&Inode` concurrently with
+/// `destroy_inode` would alias those `&mut` drops; `RcuInode` wraps a raw
+/// `NonNull<Inode>` and projects ONLY onto fields verified drop-glue-free
+/// (or `i_link` / `i_private`, dropped exclusively in `i_callback`).
+#[derive(Clone, Copy)]
+pub struct RcuInode<'g>(NonNull<Inode>, core::marker::PhantomData<&'g ()>);
+
+impl<'g> RcuInode<'g> {
+    /// Wrap a raw non-null `Inode` pointer read under an RCU read guard.
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid `Inode` allocation whose memory stays
+    /// allocated for `'g` (e.g. an RCU grace period is held off by an
+    /// `RcuReadGuard` of lifetime `'g`).
+    #[inline]
+    pub unsafe fn from_raw(ptr: NonNull<Inode>) -> Self {
+        Self(ptr, core::marker::PhantomData)
+    }
+
+    /// Raw pointer to the underlying `Inode` (for identity comparison or ABI
+    /// handles).
+    #[inline]
+    pub fn as_ptr(self) -> *const Inode {
+        self.0.as_ptr().cast_const()
+    }
+
+    /// True if this RCU view points at the same `Inode` as `other`.
+    #[inline]
+    pub fn ptr_eq(self, other: &Inode) -> bool {
+        core::ptr::eq(self.0.as_ptr(), other)
+    }
+
+    /// Inode number (`ino`, immutable after init).
+    #[inline]
+    pub fn ino(self) -> InodeId {
+        // SAFETY: `self.0` stays allocated for `'g`; `ino` is `u64` (no drop
+        // glue, immutable after init).
+        unsafe { (*self.0.as_ptr()).ino }
+    }
+
+    /// Change counter (`i_version`, lock-free atomic load).
+    #[inline]
+    pub fn iversion(self) -> u64 {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_version` is `AtomicU64`.
+        let v = unsafe { &(*self.0.as_ptr()).i_version };
+        v.load(Ordering::Acquire)
+    }
+
+    /// True if an access through `mnt` would update atime (Linux
+    /// `atime_needs_update`), reading only lock-free timestamp/mode atomics.
+    pub fn atime_needs_update(self, mnt: &super::mount::Mount) -> bool {
+        // SAFETY: `self.0` stays allocated for `'g`; `atime`, `mtime`, `ctime`
+        // are `InodeTime` (two atomics, no drop glue, untouched by `destroy_inode`).
+        let (atime, mtime, ctime) = unsafe {
+            let p = self.0.as_ptr();
+            ((*p).atime.get(), (*p).mtime.get(), (*p).ctime.get())
+        };
+        atime_update_fields(self.mode(), atime, mtime, ctime, mnt).is_some()
+    }
+
+    /// Cached symlink target (`i_link`), if present.
+    ///
+    /// Safe under RCU: `i_link` is set once before publish and dropped only in
+    /// `i_callback` after the grace period that `'g` holds off.
+    #[inline]
+    pub fn i_link(self) -> Option<&'g [u8]> {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_link` is untouched by
+        // `destroy_inode` and dropped only in `i_callback`.
+        let slot = unsafe { &(*self.0.as_ptr()).i_link };
+        slot.get().map(|b| &**b)
+    }
+
+    /// Device ID for character/block devices (`rdev`, immutable after init).
+    #[inline]
+    pub fn rdev(self) -> DevId {
+        // SAFETY: `self.0` stays allocated for `'g`; `rdev` is `Copy` (`DevId`)
+        // with no drop glue and is immutable after init.
+        unsafe { (*self.0.as_ptr()).rdev }
+    }
+
+    /// Acquire a counted [`InodeRef`] unless eviction (`I_FREEING` /
+    /// `I_WILL_FREE`) has already begun (Linux `igrab`), without constructing
+    /// `&Inode`.
+    pub fn igrab(self) -> Option<InodeRef> {
+        let p = self.0.as_ptr();
+        // SAFETY: `self.0` stays allocated for `'g`; `i_count`, `i_lock`, and
+        // `i_state` have no drop glue and are untouched by `destroy_inode`.
+        unsafe {
+            if !refcount::inc_not_zero(&(*p).i_count) {
+                let _l = (*p).i_lock.lock();
+                if (*p).i_state.load(Ordering::Acquire) & (I_FREEING | I_WILL_FREE) != 0 {
+                    return None;
+                }
+                (*p).i_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // INVARIANT: the reference just taken
+        Some(InodeRef(self.0))
+    }
+
+    /// File mode (type + permissions).
+    #[inline]
+    pub fn mode(self) -> InodeMode {
+        // SAFETY: `self.0` points to an `Inode` whose memory stays live for
+        // `'g`; `mode` is `AtomicU16` (no drop glue, untouched by `destroy_inode`).
+        let m = unsafe { &(*self.0.as_ptr()).mode };
+        InodeMode(m.load(Ordering::Acquire))
+    }
+
+    /// Owner user ID.
+    #[inline]
+    pub fn uid(self) -> Uid {
+        // SAFETY: `self.0` stays allocated for `'g`; `uid` is `AtomicU32`.
+        let u = unsafe { &(*self.0.as_ptr()).uid };
+        u.load(Ordering::Acquire)
+    }
+
+    /// Owner group ID.
+    #[inline]
+    pub fn gid(self) -> Gid {
+        // SAFETY: `self.0` stays allocated for `'g`; `gid` is `AtomicU32`.
+        let g = unsafe { &(*self.0.as_ptr()).gid };
+        g.load(Ordering::Acquire)
+    }
+
+    /// Update owner user ID (lock-free atomic store; e.g. procfs dumpable refresh).
+    #[inline]
+    pub fn set_uid(self, uid: Uid) {
+        // SAFETY: `self.0` stays allocated for `'g`; `uid` is `AtomicU32`.
+        let u = unsafe { &(*self.0.as_ptr()).uid };
+        u.store(uid, Ordering::Release);
+    }
+
+    /// Update owner group ID (lock-free atomic store; e.g. procfs dumpable refresh).
+    #[inline]
+    pub fn set_gid(self, gid: Gid) {
+        // SAFETY: `self.0` stays allocated for `'g`; `gid` is `AtomicU32`.
+        let g = unsafe { &(*self.0.as_ptr()).gid };
+        g.store(gid, Ordering::Release);
+    }
+
+    /// Inode operations (`i_op`). Panics if poisoned (`I_POISON`).
+    #[inline]
+    pub fn i_op(self) -> &'static dyn InodeOps {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_state` (`AtomicU32`)
+        // and `i_op` (`&'static dyn InodeOps`, fixed from init) have no drop
+        // glue and are untouched by `destroy_inode`.
+        unsafe {
+            let state = &(*self.0.as_ptr()).i_state;
+            if state.load(Ordering::Relaxed) & istate::I_POISON != 0 {
+                poisoned();
+            }
+            (*self.0.as_ptr()).i_op
+        }
+    }
+
+    /// Borrow filesystem-specific private data as `&T`, if present and of type `T`.
+    ///
+    /// Lock-free and safe under RCU: `i_private` is initialized once before
+    /// publish and dropped only in `i_callback` after the RCU grace period.
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(self) -> Option<&'g T> {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_private` is never
+        // dropped by `destroy_inode` — only by `i_callback` after the grace
+        // period that `'g` holds off.
+        let slot = unsafe { &(*self.0.as_ptr()).i_private };
+        slot.get()?.downcast_ref::<T>()
+    }
+}
+
+/// Shared relatime / noatime check used by both `Inode::atime_update` and
+/// `RcuInode::atime_needs_update`.
+fn atime_update_fields(
+    mode: InodeMode,
+    atime: Timespec,
+    mtime: Timespec,
+    ctime: Timespec,
+    mnt: &super::mount::Mount,
+) -> Option<Timespec> {
+    use super::mount::{MNT_NOATIME, MNT_NODIRATIME, MNT_RELATIME};
+    let f = mnt.flags();
+    if f & MNT_NOATIME != 0 || (f & MNT_NODIRATIME != 0 && mode.is_dir()) || mnt.is_readonly() {
+        return None;
+    }
+    let now = current_time();
+    let stale = |t: Timespec| (t.sec, t.nsec) >= (atime.sec, atime.nsec);
+    let relatime_ok =
+        stale(mtime) || stale(ctime) || now.sec.wrapping_sub(atime.sec) >= 24 * 60 * 60;
+    if (f & MNT_RELATIME != 0 && !relatime_ok) || (now.sec, now.nsec) == (atime.sec, atime.nsec) {
+        return None;
+    }
+    Some(now)
+}
+
+/// Compile-time check that every non-`i_callback` field projected by
+/// [`RcuInode`] has no implicit drop glue (none of these fields are
+/// `ManuallyDrop` or dropped by `destroy_inode`).
+const _: () = {
+    const fn no_drop<T>(_: *const T) -> bool {
+        !core::mem::needs_drop::<T>()
+    }
+    macro_rules! check_rcu_fields {
+        ($($f:ident),* $(,)?) => {
+            let u = core::mem::MaybeUninit::<Inode>::uninit();
+            let p = u.as_ptr();
+            $(
+                // SAFETY: field place of `u`, never read.
+                let f = unsafe { &raw const (*p).$f };
+                assert!(no_drop(f), concat!("RcuInode field Inode.", stringify!($f), " has drop glue"));
+            )*
+        };
+    }
+    check_rcu_fields!(
+        i_count, i_state, ino, mode, uid, gid, i_version, rdev, atime, mtime, ctime, i_op, i_lock,
+    );
+};
+
+/// Inode argument to [`InodeOps::permission`] and [`super::dac::generic_permission`]:
+/// a full live `&Inode` in ref-walk mode, or a drop-glue-free [`RcuInode`] under
+/// an RCU path walk (`MAY_NOT_BLOCK`).
+#[derive(Clone, Copy)]
+pub enum PermInode<'a> {
+    Ref(&'a Inode),
+    Rcu(RcuInode<'a>),
+}
+
+impl<'a> PermInode<'a> {
+    /// True when this permission check runs in RCU walk mode (`MAY_NOT_BLOCK`).
+    #[inline]
+    pub fn is_rcu(self) -> bool {
+        matches!(self, Self::Rcu(_))
+    }
+
+    /// File mode (type + permissions).
+    #[inline]
+    pub fn mode(self) -> InodeMode {
+        match self {
+            Self::Ref(i) => i.mode(),
+            Self::Rcu(i) => i.mode(),
+        }
+    }
+
+    /// Owner user ID.
+    #[inline]
+    pub fn uid(self) -> Uid {
+        match self {
+            Self::Ref(i) => i.uid(),
+            Self::Rcu(i) => i.uid(),
+        }
+    }
+
+    /// Owner group ID.
+    #[inline]
+    pub fn gid(self) -> Gid {
+        match self {
+            Self::Ref(i) => i.gid(),
+            Self::Rcu(i) => i.gid(),
+        }
+    }
+
+    /// Update owner user ID (atomic store).
+    #[inline]
+    pub fn set_uid(self, uid: Uid) {
+        match self {
+            Self::Ref(i) => i.set_uid(uid),
+            Self::Rcu(i) => i.set_uid(uid),
+        }
+    }
+
+    /// Update owner group ID (atomic store).
+    #[inline]
+    pub fn set_gid(self, gid: Gid) {
+        match self {
+            Self::Ref(i) => i.set_gid(gid),
+            Self::Rcu(i) => i.set_gid(gid),
+        }
+    }
+
+    /// Borrow filesystem-specific private data as `&T`.
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(self) -> Option<&'a T> {
+        match self {
+            Self::Ref(i) => i.data::<T>(),
+            Self::Rcu(i) => i.data::<T>(),
+        }
+    }
+}
+
 /// The inode's memory, a grace period after its teardown (Linux
 /// i_callback -> ->free_inode): a symlink's `i_link` and filesystem
 /// private data (`i_private`), then the block
@@ -2499,623 +2778,5 @@ unsafe fn i_callback(p: *const ()) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    struct TestOps;
-
-    impl InodeOps for TestOps {
-        fn lookup(
-            &self,
-            _dir: &Inode,
-            _name: &[u8],
-            _flags: super::super::dentry::LookupBits,
-        ) -> Result<Found, KernelError> {
-            Err(KernelError::NotFound)
-        }
-    }
-
-    static TEST_OPS: TestOps = TestOps;
-
-    /// Evictions `CountOps` saw
-    static EVICTS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-    /// Counts its evictions, each checked to run I_FREEING with no
-    /// reference to take (Linux evict after iput_final)
-    struct CountOps;
-
-    impl InodeOps for CountOps {
-        fn lookup(
-            &self,
-            _dir: &Inode,
-            _name: &[u8],
-            _flags: super::super::dentry::LookupBits,
-        ) -> Result<Found, KernelError> {
-            Err(KernelError::NotFound)
-        }
-
-        fn evict_inode(&self, inode: &Inode) {
-            assert!(inode.state() & I_FREEING != 0);
-            assert!(inode.igrab().is_none(), "igrab of a freeing inode");
-            EVICTS.fetch_add(1, Ordering::Relaxed);
-        }
-    }
-
-    static COUNT_OPS: CountOps = CountOps;
-
-    /// ihold and igrab count up, iput down; only the last put evicts,
-    /// once, and from then on igrab refuses it
-    #[test]
-    fn last_iput_evicts_once() {
-        let i = Inode::alloc(Inode::new(
-            1,
-            InodeMode::regular(0o644),
-            0,
-            0,
-            0,
-            Timespec::ZERO,
-            None,
-            &COUNT_OPS,
-        ))
-        .unwrap();
-        assert_eq!(InodeRef::count(&i), 1);
-        let held = i.clone();
-        let grabbed = i.igrab().unwrap();
-        assert!(InodeRef::ptr_eq(&grabbed, &i) && InodeRef::count(&i) == 3);
-        drop((held, grabbed));
-        assert_eq!(InodeRef::count(&i), 1);
-        assert_eq!(i.state(), 0);
-        assert_eq!(EVICTS.load(Ordering::Relaxed), 0);
-        drop(i);
-        assert_eq!(EVICTS.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    fn dio_count() {
-        let i = Inode::alloc(Inode::new(
-            1,
-            InodeMode::regular(0o644),
-            0,
-            0,
-            0,
-            Timespec::ZERO,
-            None,
-            &TEST_OPS,
-        ))
-        .unwrap();
-        // None in flight: no wait
-        i.inode_dio_wait();
-        i.inode_dio_begin();
-        {
-            let _g = i.dio_guard();
-            assert_eq!(i.dio_count(), 2);
-        }
-        assert_eq!(i.dio_count(), 1);
-        i.inode_dio_end();
-        assert_eq!(i.dio_count(), 0);
-        i.inode_dio_wait();
-        // The wakeup's queue is the variable's, the same every time
-        assert!(core::ptr::eq(
-            var_waitqueue(i.dio_key()),
-            var_waitqueue(i.dio_key())
-        ));
-    }
-
-    #[test]
-    fn private_data_typed_and_rcu_drop() {
-        use core::sync::atomic::AtomicUsize;
-
-        struct Foo {
-            val: u64,
-            drops: Arc<AtomicUsize>,
-        }
-        impl Drop for Foo {
-            fn drop(&mut self) {
-                self.drops.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        struct Bar;
-
-        let drops = Arc::new(AtomicUsize::new(0));
-        let i = Inode::alloc(Inode::new(
-            7,
-            InodeMode::regular(0o644),
-            0,
-            0,
-            0,
-            Timespec::ZERO,
-            None,
-            &TEST_OPS,
-        ))
-        .unwrap();
-
-        // Unset slot returns None
-        assert!(i.data::<Foo>().is_none());
-
-        // Set once and borrow lock-free
-        i.set_data(Foo {
-            val: 42,
-            drops: drops.clone(),
-        })
-        .unwrap();
-        assert_eq!(i.data::<Foo>().map(|f| f.val), Some(42));
-        // Wrong type downcast returns None
-        assert!(i.data::<Bar>().is_none());
-        assert_eq!(drops.load(Ordering::Relaxed), 0);
-
-        // Dropping the last InodeRef runs i_callback (synchronously in host tests)
-        // and frees the private data.
-        drop(i);
-        assert_eq!(drops.load(Ordering::Relaxed), 1);
-    }
-
-    #[test]
-    #[should_panic(expected = "private data set twice")]
-    fn set_data_twice_panics() {
-        let i = Inode::alloc(Inode::new(
-            8,
-            InodeMode::regular(0o644),
-            0,
-            0,
-            0,
-            Timespec::ZERO,
-            None,
-            &TEST_OPS,
-        ))
-        .unwrap();
-        i.set_data(1u32).unwrap();
-        let _ = i.set_data(2u32);
-    }
-
-    /// Custom `InodeOps` for testing atomic multi-field `setattr` and
-    /// single-hook positive/negative `lookup`.
-    struct AttrLookupOps;
-
-    impl InodeOps for AttrLookupOps {
-        fn lookup(
-            &self,
-            dir: &Inode,
-            name: &[u8],
-            flags: super::super::dentry::LookupBits,
-        ) -> Result<Found, KernelError> {
-            match name {
-                b"hit" => {
-                    let child = Inode::alloc(Inode::new(
-                        99,
-                        InodeMode::regular(0o644),
-                        0,
-                        0,
-                        0,
-                        Timespec::ZERO,
-                        None,
-                        &ATTR_LOOKUP_OPS,
-                    ))?;
-                    Ok(Found::positive_at(child, dir.iversion()))
-                }
-                b"auto" if flags.contains(super::super::dentry::LookupBits::AUTOMOUNT) => {
-                    let child = Inode::alloc(Inode::new(
-                        100,
-                        InodeMode::directory(0o755),
-                        0,
-                        0,
-                        0,
-                        Timespec::ZERO,
-                        None,
-                        &ATTR_LOOKUP_OPS,
-                    ))?;
-                    Ok(Found::positive(child))
-                }
-                b"neg" => Ok(Found::negative(dir.iversion())),
-                _ => Err(KernelError::NotFound),
-            }
-        }
-
-        fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-            setattr_prepare(inode, attr)?;
-            if let Some(sz) = attr.size {
-                // Reject sentinel size to verify no partial attribute mutation on error
-                if sz == 0xDEAD_BEEF {
-                    return Err(KernelError::Io);
-                }
-                inode.set_size(sz);
-            }
-            setattr_copy(inode, attr);
-            Ok(())
-        }
-    }
-
-    static ATTR_LOOKUP_OPS: AttrLookupOps = AttrLookupOps;
-
-    /// Verify `setattr_prepare_as` Linux errno order:
-    /// immutable/append -> swapfile -> uid/gid/mode/times/touch -> force
-    #[test]
-    fn setattr_prepare_errno_order() {
-        use crate::task::GroupInfo;
-
-        let i = Inode::alloc(Inode::new(
-            10,
-            InodeMode::regular(0o644),
-            1000,
-            1000,
-            64,
-            Timespec::ZERO,
-            None,
-            &ATTR_LOOKUP_OPS,
-        ))
-        .unwrap();
-
-        use crate::task::{Gid as CredGid, Uid as CredUid};
-        let owner = Cred::new(CredUid::new(1000), CredGid::new(1000));
-        let mut other = Cred::new(CredUid::new(2000), CredGid::new(2000));
-        let mut owner_in_grp = Cred::new(CredUid::new(1000), CredGid::new(1000));
-        owner_in_grp.groups = GroupInfo::new(alloc::vec![CredGid::new(3000)]);
-
-        // Unprivileged non-owner: uid/gid/mode/explicit-times -> EPERM
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    uid: Some(2000),
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    gid: Some(2000),
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    mode: Some(0o600),
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    atime: Some(Timespec::from_secs(1)),
-                    atime_set: true,
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-
-        // Touch (utimes NULL): non-owner without write bit -> EACCES; with write bit -> Ok
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    touch: true,
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::PermissionDenied)
-        );
-        i.set_mode_perm(0o666);
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    touch: true,
-                    ..Default::default()
-                }
-            ),
-            Ok(())
-        );
-        // Explicit mtime_set still requires owner even with 0o666 -> EPERM
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    mtime: Some(Timespec::from_secs(2)),
-                    mtime_set: true,
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-
-        // Owner may keep own uid, change to supplementary group, chmod, explicit times
-        assert_eq!(
-            setattr_prepare_as(
-                &owner_in_grp,
-                &i,
-                &Iattr {
-                    uid: Some(1000),
-                    gid: Some(3000),
-                    mode: Some(0o640),
-                    atime: Some(Timespec::from_secs(5)),
-                    atime_set: true,
-                    ..Default::default()
-                }
-            ),
-            Ok(())
-        );
-        // Owner cannot chown to another uid without CAP_CHOWN
-        assert_eq!(
-            setattr_prepare_as(
-                &owner,
-                &i,
-                &Iattr {
-                    uid: Some(2000),
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-        // Owner cannot chgrp to group they are not in
-        assert_eq!(
-            setattr_prepare_as(
-                &owner,
-                &i,
-                &Iattr {
-                    gid: Some(4000),
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-
-        // Force bypasses ownership checks
-        other.fsuid = CredUid::new(2000);
-        assert_eq!(
-            setattr_prepare_as(
-                &other,
-                &i,
-                &Iattr {
-                    mode: Some(0o600),
-                    force: true,
-                    ..Default::default()
-                }
-            ),
-            Ok(())
-        );
-
-        // S_IMMUTABLE beats everything (EPERM), even with force or swapfile
-        i.set_swapfile(true);
-        i.set_immutable(true);
-        assert_eq!(
-            setattr_prepare_as(
-                &owner,
-                &i,
-                &Iattr {
-                    size: Some(0),
-                    force: true,
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-
-        // Without immutable, S_SWAPFILE on size change -> ETXTBSY
-        i.set_immutable(false);
-        assert_eq!(
-            setattr_prepare_as(
-                &owner,
-                &i,
-                &Iattr {
-                    size: Some(0),
-                    force: true,
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::TextBusy)
-        );
-        i.set_swapfile(false);
-
-        // S_APPEND refuses mode/uid/gid/size/explicit-times/touch with EPERM
-        i.set_iflag(iflags::S_APPEND, true);
-        assert_eq!(
-            setattr_prepare_as(
-                &owner,
-                &i,
-                &Iattr {
-                    mode: Some(0o644),
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-        assert_eq!(
-            setattr_prepare_as(
-                &owner,
-                &i,
-                &Iattr {
-                    size: Some(0),
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-        assert_eq!(
-            setattr_prepare_as(
-                &owner,
-                &i,
-                &Iattr {
-                    touch: true,
-                    ..Default::default()
-                }
-            ),
-            Err(KernelError::NotPermitted)
-        );
-    }
-
-    /// Verify `notify_change`: SUID/SGID clearing on chown & truncate, and
-    /// atomic multi-field `Iattr` (including no partial updates on failure).
-    #[test]
-    fn notify_change_suid_sgid_and_multi_field() {
-        let i = Inode::alloc(Inode::new(
-            11,
-            InodeMode::regular(0o6755), // SUID | SGID | rwxr-xr-x
-            0,
-            0,
-            128,
-            Timespec::ZERO,
-            None,
-            &ATTR_LOOKUP_OPS,
-        ))
-        .unwrap();
-
-        // 1. Chown clears SUID and SGID (since S_IXGRP is set) on regular file
-        {
-            let _l = i.lock();
-            notify_change(
-                &i,
-                &Iattr {
-                    uid: Some(1000),
-                    gid: Some(1000),
-                    kill_suid: true,
-                    kill_sgid: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(i.uid(), 1000);
-        assert_eq!(i.gid(), 1000);
-        assert_eq!(i.mode().perm(), 0o0755);
-
-        // 2. Truncate with kill_suid/kill_sgid clears set-id bits atomically with size
-        i.set_mode_perm(0o6755);
-        {
-            let _l = i.lock();
-            notify_change(
-                &i,
-                &Iattr {
-                    size: Some(32),
-                    kill_suid: true,
-                    kill_sgid: true,
-                    force: true,
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(i.get_size(), 32);
-        assert_eq!(i.mode().perm(), 0o0755);
-
-        // 3. Atomic multi-field Iattr applies mode + uid + gid + size + times together
-        let t_a = Timespec::from_secs(100);
-        let t_m = Timespec::from_secs(200);
-        let t_c = Timespec::from_secs(300);
-        {
-            let _l = i.lock();
-            notify_change(
-                &i,
-                &Iattr {
-                    mode: Some(0o640),
-                    uid: Some(500),
-                    gid: Some(600),
-                    size: Some(16),
-                    atime: Some(t_a),
-                    mtime: Some(t_m),
-                    ctime: Some(t_c),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        }
-        assert_eq!(i.mode().perm(), 0o640);
-        assert_eq!(i.uid(), 500);
-        assert_eq!(i.gid(), 600);
-        assert_eq!(i.get_size(), 16);
-        assert_eq!(i.atime(), t_a);
-        assert_eq!(i.mtime(), t_m);
-        assert_eq!(i.ctime(), t_c);
-
-        // 4. Failed setattr leaves inode attributes unchanged (no partial mutation)
-        {
-            let _l = i.lock();
-            let err = notify_change(
-                &i,
-                &Iattr {
-                    mode: Some(0o777),
-                    uid: Some(42),
-                    size: Some(0xDEAD_BEEF),
-                    ..Default::default()
-                },
-            );
-            assert_eq!(err, Err(KernelError::Io));
-        }
-        assert_eq!(i.mode().perm(), 0o640);
-        assert_eq!(i.uid(), 500);
-        assert_eq!(i.get_size(), 16);
-    }
-
-    /// Verify `InodeOps::lookup` returning `Found` for positive,
-    /// negative (`d_time`), automount-flagged, and ENOENT lookups.
-    #[test]
-    fn unified_lookup_positive_negative_and_flags() {
-        use super::super::dentry::LookupBits;
-
-        let dir = Inode::alloc(Inode::new(
-            12,
-            InodeMode::directory(0o755),
-            0,
-            0,
-            0,
-            Timespec::ZERO,
-            None,
-            &ATTR_LOOKUP_OPS,
-        ))
-        .unwrap();
-        dir.inc_iversion();
-        dir.inc_iversion();
-        assert_eq!(dir.iversion(), 2);
-
-        // Positive entry carries inode and d_time
-        let hit = dir
-            .i_op()
-            .lookup(&dir, b"hit", LookupBits::empty())
-            .unwrap();
-        assert_eq!(hit.inode.as_ref().map(|i| i.ino), Some(99));
-        assert_eq!(hit.d_time, 2);
-
-        // Negative dentry carries None inode and d_time
-        let neg = dir
-            .i_op()
-            .lookup(&dir, b"neg", LookupBits::empty())
-            .unwrap();
-        assert!(neg.inode.is_none());
-        assert_eq!(neg.d_time, 2);
-
-        // LookupBits::AUTOMOUNT distinguishes traversal from create/unlink lookups
-        assert!(
-            dir.i_op()
-                .lookup(&dir, b"auto", LookupBits::empty())
-                .is_err()
-        );
-        let auto = dir
-            .i_op()
-            .lookup(&dir, b"auto", LookupBits::AUTOMOUNT)
-            .unwrap();
-        assert_eq!(auto.inode.as_ref().map(|i| i.ino), Some(100));
-
-        // Missing non-cached entry returns ENOENT
-        assert!(
-            dir.i_op()
-                .lookup(&dir, b"missing", LookupBits::empty())
-                .is_err()
-        );
-    }
-}
+#[path = "inode_tests.rs"]
+mod tests;

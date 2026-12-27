@@ -1,11 +1,11 @@
 //! Thin `RTM_{NEW,DEL,GET}RULE` wrappers and family-neutral FIB rule dump
 //! cursor delegating to `net::core::fib_rules`.
 
-use super::{ChainCursor, DumpCtx, DumpCursor, DumpStart, RTM_NEWRULE};
+use super::{DumpCtx, DumpCursor, DumpStart, RTM_NEWRULE};
 use crate::net::core::fib_rules::{self, FibRules};
+use crate::net::core::rtnl;
 use crate::net::netlink::attr::{Hdr, NlBuf};
 use crate::net::netlink::{ExtAck, NlInfo, NlSock, sflags};
-use crate::net::rtnl;
 use crate::net::uapi::{AF_INET, AF_INET6};
 use crate::util::error::KernelError;
 
@@ -48,9 +48,9 @@ fn fill_rules<A>(
     })
 }
 
-struct RuleCursor<const FAMILY: u8>;
+struct RuleCursor<const FAMILY: u16>;
 
-impl<const FAMILY: u8> DumpCursor for RuleCursor<FAMILY> {
+impl<const FAMILY: u16> DumpCursor for RuleCursor<FAMILY> {
     fn fill(
         &mut self,
         sk: &NlSock,
@@ -86,21 +86,6 @@ pub(super) fn dump_start_v6(
 ) -> Result<DumpStart, KernelError> {
     match fib_rules::dump_req(p, sk.has_flag(sflags::STRICT_CHK)) {
         Ok(()) => DumpStart::new(RuleCursor::<AF_INET6>, 0),
-        Err((e, m)) => DumpStart::error(e, m),
-    }
-}
-
-pub(super) fn dump_start_unspec(
-    sk: &NlSock,
-    _h: &Hdr,
-    _family: u8,
-    p: &[u8],
-) -> Result<DumpStart, KernelError> {
-    match fib_rules::dump_req(p, sk.has_flag(sflags::STRICT_CHK)) {
-        Ok(()) => DumpStart::new(
-            ChainCursor::new(RuleCursor::<AF_INET>, RuleCursor::<AF_INET6>),
-            0,
-        ),
         Err((e, m)) => DumpStart::error(e, m),
     }
 }

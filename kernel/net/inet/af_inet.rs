@@ -18,44 +18,42 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use crate::sync::Spinlock;
 
 use crate::net::IpAddr;
+use crate::net::core::sock::{SOL_SOCKET, Sock};
 use crate::net::inet::icmp::IcmpErr;
-use crate::net::inet::ipv4::{IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
+use crate::net::inet::ipv4::{self, IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::inet::route;
-use crate::net::msg::Cmsg;
-use crate::net::sock::Sock;
+use crate::net::msg::{Cmsg, cmsgs};
+use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
-use crate::net::uapi::RouteType;
+use crate::net::uapi::{
+    IPPROTO_ICMP, IPPROTO_IP, IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP, RouteType,
+};
 use crate::util::error::KernelError;
 
-pub use crate::net::dgram::RxInfo;
+pub use crate::net::core::dgram::RxInfo;
 
-pub const IPPROTO_IP: i32 = 0;
-pub const IPPROTO_ICMP: i32 = 1;
-pub const IPPROTO_TCP: i32 = 6;
-pub const IPPROTO_UDP: i32 = 17;
-const IPPROTO_RAW: u8 = 255;
 pub const SOL_IP: i32 = 0;
 
 /// IP-level options
-pub const IP_TOS: i32 = 1;
+const IP_TOS: i32 = 1;
 pub const IP_TTL: i32 = 2;
-pub const IP_HDRINCL: i32 = 3;
+const IP_HDRINCL: i32 = 3;
 pub const IP_OPTIONS: i32 = 4;
-pub const IP_RECVOPTS: i32 = 6;
-pub const IP_RETOPTS: i32 = 7;
-pub const IP_PKTINFO: i32 = 8;
-pub const IP_MTU_DISCOVER: i32 = 10;
+const IP_RECVOPTS: i32 = 6;
+const IP_RETOPTS: i32 = 7;
+const IP_PKTINFO: i32 = 8;
+const IP_MTU_DISCOVER: i32 = 10;
 pub const IP_RECVERR: i32 = 11;
-pub const IP_RECVTTL: i32 = 12;
-pub const IP_RECVTOS: i32 = 13;
+const IP_RECVTTL: i32 = 12;
+const IP_RECVTOS: i32 = 13;
 pub const IP_MTU: i32 = 14;
-pub const IP_TRANSPARENT: i32 = 19;
-pub const IP_FREEBIND: i32 = 15;
-pub const IP_BIND_ADDRESS_NO_PORT: i32 = 24;
-pub const IP_MULTICAST_TTL: i32 = 33;
-pub const IP_MULTICAST_LOOP: i32 = 34;
+const IP_TRANSPARENT: i32 = 19;
+const IP_FREEBIND: i32 = 15;
+const IP_BIND_ADDRESS_NO_PORT: i32 = 24;
+const IP_MULTICAST_TTL: i32 = 33;
+const IP_MULTICAST_LOOP: i32 = 34;
 pub const IP_PROTOCOL: i32 = 52;
 
 /// sizeof(struct sockaddr_in)
@@ -63,14 +61,15 @@ pub const SIN_LEN: usize = 16;
 
 /// socket(AF_INET, type, protocol) (Linux inet_create over inetsw)
 pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
+    let proto = u8::try_from(protocol).ok();
     match stype {
-        SOCK_STREAM => match protocol {
-            IPPROTO_IP | IPPROTO_TCP => crate::net::tcp::create(),
+        SOCK_STREAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_TCP) => crate::net::tcp::create(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
-        SOCK_DGRAM => match protocol {
-            IPPROTO_IP | IPPROTO_UDP => crate::net::udp::create(),
-            IPPROTO_ICMP => crate::net::inet::ping::create(),
+        SOCK_DGRAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_UDP) => crate::net::udp::create(),
+            Some(IPPROTO_ICMP) => crate::net::inet::ping::create(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
         SOCK_RAW => crate::net::inet::raw::create(protocol),
@@ -285,7 +284,7 @@ impl Inet {
     }
 
     /// The first of the next `n` IP IDs of a connected socket
-    pub fn next_ids(&self, n: u16) -> u16 {
+    fn next_ids(&self, n: u16) -> u16 {
         self.id.fetch_add(n, Ordering::Relaxed)
     }
 
@@ -419,7 +418,7 @@ impl Inet {
         net: &crate::net::NetNamespace,
         c: &mut Cmsg,
         info: &RxInfo,
-        skb: Option<&crate::net::skb::SkBuff>,
+        skb: Option<&crate::net::core::skb::SkBuff>,
     ) {
         if self.flag(ipf::PKTINFO) {
             let mut b = [0u8; 12];
@@ -513,7 +512,7 @@ pub fn parse_ip_options(
 
 /// A sender's options from `user` bytes in `net` (Linux
 /// ip_options_get; CAP_NET_RAW asked only where needed)
-pub fn options_get(
+fn options_get(
     net: &crate::net::NetNamespace,
     user: &[u8],
 ) -> Result<crate::net::inet::options::IpOptions, KernelError> {
@@ -627,4 +626,98 @@ pub fn ip_recv_error(
     crate::net::errqueue::recv_error(sk, m, |rx, c| {
         inet.recv_cmsgs(&sk.net, c, rx, None);
     })
+}
+
+/// What the sender sees of a send that failed past building the
+/// datagram (Linux `udp_send_skb`, `raw_sendmsg`): `ENOBUFS` (a full device
+/// queue) is swallowed (`None`) unless `IP_RECVERR` asks for errors.
+pub fn send_err(e: KernelError, recverr: bool) -> Option<KernelError> {
+    (e != KernelError::NoBufferSpace || recverr).then_some(e)
+}
+
+/// Per-message parameters from `sendmsg` control data (Linux
+/// `ip_cmsg_send`: `IP_RETOPTS`, `IP_PKTINFO`, `IP_TTL`, `IP_TOS`,
+/// `IP_PROTOCOL`, and `__sock_cmsg_send`'s `SO_MARK` and `SO_PRIORITY`).
+#[derive(Default)]
+pub struct TxCmsg {
+    pub oif: u32,
+    pub saddr: Ipv4Addr,
+    pub ttl: Option<u8>,
+    pub tos: Option<u8>,
+    /// `IP_PROTOCOL`: what an `IP_HDRINCL` packet is routed as
+    pub protocol: Option<u8>,
+    /// `SO_MARK` and `SO_PRIORITY` (Linux `ipc->sockc`)
+    pub sockc: SockCm,
+    /// `IP_RETOPTS`: options for this datagram (Linux `ipc->opt`)
+    pub opt: Option<crate::net::inet::options::IpOptions>,
+}
+
+impl TxCmsg {
+    /// The datagram's options to `daddr`: the message's, else the socket's.
+    pub fn opt(&self, inet: &Inet, daddr: Ipv4Addr) -> Option<ipv4::TxOpt> {
+        ipv4::TxOpt::of(self.opt.or_else(|| inet.options()), daddr)
+    }
+}
+
+/// The parameters of a send on `sk` with control data `c` (Linux
+/// `ip_cmsg_send`).
+pub fn tx_cmsgs(sk: &Sock, c: &[u8]) -> Result<TxCmsg, KernelError> {
+    let mut t = TxCmsg {
+        sockc: SockCm::new(sk),
+        ..Default::default()
+    };
+    for r in cmsgs(c) {
+        let (level, ty, d) = r?;
+        if level == SOL_SOCKET {
+            t.sockc.set(ty, d)?;
+            continue;
+        }
+        if level != SOL_IP {
+            continue;
+        }
+        let int = |min| match <[u8; 4]>::try_from(d).map(i32::from_ne_bytes) {
+            Ok(v) if (min..=255).contains(&v) => Ok(v as u8),
+            _ => Err(KernelError::InvalidArgument),
+        };
+        match ty {
+            IP_RETOPTS => {
+                let n = d.len().min(crate::net::inet::options::MAX_OPTLEN);
+                t.opt = Some(options_get(&sk.net, &d[..n])?);
+            }
+            IP_PKTINFO => {
+                if d.len() != 12 {
+                    return Err(KernelError::InvalidArgument);
+                }
+                t.oif = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]);
+                t.saddr = Ipv4Addr::from_be_bytes([d[4], d[5], d[6], d[7]]);
+            }
+            IP_TTL => {
+                t.ttl = Some(int(1)?);
+            }
+            IP_TOS => {
+                let v = if let [v] = d { *v } else { int(0)? };
+                t.tos = Some(v);
+                t.sockc.priority = rt_tos2priority(v);
+            }
+            IP_PROTOCOL => t.protocol = Some(int(1)?),
+            _ => return Err(KernelError::InvalidArgument),
+        }
+    }
+    Ok(t)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Linux `udp_send_skb`: a send's `ENOBUFS` is the sender's only with
+    /// `IP_RECVERR`; other errors always are.
+    #[test]
+    fn enobufs_swallowed() {
+        let nb = KernelError::NoBufferSpace;
+        assert_eq!(send_err(nb, false), None);
+        assert_eq!(send_err(nb, true), Some(nb));
+        let u = KernelError::HostUnreachable;
+        assert_eq!(send_err(u, false), Some(u));
+    }
 }

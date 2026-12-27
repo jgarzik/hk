@@ -55,7 +55,7 @@ use super::bio::{
 use super::queue::QueueLimits;
 
 /// Most pages one bio carries (Linux BIO_MAX_VECS)
-pub const BIO_MAX_VECS: usize = 256;
+const BIO_MAX_VECS: usize = 256;
 
 /// The caller's memory of a direct I/O
 pub trait DioIter {
@@ -655,14 +655,14 @@ pub fn submit_async_map(
 
 /// A position in pinned page pieces: piece `i`, byte `at` of it
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cursor {
+struct Cursor {
     i: usize,
     at: usize,
 }
 
 impl Cursor {
     /// Every byte was taken
-    pub fn done(&self, segs: &[PageSeg]) -> bool {
+    fn done(&self, segs: &[PageSeg]) -> bool {
         self.i >= segs.len()
     }
 
@@ -753,7 +753,7 @@ impl Cursor {
     /// the limits allow (`fill`: physically contiguous pieces merged),
     /// cut back to whole logical blocks (Linux bio_split_rw_at); the
     /// bytes. EINVAL if not one block fits.
-    pub fn next_bio(
+    fn next_bio(
         &mut self,
         segs: &[PageSeg],
         lim: &QueueLimits,

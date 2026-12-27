@@ -18,6 +18,7 @@
 //! spinlock. Before scheduling is enabled (early boot) a contended
 //! sleeping lock spins.
 
+mod boot_once;
 pub mod completion;
 pub mod waitqueue;
 
@@ -34,6 +35,7 @@ mod seqlock;
 mod sole;
 pub mod spin;
 
+pub use boot_once::{BootFlag, BootOnce};
 pub use irqflags::{ParkedIrq, irqs_disabled, local_irq_guard};
 pub use locked_by::{
     InstanceCell, InstanceGuard, InstanceLock, InstanceRefMut, LockedBy, LockedByBoth,
@@ -51,7 +53,7 @@ pub use spin::{IrqRwLock, IrqSpinlock, IrqSpinlockGuard, SpinRwLock, Spinlock, S
 /// What the sleeping locks take from the scheduler
 #[cfg(not(test))]
 mod sched {
-    pub use crate::sync::waitqueue::signal_pending_state;
+    pub use crate::signal::signal_pending_state;
     use crate::task::Task;
     pub use crate::task::sched::wake_q::WakeQ;
     pub use crate::task::sched::{get_ticks, schedule, set_current_state};
@@ -79,7 +81,7 @@ mod sched {
 
     /// The current task has an RT policy (rwsem handoff at once)
     pub fn current_rt() -> bool {
-        crate::task::is_rt_policy(crate::task::current::current().se.policy())
+        crate::task::sched::is_rt_policy(crate::task::current::current().se.policy())
     }
 
     /// A reference to a waiter's task, to wake it after the wait lock
@@ -227,7 +229,6 @@ pub fn might_alloc_pages(order: u32) {
     #[cfg(not(test))]
     if in_atomic()
         && !in_interrupt()
-        && crate::cpu::try_this_id().is_some()
         && crate::system_state::checks_apply()
         && sched::can_sleep()
         && !crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)

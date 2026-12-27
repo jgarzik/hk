@@ -6,11 +6,11 @@
 
 use alloc::sync::Arc;
 
-use crate::console::ConsoleDriver;
 use crate::fs::chardev::{DevId, major};
-use crate::hw::mmio::IoMem;
 use crate::irq::{IrqFn, IrqRegistration, IrqReturn};
-use crate::sync::Spinlock;
+use crate::mm::pgtable::mmio::IoMem;
+use crate::printk::console::ConsoleDriver;
+use crate::sync::{BootOnce, Spinlock};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::time::timer::{TIMER_HARD, TimerList};
@@ -27,10 +27,8 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box};
 use core::ptr::NonNull;
 
-/// PL011 UART physical address on QEMU virt machine (Linux mapbase)
-const PL011_PHYS: u64 = 0x0900_0000;
-/// ... and where the kernel maps it
-const PL011_BASE: usize = super::paging::io_va(PL011_PHYS) as usize;
+/// Fallback PL011 physical base on QEMU virt when booting without a DTB.
+pub const QEMU_VIRT_PL011_PHYS: u64 = 0x0900_0000;
 /// Standard AMBA PrimeCell register block size
 const PL011_LEN: usize = 0x1000;
 
@@ -135,7 +133,9 @@ mod cr {
 
 /// PL011 UART driver
 struct Pl011 {
-    regs: IoMem,
+    /// MMIO register window, bound once from DT `/chosen/stdout-path` (or
+    /// AMBA probe) before any register access.
+    regs: BootOnce<IoMem>,
     /// Its port lock and transmit buffer (Linux uart_port)
     uart: UartPort,
     /// IMSC as last written (Linux uap->im), under the port lock
@@ -146,14 +146,15 @@ struct Pl011 {
 }
 
 impl Pl011 {
-    /// The driver for the UART at `regs` (only `UART`, at `PL011_BASE`)
-    const fn new(regs: IoMem) -> Self {
+    /// Construct an unbound PL011 driver; [`Self::bind_and_init`] supplies the
+    /// DT-discovered physical address and MMIO mapping.
+    const fn new() -> Self {
         Self {
-            regs,
+            regs: BootOnce::new(),
             uart: UartPort::new(
                 UartDesc {
                     line: 0,
-                    mapbase: PL011_PHYS,
+                    mapbase: 0,
                     iotype: UPIO_MEM,
                     regshift: 0,
                 },
@@ -175,29 +176,42 @@ impl Pl011 {
         }
     }
 
+    /// Bind the PL011 MMIO window and physical base address once, then
+    /// initialize the hardware.
+    fn bind_and_init(&self, phys: u64, regs: IoMem) {
+        self.uart.set_mapbase(phys);
+        self.regs.set(regs);
+        self.init();
+    }
+
     /// Write IMSC (under the port lock)
     fn set_im(&self, v: u32) {
         self.im.store(v, Ordering::Relaxed);
         self.write_reg(regs::IMSC, v);
     }
 
-    /// Read a register
+    /// Read a register (0 if the UART has not been bound yet)
     #[inline]
     fn read_reg(&self, offset: usize) -> u32 {
-        self.regs.read32(offset)
+        self.regs.get().map_or(0, |r| r.read32(offset))
     }
 
-    /// Write a register
+    /// Write a register (no-op if the UART has not been bound yet)
     #[inline]
     fn write_reg(&self, offset: usize, value: u32) {
-        self.regs.write32(offset, value);
+        if let Some(r) = self.regs.get() {
+            r.write32(offset, value);
+        }
     }
 
     /// Initialize the UART
     ///
     /// Note: QEMU's PL011 comes pre-initialized, but we configure it anyway
     /// for completeness and to ensure consistent behavior.
-    pub fn init(&self) {
+    fn init(&self) {
+        if self.regs.get().is_none() {
+            return;
+        }
         // Disable UART while configuring
         self.write_reg(regs::CR, 0);
 
@@ -223,7 +237,10 @@ impl Pl011 {
     }
 
     /// Write a single byte, waiting if necessary
-    pub fn write_byte(&self, byte: u8) {
+    fn write_byte(&self, byte: u8) {
+        if self.regs.get().is_none() {
+            return;
+        }
         // Wait until TX FIFO has space
         while self.read_reg(regs::FR) & fr::TXFF != 0 {
             core::hint::spin_loop();
@@ -258,13 +275,16 @@ impl Pl011 {
 
     /// Wait until the transmitter is idle
     fn flush(&self) {
+        if self.regs.get().is_none() {
+            return;
+        }
         while self.read_reg(regs::FR) & fr::BUSY != 0 {
             core::hint::spin_loop();
         }
     }
 
     /// Write a string
-    pub fn write_str(&self, s: &str) {
+    fn write_str(&self, s: &str) {
         for byte in s.bytes() {
             if byte == b'\n' {
                 self.write_byte(b'\r');
@@ -274,18 +294,8 @@ impl Pl011 {
     }
 }
 
-/// Global UART instance (its methods take `&self`: MMIO only)
-static UART: Pl011 = Pl011::new({
-    const { assert!(PL011_BASE != 0) };
-    // SAFETY: `PL011_BASE` is non-zero (asserted above) and maps the PL011
-    // 4 KiB MMIO block in the early page tables for the kernel's lifetime.
-    unsafe {
-        IoMem::new(
-            NonNull::new_unchecked(crate::util::addr::fixed(PL011_BASE)),
-            PL011_LEN,
-        )
-    }
-});
+/// Global UART instance (bound once from DT `/chosen/stdout-path` or AMBA probe)
+static UART: Pl011 = Pl011::new();
 
 /// The PL011's transmitter (Linux amba_pl011_pops), under the port lock
 impl UartOps for Pl011 {
@@ -325,7 +335,7 @@ impl UartOps for Pl011 {
         if (ss.type_ != PORT_UNKNOWN && ss.type_ != PORT_AMBA)
             || ss.irq < 0
             || ss.baud_base < 9600
-            || ss.iomem_base != PL011_PHYS
+            || ss.iomem_base != self.uart.mapbase()
         {
             return Err(KernelError::InvalidArgument);
         }
@@ -558,13 +568,33 @@ impl crate::arch::EarlyConOps for super::Aarch64Arch {
 
 /// Make ttyAMA0 a console (Linux pl011 console; `/dev/console`'s tty)
 pub fn register_console() {
-    use crate::console::ConsoleFlags;
-    crate::console::register_console(&PL011_CONSOLE, ConsoleFlags::PRINTBUFFER);
+    use crate::printk::console::ConsoleFlags;
+    crate::printk::console::register_console(&PL011_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 
-/// Initialize the serial console
-pub fn init() {
-    UART.init();
+/// Initialize the early serial console at physical address `phys` (from DT
+/// `/chosen/stdout-path`, or QEMU virt fallback when no DTB is present).
+///
+/// Addresses outside the early 1 GiB device window (`IO_SIZE`) are skipped
+/// here and mapped via `ioremap` when the AMBA `uart-pl011` driver probes.
+pub fn init(phys: u64) {
+    let Some(end) = phys.checked_add(PL011_LEN as u64) else {
+        return;
+    };
+    if end > super::paging::IO_SIZE {
+        return;
+    }
+    let va = super::paging::io_va(phys) as usize;
+    // SAFETY: `phys + PL011_LEN <= IO_SIZE` (checked above), so `io_va(phys)`
+    // is a non-zero permanent device-MMIO mapping in both the boot and swapper
+    // page tables for the kernel's lifetime.
+    let regs = unsafe {
+        IoMem::new(
+            NonNull::new_unchecked(crate::util::addr::fixed(va)),
+            PL011_LEN,
+        )
+    };
+    UART.bind_and_init(phys, regs);
 }
 
 /// Write a string to the serial console
@@ -622,7 +652,7 @@ impl crate::base::Bound for Pl011Port {
         }
         let tty = &serial_ttys()[0];
         tty.hangup(false);
-        crate::console::unregister_console(tty.name());
+        crate::printk::console::unregister_console(tty.name());
         let irq = self.irq.lock().take();
         if let Some(irq) = irq {
             rx_irq_exit(irq);
@@ -639,6 +669,17 @@ fn pl011_probe(
         irq: Spinlock::new(None),
         tty: None,
     })?;
+    if UART.regs.get().is_none()
+        && let Some(a) = crate::base::amba::adev(dev)
+    {
+        let size = (a.size as usize).max(PL011_LEN);
+        // SAFETY: MMIO range reported by the AMBA bus device for this PL011.
+        let virt = unsafe { crate::mm::pgtable::ioremap::ioremap(a.base, size as u64) }?;
+        let base = NonNull::new(virt).ok_or(crate::util::error::KernelError::OutOfMemory)?;
+        // SAFETY: `ioremap` returned a permanent MMIO mapping of `size` bytes.
+        let regs = unsafe { IoMem::new(base, size) };
+        UART.bind_and_init(a.base, regs);
+    }
     register_console();
     let irq = crate::base::amba::adev(dev).and_then(|a| a.irq);
     *port.irq.get_mut() = irq.and_then(rx_irq_init);

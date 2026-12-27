@@ -22,6 +22,7 @@ use super::output::{self, Tuple};
 use super::syncookies;
 use super::timewait::TimeWait;
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::skb::SkBuff;
 use crate::net::inet::af_inet::{self, SOL_IP};
 use crate::net::inet::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, TxOpt, pmtu};
 use crate::net::inet::options::IpOptions;
@@ -31,7 +32,6 @@ use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_TCP};
 use crate::net::inet6::route::{Flowi6, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
 use crate::net::msg::RecvMsg;
-use crate::net::skb::SkBuff;
 use crate::net::socket::{OptIn, OptOut};
 use crate::net::uapi::{Family, RouteType};
 use crate::net::{IpAddr, NetNamespace};
@@ -198,7 +198,7 @@ pub trait TcpAfOps: Send + Sync {
 }
 
 /// Extract an IPv4 address from `IpAddr::V4` or IPv4-mapped `IpAddr::V6(::ffff:a.b.c.d)`.
-pub(crate) fn as_v4_or_mapped(a: IpAddr) -> Option<Ipv4Addr> {
+fn as_v4_or_mapped(a: IpAddr) -> Option<Ipv4Addr> {
     match a {
         IpAddr::V4(v4) => Some(v4),
         IpAddr::V6(v6) => v6.to_ipv4_mapped(),
@@ -225,7 +225,7 @@ pub static IPV6_MAPPED: Ipv6Mapped = Ipv6Mapped;
 
 /// Save echoed IPv4 options from an incoming TCP segment (Linux
 /// `tcp_v4_save_options`): None if no options or echoing fails.
-pub(crate) fn save_ip_opts_v4(net: &NetNamespace, skb: &SkBuff) -> Option<IpOptions> {
+fn save_ip_opts_v4(net: &NetNamespace, skb: &SkBuff) -> Option<IpOptions> {
     let opt = skb.v4().map(|m| m.opt).filter(|o| o.optlen != 0)?;
     let iph = skb.network_view()?.head();
     let o = crate::net::inet::options::echo(iph, &opt, &|a| net.fib.addr_type(a)).ok()?;
@@ -234,8 +234,8 @@ pub(crate) fn save_ip_opts_v4(net: &NetNamespace, skb: &SkBuff) -> Option<IpOpti
 
 /// The largest skb IPv4 TCP gives `dev` (Linux `sk_setup_caps`): always of
 /// many segments, which the stack cuts up for a device that cannot.
-pub(crate) fn gso_max_v4(dev: &crate::net::NetDevice) -> cb::GsoMax {
-    use crate::net::device::gso::{GSO_IPV4_MAX_SIZE_I, GSO_LEGACY_MAX_SIZE, GSO_MAX_SEGS_I};
+fn gso_max_v4(dev: &crate::net::NetDevice) -> cb::GsoMax {
+    use crate::net::core::device::gso::{GSO_IPV4_MAX_SIZE_I, GSO_LEGACY_MAX_SIZE, GSO_MAX_SEGS_I};
     /// Linux MAX_TCP_HEADER (L1_CACHE_ALIGN(128 + MAX_HEADER))
     const MAX_TCP_HEADER: u32 = 320;
     // An IPv4 header's length field has 16 bits: no BIG TCP
@@ -247,7 +247,7 @@ pub(crate) fn gso_max_v4(dev: &crate::net::NetDevice) -> cb::GsoMax {
 }
 
 /// Route and send an IPv4 TCP `skb` (its TCP header already on) to `t`.
-pub(crate) fn send_v4(
+fn send_v4(
     net: &NetNamespace,
     t: &Tuple,
     skb: Box<SkBuff>,
@@ -280,7 +280,7 @@ pub(crate) fn send_v4(
 
 /// Transmit a header-only IPv4 segment `seg` on `t`, allocated `GFP_ATOMIC`
 /// (Linux `tcp_v4_send_reset`'s `ip_send_unicast_reply`).
-pub(crate) fn xmit_v4(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif: u32) {
+fn xmit_v4(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif: u32) {
     if let Some(skb) = output::build(seg, t, Gfp::ATOMIC) {
         let _ = send_v4(net, t, skb, p, oif);
     }
@@ -288,7 +288,7 @@ pub(crate) fn xmit_v4(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif
 
 /// RFC 6528 initial sequence number for IPv4: keyed hash of the tuple plus a
 /// 64 ns clock (Linux `secure_tcp_seq`).
-pub(crate) fn isn_v4(t: &Tuple) -> Seq {
+fn isn_v4(t: &Tuple) -> Seq {
     let t = t.canonical();
     let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let w = [
@@ -301,7 +301,7 @@ pub(crate) fn isn_v4(t: &Tuple) -> Seq {
 
 /// Timestamp offset of an IPv4 connection (Linux `secure_tcp_seq_and_ts_off`:
 /// keyed hash of the four-tuple, RFC 7323 7.1).
-pub(crate) fn ts_off_v4(t: &Tuple) -> u32 {
+fn ts_off_v4(t: &Tuple) -> u32 {
     let t = t.canonical();
     let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let w = [
@@ -312,7 +312,7 @@ pub(crate) fn ts_off_v4(t: &Tuple) -> u32 {
 }
 
 /// Route an IPv4 socket from `saddr:sport` to `daddr:dport`.
-pub(crate) fn route_v4(
+fn route_v4(
     sk: &TcpSock,
     (saddr, sport): (Ipv4Addr, u16),
     (daddr, dport): (Ipv4Addr, u16),
@@ -327,11 +327,7 @@ pub(crate) fn route_v4(
 
 /// Transmit an IPv4 TCP segment on `sk` (shared by `IPV4_SPECIFIC` and
 /// `IPV6_MAPPED`).
-pub(crate) fn queue_xmit_v4(
-    sk: &TcpSock,
-    mut skb: Box<SkBuff>,
-    confirm: &mut bool,
-) -> Result<(), TxErr> {
+fn queue_xmit_v4(sk: &TcpSock, mut skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
     let t = sk.cur_tuple().ok_or(TxErr::Failed)?;
     let (_, raddr) = t.v4_addrs().ok_or(TxErr::Failed)?;
     // Linux __ip_queue_xmit: ip_select_ident_segs(gso_segs)
@@ -558,23 +554,18 @@ impl TcpAfOps for Ipv4Specific {
 /// the tuple (Linux: the flowi6 fields `inet6_csk_xmit` and
 /// `tcp_v6_send_response` fill, with `ip6_xmit`'s tclass and hop limit)
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Tx6 {
-    pub oif: u32,
+struct Tx6 {
+    oif: u32,
     /// None: the route's hop limit
-    pub hops: Option<u8>,
-    pub tclass: u8,
-    pub mark: u32,
-    pub uid: u32,
+    hops: Option<u8>,
+    tclass: u8,
+    mark: u32,
+    uid: u32,
 }
 
 /// Route and transmit an IPv6 TCP `skb` (its TCP header and checksum already
 /// written) to `t`.
-pub(crate) fn send_v6(
-    net: &NetNamespace,
-    t: &Tuple,
-    skb: Box<SkBuff>,
-    x: &Tx6,
-) -> Result<(), SendErr> {
+fn send_v6(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, x: &Tx6) -> Result<(), SendErr> {
     let t = t.canonical();
     let Some((laddr, raddr)) = t.v6_addrs() else {
         return Err(SendErr::NoRoute);
@@ -593,14 +584,26 @@ pub(crate) fn send_v6(
     };
     let rt = ip6_route_output(net, &fl).map_err(|_| SendErr::NoRoute)?;
     let hl = x.hops.unwrap_or(rt.hoplimit);
-    ipv6::ip6_output(net, &rt, skb, NEXTHDR_TCP, hl, x.tclass, 0).map_err(|e| match e {
+    ipv6::ip6_output(
+        net,
+        &rt,
+        skb,
+        ipv6::Ip6Tx {
+            nexthdr: NEXTHDR_TCP,
+            hop_limit: hl,
+            tclass: x.tclass,
+            flow_label: 0,
+            mc_loop: false,
+        },
+    )
+    .map_err(|e| match e {
         KernelError::NoBufferSpace => SendErr::Tx(TxErr::Dropped),
         _ => SendErr::Tx(TxErr::Failed),
     })
 }
 
 /// Transmit a header-only IPv6 segment `seg` on `t`, allocated `GFP_ATOMIC`.
-pub(crate) fn xmit_v6(net: &NetNamespace, t: &Tuple, seg: &Seg, x: &Tx6) {
+fn xmit_v6(net: &NetNamespace, t: &Tuple, seg: &Seg, x: &Tx6) {
     if let Some(skb) = output::build(seg, t, Gfp::ATOMIC) {
         let _ = send_v6(net, t, skb, x);
     }
@@ -625,14 +628,14 @@ fn v6_tuple_words(t: &Tuple) -> [u64; 5] {
 }
 
 /// RFC 6528 initial sequence number for IPv6 (Linux `secure_tcpv6_seq`).
-pub(crate) fn isn_v6(t: &Tuple) -> Seq {
+fn isn_v6(t: &Tuple) -> Seq {
     let w = v6_tuple_words(t);
     let h = crate::net::inet::port::secure_hash(0x7463_7036_7365, &w) as u32;
     Seq::new(h.wrapping_add((crate::time::monotonic_ns() >> 6) as u32))
 }
 
 /// RFC 7323 timestamp offset for an IPv6 connection (Linux `secure_tcpv6_ts_off`).
-pub(crate) fn ts_off_v6(t: &Tuple) -> u32 {
+fn ts_off_v6(t: &Tuple) -> u32 {
     let w = v6_tuple_words(t);
     crate::net::inet::port::secure_hash(0x7463_7036_7473, &w) as u32
 }
@@ -1083,64 +1086,21 @@ mod tests {
     use crate::bpf::classic::*;
     use crate::net::EtherType;
     use crate::net::core::dev;
-    use crate::net::core::filter::{Filter, Insn};
-    use crate::net::device::flags as dev_flags;
-    use crate::net::inet::af_inet::IPPROTO_TCP as PROTO_TCP;
+    use crate::net::core::filter::{Filter, jmp, stmt};
+    use crate::net::core::sock::Sock;
     use crate::net::inet6::af_inet6::{
         IPV6_V6ONLY, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6,
     };
-    use crate::net::inet6::devconf::ci as ci6;
-    use crate::net::rtnl;
-    use crate::net::sock::Sock;
+    use crate::net::net_with_lo;
     use crate::net::socket::{AF_INET, AF_INET6, AF_UNSPEC, OptOut, ProtoOps, SOCK_STREAM};
     use crate::net::tcp::table::Ent;
     use crate::net::tcp::{TCP_CONGESTION, TCP_NODELAY};
-
-    fn stmt(code: u16, k: u32) -> Insn {
-        Insn {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
-        Insn { code, jt, jf, k }
-    }
+    use crate::net::uapi::SOL_TCP as PROTO_TCP;
 
     /// Serialize loopback tests that share CPU 0's `SOFTNET.backlog` under
     /// parallel `cargo test` threads.
     fn lo_test_lock() -> std::sync::MutexGuard<'static, ()> {
         dev::test_backlog_lock()
-    }
-
-    /// Bring up a fresh network namespace with loopback (`127.0.0.1` + `::1`)
-    /// and wire IPv4/IPv6 packet handlers for synchronous loopback delivery.
-    fn net_with_lo() -> crate::net::NetRef {
-        static INIT: spin::Once<()> = spin::Once::new();
-        INIT.call_once(|| {
-            crate::time::timer::init_cpu(0);
-            dev::net_dev_init();
-            crate::net::netns::net_ns_init();
-            crate::net::tcp::table::init();
-            crate::net::tcp::tsq::init();
-            crate::net::inet::arp::arp_init();
-            crate::net::inet6::ndisc::ndisc_init();
-            static IP_PT: dev::PacketType =
-                dev::PacketType::new(EtherType::Ipv4.to_be(), crate::net::inet::ipv4::ip_rcv);
-            static IPV6_PT: dev::PacketType =
-                dev::PacketType::new(EtherType::Ipv6.to_be(), crate::net::inet6::ipv6::ipv6_rcv);
-            dev::dev_add_pack(&IP_PT);
-            dev::dev_add_pack(&IPV6_PT);
-        });
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
-        let lo = net.loopback().expect("loopback device");
-        let r = rtnl::lock();
-        lo.in6_dev().cnf.set(ci6::DAD_TRANSMITS, 0);
-        rtnl::dev_change_flags(&r, &net, &lo, dev_flags::IFF_UP).unwrap();
-        drop(r);
-        net
     }
 
     fn make_tcp6(net: &crate::net::NetRef, v6only: bool) -> Arc<TcpSock> {
@@ -1270,8 +1230,11 @@ mod tests {
         assert_eq!(tw.substate(), TcpState::TimeWait);
 
         // `/proc/net/tcp6` must list the TIME_WAIT entry (state 06).
-        let proc6 = alloc::string::String::from_utf8(crate::net::tcp::info::proc_net_tcp6(&net))
-            .expect("utf8");
+        let proc6 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| crate::net::tcp::info::proc_net_tcp6(&net, m))
+                .expect("seq"),
+        )
+        .expect("utf8");
         assert!(
             proc6.contains(" 06 "),
             "expected TIME_WAIT state 06 in /proc/net/tcp6:\n{proc6}"
@@ -1307,7 +1270,9 @@ mod tests {
             stmt(RET | K, 0x7fff_ffff),
             stmt(RET | K, 0),
         ];
-        srv.sk.filter.write().prog = Some(Arc::new(Filter::new(prog).unwrap()));
+        srv.sk
+            .set_filter(Some(Arc::new(Filter::new(prog).unwrap())))
+            .unwrap();
 
         // Client bound to `blocked_port`: SYN must be dropped by listener's cBPF filter!
         let cli_drop = make_tcp6(&net, true);
@@ -1387,11 +1352,14 @@ mod tests {
         // The child inherited the listener's options
         assert_eq!(child.sk.mark.load(Ordering::Relaxed), 0x42);
         assert!(matches!(
-            child.getsockopt(PROTO_TCP, TCP_NODELAY).unwrap().unwrap(),
+            child
+                .getsockopt(PROTO_TCP, TCP_NODELAY, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(1)
         ));
         if let OptOut::Bytes(ca) = child
-            .getsockopt(PROTO_TCP, TCP_CONGESTION)
+            .getsockopt(PROTO_TCP, TCP_CONGESTION, OptIn::default())
             .unwrap()
             .unwrap()
         {
@@ -1402,10 +1370,18 @@ mod tests {
 
         // `IPV6_MAPPED` handles BOTH `SOL_IPV6` and `SOL_IP` getsockopt/setsockopt.
         assert!(matches!(
-            child.getsockopt(SOL_IPV6, IPV6_V6ONLY).unwrap().unwrap(),
+            child
+                .getsockopt(SOL_IPV6, IPV6_V6ONLY, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(0)
         ));
-        assert!(child.getsockopt(SOL_IP, af_inet::IP_TTL).unwrap().is_ok());
+        assert!(
+            child
+                .getsockopt(SOL_IP, af_inet::IP_TTL, OptIn::default())
+                .unwrap()
+                .is_ok()
+        );
 
         child_dyn.release();
         cli4.release();
@@ -1549,7 +1525,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let pass_prog = alloc::vec![stmt(RET | K, 0x7fff_ffff)];
-        cli.sk.filter.write().prog = Some(Arc::new(Filter::new(pass_prog).unwrap()));
+        cli.sk
+            .set_filter(Some(Arc::new(Filter::new(pass_prog).unwrap())))
+            .unwrap();
 
         // Active connect to `::ffff:127.0.0.1:p4`.
         let mapped_dst = encode_sin6(Ipv6Addr::from_ipv4_mapped(lo4), p4, 0, 0);
@@ -1563,25 +1541,33 @@ mod tests {
         // Every pre-connect option must remain intact on the same `TcpSock`.
         assert_eq!(cli.sk.mark.load(Ordering::Relaxed), 0x1337);
         assert!(matches!(
-            cli.getsockopt(PROTO_TCP, TCP_NODELAY).unwrap().unwrap(),
+            cli.getsockopt(PROTO_TCP, TCP_NODELAY, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(1)
         ));
-        if let OptOut::Bytes(ca) = cli.getsockopt(PROTO_TCP, TCP_CONGESTION).unwrap().unwrap() {
+        if let OptOut::Bytes(ca) = cli
+            .getsockopt(PROTO_TCP, TCP_CONGESTION, OptIn::default())
+            .unwrap()
+            .unwrap()
+        {
             assert!(ca.starts_with(b"reno\0"), "expected reno, got {ca:?}");
         } else {
             panic!("expected TCP_CONGESTION bytes");
         }
         assert!(matches!(
-            cli.getsockopt(SOL_IP, af_inet::IP_TTL).unwrap().unwrap(),
+            cli.getsockopt(SOL_IP, af_inet::IP_TTL, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(42)
         ));
         assert!(matches!(
-            cli.getsockopt(SOL_IPV6, af_inet6::IPV6_TCLASS)
+            cli.getsockopt(SOL_IPV6, af_inet6::IPV6_TCLASS, OptIn::default())
                 .unwrap()
                 .unwrap(),
             OptOut::Int(0x28)
         ));
-        assert!(cli.sk.filter.read().prog.is_some());
+        assert!(cli.sk.has_filter());
 
         let acc4 = srv4
             .accept(true)

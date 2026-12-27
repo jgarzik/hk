@@ -76,7 +76,7 @@ impl<'a> Op<'a> {
                 MARK_COND => 8,
                 S_COND | D_COND => {
                     let c = self.arg.get(..HOSTCOND).ok_or(bad)?;
-                    let alen = match c[0] {
+                    let alen = match u16::from(c[0]) {
                         0 => 0,
                         AF_INET => 4,
                         AF_INET6 => 16,
@@ -252,7 +252,7 @@ mod tests {
         let p = port.to_ne_bytes();
         [
             op(S_COND, 16, 20),
-            alloc::vec![AF_INET, plen, 0, 0],
+            alloc::vec![AF_INET as u8, plen, 0, 0],
             p.to_vec(),
             a.to_vec(),
         ]
@@ -294,7 +294,7 @@ mod tests {
         let host6 = |plen: u8, port: i32, a: [u8; 16]| {
             [
                 op(S_COND, 28, 32),
-                alloc::vec![AF_INET6, plen, 0, 0],
+                alloc::vec![AF_INET6 as u8, plen, 0, 0],
                 port.to_ne_bytes().to_vec(),
                 a.to_vec(),
             ]

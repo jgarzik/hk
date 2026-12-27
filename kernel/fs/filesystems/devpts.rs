@@ -32,7 +32,7 @@ use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::fs_parse::{OptSpec, OptVal, UnknownOptPolicy, fs_parse_bytes};
 use crate::fs::inode::{Inode, InodeMode, InodeOps};
-use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::fs::iov_iter::IovSource;
 use crate::fs::libfs;
 use crate::fs::mount::MountRef;
 use crate::fs::namei::{LookupFlags, Start, path_lookup};
@@ -45,7 +45,7 @@ use crate::util::ida::Ida;
 use crate::util::kalloc::try_arc;
 
 /// Linux DEVPTS_SUPER_MAGIC
-pub const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
+const DEVPTS_SUPER_MAGIC: u64 = 0x1cd1;
 
 /// Linux NR_UNIX98_PTY_MAX: the minors of the pty slave major
 const PTY_HARD_MAX: u32 = 1 << crate::fs::chardev::MINORBITS;
@@ -62,36 +62,12 @@ static PTY_COUNT: AtomicI32 = AtomicI32::new(0);
 
 /// `/proc/sys/kernel/pty/{max,reserve,nr}` (Linux pty_table)
 pub static PTY_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/pty/max",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(PTY_LIMIT.load(Ordering::Relaxed))],
-        store: |v| store_limit(&PTY_LIMIT, v[0]),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/pty/reserve",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(PTY_RESERVE.load(Ordering::Relaxed))],
-        store: |v| store_limit(&PTY_RESERVE, v[0]),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/pty/nr",
-        mode: 0o444,
-        show: || alloc::vec![i64::from(PTY_COUNT.load(Ordering::Relaxed))],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
+    crate::sysctl::Ctl::i32("kernel/pty/max", 0o644, &PTY_LIMIT, 0, i32::MAX),
+    crate::sysctl::Ctl::i32("kernel/pty/reserve", 0o644, &PTY_RESERVE, 0, i32::MAX),
+    crate::sysctl::Ctl::ints_ro("kernel/pty/nr", || {
+        alloc::vec![i64::from(PTY_COUNT.load(Ordering::Relaxed))]
+    }),
 ];
-
-/// Store a pty limit: any non-negative int (Linux pty_limit_min,
-/// pty_limit_max)
-fn store_limit(ctl: &AtomicI32, v: i64) -> Result<(), KernelError> {
-    crate::sysctl::range(v, 0, i64::from(i32::MAX))?;
-    ctl.store(v as i32, Ordering::Relaxed);
-    Ok(())
-}
 
 /// Mount options (Linux pts_mount_opts)
 #[derive(Clone, Copy)]
@@ -195,16 +171,16 @@ pub fn pty_alloc_index(sb: &Arc<SuperBlock>) -> Result<(u32, Weak<PtsIda>), Kern
         return Err(KernelError::NoSpace);
     }
     // The lowest free index, as Linux ida_alloc_max(max - 1)
-    let idx = match info.pool.ida.try_alloc() {
-        Ok(i) if i < opts.max => i,
-        Ok(i) => {
-            info.pool.ida.free(i);
-            PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
-            return Err(KernelError::NoSpace);
-        }
-        Err(e) => {
-            PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
-            return Err(e);
+    let idx = if opts.max == 0 {
+        PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return Err(KernelError::NoSpace);
+    } else {
+        match info.pool.ida.try_alloc_range(0, opts.max - 1) {
+            Ok(i) => i,
+            Err(e) => {
+                PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
+                return Err(e);
+            }
         }
     };
     Ok((idx, Arc::downgrade(&info.pool)))
@@ -330,10 +306,6 @@ impl InodeOps for DevptsInodeOps {
 struct DevptsFileOps;
 
 impl FileOps for DevptsFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn open(&self, file: &File) -> Result<(), KernelError> {
         libfs::dcache_dir_open(file)
     }
@@ -345,16 +317,6 @@ impl FileOps for DevptsFileOps {
 
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         libfs::dcache_dir_lseek(file, offset, whence)
-    }
-
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _flags: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
     }
 
     fn write_iter(
@@ -380,12 +342,7 @@ impl SuperOps for DevptsSuperOps {
     }
 
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
-        Ok(StatFs {
-            f_type: DEVPTS_SUPER_MAGIC,
-            f_bsize: crate::mm::PAGE_SIZE,
-            f_namelen: 255,
-            ..StatFs::default()
-        })
+        crate::fs::libfs::simple_statfs(DEVPTS_SUPER_MAGIC)
     }
 
     fn remount(&self, sb: &SuperBlock, _ro: bool, data: &[u8]) -> Result<(), KernelError> {
@@ -437,7 +394,7 @@ fn fill_super(sb: &Arc<SuperBlock>, data: &[u8]) -> Result<(), KernelError> {
     let mut opts = PtsOpts::default();
     parse_opts(data, &mut opts)?;
     // Linux devpts_init_fs_context
-    opts.reserve = Arc::ptr_eq(&crate::ns::current_mnt_ns(), &crate::ns::INIT_MNT_NS);
+    opts.reserve = Arc::ptr_eq(&crate::ns::current_mnt_ns(), crate::ns::init_mnt_ns());
 
     let now = crate::fs::inode::current_time();
     let root_inode = Inode::alloc(

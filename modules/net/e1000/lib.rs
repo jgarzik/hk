@@ -820,7 +820,8 @@ fn e1000_init() -> ModResult<PciDriver> {
         PciId::device(VENDOR_INTEL, DEVICE_82540EM),
         PciId::device(VENDOR_INTEL, DEVICE_82545EM_COPPER),
     ];
-    PciDriver::register("e1000", Some("e1000"), &IDS, E1000Driver)
+    let owner = hk_mod::sync::ModuleOwner::capture()?;
+    PciDriver::register("e1000", Some("e1000"), &IDS, Some(&owner), E1000Driver)
 }
 
 #[cfg(not(test))]

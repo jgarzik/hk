@@ -2,23 +2,15 @@
 
 use alloc::vec::Vec;
 
-use crate::fs::{InodeRef, KernelError, LookupFlags, lookup_path_flags};
+use crate::fs::{InodeRef, KernelError, LookupFlags, kern_path};
 use crate::uaccess::{UaccessError, UserPtr, access_ok, copy_to_user, strncpy_from_user};
 use crate::util::error::KernelResult;
 
-use super::io::fget;
+use crate::task::fdtable::fget;
 
-/// XATTR_CREATE - set value, fail if attr already exists
-pub const XATTR_CREATE: u32 = 0x1;
-/// XATTR_REPLACE - set value, fail if attr doesn't exist
-pub const XATTR_REPLACE: u32 = 0x2;
-/// Maximum attribute name length
-pub const XATTR_NAME_MAX: usize = 255;
-/// Maximum attribute value size (64KB)
-pub const XATTR_SIZE_MAX: usize = 65536;
-
-/// Largest listxattr buffer (Linux XATTR_LIST_MAX)
-pub const XATTR_LIST_MAX: usize = 65536;
+pub use crate::fs::uapi::{
+    XATTR_CREATE, XATTR_LIST_MAX, XATTR_NAME_MAX, XATTR_REPLACE, XATTR_SIZE_MAX,
+};
 
 /// errno of a failed xattr inode op: the ones a caller can act on as
 /// they are, EACCES as EPERM, anything else EINVAL
@@ -247,8 +239,8 @@ fn do_getxattr(
 ) -> KernelResult<usize> {
     let path = crate::fs::namei::getname(path_ptr, false)?;
     let name = xattr_name(name_ptr)?;
-    let dentry = lookup_path_flags(&path, xattr_lookup(follow))?;
-    let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let p = kern_path(&path, xattr_lookup(follow))?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     getxattr_inode(&inode, &name, value_ptr, size)
 }
 
@@ -310,8 +302,8 @@ fn do_listxattr(
     follow: bool,
 ) -> KernelResult<usize> {
     let path = crate::fs::namei::getname(path_ptr, false)?;
-    let dentry = lookup_path_flags(&path, xattr_lookup(follow))?;
-    let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let p = kern_path(&path, xattr_lookup(follow))?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     listxattr_inode(&inode, list_ptr, size)
 }
 

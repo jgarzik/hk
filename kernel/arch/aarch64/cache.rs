@@ -9,7 +9,7 @@
 
 use core::arch::asm;
 
-use crate::hw::dma::DmaDirection;
+use crate::mm::dma::DmaDirection;
 
 /// Cache line size on typical ARM64 cores (64 bytes)
 const CACHE_LINE_SIZE: usize = 64;
@@ -99,7 +99,7 @@ pub fn cache_clean_range(addr: *const u8, len: usize) {
 /// because IVAC can cause data loss if there are dirty cache lines.
 /// This is safer and handles the case where the buffer wasn't properly
 /// flushed before DMA started.
-pub fn cache_invalidate_range(addr: *const u8, len: usize) {
+fn cache_invalidate_range(addr: *const u8, len: usize) {
     if len == 0 {
         return;
     }
@@ -116,18 +116,16 @@ pub fn cache_invalidate_range(addr: *const u8, len: usize) {
     dsb_sy();
 }
 
-/// CTR_EL0, read once (0: not yet)
-static CTR: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// CTR_EL0, read once
+static CTR: crate::sync::BootOnce<u64> = crate::sync::BootOnce::new();
 
 fn ctr() -> u64 {
-    use core::sync::atomic::Ordering;
-    let mut v = CTR.load(Ordering::Relaxed);
-    if v == 0 {
+    *CTR.get_or_init(|| {
+        let v: u64;
         // SAFETY: reads an ID register
         unsafe { asm!("mrs {}, ctr_el0", out(reg) v, options(nomem, nostack)) };
-        CTR.store(v, Ordering::Relaxed);
-    }
-    v
+        v
+    })
 }
 
 /// CTR_EL0.IDC: no D-cache clean needed for I/D coherence
@@ -188,7 +186,7 @@ pub fn clean_inval_pou(addr: *const u8, len: usize) {
 /// Clean and invalidate a range of memory
 ///
 /// Use for bidirectional DMA buffers.
-pub fn cache_flush_range(addr: *const u8, len: usize) {
+fn cache_flush_range(addr: *const u8, len: usize) {
     // CIVAC does both clean and invalidate
     cache_invalidate_range(addr, len);
 }

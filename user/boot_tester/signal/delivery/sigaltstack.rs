@@ -45,7 +45,7 @@ const MINSIGSTKSZ: u64 = 2048;
 const MINSIGSTKSZ: u64 = 5120;
 
 const ALT_SIZE: u64 = 65536;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 
 /// The alternate stack, only ever used by handlers
 static ALT: Slot<Map> = Slot::new();

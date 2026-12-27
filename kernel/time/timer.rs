@@ -38,7 +38,7 @@ use alloc::sync::Arc;
 use core::marker::PhantomPinned;
 use core::mem::ManuallyDrop;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, LockedCell};
@@ -78,8 +78,8 @@ pub struct TimerList {
     /// Owned by its base's wheel lock (`Wheel::pos`)
     pos: LockedCell<WheelPos>,
     func: TimerFn,
-    /// The callback's data (an owner pointer)
-    data: AtomicUsize,
+    /// The callback's typed owner pointer (preserving pointer provenance)
+    owner: AtomicPtr<()>,
     flags: u8,
     /// The base it is armed on (set at its first arm, kept)
     base: AtomicPtr<TimerBase>,
@@ -102,7 +102,7 @@ impl TimerList {
                 slot: 0,
             }),
             func,
-            data: AtomicUsize::new(0),
+            owner: AtomicPtr::new(core::ptr::null_mut()),
             flags,
             base: AtomicPtr::new(core::ptr::null_mut()),
             pending: AtomicBool::new(false),
@@ -110,14 +110,17 @@ impl TimerList {
         }
     }
 
-    /// The callback's data
-    pub fn data(&self) -> usize {
-        self.data.load(Ordering::Acquire)
+    /// The callback's typed owner pointer (null if unset)
+    #[inline]
+    pub fn owner<T>(&self) -> *const T {
+        self.owner.load(Ordering::Acquire).cast::<T>().cast_const()
     }
 
-    /// Set the callback's data (before arming)
-    pub fn set_data(&self, d: usize) {
-        self.data.store(d, Ordering::Release);
+    /// Set the callback's typed owner pointer (before arming)
+    #[inline]
+    pub fn set_owner<T>(&self, owner: *const T) {
+        self.owner
+            .store(owner.cast::<()>().cast_mut(), Ordering::Release);
     }
 
     /// Armed and not yet expired (Linux timer_pending)
@@ -130,7 +133,7 @@ impl TimerList {
         if let Some(b) = base_ref(self.base.load(Ordering::Acquire)) {
             return b;
         }
-        let want = base_of(crate::cpu::try_this_id().unwrap_or(0), self.flags);
+        let want = base_of(crate::cpu::this_id(), self.flags);
         let want = if want.ready() {
             want
         } else {
@@ -177,7 +180,7 @@ impl TimerList {
 
     /// Disarm (Linux del_timer / timer_delete); true if it was pending.
     /// A callback already running may still be running.
-    pub fn del_timer(&self) -> bool {
+    fn del_timer(&self) -> bool {
         let Some(base) = base_ref(self.base.load(Ordering::Acquire)) else {
             return false;
         };
@@ -196,7 +199,7 @@ impl TimerList {
     /// Like [`Self::del_timer_sync`], returning the exact number of pending
     /// armings detached across retries (used by `ArcTimer::stop_sync` so a
     /// callback that re-arms before finishing never leaks an `Arc`).
-    pub fn del_timer_sync_count(&self) -> usize {
+    fn del_timer_sync_count(&self) -> usize {
         let Some(base) = base_ref(self.base.load(Ordering::Acquire)) else {
             return 0;
         };
@@ -210,10 +213,8 @@ impl TimerList {
                 detached += 1;
             }
             let inside = || {
-                w.runner.is_caller(
-                    crate::cpu::try_this_id(),
-                    crate::task::current::current_tid(),
-                )
+                w.runner
+                    .is_caller(crate::cpu::this_id(), crate::task::current::current_tid())
             };
             if w.running != me || inside() {
                 return detached;
@@ -265,9 +266,9 @@ impl Runner {
     /// (interrupts off), is inside the callback. A HARD callback runs
     /// with interrupts off: while it runs, nothing else on its CPU
     /// reaches the base's lock.
-    fn is_caller(self, cpu: Option<u32>, tid: u64) -> bool {
+    fn is_caller(self, cpu: u32, tid: u64) -> bool {
         match self {
-            Self::Tick(c) => cpu == Some(c),
+            Self::Tick(c) => cpu == c,
             Self::Task(t) => tid == t,
         }
     }
@@ -471,16 +472,33 @@ pub fn init_cpu(cpu: u32) {
 
 /// Tick work of this CPU's timers (interrupt context): run the due
 /// HARD callbacks, wake `ktimers/N` if a SOFT one is due
-pub fn run_local() {
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        return;
-    };
+fn run_local() {
+    let cpu = crate::cpu::this_id();
     let now = get_ticks();
     let [hard, soft] = BASES.get(cpu);
     hard.run(now, Runner::Tick(cpu));
     if soft.wheel.lock().any_due(now) {
         soft.wq.wake_all();
     }
+}
+
+/// Per-CPU tick accounting and deferred work (Linux `update_process_times`,
+/// called from `hrtimer::tick_fire` and early-boot `hrtimer::interrupt` with
+/// interrupts disabled).
+pub fn update_process_times(user_tick: bool) {
+    crate::task::sched::do_timer();
+    crate::task::sched::account_tick(user_tick);
+    run_local();
+    crate::irq_work::tick();
+    crate::task::sched::scheduler_tick();
+    // POSIX CPU timers, on the samples and runtime charged above (Linux
+    // run_posix_cpu_timers after sched_tick).
+    let me = crate::task::current::current();
+    if me.tid() != 0 {
+        crate::time::cpu_timer::tick(&me);
+    }
+    crate::mm::alloc::vmstat::tick();
+    crate::time::watchdog::tick();
 }
 
 /// `ktimers/N`: runs CPU N's SOFT timer and hrtimer callbacks (Linux
@@ -567,7 +585,7 @@ pub fn start_ktimers() {
         if let Err(e) = crate::task::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            crate::task::KthreadClass::Rt,
+            crate::task::sched::KthreadClass::Rt,
             move || ktimers(cpu),
         ) {
             crate::printkln!("timer: cannot start {}: {:?}", name, e);
@@ -627,7 +645,7 @@ impl<T: Send + Sync> ArcTimer<T> {
             me >= base && me + size_of::<Self>() <= base + size_of::<T>(),
             "ArcTimer: not a field of its owner"
         );
-        self.timer.set_data(Arc::as_ptr(owner).addr());
+        self.timer.set_owner(Arc::as_ptr(owner));
         // SAFETY: a field of `*owner`, which an `Arc` never moves; it is
         // moved or reused only through `&mut T` (`Arc::get_mut`), which
         // the reference a pending arm or a running callback holds rules
@@ -652,11 +670,9 @@ impl<T: Send + Sync> ArcTimer<T> {
         if !self.timer.del_timer() {
             return false;
         }
-        // SAFETY: it was pending, so its data is the reference the arm
-        // took (type invariant), given back once here
-        drop(unsafe {
-            Arc::from_raw(crate::util::addr::word::<T>(self.timer.data() as u64).cast_const())
-        });
+        // SAFETY: it was pending, so its owner pointer is the reference the
+        // arm took (type invariant), given back once here
+        drop(unsafe { Arc::from_raw(self.timer.owner::<T>()) });
         true
     }
 
@@ -667,9 +683,7 @@ impl<T: Send + Sync> ArcTimer<T> {
         for _ in 0..count {
             // SAFETY: each detached pending arming held one Arc reference
             // taken via `Arc::into_raw` when armed.
-            drop(unsafe {
-                Arc::from_raw(crate::util::addr::word::<T>(self.timer.data() as u64).cast_const())
-            });
+            drop(unsafe { Arc::from_raw(self.timer.owner::<T>()) });
         }
         count != 0
     }
@@ -698,10 +712,9 @@ fn arc_timer_fire<T: Send + Sync>(t: &TimerList) {
     // SAFETY: the base calls this only for an `ArcTimer<T>`'s timer
     // (its `new`), the first field of a `repr(C)` struct
     let at = unsafe { &*core::ptr::from_ref(t).cast::<ArcTimer<T>>() };
-    // SAFETY: it was pending until the base detached it, so its data is
-    // the reference its arm took (type invariant), handed over here
-    let owner =
-        unsafe { Arc::from_raw(crate::util::addr::word::<T>(t.data() as u64).cast_const()) };
+    // SAFETY: it was pending until the base detached it, so its owner pointer
+    // is the reference its arm took (type invariant), handed over here
+    let owner = unsafe { Arc::from_raw(t.owner::<T>()) };
     // INVARIANT: `at` and `t` are not touched once `owner` is handed
     // over: the callback may drop the last reference
     let func = at.func;
@@ -715,7 +728,7 @@ fn arc_timer_fire<T: Send + Sync>(t: &TimerList) {
 /// timer runs). The drop must not wait for the callback (a sleep there,
 /// and here it would never end before the callback gives up). True if
 /// the owner went in atomic context while its callback still ran.
-pub fn selftest() -> bool {
+pub fn selftest() -> crate::selftest::TestResult {
     use crate::sync::rcu::{RcuHead, kfree_rcu, rcu_barrier};
     static WQ: WaitQueue = WaitQueue::new();
     /// The owner went: 1, in atomic context: 2
@@ -743,19 +756,23 @@ pub fn selftest() -> bool {
         SEEN.store(if left > 0 { 1 } else { 2 }, Ordering::Release);
         WQ.wake_all();
     }
-    let probe = crate::util::kalloc::try_arc(Probe {
+    let p = crate::util::kalloc::try_arc(Probe {
         timer: ArcTimer::new(fire),
         rcu: RcuHead::new(),
         _gone: Gone,
-    });
-    let Ok(p) = probe else {
-        return false;
-    };
+    })
+    .map_err(|_| ("arc_timer_rcu_put", 0))?;
     p.timer.reset(&p, crate::time::monotonic_ns());
     drop(p);
     WQ.wait_event_timeout(|| SEEN.load(Ordering::Acquire) != 0, 1000);
     rcu_barrier();
-    SEEN.load(Ordering::Acquire) == 1 && GONE.load(Ordering::Acquire) == 2
+    let seen = SEEN.load(Ordering::Acquire);
+    let gone = GONE.load(Ordering::Acquire);
+    if seen == 1 && gone == 2 {
+        Ok(())
+    } else {
+        Err(("arc_timer_rcu_put", (seen << 8) | gone))
+    }
 }
 
 /// A one-shot timer that tracks its earliest wanted deadline (for
@@ -790,8 +807,7 @@ impl Alarm {
             return;
         }
         *s = at_ns;
-        self.timer
-            .set_data(core::ptr::from_ref::<Alarm>(self) as usize);
+        self.timer.set_owner(core::ptr::from_ref::<Alarm>(self));
         let _ = Pin::static_ref(&self.timer).mod_timer_ns(at_ns);
     }
 
@@ -804,7 +820,7 @@ impl Alarm {
 /// An `Alarm`'s timer expired: its callback (the alarm is static)
 fn alarm_fire(t: &TimerList) {
     // SAFETY: set by `arm` to the static alarm owning `t`
-    let a = unsafe { &*(crate::util::addr::word::<Alarm>(t.data() as u64).cast_const()) };
+    let a = unsafe { &*t.owner::<Alarm>() };
     (a.cb)(0);
 }
 
@@ -857,10 +873,20 @@ mod tests {
 
     #[test]
     fn runner_is_a_cpu_or_a_task() {
-        assert!(Runner::Tick(1).is_caller(Some(1), 0));
-        assert!(!Runner::Tick(1).is_caller(Some(0), 0));
-        assert!(!Runner::Tick(1).is_caller(None, 0));
-        assert!(Runner::Task(9).is_caller(Some(3), 9));
-        assert!(!Runner::Task(9).is_caller(Some(3), 0));
+        assert!(Runner::Tick(1).is_caller(1, 0));
+        assert!(!Runner::Tick(1).is_caller(0, 0));
+        assert!(Runner::Task(9).is_caller(3, 9));
+        assert!(!Runner::Task(9).is_caller(3, 0));
+    }
+
+    #[test]
+    fn owner_pointer_roundtrip() {
+        let t = TimerList::new(noop, 0);
+        assert!(t.owner::<u64>().is_null());
+        let val = 0xdead_beef_u64;
+        t.set_owner(&raw const val);
+        assert_eq!(t.owner::<u64>(), &raw const val);
+        // SAFETY: `val` is live on this stack frame.
+        assert_eq!(unsafe { *t.owner::<u64>() }, 0xdead_beef_u64);
     }
 }

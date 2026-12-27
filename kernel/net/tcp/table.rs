@@ -57,11 +57,11 @@ use super::output::Tuple;
 use super::reqsk::ReqSock;
 use super::timewait::{Reuse, TimeWait};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::sock::sf;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::ipv4::{IPPROTO_TCP, Ipv4Addr};
 use crate::net::inet::port::{self, BindInfo, Flow, Parity};
 use crate::net::inet6::ipv6::Ipv6Addr;
-use crate::net::sock::sf;
 use crate::net::uapi::{AF_INET, AF_INET6, Family};
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
@@ -131,7 +131,7 @@ impl Eh {
     fn set_key(&self, t: &Tuple) {
         let t = t.canonical();
         let (fam, word, ports) = EhKey::encode(&t);
-        if fam == AF_INET6 {
+        if fam == AF_INET6 as u8 {
             let (IpAddr::V6(l), IpAddr::V6(r)) = (t.laddr, t.raddr) else {
                 unreachable!()
             };
@@ -155,7 +155,7 @@ impl Eh {
         if !self.key.matches_raw(fam, word, ports) {
             return false;
         }
-        if fam != AF_INET6 {
+        if fam != AF_INET6 as u8 {
             return true;
         }
         let (IpAddr::V6(l), IpAddr::V6(r)) = (t.laddr, t.raddr) else {
@@ -183,7 +183,7 @@ impl Eh {
     /// The tuple it was last hashed under
     fn tuple(&self) -> Tuple {
         let (fam, word, lport, rport) = self.key.get_raw();
-        if fam == AF_INET6 {
+        if fam == AF_INET6 as u8 {
             match &self.ent {
                 Ent::Sk(sk) => {
                     let w = [
@@ -283,7 +283,7 @@ pub fn init() {
     super::metrics::init();
     // Linux tcp_sk_init(init_net) -> tcp_set_hashinfo, after tcp_init
     // sized the table: the initial namespace was made before it
-    crate::net::netns::init_net_ns()
+    crate::net::core::netns::init_net_ns()
         .sysctl
         .tcp_max_syn_backlog
         .store(max_syn_backlog(), Ordering::Relaxed);
@@ -429,12 +429,16 @@ impl EhKey {
     fn encode(t: &Tuple) -> (u8, u64, u32) {
         let ports = (u32::from(t.lport) << 16) | u32::from(t.rport);
         match (t.laddr, t.raddr) {
-            (IpAddr::V6(l), IpAddr::V6(r)) => {
-                (AF_INET6, v6_addr_digest(&encode_v6_words(l, r)), ports)
-            }
-            (IpAddr::V4(l), IpAddr::V4(r)) => {
-                (AF_INET, (u64::from(l.0) << 32) | u64::from(r.0), ports)
-            }
+            (IpAddr::V6(l), IpAddr::V6(r)) => (
+                AF_INET6 as u8,
+                v6_addr_digest(&encode_v6_words(l, r)),
+                ports,
+            ),
+            (IpAddr::V4(l), IpAddr::V4(r)) => (
+                AF_INET as u8,
+                (u64::from(l.0) << 32) | u64::from(r.0),
+                ports,
+            ),
             _ => (0, 0, ports),
         }
     }
@@ -1157,11 +1161,11 @@ impl TcpTables {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::inet::af_inet::IPPROTO_TCP as PROTO_TCP;
+    use crate::net::core::sock::Sock;
     use crate::net::inet6::af_inet6::{Inet6, ip6f};
-    use crate::net::sock::Sock;
     use crate::net::socket::{AF_INET, AF_INET6, SOCK_STREAM};
     use crate::net::tcp::af_ops::IPV4_SPECIFIC;
+    use crate::net::uapi::SOL_TCP as PROTO_TCP;
 
     fn make_sk(net: &crate::net::NetRef, family: Family, v6only: bool) -> Arc<TcpSock> {
         let af = match family {
@@ -1196,7 +1200,7 @@ mod tests {
     #[test]
     fn bhash_dual_stack_conflicts() {
         init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let range = (40000, 40999);
         let lo4 = Ipv4Addr::new(127, 0, 0, 1);
         let other4 = Ipv4Addr::new(10, 0, 0, 1);
@@ -1346,7 +1350,7 @@ mod tests {
     #[test]
     fn lhash_dual_stack_lookup() {
         init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let port = 18081;
         let lo4 = Ipv4Addr::new(127, 0, 0, 1);
         let peer4 = Ipv4Addr::new(127, 0, 0, 2);
@@ -1405,7 +1409,7 @@ mod tests {
     #[test]
     fn ehash_dual_stack_lookup() {
         init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let lo4 = Ipv4Addr::new(127, 0, 0, 1);
         let peer4 = Ipv4Addr::new(127, 0, 0, 2);
         let t_v4 = Tuple::v4(lo4, 18082, peer4, 51000);

@@ -35,8 +35,9 @@
 
 use core::marker::PhantomPinned;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 
+use crate::arch::{CurrentArch, PerCpuOps};
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard, LockedCell};
 use crate::task::sched::TICK_NS;
 use crate::util::list::{Link, List};
@@ -95,7 +96,8 @@ pub struct HrTimer {
     /// Owned by its base's lock (`HrQueues::node`)
     node: LockedCell<HrNode>,
     func: HrFn,
-    data: AtomicUsize,
+    /// The callback's typed owner pointer (preserving pointer provenance)
+    owner: AtomicPtr<()>,
     flags: u8,
     /// The base it is started on (set at its first start, kept)
     base: AtomicPtr<HrBase>,
@@ -116,7 +118,7 @@ impl HrTimer {
                 clock: HrClock::Monotonic,
             }),
             func,
-            data: AtomicUsize::new(0),
+            owner: AtomicPtr::new(core::ptr::null_mut()),
             flags,
             base: AtomicPtr::new(core::ptr::null_mut()),
             pending: AtomicBool::new(false),
@@ -124,14 +126,17 @@ impl HrTimer {
         }
     }
 
-    /// The callback's data
-    pub fn data(&self) -> usize {
-        self.data.load(Ordering::Acquire)
+    /// The callback's typed owner pointer (null if unset)
+    #[inline]
+    pub fn owner<T>(&self) -> *const T {
+        self.owner.load(Ordering::Acquire).cast::<T>().cast_const()
     }
 
-    /// Set the callback's data (before starting)
-    pub fn set_data(&self, d: usize) {
-        self.data.store(d, Ordering::Release);
+    /// Set the callback's typed owner pointer (before starting)
+    #[inline]
+    pub fn set_owner<T>(&self, owner: *const T) {
+        self.owner
+            .store(owner.cast::<()>().cast_mut(), Ordering::Release);
     }
 
     /// Queued and not yet expired (Linux hrtimer_active, roughly)
@@ -148,7 +153,7 @@ impl HrTimer {
         if let Some(b) = base_ref(self.base.load(Ordering::Acquire)) {
             return b;
         }
-        let cpu = crate::cpu::try_this_id().unwrap_or(0);
+        let cpu = crate::cpu::this_id();
         let want = base_of(cpu, self.flags);
         let p = core::ptr::from_ref::<HrBase>(want).cast_mut();
         match self.base.compare_exchange(
@@ -194,7 +199,8 @@ impl HrTimer {
         // Publish MIGRATION_BASE while dropping the old lock so concurrent
         // lockers spin instead of racing on `here.q` before `self.base`
         // settles.
-        if let Some(cpu) = crate::cpu::try_this_id() {
+        if !cfg!(test) {
+            let cpu = crate::cpu::this_id();
             let here = base_of(cpu, self.flags);
             let me = core::ptr::from_ref::<HrTimer>(&self).addr();
             if !core::ptr::eq(base, here) && q.running != me {
@@ -215,7 +221,7 @@ impl HrTimer {
         q.insert(&self);
         drop(q);
         let cpu = base_cpu(base);
-        if crate::cpu::try_this_id() == Some(cpu) {
+        if !cfg!(test) && crate::cpu::this_id() == cpu {
             reprogram(cpu);
         }
         was
@@ -493,10 +499,10 @@ crate::percpu! {
     static TICK: HrTimer = HrTimer::new(tick_fire, HRTIMER_HARD);
 }
 
-/// The tick: scheduler work, then the next tick (catching up from now
-/// if ticks were lost)
+/// The tick: timer accounting + deferred work + scheduler tick, then
+/// the next tick (catching up from now if ticks were lost)
 fn tick_fire(t: &HrTimer) {
-    crate::task::sched::scheduler_tick();
+    crate::time::timer::update_process_times(CurrentArch::irq_from_user());
     let now = crate::time::monotonic_ns();
     let mut next = t.expires().saturating_add(TICK_NS);
     if next <= now {
@@ -512,17 +518,11 @@ fn tick_fire(t: &HrTimer) {
 /// run the due HARD timers, wake `ktimers/N` for SOFT ones, program the
 /// next event. Before the clock runs (early boot) it is a plain tick.
 pub fn interrupt() {
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        // One-shot: without a new event this CPU's clock stops
-        crate::arch::clockevent_next(TICK_NS);
-        return;
-    };
-    crate::sync::lockdep::irq_enter();
+    let cpu = crate::cpu::this_id();
     crate::sync::rcu::clock_irq();
     if !crate::time::TIMEKEEPER.is_initialized() {
-        crate::task::sched::scheduler_tick();
+        crate::time::timer::update_process_times(CurrentArch::irq_from_user());
         crate::arch::clockevent_next(TICK_NS);
-        crate::sync::lockdep::irq_exit();
         return;
     }
     let tick = TICK.get(cpu);
@@ -541,7 +541,6 @@ pub fn interrupt() {
         crate::time::timer::wake_ktimers(cpu);
     }
     reprogram(cpu);
-    crate::sync::lockdep::irq_exit();
 }
 
 /// A SOFT timer of `cpu` is due (`ktimers/N`)
@@ -636,7 +635,7 @@ pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
         return true;
     }
     let t = core::pin::pin!(HrTimer::new(wakeup_fire, HRTIMER_HARD));
-    t.set_data(&raw const *crate::task::current::current() as usize);
+    t.set_owner(&raw const *crate::task::current::current());
     t.as_ref().start(d, clock);
     crate::task::sched::schedule();
     t.cancel_sync();
@@ -646,8 +645,7 @@ pub fn schedule_hrtimeout(deadline: Option<u64>, clock: HrClock) -> bool {
 /// A sleep's deadline passed: wake its task
 fn wakeup_fire(t: &HrTimer) {
     // SAFETY: the sleeper, which cancels the timer before it returns
-    let task =
-        unsafe { &*(crate::util::addr::word::<crate::task::Task>(t.data() as u64).cast_const()) };
+    let task = unsafe { &*t.owner::<crate::task::Task>() };
     crate::task::sched::try_to_wake_up(task, crate::task::sched::WakeMode::Any);
 }
 
@@ -659,4 +657,22 @@ fn wakeup_fire(t: &HrTimer) {
 fn base_ref(p: *mut HrBase) -> Option<&'static HrBase> {
     // SAFETY: null or a static base (above)
     unsafe { p.as_ref() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn noop(_: &HrTimer) {}
+
+    #[test]
+    fn owner_pointer_roundtrip() {
+        let t = HrTimer::new(noop, 0);
+        assert!(t.owner::<u64>().is_null());
+        let val = 0xcafe_babe_u64;
+        t.set_owner(&raw const val);
+        assert_eq!(t.owner::<u64>(), &raw const val);
+        // SAFETY: `val` is live on this stack frame.
+        assert_eq!(unsafe { *t.owner::<u64>() }, 0xcafe_babe_u64);
+    }
 }

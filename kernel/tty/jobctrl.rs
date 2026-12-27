@@ -64,7 +64,7 @@ impl Ctty {
 /// task_session); None for a kernel thread
 fn pids(table: &GlobalTaskTable) -> Option<(Arc<Pid>, Arc<Pid>)> {
     let me = crate::task::current::current();
-    let s = table.view(&me)?.signal()?;
+    let s = me.signal()?;
     Some((
         s.pgrp.get_protected(table)?,
         s.session.get_protected(table)?,
@@ -115,7 +115,7 @@ pub fn proc_take_tty(s: &SignalStruct) -> Option<Arc<Tty>> {
 
 /// Take a process's controlling tty away (Linux proc_clear_tty); call with
 /// no spinlock held.
-pub fn proc_clear_tty(s: &SignalStruct) {
+fn proc_clear_tty(s: &SignalStruct) {
     drop(proc_take_tty(s));
 }
 
@@ -174,7 +174,7 @@ fn session_clear_take(s: &Pid) -> [Option<Arc<Tty>>; 4] {
     let mut kept: [Option<Arc<Tty>>; 4] = [None, None, None, None];
     let table = TASKLIST.read();
     for t in table.session(s) {
-        if let Some(sig) = t.signal()
+        if let Some(sig) = t.task.signal()
             && let Some(old) = proc_take_tty(sig)
         {
             stash_tty(&mut kept, old);
@@ -259,7 +259,7 @@ pub(super) fn detach_session(tty: &Tty) {
     {
         let table = TASKLIST.read();
         for t in table.session(&s) {
-            let Some(sig) = t.signal() else {
+            let Some(sig) = t.task.signal() else {
                 continue;
             };
             let old_tty = {
@@ -311,7 +311,7 @@ pub(super) fn signal_session_leader(
         let table = TASKLIST.read();
         let mut leader = false;
         for t in table.session(&s) {
-            let Some(sig) = t.signal() else {
+            let Some(sig) = t.task.signal() else {
                 continue;
             };
             let old_tty = {

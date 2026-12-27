@@ -49,48 +49,48 @@ pub mod sfd_flags {
 /// Must match the Linux layout exactly for compatibility.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct SignalfdSiginfo {
+struct SignalfdSiginfo {
     /// Signal number
-    pub ssi_signo: u32,
+    ssi_signo: u32,
     /// Error number (unused for most signals)
-    pub ssi_errno: i32,
+    ssi_errno: i32,
     /// Signal code
-    pub ssi_code: i32,
+    ssi_code: i32,
     /// Sender's PID
-    pub ssi_pid: u32,
+    ssi_pid: u32,
     /// Sender's UID
-    pub ssi_uid: u32,
+    ssi_uid: u32,
     /// File descriptor (SIGIO)
-    pub ssi_fd: i32,
+    ssi_fd: i32,
     /// Sender's TID
-    pub ssi_tid: u32,
+    ssi_tid: u32,
     /// Band event (SIGIO)
-    pub ssi_band: u32,
+    ssi_band: u32,
     /// POSIX timer overrun count
-    pub ssi_overrun: u32,
+    ssi_overrun: u32,
     /// Trap number
-    pub ssi_trapno: u32,
+    ssi_trapno: u32,
     /// Exit status/signal (SIGCHLD)
-    pub ssi_status: i32,
+    ssi_status: i32,
     /// sigqueue() integer
-    pub ssi_int: i32,
+    ssi_int: i32,
     /// sigqueue() pointer
-    pub ssi_ptr: u64,
+    ssi_ptr: u64,
     /// User CPU time (SIGCHLD)
-    pub ssi_utime: u64,
+    ssi_utime: u64,
     /// System CPU time (SIGCHLD)
-    pub ssi_stime: u64,
+    ssi_stime: u64,
     /// Fault address (SIGBUS, SIGFPE, SIGSEGV, SIGTRAP)
-    pub ssi_addr: u64,
+    ssi_addr: u64,
     /// LSB of address
-    pub ssi_addr_lsb: u16,
+    ssi_addr_lsb: u16,
     __pad2: u16,
     /// System call number
-    pub ssi_syscall: i32,
+    ssi_syscall: i32,
     /// Address of system call instruction
-    pub ssi_call_addr: u64,
+    ssi_call_addr: u64,
     /// Architecture
-    pub ssi_arch: u32,
+    ssi_arch: u32,
     __pad: [u8; 28],
 }
 
@@ -301,15 +301,11 @@ impl Signalfd {
 }
 
 /// File operations for signalfd
-pub struct SignalfdFileOps;
+struct SignalfdFileOps;
 
 static SIGNALFD_FOPS: SignalfdFileOps = SignalfdFileOps;
 
 impl FileOps for SignalfdFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
         crate::fs::file::noop_llseek(file, offset, whence)
     }

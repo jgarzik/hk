@@ -191,7 +191,7 @@ pub fn kill_orphaned_pgrp(
 /// pid_vnr(task_pgrp(p)) / task_session); no TASKLIST. None (ESRCH)
 /// if no task has that number or its group is gone (a released
 /// leader); a kernel thread is in none, 0 (Linux init_struct_pid).
-pub fn vpid_pgrp_vnr(nr: u64, session: bool) -> Option<u32> {
+fn vpid_pgrp_vnr(nr: u64, session: bool) -> Option<u32> {
     let g = crate::sync::rcu::read_lock();
     let t = vpid_task(nr, &g)?;
     let p = if session {
@@ -213,9 +213,9 @@ pub fn vpid_pgrp_vnr(nr: u64, session: bool) -> Option<u32> {
 /// - ESRCH (3): Process not found
 /// - EPERM (1): a session leader, another session, or no group
 ///   `new_pgid` in the caller's session
-pub fn set_task_pgid(caller_pid: Pid, target_pid: Pid, new_pgid: Pid) -> KernelResult<()> {
+fn set_task_pgid(caller_pid: Pid, target_pid: Pid, new_pgid: Pid) -> KernelResult<()> {
     // Found before TASKLIST (the pid hash's lock is not nested in it)
-    let target = crate::task::pid::find_pgrp(&crate::ns::INIT_PID_NS, new_pgid);
+    let target = crate::task::pid::find_pgrp(crate::ns::init_pid_ns(), new_pgid);
     let mut table = TASKLIST.write();
     // The caller's session, in the write section that changes the
     // group (Linux sys_setpgid: task_session(group_leader))
@@ -285,7 +285,7 @@ fn setpgid_target(
 ///
 /// Returns the new session ID; EPERM if a session leader already, or a process group with the
 ///   caller's pid as id exists
-pub fn create_session(caller_pid: Pid) -> KernelResult<Pid> {
+fn create_session(caller_pid: Pid) -> KernelResult<Pid> {
     let mut table = TASKLIST.write();
     let pid = {
         let l = table.get(caller_pid).ok_or(KernelError::NoProcess)?;
@@ -302,7 +302,7 @@ pub fn create_session(caller_pid: Pid) -> KernelResult<Pid> {
     let old = table.change_pids(caller_pid, &pid, Some(&pid));
     let old_tty = table
         .get(caller_pid)
-        .and_then(|l| l.signal())
+        .and_then(|l| l.task.signal())
         .and_then(|s| crate::tty::jobctrl::proc_take_tty(s));
     drop(table);
     drop((old, old_tty));

@@ -174,7 +174,7 @@ pub const SIGILL: Signal = sig(4);
 /// Trace/breakpoint trap
 pub const SIGTRAP: Signal = sig(5);
 /// Abort
-pub const SIGABRT: Signal = sig(6);
+const SIGABRT: Signal = sig(6);
 /// Bus error
 pub const SIGBUS: Signal = sig(7);
 /// Floating point exception
@@ -225,7 +225,7 @@ pub const SIGSYS: Signal = sig(31);
 pub const SIGRTMIN: Signal = sig(32);
 /// Last real-time signal
 #[cfg(test)]
-pub const SIGRTMAX: Signal = sig(NSIG);
+const SIGRTMAX: Signal = sig(NSIG);
 
 #[cfg(test)]
 mod tests {

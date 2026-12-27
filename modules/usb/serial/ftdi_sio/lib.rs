@@ -734,7 +734,7 @@ mod ko {
     }
 
     fn ftdi_init() -> ModResult<FtdiMod> {
-        let owner = ModuleOwner::capture();
+        let owner = ModuleOwner::capture()?;
         let port = IrqSpinlock::try_new(
             PortState {
                 out: None,
@@ -760,6 +760,7 @@ mod ko {
             "ftdi_sio",
             Some("ftdi_sio"),
             &FTDI_IDS,
+            Some(&shared.core.owner),
             FtdiDriver {
                 shared: Arc::clone(&shared),
             },

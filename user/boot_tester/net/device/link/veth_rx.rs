@@ -10,7 +10,8 @@ use hk_syscall::{
 
 use super::{index, set_flags};
 use crate::harness::T;
-use crate::net::device::vdev::create_veth_req;
+use crate::helpers::sleep_ms;
+use crate::net::device::vdev::{create_veth_req, get_link_by_name};
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
 use crate::net::packet::raw::{ETH_P_TEST, Sll, bound, find, insns, sendto_ll, test_frame};
@@ -18,6 +19,24 @@ use crate::net::tcp::xfer::wait_child;
 
 const IFLA_STATS: u16 = 7;
 const SOCK_RAW: i32 = 3;
+
+/// Wait for linkwatch to activate `name` after its peer came up (Linux
+/// `linkwatch_do_dev` -> `dev_activate`, replacing the `noop_qdisc`).
+/// On hk and Linux 6.15+, the first `RTM_GETLINK` invokes `linkwatch_sync_dev`
+/// synchronously; on older kernels (e.g. Linux 6.8), polling until
+/// `IFF_LOWER_UP` and `IF_OPER_UP` waits for `linkwatch_work` to run.
+fn wait_carrier(nl: &mut Nl, name: &[u8]) -> bool {
+    for _ in 0..100 {
+        if let Ok(q) = get_link_by_name(nl, name)
+            && q.flags & IFF_LOWER_UP != 0
+            && q.operstate == IF_OPER_UP
+        {
+            return true;
+        }
+        sleep_ms(10);
+    }
+    false
+}
 
 pub fn run_tests() {
     in_netns(b"VETH_PEER_MTU", peer_mtu);
@@ -56,6 +75,7 @@ fn peer_mtu(name: &'static [u8]) -> bool {
     t.eq(b"mtu", i64::from(nl.ack(&mut m)), 0);
     t.eq(b"up a", set_flags(&mut nl, a, IFF_UP, IFF_UP), 0);
     t.eq(b"up b", set_flags(&mut nl, b, IFF_UP, IFF_UP), 0);
+    t.ok(b"carrier a", wait_carrier(&mut nl, b"vm0\0"), 0);
     let tx = bound(SOCK_RAW, ETH_P_TEST, a as i32);
     let rx = bound(SOCK_RAW, ETH_P_TEST, b as i32);
     let to = Sll::new(ETH_P_TEST, a as i32);
@@ -112,6 +132,7 @@ fn mark(name: &'static [u8]) -> bool {
     t.eq(b"up", set_flags(&mut nl, a, IFF_UP, IFF_UP), 0);
     sys_write(go[1] as u64, &b);
     sys_read(up[0] as u64, &mut b);
+    t.ok(b"carrier a", wait_carrier(&mut nl, b"mk0\0"), 0);
     send_marked(a, 7);
     t.eq(b"other ns", i64::from(wait_child(pid) >> 8), 0);
     for fd in up.iter().chain(&go) {
@@ -155,6 +176,9 @@ fn marked(nl: &mut Nl, pid: Option<u32>, want: u32) -> i64 {
     let (a, b) = (index(nl, b"ms0\0"), index(nl, b"ms1\0"));
     set_flags(nl, a, IFF_UP, IFF_UP);
     set_flags(nl, b, IFF_UP, IFF_UP);
+    if !wait_carrier(nl, b"ms0\0") {
+        return -1;
+    }
     let rx = filtered(b, want);
     send_marked(a, 7);
     let mut buf = [0u8; 128];

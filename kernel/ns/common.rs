@@ -415,7 +415,7 @@ impl ActiveNsRef {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ns::{INIT_USER_NS, INIT_UTS_NS, UidGidMap};
+    use crate::ns::{UidGidMap, init_user_ns, init_uts_ns};
     use crate::util::kalloc::try_arc;
 
     struct DummyNs {
@@ -447,7 +447,7 @@ mod tests {
             uid_map: UidGidMap::default(),
             gid_map: UidGidMap::default(),
             level: 1,
-            parent: Some(INIT_USER_NS.clone()),
+            parent: Some(init_user_ns().clone()),
             owner: 0,
             ns: NsCommon::new(Inum::alloc().unwrap()),
         })
@@ -507,11 +507,11 @@ mod tests {
 
     #[test]
     fn ns_active_initial_namespace_always_active() {
-        let a1 = NsActive::new_initial(INIT_UTS_NS.clone());
+        let a1 = NsActive::new_initial(init_uts_ns().clone());
         let a2 = a1.clone();
-        assert_eq!(count(&INIT_UTS_NS.ns), 1);
+        assert_eq!(count(&init_uts_ns().ns), 1);
         drop((a1, a2));
-        assert!(INIT_UTS_NS.ns.is_active());
-        assert_eq!(count(&INIT_UTS_NS.ns), 1);
+        assert!(init_uts_ns().ns.is_active());
+        assert_eq!(count(&init_uts_ns().ns), 1);
     }
 }

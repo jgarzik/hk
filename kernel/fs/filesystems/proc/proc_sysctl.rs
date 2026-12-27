@@ -15,16 +15,14 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use super::pde::emit_dots;
-use super::{ProcfsInodeData, proc_setattr, set_data};
+use super::{ProcInodeOps, ProcIops, ProcfsInodeData, set_data};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, LookupBits};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK};
-use crate::fs::inode::{
-    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, current_time,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeRef, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::copy_slice_at;
-use crate::net::sysctl::{CtlRef, DEV_DIRS, DevDir, NetCtlEntry, Sel, registered};
+use crate::net::core::sysctl::{CtlRef, DevDir, NetCtlEntry, Sel, dev_dirs, registered};
 use crate::net::{NetNamespace, NetRef};
 use crate::sysctl::{Entry, Perm};
 use crate::task::Cred;
@@ -79,7 +77,7 @@ impl SysctlData {
 pub struct NetDir {
     net: Weak<NetNamespace>,
     pub id: u64,
-    set: Arc<crate::net::sysctl::SysctlSet>,
+    set: Arc<crate::net::core::sysctl::SysctlSet>,
 }
 
 impl NetDir {
@@ -110,9 +108,13 @@ impl NetDir {
 
 /// Linux `proc_sys_permission`: a `/proc/sys` file is never executable, then
 /// `sysctl_perm` (no capability override of the mode). Lock-free and RCU-safe.
-fn sysctl_permission(inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+fn sysctl_permission(
+    inode: crate::fs::inode::PermInode<'_>,
+    cred: &Cred,
+    mask: u32,
+) -> Result<(), KernelError> {
     let Some(ProcfsInodeData::Sysctl(s)) = inode.data::<ProcfsInodeData>() else {
-        return Err(if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
+        return Err(if inode.is_rcu() {
             KernelError::NoChild
         } else {
             KernelError::Io
@@ -135,7 +137,7 @@ enum Child {
 }
 
 fn dev_dir(path: &str) -> Option<&'static DevDir> {
-    DEV_DIRS.iter().copied().find(|d| d.path == path)
+    dev_dirs().find(|d| d.path == path)
 }
 
 fn dev_files(dir: &str, sel: &Sel) -> BTreeMap<String, Child> {
@@ -160,7 +162,7 @@ fn children(net: Option<&NetNamespace>, dir: &str, sel: Option<&Sel>) -> BTreeMa
     let mut m = BTreeMap::new();
     let paths = registered(net)
         .map(|c| (c.path, Some(c)))
-        .chain(DEV_DIRS.iter().map(|d| (d.path, None)));
+        .chain(dev_dirs().map(|d| (d.path, None)));
     for (path, ctl) in paths {
         let Some(rest) = path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) else {
             continue;
@@ -186,7 +188,7 @@ fn dev_names(net: &NetNamespace, d: &'static DevDir, m: &mut BTreeMap<String, Ch
         m.insert(String::from(name), Child::DevDir(d, sel));
     }
     for dev in net.devices() {
-        let Some(reg) = dev.in_dev().sysctl_reg() else {
+        let Some(reg) = (d.dev_reg)(&dev) else {
             continue;
         };
         let name = reg.name.clone();
@@ -201,7 +203,7 @@ fn dev_names(net: &NetNamespace, d: &'static DevDir, m: &mut BTreeMap<String, Ch
 fn current_net_id() -> u64 {
     crate::task::current::current()
         .nsproxy()
-        .map_or_else(|| crate::net::INIT_NET_NS.id, |p| p.net_ns.id)
+        .map_or_else(|| crate::net::init_net().id, |p| p.net_ns.id)
 }
 
 fn lookup_entry(
@@ -364,7 +366,7 @@ pub(super) fn compare(c: &Dentry, stored: &[u8], name: &[u8]) -> bool {
 /// Inode operations for `/proc/sys/net` directories.
 pub(super) struct SysctlDirIops;
 
-impl InodeOps for SysctlDirIops {
+impl ProcInodeOps for SysctlDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let Some(ProcfsInodeData::Sysctl(SysctlData::Dir {
@@ -384,35 +386,22 @@ impl InodeOps for SysctlDirIops {
         )?))
     }
 
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         sysctl_permission(inode, cred, mask)
-    }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
     }
 }
 
-pub(super) static SYSCTL_DIR_IOPS: SysctlDirIops = SysctlDirIops;
+pub(super) static SYSCTL_DIR_IOPS: ProcIops<SysctlDirIops> = ProcIops(SysctlDirIops);
 
 /// File operations for `/proc/sys/net` directories.
 pub(super) struct SysctlDirFops;
 
 impl FileOps for SysctlDirFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
-    fn read_iter(
-        &self,
-        _file: &File,
-        _to: &mut IovDest<'_>,
-        _at: Option<u64>,
-        _rw: RwFlags,
-    ) -> Result<usize, KernelError> {
-        Err(KernelError::IsDirectory)
-    }
-
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let Some(ProcfsInodeData::Sysctl(SysctlData::Dir {
@@ -456,30 +445,23 @@ pub(super) static SYSCTL_DIR_FOPS: SysctlDirFops = SysctlDirFops;
 /// Inode operations for `/proc/sys` files (global and per-netns).
 pub(super) struct SysctlFileIops;
 
-impl InodeOps for SysctlFileIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
-    fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
+impl ProcInodeOps for SysctlFileIops {
+    fn permission(
+        &self,
+        inode: crate::fs::inode::PermInode<'_>,
+        cred: &Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
         sysctl_permission(inode, cred, mask)
-    }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
     }
 }
 
-pub(super) static SYSCTL_FILE_IOPS: SysctlFileIops = SysctlFileIops;
+pub(super) static SYSCTL_FILE_IOPS: ProcIops<SysctlFileIops> = ProcIops(SysctlFileIops);
 
 /// File operations for `/proc/sys` files (global and per-netns).
 pub(super) struct SysctlFileFops;
 
 impl FileOps for SysctlFileFops {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }

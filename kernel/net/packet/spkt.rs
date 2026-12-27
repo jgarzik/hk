@@ -11,9 +11,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
 use crate::net::core::dev::Tap;
+use crate::net::core::skb::{NET_SKB_PAD, SkBuff};
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::msg::SendMsg;
-use crate::net::skb::{NET_SKB_PAD, SkBuff};
 use crate::net::sockcm::SockCm;
 use crate::net::socket::AF_PACKET;
 use crate::util::error::KernelError;

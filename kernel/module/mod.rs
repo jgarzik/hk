@@ -11,14 +11,9 @@
 //! strict W^X section mapping (`TEXT` R+X, `RODATA` R, `DATA`/`BSS` R+W NX).
 
 mod abi_check;
-pub mod blk_exports;
-pub mod drv_exports;
 pub mod elf;
 pub mod exports;
-pub mod fs_bridge;
-pub mod fs_dio;
-pub mod fs_exports;
-pub mod kmod;
+mod kmod;
 pub mod loader;
 pub mod mem;
 pub mod syscall;
@@ -36,8 +31,8 @@ pub use hk_abi::module::{KernelSymbol, MODULE_NAME_LEN, ModVersionInfo, ThisModu
 
 pub use kmod::request_module;
 pub use loader::{
-    Module, ModuleRef, current_loading_module, delete_module, init, load_module, modparam_get,
-    modules_disabled, proc_modules, set_modules_disabled, try_module_get,
+    Module, ModuleRef, delete_module, init, load_module, modparam_get, modules_disabled,
+    set_modules_disabled, try_module_get,
 };
 
 /// `finit_module(2)` flags (Linux `include/uapi/linux/module.h`).
@@ -108,11 +103,11 @@ macro_rules! export_symbol {
 /// `/proc/sys/kernel/modules_disabled` (one-way latch: 0 -> 1 only; Linux
 /// `kernel/module/main.c`) and `/proc/sys/kernel/modprobe` (Linux `kernel/kmod.c`).
 pub static MODULE_CTLS: &[Ctl] = &[
-    Ctl {
-        path: "kernel/modules_disabled",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(modules_disabled())],
-        store: |v| {
+    Ctl::ints(
+        "kernel/modules_disabled",
+        0o644,
+        || alloc::vec![i64::from(modules_disabled())],
+        |v| {
             crate::sysctl::range(v[0], 0, 1)?;
             if v[0] == 0 {
                 if modules_disabled() {
@@ -123,18 +118,13 @@ pub static MODULE_CTLS: &[Ctl] = &[
             set_modules_disabled();
             Ok(())
         },
-        text: None,
-    },
-    Ctl {
-        path: "kernel/modprobe",
-        mode: 0o644,
-        show: || alloc::vec![],
-        store: |_| Err(KernelError::InvalidArgument),
-        text: Some(crate::sysctl::Text {
-            show: kmod::modprobe_path_show,
-            store: kmod::modprobe_path_store,
-        }),
-    },
+    ),
+    Ctl::text(
+        "kernel/modprobe",
+        0o644,
+        kmod::modprobe_path_show,
+        kmod::modprobe_path_store,
+    ),
 ];
 
 /// Convert a positive or negative Linux errno from a `.ko` module into `KernelError`.

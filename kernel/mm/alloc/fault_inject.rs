@@ -91,7 +91,7 @@ fn count_down(n: u32) -> (u32, bool) {
 /// Linux's default attr), so nothing else fails.
 #[cfg(not(test))]
 fn should_fail_ex() -> bool {
-    if crate::cpu::try_this_id().is_none() || crate::sync::in_interrupt() {
+    if crate::sync::in_interrupt() {
         return false;
     }
     let t = crate::task::current::current();

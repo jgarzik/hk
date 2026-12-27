@@ -19,7 +19,6 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::string::{strscpy_pad, until_nul};
 use alloc::string::String;
 use alloc::sync::Arc;
-use spin::LazyLock;
 
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::{KernelError, KernelResult};
@@ -28,10 +27,10 @@ use crate::util::pod::FromBytes;
 /// Maximum string length for UTS fields (not including NUL terminator)
 ///
 /// Linux defines this as 64 in `<linux/utsname.h>`
-pub const __NEW_UTS_LEN: usize = 64;
+const __NEW_UTS_LEN: usize = 64;
 
 /// Size of each UTS field buffer (includes NUL terminator)
-pub const UTS_FIELD_SIZE: usize = __NEW_UTS_LEN + 1;
+const UTS_FIELD_SIZE: usize = __NEW_UTS_LEN + 1;
 
 /// UTS name structure (Linux ABI compatible)
 ///
@@ -98,7 +97,7 @@ pub struct UtsNamespace {
 /// initscripts (e.g. `mountdevsubfs.sh` mounting `/dev/pts`) and Linux
 /// userland branch on `uname -s == Linux`. hk identifies itself in
 /// [`UTS_RELEASE`].
-pub const UTS_SYSNAME: &str = "Linux";
+const UTS_SYSNAME: &str = "Linux";
 
 /// Linux-form kernel release string returned by uname(2) and /proc/version
 pub const UTS_RELEASE: &str = "6.12.0-hk";
@@ -120,7 +119,7 @@ impl UtsNamespace {
 
         Self {
             name: SpinRwLock::new(name),
-            user_ns: super::INIT_USER_NS.clone(),
+            user_ns: super::init_user_ns().clone(),
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::UTS_INIT)),
         }
     }
@@ -151,12 +150,33 @@ impl UtsNamespace {
 ///
 /// The root UTS namespace used by all tasks unless they create
 /// a new one via clone(CLONE_NEWUTS) or unshare(CLONE_NEWUTS).
-pub static INIT_UTS_NS: LazyLock<Arc<UtsNamespace>> = LazyLock::new(|| {
+static INIT_UTS_NS: spin::Once<Arc<UtsNamespace>> = spin::Once::new();
+
+fn new_init_registered() -> Arc<UtsNamespace> {
     let ns = arc_nofail(UtsNamespace::new_init());
     // Linux uts_ns_init: ns_tree_add(&init_uts_ns)
     super::tree::add(&super::NsRef::Uts(ns.clone()), super::tree::Nodes::nofail());
     ns
-});
+}
+
+/// Initialize the initial UTS namespace at boot.
+pub fn init() {
+    INIT_UTS_NS.call_once(new_init_registered);
+}
+
+/// Borrow the initial (root) UTS namespace (Linux `&init_uts_ns`).
+pub fn init_uts_ns() -> &'static Arc<UtsNamespace> {
+    #[cfg(not(test))]
+    {
+        INIT_UTS_NS
+            .get()
+            .expect("ns: init_uts_ns accessed before ns::init_early")
+    }
+    #[cfg(test)]
+    {
+        INIT_UTS_NS.call_once(new_init_registered)
+    }
+}
 
 // Helper Functions
 
@@ -234,54 +254,19 @@ fn store_uts_domainname(s: &str) -> Result<(), KernelError> {
 
 /// `/proc/sys/kernel/{hostname,domainname,osrelease,ostype,version}` sysctls
 pub static UTS_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/hostname",
-        mode: 0o644,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::InvalidArgument),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.nodename),
-            store: store_uts_hostname,
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/domainname",
-        mode: 0o644,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::InvalidArgument),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.domainname),
-            store: store_uts_domainname,
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/osrelease",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.release),
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/ostype",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.sysname),
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/version",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.version),
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
+    crate::sysctl::Ctl::text(
+        "kernel/hostname",
+        0o644,
+        || uts_field_str(|u| u.nodename),
+        store_uts_hostname,
+    ),
+    crate::sysctl::Ctl::text(
+        "kernel/domainname",
+        0o644,
+        || uts_field_str(|u| u.domainname),
+        store_uts_domainname,
+    ),
+    crate::sysctl::Ctl::text_ro("kernel/osrelease", || uts_field_str(|u| u.release)),
+    crate::sysctl::Ctl::text_ro("kernel/ostype", || uts_field_str(|u| u.sysname)),
+    crate::sysctl::Ctl::text_ro("kernel/version", || uts_field_str(|u| u.version)),
 ];

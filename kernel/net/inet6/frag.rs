@@ -12,8 +12,8 @@
 //!   RFC 3168 ECN bits),
 //! - ICMPv6 Time Exceeded (code 1: Fragment Reassembly Time Exceeded) expiry
 //!   callback (`ip6_expire`),
-//! - SipHash-keyed, randomly perturbed 32-bit fragment ID generation
-//!   ([`ipv6_select_ident`]).
+//! - Non-zero CSPRNG 32-bit fragment ID generation ([`ipv6_select_ident`],
+//!   Linux `__ipv6_select_ident`).
 //!
 //! ## Locking (thread context only; see `doc/LOCKING.md`)
 //!
@@ -25,28 +25,28 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::frag::{
     FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
     reasm_ecn,
 };
-use crate::net::device::NetDevice;
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::PktType;
 use crate::net::inet6::icmpv6;
 use crate::net::inet6::ipv6::{IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_FRAGMENT};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 
 /// Size of IPv6 Fragment Header (`struct frag_hdr`).
 pub const FRAG6_HLEN: usize = 8;
 /// More Fragments bit in `frag_off`.
-pub const IP6_MF: u16 = 0x0001;
+const IP6_MF: u16 = 0x0001;
 /// Offset mask in `frag_off` (top 13 bits, already in 8-byte units when masked).
-pub const IP6_OFFSET: u16 = 0xfff8;
+const IP6_OFFSET: u16 = 0xfff8;
 
 /// Maximum IPv6 payload length (16-bit `payload_len` field, RFC 8200).
 const IPV6_MAXPLEN: usize = 65535;
@@ -86,10 +86,10 @@ impl Frag6Hdr {
 
 /// IPv6 fragment queue identity (Linux `struct frag_v6_compare_key`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Frag6Key {
-    pub saddr: Ipv6Addr,
-    pub daddr: Ipv6Addr,
-    pub id: u32,
+struct Frag6Key {
+    saddr: Ipv6Addr,
+    daddr: Ipv6Addr,
+    id: u32,
 }
 
 /// IPv6-specific per-queue metadata stored under `FragQueue.st`.
@@ -98,7 +98,7 @@ pub struct Frag6Key {
 /// fragment's `SkBuff` (`first()`), so only their offsets and next-header
 /// values are stored here.
 #[derive(Default)]
-pub struct Ip6QueueMeta {
+struct Ip6QueueMeta {
     /// Length of the first fragment's unfragmentable part (fixed header +
     /// extension headers preceding the Fragment Header).
     unfrag_len: usize,
@@ -107,12 +107,10 @@ pub struct Ip6QueueMeta {
     nexthdr_off: usize,
     /// Upper-layer `nexthdr` carried inside fragment 0's `Frag6Hdr`.
     upper_nexthdr: u8,
-    /// First `nexthdr` of fragment 0's fixed IPv6 header (for ICMPv6 quoting).
-    orig_nexthdr: u8,
 }
 
 /// One IPv6 datagram being reassembled (Linux `struct frag_queue`).
-pub type Frag6Queue = CoreFragQueue<Frag6Key, Ip6QueueMeta>;
+type Frag6Queue = CoreFragQueue<Frag6Key, Ip6QueueMeta>;
 
 /// Global IPv6 fragment hash table.
 static FRAG6_CACHE: FragCache<Frag6Key, Ip6QueueMeta> =
@@ -129,48 +127,15 @@ pub fn net_exit(net: &NetNamespace) {
     FRAG6_CACHE.net_exit(&net.frags6.dir, net);
 }
 
-/// IPv6 fragment identification buckets (Linux `ip_idents` / `ip_tstamps`).
-const IDENTS6: usize = 2048;
-static IP6_IDENTS: [AtomicU32; IDENTS6] = [const { AtomicU32::new(0) }; IDENTS6];
-static IP6_TSTAMPS: [AtomicU32; IDENTS6] = [const { AtomicU32::new(0) }; IDENTS6];
-
-/// Select a 32-bit IPv6 fragment identification for `(saddr, daddr)` in `net`
-/// (Linux `__ipv6_select_ident` / `ip_idents_reserve`, RFC 7739).
-///
-/// Computes SipHash-2-4 over `(daddr, saddr)` under the namespace's CSPRNG
-/// `ip_id_key` to choose a bucket and 32-bit flow offset, then advances the
-/// bucket counter by a CSPRNG-perturbed step so IDs are unpredictable across
-/// destinations and non-sequential even for rapid consecutive packets to the
-/// same destination.
-pub fn ipv6_select_ident(net: &NetNamespace, daddr: Ipv6Addr, saddr: Ipv6Addr) -> u32 {
-    let d = daddr.words_be();
-    let s = saddr.words_be();
-    let h = crate::util::siphash::siphash(
-        net.ip_id_key,
-        &[
-            (u64::from(d[0]) << 32) | u64::from(d[1]),
-            (u64::from(d[2]) << 32) | u64::from(d[3]),
-            (u64::from(s[0]) << 32) | u64::from(s[1]),
-            (u64::from(s[2]) << 32) | u64::from(s[3]),
-        ],
-    );
-    let b = (h as usize) & (IDENTS6 - 1);
-    let now = crate::time::monotonic_ms() as u32;
-    let old = IP6_TSTAMPS[b].load(Relaxed);
-    let delta = if old != now
-        && IP6_TSTAMPS[b]
-            .compare_exchange(old, now, Relaxed, Relaxed)
-            .is_ok()
-    {
-        crate::random::get_random_u32() % now.wrapping_sub(old).max(1)
-    } else {
-        // Small random stride even within a single tick so rapid back-to-back
-        // fragmented packets are non-sequential while preserving >16M period.
-        crate::random::get_random_u32() & 0xff
-    };
-    let step = 1u32.wrapping_add(delta);
-    let seq = IP6_IDENTS[b].fetch_add(step, Relaxed).wrapping_add(step);
-    ((h >> 32) as u32).wrapping_add(seq)
+/// Select a non-zero random 32-bit IPv6 fragment identification
+/// (Linux `__ipv6_select_ident`: `get_random_u32_above(0)`).
+pub fn ipv6_select_ident() -> u32 {
+    loop {
+        let id = crate::random::get_random_u32();
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 /// Reassembly result returned to `ipv6_rcv` / `ip6_local_deliver`.
@@ -260,7 +225,6 @@ impl Frag6Table {
         let saddr = hdr.src();
         let daddr = hdr.dst();
         let tclass = hdr.tclass();
-        let orig_nexthdr = hdr.nexthdr;
 
         let frag_off = frag.offset();
         let more = frag.more();
@@ -352,7 +316,6 @@ impl Frag6Table {
                 st.meta.unfrag_len = unfrag_len;
                 st.meta.nexthdr_off = nexthdr_off;
                 st.meta.upper_nexthdr = frag.nexthdr;
-                st.meta.orig_nexthdr = orig_nexthdr;
             }
         }
         match r {
@@ -395,7 +358,7 @@ fn assemble_atomic(
     let ip6_plen = u16::try_from(ext_len.checked_add(payload_len)?).ok()?;
     let mac = skb.mac_header().unwrap_or_default();
     let total = mac.len() + unfrag_len + payload_len;
-    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
+    let mut s = SkBuff::alloc(crate::net::core::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
     s.mark_mac_header();
     s.put_slice(mac)?;
     s.pull(mac.len())?;
@@ -444,7 +407,7 @@ fn assemble6(dead: &FragState<Ip6QueueMeta>, last: &PktMeta) -> Option<Reasm6> {
 
     let mac = first.mac_header().unwrap_or_default();
     let total = mac.len() + unfrag_len + dead.len;
-    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
+    let mut s = SkBuff::alloc(crate::net::core::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
     s.mark_mac_header();
     s.put_slice(mac)?;
     s.pull(mac.len())?;
@@ -498,30 +461,13 @@ fn ip6_expire(q: Arc<Frag6Queue>) {
     let Some(dev) = net.dev_get_by_index(dead.iif) else {
         return;
     };
-    let len = first.len().min(IPV6_MIN_MTU as usize);
-    if len < IPV6_HLEN {
-        return;
-    }
-    let Ok(mut orig) =
-        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || crate::util::kmem::try_vec(len, 0u8))
-    else {
-        return;
-    };
-    if !first.view().copy_bits(0, &mut orig) {
-        return;
-    }
     icmpv6::icmpv6_send(
         &net,
         &dev,
-        &icmpv6::Icmp6Send {
-            orig_saddr: q.key.saddr,
-            orig_daddr: q.key.daddr,
-            orig_nexthdr: dead.meta.orig_nexthdr,
-            orig_pkt: &orig,
-            err_type: icmpv6::ty::TIME_EXCEED,
-            err_code: icmpv6::code::EXC_FRAGTIME,
-            info: 0,
-        },
+        first,
+        icmpv6::ty::TIME_EXCEED,
+        icmpv6::code::EXC_FRAGTIME,
+        0,
     );
 }
 
@@ -538,14 +484,18 @@ pub struct Frag6Params {
     pub frag_id: u32,
 }
 
-/// Split an IPv6 upper-layer payload exceeding `p.mtu` into MTU-sized IPv6
-/// fragment `SkBuff`s (each starting at the 40-byte `Ipv6Hdr`).
+/// Split an IPv6 upper-layer payload in `skb` exceeding `p.mtu` into MTU-sized
+/// IPv6 fragment `SkBuff`s (each starting at the 40-byte `Ipv6Hdr`, Linux
+/// `ip6_fragment`). Reads chunks directly via `skb.view().copy_bits`, avoiding
+/// a full-payload intermediate copy.
 #[expect(
     clippy::vec_box,
     reason = "SkBuff is large and always heap-boxed across the net stack"
 )]
-pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>, KernelError> {
-    if payload.len() > IPV6_MAXPLEN {
+pub fn fragment_ipv6(p: Frag6Params, skb: &SkBuff) -> Result<Vec<Box<SkBuff>>, KernelError> {
+    let payload = skb.view();
+    let payload_len = payload.len();
+    if payload_len > IPV6_MAXPLEN {
         return Err(KernelError::MessageTooLong);
     }
     let mtu = p.mtu.clamp(IPV6_MIN_MTU, u32::from(u16::MAX)) as usize;
@@ -556,16 +506,14 @@ pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>,
     // The list is made whole before the first fragment: a push that
     // grew it would be an allocation with no error path
     let mut out = Vec::new();
-    crate::util::kmem::try_reserve(&mut out, payload.len().div_ceil(max_frag_payload))?;
+    crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
+        crate::util::kmem::try_reserve(&mut out, payload_len.div_ceil(max_frag_payload))
+    })?;
     let mut offset = 0usize;
-    while offset < payload.len() {
-        let rem = payload.len() - offset;
-        let chunk_len = if rem > max_frag_payload {
-            max_frag_payload
-        } else {
-            rem
-        };
-        let more = offset + chunk_len < payload.len();
+    while offset < payload_len {
+        let rem = payload_len - offset;
+        let chunk_len = rem.min(max_frag_payload);
+        let more = offset + chunk_len < payload_len;
         let frag_off_word = ((offset as u16) & IP6_OFFSET) | u16::from(more);
         let ip6_plen = (FRAG6_HLEN + chunk_len) as u16;
         let ip6_hdr = Ipv6Hdr::build(
@@ -583,16 +531,23 @@ pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>,
             frag_off: frag_off_word.to_be_bytes(),
             identification: p.frag_id.to_be_bytes(),
         };
-        let mut skb = SkBuff::alloc_tx(IPV6_HLEN + FRAG6_HLEN + chunk_len, Gfp::ATOMIC)
+        let mut frag = SkBuff::alloc_tx(IPV6_HLEN + FRAG6_HLEN + chunk_len, Gfp::ATOMIC)
             .ok_or(KernelError::OutOfMemory)?;
-        let dst = skb
+        let dst = frag
             .put(IPV6_HLEN + FRAG6_HLEN + chunk_len)
             .ok_or(KernelError::OutOfMemory)?;
         dst[..IPV6_HLEN].copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&ip6_hdr));
         dst[IPV6_HLEN..IPV6_HLEN + FRAG6_HLEN]
             .copy_from_slice(crate::util::pod::IntoBytes::as_bytes(&frag_hdr));
-        dst[IPV6_HLEN + FRAG6_HLEN..].copy_from_slice(&payload[offset..offset + chunk_len]);
-        out.push(skb);
+        if !payload.copy_bits(offset, &mut dst[IPV6_HLEN + FRAG6_HLEN..]) {
+            return Err(KernelError::BadAddress);
+        }
+        // Linux ip6_copy_metadata / ip_frag_next
+        frag.mark = skb.mark;
+        frag.priority = skb.priority;
+        frag.dst_pending_confirm = offset == 0 && skb.dst_pending_confirm;
+        frag.sk = skb.sk.as_ref().map(|c| c.another(frag.truesize()));
+        out.push(frag);
         offset += chunk_len;
     }
     Ok(out)
@@ -601,13 +556,13 @@ pub fn fragment_ipv6(p: Frag6Params, payload: &[u8]) -> Result<Vec<Box<SkBuff>>,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::device::{LinkInfo, NetDeviceOps};
+    use crate::net::core::device::{LinkInfo, NetDeviceOps};
     use crate::sync::Spinlock;
     use alloc::string::String;
 
     fn test_init() {
         crate::time::timer::init_cpu(0);
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         init();
     }
 
@@ -629,19 +584,26 @@ mod tests {
         skb
     }
 
+    fn make_payload_skb(payload: &[u8]) -> Box<SkBuff> {
+        let mut skb = SkBuff::alloc(0, payload.len(), Gfp::KERNEL).unwrap();
+        skb.put_slice(payload).unwrap();
+        skb
+    }
+
     #[test]
     fn fragment_and_reassemble_in_order_and_reordered() {
         test_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let src = Ipv6Addr::LOOPBACK;
         let dst = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]);
         let mut payload = Vec::new();
         for i in 0..3000u32 {
             payload.push((i * 13 + 7) as u8);
         }
+        let payload_skb = make_payload_skb(&payload);
 
         // 1. Out-of-order reassembly (last, first, middle).
-        let id1 = ipv6_select_ident(&net, dst, src);
+        let id1 = ipv6_select_ident();
         let frags = fragment_ipv6(
             Frag6Params {
                 saddr: src,
@@ -653,7 +615,7 @@ mod tests {
                 mtu: 1280,
                 frag_id: id1,
             },
-            &payload,
+            &payload_skb,
         )
         .unwrap();
         assert_eq!(frags.len(), 3);
@@ -684,7 +646,7 @@ mod tests {
         assert_eq!(net.frags6.usage(), (0, 0));
 
         // 2. In-order reassembly.
-        let id2 = ipv6_select_ident(&net, dst, src);
+        let id2 = ipv6_select_ident();
         let frags2 = fragment_ipv6(
             Frag6Params {
                 saddr: src,
@@ -696,7 +658,7 @@ mod tests {
                 mtu: 1280,
                 frag_id: id2,
             },
-            &payload,
+            &payload_skb,
         )
         .unwrap();
         let mut completed2 = None;
@@ -720,6 +682,58 @@ mod tests {
         assert_eq!(nh2, 6);
         assert_eq!(off2, IPV6_HLEN);
         assert_eq!(&pkt2.head()[off2..], payload.as_slice());
+        assert_eq!(net.frags6.usage(), (0, 0));
+
+        // 3. Paged (non-linear) payload skb fragments and preserves metadata.
+        let mut paged = SkBuff::alloc(0, 128, Gfp::KERNEL).unwrap();
+        paged.put_slice(&payload[..100]).unwrap();
+        let mut pf = crate::mm::alloc::page_frag::PageFrag::new();
+        assert!(paged.append_frags(&mut pf, &payload[100..]));
+        paged.mark = 0x55aa;
+        paged.priority = 7;
+        paged.dst_pending_confirm = true;
+        let id3 = ipv6_select_ident();
+        let frags3 = fragment_ipv6(
+            Frag6Params {
+                saddr: src,
+                daddr: dst,
+                nexthdr: 17,
+                hop_limit: 64,
+                tclass: 0,
+                flow_label: 0,
+                mtu: 1280,
+                frag_id: id3,
+            },
+            &paged,
+        )
+        .unwrap();
+        assert_eq!(frags3.len(), 3);
+        for (idx, f) in frags3.iter().enumerate() {
+            assert_eq!(f.mark, 0x55aa);
+            assert_eq!(f.priority, 7);
+            assert_eq!(f.dst_pending_confirm, idx == 0);
+        }
+        let mut completed3 = None;
+        for skb in frags3 {
+            let fh = *<Frag6Hdr as crate::util::pod::FromBytes>::ref_from(
+                &skb.head()[IPV6_HLEN..IPV6_HLEN + FRAG6_HLEN],
+            )
+            .unwrap();
+            match net.frags6.add(net.passive(), skb, IPV6_HLEN, 6, fh) {
+                Reasm6::Pending => {}
+                Reasm6::Complete {
+                    packet,
+                    nexthdr,
+                    payload_off,
+                    ..
+                } => completed3 = Some((packet, nexthdr, payload_off)),
+                _ => panic!("unexpected paged reassembly result"),
+            }
+        }
+        let (pkt3, nh3, off3) = completed3.expect("paged reassembly completed");
+        assert_eq!(nh3, 17);
+        assert_eq!(off3, IPV6_HLEN);
+        assert_eq!(&pkt3.head()[off3..], payload.as_slice());
         assert_eq!(net.frags6.usage(), (0, 0));
 
         // 3. Atomic fragment (RFC 6946): offset == 0 && !MF bypasses queue.
@@ -754,7 +768,7 @@ mod tests {
     #[test]
     fn overlap_discards_queue_rfc5722() {
         test_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let src = Ipv6Addr::LOOPBACK;
         let dst = Ipv6Addr::LOOPBACK;
 
@@ -865,20 +879,20 @@ mod tests {
 
     #[test]
     fn expiry_timer_sends_icmpv6_time_exceeded_and_net_exit_cancels() {
+        use crate::net::core::device::flags;
         use crate::net::core::neigh::{key6, nud, upd};
-        use crate::net::device::flags;
+        use crate::net::core::rtnl;
         use crate::net::ethernet::{ETH_HLEN, EtherType};
         use crate::net::inet6::devconf::ci as ci6;
         use crate::net::inet6::ifaddr::{Inet6Ifaddr, inet6_insert_ifa};
         use crate::net::inet6::ipv6::NEXTHDR_ICMP;
         use crate::net::inet6::ndisc::ndisc_init_for_test;
-        use crate::net::rtnl;
 
         let _guard = crate::time::timer::TEST_SOFT_TIMER_LOCK.lock().unwrap();
         test_init();
         let nd = ndisc_init_for_test();
 
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         net.frags6.timeout_ms.store(10, Relaxed);
 
         let ops = Arc::new(CaptureOps {
@@ -896,7 +910,7 @@ mod tests {
             let r = rtnl::lock();
             net.passive().register_device(&r, Arc::clone(&dev));
             dev.in6_dev().cnf.set(ci6::DAD_TRANSMITS, 0);
-            rtnl::dev_change_flags(&r, &net, &dev, flags::IFF_UP).unwrap();
+            crate::net::core::dev::dev_change_flags(&r, &net, &dev, flags::IFF_UP).unwrap();
             inet6_insert_ifa(&r, &net, &dev, Inet6Ifaddr::new(dst, 64)).unwrap();
         }
         let n = nd.create(&dev, &key6(src), false).unwrap();
@@ -976,39 +990,27 @@ mod tests {
 
         // Clean up test device.
         let r = rtnl::lock();
-        rtnl::dev_close(&r, &net, &dev);
+        crate::net::core::dev::dev_close(&r, &net, &dev);
         net.unlist_device(&r, &dev);
-        rtnl::call_netdevice_notifiers(&r, &net, &dev, rtnl::NetdevEvent::Unregister);
+        crate::net::core::dev::call_netdevice_notifiers(
+            &r,
+            &net,
+            &dev,
+            crate::net::core::dev::NetdevEvent::Unregister,
+        );
     }
 
     #[test]
-    fn ipv6_select_ident_is_non_sequential_and_siphash_derived() {
-        test_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
-        let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
-        let dst_a = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]);
-        let dst_b = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 3]);
-
-        let ids: Vec<u32> = (0..16)
-            .map(|_| ipv6_select_ident(&net, dst_a, src))
-            .collect();
-        // Never the old trivial 1, 2, 3, ... sequence.
+    fn ipv6_select_ident_is_nonzero_and_random() {
+        let ids: Vec<u32> = (0..16).map(|_| ipv6_select_ident()).collect();
+        assert!(ids.iter().all(|&id| id != 0), "ident must be non-zero");
         assert_ne!(&ids[..4], &[1, 2, 3, 4]);
-        // Distinct consecutive IDs.
         for w in ids.windows(2) {
             assert_ne!(w[0], w[1], "consecutive IDs collided");
         }
-        // Not purely +1 sequential.
         assert!(
             ids.windows(2).any(|w| w[1].wrapping_sub(w[0]) != 1),
             "IDs were strictly sequential (+1): {ids:?}"
         );
-        // Different destinations yield different SipHash-derived offsets.
-        let id_a = ipv6_select_ident(&net, dst_a, src);
-        let id_b = ipv6_select_ident(&net, dst_b, src);
-        assert_ne!(id_a, id_b);
-        assert!(id_a.abs_diff(id_b) > 256);
-
-        net_exit(&net);
     }
 }

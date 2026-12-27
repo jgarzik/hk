@@ -29,7 +29,7 @@ impl RespBuf {
         self.len += n;
     }
 
-    pub fn push_usize(&mut self, mut v: usize) {
+    fn push_usize(&mut self, mut v: usize) {
         let mut tmp = [0u8; 20];
         let mut i = tmp.len();
         loop {

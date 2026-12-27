@@ -9,7 +9,9 @@
 //! [`PneighTable::delete`] and [`PneighTable::for_each`].
 //!
 //! Locking (Linux tbl->phash_lock, a mutex; RCU readers): writers hold
-//! `PneighTable.lock` (sleeping, thread context; allocation GFP_KERNEL
+//! `PHASH_LOCK` (sleeping, thread context; shared across `ARP_TBL` and
+//! `ND_TBL` so its `UniqueOwner` token proves exclusive access to each
+//! table's `RcuHList` chains, matching `TBL_LOCK`; allocation `GFP_KERNEL`
 //! under it, as Linux), readers walk the 16 chains under
 //! `rcu::read_lock`. An entry taken off is freed a grace period later
 //! with its device reference (pneigh_destroy).
@@ -18,8 +20,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::neigh::Key;
-use crate::net::device::NetDevice;
 use crate::sync::rcu::{self, RcuHead, RcuReadGuard};
 use crate::sync::{Mutex, UniqueOwner};
 use crate::util::error::KernelError;

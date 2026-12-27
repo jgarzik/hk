@@ -268,7 +268,7 @@ The default QEMU setup:
 | Behavior | Owner | Run |
 |---|---|---|
 | Algorithms and internal invariants | Kernel or module unit tests | `make test`, `make test-arm` |
-| Checks requiring a live kernel | Subsystem self-tests and `kernel/selftest.rs` | `make check`, `make check-arm` |
+| Checks requiring a live kernel | Subsystem self-tests and `kernel/selftest/mod.rs` | `make check`, `make check-arm` |
 | Observable syscall and device behavior | `user/boot_tester/` | hk and reference Linux boots on both architectures |
 | Debian workload compatibility | `tools/debian/` | `make check-debian`, `make check-debian-arm` |
 | Host harness behavior | `tools/tests/test_*.py` | `make test-debian` |
@@ -351,8 +351,8 @@ hk/
 │   ├── build.rs         # Assembles arch/*/*.S and links kernel.ld
 │   ├── arch/            # x86_64/ and aarch64/ boot, traps, paging, syscalls
 │   ├── module/          # .ko ELF loader and versioned driver C-ABI exports
-│   └── base/ block/ bpf/ cgroup/ dt/ fs/ gfx/ hw/ io/ ipc/ keys/ mm/
-│       net/ ns/ seccomp/ signal/ sync/ task/ time/ tty/ util/ *.rs
+│   └── base/ block/ bpf/ cgroup/ fs/ gfx/ hw/ io/ ipc/ keys/ mm/
+│       net/ ns/ printk/ seccomp/ signal/ sync/ task/ time/ tty/ util/ *.rs
 ├── modules/             # Unconditional loadable .ko workspace
 │   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build
 │   ├── hk_mod/          # Safe no_std driver/fs SDK over hk-abi

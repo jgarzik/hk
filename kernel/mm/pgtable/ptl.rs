@@ -41,7 +41,8 @@
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::mm::Mm;
-use crate::mm::alloc::page::{Page, phys_to_page};
+use crate::mm::alloc::page::Page;
+use crate::mm::alloc::sparse::phys_to_page;
 
 /// The PTE lock of a page-table page, held until dropped
 pub struct PteLock {

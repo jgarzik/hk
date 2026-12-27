@@ -5,15 +5,15 @@
 //! Received frames get a header describing their checksum and GSO
 //! state; sent frames bring one, validated as Linux, which becomes the
 //! skb's: the checksum is left to the device and a frame longer than one
-//! segment is a GSO skb, `dodgy` until `net/gso.rs` checked its headers
+//! segment is a GSO skb, `dodgy` until `net/core/gso.rs` checked its headers
 //! (`dev::dev_queue_xmit`), as the sender may have written anything.
 
+use crate::net::core::csum::Summed;
 use crate::net::core::dev::Tap;
-use crate::net::csum::Summed;
+use crate::net::core::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
+use crate::net::core::skb::SkBuff;
+use crate::net::core::skb_data::View;
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
-use crate::net::skb::SkBuff;
-use crate::net::skb::data::View;
 use crate::util::error::KernelError;
 
 /// sizeof(struct virtio_net_hdr), sizeof(struct
@@ -21,7 +21,7 @@ use crate::util::error::KernelError;
 pub const VNET_HDR_LEN: usize = 10;
 pub const VNET_HDR_MRG_LEN: usize = 12;
 
-const ETH_P_IP: u16 = 0x0800;
+use crate::net::uapi::ETH_P_IP;
 const F_NEEDS_CSUM: u8 = 1;
 const GSO_NONE: u8 = 0;
 const GSO_TCPV4: u8 = 1;

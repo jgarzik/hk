@@ -10,7 +10,7 @@ use crate::drv_abi::{
 use crate::err::{ENODEV, ModResult};
 use crate::try_box;
 
-/// Pixel format tags matching `kernel/module/drv_exports/drm.rs`.
+/// Pixel format tags matching `kernel/module/exports/drm.rs`.
 pub mod format {
     pub const XRGB8888: u32 = 0;
     pub const XBGR8888: u32 = 1;

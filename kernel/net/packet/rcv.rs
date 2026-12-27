@@ -8,18 +8,18 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::net::core::skb::{SkBuff, SkbCb, SkbQueue};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rculist::RcuList;
 
 use super::{ETH_P_802_2, ETH_P_802_3, ETH_P_ALL, PacketSock, SLL_LEN, Sll, pf};
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRBAND, POLLWRNORM};
+use crate::net::core::csum::Summed;
 use crate::net::core::dev::Tap;
-use crate::net::csum::Summed;
+use crate::net::core::skb_data::View;
+use crate::net::core::sock::Sock;
 use crate::net::ethernet::{ETH_HLEN, PktType};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
-use crate::net::skb::data::View;
-use crate::net::sock::Sock;
 use crate::net::socket::SOCK_RAW;
 use crate::util::error::KernelError;
 
@@ -271,7 +271,7 @@ pub fn deliver(
             cb.sll.bytes()[..SLL_LEN].to_vec()
         });
     }
-    crate::net::dgram::sock_cmsgs(&s.sk, m, skb.tstamp, skb.dropcount);
+    crate::net::core::dgram::sock_cmsgs(&s.sk, m, skb.tstamp, skb.dropcount);
     if s.flag(pf::AUXDATA) {
         m.cmsg
             .put(SOL_PACKET, PACKET_AUXDATA, &auxdata(&cb, data.len()));
@@ -437,7 +437,7 @@ pub(super) fn frame_skb(data: View<'_>, cb: PktCb, drops: u32) -> Option<Arc<SkB
         return None;
     }
     skb.cb = SkbCb::Pkt(cb);
-    skb.tstamp = crate::net::dgram::now();
+    skb.tstamp = crate::net::core::dgram::now();
     skb.dropcount = drops;
     try_arc_gfp(*skb, Gfp::ATOMIC).ok()
 }
@@ -464,29 +464,31 @@ pub fn tap(t: &Tap<'_>) {
 
 /// `/proc/net/packet` (Linux packet_seq_show; socket addresses
 /// hidden), generated under RCU into a buffer that never grows
-pub fn proc_net_packet(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = m.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
-        let g = crate::sync::rcu::read_lock();
-        for s in net.packet.sklist.iter_ref(&g) {
-            let (num, ifindex) = s.bound();
-            // The walk's own reference not counted
-            let refs = Arc::strong_count(&s.get()) - 1;
-            let _ = writeln!(
-                m,
-                "{:016x} {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}",
-                0,
-                refs,
-                s.sk.stype,
-                num,
-                ifindex,
-                u8::from(num != 0),
-                s.rxq.rmem(),
-                s.sk.cred.fsuid,
-                s.sk.ino.load(Ordering::Acquire),
-            );
-        }
-    })
+pub fn proc_net_packet(
+    net: &crate::net::NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), crate::fs::KernelError> {
+    let _ = m.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+    let g = crate::sync::rcu::read_lock();
+    for s in net.packet.sklist.iter_ref(&g) {
+        let (num, ifindex) = s.bound();
+        // The walk's own reference not counted
+        let refs = Arc::strong_count(&s.get()) - 1;
+        let _ = writeln!(
+            m,
+            "{:016x} {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}",
+            0,
+            refs,
+            s.sk.stype,
+            num,
+            ifindex,
+            u8::from(num != 0),
+            s.rxq.rmem(),
+            s.sk.cred.fsuid,
+            s.sk.ino.load(Ordering::Acquire),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -499,7 +501,7 @@ mod tests {
     #[test]
     fn poll_arms_nospace() {
         let cred = alloc::sync::Arc::new(crate::task::Cred::root());
-        let net = crate::net::netns::init_net_ns();
+        let net = crate::net::core::netns::init_net_ns();
         let sk = Sock::with_cred(net, AF_PACKET, SOCK_RAW, 0, cred);
         let q = PktQueue::new();
         let out = POLLOUT | POLLWRNORM | POLLWRBAND;

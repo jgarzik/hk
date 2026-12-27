@@ -48,10 +48,17 @@
 //!
 //! ## Locking (thread context only; see doc/LOCKING.md)
 //!
-//! `NeighTable.lock` (`TblLocked`, Linux tbl->lock) -> `Neighbour.inner`
-//! (Linux neigh->lock) -> the timer base (an `ArcTimer` armed or deleted
-//! under `inner`). The table lock serializes the hash chains, the gc
-//! list and every device's list (their writers borrow `TblLocked`). No
+//! `TBL_LOCK` (`Spinlock<TblLocked>`, shared writer lock for `ARP_TBL` and
+//! `ND_TBL`; Linux uses per-table `tbl->lock`) -> `Neighbour.inner` (Linux
+//! neigh->lock) -> the timer base (an `ArcTimer` armed or deleted under
+//! `inner`). `TBL_LOCK` is a single global lock so its zero-sized
+//! `UniqueOwner` token (`TblLocked`) can statically prove exclusive write
+//! access to every `RcuHList` bucket chain, `NeighTable.lists`, and
+//! `NetDevice.{neighbours,neighbours6}` without per-bucket/per-device lock
+//! metadata or generic `NeighTable<O>` plumbing; all hot paths (`lookup`,
+//! `lookup_rcu`, `confirm_key`, dumps, `/proc/net/arp`) run locklessly under
+//! RCU and per-entry TX/state/timers take only `Neighbour.inner`, so the two
+//! tables share `TBL_LOCK` only on cold-path mutations, GC, and flush. No
 //! packet is transmitted, solicited, reported, or announced over netlink
 //! under either lock: state changes return actions and notification
 //! snapshots that run after unlocking.
@@ -71,8 +78,8 @@ use crate::util::list::{Link, OwnedList, Owner};
 use crate::util::rcuhlist::{HNode, RcuHList};
 use crate::util::rculist::RcuRef;
 
-use crate::net::device::NetDevice;
-use crate::net::skb::{SkBuff, SkbHead};
+use crate::net::core::device::NetDevice;
+use crate::net::core::skb::{SkBuff, SkbHead};
 use crate::util::error::KernelError;
 
 /// NUD states (Linux include/uapi/linux/neighbour.h)
@@ -337,19 +344,19 @@ pub enum Send {
 
 /// One entry's state (Linux struct neighbour fields), times in ms
 #[derive(Clone, Copy, Debug)]
-pub struct NState {
-    pub state: u8,
-    pub ha: Lladdr,
-    pub probes: u32,
-    pub updated: u64,
+struct NState {
+    state: u8,
+    ha: Lladdr,
+    probes: u32,
+    updated: u64,
     /// Signed: in the first minute after boot "never" is before it
     /// (Linux jiffies wrap)
-    pub confirmed: i64,
-    pub used: u64,
+    confirmed: i64,
+    used: u64,
     /// Timer deadline (IN_TIMER states)
-    pub timer: Option<u64>,
+    timer: Option<u64>,
     /// `ntf` bits (Linux neigh->flags)
-    pub flags: u32,
+    flags: u32,
 }
 
 /// The time an entry never confirmed has: two base reachable times ago
@@ -403,7 +410,7 @@ impl NState {
 
     /// A packet wants to go out (Linux __neigh_event_send). Returns the
     /// verdict and a probe to send right away, if any.
-    pub fn event_send(&mut self, p: &Parms, now: u64) -> (Send, Act) {
+    fn event_send(&mut self, p: &Parms, now: u64) -> (Send, Act) {
         self.used = now;
         let s = self.state;
         if s & (nud::CONNECTED | nud::DELAY | nud::PROBE) != 0 {
@@ -434,7 +441,7 @@ impl NState {
     /// The entry's timer fired (Linux neigh_timer_handler): the action
     /// and whether the change is announced (to STALE, back to REACHABLE,
     /// to PROBE, to FAILED)
-    pub fn timer(&mut self, p: &Parms, now: u64) -> (Act, bool) {
+    fn timer(&mut self, p: &Parms, now: u64) -> (Act, bool) {
         let s = self.state;
         if s & nud::IN_TIMER == 0 {
             self.timer = None;
@@ -497,7 +504,7 @@ impl NState {
     /// New information (Linux __neigh_update): an administrative one
     /// sets the flags too, even if the rest is refused. Returns
     /// `change`'s verdict and whether to announce the entry.
-    pub fn update(
+    fn update(
         &mut self,
         p: &Parms,
         ll: Option<Lladdr>,
@@ -620,7 +627,7 @@ impl NState {
     }
 
     /// Removable by GC (Linux neigh_periodic_work rule)
-    pub fn stale_gc(&self, p: &Parms, now: u64) -> bool {
+    fn stale_gc(&self, p: &Parms, now: u64) -> bool {
         if self.state & (nud::PERMANENT | nud::IN_TIMER) != 0 || self.flags & ntf::NO_GC != 0 {
             return false;
         }
@@ -635,7 +642,7 @@ impl NState {
 
     /// Removable under memory pressure (Linux neigh_forced_gc rule:
     /// not updated within the last 5 s)
-    pub fn forced_gc(&self, now: u64) -> bool {
+    fn forced_gc(&self, now: u64) -> bool {
         if self.gc_exempt() {
             return false;
         }
@@ -695,12 +702,12 @@ pub struct NeighCb {
 impl NeighCb {
     /// `skb` came back from a proxy queue
     pub fn locally_enqueued(skb: &SkBuff) -> bool {
-        matches!(skb.cb, crate::net::skb::SkbCb::Neigh(c) if c.locally_enqueued)
+        matches!(skb.cb, crate::net::core::skb::SkbCb::Neigh(c) if c.locally_enqueued)
     }
 
     fn sched_next(skb: &SkBuff) -> u64 {
         match skb.cb {
-            crate::net::skb::SkbCb::Neigh(c) => c.sched_next,
+            crate::net::core::skb::SkbCb::Neigh(c) => c.sched_next,
             _ => 0,
         }
     }
@@ -809,10 +816,9 @@ pub struct NeighInfo {
     pub protocol: u8,
 }
 
-/// The data of a table's lock (Linux tbl->lock): the gc list, the
 /// Unique owner token held by [`TBL_LOCK`], proving exclusive write
-/// access to every neighbour table's lists, hash chains, and devices'
-/// neighbour lists.
+/// access to every neighbour table's GC/managed lists, hash chains, and
+/// devices' neighbour lists (Linux `tbl->lock`).
 pub struct TblLocked(());
 
 // SAFETY: one `TblLocked` exists, inside `TBL_LOCK`.
@@ -890,9 +896,9 @@ pub struct NeighTable {
     /// Linux tbl->gc_interval (ms; reported only) and gc_thresh1/2/3
     pub gc_interval: AtomicI64,
     pub gc_thresh: [AtomicI64; 3],
-    /// Linux tbl->lock
+    /// Per-table GC and managed lists, protected by [`TBL_LOCK`] (Linux tbl->lock)
     lists: crate::sync::LockedBy<TblLists, TblLocked>,
-    /// Linux tbl->nht: replaced under `lock`
+    /// Linux tbl->nht: replaced under [`TBL_LOCK`]
     nht: RcuArc<NeighHash>,
     /// Allocated entries (Linux atomic tbl->entries: neigh_alloc and
     /// neigh_destroy count them without the lock)
@@ -1253,7 +1259,7 @@ impl NeighTable {
     /// Unhash `n` and take it off its device's list (Linux
     /// hlist_del_rcu of hash and dev_list), mark it dead, and return
     /// `(dev, info)` so the caller announces `RTM_DELNEIGH` after
-    /// dropping `NeighTable.lock`, `Neighbour.inner`, and RCU; the
+    /// dropping `TBL_LOCK`, `Neighbour.inner`, and RCU; the
     /// hash's reference goes a grace period later
     /// (neigh_cleanup_and_release).
     fn unlink(
@@ -1281,9 +1287,8 @@ impl NeighTable {
         let now = monotonic_ms();
         let (mut shrunk, mut loops) = (0usize, 0);
         let mut timed_out = false;
-        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        let mut notes = DelNotes::new();
         loop {
-            let mut n_notes = 0usize;
             {
                 let mut o = TBL_LOCK.lock();
                 let g = rcu::read_lock();
@@ -1297,12 +1302,11 @@ impl NeighTable {
                     }
                     let mut i = n.inner.lock();
                     if i.st.forced_gc(now) {
-                        notes[n_notes] = Some(self.unlink(&mut o, nht, &n, &mut i));
-                        n_notes += 1;
+                        notes.push(self.unlink(&mut o, nht, &n, &mut i));
                         shrunk += 1;
                     }
                     drop(i);
-                    if shrunk as i64 >= max_clean || n_notes == notes.len() {
+                    if shrunk as i64 >= max_clean || notes.is_full() {
                         break;
                     }
                     loops += 1;
@@ -1315,15 +1319,11 @@ impl NeighTable {
                     }
                 }
             }
-            for slot in &mut notes[..n_notes] {
-                if let Some((dev, info)) = slot.take() {
-                    notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
-                }
-            }
+            let flushed = notes.flush();
             if timed_out {
                 return shrunk;
             }
-            if shrunk as i64 >= max_clean || n_notes < notes.len() {
+            if shrunk as i64 >= max_clean || flushed < DelNotes::CAP {
                 break;
             }
             if crate::time::monotonic_ns() > tmax {
@@ -1339,18 +1339,17 @@ impl NeighTable {
     /// one chain per lock hold; then run again in BASE_REACHABLE/2
     fn periodic_work(&'static self) {
         let now = monotonic_ms();
-        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        let mut notes = DelNotes::new();
         let mut o = TBL_LOCK.lock();
         if self.len() >= self.gc_thresh(0) {
             let mut b = 0;
             loop {
-                let mut n_notes = 0usize;
                 let mut done = false;
                 {
                     let g = rcu::read_lock();
                     let nht = self.nht.read(&g);
                     if let Some(head) = nht.heads.get(b) {
-                        while n_notes < notes.len() {
+                        while !notes.is_full() {
                             let Some(n) = self.stale(&o, head, now) else {
                                 break;
                             };
@@ -1360,8 +1359,7 @@ impl NeighTable {
                             if !self.unused(&o, &n, 1) || !i.st.stale_gc(&p, now) {
                                 break;
                             }
-                            notes[n_notes] = Some(self.unlink(&mut o, nht, &n, &mut i));
-                            n_notes += 1;
+                            notes.push(self.unlink(&mut o, nht, &n, &mut i));
                         }
                     } else {
                         done = true;
@@ -1373,13 +1371,9 @@ impl NeighTable {
                 // Drop `o` before emitting netlink notifications and between
                 // chains even if the hash grows meanwhile (Linux cond_resched).
                 drop(o);
-                for slot in &mut notes[..n_notes] {
-                    if let Some((dev, info)) = slot.take() {
-                        notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
-                    }
-                }
+                let flushed = notes.flush();
                 o = TBL_LOCK.lock();
-                if n_notes < notes.len() {
+                if flushed < DelNotes::CAP {
                     b += 1;
                 }
             }
@@ -1600,7 +1594,7 @@ impl NeighTable {
     /// reference) finds it dead, its queue gone, NOARP if its address
     /// was valid, else NONE. RTM_DELNEIGH reports that state.
     /// Any drained queued `SkBuff`s are appended to `drop_q` so the caller
-    /// drops them outside `NeighTable.lock` and RCU.
+    /// drops them outside `TBL_LOCK` and RCU.
     fn flush_one(
         &self,
         o: &mut TblLocked,
@@ -1666,19 +1660,18 @@ impl NeighTable {
     /// ones if `skip_perm` (Linux neigh_flush_dev)
     fn flush_entries(&self, dev: &NetDevice, skip_perm: bool) {
         let mut drop_q: SkbHead<Box<SkBuff>> = SkbHead::new();
-        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        let mut notes = DelNotes::new();
         let mut remaining = {
             let o = TBL_LOCK.lock();
             (self.ops.dev_list)(dev).access(&o).len()
         };
         while remaining > 0 {
-            let mut n_notes = 0usize;
             {
                 let mut o = TBL_LOCK.lock();
                 let g = rcu::read_lock();
                 let nht = self.nht.read(&g);
                 // Each entry once: one that stays goes to the list's end
-                while remaining > 0 && n_notes < notes.len() {
+                while remaining > 0 && !notes.is_full() {
                     remaining -= 1;
                     let Some(n) = (self.ops.dev_list)(dev).access(&o).front() else {
                         remaining = 0;
@@ -1693,16 +1686,11 @@ impl NeighTable {
                         drop(l.remove(&n));
                         l.push_back(n);
                     } else {
-                        notes[n_notes] = Some(self.flush_one(&mut o, nht, &n, &mut drop_q));
-                        n_notes += 1;
+                        notes.push(self.flush_one(&mut o, nht, &n, &mut drop_q));
                     }
                 }
             }
-            for slot in &mut notes[..n_notes] {
-                if let Some((d, info)) = slot.take() {
-                    notify_dev(&d, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
-                }
-            }
+            notes.flush();
         }
         drop(drop_q);
     }
@@ -1718,7 +1706,7 @@ impl NeighTable {
         } else {
             now
         };
-        skb.cb = crate::net::skb::SkbCb::Neigh(NeighCb {
+        skb.cb = crate::net::core::skb::SkbCb::Neigh(NeighCb {
             sched_next,
             locally_enqueued: true,
         });
@@ -1895,6 +1883,44 @@ impl Neighbour {
     /// Protocol address as IPv6 (all 16 key bytes)
     pub fn key6(&self) -> crate::net::Ipv6Addr {
         crate::net::Ipv6Addr::from_bytes(self.key)
+    }
+}
+
+/// Fixed-size batch of deleted-neighbour notifications collected under
+/// `TBL_LOCK` and emitted after releasing it.
+struct DelNotes {
+    slots: [Option<(Arc<NetDevice>, NeighInfo)>; Self::CAP],
+    len: usize,
+}
+
+impl DelNotes {
+    const CAP: usize = 8;
+
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; Self::CAP],
+            len: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == Self::CAP
+    }
+
+    fn push(&mut self, note: (Arc<NetDevice>, NeighInfo)) {
+        self.slots[self.len] = Some(note);
+        self.len += 1;
+    }
+
+    fn flush(&mut self) -> usize {
+        let n = self.len;
+        for slot in &mut self.slots[..n] {
+            if let Some((dev, info)) = slot.take() {
+                notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
+            }
+        }
+        self.len = 0;
+        n
     }
 }
 

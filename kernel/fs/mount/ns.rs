@@ -5,10 +5,9 @@
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU64, Ordering};
-use spin::LazyLock;
 
 use super::{Mount, MountRef};
-use crate::ns::{CLONE_NEWNS, INIT_USER_NS, Namespace, NsCommon, NsRef, UserNamespace, inum, tree};
+use crate::ns::{CLONE_NEWNS, Namespace, NsCommon, NsRef, UserNamespace, init_user_ns, inum, tree};
 use crate::sync::SpinRwLock;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{arc_nofail, try_arc};
@@ -102,7 +101,7 @@ impl MntNamespace {
     fn new_init() -> Arc<Self> {
         let ns = arc_nofail(Self::with(
             NsCommon::init(inum::Inum::fixed(inum::MNT_INIT)),
-            INIT_USER_NS.clone(),
+            init_user_ns().clone(),
             arc_nofail(MntEvents::new()),
         ));
         // Linux mnt_init -> init_mount_tree: ns_tree_add(&init_mnt_ns)
@@ -229,9 +228,23 @@ pub fn mnt_ns_adjoined(id: u64, previous: bool) -> Result<Arc<MntNamespace>, Ker
 }
 
 /// Initial mount namespace.
-pub static INIT_MNT_NS: LazyLock<Arc<MntNamespace>> = LazyLock::new(MntNamespace::new_init);
+static INIT_MNT_NS: spin::Once<Arc<MntNamespace>> = spin::Once::new();
 
-/// Get the init mount namespace.
-pub fn init_mnt_ns() -> Arc<MntNamespace> {
-    INIT_MNT_NS.clone()
+/// Initialize the initial mount namespace at boot.
+pub fn init() {
+    INIT_MNT_NS.call_once(MntNamespace::new_init);
+}
+
+/// Borrow the initial mount namespace (Linux `&init_mnt_ns`).
+pub fn init_mnt_ns() -> &'static Arc<MntNamespace> {
+    #[cfg(not(test))]
+    {
+        INIT_MNT_NS
+            .get()
+            .expect("fs: init_mnt_ns accessed before ns::init_early")
+    }
+    #[cfg(test)]
+    {
+        INIT_MNT_NS.call_once(MntNamespace::new_init)
+    }
 }

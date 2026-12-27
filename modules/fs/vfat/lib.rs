@@ -25,13 +25,11 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use hk_mod::abi::{
     DT_DIR, DT_REG, FALLOC_FL_KEEP_SIZE, FS_REQUIRES_DEV, HkIattr, HkInode, HkInodeAttr, HkStatFs,
-    HkTimespec as Timespec, LOOKUP_CREATE, LOOKUP_RCU, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR,
-    S_IFREG,
+    HkTimespec as Timespec, LOOKUP_CREATE, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR, S_IFREG,
 };
 use hk_mod::blk::{Bdev, MapBh};
 use hk_mod::err::{
-    EBADF, ECHILD, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOMEM, ENOTBLK, ENOTDIR, EOPNOTSUPP,
-    ModResult,
+    EBADF, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOMEM, ENOTBLK, ENOTDIR, EOPNOTSUPP, ModResult,
 };
 use hk_mod::fs::{
     Dentry, DirCtx, File, FileSystem, Found, FsHandle, Inode, OwnedInode, Sb, name_hash_nocase,
@@ -91,47 +89,6 @@ fn pod_as_bytes<T: Copy>(v: &T) -> &[u8] {
             core::mem::size_of::<T>(),
         )
     }
-}
-
-/// Parse an octal permission mask (e.g. `022`, `0755`).
-fn parse_octal(s: &[u8]) -> Option<u16> {
-    if s.is_empty() {
-        return None;
-    }
-    let mut acc: u16 = 0;
-    for &b in s {
-        if !(b'0'..=b'7').contains(&b) {
-            return None;
-        }
-        acc = acc.checked_mul(8)?.checked_add(u16::from(b - b'0'))?;
-    }
-    Some(acc)
-}
-
-/// Parse a signed 32-bit integer in base 0 (decimal, `0x` hex, or leading-`0` octal).
-fn parse_i32_base0(s: &[u8]) -> Option<i32> {
-    let text = core::str::from_utf8(s).ok()?;
-    if text.is_empty() {
-        return None;
-    }
-    let (neg, rest) = if let Some(r) = text.strip_prefix('-') {
-        (true, r)
-    } else if let Some(r) = text.strip_prefix('+') {
-        (false, r)
-    } else {
-        (false, text)
-    };
-    let (radix, digits) =
-        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
-            (16, r)
-        } else if rest.len() > 1 && rest.starts_with('0') {
-            (8, &rest[1..])
-        } else {
-            (10, rest)
-        };
-    let mag = i64::from_str_radix(digits, radix).ok()?;
-    let signed = if neg { -mag } else { mag };
-    i32::try_from(signed).ok()
 }
 
 fn mark_inode_dirty(inode: Inode) {
@@ -639,12 +596,13 @@ impl VfatOpts {
             time_offset: 0,
         };
         let bad = EINVAL;
-        let num = |v: &[u8]| {
-            core::str::from_utf8(v)
+        // Linux fsparam_uid/gid (kstrtouint base 0) and fsparam_u32oct (base 8)
+        let num = |v: &[u8]| hk_mod::kstrtox::kstrtouint(v, 0).ok();
+        let oct = |v: &[u8]| {
+            hk_mod::kstrtox::kstrtouint(v, 8)
                 .ok()
-                .and_then(|v| v.parse::<u32>().ok())
+                .map(|m| (m & 0o777) as u16)
         };
-        let oct = |v: &[u8]| parse_octal(v).map(|m| m & 0o777);
         let mut utf8 = false;
         for kv in opts.split(|&b| b == b',').filter(|kv| !kv.is_empty()) {
             let (k, v) = match kv.iter().position(|&b| b == b'=') {
@@ -673,7 +631,9 @@ impl VfatOpts {
                 | b"uni_xlate" | b"allow_utime" | b"errors" | b"check" | b"nfs" => {}
                 b"tz" if v == b"UTC" => (o.tz_set, o.time_offset) = (true, 0),
                 b"time_offset" => {
-                    let n = parse_i32_base0(v)
+                    // Linux fsparam_s32 -> kstrtoint(v, 0)
+                    let n = hk_mod::kstrtox::kstrtoint(v, 0)
+                        .ok()
                         .filter(|n| (-24 * 60..=24 * 60).contains(n))
                         .ok_or(bad)?;
                     (o.tz_set, o.time_offset) = (true, n);
@@ -712,9 +672,6 @@ fn vfat_d_compare(_d: Dentry, stored: &[u8], name: &[u8]) -> bool {
 }
 
 fn vfat_d_revalidate(dir: Inode, d: Dentry, inode: Option<Inode>, flags: u32) -> i32 {
-    if flags & LOOKUP_RCU != 0 {
-        return ECHILD;
-    }
     if inode.is_some() {
         return 1;
     }

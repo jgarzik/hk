@@ -38,16 +38,18 @@ use core::sync::atomic::AtomicBool;
 
 use super::ack::Dack;
 use super::cong::Cong;
-use super::mem;
+use super::handshake::HandshakeState;
+use super::mem::{self, MemKind};
 use super::netns::TcpNet;
+use super::ofo::{Ooo, data_end};
 use super::recovery::{CaState, Rack};
 use super::req::{Limits, ReqState, Request};
-use super::sack::Dsack;
+use super::sack::{Dsack, NUM_SACKS, Sacks};
 pub use super::seq::Seq;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::mm::alloc::page_frag::PageFrag;
+use crate::net::core::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
 use crate::net::mib::*;
-use crate::net::skb::{NUM_SACKS, Sacks, SkBuff, SkbHead, SkbTree};
 use crate::sync::{SoleCell, Word};
 use crate::util::error::KernelError;
 
@@ -184,13 +186,6 @@ pub const OOW_RATELIMIT: u64 = 500;
 /// Linux TCP_PAWS_WRAP (INT_MAX / USEC_PER_SEC s): TS.Recent older
 /// than this (ms) is not trusted
 pub const PAWS_WRAP: u64 = (i32::MAX as u64 / 1_000_000) * 1000;
-
-/// Which queue a charge is for (Linux SK_MEM_SEND / SK_MEM_RECV)
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MemKind {
-    Send,
-    Recv,
-}
 
 /// Per-namespace knobs a connection uses (sysctls, read at creation)
 #[derive(Clone, Copy, Debug)]
@@ -697,316 +692,9 @@ pub(super) const TCP_URG_NOTYET: u16 = 0x0100;
 pub(super) const TCP_URG_VALID: u16 = 0x0200;
 pub(super) const TCP_URG_READ: u16 = 0x0400;
 
-/// Socket shutdown bits (same values as `net::sock`)
+/// Socket shutdown bits (same values as `net::core::sock`)
 pub const RCV_SHUTDOWN: u8 = 1;
 pub const SHUTDOWN_MASK: u8 = 3;
-
-/// Active Fast Open option format carried on the SYN (Linux `syn_fastopen`
-/// + `syn_fastopen_exp`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FastOpenOpt {
-    /// No Fast Open option on the SYN (e.g. `TCP_FASTOPEN_NO_COOKIE`).
-    #[default]
-    None,
-    /// Standard RFC 7413 option (kind 34).
-    Standard,
-    /// Experimental option (kind 254, magic 0xF989).
-    Experimental,
-}
-
-/// Active Fast Open SYN payload lifecycle (Linux `syn_data` + `syn_data_acked`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SynData {
-    /// SYN carried no payload.
-    #[default]
-    None,
-    /// SYN carried payload data, not yet acknowledged (or retransmitted).
-    Sent,
-    /// SYN-ACK acknowledged the SYN payload.
-    Acked,
-}
-
-/// Active (client-side) Fast Open state.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ActiveFastOpen {
-    /// Standard active open (no Fast Open).
-    #[default]
-    None,
-    /// `TCP_FASTOPEN_CONNECT` deferred the SYN to the first write
-    /// (Linux `DEFER_CONNECT`).
-    Deferred,
-    /// Fast Open SYN sent (with a Fast Open option and/or SYN data).
-    Sent { opt: FastOpenOpt, data: SynData },
-}
-
-/// Active-open handshake state (mutually exclusive with passive-open state).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct ActiveHandshake {
-    pub fastopen: ActiveFastOpen,
-    /// Blackhole recovery check is armed (Linux `syn_fastopen_ch`).
-    pub blackhole_check: bool,
-}
-
-/// Passive (server-side) listener child handshake state (Linux `passive`,
-/// `tp->fastopen_rsk`, and `reqsk_fastopen_remove`'s reset flag).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PassiveHandshake {
-    /// Regular 3-way handshake child (no Fast Open).
-    #[default]
-    Normal,
-    /// Fast Open child whose SYN-ACK is not yet acknowledged (in
-    /// `SYN_RECEIVED` or `FIN_WAIT_1`): already accepted, may send/receive.
-    FastOpenPending,
-    /// Fast Open child whose SYN-ACK was acknowledged normally.
-    FastOpenAcked,
-    /// Fast Open child ended by a valid RST while pending (counted for 60 s
-    /// on the listener's Fast Open queue).
-    FastOpenReset,
-}
-
-/// Mutually exclusive active vs. passive handshake role and Fast Open state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OpenRole {
-    /// Active open (including unopened/closed sockets and simultaneous open).
-    Active(ActiveHandshake),
-    /// Listener child (`open_req` / `fastopen_open`).
-    Passive(PassiveHandshake),
-}
-
-impl Default for OpenRole {
-    fn default() -> Self {
-        Self::Active(ActiveHandshake::default())
-    }
-}
-
-/// Structured handshake and Fast Open state for a [`TcpCb`].
-///
-/// Replaces the cluster of independent handshake/TFO booleans so impossible
-/// combinations (such as passive-TFO + active `defer_connect`, or
-/// `syn_data_acked` without `syn_data`) cannot be constructed.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HandshakeState {
-    /// When our SYN or SYN-ACK last went out, us (Linux: the SYN skb's
-    /// `skb_mstamp_ns`, the request's `snt_synack`).
-    pub(super) syn_mstamp: u64,
-    /// Our SYN or SYN-ACK was retransmitted (Karn's algorithm).
-    pub(super) syn_rtx: bool,
-    /// Our SYN or SYN-ACK is not yet acknowledged (Linux: the SYN skb heads
-    /// the retransmit queue).
-    pub(super) syn_unacked: bool,
-    /// Active vs. passive open role and Fast Open lifecycle.
-    pub(super) role: OpenRole,
-}
-
-impl HandshakeState {
-    /// True if this control block is a listener's passive child (not a
-    /// simultaneous open).
-    #[inline]
-    pub const fn is_passive(&self) -> bool {
-        matches!(self.role, OpenRole::Passive(_))
-    }
-
-    /// True if this is a passive Fast Open child whose SYN-ACK has not yet
-    /// been acknowledged (Linux `tp->fastopen_rsk`).
-    #[inline]
-    pub const fn is_passive_tfo(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Passive(PassiveHandshake::FastOpenPending)
-        )
-    }
-
-    /// True if a passive Fast Open child was ended by a valid RST while
-    /// pending (Linux `reqsk_fastopen_remove`'s reset path).
-    #[inline]
-    pub const fn is_tfo_reset(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Passive(PassiveHandshake::FastOpenReset)
-        )
-    }
-
-    /// True if `TCP_FASTOPEN_CONNECT` deferred the SYN to the first write
-    /// (Linux `DEFER_CONNECT`).
-    #[inline]
-    pub const fn is_deferred(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Active(ActiveHandshake {
-                fastopen: ActiveFastOpen::Deferred,
-                ..
-            })
-        )
-    }
-
-    /// True if an active SYN carried a Fast Open option (Linux `syn_fastopen`).
-    #[inline]
-    pub const fn syn_fastopen(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Active(ActiveHandshake {
-                fastopen: ActiveFastOpen::Sent {
-                    opt: FastOpenOpt::Standard | FastOpenOpt::Experimental,
-                    ..
-                },
-                ..
-            })
-        )
-    }
-
-    /// True if an active SYN carried the experimental Fast Open option
-    /// (Linux `syn_fastopen_exp`).
-    #[inline]
-    pub const fn syn_fastopen_exp(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Active(ActiveHandshake {
-                fastopen: ActiveFastOpen::Sent {
-                    opt: FastOpenOpt::Experimental,
-                    ..
-                },
-                ..
-            })
-        )
-    }
-
-    /// True if an active SYN carried payload data (Linux `syn_data`).
-    #[inline]
-    pub const fn syn_data(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Active(ActiveHandshake {
-                fastopen: ActiveFastOpen::Sent {
-                    data: SynData::Sent | SynData::Acked,
-                    ..
-                },
-                ..
-            })
-        )
-    }
-
-    /// True if an active Fast Open SYN carried an option or payload data.
-    #[inline]
-    pub const fn active_fastopen_sent(&self) -> bool {
-        self.syn_fastopen() || self.syn_data()
-    }
-
-    /// True if active Fast Open blackhole recovery check is armed
-    /// (Linux `syn_fastopen_ch`).
-    #[inline]
-    pub const fn blackhole_check(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Active(ActiveHandshake {
-                blackhole_check: true,
-                ..
-            })
-        )
-    }
-
-    /// Mark this connection as a normal passive child.
-    #[inline]
-    pub fn set_passive(&mut self) {
-        self.role = OpenRole::Passive(PassiveHandshake::Normal);
-    }
-
-    /// Mark this passive child as a Fast Open child awaiting its ACK.
-    #[inline]
-    pub fn enter_passive_fastopen(&mut self) {
-        self.role = OpenRole::Passive(PassiveHandshake::FastOpenPending);
-    }
-
-    /// Transition a pending passive Fast Open child to acknowledged.
-    #[inline]
-    pub fn ack_passive_fastopen(&mut self) {
-        if let OpenRole::Passive(p @ PassiveHandshake::FastOpenPending) = &mut self.role {
-            *p = PassiveHandshake::FastOpenAcked;
-        }
-    }
-
-    /// Transition a pending passive Fast Open child to reset-aborted.
-    #[inline]
-    pub fn reset_passive_fastopen(&mut self) {
-        if let OpenRole::Passive(p @ PassiveHandshake::FastOpenPending) = &mut self.role {
-            *p = PassiveHandshake::FastOpenReset;
-        }
-    }
-
-    /// Defer the active SYN until the first write (`TCP_FASTOPEN_CONNECT`).
-    #[inline]
-    pub fn set_deferred(&mut self) {
-        debug_assert!(matches!(self.role, OpenRole::Active(_)));
-        if let OpenRole::Active(a) = &mut self.role {
-            a.fastopen = ActiveFastOpen::Deferred;
-        }
-    }
-
-    /// Clear a deferred active SYN without disturbing already-sent Fast Open state.
-    #[inline]
-    pub fn clear_deferred(&mut self) {
-        if let OpenRole::Active(a) = &mut self.role
-            && a.fastopen == ActiveFastOpen::Deferred
-        {
-            a.fastopen = ActiveFastOpen::None;
-        }
-    }
-
-    /// Arm the active Fast Open blackhole-recovery check.
-    #[inline]
-    pub fn arm_blackhole_check(&mut self) {
-        debug_assert!(matches!(self.role, OpenRole::Active(_)));
-        if let OpenRole::Active(a) = &mut self.role {
-            a.blackhole_check = true;
-        }
-    }
-
-    /// Record that the active SYN carried a Fast Open option.
-    #[inline]
-    pub fn mark_active_fastopen_opt(&mut self, exp: bool) {
-        debug_assert!(matches!(self.role, OpenRole::Active(_)));
-        let opt = if exp {
-            FastOpenOpt::Experimental
-        } else {
-            FastOpenOpt::Standard
-        };
-        if let OpenRole::Active(a) = &mut self.role {
-            let data = match a.fastopen {
-                ActiveFastOpen::Sent { data, .. } => data,
-                ActiveFastOpen::None | ActiveFastOpen::Deferred => SynData::None,
-            };
-            a.fastopen = ActiveFastOpen::Sent { opt, data };
-        }
-    }
-
-    /// Record that the active SYN carried payload data.
-    #[inline]
-    pub fn mark_active_syn_data(&mut self) {
-        debug_assert!(matches!(self.role, OpenRole::Active(_)));
-        if let OpenRole::Active(a) = &mut self.role {
-            let opt = match a.fastopen {
-                ActiveFastOpen::Sent { opt, .. } => opt,
-                ActiveFastOpen::None | ActiveFastOpen::Deferred => FastOpenOpt::None,
-            };
-            a.fastopen = ActiveFastOpen::Sent {
-                opt,
-                data: SynData::Sent,
-            };
-        }
-    }
-
-    /// Record that the peer's SYN-ACK acknowledged our active SYN payload.
-    #[inline]
-    pub fn mark_active_syn_data_acked(&mut self) {
-        if let OpenRole::Active(ActiveHandshake {
-            fastopen: ActiveFastOpen::Sent { data, .. },
-            ..
-        }) = &mut self.role
-            && *data == SynData::Sent
-        {
-            *data = SynData::Acked;
-        }
-    }
-}
 
 /// What the retransmission timer is running for
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1125,295 +813,6 @@ impl Live {
         self.pingpong.set(false);
         self.ato.set(0);
     }
-}
-
-/// The out-of-order queue (Linux tp->out_of_order_queue): received
-/// skbs beyond RCV.NXT in an rbtree by sequence number, linked through
-/// their own `rb` node, so queueing allocates nothing (Linux
-/// tcp_data_queue_ofo). An skb wholly inside one held already is
-/// dropped; one starting where another starts and reaching past it
-/// replaces it, and the ones it covers after it go; partial overlaps
-/// stay and are trimmed as they reach RCV.NXT (tcp_ofo_queue).
-#[derive(Default)]
-pub struct Ooo {
-    tree: SkbTree,
-    /// The skbs' truesize (their part of Linux sk_rmem_alloc)
-    truesize: usize,
-    /// Skbs dropped as covered since the owner last looked (Linux
-    /// TCPOFOMerge)
-    pub(super) merged: u64,
-}
-
-/// A contiguous range of the out-of-order queue (Linux
-/// tcp_collapse_ofo_queue's head, start, end, range_truesize)
-#[derive(Clone, Copy, Debug)]
-pub(super) struct OooRange {
-    /// Its first skb's sequence number
-    pub head: Seq,
-    pub start: Seq,
-    pub end: Seq,
-    pub head_truesize: usize,
-    pub truesize: usize,
-}
-
-/// `skb`'s payload end (its `end_seq` less a FIN)
-fn data_end(skb: &SkBuff) -> Seq {
-    skb.tcp().seq + skb.len() as u32
-}
-
-impl Ooo {
-    #[cfg(test)]
-    pub fn bytes(&self) -> usize {
-        self.tree.iter().map(|s| s.len()).sum()
-    }
-
-    /// The skbs' truesize, charged to the receive buffer
-    pub fn truesize(&self) -> usize {
-        self.truesize
-    }
-
-    #[cfg(test)]
-    pub fn pieces(&self) -> usize {
-        self.tree.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.tree.is_empty()
-    }
-
-    /// Queue `skb` (payload at `skb.tcp.seq`, beyond RCV.NXT; Linux
-    /// tcp_data_queue_ofo). Duplicate bytes go into `d` (Linux
-    /// tcp_dsack_set / tcp_dsack_extend: wholly covered, a partial
-    /// overlap with the one before, the ones it covers); returns what
-    /// became of it and how many D-SACK blocks were started (each a
-    /// TCPDSACKOfoSent)
-    pub fn insert(&mut self, mut skb: Box<SkBuff>, mut d: Option<&mut Dsack>) -> (Ins, u64) {
-        let (seq, end) = (skb.tcp().seq, data_end(&skb));
-        let mut sets = 0;
-        let mut c = self.tree.cursor_floor_mut(|x| x.tcp().seq.before_eq(seq));
-        if let Some(prev) = c.current() {
-            let pend = data_end(prev);
-            if end.before_eq(pend) {
-                // Wholly inside one held: drop
-                self.merged += 1;
-                if let Some(d) = d.as_deref_mut() {
-                    d.on = false;
-                    sets += u64::from(d.extend(seq, end));
-                }
-                return (Ins::Covered, sets);
-            }
-            if prev.tcp().seq == seq {
-                // It covers `prev` (Linux rb_replace_node)
-                let pseq = prev.tcp().seq;
-                let ts = skb.truesize();
-                let old = c.replace_current(skb);
-                self.truesize = self.truesize + ts - old.truesize();
-                self.merged += 1;
-                if let Some(d) = d.as_deref_mut() {
-                    sets += u64::from(d.extend(pseq, pend));
-                }
-                sets += self.drop_covered(seq, end, d);
-                return (Ins::Queued, sets);
-            }
-            if seq.before(pend) {
-                // Partial overlap with the one before
-                if let Some(d) = d.as_deref_mut() {
-                    d.on = false;
-                    sets += u64::from(d.extend(seq, pend));
-                }
-            } else {
-                // Linux tcp_ooo_try_coalesce. What it covers beyond
-                // stays, as there: `take` drops it
-                let mut s = Some(skb);
-                let r = c.with_current_mut(|p| {
-                    let s = s.take().expect("insert: taken once");
-                    super::input::try_coalesce(p, s)
-                });
-                skb = match r {
-                    Some(Ok(delta)) => {
-                        self.truesize += delta;
-                        return (Ins::Merged, sets);
-                    }
-                    Some(Err(s)) => s,
-                    None => s.take().expect("insert: no current"),
-                };
-            }
-        }
-        self.truesize += skb.truesize();
-        self.tree
-            .insert_by(skb, |a, b| a.tcp().seq.before(b.tcp().seq));
-        sets += self.drop_covered(seq, end, d);
-        (Ins::Queued, sets)
-    }
-
-    /// Remove the skbs after the one at `seq` that [`seq`, `end`)
-    /// covers, their bytes D-SACKed, and D-SACK the overlap with the
-    /// first it does not cover (Linux tcp_data_queue_ofo merge_right)
-    fn drop_covered(&mut self, seq: Seq, end: Seq, mut d: Option<&mut Dsack>) -> u64 {
-        let mut sets = 0;
-        let mut c = self.tree.cursor_floor_mut(|x| x.tcp().seq.before_eq(seq));
-        c.move_next();
-        while let Some(n) = c.current() {
-            let (nseq, nend) = (n.tcp().seq, data_end(n));
-            if end.before_eq(nseq) {
-                break;
-            }
-            if nend.after(end) {
-                if let Some(d) = d.as_deref_mut() {
-                    sets += u64::from(d.extend(nseq, end));
-                }
-                break;
-            }
-            if let Some(gone) = c.remove_current() {
-                self.truesize -= gone.truesize();
-                self.merged += 1;
-            }
-            if let Some(d) = d.as_deref_mut() {
-                sets += u64::from(d.extend(nseq, nend));
-            }
-        }
-        sets
-    }
-
-    /// The end of the last skb's payload (Linux ooo_last_skb)
-    pub(super) fn last_end(&self) -> Option<Seq> {
-        self.tree.last().map(data_end)
-    }
-
-    /// The range of contiguous or overlapping skbs that starts with the
-    /// first skb after `from` (None: the first skb), read in place
-    /// (Linux tcp_collapse_ofo_queue's walk)
-    pub(super) fn range_after(&mut self, from: Option<Seq>) -> Option<OooRange> {
-        let mut c = match from {
-            None => self.tree.cursor_front_mut(),
-            Some(f) => {
-                let mut c = self.tree.cursor_floor_mut(|x| x.tcp().seq.before_eq(f));
-                if c.current().is_some() {
-                    c.move_next();
-                } else {
-                    c = self.tree.cursor_front_mut();
-                }
-                c
-            }
-        };
-        let head = c.current()?;
-        let mut r = OooRange {
-            head: head.tcp().seq,
-            start: head.tcp().seq,
-            end: data_end(head),
-            head_truesize: head.truesize(),
-            truesize: head.truesize(),
-        };
-        while let Some(n) = c.peek_next() {
-            let (seq, end) = (n.tcp().seq, data_end(n));
-            if seq.after(r.end) || end.before(r.start) {
-                break;
-            }
-            r.truesize += n.truesize();
-            if seq.before(r.start) {
-                r.start = seq;
-            }
-            if end.after(r.end) {
-                r.end = end;
-            }
-            c.move_next();
-        }
-        Some(r)
-    }
-
-    /// Unlink the skbs of range `r` (from its head up to its end), in
-    /// sequence order, leaving the rest of the tree as it is
-    pub(super) fn take_range(&mut self, r: &OooRange) -> SkbHead<Box<SkBuff>> {
-        let mut q = SkbHead::new();
-        let mut c = self
-            .tree
-            .cursor_floor_mut(|x| x.tcp().seq.before_eq(r.head));
-        while let Some(s) = c.current() {
-            if s.tcp().seq.after(r.end) {
-                break;
-            }
-            let Some(s) = c.remove_current() else {
-                break;
-            };
-            self.truesize -= s.truesize();
-            q.push_back(s);
-        }
-        q
-    }
-
-    /// Queue the skbs of `q` (a range `take_range` gave, collapsed)
-    pub(super) fn put_all(&mut self, mut q: SkbHead<Box<SkBuff>>) {
-        while let Some(s) = q.pop_front() {
-            self.truesize += s.truesize();
-            self.tree
-                .insert_by(s, |a, b| a.tcp().seq.before(b.tcp().seq));
-        }
-    }
-
-    /// Drop the last skb unless `seq` lies after it: its truesize if
-    /// one went (Linux tcp_prune_ofo_queue, from the highest sequence
-    /// down, stopping where the incoming skb would land last)
-    pub fn prune_after(&mut self, seq: Seq) -> Option<usize> {
-        let mut c = self.tree.cursor_back_mut();
-        match c.current() {
-            Some(l) if seq.before_eq(l.tcp().seq) => {}
-            _ => return None,
-        }
-        let gone = c.remove_current()?;
-        self.truesize -= gone.truesize();
-        Some(gone.truesize())
-    }
-
-    /// The first skb that reaches `nxt`, its payload trimmed to start
-    /// there; skbs `nxt` already passed are dropped on the way (Linux
-    /// tcp_ofo_queue). Bytes of each below `high` (RCV.NXT before the
-    /// walk) are D-SACKed into `d`; returns how many blocks that started
-    pub fn take(
-        &mut self,
-        nxt: Seq,
-        high: Seq,
-        mut d: Option<&mut Dsack>,
-    ) -> (Option<Box<SkBuff>>, u64) {
-        let mut sets = 0;
-        loop {
-            let Some(first) = self.tree.first() else {
-                return (None, sets);
-            };
-            if first.tcp().seq.after(nxt) {
-                return (None, sets);
-            }
-            let Some(mut skb) = self.tree.pop_first() else {
-                return (None, sets);
-            };
-            self.truesize -= skb.truesize();
-            let (seq, end) = (skb.tcp().seq, data_end(&skb));
-            if seq.before(high)
-                && let Some(d) = d.as_deref_mut()
-            {
-                let e = if end.before(high) { end } else { high };
-                sets += u64::from(d.extend(seq, e));
-            }
-            if end.after(nxt) {
-                let skip = nxt.distance(seq) as usize;
-                // Without memory it is dropped, as tcp_prune_ofo_queue
-                // drops what was SACKed: the peer keeps it until ACKed
-                if skb.eat(skip) {
-                    skb.tcp_mut().seq = nxt;
-                    return (Some(skb), sets);
-                }
-            }
-        }
-    }
-}
-
-/// What became of an skb offered to the out-of-order queue
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Ins {
-    Queued,
-    /// Its bytes were all held already
-    Covered,
-    /// Joined to the one it continues
-    Merged,
 }
 
 /// The control block
@@ -1678,7 +1077,7 @@ pub struct TcpCb {
     /// Counters (TCP_INFO)
     pub(super) stats: Stats,
     /// Quanta held in the global TCP memory; counts the socket too
-    held: mem::Held,
+    pub(super) held: mem::Held,
     /// The namespace's MIBs, counted in as Linux counts in
     /// sock_net(sk)->mib (None: not counted, unit tests)
     pub mib: Option<Arc<NetMib>>,
@@ -2246,7 +1645,7 @@ impl TcpCb {
         self.send_with_gfp(pf, max, Gfp::KERNEL, fill)
     }
 
-    pub fn send_with_gfp(
+    fn send_with_gfp(
         &mut self,
         pf: &mut PageFrag,
         max: usize,
@@ -2573,7 +1972,7 @@ impl TcpCb {
     /// (sk_eat_skb), and the window may open: a window update goes out
     /// when it grew enough (Linux tcp_cleanup_rbuf). Returns the bytes
     /// stored, Err if a fault stored none.
-    pub fn recv_with(
+    fn recv_with(
         &mut self,
         skip: usize,
         max: usize,
@@ -3001,213 +2400,6 @@ impl TcpCb {
         }
     }
 
-    /// Window currently offered (Linux tcp_receive_window)
-    pub fn rcv_wnd(&self) -> u32 {
-        if self.rcv_adv.before(self.rcv_nxt) {
-            0
-        } else {
-            self.rcv_adv.distance(self.rcv_nxt)
-        }
-    }
-
-    /// The window left of the furthest edge ever offered (Linux
-    /// tcp_max_receive_window)
-    pub(super) fn max_rcv_wnd(&self) -> u32 {
-        self.rcv_mwnd_seq.diff(self.rcv_nxt).max(0) as u32
-    }
-
-    /// Window we would offer now (Linux __tcp_select_window): the free
-    /// space up to `rcv_ssthresh`, within the clamp; below half the
-    /// clamped space, receiver SWS avoidance (zero below an MSS
-    /// estimate or 1/16 of the buffer's window); without scaling in
-    /// multiples of the MSS estimate, with scaling rounded up to the
-    /// scale unit
-    pub(super) fn window_now(&mut self) -> u32 {
-        let mut mss = i64::from(self.dack.rcv_mss);
-        let mut free = self.space();
-        let allowed = i64::from(self.full_space());
-        let full = i64::from(self.window_clamp).min(allowed);
-        if mss > full {
-            mss = full;
-            if mss <= 0 {
-                return 0;
-            }
-        }
-        let unit = 1i64 << self.rcv_wscale;
-        if free < full >> 1 {
-            self.live.quick.set(0);
-            if mem::under_pressure() {
-                self.adjust_rcv_ssthresh();
-            }
-            free &= !(unit - 1);
-            if free < allowed >> 4 || free < mss {
-                return 0;
-            }
-        }
-        free = free.min(i64::from(self.rcv_ssthresh));
-        if self.rcv_wscale != 0 {
-            return ((free + unit - 1) & !(unit - 1)) as u32;
-        }
-        // Linux's window is an int: free - mss, negative while free is
-        // below the MSS estimate, compares signed
-        let window = i64::from(self.rcv_wnd_adv() as i32);
-        if window <= free - mss || window > free {
-            (free - free % mss) as u32
-        } else if mss == full && free > window + (full >> 1) {
-            free as u32
-        } else {
-            window as u32
-        }
-    }
-
-    /// Window field for a segment (Linux tcp_select_window): the offered
-    /// right edge moves left only when memory ran out (a scaled window
-    /// rounds up to its unit); records Last.ACK.sent
-    pub(super) fn select_window(&mut self) -> u16 {
-        // Data dropped for memory (Linux ICSK_ACK_NOMEM): a zero window,
-        // recorded, so the reader's progress opens it again
-        // (cleanup_rbuf); what the peer sent within the window offered
-        // before stays acceptable (`rcv_mwnd_seq`)
-        if self.ack_nomem {
-            self.pred_flags = 0;
-            self.rcv_adv = self.rcv_nxt;
-            self.rcv_wup = self.rcv_nxt;
-            return 0;
-        }
-        let unit = 1u32 << self.rcv_wscale;
-        let old = self.rcv_wnd_adv();
-        let cur = self.rcv_wnd();
-        let mut w = self.window_now();
-        if w < cur {
-            // Never shrink: a zero window wanted is not offered yet
-            self.net_stat_if(w == 0, LINUX_MIB_TCPWANTZEROWINDOWADV);
-            w = cur.div_ceil(unit) * unit;
-        }
-        let w = w.min(MAX_WINDOW << self.rcv_wscale);
-        self.rcv_adv = self.rcv_nxt + w;
-        self.rcv_wup = self.rcv_nxt;
-        if self.rcv_adv.after(self.rcv_mwnd_seq) {
-            self.rcv_mwnd_seq = self.rcv_adv;
-        }
-        let field = (w >> self.rcv_wscale) as u16;
-        if field == 0 {
-            // Linux: a zero window turns header prediction off
-            self.pred_flags = 0;
-            self.net_stat_if(old != 0, LINUX_MIB_TCPTOZEROWINDOWADV);
-        } else if old == 0 {
-            self.net_stat(LINUX_MIB_TCPFROMZEROWINDOWADV);
-        }
-        field
-    }
-
-    /// Window field of a SYN or SYN-ACK: the initial window, never
-    /// scaled (RFC 7323 2.2; Linux min(rcv_wnd, 65535))
-    pub(super) fn syn_window(&mut self) -> u16 {
-        self.rcv_wnd_adv().min(MAX_WINDOW) as u16
-    }
-
-    /// The peer's window field of `s` in bytes
-    pub(super) fn seg_wnd(&self, s: &SegIn) -> u32 {
-        if s.has(flags::SYN) {
-            u32::from(s.wnd)
-        } else {
-            u32::from(s.wnd) << self.snd_wscale
-        }
-    }
-
-    /// Truesize in the queues (Linux sk_wmem_queued + sk_rmem_alloc)
-    fn mem_used(&self) -> usize {
-        self.wmem_queued + self.rmem_alloc()
-    }
-
-    /// `size` more bytes fit in the memory already held (Linux: an
-    /// skb's truesize within sk_forward_alloc, header prediction's test)
-    pub(super) fn rmem_fits(&self, size: usize) -> bool {
-        mem::quanta(self.mem_used() + size) <= self.held.get()
-    }
-
-    /// Cover `size` more bytes before queueing them (Linux
-    /// sk_wmem_schedule / sk_rmem_schedule): what the held quanta lack
-    /// is added to the global count first, then checked, and taken back
-    /// on failure (__sk_mem_raise_allocated), so racing connections
-    /// never all pass one check
-    pub(super) fn mem_schedule(&mut self, size: usize, kind: MemKind) -> bool {
-        let need = mem::quanta(self.mem_used() + size);
-        if need <= self.held.get() {
-            return true;
-        }
-        let amt = need - self.held.get();
-        mem::add(amt);
-        if self.mem_raise(mem::allocated(), size, kind) {
-            self.held.set(need);
-            return true;
-        }
-        mem::sub(amt);
-        false
-    }
-
-    /// May the total, `allocated` with this charge in it, stand (Linux
-    /// __sk_mem_raise_allocated)? Under tcp_mem[0] always, leaving
-    /// pressure; past [1] pressure starts; past [2] never, except a
-    /// sender filling its own buffer (suppress_allocation for
-    /// SOCK_STREAM: it cannot wait for memory it is not using). Between,
-    /// when not under pressure, or for a connection under its
-    /// tcp_rmem[0] / tcp_wmem[0] floor or using less than an even share
-    /// of [2]. A sender refused has its buffer moderated
-    /// (sk_stream_moderate_sndbuf).
-    fn mem_raise(&mut self, allocated: usize, size: usize, kind: MemKind) -> bool {
-        if allocated <= mem::limit(0) {
-            if let Some(ms) = mem::leave_pressure() {
-                self.net_add(LINUX_MIB_TCPMEMORYPRESSURESCHRONO, ms);
-            }
-            return true;
-        }
-        if allocated > mem::limit(1) && mem::enter_pressure() {
-            self.net_stat(LINUX_MIB_TCPMEMORYPRESSURES);
-        }
-        if allocated <= mem::limit(2) {
-            let floor = match kind {
-                MemKind::Recv => self.rmem_alloc() < self.cfg.rmem_min as usize,
-                MemKind::Send => self.wmem_queued < self.cfg.wmem_min as usize,
-            };
-            if floor {
-                return true;
-            }
-            if !mem::under_pressure() || mem::limit(2) > mem::sockets() * self.held.get() {
-                return true;
-            }
-        }
-        // suppress_allocation
-        if kind != MemKind::Send {
-            return false;
-        }
-        self.moderate_sndbuf();
-        self.wmem_queued + size >= self.sndbuf as usize
-    }
-
-    /// Charge `size` more bytes without a limit (Linux
-    /// sk_forced_mem_schedule)
-    pub(super) fn mem_force(&mut self, size: usize) {
-        let need = mem::quanta(self.mem_used() + size);
-        if need > self.held.get() {
-            mem::add(need - self.held.get());
-            self.held.set(need);
-        }
-    }
-
-    /// Settle the held quanta on the queues (Linux sk_mem_uncharge +
-    /// sk_mem_reclaim; up only for a charge already granted or forced,
-    /// sk_forced_mem_schedule)
-    pub(super) fn mem_settle(&mut self) {
-        let now = mem::quanta(self.mem_used());
-        if now >= self.held.get() {
-            mem::add(now - self.held.get());
-        } else {
-            mem::sub(self.held.get() - now);
-        }
-        self.held.set(now);
-    }
-
     /// Earliest deadline the caller must call `on_timer` at
     #[cfg(test)]
     pub fn next_timer(&self) -> Option<u64> {
@@ -3224,7 +2416,7 @@ impl TcpCb {
     }
 
     /// Cancel every timer
-    pub(super) fn stop_timers(&mut self) {
+    fn stop_timers(&mut self) {
         self.live.tmr.set(None);
         self.live.wait_at.set(None);
         // Linux inet_csk_clear_xmit_timers: no ACK is owed any more
@@ -3238,119 +2430,104 @@ impl TcpCb {
     }
 }
 
-#[cfg(test)]
-mod handshake_tests {
-    use super::*;
+/// TCP's per-skb control block (Linux `struct tcp_skb_cb`): the
+/// sequence space the skb covers, its flags, scoreboard tags, segment
+/// count and the rate sample's delivery state at its transmission. A
+/// segment's header (window, options, SACK blocks) is not kept here:
+/// it is in the skb's data until TCP processes it, or written there
+/// when it is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpSkbCb {
+    /// The connection's delivered count when it went out, and a
+    /// nonzero us stamp until a SACK counted its delivery (Linux
+    /// tx.delivered, tx.delivered_mstamp; its send time is the skb's
+    /// `tstamp`, Linux skb_mstamp_ns)
+    pub tx_delivered_mstamp: u64,
+    pub tx_delivered: u32,
+    pub seq: Seq,
+    /// `seq` + data length + SYN + FIN
+    pub end_seq: Seq,
+    /// The ACK field of a received segment (Linux ack_seq)
+    pub ack_seq: Seq,
+    /// A SYN taking over a TIME_WAIT tuple: the new connection's ISN,
+    /// else 0 (Linux tcp_tw_isn)
+    pub tw_isn: Seq,
+    /// Incoming device ifindex recorded on RX (for IPv6 link-local scope
+    /// propagation without holding `Arc<NetDevice>` across locks)
+    pub iif: u32,
+    /// A received segment's header length in words (Linux
+    /// tcp_hdr(skb)->doff, which header prediction compares)
+    pub doff: u8,
+    /// Segments a sent skb counts as, and their size when more than
+    /// one (Linux tcp_gso_segs, tcp_gso_size)
+    gso_segs: u16,
+    gso_size: u16,
+    /// TCP header flags (Linux tcp_flags)
+    pub flags: u8,
+    /// A sent skb's scoreboard tags (Linux sacked: TCPCB_SACKED_ACKED,
+    /// _SACKED_RETRANS, _LOST, _EVER_RETRANS)
+    pub sacked: u8,
+}
 
-    impl HandshakeState {
-        /// True if the peer's SYN-ACK acknowledged our SYN payload
-        /// (Linux `syn_data_acked`)
-        pub(crate) const fn syn_data_acked(&self) -> bool {
-            matches!(
-                self.role,
-                OpenRole::Active(ActiveHandshake {
-                    fastopen: ActiveFastOpen::Sent {
-                        data: SynData::Acked,
-                        ..
-                    },
-                    ..
-                })
-            )
+impl TcpSkbCb {
+    pub fn has(&self, f: u8) -> bool {
+        self.flags & f != 0
+    }
+
+    /// Linux tcp_skb_pcount
+    pub fn pcount(&self) -> u32 {
+        u32::from(self.gso_segs)
+    }
+
+    /// Linux tcp_skb_pcount_set
+    pub fn set_pcount(&mut self, n: u32) {
+        self.gso_segs = n.min(u32::from(u16::MAX)) as u16;
+    }
+
+    /// Linux tcp_skb_mss's tcp_gso_size
+    pub fn gso_size(&self) -> u32 {
+        u32::from(self.gso_size)
+    }
+
+    pub fn set_gso_size(&mut self, n: u32) {
+        self.gso_size = n.min(u32::from(u16::MAX)) as u16;
+    }
+}
+
+impl SkBuff {
+    /// TCP's control block (Linux TCP_SKB_CB): empty unless TCP set it
+    #[inline]
+    pub fn tcp(&self) -> TcpSkbCb {
+        match self.cb {
+            SkbCb::Tcp(t) => t,
+            _ => TcpSkbCb::default(),
         }
     }
 
-    #[test]
-    fn handshake_state_compact_size() {
-        assert!(
-            core::mem::size_of::<HandshakeState>() <= 16,
-            "HandshakeState grew to {} bytes",
-            core::mem::size_of::<HandshakeState>()
-        );
+    /// TCP's control block to change, made empty first if the cb holds
+    /// another protocol's
+    #[inline]
+    pub fn tcp_mut(&mut self) -> &mut TcpSkbCb {
+        if !matches!(self.cb, SkbCb::Tcp(_)) {
+            self.cb = SkbCb::Tcp(TcpSkbCb::default());
+        }
+        match &mut self.cb {
+            SkbCb::Tcp(t) => t,
+            _ => unreachable!("skb: cb just set"),
+        }
     }
 
-    #[test]
-    fn active_fastopen_transitions() {
-        let mut h = HandshakeState::default();
-        assert!(!h.is_passive());
-        assert!(!h.is_passive_tfo());
-        assert!(!h.is_tfo_reset());
-        assert!(!h.is_deferred());
-        assert!(!h.syn_fastopen());
-        assert!(!h.syn_data());
-        assert!(!h.syn_data_acked());
-        assert!(!h.blackhole_check());
-
-        // TCP_FASTOPEN_CONNECT defers the SYN while preserving blackhole check
-        h.arm_blackhole_check();
-        h.set_deferred();
-        assert!(h.is_deferred());
-        assert!(h.blackhole_check());
-        assert!(!h.active_fastopen_sent());
-
-        // Sending SYN+data clears Deferred and transitions to Sent
-        h.clear_deferred();
-        assert!(!h.is_deferred());
-        assert!(h.blackhole_check());
-        h.mark_active_fastopen_opt(true);
-        h.mark_active_syn_data();
-        assert!(h.syn_fastopen());
-        assert!(h.syn_fastopen_exp());
-        assert!(h.syn_data());
-        assert!(!h.syn_data_acked());
-        assert!(h.active_fastopen_sent());
-
-        // Calling clear_deferred after Sent must not clobber Sent state
-        h.clear_deferred();
-        assert!(h.syn_fastopen());
-        assert!(h.syn_data());
-
-        // SYN-ACK acknowledges SYN payload
-        h.mark_active_syn_data_acked();
-        assert!(h.syn_data_acked());
-        assert!(h.blackhole_check());
+    #[inline]
+    pub fn set_tcp(&mut self, t: TcpSkbCb) {
+        self.cb = SkbCb::Tcp(t);
     }
+}
 
+#[cfg(test)]
+mod tests {
+    /// TCP's per-skb state fits Linux's 48-byte skb->cb.
     #[test]
-    fn active_no_cookie_syn_data() {
-        let mut h = HandshakeState::default();
-        h.mark_active_syn_data();
-        assert!(!h.syn_fastopen());
-        assert!(!h.syn_fastopen_exp());
-        assert!(h.syn_data());
-        assert!(!h.syn_data_acked());
-        assert!(h.active_fastopen_sent());
-        h.mark_active_syn_data_acked();
-        assert!(h.syn_data_acked());
-    }
-
-    #[test]
-    fn passive_fastopen_transitions() {
-        let mut h = HandshakeState::default();
-        h.set_passive();
-        assert!(h.is_passive());
-        assert!(!h.is_passive_tfo());
-        assert!(!h.is_tfo_reset());
-        assert!(!h.is_deferred());
-
-        // Pending -> Acked
-        h.enter_passive_fastopen();
-        assert!(h.is_passive());
-        assert!(h.is_passive_tfo());
-        assert!(!h.is_tfo_reset());
-        h.ack_passive_fastopen();
-        assert!(h.is_passive());
-        assert!(!h.is_passive_tfo());
-        assert!(!h.is_tfo_reset());
-
-        // Pending -> Reset
-        let mut r = HandshakeState::default();
-        r.enter_passive_fastopen();
-        r.reset_passive_fastopen();
-        assert!(r.is_passive());
-        assert!(!r.is_passive_tfo());
-        assert!(r.is_tfo_reset());
-        // Ack after reset is a no-op
-        r.ack_passive_fastopen();
-        assert!(r.is_tfo_reset());
+    fn tcp_cb_fits_linux_cb() {
+        assert!(core::mem::size_of::<super::TcpSkbCb>() <= 48);
     }
 }

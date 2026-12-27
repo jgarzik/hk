@@ -12,3 +12,4 @@ pub mod ndisc;
 pub mod proc;
 pub mod route;
 pub mod rtnetlink;
+pub mod sysctl;

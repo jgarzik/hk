@@ -16,7 +16,7 @@ pub mod ctx;
 pub mod kiocb;
 pub mod poll;
 pub mod ring;
-pub mod rw;
+mod rw;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -63,25 +63,9 @@ fn to_i64(v: u64) -> i64 {
 
 /// /proc/sys/fs/aio-nr and aio-max-nr (Linux aio_sysctls)
 pub static AIO_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "fs/aio-nr",
-        mode: 0o444,
-        show: || alloc::vec![to_i64(*AIO_NR.lock())],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/aio-max-nr",
-        mode: 0o644,
-        show: || alloc::vec![to_i64(AIO_MAX_NR.load(Ordering::Relaxed))],
-        // proc_doulongvec_minmax: no negative value
-        store: |v| {
-            let n = u64::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
-            AIO_MAX_NR.store(n, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
+    crate::sysctl::Ctl::ints_ro("fs/aio-nr", || alloc::vec![to_i64(*AIO_NR.lock())]),
+    // proc_doulongvec_minmax: no negative value
+    crate::sysctl::Ctl::u64("fs/aio-max-nr", 0o644, &AIO_MAX_NR, 0, u64::MAX),
 ];
 
 // The address space's contexts (Linux mm->ioctx_table, mm->ioctx_lock)
@@ -329,9 +313,9 @@ impl Drop for Slot<'_> {
 
 /// The operation of `iocb` at user address `obj` (Linux __io_submit_one)
 fn submit_op(ctx: &Arc<Kioctx>, iocb: &Iocb, obj: u64) -> KernelResult<()> {
-    let file = crate::fs::io::fget(crate::task::Fd::from_raw(iocb.aio_fildes as i32))?;
+    let file = crate::task::fdtable::fget(crate::task::Fd::from_raw(iocb.aio_fildes as i32))?;
     let eventfd = if iocb.aio_flags & IOCB_FLAG_RESFD != 0 {
-        let f = crate::fs::io::fget(crate::task::Fd::from_raw(iocb.aio_resfd as i32))?;
+        let f = crate::task::fdtable::fget(crate::task::Fd::from_raw(iocb.aio_resfd as i32))?;
         Some(crate::io::eventfd::get_eventfd(&f).ok_or(KernelError::InvalidArgument)?)
     } else {
         None
@@ -477,7 +461,7 @@ fn do_getevents(
 pub fn sys_io_getevents(ctx_id: u64, min: i64, nr: i64, events: u64, ts: u64) -> KernelResult<i64> {
     let dl = deadline(ts)?;
     let n = do_getevents(ctx_id, min, nr, events, dl)?;
-    if n == 0 && crate::sync::waitqueue::signal_pending() {
+    if n == 0 && crate::signal::signal_pending() {
         return Err(KernelError::Interrupted);
     }
     Ok(n as i64)
@@ -503,7 +487,7 @@ pub fn sys_io_pgetevents(
     };
     crate::signal::set_user_sigmask(sig.sigmask, sig.sigsetsize)?;
     let r = do_getevents(ctx_id, min, nr, events, dl);
-    let interrupted = crate::sync::waitqueue::signal_pending();
+    let interrupted = crate::signal::signal_pending();
     crate::signal::restore_saved_sigmask_unless(interrupted);
     match r {
         Ok(0) | Err(KernelError::RestartSys) if interrupted => Err(KernelError::RestartNoHand),

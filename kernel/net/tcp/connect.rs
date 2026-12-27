@@ -45,7 +45,7 @@ impl TcpSock {
     /// choose the matching `TcpAfOps` (`IPV4_SPECIFIC` for `AF_INET`;
     /// `IPV6_MAPPED` for `::ffff:a.b.c.d` on dual-stack `AF_INET6`;
     /// `IPV6_SPECIFIC` for native IPv6).
-    pub(super) fn parse_connect_addr(
+    fn parse_connect_addr(
         &self,
         a: &[u8],
     ) -> Result<(IpAddr, u16, u32, &'static dyn TcpAfOps), KernelError> {
@@ -84,7 +84,7 @@ impl TcpSock {
     /// tcp_v4_connect / tcp_v6_connect: route, local address and port,
     /// ISN, SYN_SENT; the SYN follows from `connect_syn` or a Fast Open
     /// sendmsg)
-    pub(super) fn start_connect(
+    fn start_connect(
         &self,
         g: &mut Inner,
         daddr: IpAddr,
@@ -172,7 +172,7 @@ impl TcpSock {
     /// with a usable cookie defers the SYN to the first write
     /// (tcp_fastopen_defer_connect: true), without one the SYN asks for a
     /// cookie; else the plain SYN (tcp_connect)
-    pub(super) fn connect_syn(&self, g: &mut Inner, out: &mut Out) -> bool {
+    fn connect_syn(&self, g: &mut Inner, out: &mut Out) -> bool {
         let mut fo = None;
         if g.cb.opts.tfo_connect && !g.fastopen_req {
             let f = self.fastopen_cookie_check(g);
@@ -193,7 +193,7 @@ impl TcpSock {
     /// and MSS (tcp_fastopen_cache_get); none while active Fast Open is
     /// paused; usable without one in no-cookie mode (TFO_CLIENT_NO_COOKIE,
     /// TCP_FASTOPEN_NO_COOKIE), else only with one
-    pub(super) fn fastopen_cookie_check(&self, g: &mut Inner) -> cb::FoReq {
+    fn fastopen_cookie_check(&self, g: &mut Inner) -> cb::FoReq {
         let net = &self.sk.net;
         let now = monotonic_ms();
         let a = self.addr();
@@ -521,7 +521,7 @@ impl TcpSock {
 
     /// The peer gone, and the local address if bind() did not fix it
     /// (Linux tcp_disconnect: inet_dport, inet_bhash2_reset_saddr)
-    pub(super) fn reset_addrs(&self) {
+    fn reset_addrs(&self) {
         let unspec = match self.sk_family {
             Family::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             Family::Inet | Family::Unspec => IpAddr::V4(Ipv4Addr::default()),

@@ -66,29 +66,14 @@ fn boot_id_str() -> alloc::string::String {
 
 /// `/proc/sys/kernel/random/*` sysctls
 pub static RANDOM_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/random/poolsize",
-        mode: 0o444,
-        show: || alloc::vec![POOL_BITS],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/random/boot_id",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: boot_id_str,
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
+    crate::sysctl::Ctl::ints_ro("kernel/random/poolsize", || alloc::vec![POOL_BITS]),
+    crate::sysctl::Ctl::text_ro("kernel/random/boot_id", boot_id_str),
 ];
 
 /// Flags for getrandom syscall
-pub const GRND_NONBLOCK: u32 = 0x0001;
-pub const GRND_RANDOM: u32 = 0x0002;
-pub const GRND_INSECURE: u32 = 0x0004;
+const GRND_NONBLOCK: u32 = 0x0001;
+const GRND_RANDOM: u32 = 0x0002;
+const GRND_INSECURE: u32 = 0x0004;
 
 /// Valid flags mask
 const GRND_VALID_FLAGS: u32 = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE;
@@ -101,7 +86,7 @@ const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
 /// One ChaCha20 block (RFC 7539 2.3) for `key`, block `counter` and
 /// `nonce`
-pub fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u32; 16] {
+fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u32; 16] {
     let mut init = [0u32; 16];
     init[..4].copy_from_slice(&SIGMA);
     init[4..12].copy_from_slice(key);
@@ -250,7 +235,7 @@ pub fn stream(len: usize, mut out: impl FnMut(usize, &[u8]) -> bool) -> usize {
     let mut ctr = 1u32;
     while done < len {
         if done > 0 && done % crate::mm::PAGE_SIZE as usize == 0 {
-            if crate::sync::waitqueue::signal_pending() {
+            if crate::signal::signal_pending() {
                 break;
             }
             crate::task::sched::cond_resched();

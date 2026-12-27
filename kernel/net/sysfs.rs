@@ -24,9 +24,9 @@ use alloc::vec::Vec;
 
 use spin::Once;
 
+use super::core::device::NetDevice;
 use super::core::link_watch;
-use super::device::NetDevice;
-use super::rtnl::{self, RtnlGuard};
+use super::core::rtnl::{self, RtnlGuard};
 use crate::base::{Class, ClassOps, ClassReg, Device, DeviceInfo, device_create};
 use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::util::error::KernelError;
@@ -187,49 +187,49 @@ fn add_attrs(dir: &Arc<KNode>, n: &Arc<NetDevice>) -> Result<(), KernelError> {
         (b"rx_packets", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::RX_PACKETS)
+                n.stats.get(crate::net::core::device::stat::RX_PACKETS)
             ))
         }),
         (b"tx_packets", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::TX_PACKETS)
+                n.stats.get(crate::net::core::device::stat::TX_PACKETS)
             ))
         }),
         (b"rx_bytes", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::RX_BYTES)
+                n.stats.get(crate::net::core::device::stat::RX_BYTES)
             ))
         }),
         (b"tx_bytes", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::TX_BYTES)
+                n.stats.get(crate::net::core::device::stat::TX_BYTES)
             ))
         }),
         (b"rx_errors", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::RX_ERRORS)
+                n.stats.get(crate::net::core::device::stat::RX_ERRORS)
             ))
         }),
         (b"tx_errors", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::TX_ERRORS)
+                n.stats.get(crate::net::core::device::stat::TX_ERRORS)
             ))
         }),
         (b"rx_dropped", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::RX_DROPPED)
+                n.stats.get(crate::net::core::device::stat::RX_DROPPED)
             ))
         }),
         (b"tx_dropped", |n| {
             Ok(format!(
                 "{}\n",
-                n.stats.get(crate::net::device::stat::TX_DROPPED)
+                n.stats.get(crate::net::core::device::stat::TX_DROPPED)
             ))
         }),
     ];
@@ -257,7 +257,7 @@ pub fn netdev_register_kobject(n: &Arc<NetDevice>) {
             parent,
             class: Some(net_class().clone()),
             data: Some(data),
-            attrs: Some(net_attrs),
+            attrs: Some(&net_attrs),
             ns: net.id,
             ..DeviceInfo::named(&n.name())
         })
@@ -306,7 +306,7 @@ pub fn net_sysfs_init() {
         Class::register("net", box_nofail(NetClassOps), false, None).expect("net class")
     });
     NET_SYSFS.call_once(|| ());
-    for net in crate::net::netns::all_net_ns() {
+    for net in crate::net::core::netns::all_net_ns() {
         for n in net.devices() {
             netdev_register_kobject(&n);
         }

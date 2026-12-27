@@ -15,7 +15,7 @@ use hk_syscall::{
     sys_close, sys_exit, sys_fork, sys_open, sys_unlink, sys_wait4, sys_write,
 };
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const RW: u32 = PROT_READ | PROT_WRITE;
 const SIGSEGV: i64 = 11;
 

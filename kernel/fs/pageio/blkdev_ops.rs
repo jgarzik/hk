@@ -29,21 +29,21 @@ use crate::block::bdev::{
 };
 use crate::block::bio::SECTOR_SHIFT;
 use crate::block::claim::Holder;
-use crate::block::gendisk::HdGeometry;
-use crate::block::genhd;
+use crate::block::genhd::HdGeometry;
+use crate::block::part;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Timespec};
 use crate::mm::PAGE_SIZE;
 use crate::mm::cache::filemap::{self, Aops};
 use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 
-use super::buffer::{self, BufferHead};
+use super::buffer::{self, MapBh};
 use crate::block::dio;
 use crate::fs::file::{File, FileOps, RwFlags, generic_write_sync, seek};
 use crate::fs::iov_iter::{IovDest, IovSource};
 
 /// Block device ioctls (Linux include/uapi/linux/fs.h, hdreg.h)
-pub mod ioc {
+mod ioc {
     pub const HDIO_GETGEO: u32 = 0x0301;
     pub const BLKROSET: u32 = 0x125d;
     pub const BLKROGET: u32 = 0x125e;
@@ -72,8 +72,8 @@ pub static BLOCK_FILE_OPS: BlockFileOps = BlockFileOps;
 
 /// An open block device file's state (Linux the file's bdev and its
 /// private_data holder)
-pub struct BdevFile {
-    pub bdev: Arc<BlockDevice>,
+struct BdevFile {
+    bdev: Arc<BlockDevice>,
     /// Opened O_EXCL: claimed, its holder this state's address
     excl: bool,
 }
@@ -261,7 +261,7 @@ fn invalidate_pages(
         filemap::write_and_wait_range(&b.bd_inode, pos, end)?;
     }
     let p = PAGE_SIZE;
-    filemap::invalidate_pages2(&b.bd_inode, pos / p, end / p)
+    crate::mm::cache::truncate::invalidate_pages2(&b.bd_inode, pos / p, end / p)
 }
 
 /// Drop what a read cached over the range during a direct write (Linux
@@ -270,7 +270,8 @@ fn invalidate_pages(
 fn invalidate_post(b: &BlockDevice, pos: u64, count: usize) {
     let p = PAGE_SIZE;
     if b.bd_inode.i_mapping().nrpages() != 0
-        && filemap::invalidate_pages2(&b.bd_inode, pos / p, last(pos, count) / p).is_err()
+        && crate::mm::cache::truncate::invalidate_pages2(&b.bd_inode, pos / p, last(pos, count) / p)
+            .is_err()
     {
         filemap::dio_warn_stale_pagecache(&b.bd_inode);
     }
@@ -327,7 +328,7 @@ fn write_fallback(
         return short(e);
     }
     let p = PAGE_SIZE;
-    filemap::invalidate_clean(&b.bd_inode, at / p, end / p);
+    crate::mm::cache::truncate::invalidate_clean(&b.bd_inode, at / p, end / p);
     Ok(direct + n)
 }
 
@@ -400,7 +401,7 @@ pub struct BdevOwner(pub alloc::sync::Weak<BlockDevice>);
 fn blkdev_get_block(
     inode: &Inode,
     iblock: u64,
-    bh: &BufferHead,
+    bh: &MapBh,
     _create: bool,
 ) -> Result<(), KernelError> {
     let b = inode_bdev(inode)?;
@@ -422,7 +423,7 @@ impl Aops for BdevAops {
     fn read_folio(
         &self,
         inode: &Inode,
-        page: crate::mm::alloc::page::FolioLock<'_>,
+        page: crate::mm::alloc::folio::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -435,7 +436,7 @@ impl Aops for BdevAops {
     fn writepage(
         &self,
         inode: &Inode,
-        page: &crate::mm::alloc::page::FolioLock<'_>,
+        page: &crate::mm::alloc::folio::FolioLock<'_>,
         _index: u64,
     ) -> Result<(), KernelError> {
         let _b = inode_bdev(inode)?;
@@ -449,7 +450,7 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::folio::LockedFolio, KernelError> {
         buffer::block_write_begin(inode, pos, len, blkdev_get_block)
     }
 
@@ -462,7 +463,7 @@ impl Aops for BdevAops {
         pos: u64,
         len: usize,
         copied: usize,
-        page: crate::mm::alloc::page::LockedFolio,
+        page: crate::mm::alloc::folio::LockedFolio,
     ) -> usize {
         buffer::block_write_end(page.as_lock(), pos, len, copied)
     }
@@ -475,7 +476,7 @@ impl Aops for BdevAops {
         inode: &Inode,
         pos: u64,
         len: usize,
-    ) -> Result<crate::mm::alloc::page::LockedFolio, KernelError> {
+    ) -> Result<crate::mm::alloc::folio::LockedFolio, KernelError> {
         let page = filemap::grab_nowait(inode, pos, len)?;
         buffer::block_write_begin_int(inode, page.as_lock(), pos, len, blkdev_get_block)?;
         Ok(page)
@@ -485,7 +486,7 @@ impl Aops for BdevAops {
     fn invalidate_folio(
         &self,
         m: &filemap::AddressSpace,
-        page: &crate::mm::alloc::page::FolioLock<'_>,
+        page: &crate::mm::alloc::folio::FolioLock<'_>,
         offset: usize,
         len: usize,
     ) {
@@ -520,15 +521,6 @@ pub fn bdev_inode(dev: DevId, size: u64) -> Result<InodeRef, KernelError> {
 struct BdevInodeOps;
 
 impl crate::fs::inode::InodeOps for BdevInodeOps {
-    fn lookup(
-        &self,
-        _dir: &Inode,
-        _name: &[u8],
-        _flags: crate::fs::dentry::LookupBits,
-    ) -> Result<crate::fs::inode::Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
     fn maps_cache(&self) -> bool {
         true
     }
@@ -639,7 +631,7 @@ fn blkdev_ioctl(file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         ioc::BLKBSZSET => bszset(f, arg),
         ioc::BLKRRPART => {
             need_admin()?;
-            genhd::rescan(b, f.excl).map(|()| 0)
+            part::rescan(b, f.excl).map(|()| 0)
         }
         // Write the cache back and drop its clean pages (Linux
         // blkdev_flushbuf: sync_blockdev, invalidate_bdev)
@@ -667,10 +659,6 @@ fn nowait_ok(file: &File, flags: RwFlags) -> Result<(), KernelError> {
 }
 
 impl FileOps for BlockFileOps {
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-
     /// No poll (Linux def_blk_fops); O_DIRECT, async DIO, and iopoll always supported.
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         use crate::fs::FMode;

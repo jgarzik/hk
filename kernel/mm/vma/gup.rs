@@ -34,7 +34,7 @@ use crate::util::seg::trim_tail;
 use crate::util::smallvec::SmallVec;
 
 /// References one pin takes (Linux GUP_PIN_COUNTING_BIAS)
-pub const GUP_PIN_COUNTING_BIAS: u32 = 1024;
+const GUP_PIN_COUNTING_BIAS: u32 = 1024;
 
 /// Pin for writing: a read from a device lands in the pages (Linux
 /// FOLL_WRITE)
@@ -102,7 +102,7 @@ impl<'a> PinnedWriteSegs<'a> {
         );
         // SAFETY: type invariant guarantees `s.phys` is a live writable pinned
         // frame, and `[s.off + at, s.off + at + len)` is within the frame.
-        unsafe { crate::mm::alloc::page::zero_frame_racy(s.phys, s.off as usize + at, len) };
+        unsafe { crate::mm::alloc::folio::zero_frame_racy(s.phys, s.off as usize + at, len) };
     }
 }
 
@@ -391,7 +391,7 @@ fn follow_pin(
     }
     let phys = paging::pte_addr(pte);
     let pa = crate::mm::PhysAddr::new(phys);
-    let pg = crate::mm::alloc::page::phys_to_page(pa)
+    let pg = crate::mm::alloc::sparse::phys_to_page(pa)
         .filter(|_| super::remote::ordinary(phys))
         .ok_or(KernelError::BadAddress)?;
     let private = !vma.is_shared();

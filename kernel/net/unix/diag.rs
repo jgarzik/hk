@@ -109,7 +109,7 @@ impl UnixSock {
                 nb.put(UNIX_DIAG_RQLEN, &pair(rq, wq))?;
             }
             if want(SHOW_MEMINFO) {
-                let wmem = self.wmem.load(Ordering::Relaxed);
+                let wmem = self.sk.wmem();
                 let m = SkMemInfo::of(&self.sk, 0, wmem);
                 nb.put(UNIX_DIAG_MEMINFO, m.as_bytes())?;
             }
@@ -135,7 +135,7 @@ impl UnixSock {
             let max = self.backlog.load(Ordering::Relaxed);
             return (self.rq.len() as u32, max);
         }
-        let wmem = self.wmem.load(Ordering::Relaxed);
+        let wmem = self.sk.wmem();
         (self.inq_len().unwrap_or(0) as u32, wmem as u32)
     }
 

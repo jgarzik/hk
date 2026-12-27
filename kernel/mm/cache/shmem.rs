@@ -8,14 +8,15 @@ use super::filemap::{
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
 use crate::mm::PAGE_SIZE;
-use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags};
+use crate::mm::alloc::folio::{Folio, LockedFolio};
+use crate::mm::alloc::page::PageFlags;
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
 
 /// Encode a `SwapEntry` as an `i_pages` XArray value (bit 0 = 1; physical
 /// page addresses are 4 KiB-aligned so bit 0 is always 0).
 #[inline]
-pub(super) fn xa_mk_swap(e: SwapEntry) -> u64 {
+pub(in crate::mm) fn xa_mk_swap(e: SwapEntry) -> u64 {
     debug_assert!(e.is_valid());
     (e.raw() << 1) | 1
 }
@@ -202,13 +203,13 @@ fn undo_falloc(m: &AddressSpace, first: u64, last: u64) {
 
 /// Allocate a swap slot, write the unmapped locked shmem page `phys` to swap,
 /// and acquire the XArray swap-slot reference (`SWAP_HAS_CACHE | 1`) in
-/// preparation for `filemap::remove_mapping(..., Some(e))` (Linux
+/// preparation for `vmscan::remove_mapping(..., Some(e))` (Linux
 /// `shmem_writeout`).
 ///
 /// Called by `vmscan::shrink_folio_list` after locking, reference checking,
 /// and unmapping via `i_mmap`. Returns `None` if another holder holds a
 /// refcount (`> 2`), swap space is full, or swap I/O fails.
-pub fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
+pub(in crate::mm) fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
     let pg = page(phys);
     // Fast-fail before allocating swap / doing I/O if another reader holds a ref
     if pg.refcount() > 2 {
@@ -236,7 +237,7 @@ pub fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
 
 /// `swapoff`: swap back in every shmem page residing on swap device `ty`
 /// (Linux `shmem_unuse`).
-pub fn unuse_shmem(ty: u8) -> Result<(), KernelError> {
+pub(in crate::mm) fn unuse_shmem(ty: u8) -> Result<(), KernelError> {
     let mut err: Result<(), KernelError> = Ok(());
     crate::fs::superblock::iterate_supers(|sb| {
         if err.is_err() {

@@ -30,13 +30,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::csum::Summed;
 use crate::net::core::dev::Tap;
 use crate::net::core::filter::{Ctx, Filter};
-use crate::net::csum::Summed;
+use crate::net::core::gso::Gso;
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::{ETH_HLEN, PktType};
-use crate::net::gso::Gso;
 use crate::net::inet::frag::{self, Defrag};
-use crate::net::skb::SkBuff;
 use crate::net::socket::{OptIn, OptOut};
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
@@ -46,19 +46,19 @@ use crate::util::kmem::KVec;
 use super::ring::Room;
 use super::{ETH_P_ALL, PacketSock, pf};
 
-pub const PACKET_FANOUT_HASH: u8 = 0;
-pub const PACKET_FANOUT_LB: u8 = 1;
-pub const PACKET_FANOUT_CPU: u8 = 2;
-pub const PACKET_FANOUT_ROLLOVER: u8 = 3;
-pub const PACKET_FANOUT_RND: u8 = 4;
-pub const PACKET_FANOUT_QM: u8 = 5;
-pub const PACKET_FANOUT_CBPF: u8 = 6;
-pub const PACKET_FANOUT_EBPF: u8 = 7;
+const PACKET_FANOUT_HASH: u8 = 0;
+const PACKET_FANOUT_LB: u8 = 1;
+const PACKET_FANOUT_CPU: u8 = 2;
+const PACKET_FANOUT_ROLLOVER: u8 = 3;
+const PACKET_FANOUT_RND: u8 = 4;
+const PACKET_FANOUT_QM: u8 = 5;
+const PACKET_FANOUT_CBPF: u8 = 6;
+const PACKET_FANOUT_EBPF: u8 = 7;
 const FLAG_ROLLOVER: u16 = 0x1000;
 const FLAG_UNIQUEID: u16 = 0x2000;
 const FLAG_IGNORE_OUTGOING: u16 = 0x4000;
 const FLAG_DEFRAG: u16 = 0x8000;
-const ETH_P_IP: u16 = 0x0800;
+use crate::net::uapi::ETH_P_IP;
 /// Linux PACKET_FANOUT_MAX
 const PACKET_FANOUT_MAX: u32 = 1 << 16;
 /// Members when the caller gives no max_num_members (legacy)
@@ -219,7 +219,7 @@ fn pick(f: &Fanout, t: &Tap<'_>, proto: u16) -> Option<Arc<PacketSock>> {
     if num == 0 {
         return None;
     }
-    let truesize = t.frame.len() + crate::net::skb::NET_SKB_PAD;
+    let truesize = t.frame.len() + crate::net::core::skb::NET_SKB_PAD;
     let hash = super::rcv::flow_hash(t.frame, false);
     let mut idx = match f.ty {
         PACKET_FANOUT_LB => {
@@ -556,11 +556,10 @@ pub fn set_data(s: &PacketSock, v: OptIn) -> Result<(), KernelError> {
         .ok_or(KernelError::InvalidArgument)?;
     match f.ty {
         PACKET_FANOUT_CBPF => {
-            let locked = s.sk.filter_locked();
-            if locked {
+            if s.sk.filter_locked() {
                 return Err(KernelError::NotPermitted);
             }
-            let prog = crate::net::core::filter::read_fprog(v, locked)?;
+            let prog = crate::net::core::filter::read_fprog(v)?;
             let filter = try_arc(prog)?;
             let old = f.bpf.write().replace(filter);
             drop(old);

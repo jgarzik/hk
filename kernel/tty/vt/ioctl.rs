@@ -4,6 +4,7 @@
 //! lockswitch, event waiting, `TIOCLINUX` subcodes, and full `KD*` keyboard,
 //! keymap, function string, diacritic, LED, and repeat-rate ioctls.
 
+use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use crate::fs::File;
@@ -28,85 +29,88 @@ use super::switch::{
     vt_resize_all, vt_waitactive,
 };
 use super::vc::{VT_AUTO, VT_PROCESS, VtMode};
-use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vc_allocate_locked, vt_in_use};
+use super::{
+    CONSOLE_SEM, ConsoleSemGuard, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, Vc, vc_allocate_locked,
+    vt_in_use,
+};
 
 // Linux uapi ioctl numbers (include/uapi/linux/kd.h, vt.h, ioctls.h, tiocl.h)
 
 /// Start sound generation (`0` = off, else `PIT_TICK_RATE / arg` Hz).
-pub const KIOCSOUND: u32 = 0x4B2F;
+const KIOCSOUND: u32 = 0x4B2F;
 /// Generate timed tone (`(ms << 16) | divisor`, `PIT_TICK_RATE / divisor` Hz).
-pub const KDMKTONE: u32 = 0x4B30;
+const KDMKTONE: u32 = 0x4B30;
 /// Get current LED lights (`LED_SCR` | `LED_NUM` | `LED_CAP`).
-pub const KDGETLED: u32 = 0x4B31;
+const KDGETLED: u32 = 0x4B31;
 /// Set current LED lights (`<= 7` enters `LED_SHOW_IOCTL`; `> 7` reverts to flags).
-pub const KDSETLED: u32 = 0x4B32;
+const KDSETLED: u32 = 0x4B32;
 /// Get keyboard type (returns `KB_101`).
-pub const KDGKBTYPE: u32 = 0x4B33;
+const KDGKBTYPE: u32 = 0x4B33;
 /// Set display mode (`KD_TEXT` / `KD_GRAPHICS`).
-pub const KDSETMODE: u32 = 0x4B3A;
+const KDSETMODE: u32 = 0x4B3A;
 /// Get display mode (`KD_TEXT` / `KD_GRAPHICS`).
-pub const KDGETMODE: u32 = 0x4B3B;
+const KDGETMODE: u32 = 0x4B3B;
 /// Get keyboard mode (`K_RAW` / `K_XLATE` / `K_MEDIUMRAW` / `K_UNICODE` / `K_OFF`).
-pub const KDGKBMODE: u32 = 0x4B44;
+const KDGKBMODE: u32 = 0x4B44;
 /// Get 8-bit screen map (`E_TABSZ = 256` bytes).
-pub const GIO_SCRNMAP: u32 = 0x4B40;
+const GIO_SCRNMAP: u32 = 0x4B40;
 /// Set 8-bit screen map (`E_TABSZ = 256` bytes).
-pub const PIO_SCRNMAP: u32 = 0x4B41;
+const PIO_SCRNMAP: u32 = 0x4B41;
 /// Set keyboard mode.
-pub const KDSKBMODE: u32 = 0x4B45;
+const KDSKBMODE: u32 = 0x4B45;
 /// Get one keymap entry (`struct kbentry`).
-pub const KDGKBENT: u32 = 0x4B46;
+const KDGKBENT: u32 = 0x4B46;
 /// Set one keymap entry (`struct kbentry`).
-pub const KDSKBENT: u32 = 0x4B47;
+const KDSKBENT: u32 = 0x4B47;
 /// Get one function-key string (`struct kbsentry`).
-pub const KDGKBSENT: u32 = 0x4B48;
+const KDGKBSENT: u32 = 0x4B48;
 /// Set one function-key string (`struct kbsentry`).
-pub const KDSKBSENT: u32 = 0x4B49;
+const KDSKBSENT: u32 = 0x4B49;
 /// Get 8-bit accent/diacritic table (`struct kbdiacrs`).
-pub const KDGKBDIACR: u32 = 0x4B4A;
+const KDGKBDIACR: u32 = 0x4B4A;
 /// Set 8-bit accent/diacritic table (`struct kbdiacrs`).
-pub const KDSKBDIACR: u32 = 0x4B4B;
+const KDSKBDIACR: u32 = 0x4B4B;
 /// Read scancode->keycode mapping (`struct kbkeycode`).
-pub const KDGETKEYCODE: u32 = 0x4B4C;
+const KDGETKEYCODE: u32 = 0x4B4C;
 /// Write scancode->keycode mapping (`struct kbkeycode`).
-pub const KDSETKEYCODE: u32 = 0x4B4D;
+const KDSETKEYCODE: u32 = 0x4B4D;
 /// Register signal for `K_SPAWNCONSOLE`.
-pub const KDSIGACCEPT: u32 = 0x4B4E;
+const KDSIGACCEPT: u32 = 0x4B4E;
 /// Get/set keyboard autorepeat delay and period (`struct kbd_repeat`).
-pub const KDKBDREP: u32 = 0x4B52;
+const KDKBDREP: u32 = 0x4B52;
 /// Get meta key mode (`K_METABIT` / `K_ESCPREFIX`).
-pub const KDGKBMETA: u32 = 0x4B62;
+const KDGKBMETA: u32 = 0x4B62;
 /// Set meta key mode (`K_METABIT` / `K_ESCPREFIX`).
-pub const KDSKBMETA: u32 = 0x4B63;
+const KDSKBMETA: u32 = 0x4B63;
 /// Get keyboard LED flags (`K_SCROLLLOCK`/`K_NUMLOCK`/`K_CAPSLOCK` + defaults).
-pub const KDGKBLED: u32 = 0x4B64;
+const KDGKBLED: u32 = 0x4B64;
 /// Set keyboard LED flags.
-pub const KDSKBLED: u32 = 0x4B65;
+const KDSKBLED: u32 = 0x4B65;
 /// Get Unicode-to-font mapping table (`struct unimapdesc`).
-pub const GIO_UNIMAP: u32 = 0x4B66;
+const GIO_UNIMAP: u32 = 0x4B66;
 /// Put Unicode-to-font mapping table (`struct unimapdesc`).
-pub const PIO_UNIMAP: u32 = 0x4B67;
+const PIO_UNIMAP: u32 = 0x4B67;
 /// Clear Unicode-to-font mapping table.
-pub const PIO_UNIMAPCLR: u32 = 0x4B68;
+const PIO_UNIMAPCLR: u32 = 0x4B68;
 /// Get 16-bit Unicode screen map (`256 * u16`).
-pub const GIO_UNISCRNMAP: u32 = 0x4B69;
+const GIO_UNISCRNMAP: u32 = 0x4B69;
 /// Set 16-bit Unicode screen map (`256 * u16`).
-pub const PIO_UNISCRNMAP: u32 = 0x4B6A;
+const PIO_UNISCRNMAP: u32 = 0x4B6A;
 /// Get 16-color VGA palette colormap (`48` bytes).
-pub const GIO_CMAP: u32 = 0x4B70;
+const GIO_CMAP: u32 = 0x4B70;
 /// Set 16-color VGA palette colormap (`48` bytes).
-pub const PIO_CMAP: u32 = 0x4B71;
+const PIO_CMAP: u32 = 0x4B71;
 /// Console font operations (`struct console_font_op`).
-pub const KDFONTOP: u32 = 0x4B72;
+const KDFONTOP: u32 = 0x4B72;
 /// Standard PC PIT oscillator rate (Hz, Linux `PIT_TICK_RATE`).
 const PIT_TICK_RATE: u64 = 1_193_182;
 /// Get Unicode accent/diacritic table (`struct kbdiacrsuc`).
-pub const KDGKBDIACRUC: u32 = 0x4BFA;
+const KDGKBDIACRUC: u32 = 0x4BFA;
 /// Set Unicode accent/diacritic table (`struct kbdiacrsuc`).
-pub const KDSKBDIACRUC: u32 = 0x4BFB;
+const KDSKBDIACRUC: u32 = 0x4BFB;
 
 /// Linux console sub-ioctl (`TIOCLINUX`).
-pub const TIOCLINUX: u32 = 0x541C;
+const TIOCLINUX: u32 = 0x541C;
 
 /// `TIOCLINUX` subcodes (`include/uapi/linux/tiocl.h`).
 const TIOCL_UNBLANKSCREEN: u8 = 4;
@@ -121,40 +125,40 @@ const TIOCL_BLANKEDSCREEN: u8 = 15;
 const TIOCL_GETKMSGREDIRECT: u8 = 17;
 
 /// Query first available (not-in-use) VT number (`1..=63`, or `-1`).
-pub const VT_OPENQRY: u32 = 0x5600;
+const VT_OPENQRY: u32 = 0x5600;
 /// Get VT switching mode (`struct vt_mode`).
-pub const VT_GETMODE: u32 = 0x5601;
+const VT_GETMODE: u32 = 0x5601;
 /// Set VT switching mode (`struct vt_mode`).
-pub const VT_SETMODE: u32 = 0x5602;
+const VT_SETMODE: u32 = 0x5602;
 /// Get active VT and bitmask of in-use VTs (`struct vt_stat`).
-pub const VT_GETSTATE: u32 = 0x5603;
+const VT_GETSTATE: u32 = 0x5603;
 /// Release/acknowledge display during `VT_PROCESS` switch.
-pub const VT_RELDISP: u32 = 0x5605;
+const VT_RELDISP: u32 = 0x5605;
 /// Request switch to 1-based VT `arg`.
-pub const VT_ACTIVATE: u32 = 0x5606;
+const VT_ACTIVATE: u32 = 0x5606;
 /// Sleep interruptibly until 1-based VT `arg` is foreground.
-pub const VT_WAITACTIVE: u32 = 0x5607;
+const VT_WAITACTIVE: u32 = 0x5607;
 /// Disallocate unused VT `arg` (`0` = all unused VTs > 1).
-pub const VT_DISALLOCATE: u32 = 0x5608;
+const VT_DISALLOCATE: u32 = 0x5608;
 /// Resize all allocated VCs (`struct vt_sizes`).
-pub const VT_RESIZE: u32 = 0x5609;
+const VT_RESIZE: u32 = 0x5609;
 /// Extended resize of all allocated VCs (`struct vt_consize`).
-pub const VT_RESIZEX: u32 = 0x560A;
+const VT_RESIZEX: u32 = 0x560A;
 /// Disallow VT switching (`CAP_SYS_TTY_CONFIG`).
-pub const VT_LOCKSWITCH: u32 = 0x560B;
+const VT_LOCKSWITCH: u32 = 0x560B;
 /// Allow VT switching (`CAP_SYS_TTY_CONFIG`).
-pub const VT_UNLOCKSWITCH: u32 = 0x560C;
+const VT_UNLOCKSWITCH: u32 = 0x560C;
 /// Return high font mask (`0` for 256-glyph fonts).
-pub const VT_GETHIFONTMASK: u32 = 0x560D;
+const VT_GETHIFONTMASK: u32 = 0x560D;
 /// Wait for a VT event (`struct vt_event`).
-pub const VT_WAITEVENT: u32 = 0x560E;
+const VT_WAITEVENT: u32 = 0x560E;
 /// Atomically set mode and activate a VT (`struct vt_setactivate`).
-pub const VT_SETACTIVATE: u32 = 0x560F;
+const VT_SETACTIVATE: u32 = 0x560F;
 /// Get console size and cursor position (`_IOR('V', 0x10, struct vt_consizecsrpos)`).
-pub const VT_GETCONSIZECSRPOS: u32 = 0x8008_5610;
+const VT_GETCONSIZECSRPOS: u32 = 0x8008_5610;
 
 /// Linux `KB_101` (include/uapi/linux/kd.h).
-pub const KB_101: u8 = 0x02;
+const KB_101: u8 = 0x02;
 
 /// Linux `struct vt_sizes` (include/uapi/linux/vt.h).
 #[repr(C)]
@@ -402,61 +406,129 @@ fn vt_resizex(arg: u64) -> Result<i64, KernelError> {
     Ok(0)
 }
 
+fn validate_vt_mode(mode: &mut VtMode) -> Result<(), KernelError> {
+    if mode.mode != VT_AUTO && mode.mode != VT_PROCESS {
+        return Err(KernelError::InvalidArgument);
+    }
+    mode.frsig = 0;
+    Ok(())
+}
+
+fn apply_vt_mode_locked(
+    vc: &Vc,
+    mode: VtMode,
+    pid: Option<Arc<crate::task::pid::Pid>>,
+    g: &mut ConsoleSemGuard<'_>,
+) {
+    let ctl = vc.ctl_mut(g);
+    ctl.vt_mode = mode;
+    ctl.vt_pid = pid;
+    ctl.vt_newvt = None;
+}
+
+fn vt_getmode(vc_idx: usize, arg: u64) -> Result<i64, KernelError> {
+    let mode = {
+        let g = CONSOLE_SEM.lock();
+        let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+            return Err(KernelError::NoDeviceOrAddress);
+        };
+        vc.ctl(&g).vt_mode
+    };
+    put_user(arg, mode)?;
+    Ok(0)
+}
+
+fn vt_setmode(vc_idx: usize, arg: u64, perm: bool) -> Result<i64, KernelError> {
+    require_vt_perm(perm)?;
+    let mut mode: VtMode = get_user(arg)?;
+    validate_vt_mode(&mut mode)?;
+    let pid = current_task_pid();
+    let mut g = CONSOLE_SEM.lock();
+    let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+        return Err(KernelError::NoDeviceOrAddress);
+    };
+    apply_vt_mode_locked(&vc, mode, pid, &mut g);
+    Ok(0)
+}
+
+fn vt_getstate(arg: u64) -> Result<i64, KernelError> {
+    // Linux struct vt_stat { u16 v_active; u16 v_signal; u16 v_state; }
+    // Linux writes v_active (offset 0) and v_state (offset 4) without
+    // overwriting v_signal (offset 2).
+    let active = (FG_CONSOLE.load(Ordering::Acquire) + 1) as u16;
+    put_user(arg, active)?;
+    let mut state: u16 = 1; // /dev/tty0 is always open (bit 0)
+    {
+        let _g = CONSOLE_SEM.lock();
+        let mut mask: u16 = 2;
+        let mut i = 0usize;
+        while i < MAX_NR_CONSOLES && mask != 0 {
+            if vt_in_use(i) {
+                state |= mask;
+            }
+            i += 1;
+            mask <<= 1;
+        }
+    }
+    put_user(arg.wrapping_add(4), state)?;
+    Ok(0)
+}
+
+fn vt_activate(arg: u64, perm: bool) -> Result<i64, KernelError> {
+    require_vt_perm(perm)?;
+    if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
+        return Err(KernelError::NoDeviceOrAddress);
+    }
+    let target = (arg - 1) as usize;
+    {
+        let mut g = CONSOLE_SEM.lock();
+        let _ = vc_allocate_locked(target, &mut g)?;
+    }
+    set_console(target);
+    Ok(0)
+}
+
+fn vt_setactivate(arg: u64, perm: bool) -> Result<i64, KernelError> {
+    require_vt_perm(perm)?;
+    let mut vsa: VtSetActivate = get_user(arg)?;
+    if vsa.console == 0 || vsa.console > MAX_NR_CONSOLES as u32 {
+        return Err(KernelError::NoDeviceOrAddress);
+    }
+    validate_vt_mode(&mut vsa.mode)?;
+    let target = (vsa.console - 1) as usize;
+    let pid = current_task_pid();
+    {
+        let mut g = CONSOLE_SEM.lock();
+        let nvc = vc_allocate_locked(target, &mut g)?;
+        apply_vt_mode_locked(&nvc, vsa.mode, pid, &mut g);
+    }
+    set_console(target);
+    Ok(0)
+}
+
+fn vt_get_consize_csrpos(vc_idx: usize, arg: u64) -> Result<i64, KernelError> {
+    let info = {
+        let _g = CONSOLE_SEM.lock();
+        let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+            return Err(KernelError::NoDeviceOrAddress);
+        };
+        let st = vc.draw.lock();
+        VtConSizeCsrPos {
+            con_rows: st.rows as u16,
+            con_cols: st.cols as u16,
+            csr_row: st.y as u16,
+            csr_col: st.x as u16,
+        }
+    };
+    put_user(arg, info)?;
+    Ok(0)
+}
+
 fn vt_console_ioctl(vc_idx: usize, cmd: u32, arg: u64, perm: bool) -> Result<i64, KernelError> {
     match cmd {
-        VT_GETMODE => {
-            let mode = {
-                let g = CONSOLE_SEM.lock();
-                let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-                    return Err(KernelError::NoDeviceOrAddress);
-                };
-                vc.ctl(&g).vt_mode
-            };
-            put_user(arg, mode)?;
-            Ok(0)
-        }
-        VT_SETMODE => {
-            require_vt_perm(perm)?;
-            let mut mode: VtMode = get_user(arg)?;
-            if mode.mode != VT_AUTO && mode.mode != VT_PROCESS {
-                return Err(KernelError::InvalidArgument);
-            }
-            mode.frsig = 0;
-            let pid = current_task_pid();
-            {
-                let mut g = CONSOLE_SEM.lock();
-                let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-                    return Err(KernelError::NoDeviceOrAddress);
-                };
-                let ctl = vc.ctl_mut(&mut g);
-                ctl.vt_mode = mode;
-                ctl.vt_pid = pid;
-                ctl.vt_newvt = None;
-            }
-            Ok(0)
-        }
-        VT_GETSTATE => {
-            // Linux struct vt_stat { u16 v_active; u16 v_signal; u16 v_state; }
-            // Linux writes v_active (offset 0) and v_state (offset 4) without
-            // overwriting v_signal (offset 2).
-            let active = (FG_CONSOLE.load(Ordering::Acquire) + 1) as u16;
-            put_user(arg, active)?;
-            let mut state: u16 = 1; // /dev/tty0 is always open (bit 0)
-            {
-                let _g = CONSOLE_SEM.lock();
-                let mut mask: u16 = 2;
-                let mut i = 0usize;
-                while i < MAX_NR_CONSOLES && mask != 0 {
-                    if vt_in_use(i) {
-                        state |= mask;
-                    }
-                    i += 1;
-                    mask <<= 1;
-                }
-            }
-            put_user(arg.wrapping_add(4), state)?;
-            Ok(0)
-        }
+        VT_GETMODE => vt_getmode(vc_idx, arg),
+        VT_SETMODE => vt_setmode(vc_idx, arg, perm),
+        VT_GETSTATE => vt_getstate(arg),
         VT_OPENQRY => {
             let found = {
                 let _g = CONSOLE_SEM.lock();
@@ -473,42 +545,8 @@ fn vt_console_ioctl(vc_idx: usize, cmd: u32, arg: u64, perm: bool) -> Result<i64
             vt_reldisp_locked(vc_idx, arg, &mut g)?;
             Ok(0)
         }
-        VT_ACTIVATE => {
-            require_vt_perm(perm)?;
-            if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
-                return Err(KernelError::NoDeviceOrAddress);
-            }
-            let target = (arg - 1) as usize;
-            {
-                let mut g = CONSOLE_SEM.lock();
-                let _ = vc_allocate_locked(target, &mut g)?;
-            }
-            set_console(target);
-            Ok(0)
-        }
-        VT_SETACTIVATE => {
-            require_vt_perm(perm)?;
-            let mut vsa: VtSetActivate = get_user(arg)?;
-            if vsa.console == 0 || vsa.console > MAX_NR_CONSOLES as u32 {
-                return Err(KernelError::NoDeviceOrAddress);
-            }
-            if vsa.mode.mode != VT_AUTO && vsa.mode.mode != VT_PROCESS {
-                return Err(KernelError::InvalidArgument);
-            }
-            vsa.mode.frsig = 0;
-            let target = (vsa.console - 1) as usize;
-            let pid = current_task_pid();
-            {
-                let mut g = CONSOLE_SEM.lock();
-                let nvc = vc_allocate_locked(target, &mut g)?;
-                let ctl = nvc.ctl_mut(&mut g);
-                ctl.vt_mode = vsa.mode;
-                ctl.vt_pid = pid;
-                ctl.vt_newvt = None;
-            }
-            set_console(target);
-            Ok(0)
-        }
+        VT_ACTIVATE => vt_activate(arg, perm),
+        VT_SETACTIVATE => vt_setactivate(arg, perm),
         VT_WAITACTIVE => {
             require_vt_perm(perm)?;
             if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
@@ -557,23 +595,7 @@ fn vt_console_ioctl(vc_idx: usize, cmd: u32, arg: u64, perm: bool) -> Result<i64
             put_user(arg, ev)?;
             Ok(0)
         }
-        VT_GETCONSIZECSRPOS => {
-            let info = {
-                let _g = CONSOLE_SEM.lock();
-                let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-                    return Err(KernelError::NoDeviceOrAddress);
-                };
-                let st = vc.draw.lock();
-                VtConSizeCsrPos {
-                    con_rows: st.rows as u16,
-                    con_cols: st.cols as u16,
-                    csr_row: st.y as u16,
-                    csr_col: st.x as u16,
-                }
-            };
-            put_user(arg, info)?;
-            Ok(0)
-        }
+        VT_GETCONSIZECSRPOS => vt_get_consize_csrpos(vc_idx, arg),
         _ => Err(KernelError::NotTty),
     }
 }

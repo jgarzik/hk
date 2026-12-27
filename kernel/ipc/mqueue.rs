@@ -38,19 +38,18 @@ use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::any::Any;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::fs::dentry::Dentry;
 use crate::fs::file::{File, FileOps, RwFlags, flags};
 use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS, Timespec as InodeTimespec};
-use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::IovDest;
-use crate::io::pipe::FD_CLOEXEC;
+use crate::fs::uapi::FD_CLOEXEC;
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
+use crate::task::fdtable::{fd_install, fget};
 use crate::task::rlimit;
 use crate::task::{Ucount, UcountsRef};
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, strncpy_from_user};
@@ -59,19 +58,19 @@ use crate::util::error::{KernelError, KernelResult};
 // Constants (Linux ABI compatible)
 
 /// Maximum message priority (priorities are 0 to MQ_PRIO_MAX-1)
-pub const MQ_PRIO_MAX: u32 = 32768;
+const MQ_PRIO_MAX: u32 = 32768;
 
 /// Default maximum number of messages in queue
-pub const DFLT_MSGMAX: i64 = 10;
+const DFLT_MSGMAX: i64 = 10;
 
 /// Default maximum message size
-pub const DFLT_MSGSIZEMAX: i64 = 8192;
+const DFLT_MSGSIZEMAX: i64 = 8192;
 
 /// Hard limit on max messages
-pub const HARD_MSGMAX: i64 = 65536;
+const HARD_MSGMAX: i64 = 65536;
 
 /// Hard limit on message size (16MB)
-pub const HARD_MSGSIZEMAX: i64 = 16 * 1024 * 1024;
+const HARD_MSGSIZEMAX: i64 = 16 * 1024 * 1024;
 
 /// Maximum queue name length
 pub const NAME_MAX: usize = 255;
@@ -231,7 +230,7 @@ impl MqNotify {
 }
 
 /// Message queue
-pub struct MqQueue {
+struct MqQueue {
     maxmsg: i64,
     msgsize: i64,
     messages: Spinlock<MsgTree>,
@@ -484,13 +483,13 @@ fn mesgq_info(sig: Signal, value: u64, owner: &crate::task::pid::Pid) -> crate::
 }
 
 /// A message queue descriptor's private data
-pub struct MqFile {
+struct MqFile {
     queue: Arc<MqQueue>,
     access_mode: i32,
 }
 
 /// File operations for message queue
-pub struct MqFileOps;
+struct MqFileOps;
 
 static MQ_FOPS: MqFileOps = MqFileOps;
 
@@ -500,10 +499,6 @@ fn mq_of(file: &File) -> Option<&MqFile> {
 }
 
 impl FileOps for MqFileOps {
-    fn as_any(&self) -> &dyn Any {
-        self
-    }
-
     fn can_splice_read(&self, _file: &File) -> bool {
         false
     }
@@ -671,7 +666,7 @@ fn create_mq_file(queue: Arc<MqQueue>, access_mode: i32, oflag: i32) -> KernelRe
     }
 
     let private = try_arc(MqFile { queue, access_mode })?;
-    File::new_anon(dentry, None, file_flags, &MQ_FOPS, private).alloc()
+    File::try_alloc_anon(dentry, None, file_flags, &MQ_FOPS, private)
 }
 
 // Syscall Implementations
@@ -938,7 +933,7 @@ pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> Ker
     // Check if already registered (Linux do_mq_notify: EBUSY if any owner exists)
     let owner = u32::try_from(current_pid)
         .ok()
-        .and_then(|nr| crate::task::pid::find_pid(&crate::ns::INIT_PID_NS, nr))
+        .and_then(|nr| crate::task::pid::find_pid(crate::ns::init_pid_ns(), nr))
         .ok_or(KernelError::NoProcess)?;
     let mut msgs = mq_ops.queue.messages.lock();
     if msgs.notify.is_some() {

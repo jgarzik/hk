@@ -21,7 +21,7 @@ use super::asid::AsidAlloc;
 use crate::mm::{PAGE_SHIFT, PAGE_SIZE, page_align_down};
 
 /// The machine's ASIDs (8-bit until `init_cpu` finds 16)
-static ASIDS: AsidAlloc = AsidAlloc::new(8);
+static ASIDS: AsidAlloc<'static> = AsidAlloc::new(8, &super::asid::CPU_ASIDS);
 
 /// Per-address-space arch state: `generation | asid`, 0 until it first
 /// runs (Linux mm->context.id)

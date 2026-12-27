@@ -57,7 +57,7 @@ pub struct BioSeg {
 
 /// Segments a bio keeps inline (Linux BIO_INLINE_VECS): more go to
 /// the heap
-pub const BIO_INLINE_VECS: usize = 4;
+const BIO_INLINE_VECS: usize = 4;
 
 /// A bio's segments
 pub type BioSegs = SmallVec<BioSeg, BIO_INLINE_VECS>;

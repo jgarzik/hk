@@ -61,7 +61,7 @@ mod ack;
 pub mod attr;
 mod diag;
 pub mod genetlink;
-pub mod ops;
+mod ops;
 pub mod policy;
 pub mod rtnetlink;
 pub mod sock_diag;
@@ -74,24 +74,24 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsiz
 
 use self::attr::NlBuf;
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::net::core::skb::{SkBuff, SkbCb, SkbQueue};
 use crate::sync::Spinlock;
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
-use crate::net::sock::{Sock, wait_on};
+use crate::net::core::sock::{Sock, wait_on};
 use crate::net::socket::{ProtoOps, SOCK_DGRAM, SOCK_RAW};
 use crate::net::unix::scm::Creds;
 use crate::net::{NetNamespace, NetRef};
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::error::KernelError;
 
-pub const AF_NETLINK: i32 = 16;
+pub use crate::net::uapi::AF_NETLINK;
 pub const NETLINK_ROUTE: i32 = 0;
-pub const NETLINK_USERSOCK: i32 = 2;
-pub const NETLINK_SOCK_DIAG: i32 = 4;
+const NETLINK_USERSOCK: i32 = 2;
+const NETLINK_SOCK_DIAG: i32 = 4;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const NETLINK_GENERIC: i32 = 16;
 pub const SOL_NETLINK: i32 = 270;
@@ -109,7 +109,7 @@ pub const NETLINK_EXT_ACK: i32 = 11;
 pub const NETLINK_GET_STRICT_CHK: i32 = 12;
 
 pub const NLMSG_ERROR: u16 = 2;
-pub const NLMSG_DONE: u16 = 3;
+const NLMSG_DONE: u16 = 3;
 pub const NLMSG_MIN_TYPE: u16 = 0x10;
 
 /// Header flags
@@ -118,10 +118,10 @@ pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
 pub const NLM_F_ECHO: u16 = 0x08;
 /// The table changed since the dump's last part
-pub const NLM_F_DUMP_INTR: u16 = 0x10;
+const NLM_F_DUMP_INTR: u16 = 0x10;
 pub const NLM_F_DUMP_FILTERED: u16 = 0x20;
-pub const NLM_F_ROOT: u16 = 0x100;
-pub const NLM_F_MATCH: u16 = 0x200;
+const NLM_F_ROOT: u16 = 0x100;
+const NLM_F_MATCH: u16 = 0x200;
 pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 /// NLMSG_ERROR flags
 pub const NLM_F_CAPPED: u16 = 0x100;
@@ -136,7 +136,7 @@ pub const NLMSGERR_ATTR_POLICY: u16 = 4;
 /// sizeof(struct sockaddr_nl)
 pub const SOCKADDR_NL_LEN: usize = 12;
 /// Multicast groups of NETLINK_ROUTE (RTNLGRP_MAX)
-pub const RTNL_NGROUPS: u32 = 39;
+const RTNL_NGROUPS: u32 = 39;
 
 /// Notification origin (Linux struct nl_info): the request's portid
 /// and sequence (0 = kernel), and whether it asked for the
@@ -519,7 +519,7 @@ impl NlSock {
     fn new(proto: &'static NlProto, protocol: i32, stype: i32) -> Result<Arc<Self>, KernelError> {
         let net = crate::net::current_net_ns();
         try_arc_cyclic(|me| Self {
-            sk: Sock::new(net, AF_NETLINK as u16, stype, protocol),
+            sk: Sock::new(net, AF_NETLINK, stype, protocol),
             proto,
             portid: AtomicU32::new(0),
             groups: AtomicU64::new(0),
@@ -598,7 +598,7 @@ impl NlSock {
     }
 
     /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_RECV)`.
-    pub fn may_recv_mc(&self) -> bool {
+    fn may_recv_mc(&self) -> bool {
         self.proto.nonroot_recv || self.net_capable(crate::task::CAP_NET_ADMIN, true)
     }
 
@@ -844,7 +844,7 @@ impl NlSock {
     ) -> Result<AttachedCookie, KernelError> {
         let skb = try_arc_gfp(kernel_skb(cookie, 0), Gfp::KERNEL)?;
         let ts = skb.truesize();
-        let mut timeo = crate::net::sock::TIMEO_FOREVER;
+        let mut timeo = crate::net::core::sock::TIMEO_FOREVER;
         loop {
             if self.dead.load(Ordering::Acquire) {
                 return Err(KernelError::ConnectionRefused);
@@ -1434,7 +1434,7 @@ impl Drop for AttachedCookie {
 /// (Linux `netlink_getsockbyfd`): `-EBADF` if bad fd, `-ENOTSOCK` if not
 /// a socket, `-EINVAL` if not `AF_NETLINK`.
 pub fn getsockbyfd(fd: i32) -> Result<Arc<NlSock>, KernelError> {
-    let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd))?;
+    let file = crate::task::fdtable::fget(crate::task::Fd::from_raw(fd))?;
     let sock = crate::net::socket::sock_of(&file).ok_or(KernelError::NotSocket)?;
     let nl = sock
         .as_any()
@@ -1502,7 +1502,7 @@ impl NlSock {
         let s = try_arc_cyclic(|me| Self {
             sk: Sock::with_cred(
                 net,
-                AF_NETLINK as u16,
+                AF_NETLINK,
                 SOCK_RAW,
                 protocol,
                 alloc::sync::Arc::new(crate::task::Cred::root()),

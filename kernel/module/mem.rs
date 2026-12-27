@@ -1,63 +1,34 @@
 //! Virtual memory allocator for loadable kernel modules (`MODULES_VADDR`).
 //!
 //! Allocates page-aligned regions inside `arch::paging::MODULES_VADDR..+MODULES_SIZE`
-//! using the shared `mm::alloc::vmalloc::Map` bitmap, maps pages initially RW+NX for
-//! section copying and relocation, and seals each region to strict W^X before
-//! module `init()` executes (`TEXT` R+X + icache sync, `RODATA` R, `DATA` RW NX).
+//! using the shared `mm::alloc::vmalloc::LazyVmap` allocator, maps pages initially
+//! RW+NX for section copying and relocation, and seals each region to strict W^X
+//! before module `init()` executes (`TEXT` R+X + icache sync, `RODATA` R, `DATA` RW NX).
 //!
 //! Locking (doc/LOCKING.md 3.11 Modules):
-//! - `AREA`: spin leaf (`sync::Spinlock<Map>`), bitmap updates only.
-//! - `FLUSH`: sleeping `sync::Mutex<()>`, serializes lazy TLB purges.
+//! - `VMAP` (`vmalloc::LazyVmap`): sleeping `flush` mutex serializing lazy TLB
+//!   purges -> spin-leaf `map` bitmap lock (bitmap updates only).
 
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
 use crate::arch::{CurrentArch, IoremapOps};
 use crate::mm::PAGE_SIZE;
-use crate::mm::alloc::page::OwnedFrame;
-use crate::mm::alloc::vmalloc::Map;
+use crate::mm::alloc::folio::OwnedFrame;
+use crate::mm::alloc::vmalloc::LazyVmap;
 use crate::mm::pgtable::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
-use crate::sync::Mutex as SleepMutex;
-use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 const PAGES: usize = (MODULES_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;
-const AREA_END: u64 = MODULES_VADDR + MODULES_SIZE;
 
-static AREA: Spinlock<Map<WORDS>> = Spinlock::new(Map::new());
-static FLUSH: SleepMutex<()> = SleepMutex::new(());
-
-fn page_va(p: usize) -> u64 {
-    MODULES_VADDR + p as u64 * PAGE_SIZE
-}
-
-fn va_page(va: u64) -> usize {
-    ((va - MODULES_VADDR) / PAGE_SIZE) as usize
-}
-
-fn purge_dirty() {
-    let _g = FLUSH.lock();
-    let old = {
-        let mut a = AREA.lock();
-        if a.nr_dirty() == 0 {
-            return;
-        }
-        a.begin_purge()
-    };
-    flush_tlb_kernel_range(MODULES_VADDR, AREA_END);
-    AREA.lock().end_purge(old);
-}
-
-fn take_pages(n: usize) -> Result<u64, KernelError> {
-    if let Some(p) = AREA.lock().take(n) {
-        return Ok(page_va(p));
-    }
-    purge_dirty();
-    AREA.lock()
-        .take(n)
-        .map(page_va)
-        .ok_or(KernelError::OutOfMemory)
-}
+static VMAP: LazyVmap<WORDS> = LazyVmap::new(
+    "module_mem",
+    MODULES_VADDR,
+    PAGE_SIZE,
+    usize::MAX,
+    false,
+    false,
+);
 
 /// One page-aligned, guard-page-terminated W^X region of a loaded module.
 pub struct ModRegion {
@@ -74,7 +45,7 @@ impl ModRegion {
             return Err(KernelError::InvalidArgument);
         }
         // Reserve `pages + 1` so the trailing guard page stays unmapped.
-        let base = take_pages(pages + 1)?;
+        let base = VMAP.take_va(pages + 1).ok_or(KernelError::OutOfMemory)?;
         for i in 0..pages {
             let Some(frame) = crate::FRAME_ALLOCATOR.alloc_zeroed_frame() else {
                 // SAFETY: unwind only the `i` pages mapped so far in this fresh region.
@@ -183,7 +154,7 @@ impl ModRegion {
                 drop(unsafe { OwnedFrame::from_raw_u64(pa) });
             }
         }
-        AREA.lock().put(va_page(base), reserved);
+        VMAP.put_va(base, reserved);
     }
 }
 

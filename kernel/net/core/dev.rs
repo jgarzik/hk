@@ -1,7 +1,11 @@
-//! Network device core: receive dispatch, NAPI and per-CPU softnet threads
+//! Network device core: receive dispatch, NAPI, per-CPU softnet threads,
+//! and device lifecycle (registration, flags/MTU/MAC/rename/netns moves,
+//! notifiers, and unregistration todo queue).
 //!
 //! Linux equivalents: `net/core/dev.c` (`netif_receive_skb`, `netif_rx`,
-//! `napi_schedule`, `net_rx_action`, `process_backlog`, `dev_add_pack`).
+//! `napi_schedule`, `net_rx_action`, `process_backlog`, `dev_add_pack`,
+//! `register_netdev`, `unregister_netdevice`, `netdev_run_todo`,
+//! `dev_change_flags`, `dev_set_mtu`, `call_netdevice_notifiers`).
 //!
 //! ## Execution model (no softirqs)
 //!
@@ -42,6 +46,10 @@
 //!   taps are copied out and called after the guard is dropped. They
 //!   run in the receive path (softnet or an inline backlog flush) and in
 //!   `dev_queue_xmit` callers, with no lock held by this module.
+//! - `NET_TODO`: `Spinlock<ArcList<TodoList>>`, thread context only, leaf
+//!   taken under `RTNL`. `unregister_netdevice` pushes devices onto it;
+//!   `RtnlGuard::drop` takes the list under `RTNL`, drops `RTNL`, and
+//!   waits for references in `netdev_run_todo`.
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;
@@ -55,27 +63,43 @@ use crate::util::list::{ArcList, Link};
 use crate::util::rculist::RcuList;
 use spin::Once;
 
+use crate::net::NetNamespace;
+use crate::net::core::csum::Summed;
+use crate::net::core::device::{LinkInfo, NetDevice, NetDeviceOps, TodoList, flags};
 use crate::net::core::features;
-use crate::net::csum::Summed;
-use crate::net::device::NetDevice;
+use crate::net::core::gso::{self, Gso};
+use crate::net::core::netns::init_net_ns;
+use crate::net::core::rtnl::{self, RtnlGuard};
+use crate::net::core::skb::{SkBuff, SkbHead, SkbQueue};
+use crate::net::core::skb_data::View;
 use crate::net::ethernet::{self, PktType};
-use crate::net::gso::{self, Gso};
-use crate::net::skb::data::View;
-use crate::net::skb::{SkBuff, SkbHead, SkbQueue};
+use crate::net::netlink::rtnetlink;
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
 use crate::task::sched::cpu_has_scheduler;
+use crate::time::monotonic_ms;
 
-const ETH_P_IP: u16 = 0x0800;
-const ETH_P_IPV6: u16 = 0x86DD;
+use crate::net::uapi::{ETH_P_IP, ETH_P_IPV6, IFNAMSIZ};
+
+/// Validate a network interface name (Linux `dev_valid_name`): non-empty,
+/// shorter than `IFNAMSIZ`, not `"."` or `".."`, and containing no `'/'`,
+/// `':'`, or ASCII whitespace.
+pub fn dev_valid_name(name: &str) -> bool {
+    if name.is_empty() || name.len() >= IFNAMSIZ || name == "." || name == ".." {
+        return false;
+    }
+    !name
+        .bytes()
+        .any(|b| b == b'/' || b == b':' || b.is_ascii_whitespace())
+}
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
-pub const NAPI_POLL_WEIGHT: usize = 64;
+const NAPI_POLL_WEIGHT: usize = 64;
 /// Packets processed per softnet round before yielding (Linux netdev_budget)
-pub const NETDEV_BUDGET: usize = 300;
+const NETDEV_BUDGET: usize = 300;
 /// Per-CPU backlog limit (Linux netdev_max_backlog)
-pub const NETDEV_MAX_BACKLOG: usize = 1000;
+const NETDEV_MAX_BACKLOG: usize = 1000;
 
 /// Protocol handlers (Linux packet_type / dev_add_pack).
 ///
@@ -392,7 +416,7 @@ pub fn napi_enable(napi: &Napi) {
 /// Back off while a poll finishes
 fn napi_wait() {
     let ms = crate::time::monotonic_ns() + 1_000_000;
-    let _ = crate::task::sched::sleep_until_ns(ms, false);
+    let _ = crate::task::sched::sleep_until(ms, crate::time::hrtimer::HrClock::Monotonic, false);
 }
 
 /// Per-CPU receive state (Linux struct softnet_data)
@@ -726,7 +750,10 @@ pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
     if skb.pkt_type == PktType::Loopback {
         // It starts at its network header, and no tap takes it (Linux
         // packet_rcv drops PACKET_LOOPBACK)
-        return crate::net::inet::ipv4::ip_rcv(skb);
+        return match ptype_lookup(skb.protocol.to_be()) {
+            Some(handler) => handler(skb),
+            None => dev.stats.inc_rx_nohandler(),
+        };
     }
     let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
         dev.stats.inc_rx_errors();
@@ -845,38 +872,589 @@ fn xmit_one(skb: Box<SkBuff>, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
     dev.xmit(skb)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+// ============================================================================
+// Device lifecycle, notifiers, and unregistration todo queue (Linux dev.c)
+// ============================================================================
 
-    #[test]
-    fn schedule_during_poll_is_missed() {
-        // Idle -> scheduled by the first prep
-        let v = prep_next(0).unwrap();
-        assert_eq!(v, st::SCHED);
-        // A second schedule while polled: MISSED, no new owner
-        let v2 = prep_next(v).unwrap();
-        assert_eq!(v2, st::SCHED | st::MISSED);
-        // Completion with MISSED keeps it scheduled, clears MISSED
-        assert_eq!(complete_next(v2), st::SCHED);
-        // A plain completion leaves it idle
-        assert_eq!(complete_next(st::SCHED), 0);
+/// Devices unregistered under the current RTNL hold, waited for when it
+/// is released (Linux net_todo_list); added to and taken under RTNL.
+static NET_TODO: crate::sync::Spinlock<ArcList<TodoList>> =
+    crate::sync::Spinlock::new(ArcList::new());
+
+/// Take the queued unregistration todo list under RTNL (called by
+/// `RtnlGuard::drop`).
+pub(super) fn take_todo() -> ArcList<TodoList> {
+    core::mem::take(&mut *NET_TODO.lock())
+}
+
+/// A new physical device named from `template` ("eth%d"), with RTNL
+/// held until `register_netdev` lists it (Linux `alloc_netdev` +
+/// `register_netdev`: the name is chosen and the device registered under
+/// one RTNL hold, so concurrent probes cannot pick the same name).
+pub fn alloc_netdev(
+    template: &str,
+    mac: [u8; 6],
+    link: LinkInfo,
+    ops: Arc<dyn NetDeviceOps>,
+) -> Result<(RtnlGuard, Arc<NetDevice>), KernelError> {
+    let r = rtnl::lock();
+    let name = match init_net_ns().dev_get_valid_name(template) {
+        Ok(name) => name,
+        Err(e) => {
+            // Drop RTNL before `ops` drops on error so module `drop_ctx` never
+            // runs while holding RTNL.
+            drop(r);
+            return Err(e);
+        }
+    };
+    // Device probe has no allocation failure path (boot-time driver init)
+    Ok((r, NetDevice::new_arc_nofail(name, mac, link, ops)))
+}
+
+/// Register a device from `alloc_netdev` in the init namespace and drop
+/// RTNL; it starts down and unconfigured.
+pub fn register_netdev(rtnl: RtnlGuard, dev: Arc<NetDevice>) {
+    let m = dev.mac();
+    crate::printkln!(
+        "net: registered {} (MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+        dev.name(),
+        m[0],
+        m[1],
+        m[2],
+        m[3],
+        m[4],
+        m[5]
+    );
+    let net = init_net_ns();
+    net.passive().register_device(&rtnl, dev.clone());
+    // Linux register_netdevice's rtmsg_ifinfo(RTM_NEWLINK)
+    rtnetlink::notify_link(&net, &dev, !0);
+    drop(rtnl);
+}
+
+/// Unregister a driver's device (Linux `unregister_netdev`: takes RTNL;
+/// see [`unregister_netdevice`]; the RTNL release waits until only the
+/// caller's reference is left, Linux `netdev_run_todo`). On return no
+/// driver callback runs for it again; the driver then stops its NAPI
+/// and frees the hardware.
+pub fn unregister_netdev(dev: &Arc<NetDevice>) {
+    let r = rtnl::lock();
+    unregister_netdevice(&r, dev);
+    drop(r);
+    crate::printkln!("net: unregistered {}", dev.name());
+}
+
+/// Change a device's flags (Linux netif_change_flags) and announce it:
+/// first RTM_NEWLINK, then what follows from the change
+pub fn dev_change_flags(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    new: u32,
+) -> Result<(), KernelError> {
+    let (old, old_g) = (dev.admin_flags(), dev.gflags());
+    change_flags(rtnl, dev, new)?;
+    let changes = (old ^ dev.admin_flags()) | (old_g ^ dev.gflags());
+    if changes != 0 {
+        rtnetlink::notify_link(net, dev, changes);
     }
+    flags_changed(rtnl, net, dev, old);
+    Ok(())
+}
 
-    #[test]
-    fn no_schedule_while_disabling() {
-        assert_eq!(prep_next(st::DISABLE), None);
-        assert_eq!(prep_next(st::DISABLE | st::SCHED), None);
+/// Store the flags userspace may change, open or close the device for
+/// IFF_UP, count the administrator's IFF_PROMISC and IFF_ALLMULTI (Linux
+/// __dev_change_flags); everything else is ignored. Nothing is announced.
+pub(crate) fn change_flags(
+    rtnl: &RtnlGuard,
+    dev: &Arc<NetDevice>,
+    new: u32,
+) -> Result<(), KernelError> {
+    dev.set_flags(new);
+    let r = match (dev.is_up(), new & flags::IFF_UP != 0) {
+        (false, true) => dev.open(),
+        (true, false) => {
+            dev.close();
+            Ok(())
+        }
+        _ => Ok(()),
+    };
+    dev.set_gflags(rtnl, new);
+    r
+}
+
+/// Network device lifecycle and state-change events dispatched under RTNL
+/// (Linux `enum netdev_cmd`: `NETDEV_*`).
+///
+/// Every registered subscriber matches this enum exhaustively (no `_`
+/// wildcard arm), so adding a new event forces an explicit decision at every
+/// subsystem (IPv4, IPv6, ARP, ND, FIB, nexthop, AF_PACKET, FIB rules,
+/// rtnetlink).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NetdevEvent {
+    /// Device registered in `net` (initial registration or target namespace of
+    /// a namespace move; Linux `NETDEV_REGISTER`).
+    Register,
+    /// Device brought administratively up (`IFF_UP` 0 -> 1; Linux `NETDEV_UP`).
+    Up,
+    /// Device brought administratively down (`IFF_UP` 1 -> 0, `dev_close`, or
+    /// failed `dev_restart`; Linux `NETDEV_DOWN`).
+    Down,
+    /// Device unregistered from `net` (`unregister_netdevice`, todo-wait
+    /// rebroadcast, or old namespace of a namespace move; repeatable;
+    /// Linux `NETDEV_UNREGISTER`).
+    Unregister,
+    /// Device MTU changed from `old_mtu` to `dev.mtu()` (Linux `NETDEV_CHANGEMTU`).
+    ChangeMtu { old_mtu: u32 },
+    /// Device hardware address changed (Linux `NETDEV_CHANGEADDR`).
+    ChangeAddr,
+    /// Device renamed; `dev.name()` already holds the new name (Linux `NETDEV_CHANGENAME`).
+    ChangeName,
+    /// Administrative flags changed while the device is up (Linux `NETDEV_CHANGE`
+    /// from `__dev_notify_flags`, e.g. `IFF_NOARP` toggle).
+    ChangeFlags { old_flags: u32, new_flags: u32 },
+    /// Carrier / operational state changed on an up device (Linux `NETDEV_CHANGE`
+    /// from `netif_state_change` / `link_watch`).
+    ChangeCarrier,
+    /// Active offload features changed (Linux `NETDEV_FEAT_CHANGE`).
+    ChangeFeatures,
+}
+
+/// A netdev lifecycle subscriber (Linux `notifier_block.notifier_call`).
+pub type NetdevNotify = fn(&RtnlGuard, &NetNamespace, &Arc<NetDevice>, NetdevEvent);
+
+/// A per-netns teardown subscriber invoked under RTNL during [`netns_exit`]
+/// after all namespace devices have been unregistered or moved back to `init_net`.
+pub type NetnsExitNotify = fn(&RtnlGuard, &Arc<NetNamespace>);
+
+/// Ordered netdev lifecycle subscriber chain (Linux `netdev_chain`, fixed
+/// capacity, zero heap allocation). Copied out under a brief read lock before
+/// fan-out under `RTNL`.
+static NOTIFIERS: SpinRwLock<[Option<NetdevNotify>; 16]> = SpinRwLock::new([None; 16]);
+
+/// Ordered netns-exit cleanup subscribers (fixed capacity, zero heap
+/// allocation).
+static NETNS_EXIT_NOTIFIERS: SpinRwLock<[Option<NetnsExitNotify>; 8]> = SpinRwLock::new([None; 8]);
+
+/// Register a netdev lifecycle subscriber in registration order (idempotent by
+/// function pointer; Linux `register_netdevice_notifier`).
+pub fn register_netdevice_notifier(f: NetdevNotify) {
+    let mut g = NOTIFIERS.write();
+    let addr = f as usize;
+    for slot in g.iter() {
+        if let Some(existing) = slot
+            && (*existing as usize) == addr
+        {
+            return;
+        }
     }
+    for slot in g.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(f);
+            return;
+        }
+    }
+    panic!("net::core::dev: NOTIFIERS registry full");
+}
 
-    #[test]
-    fn a_new_napi_waits_for_its_first_enable() {
-        let n = Napi::new(64);
-        // An interrupt before the first open does not claim it
-        assert!(!napi_schedule_prep(&n));
-        napi_enable(&n);
-        assert!(napi_schedule_prep(&n));
-        // Held: a second schedule does not link it again
-        assert!(!napi_schedule_prep(&n));
+/// Register a per-netns teardown cleanup callback (idempotent by function
+/// pointer).
+pub fn register_netns_exit_notifier(f: NetnsExitNotify) {
+    let mut g = NETNS_EXIT_NOTIFIERS.write();
+    let addr = f as usize;
+    for slot in g.iter() {
+        if let Some(existing) = slot
+            && (*existing as usize) == addr
+        {
+            return;
+        }
+    }
+    for slot in g.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(f);
+            return;
+        }
+    }
+    panic!("net::core::dev: NETNS_EXIT_NOTIFIERS registry full");
+}
+
+/// Dispatch `event` for `dev` in `net` to every registered subscriber in
+/// deterministic order (Linux `call_netdevice_notifiers`, RTNL held).
+pub fn call_netdevice_notifiers(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: NetdevEvent,
+) {
+    let list = *NOTIFIERS.read();
+    for notify in list.into_iter().flatten() {
+        notify(rtnl, net, dev, event);
     }
 }
+
+/// The effects of a change from flags `old`, after its RTM_NEWLINK (Linux
+/// __dev_notify_flags: NETDEV_UP, NETDEV_DOWN or NETDEV_CHANGE)
+pub(crate) fn flags_changed(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, old: u32) {
+    let new = dev.admin_flags();
+    let changes = old ^ new;
+    if changes & flags::IFF_UP != 0 {
+        if dev.is_up() {
+            call_netdevice_notifiers(rtnl, net, dev, NetdevEvent::Up);
+        } else {
+            call_netdevice_notifiers(rtnl, net, dev, NetdevEvent::Down);
+        }
+    }
+    if changes != 0 && dev.is_up() {
+        call_netdevice_notifiers(
+            rtnl,
+            net,
+            dev,
+            NetdevEvent::ChangeFlags {
+                old_flags: old,
+                new_flags: new,
+            },
+        );
+    }
+}
+
+/// Add or remove a promiscuity user and announce it (Linux
+/// netif_set_promiscuity)
+pub fn dev_set_promiscuity(rtnl: &RtnlGuard, dev: &NetDevice, inc: i32) {
+    dev.set_promiscuity(rtnl, inc);
+    if let Some(net) = dev.net() {
+        rtnetlink::notify_link(&net, dev, flags::IFF_PROMISC);
+    }
+}
+
+/// Close an open device and announce it (Linux dev_close)
+pub fn dev_close(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+    if dev.is_up() {
+        dev.close();
+        rtnetlink::notify_link(net, dev, flags::IFF_UP | flags::IFF_RUNNING);
+        call_netdevice_notifiers(rtnl, net, dev, NetdevEvent::Down);
+    }
+}
+
+/// Stop and open the driver of a device that is up, to get rid of what
+/// its rings hold (Linux e1000_reset_task). One that does not open again
+/// is down, and announced so.
+pub(crate) fn dev_restart(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
+    if !dev.is_up() || dev.is_gone() {
+        return;
+    }
+    let Err(e) = dev.restart() else {
+        return;
+    };
+    crate::printkln!("net: {} does not restart ({:?})", dev.name(), e);
+    if let Some(net) = dev.net() {
+        rtnetlink::notify_link(&net, dev, flags::IFF_UP | flags::IFF_RUNNING);
+        call_netdevice_notifiers(rtnl, &net, dev, NetdevEvent::Down);
+    }
+}
+
+/// Unregister `dev` (Linux unregister_netdevice_many_notify for one
+/// device, RTNL held): it closes; leaves the namespace's list (its
+/// ifindex is never reused); the driver is detached once no transmit
+/// runs in it (Linux synchronize_net), so no driver callback runs
+/// again; then NETDEV_UNREGISTER; RTM_DELLINK; its sysfs device goes
+/// ("remove" uevent). It is queued on the todo list (Linux
+/// net_set_todo): releasing RTNL waits until only its owner (the
+/// driver, or the namespace for its loopback) references it.
+pub fn unregister_netdevice(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
+    let Some(net) = dev.net() else { return };
+    if dev.is_gone() {
+        return;
+    }
+    let peer = dev.detach_peer();
+    dev_close(rtnl, &net, dev);
+    net.unlist_device(rtnl, dev);
+    dev.detach_ops(rtnl);
+    call_netdevice_notifiers(rtnl, &net, dev, NetdevEvent::Unregister);
+    rtnetlink::notify_dellink(&net, dev);
+    crate::net::sysfs::netdev_unregister_kobject(dev);
+    NET_TODO.lock().push_back(Arc::clone(dev));
+    if let Some(p) = peer {
+        let _ = p.detach_peer();
+        unregister_netdevice(rtnl, &p);
+    }
+}
+
+/// References an unregistered device keeps once every holder let it
+/// go: its owner's (Linux alloc_netdev's, the 1 netdev_refcnt_read
+/// waits for: the driver binding, or a namespace's loopback slot) and
+/// the todo list's
+const OWNER_REFS: usize = 2;
+/// First and longest sleep between checks (Linux WAIT_REFS_MIN_MSECS,
+/// WAIT_REFS_MAX_MSECS)
+const WAIT_REFS_MIN_MS: u64 = 1;
+const WAIT_REFS_MAX_MS: u64 = 250;
+/// NETDEV_UNREGISTER is sent again this often (Linux 1 * HZ)
+const REBROADCAST_MS: u64 = 1000;
+/// A device still referenced is reported this often, in seconds
+/// (Linux netdev_unregister_timeout_secs: 10 at boot, 1..3600 through
+/// net.core.netdev_unregister_timeout_secs, read racily)
+pub static UNREGISTER_TIMEOUT_SECS: AtomicU32 = AtomicU32::new(10);
+
+/// Linux netdev_run_todo, with RTNL released: once the RCU callbacks
+/// queued meanwhile ran (routes and neighbours freed), each device is
+/// waited for until only its owner holds it; the todo list's reference
+/// then goes
+pub(super) fn netdev_run_todo(mut list: ArcList<TodoList>) {
+    crate::sync::rcu::rcu_barrier();
+    // A carrier change still queued holds a reference
+    for_each_todo(&mut list, |dev| {
+        crate::net::core::link_watch::clean_dev(dev);
+    });
+    while !list.is_empty() {
+        drop(netdev_wait_allrefs_any(&mut list));
+    }
+}
+
+/// The first device on `list` whose holders let it go, taken off it
+/// (Linux netdev_wait_allrefs_any): checked after an RCU barrier and a
+/// sleep of 1 ms doubling to 250; every second NETDEV_UNREGISTER is sent
+/// again under RTNL, and every 10 s each device still held is reported
+fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
+    if let Some(dev) = take_free(list) {
+        return dev;
+    }
+    let mut rebroadcast = monotonic_ms();
+    let mut warning = rebroadcast;
+    let mut wait = 0;
+    loop {
+        if monotonic_ms().saturating_sub(rebroadcast) > REBROADCAST_MS {
+            rebroadcast_unregister(list);
+            rebroadcast = monotonic_ms();
+        }
+        crate::sync::rcu::rcu_barrier();
+        if wait == 0 {
+            wait = WAIT_REFS_MIN_MS;
+        } else {
+            crate::task::sched::sleep_current_ms(wait);
+            wait = (wait << 1).min(WAIT_REFS_MAX_MS);
+        }
+        if let Some(dev) = take_free(list) {
+            return dev;
+        }
+        let timeout = u64::from(UNREGISTER_TIMEOUT_SECS.load(Ordering::Relaxed)) * 1000;
+        if monotonic_ms().saturating_sub(warning) > timeout {
+            for_each_todo(list, |dev| {
+                crate::printkln!(
+                    "unregister_netdevice: waiting for {} to become free. Usage count = {}",
+                    dev.name(),
+                    Arc::strong_count(dev) - 1
+                );
+            });
+            warning = monotonic_ms();
+        }
+    }
+}
+
+/// NETDEV_UNREGISTER again for every device on `list`, under RTNL
+/// released without running the todo list, then an RCU barrier (Linux
+/// netdev_wait_allrefs_any's rebroadcast)
+fn rebroadcast_unregister(list: &mut ArcList<TodoList>) {
+    let r = rtnl::lock();
+    for_each_todo(list, |dev| {
+        if let Some(net) = dev.net() {
+            call_netdevice_notifiers(&r, &net, dev, NetdevEvent::Unregister);
+        }
+    });
+    r.unlock();
+    crate::sync::rcu::rcu_barrier();
+}
+
+/// Take the first device on `list` that only its owner and the list
+/// still reference
+fn take_free(list: &mut ArcList<TodoList>) -> Option<Arc<NetDevice>> {
+    for _ in 0..list.len() {
+        let dev = list.pop_front()?;
+        if Arc::strong_count(&dev) <= OWNER_REFS {
+            return Some(dev);
+        }
+        list.push_back(dev);
+    }
+    None
+}
+
+/// Run `f` on each device on `list`, keeping their order
+fn for_each_todo(list: &mut ArcList<TodoList>, mut f: impl FnMut(&Arc<NetDevice>)) {
+    for _ in 0..list.len() {
+        let Some(dev) = list.pop_front() else { return };
+        f(&dev);
+        list.push_back(dev);
+    }
+}
+
+/// Unregister the devices of a namespace whose last active reference
+/// went (Linux cleanup_net -> default_device_exit_batch, loopback last;
+/// from the netns workqueue): each through `unregister_netdevice`, as
+/// the namespace is still allocated (its teardown holds it). No socket
+/// of the namespace is left to hear the announcements. The references
+/// taken here go before RTNL is released, whose todo wait leaves the
+/// loopback its namespace's.
+pub fn netns_exit(net: &Arc<NetNamespace>) {
+    let mut devs = net.devices();
+    // Registration order puts lo first; move it last without a 4 KiB stable
+    // sort.
+    if let Some(pos) = devs.iter().position(|d| d.is_loopback()) {
+        let lo = devs.remove(pos);
+        devs.push(lo);
+    }
+    let init_net = crate::net::init_net();
+    let r = rtnl::lock();
+    for dev in devs {
+        // Linux default_device_exit_batch: non-virtual, non-loopback devices
+        // (e.g. hardware NICs moved into this netns) return to init_net rather
+        // than being permanently unregistered.
+        if dev.link_kind().is_none()
+            && !dev.is_loopback()
+            && net.id != init_net.id
+            && dev_change_net_namespace(&r, &dev, init_net.passive(), Some("dev%d")).is_ok()
+        {
+            continue;
+        }
+        unregister_netdevice(&r, &dev);
+    }
+    // Per-family namespace cleanup (e.g. device-less proxy entries).
+    let exits = *NETNS_EXIT_NOTIFIERS.read();
+    for cb in exits.into_iter().flatten() {
+        cb(&r, net);
+    }
+    drop(r);
+}
+
+/// Change a device's MTU (Linux dev_set_mtu): EINVAL if negative or
+/// outside the device's range. The MTU is an int as in Linux
+/// (dev_validate_mtu): both ioctl's ifr_mtu and IFLA_MTU's u32 arrive
+/// here as one, so a value above INT_MAX is negative.
+pub fn dev_set_mtu(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    mtu: i32,
+) -> Result<(), KernelError> {
+    let mtu = u32::try_from(mtu).map_err(|_| KernelError::InvalidArgument)?;
+    let (min, max) = dev.mtu_range();
+    if mtu < min || (max != 0 && mtu > max) {
+        return Err(KernelError::InvalidArgument);
+    }
+    if mtu != dev.mtu() {
+        let old_mtu = dev.mtu();
+        dev.store_mtu(mtu);
+        call_netdevice_notifiers(rtnl, net, dev, NetdevEvent::ChangeMtu { old_mtu });
+    }
+    Ok(())
+}
+
+/// Change a device's hardware address (Linux netif_set_mac_address, RTNL
+/// held): its neighbours are asked again (NETDEV_CHANGEADDR), and it is
+/// announced
+pub fn dev_set_mac_address(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    mac: &[u8; 6],
+) -> Result<(), KernelError> {
+    match dev.try_mac(mac) {
+        // The one it has is as good as any
+        Err(e) if e == KernelError::OperationNotSupported || dev.mac() != *mac => return Err(e),
+        _ => {}
+    }
+    dev.store_mac(mac, crate::net::core::device::addr_assign::SET);
+    call_netdevice_notifiers(rtnl, net, dev, NetdevEvent::ChangeAddr);
+    Ok(())
+}
+
+/// Rename a network interface (Linux `netif_change_name` / `dev_change_name`,
+/// RTNL held): validates the name (expanding `%d` templates), enforces
+/// uniqueness (`EEXIST`), renames its sysfs directory/symlink (emitting a
+/// `"move"` uevent with `DEVPATH_OLD`), updates IPv4 sysctl directories and
+/// FIB rules, and announces `RTM_NEWLINK`. As in Linux 6.8+, renaming is
+/// permitted while the interface is up (`IFF_UP`).
+pub fn dev_change_name(
+    rtnl: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    new_name: &str,
+) -> Result<(), KernelError> {
+    if dev.is_gone() {
+        return Err(KernelError::NoDevice);
+    }
+    if dev.name_eq(new_name) {
+        return Ok(());
+    }
+    let resolved = net.dev_get_valid_name(new_name)?;
+
+    let old_name = dev.name();
+    // Update stored name before sysfs rename so the "move" uevent carries
+    // INTERFACE=<new_name> (Linux netdev_uevent).
+    dev.set_name(rtnl, &resolved);
+    if let Err(e) = crate::net::sysfs::netdev_rename_kobject(dev, &resolved, net.id) {
+        dev.set_name(rtnl, &old_name);
+        return Err(e);
+    }
+    call_netdevice_notifiers(rtnl, net, dev, NetdevEvent::ChangeName);
+    Ok(())
+}
+
+/// Move a network interface to another network namespace (Linux
+/// `__dev_change_net_namespace`, RTNL held): refuses netns-immutable devices
+/// (`lo` -> `EINVAL`), resolves name conflicts via `pat` (or `EEXIST`), closes
+/// and flushes old-netns addresses/routes/ARP/packet-sockets, moves the device
+/// and sysfs entries (emitting `RTM_DELLINK` and `"remove"` uevent in the old
+/// netns, `"add"` uevent and `RTM_NEWLINK` in the target netns).
+pub fn dev_change_net_namespace(
+    rtnl: &RtnlGuard,
+    dev: &Arc<NetDevice>,
+    target: &Arc<NetNamespace>,
+    pat: Option<&str>,
+) -> Result<(), KernelError> {
+    if dev.is_loopback() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if dev.is_gone() {
+        return Err(KernelError::NoDevice);
+    }
+    let Some(old_net) = dev.net() else {
+        return Err(KernelError::NoDevice);
+    };
+    if core::ptr::eq(old_net.as_ref(), target.as_ref()) {
+        return Ok(());
+    }
+
+    let old_name = dev.name();
+    let new_name = if target.get_device(&old_name).is_none() {
+        alloc::string::String::from(&*old_name)
+    } else if let Some(p) = pat.filter(|s| !s.is_empty()) {
+        target.dev_get_valid_name(p)?
+    } else {
+        return Err(KernelError::AlreadyExists);
+    };
+
+    let new_ifindex = target.alloc_ifindex_prefer(rtnl, dev.ifindex());
+
+    // Close device and flush all old-namespace state.
+    dev_close(rtnl, &old_net, dev);
+    old_net.unlist_device(rtnl, dev);
+    call_netdevice_notifiers(rtnl, &old_net, dev, NetdevEvent::Unregister);
+    rtnetlink::notify_dellink(&old_net, dev);
+
+    // Emit "remove" uevent while old name, ifindex, and namespace tag are
+    // intact (Linux __dev_change_net_namespace -> kobject_uevent(KOBJ_REMOVE)).
+    crate::net::sysfs::netdev_uevent_remove(dev);
+
+    // Move identity to target namespace and re-register protocol & sysfs state.
+    dev.set_name(rtnl, &new_name);
+    dev.set_net(target, new_ifindex);
+    call_netdevice_notifiers(rtnl, target, dev, NetdevEvent::Register);
+    target.list_device(rtnl, Arc::clone(dev));
+    // Retag sysfs entries and emit "add" uevent in the target namespace.
+    let _ = crate::net::sysfs::netdev_rename_kobject(dev, &new_name, target.id);
+    rtnetlink::notify_link(target, dev, !0);
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "dev_tests.rs"]
+mod tests;

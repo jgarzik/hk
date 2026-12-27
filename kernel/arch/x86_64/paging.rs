@@ -19,17 +19,17 @@ pub const PAGE_SHIFT: u32 = 12;
 /// Page table entry flags
 pub const PAGE_PRESENT: u64 = 1 << 0;
 pub const PAGE_WRITABLE: u64 = 1 << 1;
-pub const PAGE_USER: u64 = 1 << 2;
+const PAGE_USER: u64 = 1 << 2;
 pub const PAGE_WRITE_THROUGH: u64 = 1 << 3;
 pub const PAGE_CACHE_DISABLE: u64 = 1 << 4;
-pub const PAGE_ACCESSED: u64 = 1 << 5; // Hardware-set: page was accessed
-pub const PAGE_DIRTY: u64 = 1 << 6; // Hardware-set: page was written
+const PAGE_ACCESSED: u64 = 1 << 5; // Hardware-set: page was accessed
+const PAGE_DIRTY: u64 = 1 << 6; // Hardware-set: page was written
 pub const PAGE_HUGE: u64 = 1 << 7;
 /// COW (Copy-on-Write) flag — available OS bit 9
 pub const PAGE_COW: u64 = 1 << 9;
 /// Software bit of a PROT_NONE entry (Linux `_PAGE_PROTNONE`): not present
 /// to the MMU so every user access faults, while preserving its frame.
-pub const PAGE_PROTNONE: u64 = 1 << 10;
+const PAGE_PROTNONE: u64 = 1 << 10;
 pub const PAGE_NO_EXECUTE: u64 = 1 << 63;
 
 /// Mask for physical address in page table entry
@@ -83,7 +83,7 @@ pub const STACK_TOP: u64 = 0x7FFF_FFFF_F000;
 pub const ELF_ET_DYN_BASE: u64 = 0x5555_5555_4000;
 
 /// First PML4 entry of the kernel half
-pub const KERNEL_PML4_START: usize = 256;
+const KERNEL_PML4_START: usize = 256;
 
 /// Convert physical address to virtual address (direct map; Linux `__va`)
 #[inline]

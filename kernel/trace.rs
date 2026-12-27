@@ -130,6 +130,96 @@ crate::percpu! {
 /// Mirror trace events to printk (Linux `tp_printk` boot parameter)
 static TP_PRINTK: AtomicBool = AtomicBool::new(false);
 
+/// Comma-separated `trace_event=` specifications collected during
+/// `cmdline::parse_cmdline` (Linux `bootup_event_buf`). Sized to
+/// `COMMAND_LINE_SIZE` under a spin leaf so early boot does no heap
+/// allocation, never truncates real command lines, and never nests with
+/// `EVENT_MUTEX`. Intentionally not `Copy`/`Clone` so callers cannot put a
+/// 2 KiB stack copy on the 16 KiB kernel stack.
+struct BootEventBuf {
+    buf: [u8; crate::cmdline::COMMAND_LINE_SIZE],
+    len: usize,
+}
+
+impl BootEventBuf {
+    const fn new() -> Self {
+        Self {
+            buf: [0; crate::cmdline::COMMAND_LINE_SIZE],
+            len: 0,
+        }
+    }
+
+    fn push_list(&mut self, list: &str) {
+        for spec in list.split(',').filter(|s| !s.is_empty()) {
+            let need = spec.len() + usize::from(self.len > 0);
+            if self.len + need > self.buf.len() {
+                crate::printkln!(
+                    "WARN: trace: trace_event= buffer full ({} bytes), dropping '{}'",
+                    self.buf.len(),
+                    spec
+                );
+                break;
+            }
+            if self.len > 0 {
+                self.buf[self.len] = b',';
+                self.len += 1;
+            }
+            self.buf[self.len..self.len + spec.len()].copy_from_slice(spec.as_bytes());
+            self.len += spec.len();
+        }
+    }
+
+    #[cfg(test)]
+    fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+static BOOT_EVENTS: crate::sync::Spinlock<BootEventBuf> =
+    crate::sync::Spinlock::new(BootEventBuf::new());
+
+/// Interpret a `tp_printk` boot parameter value (Linux `set_tracepoint_printk`:
+/// bare `tp_printk` or any value other than `0` / `off` enables it).
+fn parse_tp_printk_val(val: Option<&str>) -> bool {
+    val.is_none_or(|v| v != "0" && v != "off")
+}
+
+/// Boot parameter handler for `tp_printk[=<val>]`.
+pub fn setup_tp_printk(val: Option<&str>) {
+    TP_PRINTK.store(parse_tp_printk_val(val), Ordering::Relaxed);
+}
+
+/// Boot parameter handler for `trace_event=<system>[:<event>][,...]`.
+pub fn setup_trace_event(val: Option<&str>) {
+    if let Some(list) = val
+        && !list.is_empty()
+    {
+        BOOT_EVENTS.lock().push_list(list);
+    }
+}
+
+/// Snapshot the boot-time `trace_event=` buffer onto the heap without placing
+/// a `COMMAND_LINE_SIZE` copy on the 16 KiB kernel stack and without
+/// allocating under `BOOT_EVENTS`.
+fn snapshot_boot_events() -> Result<Option<Vec<u8>>, KernelError> {
+    loop {
+        let len = BOOT_EVENTS.lock().len;
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut out = try_vec(len, 0u8)?;
+        let guard = BOOT_EVENTS.lock();
+        if guard.len == len {
+            out.copy_from_slice(&guard.buf[..len]);
+            return Ok(Some(out));
+        }
+    }
+}
+
 /// Events dropped for lack of a ring
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -169,7 +259,7 @@ impl TraceEvent {
         }
     }
 
-    pub fn new_owned(name: String) -> Self {
+    fn new_owned(name: String) -> Self {
         Self {
             name: Cow::Owned(name),
             enabled: AtomicBool::new(false),
@@ -208,7 +298,7 @@ pub struct TraceSystem {
 }
 
 impl TraceSystem {
-    pub fn from_static(sys: &'static StaticTraceSystem) -> Self {
+    fn from_static(sys: &'static StaticTraceSystem) -> Self {
         Self {
             name: Cow::Borrowed(sys.name),
             events: TraceEvents::Static(sys.events),
@@ -230,12 +320,12 @@ impl TraceSystem {
         }
     }
 
-    pub fn iter_events(&self) -> TraceEventIter<'_> {
+    fn iter_events(&self) -> TraceEventIter<'_> {
         TraceEventIter { sys: self, idx: 0 }
     }
 }
 
-pub struct TraceEventIter<'a> {
+struct TraceEventIter<'a> {
     sys: &'a TraceSystem,
     idx: usize,
 }
@@ -335,32 +425,6 @@ fn set_clr(systems: &[&TraceSystem], spec: &str, on: bool) -> Result<(), KernelE
     }
 }
 
-/// Whether `cmdline` enables `tp_printk` (Linux `set_tracepoint_printk`:
-/// `tp_printk` or `tp_printk=<val>` other than `=0` / `=off`; ignores
-/// `tp_printk_stop_on_boot`)
-fn parse_tp_printk(cmdline: &str) -> bool {
-    let mut on = false;
-    for w in cmdline.split_whitespace() {
-        if w == "tp_printk" {
-            on = true;
-        } else if let Some(val) = w.strip_prefix("tp_printk=") {
-            on = val != "0" && val != "off";
-        }
-    }
-    on
-}
-
-/// The `trace_event=` boot parameters' events, comma separated, every
-/// occurrence (Linux setup_trace_event appends them to
-/// bootup_event_buf)
-fn boot_events() -> impl Iterator<Item = &'static str> {
-    crate::cmdline::saved()
-        .split_whitespace()
-        .filter_map(|w| w.strip_prefix("trace_event="))
-        .flat_map(|l| l.split(','))
-        .filter(|e| !e.is_empty())
-}
-
 /// Register a built-in static trace system (thread context, after `init`): its
 /// tracefs directories, then the boot parameter's events among them
 /// (Linux trace_module_add_events, early_enable_events)
@@ -370,6 +434,9 @@ pub fn register_system(sys: &'static StaticTraceSystem) {
 }
 
 fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
+    // Snapshot boot-time `trace_event=` specs before locking `EVENT_MUTEX`
+    // so `BOOT_EVENTS` stays an isolated spin leaf.
+    let boot_events = snapshot_boot_events()?;
     let mut systems = EVENT_MUTEX.lock();
     systems
         .try_reserve(1)
@@ -396,8 +463,12 @@ fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
     };
     let sys_ref = sys.clone();
     systems.push(RegisteredSystem { sys, dir });
-    for spec in boot_events() {
-        let _ = set_clr(&[&*sys_ref], spec, true);
+    if let Some(ref raw) = boot_events
+        && let Ok(list) = core::str::from_utf8(raw)
+    {
+        for spec in list.split(',').filter(|s| !s.is_empty()) {
+            let _ = set_clr(&[&*sys_ref], spec, true);
+        }
     }
     Ok(())
 }
@@ -405,7 +476,7 @@ fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
 /// Unregister a previously registered trace system (Linux
 /// `trace_module_remove_events`): disables every event, removes the system
 /// from `EVENT_MUTEX`, and removes its tracefs subtree outside `EVENT_MUTEX`.
-pub fn unregister_system(sys: &Arc<TraceSystem>) {
+fn unregister_system(sys: &Arc<TraceSystem>) {
     let removed = {
         let mut systems = EVENT_MUTEX.lock();
         for ev in sys.iter_events() {
@@ -575,9 +646,7 @@ pub fn emit(ev: &TraceEvent, args: fmt::Arguments<'_>) {
     if !ev.enabled() {
         return;
     }
-    let Some(cpu) = crate::cpu::try_this_id() else {
-        return;
-    };
+    let cpu = crate::cpu::this_id();
     let Some(ring) = RINGS.get(cpu).get() else {
         DROPPED.fetch_add(1, Ordering::Relaxed);
         return;
@@ -743,8 +812,7 @@ fn reset() {
 /// (the events directory); the rings now if `trace_event=` asks for
 /// events (Linux setup_trace_event expands the ring buffer)
 pub fn init() {
-    TP_PRINTK.store(parse_tp_printk(crate::cmdline::saved()), Ordering::Relaxed);
-    if boot_events().next().is_some() {
+    if !BOOT_EVENTS.lock().is_empty() {
         let _g = EVENT_MUTEX.lock();
         let _ = update_buffers();
     }
@@ -947,14 +1015,28 @@ mod tests {
     }
 
     #[test]
-    fn tp_printk_cmdline() {
-        assert!(!parse_tp_printk("console=ttyS0"));
-        assert!(parse_tp_printk("trace_event=compat tp_printk"));
-        assert!(parse_tp_printk("tp_printk=1"));
-        assert!(!parse_tp_printk("tp_printk=0"));
-        assert!(!parse_tp_printk("tp_printk=off"));
-        assert!(!parse_tp_printk("tp_printk_stop_on_boot"));
-        assert!(!parse_tp_printk("tp_printk tp_printk=off"));
-        assert!(parse_tp_printk("tp_printk=0 tp_printk"));
+    fn tp_printk_and_boot_events() {
+        assert!(parse_tp_printk_val(None));
+        assert!(parse_tp_printk_val(Some("1")));
+        assert!(parse_tp_printk_val(Some("on")));
+        assert!(!parse_tp_printk_val(Some("0")));
+        assert!(!parse_tp_printk_val(Some("off")));
+
+        let mut buf = BootEventBuf::new();
+        assert!(buf.is_empty());
+        buf.push_list("compat,sched:sched_switch,,");
+        buf.push_list("net");
+        assert!(!buf.is_empty());
+        assert_eq!(buf.as_str(), "compat,sched:sched_switch,net");
+
+        // Entries past the old 256-byte limit must be retained up to
+        // COMMAND_LINE_SIZE (2048 bytes).
+        let mut big = BootEventBuf::new();
+        for i in 0..40 {
+            let entry = alloc::format!("subsys{i:02}:event_name_{i:02}");
+            big.push_list(&entry);
+        }
+        assert!(big.len > 512 && big.len <= crate::cmdline::COMMAND_LINE_SIZE);
+        assert!(big.as_str().contains("subsys39:event_name_39"));
     }
 }

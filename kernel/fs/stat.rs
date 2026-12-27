@@ -8,7 +8,7 @@ use crate::util::error::KernelResult;
 use crate::util::pod::FromBytes;
 
 use super::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
-use super::io::fget_raw;
+use crate::task::fdtable::fget_raw;
 
 // Stat structure and helpers
 
@@ -246,22 +246,22 @@ crate::pod!(Statx {
 
 // STATX mask bits - what fields caller wants / kernel provided
 /// Basic stats - everything in normal stat struct
-pub const STATX_BASIC_STATS: u32 = 0x07ff;
+const STATX_BASIC_STATS: u32 = 0x07ff;
 /// Got stx_mnt_id
-pub const STATX_MNT_ID: u32 = 0x1000;
+const STATX_MNT_ID: u32 = 0x1000;
 /// Want/got direct I/O alignment (stx_dio_mem_align,
 /// stx_dio_offset_align)
-pub const STATX_DIOALIGN: u32 = 0x2000;
+const STATX_DIOALIGN: u32 = 0x2000;
 /// Got the never-reused mount id in stx_mnt_id
-pub const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
+const STATX_MNT_ID_UNIQUE: u32 = 0x4000;
 /// Path is the root of a mount (stx_attributes / stx_attributes_mask)
-pub const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
+const STATX_ATTR_MOUNT_ROOT: u64 = 0x0000_2000;
 
 // AT_* flags used by statx
 /// Force sync
-pub const AT_STATX_FORCE_SYNC: i32 = 0x2000;
+const AT_STATX_FORCE_SYNC: i32 = 0x2000;
 /// Don't sync
-pub const AT_STATX_DONT_SYNC: i32 = 0x4000;
+const AT_STATX_DONT_SYNC: i32 = 0x4000;
 /// The sync type bits
 const AT_STATX_SYNC_TYPE: i32 = AT_STATX_FORCE_SYNC | AT_STATX_DONT_SYNC;
 

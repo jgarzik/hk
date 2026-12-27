@@ -627,7 +627,7 @@ impl<T: ?Sized> RwSem<T> {
     /// Shared acquire with an explicit lockdep nesting subclass
     /// (Linux `down_read_nested`).
     #[track_caller]
-    pub fn down_read_nested(&self, subclass: u8) {
+    fn down_read_nested(&self, subclass: u8) {
         might_sleep();
         let at = core::panic::Location::caller();
         lockdep::sleep_check(self.addr(), self.class, subclass, at);
@@ -657,7 +657,7 @@ impl<T: ?Sized> RwSem<T> {
     /// Exclusive acquire with an explicit lockdep nesting subclass
     /// (Linux `down_write_nested`).
     #[track_caller]
-    pub fn down_write_nested(&self, subclass: u8) {
+    fn down_write_nested(&self, subclass: u8) {
         might_sleep();
         let at = core::panic::Location::caller();
         lockdep::sleep_check(self.addr(), self.class, subclass, at);
@@ -680,7 +680,14 @@ impl<T: ?Sized> RwSem<T> {
     /// Shared hold (Linux down_read)
     #[track_caller]
     pub fn read(&self) -> RwSemReadGuard<'_, T> {
-        self.down_read_nested(0);
+        self.read_nested(0)
+    }
+
+    /// Shared hold with an explicit lockdep nesting subclass (Linux
+    /// `down_read_nested`).
+    #[track_caller]
+    pub fn read_nested(&self, subclass: u8) -> RwSemReadGuard<'_, T> {
+        self.down_read_nested(subclass);
         RwSemReadGuard {
             s: self,
             _not_send: PhantomData,
@@ -690,7 +697,14 @@ impl<T: ?Sized> RwSem<T> {
     /// Exclusive hold (Linux down_write)
     #[track_caller]
     pub fn write(&self) -> RwSemWriteGuard<'_, T> {
-        self.down_write_nested(0);
+        self.write_nested(0)
+    }
+
+    /// Exclusive hold with an explicit lockdep nesting subclass (Linux
+    /// `down_write_nested`).
+    #[track_caller]
+    pub fn write_nested(&self, subclass: u8) -> RwSemWriteGuard<'_, T> {
+        self.down_write_nested(subclass);
         RwSemWriteGuard {
             s: self,
             _not_send: PhantomData,

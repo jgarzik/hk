@@ -22,7 +22,7 @@ use super::{jobctrl, pty, vt};
 
 /// Policy defining how a TTY character device node resolves and opens its target
 /// [`Tty`] (and reports its owning module).
-pub trait TtyOpenPolicy: Send + Sync {
+pub trait TtyOpenPolicy: Send + Sync + 'static {
     /// Owning loadable module, if this device node belongs to a `.ko`.
     fn owner(&self) -> Option<Arc<crate::module::Module>> {
         None
@@ -123,7 +123,7 @@ struct ConsolePolicy;
 
 impl TtyOpenPolicy for ConsolePolicy {
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
-        let tty = crate::console::console_device().ok_or(KernelError::NoDevice)?;
+        let tty = crate::printk::console::console_device().ok_or(KernelError::NoDevice)?;
         Redirect::open(file, tty, Via::Console)
     }
 }
@@ -134,9 +134,9 @@ impl TtyOpenPolicy for ConsolePolicy {
 /// `/dev/console`, `/dev/ptmx`, `/sys/class/tty`, and virtual terminals.
 /// Called from `chr_dev_init()` after heap and workqueues are available.
 pub fn init_tty_chardevs() {
-    use crate::fs::chardev::{major, register_chardev};
+    use crate::fs::chardev::{MINORBITS, major, register_chardev, register_chardev_region};
 
-    crate::console::init_null_console();
+    crate::printk::console::init_null_console();
     vt::con_init();
     for tty in crate::arch::serial_ttys() {
         let _ = register_chardev(tty.dev(), arc_nofail(tty_chardev(tty.clone())));
@@ -158,6 +158,13 @@ pub fn init_tty_chardevs() {
     let _ = register_chardev(
         DevId::new(major::TTYAUX, 2),
         arc_nofail(TtyCharNode(pty::PtmxPolicy)),
+    );
+
+    // Register Unix98 pty slave range (/dev/pts/*, major 136, all 2^20 minors)
+    let _ = register_chardev_region(
+        DevId::new(major::UNIX98_PTY_SLAVE_MAJOR, 0),
+        1u32 << MINORBITS,
+        pty::pts_chardev(),
     );
 
     TTY_CLASS.call_once(|| {

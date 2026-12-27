@@ -46,7 +46,7 @@ impl SharedRegion {
         for i in 0..pages {
             // SAFETY: a fresh frame of ours, not yet shared
             unsafe {
-                crate::mm::alloc::page::clear_page(crate::mm::PhysAddr::new(
+                crate::mm::alloc::folio::clear_page(crate::mm::PhysAddr::new(
                     phys + i as u64 * PAGE_SIZE,
                 ))
             };

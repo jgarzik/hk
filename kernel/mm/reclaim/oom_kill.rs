@@ -55,9 +55,9 @@ use crate::task::Task;
 use crate::task::tasklist::TaskRef;
 
 /// Minimum `oom_score_adj`: completely exempt from OOM killing
-pub const OOM_SCORE_ADJ_MIN: i16 = -1000;
+const OOM_SCORE_ADJ_MIN: i16 = -1000;
 /// Maximum `oom_score_adj`
-pub const OOM_SCORE_ADJ_MAX: i16 = 1000;
+const OOM_SCORE_ADJ_MAX: i16 = 1000;
 
 /// Global OOM serialization mutex (Linux `oom_lock`)
 static OOM_LOCK: Mutex<()> = Mutex::new(());
@@ -97,7 +97,7 @@ pub enum OomScope {
 /// Returns `None` when `adj <= OOM_SCORE_ADJ_MIN`. Signed `i64` preserves
 /// relative ordering between negative `oom_score_adj` tasks.
 #[inline]
-pub fn compute_badness(points: u64, adj: i16, totalpages: u64) -> Option<i64> {
+fn compute_badness(points: u64, adj: i16, totalpages: u64) -> Option<i64> {
     if adj <= OOM_SCORE_ADJ_MIN {
         return None;
     }
@@ -110,7 +110,7 @@ pub fn compute_badness(points: u64, adj: i16, totalpages: u64) -> Option<i64> {
 /// Convert raw `oom_badness` points into `/proc/<pid>/oom_score`
 /// (Linux `fs/proc/base.c::proc_oom_score`, `0..=2000`, `0` for `-1000`).
 #[inline]
-pub fn badness_to_proc_score(points: Option<i64>, totalpages: u64) -> u64 {
+fn badness_to_proc_score(points: Option<i64>, totalpages: u64) -> u64 {
     let Some(pts) = points else {
         return 0;
     };
@@ -196,11 +196,11 @@ fn in_vfork(t: &Task, mm: *const Mm) -> bool {
 /// kernel thread, `oom_score_adj` -1000, an address space already
 /// reaped, the child of a vfork) or has no live address space
 #[cfg(not(test))]
-pub fn oom_badness(t: &Task, totalpages: u64) -> Option<i64> {
+fn oom_badness(t: &Task, totalpages: u64) -> Option<i64> {
     if oom_unkillable_task(t) {
         return None;
     }
-    let adj = t.cpu_group()?.oom_score_adj();
+    let adj = t.signal()?.oom_score_adj();
     if adj <= OOM_SCORE_ADJ_MIN {
         return None;
     }
@@ -232,18 +232,16 @@ pub fn proc_oom_score(_t: &Task) -> u64 {
 }
 
 /// Outcome of scanning candidate tasks
-#[cfg(not(test))]
-enum SelectResult {
+enum SelectResult<H> {
     /// A victim is not torn down yet: wait for it
     InProgress,
     /// Best victim found (any thread of it)
-    Victim(TaskRef),
+    Victim(H),
     /// No killable candidate exists
     None,
 }
 
 /// What one process means to the choice (Linux `oom_evaluate_task`)
-#[cfg(not(test))]
 enum Eval {
     /// Not a candidate
     Skip,
@@ -251,6 +249,56 @@ enum Eval {
     Abort,
     /// A candidate with these points
     Points(i64),
+}
+
+/// Outcome of scanning for live processes sharing the victim's `mm`.
+enum SharerScan<H> {
+    Found(H),
+    Done { can_reap: bool },
+}
+
+/// Environment seam for OOM selection, killing, sharer teardown, and reaping
+/// (matching `vmscan::ReclaimOps`). Monomorphized over zero-sized
+/// [`KernelOomOps`] in production and over an in-memory mock in host tests.
+trait OomOps {
+    type Task: ?Sized;
+    type TaskHandle;
+    type Mm: Clone;
+    type Scope;
+
+    fn totalpages(&self, scope: &Self::Scope) -> u64;
+    fn is_system_scope(&self, scope: &Self::Scope) -> bool;
+    /// If the current task is already dying and will free its memory, queue it
+    /// for the OOM reaper, mark it as an OOM victim, and return `true`.
+    fn current_will_free_mem_and_mark(&mut self) -> bool;
+    fn current_is_noio(&self) -> bool;
+    fn with_memalloc<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R;
+    fn find_victim(
+        &self,
+        scope: &Self::Scope,
+        eval: impl Fn(&Self::Task) -> Eval,
+    ) -> SelectResult<Self::TaskHandle>;
+    fn oom_victim_reaped(&self, t: &Self::Task) -> Option<bool>;
+    fn oom_badness(&self, t: &Self::Task, totalpages: u64) -> Option<i64>;
+    fn task_will_free_mem(&self, t: &Self::TaskHandle) -> Option<Self::Mm>;
+    fn task_mm(&self, t: &Self::TaskHandle) -> Option<Self::Mm>;
+    fn mark_oom_victim(&mut self, t: &Self::TaskHandle, mm: Self::Mm);
+    fn queue_oom_reaper(&mut self, t: &Self::TaskHandle, mm: &Self::Mm);
+    fn set_mm_oom_skip(&mut self, mm: &Self::Mm);
+    fn log_already_exiting(&mut self, victim: &Self::TaskHandle, scope: &Self::Scope);
+    fn log_and_kill_victim(
+        &mut self,
+        victim: &Self::TaskHandle,
+        mm: &Self::Mm,
+        scope: &Self::Scope,
+    );
+    fn next_sharer(&self, victim: &Self::TaskHandle, mm: &Self::Mm)
+    -> SharerScan<Self::TaskHandle>;
+    fn kill_sharer(&mut self, sharer: &Self::TaskHandle) -> bool;
+    fn on_system_deadlock(&mut self);
+    fn reap_try_mm(&mut self, mm: &Self::Mm) -> bool;
+    fn sleep_reap_retry(&mut self);
+    fn log_reap_failed(&mut self, mm: &Self::Mm);
 }
 
 #[cfg(not(test))]
@@ -278,18 +326,18 @@ impl OomScope {
 }
 
 /// Linux `oom_evaluate_task` for the process of thread `t`
-#[cfg(not(test))]
-fn oom_evaluate(t: &Task, totalpages: u64) -> Eval {
+fn oom_evaluate<O: OomOps>(ops: &O, t: &O::Task, totalpages: u64) -> Eval {
     // Already an OOM victim: until `exit_mmap()` has freed its pages
     // (`MMF_OOM_SKIP`), wait for it instead of killing a bystander
     // (Linux `tsk_is_oom_victim`). This holds even after SIGKILL is
     // dequeued and `exit_mm()` drops `mm_users` to 0.
-    if let Some(reaped) = t.cpu_group().and_then(|s| s.oom_victim_reaped()) {
+    if let Some(reaped) = ops.oom_victim_reaped(t) {
         return if reaped { Eval::Skip } else { Eval::Abort };
     }
     // A task that is dying of something else is a candidate like any
     // other: chosen, it is marked instead of killed (`oom_kill_process`)
-    oom_badness(t, totalpages).map_or(Eval::Skip, Eval::Points)
+    ops.oom_badness(t, totalpages)
+        .map_or(Eval::Skip, Eval::Points)
 }
 
 /// The current task's process is an OOM victim (Linux
@@ -300,7 +348,7 @@ fn oom_evaluate(t: &Task, totalpages: u64) -> Eval {
 #[cfg(not(test))]
 pub fn current_is_victim() -> bool {
     crate::task::current::current()
-        .cpu_group()
+        .signal()
         .is_some_and(|s| s.oom_victim_reaped().is_some())
 }
 
@@ -318,7 +366,7 @@ pub fn current_is_victim() -> bool {
 /// is no dump under way to exclude (Linux sig->core_state).
 #[cfg(not(test))]
 fn task_exiting(t: &Task) -> bool {
-    let Some(sig) = t.cpu_group() else {
+    let Some(sig) = t.signal() else {
         return false;
     };
     if matches!(sig.group_exit(), crate::signal::GroupExit::Exit(_)) {
@@ -376,7 +424,7 @@ fn task_will_free_mem(t: &Task) -> Option<Arc<Mm>> {
 /// from the reserves.
 #[cfg(not(test))]
 fn mark_oom_victim(t: &Task, mm: Arc<Mm>) {
-    if let Some(sig) = t.cpu_group() {
+    if let Some(sig) = t.signal() {
         sig.set_oom_mm(mm);
     }
 }
@@ -390,7 +438,6 @@ const OOM_REAPER_DELAY: u64 = 2000 / crate::task::sched::TICK_MS;
 
 /// How often the reaper tries for a victim's mmap_lock, a tenth of a
 /// second apart (Linux MAX_OOM_REAP_RETRIES, HZ/10)
-#[cfg(not(test))]
 const MAX_OOM_REAP_RETRIES: u32 = 10;
 #[cfg(not(test))]
 const OOM_REAP_RETRY_TICKS: u64 = 100 / crate::task::sched::TICK_MS;
@@ -467,19 +514,22 @@ fn oom_reap_task_mm(mm: &Arc<Mm>) -> bool {
 /// Reap one victim (Linux `oom_reap_task`): a few tries for its
 /// mmap_lock, and then, reaped or not, it is hidden from the OOM
 /// killer (`MMF_OOM_SKIP`), so that the next victim can be chosen
-#[cfg(not(test))]
-fn oom_reap_task(mm: Arc<Mm>) {
-    use crate::task::sched::{get_ticks, sleep_current_until};
+fn oom_reap_task_with<O: OomOps>(ops: &mut O, mm: &O::Mm) {
     let mut attempts = 0;
-    while !oom_reap_task_mm(&mm) {
+    while !ops.reap_try_mm(mm) {
         attempts += 1;
         if attempts == MAX_OOM_REAP_RETRIES {
-            crate::printkln!("oom_reaper: unable to reap pid:{}", mm.oom_reap_pid());
+            ops.log_reap_failed(mm);
             break;
         }
-        sleep_current_until(get_ticks() + OOM_REAP_RETRY_TICKS);
+        ops.sleep_reap_retry();
     }
-    mm.set_oom_skip();
+    ops.set_mm_oom_skip(mm);
+}
+
+#[cfg(not(test))]
+fn oom_reap_task(mm: Arc<Mm>) {
+    oom_reap_task_with(&mut KernelOomOps, &mm);
 }
 
 /// The reaper thread (Linux `oom_reaper`)
@@ -514,26 +564,211 @@ pub fn start_oom_reaper() {
     }
 }
 
-/// The process to kill in `scope` (Linux `select_bad_process`): the
-/// task list walked under RCU, the best candidate so far borrowed from
-/// it, and a reference taken only to the one chosen, at the end (Linux
-/// `get_task_struct` under `rcu_read_lock`). Nothing is allocated and
-/// no task reference is dropped inside the walk.
+/// Production OOM backend (zero-sized: fully inlined by monomorphization).
 #[cfg(not(test))]
-fn select_bad_process(scope: &OomScope) -> SelectResult {
-    let totalpages = scope.totalpages();
-    let g = crate::sync::rcu::read_lock();
-    let mut best: Option<(&Task, i64)> = None;
-    for t in crate::task::tasklist::for_each_task_rcu(&g).filter(|t| scope.candidate(t)) {
-        match oom_evaluate(t, totalpages) {
-            Eval::Abort => return SelectResult::InProgress,
-            Eval::Points(p) if best.is_none_or(|(_, b)| p > b) => best = Some((t, p)),
-            _ => {}
-        }
+struct KernelOomOps;
+
+#[cfg(not(test))]
+impl OomOps for KernelOomOps {
+    type Task = Task;
+    type TaskHandle = TaskRef;
+    type Mm = Arc<Mm>;
+    type Scope = OomScope;
+
+    #[inline]
+    fn totalpages(&self, scope: &Self::Scope) -> u64 {
+        scope.totalpages()
     }
-    best.map_or(SelectResult::None, |(t, _)| {
-        SelectResult::Victim(crate::task::tasklist::task_ref(t))
-    })
+
+    #[inline]
+    fn is_system_scope(&self, scope: &Self::Scope) -> bool {
+        matches!(scope, OomScope::System)
+    }
+
+    #[inline]
+    fn current_will_free_mem_and_mark(&mut self) -> bool {
+        let me = crate::task::current::current();
+        if let Some(mm) = task_will_free_mem(&me) {
+            queue_oom_reaper(&me, &mm);
+            mark_oom_victim(&me, mm);
+            return true;
+        }
+        false
+    }
+
+    #[inline]
+    fn current_is_noio(&self) -> bool {
+        crate::task::current::current().has_flag(crate::task::pf::MEMALLOC_NOIO)
+    }
+
+    #[inline]
+    fn with_memalloc<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || f(self))
+    }
+
+    fn find_victim(
+        &self,
+        scope: &Self::Scope,
+        eval: impl Fn(&Self::Task) -> Eval,
+    ) -> SelectResult<Self::TaskHandle> {
+        let g = crate::sync::rcu::read_lock();
+        let mut best: Option<(&Task, i64)> = None;
+        for t in crate::task::tasklist::for_each_task_rcu(&g).filter(|t| scope.candidate(t)) {
+            match eval(t) {
+                Eval::Abort => return SelectResult::InProgress,
+                Eval::Points(p) if best.is_none_or(|(_, b)| p > b) => best = Some((t, p)),
+                _ => {}
+            }
+        }
+        best.map_or(SelectResult::None, |(t, _)| {
+            SelectResult::Victim(crate::task::tasklist::task_ref(t))
+        })
+    }
+
+    #[inline]
+    fn oom_victim_reaped(&self, t: &Self::Task) -> Option<bool> {
+        t.signal().and_then(|s| s.oom_victim_reaped())
+    }
+
+    #[inline]
+    fn oom_badness(&self, t: &Self::Task, totalpages: u64) -> Option<i64> {
+        oom_badness(t, totalpages)
+    }
+
+    #[inline]
+    fn task_will_free_mem(&self, t: &Self::TaskHandle) -> Option<Self::Mm> {
+        task_will_free_mem(t)
+    }
+
+    #[inline]
+    fn task_mm(&self, t: &Self::TaskHandle) -> Option<Self::Mm> {
+        with_task_mm(t, |_, m| m.clone())
+    }
+
+    #[inline]
+    fn mark_oom_victim(&mut self, t: &Self::TaskHandle, mm: Self::Mm) {
+        mark_oom_victim(t, mm);
+    }
+
+    #[inline]
+    fn queue_oom_reaper(&mut self, t: &Self::TaskHandle, mm: &Self::Mm) {
+        queue_oom_reaper(t, mm);
+    }
+
+    #[inline]
+    fn set_mm_oom_skip(&mut self, mm: &Self::Mm) {
+        mm.set_oom_skip();
+    }
+
+    fn log_already_exiting(&mut self, victim: &Self::TaskHandle, scope: &Self::Scope) {
+        let prefix = match scope {
+            OomScope::System => "Out of memory",
+            OomScope::Memcg { .. } => "Memory cgroup out of memory",
+        };
+        crate::printkln!(
+            "{}: OOM victim {} is already exiting. Skip killing the task",
+            prefix,
+            victim.pid
+        );
+    }
+
+    fn log_and_kill_victim(
+        &mut self,
+        victim: &Self::TaskHandle,
+        mm: &Self::Mm,
+        scope: &Self::Scope,
+    ) {
+        let prefix = match scope {
+            OomScope::System => "Out of memory",
+            OomScope::Memcg { .. } => "Memory cgroup out of memory",
+        };
+        let adj = victim.signal().map_or(0, |s| s.oom_score_adj());
+        let comm_raw = victim.task_lock().comm();
+        let comm = crate::fs::name::Escaped(until_nul(&comm_raw));
+        let rss_kb = mm.rss_pages() * (crate::mm::PAGE_SIZE / 1024);
+        let (sw_tot, sw_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
+        let lru = crate::mm::reclaim::lru::LRUVEC.counts();
+        crate::printkln!(
+            "{}: Killed process {} ({}) anon-rss:{}kB, oom_score_adj:{} [swap:{}/{}kB lru:ia={},aa={},if={},af={}]",
+            prefix,
+            victim.pid,
+            comm,
+            rss_kb,
+            adj,
+            sw_free * 4,
+            sw_tot * 4,
+            lru[0],
+            lru[1],
+            lru[2],
+            lru[3],
+        );
+        let _ = crate::signal::send_group_sig_info(
+            victim,
+            crate::signal::SIGKILL,
+            crate::signal::SendInfo::Kernel,
+        );
+    }
+
+    fn next_sharer(
+        &self,
+        victim: &Self::TaskHandle,
+        mm: &Self::Mm,
+    ) -> SharerScan<Self::TaskHandle> {
+        let rcu = crate::sync::rcu::read_lock();
+        let mut can_reap = true;
+        for p in crate::task::tasklist::for_each_task_rcu(&rcu) {
+            if p.tid() != p.pid || p.pid == victim.pid || p.has_flag(crate::task::pf::KTHREAD) {
+                continue;
+            }
+            if !process_shares_mm(p, mm) || task_exiting(p) {
+                continue;
+            }
+            if is_global_init(p) {
+                can_reap = false;
+                continue;
+            }
+            return SharerScan::Found(crate::task::tasklist::task_ref(p));
+        }
+        SharerScan::Done { can_reap }
+    }
+
+    fn kill_sharer(&mut self, sharer: &Self::TaskHandle) -> bool {
+        crate::printkln!(
+            "Out of memory: Killed process {} sharing the victim's memory",
+            sharer.pid
+        );
+        let sent = crate::signal::send_group_sig_info(
+            sharer,
+            crate::signal::SIGKILL,
+            crate::signal::SendInfo::Kernel,
+        );
+        sent.is_ok() && task_exiting(sharer)
+    }
+
+    fn on_system_deadlock(&mut self) {
+        panic!("Out of memory and no killable processes: system is deadlocked on memory");
+    }
+
+    fn reap_try_mm(&mut self, mm: &Self::Mm) -> bool {
+        oom_reap_task_mm(mm)
+    }
+
+    fn sleep_reap_retry(&mut self) {
+        use crate::task::sched::{get_ticks, sleep_current_until};
+        sleep_current_until(get_ticks() + OOM_REAP_RETRY_TICKS);
+    }
+
+    fn log_reap_failed(&mut self, mm: &Self::Mm) {
+        crate::printkln!("oom_reaper: unable to reap pid:{}", mm.oom_reap_pid());
+    }
+}
+
+/// The process to kill in `scope` (Linux `select_bad_process`): walks
+/// candidates via `ops.find_victim` (in kernel: in-place under RCU with zero
+/// allocation).
+fn select_bad_process<O: OomOps>(ops: &O, scope: &O::Scope) -> SelectResult<O::TaskHandle> {
+    let totalpages = ops.totalpages(scope);
+    ops.find_victim(scope, |t| oom_evaluate(ops, t, totalpages))
 }
 
 /// Kill the selected victim and log in Linux `oom_kill_process` format;
@@ -552,57 +787,24 @@ fn select_bad_process(scope: &OomScope) -> SelectResult {
 /// Reserve access for the victim's threads is granted in the page
 /// allocator through `current_is_victim` (never writing another task's
 /// `Task.flags`).
-#[cfg(not(test))]
-fn oom_kill_process(victim: &Task, scope: &OomScope) -> bool {
-    if let Some(mm) = task_will_free_mem(victim) {
-        queue_oom_reaper(victim, &mm);
-        mark_oom_victim(victim, mm);
+fn oom_kill_process<O: OomOps>(ops: &mut O, victim: &O::TaskHandle, scope: &O::Scope) -> bool {
+    if let Some(mm) = ops.task_will_free_mem(victim) {
+        ops.queue_oom_reaper(victim, &mm);
+        ops.mark_oom_victim(victim, mm);
         return false;
     }
-    let prefix = match scope {
-        OomScope::System => "Out of memory",
-        OomScope::Memcg { .. } => "Memory cgroup out of memory",
-    };
     // A count reference (Linux mmgrab under find_lock_task_mm)
-    let Some(mm) = with_task_mm(victim, |_, m| m.clone()) else {
-        crate::printkln!(
-            "{}: OOM victim {} is already exiting. Skip killing the task",
-            prefix,
-            victim.pid
-        );
+    let Some(mm) = ops.task_mm(victim) else {
+        ops.log_already_exiting(victim, scope);
         return false;
     };
-    let adj = victim.cpu_group().map_or(0, |s| s.oom_score_adj());
-    mark_oom_victim(victim, mm.clone());
-    let comm_raw = victim.task_lock().comm();
-    let comm = crate::fs::name::Escaped(until_nul(&comm_raw));
-    let rss_kb = mm.rss_pages() * (crate::mm::PAGE_SIZE / 1024);
-    let (sw_tot, sw_free) = crate::mm::reclaim::swap::swapfile::swap_totals();
-    let lru = crate::mm::reclaim::lru::LRUVEC.counts();
-    crate::printkln!(
-        "{}: Killed process {} ({}) anon-rss:{}kB, oom_score_adj:{} [swap:{}/{}kB lru:ia={},aa={},if={},af={}]",
-        prefix,
-        victim.pid,
-        comm,
-        rss_kb,
-        adj,
-        sw_free * 4,
-        sw_tot * 4,
-        lru[0],
-        lru[1],
-        lru[2],
-        lru[3],
-    );
-    let _ = crate::signal::send_group_sig_info(
-        victim,
-        crate::signal::SIGKILL,
-        crate::signal::SendInfo::Kernel,
-    );
-    if kill_sharers(victim, &mm) {
-        queue_oom_reaper(victim, &mm);
+    ops.mark_oom_victim(victim, mm.clone());
+    ops.log_and_kill_victim(victim, &mm, scope);
+    if kill_sharers(ops, victim, &mm) {
+        ops.queue_oom_reaper(victim, &mm);
     } else {
         // "can_oom_reap = false": hidden from the OOM killer at once
-        mm.set_oom_skip();
+        ops.set_mm_oom_skip(&mm);
     }
     true
 }
@@ -613,48 +815,17 @@ fn oom_kill_process(victim: &Task, scope: &OomScope) -> bool {
 /// memory really goes and the reaper may take it. False if one of them
 /// is the global init, which is not killed: the address space is then
 /// not reaped. A PID namespace's init is killed like any other process.
-/// One at a time, the signal sent
-/// outside the RCU walk that finds it; a fatal signal starts the
-/// group's exit when it is sent, so the walk does not find it again.
-#[cfg(not(test))]
-fn kill_sharers(victim: &Task, mm: &Arc<Mm>) -> bool {
-    let mut can_reap = true;
+fn kill_sharers<O: OomOps>(ops: &mut O, victim: &O::TaskHandle, mm: &O::Mm) -> bool {
     loop {
-        let next = {
-            let rcu = crate::sync::rcu::read_lock();
-            let mut found = None;
-            for p in crate::task::tasklist::for_each_task_rcu(&rcu) {
-                if p.tid() != p.pid || p.pid == victim.pid || p.has_flag(crate::task::pf::KTHREAD) {
-                    continue;
+        match ops.next_sharer(victim, mm) {
+            SharerScan::Done { can_reap } => return can_reap,
+            SharerScan::Found(p) => {
+                // Not exiting after all: it keeps the memory, and the walk
+                // would find it again
+                if !ops.kill_sharer(&p) {
+                    return false;
                 }
-                if !process_shares_mm(p, mm) || task_exiting(p) {
-                    continue;
-                }
-                if is_global_init(p) {
-                    can_reap = false;
-                    continue;
-                }
-                found = Some(crate::task::tasklist::task_ref(p));
-                break;
             }
-            found
-        };
-        let Some(p) = next else {
-            return can_reap;
-        };
-        crate::printkln!(
-            "Out of memory: Killed process {} sharing the victim's memory",
-            p.pid
-        );
-        let sent = crate::signal::send_group_sig_info(
-            &p,
-            crate::signal::SIGKILL,
-            crate::signal::SendInfo::Kernel,
-        );
-        // Not exiting after all: it keeps the memory, and the walk
-        // would find it again
-        if sent.is_err() || !task_exiting(&p) {
-            return false;
         }
     }
 }
@@ -670,6 +841,30 @@ pub enum OomResult {
     NoVictim,
 }
 
+/// Core Linux `out_of_memory` policy, parameterized over [`OomOps`].
+fn out_of_memory_with<O: OomOps>(ops: &mut O, scope: &O::Scope) -> OomResult {
+    if ops.current_will_free_mem_and_mark() {
+        return OomResult::InProgress;
+    }
+    if ops.is_system_scope(scope) && ops.current_is_noio() {
+        return OomResult::InProgress;
+    }
+
+    // Under PF_MEMALLOC, so the kill's signal queue entry and log
+    // record have the reserves and never re-enter direct reclaim while
+    // holding OOM_LOCK (choosing allocates nothing)
+    let res = ops.with_memalloc(|ops| match select_bad_process(ops, scope) {
+        SelectResult::InProgress => OomResult::InProgress,
+        SelectResult::Victim(task) if oom_kill_process(ops, &task, scope) => OomResult::Killed,
+        SelectResult::Victim(_) => OomResult::InProgress,
+        SelectResult::None => OomResult::NoVictim,
+    });
+    if res == OomResult::NoVictim && ops.is_system_scope(scope) {
+        ops.on_system_deadlock();
+    }
+    res
+}
+
 /// Invoke the OOM killer for `scope` (Linux `out_of_memory`, in its
 /// order), under the OOM lock, which the caller holds, and gives up
 /// before it lets the victim have the CPU:
@@ -681,38 +876,16 @@ pub enum OomResult {
 /// - a victim not yet torn down ends the choice (`oom_evaluate`);
 /// - only then, system-wide with nothing to kill, is it the end (Linux:
 ///   "System is deadlocked on memory").
-#[cfg(not(test))]
 pub fn out_of_memory(_held: &OomLock, scope: OomScope) -> OomResult {
-    let me = crate::task::current::current();
-    if let Some(mm) = task_will_free_mem(&me) {
-        queue_oom_reaper(&me, &mm);
-        mark_oom_victim(&me, mm);
-        return OomResult::InProgress;
+    #[cfg(not(test))]
+    {
+        out_of_memory_with(&mut KernelOomOps, &scope)
     }
-    if matches!(scope, OomScope::System) && me.has_flag(crate::task::pf::MEMALLOC_NOIO) {
-        return OomResult::InProgress;
+    #[cfg(test)]
+    {
+        let _ = scope;
+        OomResult::NoVictim
     }
-
-    // Under PF_MEMALLOC, so the kill's signal queue entry and log
-    // record have the reserves and never re-enter direct reclaim while
-    // holding OOM_LOCK (choosing allocates nothing)
-    let res = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-        match select_bad_process(&scope) {
-            SelectResult::InProgress => OomResult::InProgress,
-            SelectResult::Victim(task) if oom_kill_process(&task, &scope) => OomResult::Killed,
-            SelectResult::Victim(_) => OomResult::InProgress,
-            SelectResult::None => OomResult::NoVictim,
-        }
-    });
-    if res == OomResult::NoVictim && matches!(scope, OomScope::System) {
-        panic!("Out of memory and no killable processes: system is deadlocked on memory");
-    }
-    res
-}
-
-#[cfg(test)]
-pub fn out_of_memory(_held: &OomLock, _scope: OomScope) -> OomResult {
-    OomResult::NoVictim
 }
 
 #[cfg(test)]
@@ -748,5 +921,417 @@ mod tests {
             666
         );
         assert!(badness_to_proc_score(compute_badness(9_000, 500, total), total) <= 2000);
+    }
+
+    #[derive(Clone)]
+    struct MockTask {
+        pid: u32,
+        kthread: bool,
+        adj: i16,
+        mm_id: Option<u32>,
+        in_vfork: bool,
+        exiting: bool,
+        noio: bool,
+        oom_victim_mm: Option<u32>,
+    }
+
+    impl MockTask {
+        fn user(pid: u32, mm_id: u32, adj: i16) -> Self {
+            Self {
+                pid,
+                kthread: false,
+                adj,
+                mm_id: Some(mm_id),
+                in_vfork: false,
+                exiting: false,
+                noio: false,
+                oom_victim_mm: None,
+            }
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct MockMm {
+        id: u32,
+        points: u64,
+        oom_skip: bool,
+    }
+
+    #[derive(Clone, Copy)]
+    enum MockScope {
+        System,
+        Memcg { limit_pages: u64 },
+    }
+
+    struct TestOomOps {
+        tasks: alloc::vec::Vec<MockTask>,
+        mms: alloc::vec::Vec<MockMm>,
+        current_idx: usize,
+        killed: alloc::vec::Vec<u32>,
+        reaped_queued: alloc::vec::Vec<u32>,
+        already_exiting_logged: alloc::vec::Vec<u32>,
+        deadlocked: bool,
+        reap_succeeds_after: u32,
+        reap_attempts: u32,
+        reap_sleeps: u32,
+        reap_failed_logged: bool,
+    }
+
+    impl TestOomOps {
+        fn new(tasks: alloc::vec::Vec<MockTask>, mms: alloc::vec::Vec<MockMm>) -> Self {
+            Self {
+                tasks,
+                mms,
+                current_idx: 0,
+                killed: alloc::vec::Vec::new(),
+                reaped_queued: alloc::vec::Vec::new(),
+                already_exiting_logged: alloc::vec::Vec::new(),
+                deadlocked: false,
+                reap_succeeds_after: 1,
+                reap_attempts: 0,
+                reap_sleeps: 0,
+                reap_failed_logged: false,
+            }
+        }
+
+        fn mm(&self, id: u32) -> &MockMm {
+            self.mms.iter().find(|m| m.id == id).unwrap()
+        }
+
+        fn mm_mut(&mut self, id: u32) -> &mut MockMm {
+            self.mms.iter_mut().find(|m| m.id == id).unwrap()
+        }
+    }
+
+    impl OomOps for TestOomOps {
+        type Task = MockTask;
+        type TaskHandle = usize;
+        type Mm = u32;
+        type Scope = MockScope;
+
+        fn totalpages(&self, scope: &Self::Scope) -> u64 {
+            match *scope {
+                MockScope::System => 10_000,
+                MockScope::Memcg { limit_pages } => limit_pages.max(1),
+            }
+        }
+
+        fn is_system_scope(&self, scope: &Self::Scope) -> bool {
+            matches!(scope, MockScope::System)
+        }
+
+        fn current_will_free_mem_and_mark(&mut self) -> bool {
+            let Some(me) = (self.current_idx < self.tasks.len()).then_some(self.current_idx) else {
+                return false;
+            };
+            if let Some(mm) = self.task_will_free_mem(&me) {
+                self.queue_oom_reaper(&me, &mm);
+                self.mark_oom_victim(&me, mm);
+                return true;
+            }
+            false
+        }
+
+        fn current_is_noio(&self) -> bool {
+            self.tasks.get(self.current_idx).is_some_and(|t| t.noio)
+        }
+
+        fn with_memalloc<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+            f(self)
+        }
+
+        fn find_victim(
+            &self,
+            _scope: &Self::Scope,
+            eval: impl Fn(&Self::Task) -> Eval,
+        ) -> SelectResult<Self::TaskHandle> {
+            let mut best: Option<(usize, i64)> = None;
+            for (i, t) in self.tasks.iter().enumerate() {
+                match eval(t) {
+                    Eval::Abort => return SelectResult::InProgress,
+                    Eval::Points(p) if best.is_none_or(|(_, b)| p > b) => best = Some((i, p)),
+                    _ => {}
+                }
+            }
+            best.map_or(SelectResult::None, |(i, _)| SelectResult::Victim(i))
+        }
+
+        fn oom_victim_reaped(&self, t: &Self::Task) -> Option<bool> {
+            t.oom_victim_mm.map(|id| self.mm(id).oom_skip)
+        }
+
+        fn oom_badness(&self, t: &Self::Task, totalpages: u64) -> Option<i64> {
+            if t.pid == 1 || t.kthread || t.in_vfork {
+                return None;
+            }
+            let mm = self.mm(t.mm_id?);
+            if mm.oom_skip {
+                return None;
+            }
+            compute_badness(mm.points, t.adj, totalpages)
+        }
+
+        fn task_will_free_mem(&self, t: &Self::TaskHandle) -> Option<Self::Mm> {
+            let task = &self.tasks[*t];
+            let mm_id = task.mm_id?;
+            if !task.exiting || self.mm(mm_id).oom_skip {
+                return None;
+            }
+            let shared_live = self
+                .tasks
+                .iter()
+                .any(|p| p.pid != task.pid && p.mm_id == Some(mm_id) && !p.exiting);
+            (!shared_live).then_some(mm_id)
+        }
+
+        fn task_mm(&self, t: &Self::TaskHandle) -> Option<Self::Mm> {
+            self.tasks[*t].mm_id
+        }
+
+        fn mark_oom_victim(&mut self, t: &Self::TaskHandle, mm: Self::Mm) {
+            self.tasks[*t].oom_victim_mm = Some(mm);
+        }
+
+        fn queue_oom_reaper(&mut self, _t: &Self::TaskHandle, mm: &Self::Mm) {
+            self.reaped_queued.push(*mm);
+        }
+
+        fn set_mm_oom_skip(&mut self, mm: &Self::Mm) {
+            self.mm_mut(*mm).oom_skip = true;
+        }
+
+        fn log_already_exiting(&mut self, victim: &Self::TaskHandle, _scope: &Self::Scope) {
+            self.already_exiting_logged.push(self.tasks[*victim].pid);
+        }
+
+        fn log_and_kill_victim(
+            &mut self,
+            victim: &Self::TaskHandle,
+            _mm: &Self::Mm,
+            _scope: &Self::Scope,
+        ) {
+            self.tasks[*victim].exiting = true;
+            self.killed.push(self.tasks[*victim].pid);
+        }
+
+        fn next_sharer(
+            &self,
+            victim: &Self::TaskHandle,
+            mm: &Self::Mm,
+        ) -> SharerScan<Self::TaskHandle> {
+            let vpid = self.tasks[*victim].pid;
+            let mut can_reap = true;
+            for (i, p) in self.tasks.iter().enumerate() {
+                if p.pid == vpid || p.kthread || p.mm_id != Some(*mm) || p.exiting {
+                    continue;
+                }
+                if p.pid == 1 {
+                    can_reap = false;
+                    continue;
+                }
+                return SharerScan::Found(i);
+            }
+            SharerScan::Done { can_reap }
+        }
+
+        fn kill_sharer(&mut self, sharer: &Self::TaskHandle) -> bool {
+            self.tasks[*sharer].exiting = true;
+            self.killed.push(self.tasks[*sharer].pid);
+            true
+        }
+
+        fn on_system_deadlock(&mut self) {
+            self.deadlocked = true;
+        }
+
+        fn reap_try_mm(&mut self, _mm: &Self::Mm) -> bool {
+            self.reap_attempts += 1;
+            self.reap_attempts >= self.reap_succeeds_after
+        }
+
+        fn sleep_reap_retry(&mut self) {
+            self.reap_sleeps += 1;
+        }
+
+        fn log_reap_failed(&mut self, _mm: &Self::Mm) {
+            self.reap_failed_logged = true;
+        }
+    }
+
+    #[test]
+    fn out_of_memory_selection_exiting_noio_and_reaped_victim() {
+        // 1. Caller already exiting marks itself + queues reaper -> InProgress, nobody killed.
+        let mut me = MockTask::user(10, 1, 0);
+        me.exiting = true;
+        let other = MockTask::user(20, 2, 0);
+        let mut ops = TestOomOps::new(
+            alloc::vec![me, other],
+            alloc::vec![
+                MockMm {
+                    id: 1,
+                    points: 100,
+                    oom_skip: false
+                },
+                MockMm {
+                    id: 2,
+                    points: 5000,
+                    oom_skip: false
+                },
+            ],
+        );
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::System),
+            OomResult::InProgress
+        );
+        assert!(ops.killed.is_empty());
+        assert_eq!(ops.reaped_queued, alloc::vec![1]);
+        assert_eq!(ops.tasks[0].oom_victim_mm, Some(1));
+
+        // 2. PF_MEMALLOC_NOIO under System scope returns InProgress without scanning;
+        //    under Memcg scope it still scans and kills the highest-badness process.
+        let mut caller = MockTask::user(10, 1, -1000);
+        caller.noio = true;
+        let init = MockTask::user(1, 10, 0);
+        let mut kt = MockTask::user(2, 11, 0);
+        kt.kthread = true;
+        let mut vfork = MockTask::user(11, 2, 0);
+        vfork.in_vfork = true;
+        let small = MockTask::user(12, 3, 0);
+        let big = MockTask::user(13, 4, 0);
+        let mut ops = TestOomOps::new(
+            alloc::vec![caller, init, kt, vfork, small, big],
+            alloc::vec![
+                MockMm {
+                    id: 1,
+                    points: 100,
+                    oom_skip: false
+                },
+                MockMm {
+                    id: 10,
+                    points: 9000,
+                    oom_skip: false
+                },
+                MockMm {
+                    id: 11,
+                    points: 9000,
+                    oom_skip: false
+                },
+                MockMm {
+                    id: 2,
+                    points: 8000,
+                    oom_skip: false
+                },
+                MockMm {
+                    id: 3,
+                    points: 500,
+                    oom_skip: false
+                },
+                MockMm {
+                    id: 4,
+                    points: 2000,
+                    oom_skip: false
+                },
+            ],
+        );
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::System),
+            OomResult::InProgress
+        );
+        assert!(ops.killed.is_empty());
+
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::Memcg { limit_pages: 4000 }),
+            OomResult::Killed
+        );
+        assert_eq!(ops.killed, alloc::vec![13]);
+        assert_eq!(ops.reaped_queued, alloc::vec![4]);
+
+        // 3. Un-reaped victim aborts scan -> InProgress; once oom_skip is set, next victim is chosen.
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::Memcg { limit_pages: 4000 }),
+            OomResult::InProgress
+        );
+        ops.mm_mut(4).oom_skip = true;
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::Memcg { limit_pages: 4000 }),
+            OomResult::Killed
+        );
+        assert_eq!(ops.killed, alloc::vec![13, 12]);
+    }
+
+    #[test]
+    fn out_of_memory_sharers_deadlock_and_reaper_retries() {
+        // CLONE_VM sharer is killed alongside victim and mm is queued for reaper.
+        let mut ops = TestOomOps::new(
+            alloc::vec![
+                MockTask::user(10, 1, -1000),
+                MockTask::user(20, 2, 0),
+                MockTask::user(21, 2, 0),
+            ],
+            alloc::vec![
+                MockMm {
+                    id: 1,
+                    points: 10,
+                    oom_skip: false
+                },
+                MockMm {
+                    id: 2,
+                    points: 3000,
+                    oom_skip: false
+                },
+            ],
+        );
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::System),
+            OomResult::Killed
+        );
+        assert_eq!(ops.killed, alloc::vec![20, 21]);
+        assert_eq!(ops.reaped_queued, alloc::vec![2]);
+        assert!(!ops.mm(2).oom_skip);
+
+        // Global init sharing victim's mm prevents reaping and sets MMF_OOM_SKIP immediately.
+        let mut ops = TestOomOps::new(
+            alloc::vec![MockTask::user(1, 2, 0), MockTask::user(20, 2, 0),],
+            alloc::vec![MockMm {
+                id: 2,
+                points: 3000,
+                oom_skip: false
+            }],
+        );
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::System),
+            OomResult::Killed
+        );
+        assert_eq!(ops.killed, alloc::vec![20]);
+        assert!(ops.reaped_queued.is_empty());
+        assert!(ops.mm(2).oom_skip);
+
+        // NoVictim: Memcg returns NoVictim; System triggers deadlock hook.
+        let mut ops = TestOomOps::new(
+            alloc::vec![MockTask::user(1, 1, 0)],
+            alloc::vec![MockMm {
+                id: 1,
+                points: 100,
+                oom_skip: false
+            }],
+        );
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::Memcg { limit_pages: 100 }),
+            OomResult::NoVictim
+        );
+        assert!(!ops.deadlocked);
+        assert_eq!(
+            out_of_memory_with(&mut ops, &MockScope::System),
+            OomResult::NoVictim
+        );
+        assert!(ops.deadlocked);
+
+        // oom_reap_task_with retries up to MAX_OOM_REAP_RETRIES then sets MMF_OOM_SKIP.
+        ops.reap_succeeds_after = MAX_OOM_REAP_RETRIES + 5;
+        oom_reap_task_with(&mut ops, &1);
+        assert_eq!(ops.reap_attempts, MAX_OOM_REAP_RETRIES);
+        assert_eq!(ops.reap_sleeps, MAX_OOM_REAP_RETRIES - 1);
+        assert!(ops.reap_failed_logged);
+        assert!(ops.mm(1).oom_skip);
     }
 }

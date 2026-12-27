@@ -17,44 +17,33 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
+use super::cb::TcpCb;
+use crate::net::core::proto_mem::ProtoMem;
+use crate::net::mib::{LINUX_MIB_TCPMEMORYPRESSURES, LINUX_MIB_TCPMEMORYPRESSURESCHRONO};
 use crate::time::timer::TimerList;
 use crate::util::error::KernelError;
 
-/// Accounting quantum (Linux PAGE_SIZE: sk_forward_alloc is charged in
-/// whole pages)
-pub const QUANTUM: usize = crate::mm::PAGE_SIZE as usize;
+pub use crate::net::core::proto_mem::{QUANTUM, pages as quanta};
 
-/// Quanta held by all connections, less what the CPUs' reserves hold
-/// (Linux tcp_memory_allocated)
-static ALLOCATED: AtomicIsize = AtomicIsize::new(0);
 crate::percpu! {
-    /// Each CPU's changes not yet in `ALLOCATED` (Linux
+    /// Each CPU's changes not yet in `MEM` (Linux
     /// tcp_memory_per_cpu_fw_alloc): written only by its CPU, with
     /// this_cpu adds (`PerCpu::this_add_return`; the kernel is not
     /// preemptive, so a step stays on one CPU), drained by its CPU too
     static FW_ALLOC: AtomicIsize = AtomicIsize::new(0);
 }
-/// Linux SK_MEMORY_PCPU_RESERVE: 1 MiB in quanta, the default and the
-/// least net.core.mem_pcpu_rsv takes
-const PCPU_RSV_MIN: i32 = (1 << 20) / QUANTUM as i32;
-/// net.core.mem_pcpu_rsv
-static PCPU_RSV: AtomicI32 = AtomicI32::new(PCPU_RSV_MIN);
 /// tcp_mem in quanta; the boot value is the floor tcp_init_mem
 /// allows (128) until `init` sizes it
+// SAFETY: `FW_ALLOC` is private to this module and only mutated by its owning
+// CPU via `MEM.add`/`MEM.sub`/`MEM.drain`.
 #[cfg(not(test))]
-static LIMITS: [AtomicUsize; 3] = [
-    AtomicUsize::new(96),
-    AtomicUsize::new(128),
-    AtomicUsize::new(192),
-];
+static MEM: ProtoMem = unsafe { ProtoMem::new(&FW_ALLOC, [96, 128, 192]) };
 /// Host tests run in parallel against this one global count and never
 /// call `init`: limits no test reaches, so none sees another's memory
+// SAFETY: `FW_ALLOC` is private to this module and only mutated by its owning
+// CPU via `MEM.add`/`MEM.sub`/`MEM.drain`.
 #[cfg(test)]
-static LIMITS: [AtomicUsize; 3] = [
-    AtomicUsize::new(1 << 30),
-    AtomicUsize::new(1 << 30),
-    AtomicUsize::new(1 << 30),
-];
+static MEM: ProtoMem = unsafe { ProtoMem::new(&FW_ALLOC, [1 << 30, 1 << 30, 1 << 30]) };
 /// Linux tcp_memory_pressure: past tcp_mem[1], until back under [0];
 /// when it began (ms, never 0), 0 when off
 static PRESSURE: AtomicU64 = AtomicU64::new(0);
@@ -77,16 +66,10 @@ const ORPHAN_PERIOD_NS: u64 = 100_000_000;
 /// boot (`init`) on
 static ORPHAN_TIMER: TimerList = TimerList::new(orphan_update, 0);
 
-/// Quanta covering `bytes` (Linux sk_mem_pages)
-pub fn quanta(bytes: usize) -> usize {
-    bytes.div_ceil(QUANTUM)
-}
-
 /// Size tcp_mem from free memory (Linux tcp_init_mem: 1/16 of the
 /// buffer pages, at least 128, as 3/4 : 1 : 3/2 of it)
 pub fn init() {
-    let limit = (crate::FRAME_ALLOCATOR.buffer_pages() / 16).max(128);
-    set_limits([limit / 4 * 3, limit, limit / 4 * 3 * 2]);
+    MEM.init_from_ram(16);
 }
 
 /// Start the orphan count's refresh once timers run (Linux tcp_init
@@ -114,52 +97,25 @@ fn orphan_refresh() {
     ORPHAN_CACHE.store(orphans(), Ordering::Relaxed);
 }
 
-fn set_limits(v: [usize; 3]) {
-    for (l, x) in LIMITS.iter().zip(v) {
-        l.store(x, Ordering::Relaxed);
-    }
-}
-
 /// tcp_mem[i] (Linux sk_prot_mem_limits)
 pub fn limit(i: usize) -> usize {
-    LIMITS[i].load(Ordering::Relaxed)
-}
-
-pub fn rsv() -> isize {
-    PCPU_RSV.load(Ordering::Relaxed) as isize
+    MEM.limit(i)
 }
 
 /// Add `amt` quanta (Linux sk_memory_allocated_add)
 pub fn add(amt: usize) {
-    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
-    let v = unsafe { FW_ALLOC.this_add_return(amt as i64) } as isize;
-    if v >= rsv() {
-        drain();
-    }
+    MEM.add(amt);
 }
 
 /// Give back `amt` quanta (Linux sk_memory_allocated_sub)
 pub fn sub(amt: usize) {
-    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
-    let v = unsafe { FW_ALLOC.this_add_return(-(amt as i64)) } as isize;
-    if v <= -rsv() {
-        drain();
-    }
-}
-
-/// Move this CPU's reserve to the global count (Linux
-/// proto_memory_pcpu_drain)
-fn drain() {
-    let v = FW_ALLOC.this().swap(0, Ordering::Relaxed);
-    if v != 0 {
-        ALLOCATED.fetch_add(v, Ordering::Relaxed);
-    }
+    MEM.sub(amt);
 }
 
 /// Quanta held, as the limits see it (Linux sk_memory_allocated /
 /// proto_memory_allocated: the global count, never below 0)
 pub fn allocated() -> usize {
-    ALLOCATED.load(Ordering::Relaxed).max(0) as usize
+    MEM.allocated()
 }
 
 pub fn under_pressure() -> bool {
@@ -180,7 +136,7 @@ pub fn enter_pressure() -> bool {
 
 /// Linux tcp_leave_memory_pressure: how long it lasted (ms), for the
 /// one caller that ended it
-pub fn leave_pressure() -> Option<u64> {
+fn leave_pressure() -> Option<u64> {
     if PRESSURE.load(Ordering::Relaxed) == 0 {
         return None;
     }
@@ -206,7 +162,7 @@ pub fn orphans() -> usize {
 /// Linux tcp_too_many_orphans: the cached orphan count, doubled
 /// `shift` times for a connection that looks dead, past
 /// tcp_max_orphans
-pub fn too_many_orphans(shift: u32) -> bool {
+fn too_many_orphans(shift: u32) -> bool {
     let n = ORPHAN_CACHE.load(Ordering::Relaxed) as i64;
     (n << shift) > i64::from(MAX_ORPHANS.load(Ordering::Relaxed))
 }
@@ -292,37 +248,121 @@ impl Drop for Held {
 /// A connection with `wmem` (sk_wmem_queued) of its own queued while
 /// the total is past the hard limit (Linux tcp_out_of_memory)
 pub fn out_of_memory(wmem: usize) -> bool {
-    wmem > crate::net::sock::MIN_SNDBUF as usize && allocated() > limit(2)
+    wmem > crate::net::core::sock::MIN_SNDBUF as usize && allocated() > limit(2)
 }
 
 /// /proc/sys/net/ipv4/tcp_mem (machine-wide: in the initial network
 /// namespace's tree only, `sysctl::INIT_CTLS`)
 pub fn sysctl_show() -> Vec<i64> {
-    (0..3).map(|i| limit(i) as i64).collect()
-}
-
-/// /proc/sys/net/core/mem_pcpu_rsv (machine-wide: in the initial
-/// network namespace's tree only, `sysctl::INIT_CTLS`)
-pub fn rsv_show() -> Vec<i64> {
-    alloc::vec![i64::from(PCPU_RSV.load(Ordering::Relaxed))]
-}
-
-/// mem_pcpu_rsv write (Linux proc_dointvec_minmax, at least
-/// SK_MEMORY_PCPU_RESERVE)
-pub fn rsv_store(v: &[i64]) -> Result<(), KernelError> {
-    crate::sysctl::range(v[0], i64::from(PCPU_RSV_MIN), i64::from(i32::MAX))?;
-    PCPU_RSV.store(v[0] as i32, Ordering::Relaxed);
-    Ok(())
+    MEM.sysctl_show()
 }
 
 /// tcp_mem write (Linux proc_doulongvec_minmax without bounds:
 /// negative values are EINVAL)
 pub fn sysctl_store(v: &[i64]) -> Result<(), KernelError> {
-    if v.iter().any(|&x| x < 0) {
-        return Err(KernelError::InvalidArgument);
+    MEM.sysctl_store(v)
+}
+
+/// Which queue a charge is for (Linux SK_MEM_SEND / SK_MEM_RECV)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MemKind {
+    Send,
+    Recv,
+}
+
+impl TcpCb {
+    /// Truesize in the queues (Linux sk_wmem_queued + sk_rmem_alloc)
+    pub(super) fn mem_used(&self) -> usize {
+        self.wmem_queued + self.rmem_alloc()
     }
-    set_limits([v[0] as usize, v[1] as usize, v[2] as usize]);
-    Ok(())
+
+    /// `size` more bytes fit in the memory already held (Linux: an
+    /// skb's truesize within sk_forward_alloc, header prediction's test)
+    pub(super) fn rmem_fits(&self, size: usize) -> bool {
+        quanta(self.mem_used() + size) <= self.held.get()
+    }
+
+    /// Cover `size` more bytes before queueing them (Linux
+    /// sk_wmem_schedule / sk_rmem_schedule): what the held quanta lack
+    /// is added to the global count first, then checked, and taken back
+    /// on failure (__sk_mem_raise_allocated), so racing connections
+    /// never all pass one check
+    pub(super) fn mem_schedule(&mut self, size: usize, kind: MemKind) -> bool {
+        let need = quanta(self.mem_used() + size);
+        if need <= self.held.get() {
+            return true;
+        }
+        let amt = need - self.held.get();
+        add(amt);
+        if self.mem_raise(allocated(), size, kind) {
+            self.held.set(need);
+            return true;
+        }
+        sub(amt);
+        false
+    }
+
+    /// May the total, `allocated` with this charge in it, stand (Linux
+    /// __sk_mem_raise_allocated)? Under tcp_mem[0] always, leaving
+    /// pressure; past [1] pressure starts; past [2] never, except a
+    /// sender filling its own buffer (suppress_allocation for
+    /// SOCK_STREAM: it cannot wait for memory it is not using). Between,
+    /// when not under pressure, or for a connection under its
+    /// tcp_rmem[0] / tcp_wmem[0] floor or using less than an even share
+    /// of [2]. A sender refused has its buffer moderated
+    /// (sk_stream_moderate_sndbuf).
+    fn mem_raise(&mut self, cur_allocated: usize, size: usize, kind: MemKind) -> bool {
+        if cur_allocated <= limit(0) {
+            if let Some(ms) = leave_pressure() {
+                self.net_add(LINUX_MIB_TCPMEMORYPRESSURESCHRONO, ms);
+            }
+            return true;
+        }
+        if cur_allocated > limit(1) && enter_pressure() {
+            self.net_stat(LINUX_MIB_TCPMEMORYPRESSURES);
+        }
+        if cur_allocated <= limit(2) {
+            let floor = match kind {
+                MemKind::Recv => self.rmem_alloc() < self.cfg.rmem_min as usize,
+                MemKind::Send => self.wmem_queued < self.cfg.wmem_min as usize,
+            };
+            if floor {
+                return true;
+            }
+            if !under_pressure() || limit(2) > sockets() * self.held.get() {
+                return true;
+            }
+        }
+        // suppress_allocation
+        if kind != MemKind::Send {
+            return false;
+        }
+        self.moderate_sndbuf();
+        self.wmem_queued + size >= self.sndbuf as usize
+    }
+
+    /// Charge `size` more bytes without a limit (Linux
+    /// sk_forced_mem_schedule)
+    pub(super) fn mem_force(&mut self, size: usize) {
+        let need = quanta(self.mem_used() + size);
+        if need > self.held.get() {
+            add(need - self.held.get());
+            self.held.set(need);
+        }
+    }
+
+    /// Settle the held quanta on the queues (Linux sk_mem_uncharge +
+    /// sk_mem_reclaim; up only for a charge already granted or forced,
+    /// sk_forced_mem_schedule)
+    pub(super) fn mem_settle(&mut self) {
+        let now = quanta(self.mem_used());
+        if now >= self.held.get() {
+            add(now - self.held.get());
+        } else {
+            sub(self.held.get() - now);
+        }
+        self.held.set(now);
+    }
 }
 
 #[cfg(test)]

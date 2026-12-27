@@ -5,35 +5,18 @@ use crate::fs::{DentryRef, KernelError, LookupFlags, Path};
 use crate::uaccess::{UaccessError, UserPtr, strncpy_from_user, strncpy_from_user_str};
 use crate::util::error::KernelResult;
 
-/// mount(2) flags (Linux uapi/linux/mount.h)
+/// mount(2) flags (re-exported from `fs::uapi`)
 mod ms {
-    pub const RDONLY: u64 = 1;
-    pub const NOSUID: u64 = 2;
-    pub const NODEV: u64 = 4;
-    pub const NOEXEC: u64 = 8;
-    pub const SYNCHRONOUS: u64 = 16;
-    pub const REMOUNT: u64 = 32;
-    pub const DIRSYNC: u64 = 128;
-    pub const NOSYMFOLLOW: u64 = 256;
-    pub const BIND: u64 = 4096;
-    pub const MOVE: u64 = 8192;
-    pub const MANDLOCK: u64 = 64;
-    pub const NOATIME: u64 = 1 << 10;
-    pub const NODIRATIME: u64 = 1 << 11;
-    pub const REC: u64 = 1 << 14;
-    pub const SILENT: u64 = 1 << 15;
-    pub const POSIXACL: u64 = 1 << 16;
-    pub const UNBINDABLE: u64 = 1 << 17;
-    pub const PRIVATE: u64 = 1 << 18;
-    pub const SLAVE: u64 = 1 << 19;
-    pub const SHARED: u64 = 1 << 20;
-    pub const RELATIME: u64 = 1 << 21;
-    pub const I_VERSION: u64 = 1 << 23;
-    pub const STRICTATIME: u64 = 1 << 24;
-    pub const LAZYTIME: u64 = 1 << 25;
-    pub const NOUSER: u64 = 1 << 31;
-    pub const MGC_VAL: u64 = 0xC0ED_0000;
-    pub const MGC_MSK: u64 = 0xffff_0000;
+    pub use crate::fs::uapi::{
+        MS_BIND as BIND, MS_DIRSYNC as DIRSYNC, MS_I_VERSION as I_VERSION, MS_LAZYTIME as LAZYTIME,
+        MS_MANDLOCK as MANDLOCK, MS_MGC_MSK as MGC_MSK, MS_MGC_VAL as MGC_VAL, MS_MOVE as MOVE,
+        MS_NOATIME as NOATIME, MS_NODEV as NODEV, MS_NODIRATIME as NODIRATIME, MS_NOEXEC as NOEXEC,
+        MS_NOSUID as NOSUID, MS_NOSYMFOLLOW as NOSYMFOLLOW, MS_NOUSER as NOUSER,
+        MS_POSIXACL as POSIXACL, MS_PRIVATE as PRIVATE, MS_RDONLY as RDONLY, MS_REC as REC,
+        MS_RELATIME as RELATIME, MS_REMOUNT as REMOUNT, MS_SHARED as SHARED, MS_SILENT as SILENT,
+        MS_SLAVE as SLAVE, MS_STRICTATIME as STRICTATIME, MS_SYNCHRONOUS as SYNCHRONOUS,
+        MS_UNBINDABLE as UNBINDABLE,
+    };
 
     /// Flags hk honors, or may accept without effect because hk
     /// already behaves that way (no mandatory locks); everything else

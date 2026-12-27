@@ -4,8 +4,8 @@
 use super::{
     DUPLEX_FULL, DUPLEX_HALF, DUPLEX_UNKNOWN, EthtoolChannels, EthtoolRing, SPEED_UNKNOWN,
 };
-use crate::net::device::NetDevice;
-use crate::net::rtnl::RtnlGuard;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::util::error::KernelError;
 
 /// What a driver can change (Linux: the ethtool_ops it has)

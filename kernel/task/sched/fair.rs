@@ -23,7 +23,7 @@ use super::entity::{SchedEntity, SeRq};
 
 /// The weight of nice 0 (Linux NICE_0_LOAD, without the fixed-point
 /// shift)
-pub const NICE_0_LOAD: u64 = 1024;
+const NICE_0_LOAD: u64 = 1024;
 
 /// SCHED_IDLE's weight (Linux WEIGHT_IDLEPRIO)
 const WEIGHT_IDLEPRIO: u64 = 3;
@@ -38,7 +38,7 @@ const PRIO_TO_WEIGHT: [u32; 40] = [
 
 /// A fair task's weight
 pub fn weight(se: &SchedEntity) -> u64 {
-    if se.policy() == crate::task::SCHED_IDLE {
+    if se.policy() == super::SCHED_IDLE {
         return WEIGHT_IDLEPRIO;
     }
     u64::from(PRIO_TO_WEIGHT[(se.nice() + 20).clamp(0, 39) as usize])

@@ -12,15 +12,16 @@
 use crate::mm::alloc::page_alloc::Gfp;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::net::NetNamespace;
+use crate::net::core::device::{NetDevice, flags};
 use crate::net::core::neigh::{
     self, HASH_RND, Key, Lladdr, NeighCb, NeighOps, NeighTable, Neighbour, nud, upd,
 };
 use crate::net::core::pneigh::PneighEntry;
-use crate::net::device::{NetDevice, flags};
+use crate::net::core::rtnl::RtnlGuard;
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::{self, ETH_ALEN, ETH_BROADCAST, ETH_HLEN, EtherType, PktType};
 use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::ifaddr::{inet_addr_onlink, inet_confirm_addr, inet_select_addr};
@@ -28,8 +29,6 @@ use crate::net::inet::ipv4::{self, Ipv4Addr};
 use crate::net::inet::route::{self, OutKey, Rtable};
 use crate::net::inet::rt_input::{self, InKey, Input};
 use crate::net::mib::LINUX_MIB_ARPFILTER;
-use crate::net::rtnl::RtnlGuard;
-use crate::net::skb::SkBuff;
 use crate::net::uapi::RouteType;
 use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK};
 use crate::util::hash::hash32_ptr;
@@ -38,25 +37,25 @@ pub const ARPHRD_ETHER: u16 = 1;
 /// IEEE 802.2 hardware type, treated as Ethernet.
 const ARPHRD_IEEE802: u16 = 6;
 
-pub const ARPOP_REQUEST: u16 = 1;
-pub const ARPOP_REPLY: u16 = 2;
+const ARPOP_REQUEST: u16 = 1;
+const ARPOP_REPLY: u16 = 2;
 
 /// Ethernet/IPv4 ARP header size in bytes.
-pub const ARP_HLEN: usize = 28;
+const ARP_HLEN: usize = 28;
 
 /// Ethernet/IPv4 ARP header (big-endian fields).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub struct ArpHdr {
-    pub ar_hrd: [u8; 2],
-    pub ar_pro: [u8; 2],
-    pub ar_hln: u8,
-    pub ar_pln: u8,
-    pub ar_op: [u8; 2],
-    pub ar_sha: [u8; ETH_ALEN],
-    pub ar_sip: [u8; 4],
-    pub ar_tha: [u8; ETH_ALEN],
-    pub ar_tip: [u8; 4],
+struct ArpHdr {
+    ar_hrd: [u8; 2],
+    ar_pro: [u8; 2],
+    ar_hln: u8,
+    ar_pln: u8,
+    ar_op: [u8; 2],
+    ar_sha: [u8; ETH_ALEN],
+    ar_sip: [u8; 4],
+    ar_tha: [u8; ETH_ALEN],
+    ar_tip: [u8; 4],
 }
 crate::pod!(ArpHdr {
     ar_hrd,
@@ -71,23 +70,23 @@ crate::pod!(ArpHdr {
 });
 
 impl ArpHdr {
-    pub fn hardware_type(&self) -> u16 {
+    fn hardware_type(&self) -> u16 {
         u16::from_be_bytes(self.ar_hrd)
     }
 
-    pub fn protocol_type(&self) -> u16 {
+    fn protocol_type(&self) -> u16 {
         u16::from_be_bytes(self.ar_pro)
     }
 
-    pub fn operation(&self) -> u16 {
+    fn operation(&self) -> u16 {
         u16::from_be_bytes(self.ar_op)
     }
 
-    pub fn sender_ip(&self) -> Ipv4Addr {
+    fn sender_ip(&self) -> Ipv4Addr {
         Ipv4Addr::from_be_bytes(self.ar_sip)
     }
 
-    pub fn target_ip(&self) -> Ipv4Addr {
+    fn target_ip(&self) -> Ipv4Addr {
         Ipv4Addr::from_be_bytes(self.ar_tip)
     }
 }
@@ -209,7 +208,7 @@ fn arp_filter(net: &NetNamespace, dev: &Arc<NetDevice>, sip: Ipv4Addr, tip: Ipv4
 }
 
 /// The ARP table hooks
-pub static ARP_OPS: NeighOps = NeighOps {
+static ARP_OPS: NeighOps = NeighOps {
     family: 2,
     key_len: 4,
     key: |dev, key| if dev.is_loopback() { [0; 16] } else { *key },
@@ -500,24 +499,26 @@ const ATF_PUBL: u32 = 0x08;
 /// `/proc/net/arp` (Linux arp_seq_show; NOARP entries are hidden):
 /// `net`'s entries, then its proxy entries, walked under RCU into a
 /// fixed buffer (Linux neigh_seq_start's rcu_read_lock)
-pub fn proc_net_arp(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = m.write_str(
-            "IP address       HW type     Flags       HW address            Mask     Device\n",
-        );
-        let g = crate::sync::rcu::read_lock();
-        for n in arp_tbl().iter_rcu(&g).filter(|n| n.dev.net_is(net)) {
-            arp_format_neigh_entry(m, n);
-        }
-        let pn = arp_tbl().phash.iter(&g, net).map(|(_, n)| n);
-        for n in pn {
-            arp_format_pneigh_entry(m, n);
-        }
-    })
+pub fn proc_net_arp(
+    net: &crate::net::NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), crate::fs::KernelError> {
+    let _ = m.write_str(
+        "IP address       HW type     Flags       HW address            Mask     Device\n",
+    );
+    let g = crate::sync::rcu::read_lock();
+    for n in arp_tbl().iter_rcu(&g).filter(|n| n.dev.net_is(net)) {
+        arp_format_neigh_entry(m, n);
+    }
+    let pn = arp_tbl().phash.iter(&g, net).map(|(_, n)| n);
+    for n in pn {
+        arp_format_pneigh_entry(m, n);
+    }
+    Ok(())
 }
 
 /// A proxy entry's line (Linux arp_format_pneigh_entry)
-fn arp_format_pneigh_entry(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, n: &PneighEntry) {
+fn arp_format_pneigh_entry(m: &mut crate::fs::seq_file::SeqBuf, n: &PneighEntry) {
     let hatype = n.dev.as_ref().map_or(0, |d| d.link().dev_type);
     let ip = Ipv4Addr::from_be_bytes([n.key[0], n.key[1], n.key[2], n.key[3]]);
     m.setwidth(16);
@@ -534,7 +535,7 @@ fn arp_format_pneigh_entry(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, n:
 }
 
 /// One entry's line (Linux arp_format_neigh_entry)
-fn arp_format_neigh_entry(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, n: &Neighbour) {
+fn arp_format_neigh_entry(m: &mut crate::fs::seq_file::SeqBuf, n: &Neighbour) {
     let e = n.info(0);
     if e.state & nud::NOARP != 0 {
         return;
@@ -580,6 +581,63 @@ pub fn output(
         tbl.confirm(&n);
     }
     tbl.output(&n, skb)
+}
+
+/// Netdev lifecycle subscriber for the IPv4 ARP table (Linux `arp_netdev_event`).
+pub fn arp_netdev_event(
+    _rtnl: &crate::net::core::rtnl::RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    event: crate::net::core::dev::NetdevEvent,
+) {
+    use crate::net::core::dev::NetdevEvent;
+    use crate::net::core::device::flags;
+    match event {
+        NetdevEvent::ChangeAddr => {
+            if let Some(tbl) = arp_tbl_get() {
+                tbl.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeFlags {
+            old_flags,
+            new_flags,
+        } => {
+            if dev.is_up()
+                && (old_flags ^ new_flags) & flags::IFF_NOARP != 0
+                && let Some(tbl) = arp_tbl_get()
+            {
+                tbl.changeaddr(dev);
+            }
+        }
+        NetdevEvent::ChangeCarrier => {
+            if !dev.carrier_ok()
+                && crate::net::inet::devconf::andconf(
+                    net,
+                    &dev.in_dev().cnf,
+                    crate::net::inet::devconf::ci::ARP_EVICT_NOCARRIER,
+                )
+                && let Some(tbl) = arp_tbl_get()
+            {
+                tbl.carrier_down(dev);
+            }
+        }
+        // Down and Unregister flush ARP entries inside `fib::fib_disable_ip`
+        // (invoked by `inetdev_event`).
+        NetdevEvent::Register
+        | NetdevEvent::Up
+        | NetdevEvent::Down
+        | NetdevEvent::Unregister
+        | NetdevEvent::ChangeMtu { .. }
+        | NetdevEvent::ChangeName
+        | NetdevEvent::ChangeFeatures => {}
+    }
+}
+
+/// Remove device-less proxy ARP entries belonging to `net` on netns exit.
+pub fn arp_netns_exit(_rtnl: &crate::net::core::rtnl::RtnlGuard, net: &Arc<NetNamespace>) {
+    if let Some(tbl) = arp_tbl_get() {
+        tbl.phash.net_exit(net.id);
+    }
 }
 
 #[cfg(test)]

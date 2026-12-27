@@ -15,17 +15,15 @@ use alloc::sync::Arc;
 use crate::fs::FileRef;
 use crate::fs::KernelError;
 use crate::fs::file::File;
-use crate::fs::io::fget;
 use crate::fs::io::verify_area;
 use crate::fs::iov::IoVec;
 use crate::fs::superblock::MAX_LFS_FILESIZE;
 use crate::fs::syscall::MAX_RW_COUNT;
 use crate::io::pipe::PipePage;
-use crate::io::pipe::{
-    Pipe, PipeBuffer, PipeGuard, PipeReadFileOps, PipeWriteFileOps, pipe_buf_flags, sigpipe,
-};
+use crate::io::pipe::{Pipe, PipeBuffer, PipeGuard, pipe_arc, pipe_buf_flags, sigpipe};
 use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::task::fdtable::fget;
 use crate::uaccess::{UserPtr, copy_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
@@ -33,16 +31,16 @@ use crate::util::kalloc::try_arc;
 // Splice flags (from include/linux/splice.h)
 
 /// Move pages instead of copying (hint, may not always be honored)
-pub const SPLICE_F_MOVE: u32 = 0x01;
+const SPLICE_F_MOVE: u32 = 0x01;
 
 /// Don't block on I/O
-pub const SPLICE_F_NONBLOCK: u32 = 0x02;
+const SPLICE_F_NONBLOCK: u32 = 0x02;
 
 /// Hint that more data is coming (for TCP_CORK)
-pub const SPLICE_F_MORE: u32 = 0x04;
+const SPLICE_F_MORE: u32 = 0x04;
 
 /// Pages passed in are a gift (for vmsplice)
-pub const SPLICE_F_GIFT: u32 = 0x08;
+const SPLICE_F_GIFT: u32 = 0x08;
 
 /// Every splice flag (Linux SPLICE_F_ALL)
 const SPLICE_F_ALL: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
@@ -54,7 +52,7 @@ const SPLICE_F_ALL: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SP
 /// Duplicates up to `len` bytes from source pipe to destination pipe
 /// without consuming the source: the buffers share the pages. Returns
 /// the number of bytes duplicated.
-pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usize, KernelError> {
+fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usize, KernelError> {
     if core::ptr::eq(src, dst) {
         return Err(KernelError::InvalidArgument);
     }
@@ -111,17 +109,7 @@ pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usiz
 /// The pipe behind `file`, a pipe end or a FIFO (Linux get_pipe_info);
 /// callers check the file's direction on the same `File` they looked up
 fn pipe_of_file(file: &File) -> Option<Arc<Pipe>> {
-    let ops = file.f_op.as_any();
-    // A FIFO is a pipe too (Linux get_pipe_info)
-    if ops.is::<crate::io::pipe::FifoFileOps>() {
-        return file
-            .private_arc::<crate::io::pipe::FifoFile>()
-            .map(|f| f.pipe());
-    }
-    if !ops.is::<PipeReadFileOps>() && !ops.is::<PipeWriteFileOps>() {
-        return None;
-    }
-    file.private_arc::<Pipe>()
+    pipe_arc(file)
 }
 
 /// Read a user `loff_t *` (NULL = use and advance the file position)

@@ -307,7 +307,7 @@ impl<T> KDeque<T> {
     /// Append `v`. Growth doubles, but reserves exactly and never past
     /// [`MAX_KMALLOC`] (amortized `try_reserve` may round up beyond the
     /// cap and fail while `len + 1` still fits)
-    pub fn try_push_back(&mut self, v: T) -> Result<(), KernelError> {
+    fn try_push_back(&mut self, v: T) -> Result<(), KernelError> {
         let len = self.0.len();
         fits::<T>(len.saturating_add(1))?;
         if len == self.0.capacity() {

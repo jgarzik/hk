@@ -54,15 +54,10 @@ pub enum VmFault {
 /// What a fault needs of its VMA, copied out under the mm lock
 #[derive(Default)]
 struct Area {
-    start: u64,
-    end: u64,
-    prot: Prot,
+    core: super::VmaCore,
     shared: bool,
     anon: bool,
     thp: bool,
-    offset: u64,
-    /// Anonymous page index of `start` (Linux vm_pgoff)
-    pgoff: u64,
     file: Option<FileRef>,
     anon_vma: Option<Arc<AnonVma>>,
     /// Root ancestor AnonVma for shared (COW) swap-in (Linux `anon_vma->root`)
@@ -71,15 +66,18 @@ struct Area {
     mixed: bool,
 }
 
-impl Area {
-    /// Linear page index of `addr` (Linux linear_page_index)
-    fn index(&self, addr: u64) -> u64 {
-        self.pgoff + (addr - self.start) / PAGE_SIZE
-    }
+impl core::ops::Deref for Area {
+    type Target = super::VmaCore;
 
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl Area {
     /// Byte offset of the page at `addr` in the mapped object
     fn pgoff(&self, addr: u64) -> u64 {
-        self.offset + page_align_down(addr) - self.start
+        self.core.offset + page_align_down(addr) - self.core.start
     }
 
     /// Private anonymous: its pages go on the rmap and LRU
@@ -120,20 +118,12 @@ fn area_of(vma: &super::Vma) -> Area {
     // No 2MB page in an inaccessible VMA: hk has no protnone 2MB
     // entry (`mprotect::split_huge`), so a fault that gets there (a
     // forced one) maps 4KB pages, which are protnone
-    let thp = anon
-        && !shared
-        && !c.prot.is_empty()
-        && !c.flags.contains(VmFlags::NOHUGEPAGE)
-        && c.flags.contains(VmFlags::HUGEPAGE);
+    let thp = c.is_thp_eligible() && !c.prot.is_empty();
     Area {
-        start: c.start,
-        end: c.end,
-        prot: c.prot,
+        core: c,
         shared,
         anon,
         thp,
-        offset: c.offset,
-        pgoff: c.pgoff,
         file: vma.file().cloned(),
         anon_vma: vma.anon_vma().cloned(),
         anon_vma_root: vma.anon_vma_ancestors().first().or(vma.anon_vma()).cloned(),
@@ -177,7 +167,7 @@ pub fn insert_driver_pages(
 /// A frame for user data: below the low watermark it wakes kswapd0 and
 /// reclaims on the slowpath down to min (Linux GFP_HIGHUSER_MOVABLE)
 #[track_caller]
-fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
+fn alloc_user() -> Option<crate::mm::alloc::folio::OwnedFrame> {
     FRAME_ALLOCATOR.alloc_frame_gfp(Gfp::HIGHUSER_MOVABLE)
 }
 
@@ -186,7 +176,7 @@ fn alloc_user() -> Option<crate::mm::alloc::page::OwnedFrame> {
 #[track_caller]
 pub(crate) fn alloc_user_charged(
     kind: crate::mm::memcontrol::ChargeKind,
-) -> Option<crate::mm::alloc::page::OwnedFrame> {
+) -> Option<crate::mm::alloc::folio::OwnedFrame> {
     let frame = alloc_user()?;
     if crate::mm::memcontrol::try_charge_current(frame.phys_u64(), 1, kind).is_err() {
         return None;
@@ -211,7 +201,7 @@ fn replace_pte(mm: &Mm, t: &PteTable<'_>, addr: u64, old: u64, new: u64) -> bool
 /// A new anonymous page at `addr` joins the rmap and LRU
 fn add_anon(phys: u64, area: &Area, addr: u64) {
     if let Some(av) = &area.anon_vma {
-        super::rmap::page_add_anon_rmap(phys, av, area.index(addr));
+        super::rmap::page_add_anon_rmap(phys, av, area.index_of(addr));
     } else {
         super::rmap::page_add_file_rmap(phys);
     }
@@ -502,7 +492,7 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
 /// must be mapped read-only (write-protect).
 struct FaultPage {
     phys: u64,
-    guard: Option<crate::mm::alloc::page::PageGuard>,
+    guard: Option<crate::mm::alloc::folio::PageGuard>,
     wp: bool,
 }
 
@@ -625,7 +615,7 @@ fn file_page(
     if let Some(ref new) = copy {
         let _copy_lock = folio.lock();
         // SAFETY: the new frame is ours; the cache folio is locked and referenced
-        unsafe { crate::mm::alloc::page::copy_page(new.phys(), folio.phys()) };
+        unsafe { crate::mm::alloc::folio::copy_page(new.phys(), folio.phys()) };
         paging::sync_page(new.phys_u64(), exec);
     }
     drop(folio);
@@ -692,7 +682,7 @@ fn do_fault(
 /// The private mapping that just mapped `phys` owns it alone (Linux
 /// RMAP_EXCLUSIVE)
 fn set_exclusive(phys: u64) {
-    if let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
+    if let Some(pg) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys)) {
         pg.set_anon_exclusive();
     }
 }
@@ -728,7 +718,7 @@ fn map_swap_page(
     mm: &Mm,
     ptep: Pte<'_>,
     pte: u64,
-    locked: crate::mm::alloc::page::LockedFolio,
+    locked: crate::mm::alloc::folio::LockedFolio,
     addr: u64,
     area: &Area,
     access: Access,
@@ -777,7 +767,7 @@ fn map_swap_page(
         area.anon_vma_root.as_ref().or(area.anon_vma.as_ref())
     };
     if let Some(av) = rmap_av {
-        super::rmap::page_add_anon_rmap(page, av, area.index(addr));
+        super::rmap::page_add_anon_rmap(page, av, area.index_of(addr));
     } else {
         super::rmap::page_add_file_rmap(page);
     }
@@ -831,7 +821,7 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
         // SAFETY: `phys` is a live page-cache frame from a shared mapping PTE
         // and we just acquired one reference via `incref`.
         let folio =
-            unsafe { crate::mm::alloc::page::Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
+            unsafe { crate::mm::alloc::folio::Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
         let guard = folio.lock();
         let r = wp_locked(mm, ptep, pte, addr, area, &mut None);
         let updated = matches!(r, Ok(true));
@@ -871,7 +861,7 @@ fn wp_locked(
     pte: u64,
     addr: u64,
     area: &Area,
-    spare: &mut Option<crate::mm::alloc::page::OwnedFrame>,
+    spare: &mut Option<crate::mm::alloc::folio::OwnedFrame>,
 ) -> Result<bool, VmFault> {
     let t = ptep.lock();
     if t.get(addr) != pte {
@@ -910,7 +900,7 @@ fn wp_locked(
     let new_phys = new.phys_u64();
     // `old` stays mapped (and referenced) until the PTE is switched
     // SAFETY: the new frame is ours; `old` stays mapped and referenced
-    unsafe { crate::mm::alloc::page::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
+    unsafe { crate::mm::alloc::folio::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
     paging::sync_page(new_phys, paging::pte_exec(pte));
     let entry = own((pte & !paging::PTE_ADDR_MASK) | new_phys);
     if !replace_pte(mm, &t, addr, pte, entry) {
@@ -926,7 +916,8 @@ fn wp_locked(
     if !area.shared {
         set_exclusive(new_phys);
     }
-    super::memory::put_page(old);
+    super::rmap::page_remove_rmap(old);
+    FRAME_ALLOCATOR.decref(old);
     Ok(true)
 }
 
@@ -935,8 +926,8 @@ fn wp_locked(
 /// page may be reused in place. PTE lock held: trylock only.
 fn reuse_swap_page(phys: u64) {
     let pa = crate::mm::PhysAddr::new(phys);
-    let cached = crate::mm::alloc::page::phys_to_page(pa).is_some_and(|p| p.is_swapcache());
-    if cached && let Some(_guard) = crate::mm::alloc::page::PageGuard::try_lock(pa) {
+    let cached = crate::mm::alloc::sparse::phys_to_page(pa).is_some_and(|p| p.is_swapcache());
+    if cached && let Some(_guard) = crate::mm::alloc::folio::PageGuard::try_lock(pa) {
         crate::mm::reclaim::swap::swap_state::try_free_swap(phys);
     }
 }
@@ -947,12 +938,12 @@ fn reuse_swap_page(phys: u64) {
 /// Safe under PTE lock (`PTE lock -> batch lock | lru_lock`).
 fn drain_for_reuse(phys: u64) {
     let pa = crate::mm::PhysAddr::new(phys);
-    if crate::mm::alloc::page::phys_to_page(pa).is_some_and(|p| p.is_on_lru()) {
+    if crate::mm::alloc::sparse::phys_to_page(pa).is_some_and(|p| p.is_on_lru()) {
         return;
     }
     crate::mm::reclaim::lru::lru_add_drain_local();
     if FRAME_ALLOCATOR.refcount(phys) > 1
-        && !crate::mm::alloc::page::phys_to_page(pa).is_some_and(|p| p.is_on_lru())
+        && !crate::mm::alloc::sparse::phys_to_page(pa).is_some_and(|p| p.is_on_lru())
     {
         crate::mm::reclaim::lru::lru_add_drain_all();
     }
@@ -1025,11 +1016,14 @@ pub fn unshare_for_write(
     // read-only mapping leaves it read-only to the task (Linux
     // maybe_mkwrite: writable only with VM_WRITE)
     let area = Area {
-        start: page,
-        end: page + PAGE_SIZE,
-        prot,
+        core: super::VmaCore {
+            start: page,
+            end: page + PAGE_SIZE,
+            prot,
+            pgoff: index,
+            ..Default::default()
+        },
         anon: anon_vma.is_some(),
-        pgoff: index,
         anon_vma,
         ..Default::default()
     };

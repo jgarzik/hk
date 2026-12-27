@@ -19,7 +19,7 @@
 //! `Weak` to its socket; it is stopped (sync) after a ring is swapped
 //! out, and finding no V3 ring it does not re-arm.
 
-use crate::net::skb::data::View;
+use crate::net::core::skb_data::View;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{Ordering, fence};
 
@@ -36,11 +36,11 @@ use super::ring::{
 };
 
 /// Block retired by the timer (Linux TP_STATUS_BLK_TMO)
-pub const TP_STATUS_BLK_TMO: u32 = 1 << 5;
+const TP_STATUS_BLK_TMO: u32 = 1 << 5;
 /// tp_feature_req_word: fill tp_rxhash
 const TP_FT_REQ_FILL_RXHASH: u32 = 0x1;
 /// Linux DEFAULT_PRB_RETIRE_TOV (ms)
-pub const DEFAULT_PRB_RETIRE_TOV: u32 = 8;
+const DEFAULT_PRB_RETIRE_TOV: u32 = 8;
 const NS_PER_MS: u64 = 1_000_000;
 
 /// struct tpacket_block_desc offsets
@@ -133,7 +133,7 @@ fn blk_status(b: &SharedRegion) -> u32 {
 }
 
 fn now_ts() -> (u32, u32) {
-    let ns = crate::net::dgram::now();
+    let ns = crate::net::core::dgram::now();
     (
         ns.div_euclid(1_000_000_000) as u32,
         ns.rem_euclid(1_000_000_000) as u32,
@@ -143,7 +143,7 @@ fn now_ts() -> (u32, u32) {
 /// The link speed of the device `s` is bound to, if it tells (Linux
 /// __ethtool_get_link_ksettings under RTNL)
 fn link_speed(s: &PacketSock) -> Option<u32> {
-    let _rtnl = crate::net::rtnl::lock();
+    let _rtnl = crate::net::core::rtnl::lock();
     let i = s.dev(s.bound().1)?.ethtool_info();
     (i.has_link_settings && i.speed != crate::net::ethtool::SPEED_UNKNOWN).then_some(i.speed)
 }
@@ -206,7 +206,7 @@ impl PacketSock {
 
     /// Linux prb_open_block: a fresh header (the private area kept),
     /// the queue thawed, the timer refreshed
-    pub(super) fn open_block(&self, k: &mut Kbdq, ring: &PgRing) {
+    fn open_block(&self, k: &mut Kbdq, ring: &PgRing) {
         let b = blk(ring, k.kactive_blk_num);
         fence(Ordering::SeqCst);
         b.write::<u64>(BD_SEQ, k.knxt_seq_num);
