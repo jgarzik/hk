@@ -91,6 +91,8 @@ pub mod timewait;
 mod tsorted;
 pub mod tsq;
 
+pub use tsorted::SentLink;
+
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};

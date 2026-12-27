@@ -44,12 +44,12 @@ use super::netns::TcpNet;
 use super::ofo::{Ooo, data_end};
 use super::recovery::{CaState, Rack};
 use super::req::{Limits, ReqState, Request};
-use super::sack::Dsack;
+use super::sack::{Dsack, NUM_SACKS, Sacks};
 pub use super::seq::Seq;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::mm::alloc::page_frag::PageFrag;
 use crate::net::mib::*;
-use crate::net::skb::{NUM_SACKS, Sacks, SkBuff, SkbHead, SkbTree};
+use crate::net::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
 use crate::sync::{SoleCell, Word};
 use crate::util::error::KernelError;
 
@@ -2427,5 +2427,107 @@ impl TcpCb {
         self.dack.compressed = 0;
         self.dack.comp_at = None;
         self.live.keep_at.set(None);
+    }
+}
+
+/// TCP's per-skb control block (Linux `struct tcp_skb_cb`): the
+/// sequence space the skb covers, its flags, scoreboard tags, segment
+/// count and the rate sample's delivery state at its transmission. A
+/// segment's header (window, options, SACK blocks) is not kept here:
+/// it is in the skb's data until TCP processes it, or written there
+/// when it is sent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpSkbCb {
+    /// The connection's delivered count when it went out, and a
+    /// nonzero us stamp until a SACK counted its delivery (Linux
+    /// tx.delivered, tx.delivered_mstamp; its send time is the skb's
+    /// `tstamp`, Linux skb_mstamp_ns)
+    pub tx_delivered_mstamp: u64,
+    pub tx_delivered: u32,
+    pub seq: Seq,
+    /// `seq` + data length + SYN + FIN
+    pub end_seq: Seq,
+    /// The ACK field of a received segment (Linux ack_seq)
+    pub ack_seq: Seq,
+    /// A SYN taking over a TIME_WAIT tuple: the new connection's ISN,
+    /// else 0 (Linux tcp_tw_isn)
+    pub tw_isn: Seq,
+    /// Incoming device ifindex recorded on RX (for IPv6 link-local scope
+    /// propagation without holding `Arc<NetDevice>` across locks)
+    pub iif: u32,
+    /// A received segment's header length in words (Linux
+    /// tcp_hdr(skb)->doff, which header prediction compares)
+    pub doff: u8,
+    /// Segments a sent skb counts as, and their size when more than
+    /// one (Linux tcp_gso_segs, tcp_gso_size)
+    gso_segs: u16,
+    gso_size: u16,
+    /// TCP header flags (Linux tcp_flags)
+    pub flags: u8,
+    /// A sent skb's scoreboard tags (Linux sacked: TCPCB_SACKED_ACKED,
+    /// _SACKED_RETRANS, _LOST, _EVER_RETRANS)
+    pub sacked: u8,
+}
+
+impl TcpSkbCb {
+    pub fn has(&self, f: u8) -> bool {
+        self.flags & f != 0
+    }
+
+    /// Linux tcp_skb_pcount
+    pub fn pcount(&self) -> u32 {
+        u32::from(self.gso_segs)
+    }
+
+    /// Linux tcp_skb_pcount_set
+    pub fn set_pcount(&mut self, n: u32) {
+        self.gso_segs = n.min(u32::from(u16::MAX)) as u16;
+    }
+
+    /// Linux tcp_skb_mss's tcp_gso_size
+    pub fn gso_size(&self) -> u32 {
+        u32::from(self.gso_size)
+    }
+
+    pub fn set_gso_size(&mut self, n: u32) {
+        self.gso_size = n.min(u32::from(u16::MAX)) as u16;
+    }
+}
+
+impl SkBuff {
+    /// TCP's control block (Linux TCP_SKB_CB): empty unless TCP set it
+    #[inline]
+    pub fn tcp(&self) -> TcpSkbCb {
+        match self.cb {
+            SkbCb::Tcp(t) => t,
+            _ => TcpSkbCb::default(),
+        }
+    }
+
+    /// TCP's control block to change, made empty first if the cb holds
+    /// another protocol's
+    #[inline]
+    pub fn tcp_mut(&mut self) -> &mut TcpSkbCb {
+        if !matches!(self.cb, SkbCb::Tcp(_)) {
+            self.cb = SkbCb::Tcp(TcpSkbCb::default());
+        }
+        match &mut self.cb {
+            SkbCb::Tcp(t) => t,
+            _ => unreachable!("skb: cb just set"),
+        }
+    }
+
+    #[inline]
+    pub fn set_tcp(&mut self, t: TcpSkbCb) {
+        self.cb = SkbCb::Tcp(t);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// TCP's per-skb state fits Linux's 48-byte skb->cb.
+    #[test]
+    fn tcp_cb_fits_linux_cb() {
+        assert!(core::mem::size_of::<super::TcpSkbCb>() <= 48);
     }
 }

@@ -24,9 +24,10 @@ use alloc::boxed::Box;
 
 use super::ack::DELACK_MAX;
 use super::cb::{
-    Foc, Out, RTO_MIN, Seg, SegIn, Seq, TcpCb, TcpState, Tmr, TxErr, flags, skb_mstamp_us,
+    Foc, Out, RTO_MIN, Seg, SegIn, Seq, TcpCb, TcpSkbCb, TcpState, Tmr, TxErr, flags, skb_mstamp_us,
 };
 use super::recovery::{CaState, tag, tso_segs};
+use super::sack::Sacks;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::IpAddr;
 use crate::net::csum::{csum_view, finish, pseudo};
@@ -35,7 +36,7 @@ use crate::net::inet::ipv4::{self, IPPROTO_TCP, Ipv4Addr};
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::mib::*;
 use crate::net::skb::data::View;
-use crate::net::skb::{Sacks, SkBuff, TX_HEADROOM, TcpSkbCb};
+use crate::net::skb::{SkBuff, TX_HEADROOM};
 use crate::net::uapi::Family;
 
 /// TCP header without options

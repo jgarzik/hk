@@ -10,7 +10,13 @@
 //! ([`TcpCb::sent_moved`]).
 
 use super::cb::{Seq, TcpCb};
-use crate::net::skb::SentLink;
+
+/// The sent skbs before and after one, by their `seq`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SentLink {
+    pub prev: Option<Seq>,
+    pub next: Option<Seq>,
+}
 
 /// The list's ends
 #[derive(Clone, Copy, Debug, Default)]

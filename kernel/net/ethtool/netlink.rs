@@ -51,6 +51,7 @@ const ETHTOOL_MSG_CHANNELS_GET: u8 = 17;
 const ETHTOOL_MSG_CHANNELS_SET: u8 = 18;
 const ETHTOOL_MSG_MODULE_GET: u8 = 34;
 
+#[path = "policies.rs"]
 mod policies;
 
 // Kernel -> user reply message IDs (Linux enum ethtool_msg_kernel)
