@@ -6924,6 +6924,7 @@ writes and truncates). The address space holds the executable's denial (`VmaMap.
 | `LAST_INO` (per CPU) | fs/filesystems/anon_inodes.rs | IrqSpinlock leaf | this CPU's batch of pseudo-filesystem inode numbers (Linux get_next_ino, preempt-off per-CPU counter); refilled from the atomic `SHARED_LAST_INO` under it |
 | `NUMA_TOPOLOGY` | mm/alloc/numa.rs | IrqSpinlock leaf | NUMA node table: written by the boot parsers and by each CPU at bring-up (`numa::cpu_up`, end of arch per-CPU init), read by getcpu, the mempolicy syscalls (mbind copies the node spans before taking mmap_lock; get_mempolicy's page node with no lock held) and futex_waitv (FUTEX2_NUMA node checks, after `futex_mpol` drops mmap_lock) |
 | `BpfHashMap.data`, `BpfArrayMap.data` | bpf/map.rs | IrqSpinlock leaf | BPF map contents; nothing allocates under them and no two map locks nest: hash elements are preallocated at create on a free list (Linux htab prealloc), syscalls and eBPF interpreter map helpers/slot ops (`lookup_slot`/`read_slot`/`write_slot`/`atomic_slot`) copy into caller buffers outside the lock (Linux bpf_map_copy_value) |
+| `MAP_IDR`, `PROG_IDR` | bpf/map.rs, bpf/prog.rs | IrqSpinlock leaf | Global BPF map and program ID tables (`util::idr::Idr`, Linux `map_idr_lock`/`prog_idr_lock`); cyclic IDs in `1..=INT_MAX` holding `Weak::into_raw` entries, XArray nodes preloaded outside the lock, retired nodes and `Weak` refs dropped after unlocking; neither nests with the other (`BpfProg::drop` unlocks `PROG_IDR` before its `maps` drop) |
 
 ---
 

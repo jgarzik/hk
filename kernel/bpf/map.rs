@@ -9,10 +9,12 @@
 //! - `BPF_MAP_TYPE_HASH`: Hash table with arbitrary keys
 //! - `BPF_MAP_TYPE_ARRAY`: Fixed-size array indexed by u32
 
+use crate::util::idr::{Idr, IdrAllocError};
 use crate::util::kalloc::try_arc;
-use alloc::sync::Arc;
+use crate::util::xarray::Preload;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
@@ -736,12 +738,18 @@ impl BpfMapOps for BpfArrayMap {
 
 // BPF Map Container
 
-/// Global map ID counter
-static NEXT_MAP_ID: AtomicU32 = AtomicU32::new(1);
+/// Maximum BPF map ID (`INT_MAX`; Linux `bpf_map_alloc_id`).
+const BPF_MAP_MAX_ID: u32 = i32::MAX as u32;
+
+/// Global BPF map ID allocator and table (Linux `map_idr` / `map_idr_lock`).
+///
+/// Stores `Weak::into_raw(Arc::downgrade(&map)) as u64` for every live
+/// [`BpfMap`]; entries are removed in [`BpfMap::drop`].
+static MAP_IDR: IrqSpinlock<Idr> = IrqSpinlock::new(Idr::new());
 
 /// Container for a BPF map with metadata
 pub struct BpfMap {
-    /// Unique map ID
+    /// Unique map ID (`1..=INT_MAX`, or `0` if ID allocation has not published)
     pub id: u32,
     /// The underlying map operations
     ops: Arc<dyn BpfMapOps>,
@@ -764,19 +772,73 @@ impl core::fmt::Debug for BpfMap {
 }
 
 impl BpfMap {
-    /// Create a new map container
+    /// Create a new map container and register a unique cyclic ID in `MAP_IDR`
+    /// (Linux `bpf_map_alloc_id`).
     pub fn new(
         ops: Arc<dyn BpfMapOps>,
         flags: u32,
         charge: MapCharge,
     ) -> Result<Arc<Self>, KernelError> {
-        let id = NEXT_MAP_ID.fetch_add(1, Ordering::Relaxed);
-        try_arc(Self {
-            id,
+        let mut map = try_arc(Self {
+            id: 0,
             ops,
             flags,
             _charge: charge,
-        })
+        })?;
+        let mut pre = None;
+        loop {
+            let mut idr = MAP_IDR.lock();
+            match idr.alloc_cyclic_with(1, BPF_MAP_MAX_ID, pre.as_mut(), |id| {
+                Arc::get_mut(&mut map)
+                    .expect("BpfMap::new: unique Arc before IDR publish")
+                    .id = id;
+                Weak::into_raw(Arc::downgrade(&map)) as u64
+            }) {
+                Ok(_) => return Ok(map),
+                Err(IdrAllocError::NoSpace) => return Err(KernelError::NoSpace),
+                Err(IdrAllocError::NeedPreload) => {
+                    drop(idr);
+                    if pre.is_some() {
+                        return Err(KernelError::OutOfMemory);
+                    }
+                    pre = Some(Preload::new().ok_or(KernelError::OutOfMemory)?);
+                }
+            }
+        }
+    }
+
+    /// Look up a live BPF map by ID (Linux `bpf_map_get_curr_or_next` /
+    /// `BPF_MAP_GET_FD_BY_ID`).
+    #[cfg(test)]
+    pub fn find_by_id(id: u32) -> Option<Arc<Self>> {
+        if id == 0 {
+            return None;
+        }
+        let idr = MAP_IDR.lock();
+        let raw = idr.find(id)?;
+        let ptr = crate::util::addr::word::<Self>(raw).cast_const();
+        // SAFETY: `raw` is a `Weak::into_raw` owned by `MAP_IDR` while the
+        // lock is held; `ManuallyDrop` borrows it without consuming the
+        // table's weak reference, and `upgrade` fails atomically if the last
+        // strong reference already dropped.
+        let weak = core::mem::ManuallyDrop::new(unsafe { Weak::from_raw(ptr) });
+        weak.upgrade()
+    }
+}
+
+impl Drop for BpfMap {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        let (old, retired) = MAP_IDR.lock().remove(self.id);
+        drop(retired);
+        if let Some(raw) = old {
+            // SAFETY: `raw` is the `Weak::into_raw` inserted by `BpfMap::new`
+            // and removed once here; the dropping `Arc`'s implicit weak ref
+            // keeps the allocation alive until `BpfMap::drop` returns.
+            drop(unsafe { Weak::from_raw(crate::util::addr::word::<Self>(raw).cast_const()) });
+        }
     }
 }
 
@@ -994,5 +1056,21 @@ mod tests {
         drop(first);
         drop(second);
         assert_eq!(USED.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_map_idr_alloc_find_and_drop() {
+        let m1 = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4, 0).unwrap();
+        let m2 = create_map(BPF_MAP_TYPE_ARRAY, 4, 8, 4, 0).unwrap();
+        assert!(m1.id >= 1 && m2.id >= 1 && m1.id != m2.id);
+        let found = BpfMap::find_by_id(m1.id).unwrap();
+        assert!(Arc::ptr_eq(&found, &m1));
+        assert!(BpfMap::find_by_id(0).is_none());
+        let id1 = m1.id;
+        drop(found);
+        drop(m1);
+        assert!(BpfMap::find_by_id(id1).is_none());
+        assert!(BpfMap::find_by_id(m2.id).is_some());
+        drop(m2);
     }
 }

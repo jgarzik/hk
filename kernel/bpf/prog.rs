@@ -3,17 +3,25 @@
 //! This module provides the `BpfProg` struct that holds a validated
 //! eBPF program ready for execution.
 
+use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;
+use crate::util::idr::{Idr, IdrAllocError};
 use crate::util::kalloc::try_arc;
-use alloc::sync::Arc;
+use crate::util::xarray::Preload;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::insn::BpfInsn;
 use super::map::BpfMap;
 
-/// Global BPF program ID counter (Linux `bpf_prog_alloc_id`)
-static NEXT_PROG_ID: AtomicU32 = AtomicU32::new(1);
+/// Maximum BPF program ID (`INT_MAX`; Linux `bpf_prog_alloc_id`).
+const BPF_PROG_MAX_ID: u32 = i32::MAX as u32;
+
+/// Global BPF program ID allocator and table (Linux `prog_idr` / `prog_idr_lock`).
+///
+/// Stores `Weak::into_raw(Arc::downgrade(&prog)) as u64` for every live
+/// [`BpfProg`]; entries are removed in [`BpfProg::drop`].
+static PROG_IDR: IrqSpinlock<Idr> = IrqSpinlock::new(Idr::new());
 
 /// A validated eBPF program ready for execution
 ///
@@ -23,7 +31,7 @@ static NEXT_PROG_ID: AtomicU32 = AtomicU32::new(1);
 /// even after userspace closes the map file descriptors.
 #[derive(Debug)]
 pub struct BpfProg {
-    /// Unique program ID
+    /// Unique program ID (`1..=INT_MAX`, or `0` if ID allocation has not published)
     id: u32,
 
     /// The eBPF instructions
@@ -34,13 +42,51 @@ pub struct BpfProg {
 }
 
 impl BpfProg {
-    /// Create a new BPF program retaining `maps` for its lifetime
+    /// Create a new BPF program retaining `maps` for its lifetime and
+    /// register a unique cyclic ID in `PROG_IDR` (Linux `bpf_prog_alloc_id`).
     pub fn new_with_maps(
         insns: Vec<BpfInsn>,
         maps: Vec<Arc<BpfMap>>,
     ) -> Result<Arc<Self>, KernelError> {
-        let id = NEXT_PROG_ID.fetch_add(1, Ordering::Relaxed);
-        try_arc(Self { id, insns, maps })
+        let mut prog = try_arc(Self { id: 0, insns, maps })?;
+        let mut pre = None;
+        loop {
+            let mut idr = PROG_IDR.lock();
+            match idr.alloc_cyclic_with(1, BPF_PROG_MAX_ID, pre.as_mut(), |id| {
+                Arc::get_mut(&mut prog)
+                    .expect("BpfProg::new_with_maps: unique Arc before IDR publish")
+                    .id = id;
+                Weak::into_raw(Arc::downgrade(&prog)) as u64
+            }) {
+                Ok(_) => return Ok(prog),
+                Err(IdrAllocError::NoSpace) => return Err(KernelError::NoSpace),
+                Err(IdrAllocError::NeedPreload) => {
+                    drop(idr);
+                    if pre.is_some() {
+                        return Err(KernelError::OutOfMemory);
+                    }
+                    pre = Some(Preload::new().ok_or(KernelError::OutOfMemory)?);
+                }
+            }
+        }
+    }
+
+    /// Look up a live BPF program by ID (Linux `bpf_prog_get_curr_or_next` /
+    /// `BPF_PROG_GET_FD_BY_ID`).
+    #[cfg(test)]
+    pub fn find_by_id(id: u32) -> Option<Arc<Self>> {
+        if id == 0 {
+            return None;
+        }
+        let idr = PROG_IDR.lock();
+        let raw = idr.find(id)?;
+        let ptr = crate::util::addr::word::<Self>(raw).cast_const();
+        // SAFETY: `raw` is a `Weak::into_raw` owned by `PROG_IDR` while the
+        // lock is held; `ManuallyDrop` borrows it without consuming the
+        // table's weak reference, and `upgrade` fails atomically if the last
+        // strong reference already dropped.
+        let weak = core::mem::ManuallyDrop::new(unsafe { Weak::from_raw(ptr) });
+        weak.upgrade()
     }
 
     /// Get the program's unique ID
@@ -59,5 +105,43 @@ impl BpfProg {
     #[inline]
     pub fn maps(&self) -> &[Arc<BpfMap>] {
         &self.maps
+    }
+}
+
+impl Drop for BpfProg {
+    fn drop(&mut self) {
+        if self.id == 0 {
+            return;
+        }
+        let (old, retired) = PROG_IDR.lock().remove(self.id);
+        drop(retired);
+        if let Some(raw) = old {
+            // SAFETY: `raw` is the `Weak::into_raw` inserted by
+            // `BpfProg::new_with_maps` and removed once here; the dropping
+            // `Arc`'s implicit weak ref keeps the allocation alive until
+            // `BpfProg::drop` returns.
+            drop(unsafe { Weak::from_raw(crate::util::addr::word::<Self>(raw).cast_const()) });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_prog_idr_alloc_find_and_drop() {
+        let p1 = BpfProg::new_with_maps(Vec::new(), Vec::new()).unwrap();
+        let p2 = BpfProg::new_with_maps(Vec::new(), Vec::new()).unwrap();
+        assert!(p1.id() >= 1 && p2.id() >= 1 && p1.id() != p2.id());
+        let found = BpfProg::find_by_id(p1.id()).unwrap();
+        assert!(Arc::ptr_eq(&found, &p1));
+        assert!(BpfProg::find_by_id(0).is_none());
+        let id1 = p1.id();
+        drop(found);
+        drop(p1);
+        assert!(BpfProg::find_by_id(id1).is_none());
+        assert!(BpfProg::find_by_id(p2.id()).is_some());
+        drop(p2);
     }
 }
