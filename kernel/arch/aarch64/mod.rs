@@ -225,7 +225,7 @@ impl HaltOps for Aarch64Arch {
 }
 
 /// Early architecture initialization: CPU features, RTC (`_start_rust`
-/// set the PL011 up before anything else)
+/// resolves the DTB and initializes the PL011 before this)
 fn early_init() {
     // Initialize CPU features (FPU, etc.)
     cpu::init();
@@ -557,19 +557,11 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // variable yet
     unsafe { crate::cpu::setup_boot_area() };
     percpu::init_bsp_early();
-    // Initialize serial FIRST before anything else
-    serial::init();
 
-    // Direct serial output for early boot debugging (bypasses console subsystem)
-    serial::write_str(concat!(
-        "hk ",
-        env!("CARGO_PKG_VERSION"),
-        " kernel starting... (aarch64)\r\n"
-    ));
-
-    // ELF boot (QEMU -kernel ELF) passes x0=0 and places the DTB at RAM
+    // Locate the DTB first so the early PL011 base comes from
+    // `/chosen/stdout-path` rather than a hard-coded address (Linux
+    // `of_setup_earlycon`). ELF boot passes x0=0 and places the DTB at RAM
     // start; Linux Image boot passes the DTB physical address in x0.
-    // Only scan when x0 did not supply a DTB, then publish once.
     let dtb_pa = if dtb_ptr != 0 {
         dtb_ptr
     } else {
@@ -588,6 +580,20 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // SAFETY: either the bootloader's DTB pointer (x0), a scanned RAM
     // address with valid FDT magic, or 0 (none); linear-mapped by boot tables
     unsafe { dtb::set_boot(dtb_pa) };
+
+    let stdout_pl011 = dtb::extract_stdout_pl011();
+    if let Some(base) = stdout_pl011
+        .map(|s| s.base)
+        .or_else(|| (dtb_pa == 0).then_some(serial::QEMU_VIRT_PL011_PHYS))
+    {
+        serial::init(base);
+        // Direct serial output for early boot debugging (bypasses console subsystem)
+        serial::write_str(concat!(
+            "hk ",
+            env!("CARGO_PKG_VERSION"),
+            " kernel starting... (aarch64)\r\n"
+        ));
+    }
 
     // CPU features and the RTC. The final page tables come next
     // (`kmap::init`), followed immediately by EL1 exception vectors; the GIC
@@ -609,9 +615,9 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     // Apply DT /chosen/stdout-path as platform default console when no user
     // console= was given (Linux of_console_check -> add_preferred_console)
     if !crate::cmdline::has_user_console()
-        && let Some((name, opts)) = dtb::extract_stdout_console()
+        && let Some(stdout) = stdout_pl011
     {
-        crate::cmdline::add_preferred_console(name, opts, false);
+        crate::cmdline::add_preferred_console(stdout.name, stdout.opts, false);
     }
 
     // Register CON_BOOT earlycon if requested on cmdline (and ttynull if console=null)

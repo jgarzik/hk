@@ -1648,14 +1648,6 @@ layout (file splits and moves), C6 redesign.
   `tty/vt/ioctl.rs`, `tty_ioctl` in `tty/ioctl.rs`,
   `issue_poll_add_with_tail` in `io/io_uring/poll.rs`,
   `autofs_dev_ioctl` in `fs/filesystems/autofs/mod.rs`. Split each.
-- **arch: arm64 PL011 base is hard-coded** (C4).
-  `arch/aarch64/serial.rs`: `PL011_PHYS` is QEMU virt's address, used
-  for the boot console and to recognize the port in TIOCSSERIAL,
-  although the device tree gives the base (Linux earlycon from
-  /chosen/stdout-path, of_setup_earlycon). Take the base from the DT
-  stdout node; the console is set up before the device tree is read, so
-  this reorders early boot.
-
 ### C5 layout
 
 - **net: shared cmsg and error-queue helpers live in protocol modules**

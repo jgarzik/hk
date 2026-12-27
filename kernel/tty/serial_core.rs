@@ -19,7 +19,7 @@
 //! Writers are woken after it is released: a wakeup takes run-queue
 //! locks, and printk (so the console write) may run under one.
 
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
@@ -325,6 +325,9 @@ pub struct UartPort {
     /// `port`
     detached: AtomicBool,
     desc: UartDesc,
+    /// MMIO base address (Linux `uart_port.mapbase`), initialized from
+    /// `desc.mapbase` and optionally set once at boot from DT (`set_mapbase`).
+    mapbase: AtomicU64,
     /// Spin leaf, thread context: under the tty's `port` mutex (Linux
     /// port->mutex) for TIOCSSERIAL, alone for probe
     cfg: Spinlock<UartCfg>,
@@ -332,8 +335,10 @@ pub struct UartPort {
 
 impl UartPort {
     pub const fn new(desc: UartDesc, cfg: UartCfg) -> Self {
+        let mapbase = desc.mapbase;
         Self {
             desc,
+            mapbase: AtomicU64::new(mapbase),
             cfg: Spinlock::new(cfg),
             xmit: IrqSpinlock::new(Xmit {
                 fifo: Kfifo::new(0),
@@ -347,6 +352,19 @@ impl UartPort {
             irq: AtomicBool::new(false),
             detached: AtomicBool::new(false),
         }
+    }
+
+    /// MMIO base address (`uart_port.mapbase`).
+    #[inline]
+    pub fn mapbase(&self) -> u64 {
+        self.mapbase.load(Ordering::Relaxed)
+    }
+
+    /// Record the port's MMIO base address once discovered from firmware/DT.
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 DT UARTs"))]
+    #[inline]
+    pub fn set_mapbase(&self, base: u64) {
+        self.mapbase.store(base, Ordering::Relaxed);
     }
 
     /// The port's device goes (true) or comes (false) (Linux
@@ -819,7 +837,7 @@ impl UartPort {
             custom_divisor: c.custom_divisor,
             io_type: d.iotype,
             iomem_reg_shift: d.regshift,
-            iomem_base: d.mapbase,
+            iomem_base: self.mapbase(),
             ..SerialStruct::default()
         })
     }
@@ -866,7 +884,7 @@ impl UartPort {
         // registers would be iomem, which has no resource tree here
         // (BUGS.md "Resource tree gaps")
         let change_io = !fixed
-            && (ss.iomem_base != d.mapbase
+            && (ss.iomem_base != self.mapbase()
                 || ss.hub6 != 0
                 || ss.io_type != d.iotype
                 || ss.iomem_reg_shift != d.regshift);

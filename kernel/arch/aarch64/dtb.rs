@@ -347,12 +347,24 @@ pub fn extract_bootargs() -> Option<&'static str> {
     bootargs.as_str()
 }
 
+/// PL011 stdout console resolved from DT `/chosen/stdout-path`
+/// (Linux `early_init_dt_scan_chosen_stdout` / `of_console_check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StdoutPl011<'a> {
+    /// Linux console device name (`"ttyAMA0"`).
+    pub name: &'static str,
+    /// Optional `:options` suffix from `stdout-path` (e.g. `"115200n8"`).
+    pub opts: Option<&'a str>,
+    /// CPU-translated physical base address from the node's `reg` property.
+    pub base: u64,
+    /// Register region size in bytes (at least 0x1000).
+    pub size: u64,
+}
+
 /// Resolve DT `/chosen/stdout-path` (stripping optional `:options` and
-/// following `/aliases` if not starting with `/`) into a preferred console
-/// name and options (Linux `of_console_check`).
-pub fn extract_stdout_console() -> Option<(&'static str, Option<&'static str>)> {
-    let dtb_data = blob()?;
-    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+/// following `/aliases` if not starting with `/`) into a PL011 console
+/// descriptor with its CPU-translated `reg` base address.
+pub fn parse_stdout_pl011<'a>(dt: &DeviceTree<'a>) -> Option<StdoutPl011<'a>> {
     let raw = dt.chosen_stdout_path()?;
     let (path_or_alias, opts) = match raw.find(':') {
         Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
@@ -370,7 +382,23 @@ pub fn extract_stdout_console() -> Option<(&'static str, Option<&'static str>)> 
         .compatible()
         .is_some_and(|c| c.split('\0').any(|s| s == "arm,pl011"))
         || node.name().starts_with("pl011@");
-    is_pl011.then_some(("ttyAMA0", opts))
+    if !is_pl011 {
+        return None;
+    }
+    let (base, raw_size) = dt.reg_ranges(&node).into_iter().next()?;
+    Some(StdoutPl011 {
+        name: "ttyAMA0",
+        opts,
+        base,
+        size: raw_size.max(0x1000),
+    })
+}
+
+/// Resolve `/chosen/stdout-path` from the live boot DTB, if it names a PL011.
+pub fn extract_stdout_pl011() -> Option<StdoutPl011<'static>> {
+    let dtb_data = blob()?;
+    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+    parse_stdout_pl011(&dt)
 }
 
 /// Extract simple-framebuffer info from DTB
@@ -1009,5 +1037,83 @@ mod tests {
         let no_its_blob = build_its_fdt(false);
         let dt2 = DeviceTree::from_fdt(&no_its_blob).unwrap();
         assert_eq!(parse_gic_its_from_dt(&dt2), None);
+    }
+
+    #[test]
+    fn parses_stdout_pl011_direct_alias_ranges_and_non_pl011() {
+        // Direct path to a PL011 at a non-default base
+        let direct = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("chosen")
+            .str("stdout-path", "/pl011@1c090000")
+            .end()
+            .begin("pl011@1c090000")
+            .str("compatible", "arm,pl011\0arm,primecell")
+            .cells("reg", &[0, 0x1c09_0000, 0, 0x1000])
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&direct).unwrap();
+        assert_eq!(
+            parse_stdout_pl011(&dt),
+            Some(StdoutPl011 {
+                name: "ttyAMA0",
+                opts: None,
+                base: 0x1c09_0000,
+                size: 0x1000,
+            })
+        );
+
+        // /aliases indirection + :options + bus ranges translation (child 0x1000 -> CPU 0x0900_1000)
+        let aliased = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("chosen")
+            .str("stdout-path", "serial0:115200n8")
+            .end()
+            .begin("aliases")
+            .str("serial0", "/soc/uart@1000")
+            .end()
+            .begin("soc")
+            .cells("#address-cells", &[1])
+            .cells("#size-cells", &[1])
+            .cells("ranges", &[0x0, 0, 0x0900_0000, 0x1_0000])
+            .begin("uart@1000")
+            .str("compatible", "arm,pl011")
+            .cells("reg", &[0x1000, 0x1000])
+            .end()
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&aliased).unwrap();
+        assert_eq!(
+            parse_stdout_pl011(&dt),
+            Some(StdoutPl011 {
+                name: "ttyAMA0",
+                opts: Some("115200n8"),
+                base: 0x0900_1000,
+                size: 0x1000,
+            })
+        );
+
+        // Non-PL011 stdout-path returns None
+        let other = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("chosen")
+            .str("stdout-path", "/serial@10000000")
+            .end()
+            .begin("serial@10000000")
+            .str("compatible", "ns16550a")
+            .cells("reg", &[0, 0x1000_0000, 0, 0x100])
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&other).unwrap();
+        assert_eq!(parse_stdout_pl011(&dt), None);
     }
 }
