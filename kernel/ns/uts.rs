@@ -234,54 +234,19 @@ fn store_uts_domainname(s: &str) -> Result<(), KernelError> {
 
 /// `/proc/sys/kernel/{hostname,domainname,osrelease,ostype,version}` sysctls
 pub static UTS_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/hostname",
-        mode: 0o644,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::InvalidArgument),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.nodename),
-            store: store_uts_hostname,
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/domainname",
-        mode: 0o644,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::InvalidArgument),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.domainname),
-            store: store_uts_domainname,
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/osrelease",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.release),
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/ostype",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.sysname),
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/version",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: || uts_field_str(|u| u.version),
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
+    crate::sysctl::Ctl::text(
+        "kernel/hostname",
+        0o644,
+        || uts_field_str(|u| u.nodename),
+        store_uts_hostname,
+    ),
+    crate::sysctl::Ctl::text(
+        "kernel/domainname",
+        0o644,
+        || uts_field_str(|u| u.domainname),
+        store_uts_domainname,
+    ),
+    crate::sysctl::Ctl::text_ro("kernel/osrelease", || uts_field_str(|u| u.release)),
+    crate::sysctl::Ctl::text_ro("kernel/ostype", || uts_field_str(|u| u.sysname)),
+    crate::sysctl::Ctl::text_ro("kernel/version", || uts_field_str(|u| u.version)),
 ];

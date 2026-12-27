@@ -63,25 +63,9 @@ fn to_i64(v: u64) -> i64 {
 
 /// /proc/sys/fs/aio-nr and aio-max-nr (Linux aio_sysctls)
 pub static AIO_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "fs/aio-nr",
-        mode: 0o444,
-        show: || alloc::vec![to_i64(*AIO_NR.lock())],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/aio-max-nr",
-        mode: 0o644,
-        show: || alloc::vec![to_i64(AIO_MAX_NR.load(Ordering::Relaxed))],
-        // proc_doulongvec_minmax: no negative value
-        store: |v| {
-            let n = u64::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
-            AIO_MAX_NR.store(n, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
+    crate::sysctl::Ctl::ints_ro("fs/aio-nr", || alloc::vec![to_i64(*AIO_NR.lock())]),
+    // proc_doulongvec_minmax: no negative value
+    crate::sysctl::Ctl::u64("fs/aio-max-nr", 0o644, &AIO_MAX_NR, 0, u64::MAX),
 ];
 
 // The address space's contexts (Linux mm->ioctx_table, mm->ioctx_lock)

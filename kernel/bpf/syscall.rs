@@ -86,13 +86,12 @@ fn unpriv_store(v: &[i64]) -> Result<(), KernelError> {
     Ok(())
 }
 
-pub static BPF_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "kernel/unprivileged_bpf_disabled",
-    mode: 0o644,
-    show: || alloc::vec![i64::from(UNPRIV_DISABLED.load(Ordering::Relaxed))],
-    store: unpriv_store,
-    text: None,
-}];
+pub static BPF_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::ints(
+    "kernel/unprivileged_bpf_disabled",
+    0o644,
+    || alloc::vec![i64::from(UNPRIV_DISABLED.load(Ordering::Relaxed))],
+    unpriv_store,
+)];
 
 // BPF Commands (Linux ABI)
 

@@ -520,17 +520,13 @@ fn watch_uncharge(uid: u32, n: usize) {
 
 /// /proc/sys/fs/inotify/max_user_watches (0644; Linux
 /// proc_doulongvec_minmax, 0..LONG_MAX)
-pub static INOTIFY_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "fs/inotify/max_user_watches",
-    mode: 0o644,
-    show: || alloc::vec![max_user_watches()],
-    store: |v| {
-        crate::sysctl::range(v[0], 0, i64::MAX)?;
-        MAX_USER_WATCHES.store(v[0], Ordering::Relaxed);
-        Ok(())
-    },
-    text: None,
-}];
+pub static INOTIFY_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::i64(
+    "fs/inotify/max_user_watches",
+    0o644,
+    &MAX_USER_WATCHES,
+    0,
+    i64::MAX,
+)];
 
 /// Inotify instance
 pub struct Inotify {

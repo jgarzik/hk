@@ -189,15 +189,15 @@ pub fn check_seals_mmap(
 /// vm.memfd_noexec, per pid namespace (Linux
 /// pid_mfd_noexec_dointvec_minmax): CAP_SYS_ADMIN to write (EPERM), not
 /// below the parent namespace's scope nor above 2 (EINVAL)
-pub static MEMFD_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "vm/memfd_noexec",
-    mode: 0o644,
-    show: || {
+pub static MEMFD_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::ints(
+    "vm/memfd_noexec",
+    0o644,
+    || {
         alloc::vec![i64::from(
             crate::task::pid::get_current_pid_ns().memfd_noexec()
         )]
     },
-    store: |v| {
+    |v| {
         if !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
             return Err(KernelError::NotPermitted);
         }
@@ -207,5 +207,4 @@ pub static MEMFD_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
         ns.memfd_noexec.store(v[0] as u8, Ordering::Relaxed);
         Ok(())
     },
-    text: None,
-}];
+)];

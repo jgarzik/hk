@@ -105,17 +105,13 @@ fn max_map_count() -> usize {
 }
 
 /// /proc/sys/vm files of the address-space code
-pub static MM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl {
-    path: "vm/max_map_count",
-    mode: 0o644,
-    show: || alloc_crate::vec![max_map_count() as i64],
-    store: |v| {
-        crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
-        MAX_MAP_COUNT.store(v[0] as usize, Ordering::Relaxed);
-        Ok(())
-    },
-    text: None,
-}];
+pub static MM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::usize(
+    "vm/max_map_count",
+    0o644,
+    &MAX_MAP_COUNT,
+    0,
+    i32::MAX as usize,
+)];
 
 /// Stack guard gap (256KB like Linux default)
 /// Prevents growsdown VMAs from expanding too close to adjacent VMAs

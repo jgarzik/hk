@@ -15,10 +15,64 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{
+    AtomicI32, AtomicI64, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 
 use crate::task::Cap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
+
+/// Handler backing one global [`Ctl`] entry (Linux `proc_dointvec_minmax`,
+/// `proc_dostring`, and direct atomic-with-range shortcuts).
+pub enum CtlHandler {
+    /// Custom integer vector getter and validator/setter.
+    Ints {
+        show: fn() -> Vec<i64>,
+        store: fn(&[i64]) -> Result<(), KernelError>,
+    },
+    /// String value (`proc_dostring`): show, and store of the trimmed text.
+    Text {
+        show: fn() -> String,
+        store: fn(&str) -> Result<(), KernelError>,
+    },
+    /// Single `AtomicU8` clamped to `lo..=hi`.
+    AtomicU8 {
+        val: &'static AtomicU8,
+        lo: u8,
+        hi: u8,
+    },
+    /// Single `AtomicU32` clamped to `lo..=hi`.
+    AtomicU32 {
+        val: &'static AtomicU32,
+        lo: u32,
+        hi: u32,
+    },
+    /// Single `AtomicI32` clamped to `lo..=hi`.
+    AtomicI32 {
+        val: &'static AtomicI32,
+        lo: i32,
+        hi: i32,
+    },
+    /// Single `AtomicU64` clamped to `lo..=hi`.
+    AtomicU64 {
+        val: &'static AtomicU64,
+        lo: u64,
+        hi: u64,
+    },
+    /// Single `AtomicI64` clamped to `lo..=hi`.
+    AtomicI64 {
+        val: &'static AtomicI64,
+        lo: i64,
+        hi: i64,
+    },
+    /// Single `AtomicUsize` clamped to `lo..=hi`.
+    AtomicUsize {
+        val: &'static AtomicUsize,
+        lo: usize,
+        hi: usize,
+    },
+}
 
 /// One /proc/sys entry
 pub struct Ctl {
@@ -26,20 +80,130 @@ pub struct Ctl {
     pub path: &'static str,
     /// File mode bits (0644, 0444)
     pub mode: u16,
-    /// Current value
-    pub show: fn() -> Vec<i64>,
-    /// Validate and store a value (as many integers as `show` returns;
-    /// ones the writer left out are the current values)
-    pub store: fn(&[i64]) -> Result<(), KernelError>,
-    /// A string value instead (Linux proc_dostring users such as
-    /// tcp_congestion_control): show, and store of the trimmed text
-    pub text: Option<Text>,
+    /// Numeric, text, or atomic-range handler
+    pub handler: CtlHandler,
 }
 
-/// Show / store of a string sysctl
-pub struct Text {
-    pub show: fn() -> String,
-    pub store: fn(&str) -> Result<(), KernelError>,
+fn ro_ints(_: &[i64]) -> Result<(), KernelError> {
+    Err(KernelError::PermissionDenied)
+}
+
+fn ro_text(_: &str) -> Result<(), KernelError> {
+    Err(KernelError::PermissionDenied)
+}
+
+impl Ctl {
+    pub const fn ints(
+        path: &'static str,
+        mode: u16,
+        show: fn() -> Vec<i64>,
+        store: fn(&[i64]) -> Result<(), KernelError>,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::Ints { show, store },
+        }
+    }
+
+    pub const fn ints_ro(path: &'static str, show: fn() -> Vec<i64>) -> Self {
+        Self::ints(path, 0o444, show, ro_ints)
+    }
+
+    pub const fn text(
+        path: &'static str,
+        mode: u16,
+        show: fn() -> String,
+        store: fn(&str) -> Result<(), KernelError>,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::Text { show, store },
+        }
+    }
+
+    pub const fn text_ro(path: &'static str, show: fn() -> String) -> Self {
+        Self::text(path, 0o444, show, ro_text)
+    }
+
+    pub const fn u8(path: &'static str, mode: u16, val: &'static AtomicU8, lo: u8, hi: u8) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::AtomicU8 { val, lo, hi },
+        }
+    }
+
+    pub const fn u32(
+        path: &'static str,
+        mode: u16,
+        val: &'static AtomicU32,
+        lo: u32,
+        hi: u32,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::AtomicU32 { val, lo, hi },
+        }
+    }
+
+    pub const fn i32(
+        path: &'static str,
+        mode: u16,
+        val: &'static AtomicI32,
+        lo: i32,
+        hi: i32,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::AtomicI32 { val, lo, hi },
+        }
+    }
+
+    pub const fn u64(
+        path: &'static str,
+        mode: u16,
+        val: &'static AtomicU64,
+        lo: u64,
+        hi: u64,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::AtomicU64 { val, lo, hi },
+        }
+    }
+
+    pub const fn i64(
+        path: &'static str,
+        mode: u16,
+        val: &'static AtomicI64,
+        lo: i64,
+        hi: i64,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::AtomicI64 { val, lo, hi },
+        }
+    }
+
+    pub const fn usize(
+        path: &'static str,
+        mode: u16,
+        val: &'static AtomicUsize,
+        lo: usize,
+        hi: usize,
+    ) -> Self {
+        Self {
+            path,
+            mode,
+            handler: CtlHandler::AtomicUsize { val, lo, hi },
+        }
+    }
 }
 
 /// What a permission check needs of an entry (Linux `sysctl_perm`: the
@@ -69,26 +233,29 @@ impl Perm {
     }
 }
 
+/// Value produced by reading a [`CtlHandle`].
+pub enum CtlVal {
+    Ints(Vec<i64>),
+    Text(String),
+}
+
 /// A live handle to a grabbed sysctl entry (Linux `sysctl_head_grab` /
 /// `use_table`).
 ///
 /// While held, any owning namespace or subsystem registration stays pinned
 /// active so teardown waits for in-flight reads and writes.
 pub trait CtlHandle: Send + Sync {
-    /// Current numeric vector value.
-    fn show(&self) -> Vec<i64>;
+    /// Read the entry's current numeric vector or text value.
+    fn read(&self) -> CtlVal;
 
     /// Validate and store a numeric vector value.
-    fn store(&self, v: &[i64]) -> Result<(), KernelError>;
-
-    /// Current string value, or `None` for a numeric sysctl.
-    fn text_show(&self) -> Option<String> {
-        None
+    fn store_ints(&self, _v: &[i64]) -> Result<(), KernelError> {
+        Err(KernelError::InvalidArgument)
     }
 
-    /// Validate and store a string value, or `None` for a numeric sysctl.
-    fn text_store(&self, _s: &str) -> Option<Result<(), KernelError>> {
-        None
+    /// Validate and store a trimmed string value.
+    fn store_text(&self, _s: &str) -> Result<(), KernelError> {
+        Err(KernelError::InvalidArgument)
     }
 }
 
@@ -120,20 +287,81 @@ pub trait CtlSet: Send + Sync {
 }
 
 impl CtlHandle for &'static Ctl {
-    fn show(&self) -> Vec<i64> {
-        (self.show)()
+    fn read(&self) -> CtlVal {
+        match &self.handler {
+            CtlHandler::Ints { show, .. } => CtlVal::Ints(show()),
+            CtlHandler::Text { show, .. } => CtlVal::Text(show()),
+            CtlHandler::AtomicU8 { val, .. } => {
+                CtlVal::Ints(alloc::vec![i64::from(val.load(Ordering::Relaxed))])
+            }
+            CtlHandler::AtomicU32 { val, .. } => {
+                CtlVal::Ints(alloc::vec![i64::from(val.load(Ordering::Relaxed))])
+            }
+            CtlHandler::AtomicI32 { val, .. } => {
+                CtlVal::Ints(alloc::vec![i64::from(val.load(Ordering::Relaxed))])
+            }
+            CtlHandler::AtomicU64 { val, .. } => {
+                let v = i64::try_from(val.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+                CtlVal::Ints(alloc::vec![v])
+            }
+            CtlHandler::AtomicI64 { val, .. } => {
+                CtlVal::Ints(alloc::vec![val.load(Ordering::Relaxed)])
+            }
+            CtlHandler::AtomicUsize { val, .. } => {
+                let v = i64::try_from(val.load(Ordering::Relaxed)).unwrap_or(i64::MAX);
+                CtlVal::Ints(alloc::vec![v])
+            }
+        }
     }
 
-    fn store(&self, v: &[i64]) -> Result<(), KernelError> {
-        (self.store)(v)
+    fn store_ints(&self, v: &[i64]) -> Result<(), KernelError> {
+        match &self.handler {
+            CtlHandler::Ints { store, .. } => store(v),
+            CtlHandler::Text { .. } => Err(KernelError::InvalidArgument),
+            CtlHandler::AtomicU8 { val, lo, hi } => {
+                range(v[0], i64::from(*lo), i64::from(*hi))?;
+                val.store(v[0] as u8, Ordering::Relaxed);
+                Ok(())
+            }
+            CtlHandler::AtomicU32 { val, lo, hi } => {
+                range(v[0], i64::from(*lo), i64::from(*hi))?;
+                val.store(v[0] as u32, Ordering::Relaxed);
+                Ok(())
+            }
+            CtlHandler::AtomicI32 { val, lo, hi } => {
+                range(v[0], i64::from(*lo), i64::from(*hi))?;
+                val.store(v[0] as i32, Ordering::Relaxed);
+                Ok(())
+            }
+            CtlHandler::AtomicU64 { val, lo, hi } => {
+                let n = u64::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
+                if n < *lo || n > *hi {
+                    return Err(KernelError::InvalidArgument);
+                }
+                val.store(n, Ordering::Relaxed);
+                Ok(())
+            }
+            CtlHandler::AtomicI64 { val, lo, hi } => {
+                range(v[0], *lo, *hi)?;
+                val.store(v[0], Ordering::Relaxed);
+                Ok(())
+            }
+            CtlHandler::AtomicUsize { val, lo, hi } => {
+                let n = usize::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
+                if n < *lo || n > *hi {
+                    return Err(KernelError::InvalidArgument);
+                }
+                val.store(n, Ordering::Relaxed);
+                Ok(())
+            }
+        }
     }
 
-    fn text_show(&self) -> Option<String> {
-        self.text.as_ref().map(|t| (t.show)())
-    }
-
-    fn text_store(&self, s: &str) -> Option<Result<(), KernelError>> {
-        self.text.as_ref().map(|t| (t.store)(s))
+    fn store_text(&self, s: &str) -> Result<(), KernelError> {
+        match &self.handler {
+            CtlHandler::Text { store, .. } => store(s),
+            _ => Err(KernelError::InvalidArgument),
+        }
     }
 }
 
@@ -147,7 +375,7 @@ impl CtlSet for &'static Ctl {
     }
 
     fn is_text(&self) -> bool {
-        self.text.is_some()
+        matches!(self.handler, CtlHandler::Text { .. })
     }
 }
 
@@ -220,12 +448,12 @@ pub fn call_check(e: &Entry, write: bool) -> Result<(), KernelError> {
 /// namespace is going)
 pub fn read(e: &Entry) -> Result<Vec<u8>, KernelError> {
     let g = e.grab()?;
-    Ok(match g.text_show() {
-        Some(mut s) => {
+    Ok(match g.read() {
+        CtlVal::Text(mut s) => {
             s.push('\n');
             s.into_bytes()
         }
-        None => format(&g.show()),
+        CtlVal::Ints(v) => format(&v),
     })
 }
 
@@ -327,12 +555,14 @@ pub fn write(e: &Entry, buf: &[u8], pos: u64) -> Result<usize, KernelError> {
     if e.is_text() {
         let s = core::str::from_utf8(buf).map_err(|_| KernelError::InvalidArgument)?;
         let s = s.trim_end_matches('\0').trim();
-        g.text_store(s)
-            .unwrap_or(Err(KernelError::InvalidArgument))?;
+        g.store_text(s)?;
         return Ok(buf.len());
     }
-    let v = parse(buf, &g.show())?;
-    g.store(&v)?;
+    let CtlVal::Ints(cur) = g.read() else {
+        return Err(KernelError::InvalidArgument);
+    };
+    let v = parse(buf, &cur)?;
+    g.store_ints(&v)?;
     Ok(buf.len())
 }
 
@@ -392,25 +622,27 @@ mod tests {
     }
 
     impl CtlHandle for MockHandle {
-        fn show(&self) -> Vec<i64> {
-            alloc::vec![self.0.val.load(Ordering::Acquire)]
+        fn read(&self) -> CtlVal {
+            if let Some(s) = self.0.text.lock().clone() {
+                CtlVal::Text(s)
+            } else {
+                CtlVal::Ints(alloc::vec![self.0.val.load(Ordering::Acquire)])
+            }
         }
 
-        fn store(&self, v: &[i64]) -> Result<(), KernelError> {
+        fn store_ints(&self, v: &[i64]) -> Result<(), KernelError> {
             range(v[0], 0, 1000)?;
             self.0.val.store(v[0], Ordering::Release);
             Ok(())
         }
 
-        fn text_show(&self) -> Option<String> {
-            self.0.text.lock().clone()
-        }
-
-        fn text_store(&self, s: &str) -> Option<Result<(), KernelError>> {
+        fn store_text(&self, s: &str) -> Result<(), KernelError> {
             let mut g = self.0.text.lock();
-            g.as_mut()?;
+            if g.is_none() {
+                return Err(KernelError::InvalidArgument);
+            }
             *g = Some(String::from(s));
-            Some(Ok(()))
+            Ok(())
         }
     }
 
@@ -541,5 +773,80 @@ mod tests {
         assert!(parse(b"000000000000000000001", &[5]).is_err());
         assert!(parse(b"18446744073709551616", &[5]).is_err());
         assert_eq!(format(&[1, 0]), b"1\t0\n");
+    }
+
+    #[test]
+    fn ctl_atomic_and_ro_constructors() {
+        static U8: AtomicU8 = AtomicU8::new(1);
+        static U32: AtomicU32 = AtomicU32::new(100);
+        static I32: AtomicI32 = AtomicI32::new(-5);
+        static U64: AtomicU64 = AtomicU64::new(42);
+        static I64: AtomicI64 = AtomicI64::new(7);
+        static USIZE: AtomicUsize = AtomicUsize::new(64);
+        static CTLS: [Ctl; 8] = [
+            Ctl::u8("t/u8", 0o644, &U8, 0, 2),
+            Ctl::u32("t/u32", 0o644, &U32, 10, 200),
+            Ctl::i32("t/i32", 0o644, &I32, -10, 10),
+            Ctl::u64("t/u64", 0o644, &U64, 0, u64::MAX),
+            Ctl::i64("t/i64", 0o644, &I64, 0, 100),
+            Ctl::usize("t/usize", 0o644, &USIZE, 0, usize::MAX),
+            Ctl::ints_ro("t/ro_int", || alloc::vec![9]),
+            Ctl::text_ro("t/ro_txt", || String::from("ok")),
+        ];
+
+        let e_u8 = Entry::from_global(&CTLS[0]).unwrap();
+        assert_eq!(read(&e_u8).unwrap(), b"1\n");
+        write(&e_u8, b"2\n", 0).unwrap();
+        assert_eq!(U8.load(Ordering::Relaxed), 2);
+        assert_eq!(write(&e_u8, b"3\n", 0), Err(KernelError::InvalidArgument));
+
+        let e_u32 = Entry::from_global(&CTLS[1]).unwrap();
+        assert_eq!(write(&e_u32, b"9\n", 0), Err(KernelError::InvalidArgument));
+        write(&e_u32, b"200\n", 0).unwrap();
+        assert_eq!(U32.load(Ordering::Relaxed), 200);
+
+        let e_i32 = Entry::from_global(&CTLS[2]).unwrap();
+        write(&e_i32, b"-10\n", 0).unwrap();
+        assert_eq!(I32.load(Ordering::Relaxed), -10);
+        assert_eq!(
+            write(&e_i32, b"-11\n", 0),
+            Err(KernelError::InvalidArgument)
+        );
+
+        let e_u64 = Entry::from_global(&CTLS[3]).unwrap();
+        assert_eq!(write(&e_u64, b"-1\n", 0), Err(KernelError::InvalidArgument));
+        write(&e_u64, b"999999\n", 0).unwrap();
+        assert_eq!(U64.load(Ordering::Relaxed), 999999);
+
+        let e_i64 = Entry::from_global(&CTLS[4]).unwrap();
+        write(&e_i64, b"100\n", 0).unwrap();
+        assert_eq!(I64.load(Ordering::Relaxed), 100);
+        assert_eq!(
+            write(&e_i64, b"101\n", 0),
+            Err(KernelError::InvalidArgument)
+        );
+
+        let e_usize = Entry::from_global(&CTLS[5]).unwrap();
+        write(&e_usize, b"128\n", 0).unwrap();
+        assert_eq!(USIZE.load(Ordering::Relaxed), 128);
+        assert_eq!(
+            write(&e_usize, b"-1\n", 0),
+            Err(KernelError::InvalidArgument)
+        );
+
+        let e_ro_i = Entry::from_global(&CTLS[6]).unwrap();
+        assert_eq!(read(&e_ro_i).unwrap(), b"9\n");
+        assert_eq!(
+            write(&e_ro_i, b"1\n", 0),
+            Err(KernelError::PermissionDenied)
+        );
+
+        let e_ro_t = Entry::from_global(&CTLS[7]).unwrap();
+        assert!(e_ro_t.is_text());
+        assert_eq!(read(&e_ro_t).unwrap(), b"ok\n");
+        assert_eq!(
+            write(&e_ro_t, b"no\n", 0),
+            Err(KernelError::PermissionDenied)
+        );
     }
 }

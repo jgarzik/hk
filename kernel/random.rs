@@ -66,23 +66,8 @@ fn boot_id_str() -> alloc::string::String {
 
 /// `/proc/sys/kernel/random/*` sysctls
 pub static RANDOM_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/random/poolsize",
-        mode: 0o444,
-        show: || alloc::vec![POOL_BITS],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/random/boot_id",
-        mode: 0o444,
-        show: alloc::vec::Vec::new,
-        store: |_| Err(KernelError::PermissionDenied),
-        text: Some(crate::sysctl::Text {
-            show: boot_id_str,
-            store: |_| Err(KernelError::PermissionDenied),
-        }),
-    },
+    crate::sysctl::Ctl::ints_ro("kernel/random/poolsize", || alloc::vec![POOL_BITS]),
+    crate::sysctl::Ctl::text_ro("kernel/random/boot_id", boot_id_str),
 ];
 
 /// Flags for getrandom syscall

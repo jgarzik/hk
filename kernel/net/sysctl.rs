@@ -551,20 +551,22 @@ struct NetCtlHandle {
 }
 
 impl crate::sysctl::CtlHandle for NetCtlHandle {
-    fn show(&self) -> Vec<i64> {
-        self.ctl.show(&self.net)
+    fn read(&self) -> crate::sysctl::CtlVal {
+        match self.ctl.text() {
+            Some(t) => crate::sysctl::CtlVal::Text((t.show)(&self.net)),
+            None => crate::sysctl::CtlVal::Ints(self.ctl.show(&self.net)),
+        }
     }
 
-    fn store(&self, v: &[i64]) -> Result<(), KernelError> {
+    fn store_ints(&self, v: &[i64]) -> Result<(), KernelError> {
         self.ctl.store(&self.net, v)
     }
 
-    fn text_show(&self) -> Option<String> {
-        self.ctl.text().map(|t| (t.show)(&self.net))
-    }
-
-    fn text_store(&self, s: &str) -> Option<Result<(), KernelError>> {
-        self.ctl.text().map(|t| (t.store)(&self.net, s))
+    fn store_text(&self, s: &str) -> Result<(), KernelError> {
+        match self.ctl.text() {
+            Some(t) => (t.store)(&self.net, s),
+            None => Err(KernelError::InvalidArgument),
+        }
     }
 }
 

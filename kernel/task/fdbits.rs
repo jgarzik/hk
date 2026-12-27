@@ -43,35 +43,15 @@ static FILE_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 
 /// /proc/sys/fs files of the descriptor table
 pub static FS_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "fs/dentry-state",
-        mode: 0o444,
-        show: crate::fs::dentry::dentry_state,
-        store: |_| Err(crate::fs::KernelError::PermissionDenied),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/nr_open",
-        mode: 0o644,
-        show: || alloc::vec![nr_open() as i64],
-        store: |v| {
-            crate::sysctl::range(v[0], NR_OPEN_MIN, NR_OPEN_MAX)?;
-            NR_OPEN.store(v[0] as u32, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/file-max",
-        mode: 0o644,
-        show: || alloc::vec![FILE_MAX.load(Ordering::Relaxed) as i64],
-        store: |v| {
-            crate::sysctl::range(v[0], 0, i64::MAX)?;
-            FILE_MAX.store(v[0] as u64, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
+    crate::sysctl::Ctl::ints_ro("fs/dentry-state", crate::fs::dentry::dentry_state),
+    crate::sysctl::Ctl::u32(
+        "fs/nr_open",
+        0o644,
+        &NR_OPEN,
+        NR_OPEN_MIN as u32,
+        NR_OPEN_MAX as u32,
+    ),
+    crate::sysctl::Ctl::u64("fs/file-max", 0o644, &FILE_MAX, 0, i64::MAX as u64),
 ];
 
 /// One descriptor table (Linux struct fdtable)

@@ -69,42 +69,20 @@ static THREADS_MAX: AtomicU32 = AtomicU32::new(32_768);
 
 /// `/proc/sys/kernel/{pid_max,cap_last_cap,ngroups_max,threads-max}` sysctls
 pub static PID_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/pid_max",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(pid_max())],
-        store: |v| {
-            crate::sysctl::range(v[0], i64::from(RESERVED_PIDS + 1), i64::from(PID_MAX_LIMIT))?;
-            PID_MAX.store(v[0] as u32, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/cap_last_cap",
-        mode: 0o444,
-        show: || alloc::vec![i64::from(crate::task::CAP_LAST_CAP.raw())],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/ngroups_max",
-        mode: 0o444,
-        show: || alloc::vec![crate::task::NGROUPS_MAX as i64],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/threads-max",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(THREADS_MAX.load(Ordering::Relaxed))],
-        store: |v| {
-            crate::sysctl::range(v[0], 20, 0x3fff_ffff)?;
-            THREADS_MAX.store(v[0] as u32, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
+    crate::sysctl::Ctl::u32(
+        "kernel/pid_max",
+        0o644,
+        &PID_MAX,
+        RESERVED_PIDS + 1,
+        PID_MAX_LIMIT,
+    ),
+    crate::sysctl::Ctl::ints_ro("kernel/cap_last_cap", || {
+        alloc::vec![i64::from(crate::task::CAP_LAST_CAP.raw())]
+    }),
+    crate::sysctl::Ctl::ints_ro("kernel/ngroups_max", || {
+        alloc::vec![crate::task::NGROUPS_MAX as i64]
+    }),
+    crate::sysctl::Ctl::u32("kernel/threads-max", 0o644, &THREADS_MAX, 20, 0x3fff_ffff),
 ];
 
 /// One namespace's number of a [`Pid`] (Linux struct upid)

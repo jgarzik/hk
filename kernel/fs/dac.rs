@@ -599,29 +599,13 @@ fn knob(k: &core::sync::atomic::AtomicU8) -> u8 {
     k.load(core::sync::atomic::Ordering::Relaxed)
 }
 
-macro_rules! protected_ctl {
-    ($path:literal, $k:ident, $max:literal) => {
-        crate::sysctl::Ctl {
-            path: $path,
-            mode: 0o644,
-            show: || alloc::vec![i64::from(knob(&$k))],
-            store: |v| {
-                crate::sysctl::range(v[0], 0, $max)?;
-                $k.store(v[0] as u8, core::sync::atomic::Ordering::Relaxed);
-                Ok(())
-            },
-            text: None,
-        }
-    };
-}
-
 /// /proc/sys/fs/protected_* (mode 0644: Linux made them world readable,
 /// c7031c144043)
 pub static PROTECTED_CTLS: &[crate::sysctl::Ctl] = &[
-    protected_ctl!("fs/protected_symlinks", PROTECTED_SYMLINKS, 1),
-    protected_ctl!("fs/protected_hardlinks", PROTECTED_HARDLINKS, 1),
-    protected_ctl!("fs/protected_fifos", PROTECTED_FIFOS, 2),
-    protected_ctl!("fs/protected_regular", PROTECTED_REGULAR, 2),
+    crate::sysctl::Ctl::u8("fs/protected_symlinks", 0o644, &PROTECTED_SYMLINKS, 0, 1),
+    crate::sysctl::Ctl::u8("fs/protected_hardlinks", 0o644, &PROTECTED_HARDLINKS, 0, 1),
+    crate::sysctl::Ctl::u8("fs/protected_fifos", 0o644, &PROTECTED_FIFOS, 0, 2),
+    crate::sysctl::Ctl::u8("fs/protected_regular", 0o644, &PROTECTED_REGULAR, 0, 2),
 ];
 
 const S_IWOTH: u16 = 0o002;

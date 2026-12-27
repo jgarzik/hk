@@ -120,12 +120,12 @@ fn round_pipe_size(size: u64) -> usize {
 
 /// /proc/sys/fs/pipe-* (Linux fs/pipe.c fs_pipe_sysctls)
 pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "fs/pipe-max-size",
-        mode: 0o644,
-        show: || alloc::vec![PIPE_MAX_SIZE.load(Ordering::Relaxed) as i64],
+    crate::sysctl::Ctl::ints(
+        "fs/pipe-max-size",
+        0o644,
+        || alloc::vec![PIPE_MAX_SIZE.load(Ordering::Relaxed) as i64],
         // Linux proc_dopipe_max_size: an unsigned int, rounded
-        store: |v| {
+        |v| {
             let n = u32::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
             match round_pipe_size(u64::from(n)) {
                 0 => Err(KernelError::InvalidArgument),
@@ -135,30 +135,21 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
                 }
             }
         },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/pipe-user-pages-hard",
-        mode: 0o644,
-        show: || alloc::vec![PIPE_USER_PAGES_HARD.load(Ordering::Relaxed) as i64],
-        store: |v| {
-            let n = usize::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
-            PIPE_USER_PAGES_HARD.store(n, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "fs/pipe-user-pages-soft",
-        mode: 0o644,
-        show: || alloc::vec![PIPE_USER_PAGES_SOFT.load(Ordering::Relaxed) as i64],
-        store: |v| {
-            let n = usize::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
-            PIPE_USER_PAGES_SOFT.store(n, Ordering::Relaxed);
-            Ok(())
-        },
-        text: None,
-    },
+    ),
+    crate::sysctl::Ctl::usize(
+        "fs/pipe-user-pages-hard",
+        0o644,
+        &PIPE_USER_PAGES_HARD,
+        0,
+        usize::MAX,
+    ),
+    crate::sysctl::Ctl::usize(
+        "fs/pipe-user-pages-soft",
+        0o644,
+        &PIPE_USER_PAGES_SOFT,
+        0,
+        usize::MAX,
+    ),
 ];
 
 /// Pipe buffer flags

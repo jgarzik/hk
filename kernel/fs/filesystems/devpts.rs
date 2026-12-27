@@ -62,36 +62,12 @@ static PTY_COUNT: AtomicI32 = AtomicI32::new(0);
 
 /// `/proc/sys/kernel/pty/{max,reserve,nr}` (Linux pty_table)
 pub static PTY_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl {
-        path: "kernel/pty/max",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(PTY_LIMIT.load(Ordering::Relaxed))],
-        store: |v| store_limit(&PTY_LIMIT, v[0]),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/pty/reserve",
-        mode: 0o644,
-        show: || alloc::vec![i64::from(PTY_RESERVE.load(Ordering::Relaxed))],
-        store: |v| store_limit(&PTY_RESERVE, v[0]),
-        text: None,
-    },
-    crate::sysctl::Ctl {
-        path: "kernel/pty/nr",
-        mode: 0o444,
-        show: || alloc::vec![i64::from(PTY_COUNT.load(Ordering::Relaxed))],
-        store: |_| Err(KernelError::PermissionDenied),
-        text: None,
-    },
+    crate::sysctl::Ctl::i32("kernel/pty/max", 0o644, &PTY_LIMIT, 0, i32::MAX),
+    crate::sysctl::Ctl::i32("kernel/pty/reserve", 0o644, &PTY_RESERVE, 0, i32::MAX),
+    crate::sysctl::Ctl::ints_ro("kernel/pty/nr", || {
+        alloc::vec![i64::from(PTY_COUNT.load(Ordering::Relaxed))]
+    }),
 ];
-
-/// Store a pty limit: any non-negative int (Linux pty_limit_min,
-/// pty_limit_max)
-fn store_limit(ctl: &AtomicI32, v: i64) -> Result<(), KernelError> {
-    crate::sysctl::range(v, 0, i64::from(i32::MAX))?;
-    ctl.store(v as i32, Ordering::Relaxed);
-    Ok(())
-}
 
 /// Mount options (Linux pts_mount_opts)
 #[derive(Clone, Copy)]
