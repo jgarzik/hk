@@ -804,6 +804,12 @@ fn create_veth(
 
     dev_ops.set_peer(&peer);
     peer_ops.set_peer(&dev);
+    // Re-run linkwatch_init now that both ends have their peer set so
+    // `default_operstate` transitions from `IF_OPER_DOWN` to
+    // `IF_OPER_LOWERLAYERDOWN` (matching Linux `veth_newlink`'s post-register
+    // `netif_carrier_off`).
+    peer.linkwatch_init();
+    dev.linkwatch_init();
 
     configure_created_link(r, tnet, &dev, ifm, nl)
         .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
