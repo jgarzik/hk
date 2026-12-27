@@ -77,22 +77,39 @@ fn send(
     own: Vec<Vec<u8>>,
     ns: u64,
 ) {
-    let mut env: Vec<Vec<u8>> = Vec::new();
-    env.push([b"ACTION=", action.name()].concat());
-    env.push([b"DEVPATH=", devpath].concat());
-    env.push([b"SUBSYSTEM=", subsystem].concat());
-    env.extend(ext.iter().cloned());
-    env.extend(own);
-    if action == Action::Unbind {
-        env.retain(|v| !v.starts_with(b"MODALIAS="));
-    }
     let seq = UEVENT_SEQNUM.fetch_add(1, Ordering::AcqRel) + 1;
-    env.push(format!("SEQNUM={}", seq).into_bytes());
-    let mut msg = [action.name(), b"@", devpath, b"\0"].concat();
-    for v in &env {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(action.name());
+    msg.push(b'@');
+    msg.extend_from_slice(devpath);
+    msg.push(0);
+    let push_kv = |m: &mut Vec<u8>, k: &[u8], v: &[u8]| {
+        m.extend_from_slice(k);
+        m.extend_from_slice(v);
+        m.push(0);
+    };
+    push_kv(&mut msg, b"ACTION=", action.name());
+    push_kv(&mut msg, b"DEVPATH=", devpath);
+    push_kv(&mut msg, b"SUBSYSTEM=", subsystem);
+    for v in ext.iter().chain(own.iter()) {
+        if action == Action::Unbind && v.starts_with(b"MODALIAS=") {
+            continue;
+        }
         msg.extend_from_slice(v);
         msg.push(0);
     }
+    let mut seq_buf = [0u8; 20];
+    let mut n = seq;
+    let mut i = seq_buf.len();
+    loop {
+        i -= 1;
+        seq_buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    push_kv(&mut msg, b"SEQNUM=", &seq_buf[i..]);
     crate::net::netns::for_each_net(|net| {
         if ns == 0 || net.id == ns {
             netlink::broadcast(

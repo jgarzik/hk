@@ -558,8 +558,12 @@ impl Device {
     }
 }
 
-/// Create and register a device (Linux device_create)
-pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
+/// Allocate the `Device` object in its own stack frame so the temporary
+/// `Device` struct is popped before `Device::add` runs (which can probe
+/// drivers and create child devices recursively, e.g. USB root hub ->
+/// interface -> ports).
+#[inline(never)]
+fn alloc_device(info: DeviceInfo<'_>) -> Result<(Arc<Device>, Option<AttrsDynFn>), KernelError> {
     let attrs_dyn = info.attrs_dyn;
     let depth = info.parent.map_or(0, |p| p.depth.saturating_add(1));
     // The device lock's class: one per (depth, bus, class, type), the
@@ -600,6 +604,12 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         knode_bus: crate::util::klist::KlistNode::new(),
         kset_link: crate::util::list::Link::new(),
     })?;
+    Ok((d, attrs_dyn))
+}
+
+/// Create and register a device (Linux device_create)
+pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
+    let (d, attrs_dyn) = alloc_device(info)?;
     if let Err(e) = d.add(attrs_dyn) {
         d.undo();
         return Err(e);
