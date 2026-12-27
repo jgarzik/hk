@@ -42,6 +42,11 @@ pub struct Idr {
     next: UnsafeCell<u64>,
 }
 
+// SAFETY: All safe `&self` methods on `Idr` are strictly read-only; every
+// mutating method either requires `&mut self` or is `unsafe fn *_locked`
+// requiring the caller's lock to serialize writers.
+unsafe impl Sync for Idr {}
+
 impl Idr {
     /// Create an empty IDR with cyclic cursor starting at 0.
     pub const fn new() -> Self {
@@ -121,26 +126,22 @@ impl Idr {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "wired in bpf and ipc commits"))]
 impl Idr {
-    /// Current cyclic allocation cursor (Linux `idr_get_cursor`).
-    pub fn cursor(&self) -> u32 {
-        // SAFETY: `&self` on a locked non-RCU IDR excludes writers.
-        unsafe { *self.next.get() as u32 }
-    }
-
     /// Set the cyclic allocation cursor (Linux `idr_set_cursor`).
+    #[cfg(test)]
     pub fn set_cursor(&mut self, next: u32) {
         *self.next.get_mut() = u64::from(next);
     }
 
     /// True if the IDR has no entries.
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.xa.is_empty()
     }
 
     /// Lowest free ID in `[min, max]` inclusive, storing `val` (Linux
     /// `idr_alloc`).
+    #[cfg(test)]
     pub fn alloc(
         &mut self,
         val: u64,
@@ -154,6 +155,7 @@ impl Idr {
     /// Like [`Idr::alloc`], but invokes `make_val(id)` only after confirming
     /// node availability so `id` can be embedded into the object before
     /// publishing its pointer to RCU readers (Linux `idr_alloc_u32`).
+    #[cfg(test)]
     pub fn alloc_with(
         &mut self,
         min: u32,
@@ -233,6 +235,7 @@ impl Idr {
 
     /// Replace an existing entry at `id` with `val` (Linux `idr_replace`),
     /// returning the previous entry, or `None` if `id` is not present.
+    #[cfg(test)]
     pub fn replace(&mut self, id: u32, val: u64) -> Option<u64> {
         let idx = u64::from(id);
         if self.xa.load(idx) == 0 {

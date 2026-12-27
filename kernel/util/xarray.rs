@@ -386,6 +386,11 @@ pub struct XArray {
     meta: UnsafeCell<XaMeta>,
 }
 
+// SAFETY: All safe `&self` methods on `XArray` are strictly read-only; every
+// mutating method either requires `&mut self` or is `unsafe fn *_locked`
+// requiring the caller's lock to serialize writers.
+unsafe impl Sync for XArray {}
+
 /// Shared reference to a live [`Node`] from its tagged slot entry.
 ///
 /// # Safety
@@ -506,7 +511,7 @@ impl XArray {
     }
 
     /// True if the tree holds no entry (and no node).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by IDR and tests"))]
+    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.head.load(Ordering::Relaxed) == 0
     }
@@ -1145,7 +1150,6 @@ impl XArray {
     }
 
     /// Highest occupied index in the tree, or `None` if empty (O(height)).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by IDR last_id"))]
     pub fn last_occupied(&self) -> Option<u64> {
         let head = self.head.load(Ordering::Relaxed);
         if head == 0 {

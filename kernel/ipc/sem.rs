@@ -1492,7 +1492,7 @@ mod tests {
         let other = Cred::new(Uid::new(2000), Gid::new(2000));
 
         // Wrap to slot 0 with non-zero sequence so full_id != 0.
-        ns.sem_ids().inner.write().last_idx = Some(32767);
+        ns.sem_ids().inner.write().set_cursor(32768);
         let arr = make_sem(&ns, 3, 0o600, &owner);
         let full_id = ns
             .sem_ids()
