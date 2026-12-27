@@ -1554,7 +1554,7 @@ mod runtime {
         if !create {
             let meta = ei.meta.lock();
             // Inline files are served by `read_inline_page`; return EOPNOTSUPP so
-            // `fs_dio::direct_read` falls back to buffered `filemap::read_iter`.
+            // `direct_io::direct_read` falls back to buffered `filemap::read_iter`.
             if meta.has_inline_data() {
                 return Err(EOPNOTSUPP);
             }

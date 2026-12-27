@@ -783,7 +783,7 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     during `init()`);
     ModuleSbData.data (spin::Once, lock-free after fill_super),
     PostWrite.{job, work} (IrqSpinlock, async O_DIRECT completion in
-    module/fs_dio.rs); MODPROBE_PATH (spin leaf); UmhWork.args (spin
+    fs/direct_io.rs); MODPROBE_PATH (spin leaf); UmhWork.args (spin
     leaf); exported module locks in module/blk_exports.rs and
     module/drv_exports/sync.rs use per-site lockdep keys for sleeping mutexes and
     spinlocks (e.g. i_rwsem → Ext4Inode.meta → Ext4Sb.state →
@@ -3507,7 +3507,7 @@ put under a spin lock or in an interrupt handler, so a lookup under a
 spin lock compares a dentry's inode without taking one (unix
 `find_bsd`, Linux d_backing_inode), and an asynchronous direct I/O,
 which may end in an interrupt handler, borrows the inode of the file
-its request holds (module `PostWrite` in `module/fs_dio.rs`, Linux struct dio's inode).
+its request holds (`PostWrite` in `fs/direct_io.rs`, Linux struct dio's inode).
 
 **Inode free** (`fs/inode.rs` `destroy_inode`, `i_callback`; Linux
 evict -> destroy_inode -> call_rcu(&inode->i_rcu, i_callback)): the
@@ -6415,7 +6415,7 @@ Rules:
   the writeback's own order) and, for a write, dropped before and
   after (`truncate::invalidate_pages2`: page lock -> i_mmap read -> PTE
   lock to unmap, then i_pages; Linux invalidate_inode_pages2_range).
-- **Module direct I/O (`module/fs_dio.rs`, Linux fat_direct_IO over
+- **Filesystem direct I/O (`fs/direct_io.rs`, Linux fat_direct_IO over
   __blockdev_direct_IO with DIO_LOCKING):** the same bios and
   `DioWait` (`dio::direct_io_map`, through the disk extents
   fat_get_block maps, Linux get_more_blocks),

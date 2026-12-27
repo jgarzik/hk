@@ -22,6 +22,7 @@ pub mod uapi;
 // Devices, permissions, file locks, and I/O helpers
 pub mod chardev;
 pub mod dac;
+pub mod direct_io;
 pub mod flock;
 pub mod ioctl;
 pub mod iov_iter;

@@ -1,14 +1,12 @@
 //! Generic synchronous and asynchronous (`io_uring`) `O_DIRECT` engine for
-//! block-backed `.ko` filesystem modules (Linux `fs/direct-io.c`
-//! `__blockdev_direct_IO`).
+//! block-backed filesystems (Linux `fs/direct-io.c` `__blockdev_direct_IO`).
 //!
-//! `vfat.ko` and `ext4.ko` share this one lock-ordered direct I/O
-//! implementation over their `get_block` / `write_failed` /
-//! `mmu_private` callbacks.
+//! Filesystems (including loadable `.ko` filesystems such as `vfat.ko` and
+//! `ext4.ko` via `ModuleFs`) plug their block-mapping and write-completion
+//! hooks into [`DirectIoOps`] to share this lock-ordered direct I/O engine.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::Ordering;
 
 use crate::block::dio::{self, AsyncIo, Extent};
 use crate::fs::file::{File, RwFlags};
@@ -23,7 +21,45 @@ use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
-use super::fs_bridge::ModuleFs;
+/// Filesystem-specific callbacks driving [`read`], [`write`], and [`submit`].
+pub trait DirectIoOps {
+    /// Map logical block `iblock` of `inode` into `bh`, allocating when `create` is true.
+    fn get_block(
+        &self,
+        inode: &Inode,
+        iblock: u64,
+        bh: &BufferHead,
+        create: bool,
+    ) -> Result<(), KernelError>;
+
+    /// Contiguous-allocation boundary (Linux `MSDOS_I(inode)->mmu_private`).
+    /// Writes past this byte offset fall back to buffered I/O.
+    fn mmu_private(&self, _inode: &Inode) -> u64 {
+        u64::MAX
+    }
+
+    /// Reclaim blocks allocated beyond `i_size` after a failed direct write up to `to`.
+    fn write_failed(&self, _inode: &Inode, _to: u64) {}
+
+    /// Post-write hook invoked after `start..end` bytes have been written.
+    fn post_write(
+        &self,
+        _inode: &Inode,
+        _start: u64,
+        _end: u64,
+        _is_dio: bool,
+    ) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    /// Buffered write fallback for holes, uninitialized gaps, or unpinnable ranges.
+    fn buffered_write(
+        &self,
+        inode: &InodeRef,
+        from: &mut IovSource<'_>,
+        pos: u64,
+    ) -> Result<usize, KernelError>;
+}
 
 fn last(pos: u64, count: usize) -> u64 {
     pos.saturating_add(count as u64 - 1)
@@ -40,8 +76,8 @@ fn blocksize(inode: &Inode, pos: u64, mem: u64) -> Result<u64, KernelError> {
         .ok_or(KernelError::InvalidArgument)
 }
 
-fn map_extents(
-    fs: &ModuleFs,
+fn map_extents<O: DirectIoOps + ?Sized>(
+    ops: &O,
     inode: &Inode,
     pos: u64,
     len: usize,
@@ -59,7 +95,7 @@ fn map_extents(
         map_bh.clear_state();
         map_bh.set_size(((end - (block << bits)).div_ceil(bs) << bits) as usize);
         let create = write && (size == 0 || block > (size - 1) >> bits);
-        fs.call_get_block(inode, block, &map_bh, create)?;
+        ops.get_block(inode, block, &map_bh, create)?;
         let (disk, n) = if map_bh.mapped() {
             let n = (map_bh.size() as u64 - off).min(end - at) as usize;
             (Some((map_bh.blocknr() << bits) + off), n)
@@ -81,16 +117,9 @@ fn map_extents(
     Ok(Some(out))
 }
 
-fn mmu_private_limit(fs: &ModuleFs, inode: &Inode) -> Result<u64, KernelError> {
-    match fs.mmu_private_atomic(inode) {
-        Some(a) => Ok(a.load(Ordering::Relaxed)),
-        None => Ok(u64::MAX),
-    }
-}
-
 /// Synchronous `O_DIRECT` read with buffered tail fallback.
-pub(crate) fn read(
-    fs: &ModuleFs,
+pub fn read<O: DirectIoOps + ?Sized>(
+    ops: &O,
     inode: &InodeRef,
     to: &mut IovDest<'_>,
     pos: u64,
@@ -100,7 +129,7 @@ pub(crate) fn read(
         return Ok(0);
     }
     filemap::write_and_wait_range(inode, pos, last(pos, count))?;
-    let n = direct_read(fs, inode, to, pos)?;
+    let n = direct_read(ops, inode, to, pos)?;
     if n == count || pos + n as u64 >= inode.get_size() {
         return Ok(n);
     }
@@ -111,8 +140,8 @@ pub(crate) fn read(
     }
 }
 
-fn direct_read(
-    fs: &ModuleFs,
+fn direct_read<O: DirectIoOps + ?Sized>(
+    ops: &O,
     inode: &Inode,
     to: &mut IovDest<'_>,
     pos: u64,
@@ -128,7 +157,7 @@ fn direct_read(
     let bs = blocksize(inode, pos, to.alignment())?;
     filemap::write_and_wait_range(inode, pos, last(pos, count))?;
     let len = (size.next_multiple_of(bs) - pos).min(count as u64) as usize;
-    let m = match map_extents(fs, inode, pos, len, false) {
+    let m = match map_extents(ops, inode, pos, len, false) {
         Ok(Some(m)) => m,
         Ok(None) | Err(KernelError::OperationNotSupported) => return Ok(0),
         Err(e) => return Err(e),
@@ -157,8 +186,8 @@ fn invalidate_post(inode: &Inode, pos: u64, count: usize) {
 }
 
 /// Synchronous `O_DIRECT` write with buffered fallback for holes or uninitialized gaps.
-pub(crate) fn write(
-    fs: &ModuleFs,
+pub fn write<O: DirectIoOps + ?Sized>(
+    ops: &O,
     inode: &InodeRef,
     from: &mut IovSource<'_>,
     pos: u64,
@@ -167,29 +196,29 @@ pub(crate) fn write(
     let n = match invalidate_pages(inode, pos, count) {
         Err(KernelError::Busy) => 0,
         Err(e) => return Err(e),
-        Ok(()) => direct_write(fs, inode, from, pos)?,
+        Ok(()) => direct_write(ops, inode, from, pos)?,
     };
     if from.is_empty() {
         return Ok(n);
     }
-    fallback(fs, inode, from, pos, n)
+    fallback(ops, inode, from, pos, n)
 }
 
-fn direct_write(
-    fs: &ModuleFs,
+fn direct_write<O: DirectIoOps + ?Sized>(
+    ops: &O,
     inode: &InodeRef,
     from: &mut IovSource<'_>,
     pos: u64,
 ) -> Result<usize, KernelError> {
     let count = from.len();
     let end = pos + count as u64;
-    if mmu_private_limit(fs, inode)? < end {
+    if ops.mmu_private(inode) < end {
         return Ok(0);
     }
     let sb = inode.superblock().ok_or(KernelError::Io)?;
     let bdev = sb.bdev().ok_or(KernelError::Io)?;
     let r = blocksize(inode, pos, from.alignment())
-        .and_then(|_| map_extents(fs, inode, pos, count, true))
+        .and_then(|_| map_extents(ops, inode, pos, count, true))
         .and_then(|m| match m {
             Some(m) => {
                 let _dio = inode.dio_guard();
@@ -200,7 +229,7 @@ fn direct_write(
     let n = match r {
         Ok(n) => n,
         Err(e) => {
-            fs.call_write_failed(inode, end);
+            ops.write_failed(inode, end);
             return Err(e);
         }
     };
@@ -211,13 +240,13 @@ fn direct_write(
             inode.set_size(at);
             crate::fs::pageio::fs_writeback::mark_inode_dirty(inode);
         }
-        fs.call_post_write(inode, pos, at, true)?;
+        ops.post_write(inode, pos, at, true)?;
     }
     Ok(n)
 }
 
-fn fallback(
-    fs: &ModuleFs,
+fn fallback<O: DirectIoOps + ?Sized>(
+    ops: &O,
     inode: &InodeRef,
     from: &mut IovSource<'_>,
     pos: u64,
@@ -225,7 +254,7 @@ fn fallback(
 ) -> Result<usize, KernelError> {
     let short = |e| if direct > 0 { Ok(direct) } else { Err(e) };
     let at = pos + direct as u64;
-    let n = match fs.buffered_write(inode, from, at) {
+    let n = match ops.buffered_write(inode, from, at) {
         Ok(0) => return Ok(direct),
         Ok(n) => n,
         Err(e) => return short(e),
@@ -241,7 +270,7 @@ fn fallback(
 
 // Asynchronous direct I/O (io_uring)
 
-struct ModAio {
+struct FsAio {
     inner: Arc<dyn AsyncIo>,
     inode: core::ptr::NonNull<Inode>,
     cut: usize,
@@ -254,7 +283,7 @@ struct PostWrite {
     job: Arc<IrqSpinlock<Option<Job>>>,
 }
 
-type Job = (Arc<ModAio>, Result<usize, KernelError>);
+type Job = (Arc<FsAio>, Result<usize, KernelError>);
 
 impl PostWrite {
     fn new(pos: u64) -> Result<Self, KernelError> {
@@ -273,11 +302,11 @@ impl PostWrite {
 }
 
 // SAFETY: `inode` is a shared borrow of a `Sync` inode kept alive by `inner`'s file.
-unsafe impl Send for ModAio {}
+unsafe impl Send for FsAio {}
 // SAFETY: see above.
-unsafe impl Sync for ModAio {}
+unsafe impl Sync for FsAio {}
 
-impl ModAio {
+impl FsAio {
     fn new(
         inner: Arc<dyn AsyncIo>,
         inode: &InodeRef,
@@ -318,7 +347,7 @@ impl ModAio {
     }
 }
 
-impl Drop for ModAio {
+impl Drop for FsAio {
     fn drop(&mut self) {
         self.inode().inode_dio_end();
     }
@@ -327,7 +356,7 @@ impl Drop for ModAio {
 // SAFETY: `segs` are `inner`'s, pinned while `inner` lives, and `self`
 // holds `inner`; `complete` defers the cache invalidation, which may
 // sleep, to `SYSTEM_WQ`, and otherwise only ends `inner`.
-unsafe impl AsyncIo for ModAio {
+unsafe impl AsyncIo for FsAio {
     fn segs(&self) -> &[PageSeg] {
         self.inner.segs()
     }
@@ -350,8 +379,8 @@ fn io_len(io: &dyn AsyncIo) -> usize {
 }
 
 /// Asynchronous `O_DIRECT` submission (`FileOps::dio_submit`).
-pub(crate) fn submit(
-    fs: &ModuleFs,
+pub fn submit<O: DirectIoOps + ?Sized>(
+    ops: &O,
     file: &File,
     io: Arc<dyn AsyncIo>,
     pos: u64,
@@ -363,14 +392,14 @@ pub(crate) fn submit(
     }
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
     if write {
-        write_async(fs, file, &inode, io, pos, flags)
+        write_async(ops, file, &inode, io, pos, flags)
     } else {
-        read_async(fs, &inode, io, pos)
+        read_async(ops, &inode, io, pos)
     }
 }
 
-fn read_async(
-    fs: &ModuleFs,
+fn read_async<O: DirectIoOps + ?Sized>(
+    ops: &O,
     inode: &InodeRef,
     io: Arc<dyn AsyncIo>,
     pos: u64,
@@ -390,16 +419,16 @@ fn read_async(
     let bs = blocksize(inode, pos, IovDest::async_io(&*io).alignment())?;
     filemap::write_and_wait_range(inode, pos, last(pos, count))?;
     let len = (size.next_multiple_of(bs) - pos).min(count as u64) as usize;
-    let m = map_extents(fs, inode, pos, len, false)?.ok_or(KernelError::Io)?;
+    let m = map_extents(ops, inode, pos, len, false)?.ok_or(KernelError::Io)?;
     let cut = (size - pos).min(count as u64) as usize;
-    let w = ModAio::new(io, inode, cut, None)?;
+    let w = FsAio::new(io, inode, cut, None)?;
     dio::submit_async_map(bdev, w, &m, len, false, RwFlags::empty())?;
     drop(lock);
     Ok(None)
 }
 
-fn write_async(
-    fs: &ModuleFs,
+fn write_async<O: DirectIoOps + ?Sized>(
+    ops: &O,
     file: &File,
     inode: &InodeRef,
     io: Arc<dyn AsyncIo>,
@@ -425,7 +454,7 @@ fn write_async(
         .ok_or(KernelError::InvalidArgument)?;
     let fits = !inode.is_swapfile()
         && end <= inode.get_size()
-        && mmu_private_limit(fs, inode)? >= end
+        && ops.mmu_private(inode) >= end
         && inode.i_mapping().nrpages() == 0
         && inode.write_limit(pos, count) == Ok(count)
         && blocksize(inode, pos, IovSource::async_io(&*io).alignment()).is_ok();
@@ -433,13 +462,13 @@ fn write_async(
         drop(lock);
         return sync(&*io);
     }
-    let Some(m) = map_extents(fs, inode, pos, count, true)? else {
+    let Some(m) = map_extents(ops, inode, pos, count, true)? else {
         drop(lock);
         return sync(&*io);
     };
     crate::fs::dac::remove_privs(inode);
     inode.file_update_time();
-    let w = ModAio::new(io, inode, count, Some(pos))?;
+    let w = FsAio::new(io, inode, count, Some(pos))?;
     dio::submit_async_map(bdev, w, &m, count, true, flags)?;
     drop(lock);
     Ok(None)

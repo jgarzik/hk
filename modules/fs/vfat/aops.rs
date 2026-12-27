@@ -1,5 +1,5 @@
 //! vfat block mapping & write-failure hooks (`fat_get_block`, `fat_get_block_bmap`,
-//! `fat_write_failed`), plugged into `hk-kernel`'s generic `ModuleFs` `Aops` + `fs_dio`.
+//! `fat_write_failed`), plugged into `hk-kernel`'s generic `ModuleFs` `Aops` + `fs::direct_io`.
 
 use core::sync::atomic::Ordering;
 

@@ -1663,7 +1663,7 @@ layout (file splits and moves), C6 redesign.
   the `b_bdev` Weak) and `BufferHead` embeds one as its mapping part;
   `GetBlock` takes `&MapBh`, so the page-buffer callers in `buffer.rs`
   pass the page buffer's own (the answer lands in it, as Linux), and
-  mpage, `generic_block_bmap` and `module/fs_dio.rs` a `MapBh` of
+  mpage, `generic_block_bmap` and `fs/direct_io.rs` a `MapBh` of
   theirs. The folio, ring, count, data methods and `get_bh` stay on
   `BufferHead`, which only `folio_alloc_buffers` makes; `new_map` goes.
   The module ABI splits the same way: get_block's handle (`hk_mod`'s

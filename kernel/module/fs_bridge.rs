@@ -12,6 +12,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, LookupBits, d_find_alias_by};
+use crate::fs::direct_io::{self, DirectIoOps};
 use crate::fs::fhandle::{Encoded, ExportOps};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::inode::{
@@ -38,7 +39,6 @@ use super::fs_abi::{
     HK_TIME_MTIME_CTIME, HkBh, HkDentry, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr, HkInode,
     HkInodeAttr, HkSb, HkStatFs, HkTimespec,
 };
-use super::fs_dio;
 use super::loader::Module;
 use super::{errno_to_err, errno_to_result};
 
@@ -473,6 +473,48 @@ impl ModuleFs {
         let n = filemap::write_iter(inode, from, pos)?;
         crate::mm::cache::writeback::balance_dirty_pages(inode);
         Ok(n)
+    }
+}
+
+impl DirectIoOps for ModuleFs {
+    fn get_block(
+        &self,
+        inode: &Inode,
+        iblock: u64,
+        bh: &BufferHead,
+        create: bool,
+    ) -> Result<(), KernelError> {
+        self.call_get_block(inode, iblock, bh, create)
+    }
+
+    fn mmu_private(&self, inode: &Inode) -> u64 {
+        match self.mmu_private_atomic(inode) {
+            Some(a) => a.load(Ordering::Relaxed),
+            None => u64::MAX,
+        }
+    }
+
+    fn write_failed(&self, inode: &Inode, to: u64) {
+        self.call_write_failed(inode, to);
+    }
+
+    fn post_write(
+        &self,
+        inode: &Inode,
+        start: u64,
+        end: u64,
+        is_dio: bool,
+    ) -> Result<(), KernelError> {
+        self.call_post_write(inode, start, end, is_dio)
+    }
+
+    fn buffered_write(
+        &self,
+        inode: &InodeRef,
+        from: &mut IovSource<'_>,
+        pos: u64,
+    ) -> Result<usize, KernelError> {
+        ModuleFs::buffered_write(self, inode, from, pos)
     }
 }
 
@@ -1201,7 +1243,7 @@ impl FileOps for ModFileOps {
     ) -> Result<Option<usize>, KernelError> {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let fs = fs_of_inode(&inode).ok_or(KernelError::Io)?;
-        fs_dio::submit(fs, file, io, pos, write, flags)
+        direct_io::submit(fs, file, io, pos, write, flags)
     }
 
     fn mmap(
@@ -1233,7 +1275,7 @@ impl FileOps for ModFileOps {
             && to.pinnable()
             && inode.mode().is_file()
         {
-            fs_dio::read(fs, &inode, to, pos)?
+            direct_io::read(fs, &inode, to, pos)?
         } else {
             filemap::read_iter(&inode, to, pos)?
         };
@@ -1260,7 +1302,7 @@ impl FileOps for ModFileOps {
                 && from.pinnable()
                 && !from.is_empty()
             {
-                fs_dio::write(fs, inode, from, pos)
+                direct_io::write(fs, inode, from, pos)
             } else {
                 fs.buffered_write(inode, from, pos)
             }

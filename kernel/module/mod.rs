@@ -16,7 +16,6 @@ pub mod drv_exports;
 pub mod elf;
 pub mod exports;
 pub mod fs_bridge;
-pub mod fs_dio;
 pub mod fs_exports;
 pub mod kmod;
 pub mod loader;
