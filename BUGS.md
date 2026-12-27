@@ -1558,11 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: `File` has parallel construction APIs** (C4).
-  `File::new`/`new_anon` followed by `alloc`, and the in-place
-  `File::try_alloc_with`/`try_alloc`, each spell the full field list.
-  Keep the in-place constructor (Linux alloc_empty_file), convert the
-  callers, delete `File::new` and `File::alloc`.
 - **fs: procfs entries are registered centrally** (C4). `proc::init`
   names the generators of other subsystems (vmstat, slab, swaps,
   partitions, irq, console, modules, ipc shm, loadavg, filesystems) and

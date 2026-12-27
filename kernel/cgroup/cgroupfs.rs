@@ -791,9 +791,9 @@ mod tests {
             .unlock()
     }
 
-    fn open_kernfs_file(dentry: &DentryRef, flags: u32) -> File {
+    fn open_kernfs_file(dentry: &DentryRef, flags: u32) -> crate::fs::FileRef {
         let inode = dentry.get_inode().expect("positive dentry");
-        let f = File::new(dentry.clone(), None, flags, inode.i_fop());
+        let f = File::try_alloc(dentry.clone(), None, flags, inode.i_fop()).expect("alloc file");
         f.f_op.open(&f).expect("kernfs open");
         f
     }

@@ -696,7 +696,8 @@ mod tests {
     fn file_with_pos_updates_or_preserves_pos() {
         let i = inode(10, InodeMode::regular(0o644));
         let d = DentryRef::new(Dentry::new_root(i, Weak::new())).unwrap();
-        let file = File::new(d, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS);
+        let file =
+            File::try_alloc(d, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS).unwrap();
 
         let n = file
             .with_pos(None, |pos| {
@@ -774,7 +775,8 @@ mod tests {
         )
         .unwrap();
         let fd = DentryRef::new(Dentry::new_root(fi, Weak::new())).unwrap();
-        let file = File::new(fd, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS);
+        let file =
+            File::try_alloc(fd, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS).unwrap();
 
         SIMPLE_FILE_FOPS.open(&file).unwrap();
         assert_eq!(ops.opened.load(Ordering::Relaxed), 10);
@@ -819,7 +821,8 @@ mod tests {
         )
         .unwrap();
         let dd = DentryRef::new(Dentry::new_root(di, Weak::new())).unwrap();
-        let dfile = File::new(dd, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS);
+        let dfile =
+            File::try_alloc(dd, None, crate::fs::file::flags::O_RDWR, &SIMPLE_FILE_FOPS).unwrap();
         assert_eq!(
             SIMPLE_FILE_FOPS.read_iter(
                 &dfile,

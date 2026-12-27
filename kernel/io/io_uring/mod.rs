@@ -1419,12 +1419,7 @@ mod tests {
         )
         .expect("alloc test inode");
         let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
-        File::try_alloc_with(dentry, None, open_flags, fops, |f| {
-            f.private.call_once(|| priv_data);
-            f.refresh_f_mode();
-            Ok(())
-        })
-        .expect("alloc test FileRef")
+        File::try_alloc_anon(dentry, None, open_flags, fops, priv_data).expect("alloc test FileRef")
     }
 
     #[test]

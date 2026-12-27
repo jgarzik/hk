@@ -819,7 +819,7 @@ mod tests {
             let sz = ino.get_size();
             let d = crate::fs::dentry::DentryRef::new(Dentry::new_root(ino, Arc::downgrade(&sb)))
                 .expect("dentry");
-            let f = File::new(d, None, fflags::O_RDONLY, &KERNFS_FOPS);
+            let f = File::try_alloc(d, None, fflags::O_RDONLY, &KERNFS_FOPS).expect("alloc file");
             KERNFS_FOPS.open(&f).expect("open");
             let mut out = Vec::new();
             let mut buf = [0u8; 1024];

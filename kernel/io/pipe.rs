@@ -1417,16 +1417,14 @@ pub fn create_pipe(pipe_flags: u32) -> Result<(FileRef, FileRef), KernelError> {
     // create_pipe_files)
     let write_flags = flags::O_WRONLY | (pipe_flags & (flags::O_NONBLOCK | flags::O_DIRECT));
 
-    let read_file = File::new_anon(
+    let read_file = File::try_alloc_anon(
         dentry.clone(),
         Some(mnt.clone()),
         read_flags,
         &PIPE_READ_FOPS,
         pipe.clone(),
-    )
-    .alloc()?;
-    let write_file =
-        File::new_anon(dentry, Some(mnt), write_flags, &PIPE_WRITE_FOPS, pipe).alloc()?;
+    )?;
+    let write_file = File::try_alloc_anon(dentry, Some(mnt), write_flags, &PIPE_WRITE_FOPS, pipe)?;
 
     Ok((read_file, write_file))
 }

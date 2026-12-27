@@ -784,51 +784,6 @@ impl File {
         }
     }
 
-    /// Create a new file on `dentry` in mount `mnt` (None: an internal
-    /// object), whose reference keeps the mount busy for umount while
-    /// this file is open
-    pub fn new(
-        dentry: DentryRef,
-        mnt: Option<MountRef>,
-        flags: u32,
-        f_op: &'static dyn FileOps,
-    ) -> Self {
-        let base_mode = FMode::from_open_flags(flags, &dentry);
-        let mut f = Self {
-            dentry,
-            mnt,
-            pos: AtomicU64::new(0),
-            f_pos_lock: sync::Mutex::new(()),
-            f_ep: Spinlock::new(crate::util::list::ArcList::new()),
-            f_lock: Spinlock::new(flags),
-            f_iocb: AtomicU32::new(RwFlags::from_file(flags).bits()),
-            f_mode: base_mode,
-            f_op,
-            f_mapping: spin::Once::new(),
-            f_owner: spin::Once::new(),
-            write_access: None,
-            i_write: None,
-            f_cred: crate::task::current_cred_arc(),
-            private: spin::Once::new(),
-            f_wb_err: AtomicU32::new(0),
-            f_sb_err: AtomicU32::new(0),
-            f_task_work: CallbackHead::new(____fput),
-            f_cdev: None,
-            mod_ref: None,
-        };
-        if !base_mode.contains(FMode::PATH) {
-            f.f_mode |= f.ops_mode();
-        }
-        f.sampled()
-    }
-
-    /// With the writeback errors of its mapping and filesystem sampled
-    /// (Linux do_dentry_open: filemap_sample_wb_err, file_sample_sb_err)
-    fn sampled(self) -> Self {
-        self.sample_wb_err();
-        self
-    }
-
     /// Sample its mapping's and filesystem's writeback errors: what came
     /// before (and was seen) is not this file's to report (Linux
     /// do_dentry_open; again after ->open, which may change the mapping:
@@ -864,23 +819,6 @@ impl File {
             return Ok(());
         };
         advance(&sb.s_wb_err, &self.f_sb_err, &self.f_lock)
-    }
-
-    /// A file whose shared state lives in `private` (Linux
-    /// anon_inode_getfile priv, alloc_file_pseudo): the ops stay static,
-    /// and the state goes with the last reference to the file; `mnt` is
-    /// its pseudo filesystem's mount
-    pub fn new_anon(
-        dentry: DentryRef,
-        mnt: Option<MountRef>,
-        flags: u32,
-        f_op: &'static dyn FileOps,
-        private: Arc<dyn core::any::Any + Send + Sync>,
-    ) -> Self {
-        let mut f = Self::new(dentry, mnt, flags, f_op);
-        f.private.call_once(|| private);
-        f.refresh_f_mode();
-        f
     }
 
     /// The per-open state, if it is a `T`
@@ -1372,36 +1310,26 @@ impl File {
         Self::try_alloc_with(dentry, mnt, flags, f_op, |_| Ok(()))
     }
 
-    /// Put the new file in the file cache with its first reference
-    /// (Linux alloc_empty_file: kmem_cache_zalloc(filp_cache), init_file
-    /// setting f_ref to one last): the one way to a [`FileRef`]; ENOMEM
-    /// (the file dropped: released as never opened)
-    pub fn alloc(self) -> Result<FileRef, KernelError> {
-        let obj = crate::mm::alloc::slab::FILP_CACHE.alloc().cast::<FileObj>();
-        if obj.is_null() {
-            return Err(KernelError::OutOfMemory);
-        }
-        // SAFETY: an object of the file cache, ours: no reference names
-        // it, and an RCU reader that loaded its address while it was an
-        // older file touches only its count, outside `f`
-        unsafe { (&raw mut (*obj).f).cast::<File>().write(self) };
-        // SAFETY: as above; the count is constructed (`FileObj::ctor`)
-        let c = unsafe { &(*obj).f_count };
-        // The count last, Release: a reader that wins a count from it
-        // (Acquire) sees the file written (Linux init_file: f_ref last,
-        // as the cache is SLAB_TYPESAFE_BY_RCU)
-        c.store(1, Ordering::Release);
-        // INVARIANT: the one count of a file in the cache
-        // SAFETY: not null (checked)
-        Ok(FileRef(unsafe {
-            core::ptr::NonNull::new_unchecked(obj.cast())
-        }))
+    /// Allocate a file in `FILP_CACHE` whose shared state lives in `private`
+    /// (Linux `alloc_file_pseudo` / `anon_inode_getfile` priv).
+    pub fn try_alloc_anon(
+        dentry: DentryRef,
+        mnt: Option<MountRef>,
+        flags: u32,
+        f_op: &'static dyn FileOps,
+        private: Arc<dyn core::any::Any + Send + Sync>,
+    ) -> Result<FileRef, KernelError> {
+        Self::try_alloc_with(dentry, mnt, flags, f_op, |f| {
+            f.private.call_once(|| private);
+            f.refresh_f_mode();
+            Ok(())
+        })
     }
 }
 
 /// A file is released when it goes: by its last `fput` for one in the
-/// file cache (`release`, which drops it there), or as dropped before
-/// `alloc` (an open that failed)
+/// file cache (`release`, which drops it there), or if `init` fails in
+/// `File::try_alloc_with` (dropped in place before publication).
 /// Linux __fput's tail too: what the file holds goes before its dentry
 /// and mount (the fields' own drops, in order), so none holds its
 /// inode past the mount: the filesystem's per-open data (freed by
@@ -1570,7 +1498,7 @@ impl core::ops::Deref for Last {
 // cache, whose objects' counts are type-stable (`FileObj`) until a
 // grace period after they are freed; `get_rcu` touches only that count
 // and takes one only from a nonzero count, which a file reusing the
-// memory sets after its fields (Release, `File::alloc`); the release's
+// memory sets after its fields (Release, `File::try_alloc_with`); the release's
 // drop of the fields borrows `f` alone, never the count
 unsafe impl crate::util::rcuslots::RcuRef for FileRef {
     type Target = File;
@@ -2075,13 +2003,14 @@ mod tests {
         let inode = test_inode(1, InodeMode::regular(0o644), Some(&DEFAULT_FOPS));
         let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
 
-        let default_file = File::new(dentry.clone(), None, flags::O_RDWR, &DEFAULT_FOPS);
+        let default_file =
+            File::try_alloc(dentry.clone(), None, flags::O_RDWR, &DEFAULT_FOPS).unwrap();
         assert!(!default_file.f_mode().contains(FMode::CAN_POLL));
         assert!(!default_file.can_poll());
         assert!(default_file.is_readable());
         assert!(default_file.is_writable());
 
-        let poll_file = File::new(dentry, None, flags::O_RDONLY, &POLLABLE_FOPS);
+        let poll_file = File::try_alloc(dentry, None, flags::O_RDONLY, &POLLABLE_FOPS).unwrap();
         assert!(poll_file.f_mode().contains(FMode::CAN_POLL));
         assert!(poll_file.can_poll());
         assert!(poll_file.is_readable());
@@ -2124,7 +2053,7 @@ mod tests {
         ))
         .unwrap();
 
-        let file = File::new(dentry, None, flags::O_RDWR, &DEFAULT_FOPS);
+        let file = File::try_alloc(dentry, None, flags::O_RDWR, &DEFAULT_FOPS).unwrap();
         assert!(InodeRef::ptr_eq(
             &file.mapping_inode().unwrap(),
             &node_inode

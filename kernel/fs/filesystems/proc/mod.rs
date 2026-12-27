@@ -812,12 +812,13 @@ mod tests {
 
         let dir_inode = pde::instantiate_pde(None, &dir).unwrap();
         let dir_dentry = DentryRef::new(Dentry::new_root(dir_inode.clone(), Weak::new())).unwrap();
-        let dir_file = File::new(
+        let dir_file = File::try_alloc(
             dir_dentry.clone(),
             None,
             flags::O_RDONLY,
             &pde::PDE_DIR_FOPS,
-        );
+        )
+        .unwrap();
 
         let mut names = Vec::new();
         let mut actor = |e: &DirEntry, _: u64| {
@@ -841,7 +842,8 @@ mod tests {
         assert_eq!(found.ino, listed.1);
 
         let file_dentry = Dentry::alloc(&dir_dentry, FILE_NAME.as_bytes(), Some(found)).unwrap();
-        let file = File::new(file_dentry, None, flags::O_RDONLY, &pde::PDE_FILE_FOPS);
+        let file =
+            File::try_alloc(file_dentry, None, flags::O_RDONLY, &pde::PDE_FILE_FOPS).unwrap();
         pde::PDE_FILE_FOPS.open(&file).unwrap();
 
         let mut all = Vec::new();
