@@ -85,8 +85,8 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering}
 
 use crate::sync::{SpinRwLock, Spinlock, SpinlockGuard};
 
-use crate::fs::filesystems::proc::seq::SeqBuf;
 use crate::fs::path_ref::Path;
+use crate::fs::seq_file::SeqBuf;
 use crate::io::fasync::{POLL_HUP, POLL_IN};
 use crate::io::poll::{POLLOUT, POLLWRBAND, POLLWRNORM};
 use crate::net::msg::{RecvMsg, SendMsg};

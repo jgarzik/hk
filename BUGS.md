@@ -1663,11 +1663,6 @@ layout (file splits and moves), C6 redesign.
   `File::try_alloc_with`/`try_alloc`, each spell the full field list.
   Keep the in-place constructor (Linux alloc_empty_file), convert the
   callers, delete `File::new` and `File::alloc`.
-- **fs: `proc::seq` aliases `fs::seq_file`** (C4).
-  `fs/filesystems/proc/mod.rs` re-exports `crate::fs::seq_file` as
-  `seq`, so the same types are reached by both paths (`net/proc.rs`,
-  `net/inet6/proc.rs` use the alias). Rewrite the uses; delete the
-  alias.
 - **fs: procfs entries are registered centrally** (C4). `proc::init`
   names the generators of other subsystems (vmstat, slab, swaps,
   partitions, irq, console, modules, ipc shm, loadavg, filesystems) and

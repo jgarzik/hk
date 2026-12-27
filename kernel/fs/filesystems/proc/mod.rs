@@ -10,8 +10,8 @@
 //! - **Static `PidEntry` tables (`pid.rs`)**: `TGID_BASE_STUFF` and
 //!   `TID_BASE_STUFF` drive BOTH lookup and readdir for `/proc/<pid>` and
 //!   `/proc/<pid>/task/<tid>`, so the two cannot disagree.
-//! - **`seq_file` (`crate::fs::seq_file`)**: re-exported here as `seq`; all
-//!   buffered `/proc` files share its `SeqBuf`/`SeqOps`/`SeqFile`.
+//! - **`seq_file` (`crate::fs::seq_file`)**: all buffered `/proc` files share
+//!   its `SeqBuf`/`SeqOps`/`SeqFile`.
 //!
 //! ## PID namespaces
 //!
@@ -30,7 +30,6 @@ mod proc_net;
 mod proc_sysctl;
 mod task_mmu;
 
-pub use crate::fs::seq_file as seq;
 pub use pde::{
     ProcDirEntry, ProcFileOps, proc_create_file, proc_create_seq, proc_create_single, proc_mkdir,
     proc_root, proc_symlink,

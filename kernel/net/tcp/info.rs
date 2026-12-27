@@ -12,7 +12,7 @@ use core::fmt::Write;
 use core::sync::atomic::Ordering;
 
 use super::cb::{Live, RTO_INIT, RTO_MAX, TcpCb, TcpState, Tmr};
-use crate::fs::filesystems::proc::seq::SeqBuf;
+use crate::fs::seq_file::SeqBuf;
 use crate::net::uapi::Family;
 use crate::time::monotonic_ms;
 
