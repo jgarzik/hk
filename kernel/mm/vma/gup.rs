@@ -34,7 +34,7 @@ use crate::util::seg::trim_tail;
 use crate::util::smallvec::SmallVec;
 
 /// References one pin takes (Linux GUP_PIN_COUNTING_BIAS)
-pub const GUP_PIN_COUNTING_BIAS: u32 = 1024;
+const GUP_PIN_COUNTING_BIAS: u32 = 1024;
 
 /// Pin for writing: a read from a device lands in the pages (Linux
 /// FOLL_WRITE)

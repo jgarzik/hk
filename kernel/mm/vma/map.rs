@@ -381,7 +381,7 @@ impl VmaMap {
     /// `next` is the first VMA ending above `addr` (same as [`Self::next_vma`]),
     /// and `prev` is the VMA immediately preceding `next` (or the highest VMA
     /// if `next` is `None`).
-    pub fn find_vma_prev(&self, addr: u64) -> (Option<&Vma>, Option<&Vma>) {
+    fn find_vma_prev(&self, addr: u64) -> (Option<&Vma>, Option<&Vma>) {
         if let Some((&s, v)) = self.vmas.floor(&addr) {
             if v.end() > addr {
                 let prev = self.vmas.before(&s).map(|(_, p)| p.as_ref());
@@ -949,7 +949,7 @@ impl VmaMap {
     /// (Linux __split_vma: vm_area_dup, vma_iter_prealloc,
     /// anon_vma_clone) with the VMA whole, also when no VMA starts at
     /// `start` or `split_addr` is not inside it.
-    pub fn split_vma(&mut self, start: u64, split_addr: u64) -> KernelResult<u64> {
+    fn split_vma(&mut self, start: u64, split_addr: u64) -> KernelResult<u64> {
         let vma = self.vmas.get(&start).ok_or(KernelError::OutOfMemory)?;
         let upper = vma
             .clone_for_split(split_addr)
@@ -965,7 +965,7 @@ impl VmaMap {
     }
 
     /// Try to merge the VMA starting at `start` with the next VMA (`O(log n)`).
-    pub fn try_merge_with_next(&mut self, start: u64) -> bool {
+    fn try_merge_with_next(&mut self, start: u64) -> bool {
         let Some(cur) = self.vmas.get(&start) else {
             return false;
         };
@@ -989,7 +989,7 @@ impl VmaMap {
     /// Try to merge the VMA starting at `start` with the previous VMA (`O(log n)`).
     ///
     /// Returns `Some(prev_start)` if merged, `None` otherwise.
-    pub fn try_merge_with_prev(&mut self, start: u64) -> Option<u64> {
+    fn try_merge_with_prev(&mut self, start: u64) -> Option<u64> {
         let cur = self.vmas.get(&start)?;
         let (&prev_start, prev) = self.vmas.before(&start)?;
         if !prev.can_merge_with(cur) {

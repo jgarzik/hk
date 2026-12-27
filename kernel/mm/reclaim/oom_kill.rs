@@ -55,9 +55,9 @@ use crate::task::Task;
 use crate::task::tasklist::TaskRef;
 
 /// Minimum `oom_score_adj`: completely exempt from OOM killing
-pub const OOM_SCORE_ADJ_MIN: i16 = -1000;
+const OOM_SCORE_ADJ_MIN: i16 = -1000;
 /// Maximum `oom_score_adj`
-pub const OOM_SCORE_ADJ_MAX: i16 = 1000;
+const OOM_SCORE_ADJ_MAX: i16 = 1000;
 
 /// Global OOM serialization mutex (Linux `oom_lock`)
 static OOM_LOCK: Mutex<()> = Mutex::new(());
@@ -97,7 +97,7 @@ pub enum OomScope {
 /// Returns `None` when `adj <= OOM_SCORE_ADJ_MIN`. Signed `i64` preserves
 /// relative ordering between negative `oom_score_adj` tasks.
 #[inline]
-pub fn compute_badness(points: u64, adj: i16, totalpages: u64) -> Option<i64> {
+fn compute_badness(points: u64, adj: i16, totalpages: u64) -> Option<i64> {
     if adj <= OOM_SCORE_ADJ_MIN {
         return None;
     }
@@ -110,7 +110,7 @@ pub fn compute_badness(points: u64, adj: i16, totalpages: u64) -> Option<i64> {
 /// Convert raw `oom_badness` points into `/proc/<pid>/oom_score`
 /// (Linux `fs/proc/base.c::proc_oom_score`, `0..=2000`, `0` for `-1000`).
 #[inline]
-pub fn badness_to_proc_score(points: Option<i64>, totalpages: u64) -> u64 {
+fn badness_to_proc_score(points: Option<i64>, totalpages: u64) -> u64 {
     let Some(pts) = points else {
         return 0;
     };
@@ -196,7 +196,7 @@ fn in_vfork(t: &Task, mm: *const Mm) -> bool {
 /// kernel thread, `oom_score_adj` -1000, an address space already
 /// reaped, the child of a vfork) or has no live address space
 #[cfg(not(test))]
-pub fn oom_badness(t: &Task, totalpages: u64) -> Option<i64> {
+fn oom_badness(t: &Task, totalpages: u64) -> Option<i64> {
     if oom_unkillable_task(t) {
         return None;
     }

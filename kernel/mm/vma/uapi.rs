@@ -35,9 +35,9 @@ pub const MAP_ANONYMOUS: u32 = 0x20;
 /// Stack-like segment that grows downward on page faults
 pub const MAP_GROWSDOWN: u32 = 0x0100;
 /// Deprecated; ignored for Linux ABI compatibility
-pub const MAP_DENYWRITE: u32 = 0x0800;
+const MAP_DENYWRITE: u32 = 0x0800;
 /// Deprecated; ignored for Linux ABI compatibility
-pub const MAP_EXECUTABLE: u32 = 0x1000;
+const MAP_EXECUTABLE: u32 = 0x1000;
 /// Lock pages in memory
 pub const MAP_LOCKED: u32 = 0x2000;
 /// Do not reserve swap space for this mapping

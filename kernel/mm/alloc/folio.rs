@@ -113,7 +113,7 @@ impl PageGuard {
     /// The caller must hold `PageFlags::LOCKED` on `phys` (a valid RAM frame)
     /// and transfer exclusive ownership of that lock to this guard.
     #[inline]
-    pub unsafe fn from_locked(phys: PhysAddr) -> Self {
+    unsafe fn from_locked(phys: PhysAddr) -> Self {
         Self {
             phys,
             armed: true,

@@ -61,7 +61,7 @@ const ALIGN_MASK: u64 = 4095;
 
 /// Largest mapping (Linux swiotlb_max_mapping_size): a segment less what
 /// the offset may take
-pub const MAX_MAPPING_SIZE: usize = SEGMENT * SLOT - (ALIGN_MASK as usize + 1);
+const MAX_MAPPING_SIZE: usize = SEGMENT * SLOT - (ALIGN_MASK as usize + 1);
 
 /// First address a 32-bit device cannot reach
 const DMA32_END: u64 = 1 << 32;

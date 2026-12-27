@@ -23,7 +23,7 @@ pub const LOCAL_DISTANCE: u8 = 10;
 pub const REMOTE_DISTANCE: u8 = 20;
 
 /// Maximum valid distance value
-pub const MAX_DISTANCE: u8 = 255;
+const MAX_DISTANCE: u8 = 255;
 
 /// Represents a NUMA node with its memory range and associated CPUs
 #[derive(Clone, Copy, Debug)]
@@ -54,19 +54,19 @@ impl NumaNode {
 
     /// Check if a CPU belongs to this node
     #[cfg(test)]
-    pub fn has_cpu(&self, cpu_id: u32) -> bool {
+    fn has_cpu(&self, cpu_id: u32) -> bool {
         (cpu_id as usize) < NR_CPUS && self.cpus.test(cpu_id)
     }
 
     /// Add a CPU to this node
-    pub fn add_cpu(&mut self, cpu_id: u32) {
+    fn add_cpu(&mut self, cpu_id: u32) {
         if (cpu_id as usize) < NR_CPUS {
             self.cpus.set(cpu_id);
         }
     }
 
     /// Get the size of memory on this node in bytes
-    pub fn memory_size(&self) -> u64 {
+    fn memory_size(&self) -> u64 {
         self.present_pages * PAGE_SIZE
     }
 }
@@ -153,7 +153,7 @@ impl NumaTopology {
     /// Used when no NUMA information is available (single-socket systems
     /// or systems without SRAT/device-tree NUMA properties). Each CPU
     /// joins node 0 as it comes up (`cpu_up`).
-    pub fn init_single_node(&mut self, total_pages: u64) {
+    fn init_single_node(&mut self, total_pages: u64) {
         let mut node = NumaNode::new(0);
         node.start_pfn = 0;
         node.end_pfn = total_pages;
@@ -172,7 +172,7 @@ impl NumaTopology {
 
     /// Add a NUMA node to the topology
     #[cfg(test)]
-    pub fn add_node(&mut self, node: NumaNode) {
+    fn add_node(&mut self, node: NumaNode) {
         let node_id = node.node_id as usize;
         if node_id >= MAX_NUMA_NODES {
             return;
@@ -199,7 +199,7 @@ impl NumaTopology {
     }
 
     /// Initialize default distances (LOCAL for same node, REMOTE for different)
-    pub fn init_default_distances(&mut self) {
+    fn init_default_distances(&mut self) {
         for (from, row) in self.distance.iter_mut().enumerate() {
             for (to, dist) in row.iter_mut().enumerate() {
                 *dist = if from == to {
@@ -212,7 +212,7 @@ impl NumaTopology {
     }
 
     /// Get the NUMA node for a given CPU
-    pub fn cpu_to_node(&self, cpu: u32) -> u32 {
+    fn cpu_to_node(&self, cpu: u32) -> u32 {
         if (cpu as usize) < NR_CPUS {
             u32::from(self.cpu_to_node[cpu as usize])
         } else {
@@ -242,7 +242,7 @@ impl NumaTopology {
     }
 
     /// Check if a node is online
-    pub fn node_online(&self, node: u32) -> bool {
+    fn node_online(&self, node: u32) -> bool {
         if node >= 64 {
             return false;
         }
@@ -293,7 +293,7 @@ impl NumaTopology {
     }
 
     /// Assign a CPU to a specific node
-    pub fn assign_cpu_to_node(&mut self, cpu: u32, node: u32) {
+    fn assign_cpu_to_node(&mut self, cpu: u32, node: u32) {
         if (cpu as usize) < NR_CPUS && (node as usize) < MAX_NUMA_NODES {
             self.cpu_to_node[cpu as usize] = node as u8;
 

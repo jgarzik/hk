@@ -47,7 +47,7 @@ pub const SWAP_CLUSTER_MAX: usize = 32;
 
 /// Starting scan priority (Linux `DEF_PRIORITY`: scans `len >> 12` first,
 /// escalating down to `0` = full scan)
-pub const DEF_PRIORITY: usize = 12;
+const DEF_PRIORITY: usize = 12;
 
 /// `vm.swappiness` (0..=200, default 60, Linux `vm_swappiness`)
 static SWAPPINESS: AtomicU64 = AtomicU64::new(60);

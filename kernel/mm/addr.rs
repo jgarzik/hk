@@ -73,7 +73,7 @@ impl PhysAddr {
 
     /// Base physical address of page frame `pfn` (`pfn << PAGE_SHIFT`).
     #[inline]
-    pub const fn from_pfn(pfn: Pfn) -> Self {
+    const fn from_pfn(pfn: Pfn) -> Self {
         Self(pfn.0 << PAGE_SHIFT)
     }
 }

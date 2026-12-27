@@ -285,7 +285,7 @@ impl Frag {
     }
 
     /// Whether `next` starts where this ends (Linux skb_can_coalesce)
-    pub fn can_join(&self, next: &Frag) -> bool {
+    fn can_join(&self, next: &Frag) -> bool {
         Arc::ptr_eq(&self.block, &next.block) && self.off + self.len == next.off
     }
 

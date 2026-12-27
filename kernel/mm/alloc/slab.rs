@@ -215,7 +215,7 @@ impl KmemCache {
     /// # Safety
     /// The cache is never dropped (a `static`): its slabs' grace-period
     /// callbacks reach it. `ctor` may be called on any fresh object of it.
-    pub const unsafe fn typesafe_by_rcu(
+    const unsafe fn typesafe_by_rcu(
         name: &'static str,
         size: usize,
         align: usize,
@@ -633,7 +633,7 @@ unsafe fn rcu_free_slab(p: *const ()) {
 // Slabs from the page allocator
 
 /// Slab pages from `FRAME_ALLOCATOR`, used through the direct map
-pub struct KernelPages;
+struct KernelPages;
 
 /// Heap pages, GFP from the context (the heap API has no flags): the
 /// one the call named (`util::kalloc::with_gfp`), else GFP_KERNEL, down
@@ -689,7 +689,7 @@ unsafe impl SlabPages for KernelPages {
     }
 }
 
-pub static KERNEL_PAGES: KernelPages = KernelPages;
+static KERNEL_PAGES: KernelPages = KernelPages;
 
 // kmalloc
 
@@ -754,20 +754,19 @@ macro_rules! named_cache {
 }
 
 /// VMAs (`Arc<Vma>`; Linux vm_area_cachep)
-pub static VMA_CACHE: KmemCache = named_cache!("vm_area_struct", arc_of::<crate::mm::Vma>());
+static VMA_CACHE: KmemCache = named_cache!("vm_area_struct", arc_of::<crate::mm::Vma>());
 /// Dentries (`DentryRef`; Linux dentry_cache)
-pub static DENTRY_CACHE: KmemCache = named_cache!("dentry", box_of::<crate::fs::dentry::Dentry>());
+static DENTRY_CACHE: KmemCache = named_cache!("dentry", box_of::<crate::fs::dentry::Dentry>());
 /// Inodes (`InodeRef`; Linux inode_cache)
-pub static INODE_CACHE: KmemCache =
-    named_cache!("inode_cache", box_of::<crate::fs::inode::Inode>());
+static INODE_CACHE: KmemCache = named_cache!("inode_cache", box_of::<crate::fs::inode::Inode>());
 /// Buffer heads (`Box<BufferHead>`; Linux bh_cachep, buffer_init)
-pub static BH_CACHE: KmemCache = named_cache!(
+static BH_CACHE: KmemCache = named_cache!(
     "buffer_head",
     box_of::<crate::fs::pageio::buffer::BufferHead>()
 );
 /// TCP TIME_WAIT entries (`Arc<TimeWait>`; Linux tcp_prot's twsk_slab,
 /// "tw_sock_TCP")
-pub static TW_CACHE: KmemCache = named_cache!(
+static TW_CACHE: KmemCache = named_cache!(
     "tw_sock_TCP",
     arc_of::<crate::net::tcp::timewait::TimeWait>()
 );
@@ -925,7 +924,7 @@ pub fn slab_bytes() -> usize {
 }
 
 /// Total empty slab pages held across all kernel caches
-pub fn empty_slab_pages() -> usize {
+fn empty_slab_pages() -> usize {
     OWN.iter()
         .chain(NAMED.iter())
         .copied()
@@ -935,7 +934,7 @@ pub fn empty_slab_pages() -> usize {
 }
 
 /// Drain up to `nr_pages` of empty slabs across all caches under memory pressure
-pub fn shrink_empty_slabs(nr_pages: usize) -> usize {
+fn shrink_empty_slabs(nr_pages: usize) -> usize {
     let mut freed = 0usize;
     for c in OWN
         .iter()

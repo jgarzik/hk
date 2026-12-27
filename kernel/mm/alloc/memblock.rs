@@ -24,7 +24,7 @@ use crate::sync::Spinlock;
 /// Ranges per set: four times Linux INIT_MEMBLOCK_REGIONS (hk does not
 /// grow the arrays later, Linux memblock_double_array); the largest
 /// firmware maps have a few hundred entries
-pub const MAX_REGIONS: usize = 512;
+const MAX_REGIONS: usize = 512;
 
 /// A physical range [base, end)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -328,7 +328,7 @@ impl Memblock {
         all(not(test), not(target_arch = "aarch64")),
         expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
     )]
-    pub fn for_each_mapped(&self, mut f: impl FnMut(u64, u64)) {
+    fn for_each_mapped(&self, mut f: impl FnMut(u64, u64)) {
         for &m in self.memory.ranges() {
             for_each_minus(m, self.nomap.ranges(), Range::inner, &mut f);
         }

@@ -40,7 +40,7 @@ use crate::cgroup::{Cgroup, CgroupSubsysState};
 use crate::mm::PAGE_SIZE;
 
 /// Unlimited memory
-pub const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
+const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
 
 /// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16;
 /// fixed-size table in BSS so `reserve_memcg_slot` and `publish_memcg_slot`
@@ -368,7 +368,7 @@ impl MemoryState {
     }
 
     /// Headroom below `memory.max` in bytes (Linux `mem_cgroup_margin`)
-    pub fn margin(&self) -> u64 {
+    fn margin(&self) -> u64 {
         self.max().saturating_sub(self.current())
     }
 

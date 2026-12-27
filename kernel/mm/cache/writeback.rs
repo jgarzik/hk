@@ -41,7 +41,7 @@ fn periodic() -> bool {
 }
 
 /// The writeback workqueue (Linux bdi_wq: dedicated pre-spawned worker)
-pub static BDI_WORKQUEUE: Workqueue = Workqueue::new("bdi", 0);
+static BDI_WORKQUEUE: Workqueue = Workqueue::new("bdi", 0);
 
 /// Start the writeback workqueue's worker (Linux default_bdi_init, a
 /// subsys_initcall allocating bdi_wq): before any disk is registered,

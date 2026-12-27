@@ -21,17 +21,17 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use crate::sync::SpinRwLock;
 
 /// Default seeks per object (Linux `DEFAULT_SEEKS`)
-pub const DEFAULT_SEEKS: usize = 2;
+const DEFAULT_SEEKS: usize = 2;
 
 /// Default batch size when `Shrinker::batch()` returns 0 (Linux `SHRINK_BATCH`)
-pub const SHRINK_BATCH: usize = 128;
+const SHRINK_BATCH: usize = 128;
 
 /// Sentinel from `scan_objects`: stop scanning this shrinker immediately
 /// (Linux `SHRINK_STOP`)
-pub const SHRINK_STOP: usize = usize::MAX;
+const SHRINK_STOP: usize = usize::MAX;
 
 /// Sentinel from `count_objects`: nothing freeable (Linux `SHRINK_EMPTY`)
-pub const SHRINK_EMPTY: usize = usize::MAX - 1;
+const SHRINK_EMPTY: usize = usize::MAX - 1;
 
 /// Scan control passed to `Shrinker::count_objects` and `scan_objects`
 /// (Linux `struct shrink_control`)
@@ -82,7 +82,7 @@ static SHRINKERS: SpinRwLock<([Option<&'static Entry>; MAX_SHRINKERS], usize)> =
 
 /// Register a shrinker globally (Linux `register_shrinker`).
 /// Idempotent by pointer equality so repeated calls or tests never duplicate.
-pub fn register_shrinker(shrinker: &'static dyn Shrinker) {
+fn register_shrinker(shrinker: &'static dyn Shrinker) {
     let target = core::ptr::from_ref::<dyn Shrinker>(shrinker).cast::<()>();
     {
         let (list, len) = &*SHRINKERS.read();

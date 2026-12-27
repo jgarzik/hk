@@ -30,7 +30,7 @@ fn zap_page(phys: u64) {
 }
 
 /// Drop one mapping's reference to the 2MB user page at `phys`
-pub fn put_huge(phys: u64) {
+fn put_huge(phys: u64) {
     super::rmap::page_remove_rmap(phys);
     crate::FRAME_ALLOCATOR.decref_huge(phys);
 }

@@ -49,7 +49,7 @@ pub const THREAD_SIZE: usize = 16 * 1024;
 
 /// Slot size: the stack, then the unmapped gap the next stack's
 /// overflow lands in (arm64's entry check needs 64KB alignment)
-pub const SLOT_SIZE: u64 = 64 * 1024;
+const SLOT_SIZE: u64 = 64 * 1024;
 
 /// Slots in the area (512MB: at most this many kernel stacks)
 const NR_SLOTS: usize = 8192;

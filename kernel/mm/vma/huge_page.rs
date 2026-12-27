@@ -16,17 +16,17 @@ pub const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
 pub const HUGE_PAGE_MASK: u64 = HUGE_PAGE_SIZE - 1;
 
 /// Number of 4KB pages in a 2MB huge page
-pub const PAGES_PER_HUGE_PAGE: usize = 512;
+const PAGES_PER_HUGE_PAGE: usize = 512;
 
 /// Round down to 2MB boundary
 #[inline]
-pub fn huge_page_align_down(addr: u64) -> u64 {
+fn huge_page_align_down(addr: u64) -> u64 {
     addr & !HUGE_PAGE_MASK
 }
 
 /// Round up to 2MB boundary
 #[inline]
-pub fn huge_page_align_up(addr: u64) -> u64 {
+fn huge_page_align_up(addr: u64) -> u64 {
     (addr + HUGE_PAGE_MASK) & !HUGE_PAGE_MASK
 }
 
@@ -52,7 +52,7 @@ pub fn can_use_huge_pages(start: u64, end: u64) -> bool {
 /// that meet it wait for the split, which holds the page_table_lock
 /// from writing it until the PTE table replaces it, rather than taking
 /// the slot for empty and missing the 4KB entries about to appear.
-pub const PMD_SPLITTING: u64 = 0b10;
+const PMD_SPLITTING: u64 = 0b10;
 
 /// The value of the 2MB-level entry `pmd` once no split is under way
 pub fn pmd_settled(pmd: &core::sync::atomic::AtomicU64) -> u64 {
@@ -84,7 +84,7 @@ pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
 /// Take back a table deposited for a 2MB entry of the PMD table holding
 /// `pmd` (Linux pgtable_trans_huge_withdraw), its page_table_lock `l`
 /// held
-pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
+fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
     assert_eq!(l.pgd(), pmd.pgd(), "page_table_lock of another mm");
     let head = pmd.table_page().as_pgtable();
     let v = head.deposit_head();

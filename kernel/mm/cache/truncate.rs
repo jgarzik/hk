@@ -19,7 +19,7 @@ use crate::util::error::KernelError;
 
 /// Bytes [offset, offset + len) of the locked folio are truncated
 /// (Linux folio_invalidate)
-pub(super) fn folio_invalidate(m: &AddressSpace, page: &FolioLock<'_>, offset: usize, len: usize) {
+fn folio_invalidate(m: &AddressSpace, page: &FolioLock<'_>, offset: usize, len: usize) {
     m.aops().invalidate_folio(m, page, offset, len);
 }
 
@@ -41,13 +41,13 @@ fn truncate_folio(m: &AddressSpace, lock: &FolioLock<'_>) {
 /// Remove the pages from index `from` on (Linux
 /// truncate_inode_pages_range): each is locked first, so a writer or
 /// reader holding it finishes
-pub fn truncate_from(m: &AddressSpace, from: u64) {
+fn truncate_from(m: &AddressSpace, from: u64) {
     truncate_pages(m, from, u64::MAX);
 }
 
 /// Remove the pages (and swapped-out shmem entries) with index in
 /// `[from, last]`, as `truncate_from`
-pub(super) fn truncate_pages(m: &AddressSpace, from: u64, last: u64) {
+fn truncate_pages(m: &AddressSpace, from: u64, last: u64) {
     let mut at = from;
     while at <= last {
         enum Found {
@@ -318,7 +318,7 @@ pub fn unmap_mapping_range(m: &AddressSpace, from: u64) {
 }
 
 /// `unmap_mapping_range` of the pages with index in [from, last]
-pub fn unmap_pages(m: &AddressSpace, from: u64, last: u64) {
+fn unmap_pages(m: &AddressSpace, from: u64, last: u64) {
     let chain = m.i_mmap.read();
     for (avc, snap, t) in chain.entries() {
         let pages = (snap.end - snap.start) / PAGE_SIZE;

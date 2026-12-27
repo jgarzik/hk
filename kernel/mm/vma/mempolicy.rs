@@ -17,34 +17,33 @@ use crate::util::error::{KernelError, KernelResult};
 // Policy modes (MPOL_*)
 
 /// Default policy: the task's, else allocate on the local node
-pub const MPOL_DEFAULT: u16 = 0;
+const MPOL_DEFAULT: u16 = 0;
 /// Prefer a specific node, fallback to others
 pub const MPOL_PREFERRED: u16 = 1;
 /// Restrict allocation to specific nodes only
-pub const MPOL_BIND: u16 = 2;
+const MPOL_BIND: u16 = 2;
 /// Round-robin allocation across nodes
-pub const MPOL_INTERLEAVE: u16 = 3;
+const MPOL_INTERLEAVE: u16 = 3;
 /// Allocate on local CPU's node
-pub const MPOL_LOCAL: u16 = 4;
+const MPOL_LOCAL: u16 = 4;
 /// Prefer a set of nodes (newer variant)
-pub const MPOL_PREFERRED_MANY: u16 = 5;
+const MPOL_PREFERRED_MANY: u16 = 5;
 /// Round-robin by node weight (Linux 6.9)
-pub const MPOL_WEIGHTED_INTERLEAVE: u16 = 6;
+const MPOL_WEIGHTED_INTERLEAVE: u16 = 6;
 /// Maximum policy value (for validation)
-pub const MPOL_MAX: u16 = 7;
+const MPOL_MAX: u16 = 7;
 
 // Mode flags (combined with policy mode)
 
 /// Use static node set (don't remap on cpuset changes)
-pub const MPOL_F_STATIC_NODES: u16 = 1 << 15;
+const MPOL_F_STATIC_NODES: u16 = 1 << 15;
 /// Use relative node set
-pub const MPOL_F_RELATIVE_NODES: u16 = 1 << 14;
+const MPOL_F_RELATIVE_NODES: u16 = 1 << 14;
 /// Enable NUMA balancing optimization
-pub const MPOL_F_NUMA_BALANCING: u16 = 1 << 13;
+const MPOL_F_NUMA_BALANCING: u16 = 1 << 13;
 
 /// Mask for mode flags
-pub const MPOL_MODE_FLAGS: u16 =
-    MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES | MPOL_F_NUMA_BALANCING;
+const MPOL_MODE_FLAGS: u16 = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES | MPOL_F_NUMA_BALANCING;
 
 /// The flags that keep the caller's nodemask
 const MPOL_USER_NODEMASK_FLAGS: u16 = MPOL_F_STATIC_NODES | MPOL_F_RELATIVE_NODES;
@@ -57,26 +56,26 @@ const MPOL_F_MORON: u16 = 1 << 4;
 // get_mempolicy flags
 
 /// Return next interleave node, not mask
-pub const MPOL_F_NODE: u64 = 1 << 0;
+const MPOL_F_NODE: u64 = 1 << 0;
 /// Look up VMA policy at addr
-pub const MPOL_F_ADDR: u64 = 1 << 1;
+const MPOL_F_ADDR: u64 = 1 << 1;
 /// Return allowed memories
-pub const MPOL_F_MEMS_ALLOWED: u64 = 1 << 2;
+const MPOL_F_MEMS_ALLOWED: u64 = 1 << 2;
 
 // mbind flags (MPOL_MF_*)
 
 /// Verify existing pages conform to policy
-pub const MPOL_MF_STRICT: u32 = 1 << 0;
+const MPOL_MF_STRICT: u32 = 1 << 0;
 /// Move pages to conform to policy
-pub const MPOL_MF_MOVE: u32 = 1 << 1;
+const MPOL_MF_MOVE: u32 = 1 << 1;
 /// Move all pages (requires CAP_SYS_NICE)
-pub const MPOL_MF_MOVE_ALL: u32 = 1 << 2;
+const MPOL_MF_MOVE_ALL: u32 = 1 << 2;
 
 /// Valid mbind flags mask
-pub const MPOL_MF_VALID: u32 = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
+const MPOL_MF_VALID: u32 = MPOL_MF_STRICT | MPOL_MF_MOVE | MPOL_MF_MOVE_ALL;
 
 /// Nodes a nodemask holds (Linux MAX_NUMNODES)
-pub const MAX_NUMNODES: u64 = MAX_NUMA_NODES as u64;
+const MAX_NUMNODES: u64 = MAX_NUMA_NODES as u64;
 
 // Policies
 
@@ -103,7 +102,7 @@ impl Mempolicy {
 
     /// The nodemask get_mempolicy reports (Linux do_get_mempolicy,
     /// get_policy_nodemask)
-    pub fn query_nodes(&self) -> u64 {
+    fn query_nodes(&self) -> u64 {
         if self.store_user() {
             self.user_nodes
         } else {

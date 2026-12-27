@@ -338,7 +338,7 @@ impl FrameAllocator {
     }
 
     /// Set vm.min_free_kbytes and the watermarks from it
-    pub fn set_min_free_kbytes(&self, kb: usize) {
+    fn set_min_free_kbytes(&self, kb: usize) {
         self.node.set_min_free_kb(Some(kb));
     }
 

@@ -240,7 +240,7 @@ impl Page {
     /// Check if page is unevictable (mlocked)
     #[cfg(test)]
     #[inline]
-    pub fn is_unevictable(&self) -> bool {
+    fn is_unevictable(&self) -> bool {
         self.has_relaxed(PageFlags::UNEVICTABLE)
     }
 
@@ -318,7 +318,7 @@ impl Page {
 
     /// Check if page heads a free buddy block
     #[inline]
-    pub fn is_buddy(&self) -> bool {
+    fn is_buddy(&self) -> bool {
         self.has_relaxed(PageFlags::BUDDY)
     }
 
@@ -330,7 +330,7 @@ impl Page {
 
     /// Check if page heads a slab
     #[inline]
-    pub fn is_slab(&self) -> bool {
+    fn is_slab(&self) -> bool {
         self.has_relaxed(PageFlags::SLAB)
     }
 
@@ -622,7 +622,7 @@ impl Page {
 
     /// Clear the mapping, dropping the page's `anon_vma` reference
     #[cfg(test)]
-    pub fn clear_mapping(&self) {
+    fn clear_mapping(&self) {
         let old = self.mapping.swap(0, Ordering::AcqRel);
         self.clear_flag(PageFlags::ANON);
         // SAFETY: the word just swapped out of this page's `mapping`

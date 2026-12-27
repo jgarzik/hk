@@ -219,7 +219,7 @@ impl Mm {
 
     /// Swap PTE entries (clamped >= 0)
     #[inline]
-    pub fn swap_ents(&self) -> u64 {
+    fn swap_ents(&self) -> u64 {
         self.swap_ents.load(Ordering::Relaxed).max(0) as u64
     }
 

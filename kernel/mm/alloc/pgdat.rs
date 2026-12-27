@@ -26,7 +26,7 @@ use super::page_alloc::{Gfp, MAX_ORDER, Pcp, Wmark, Zone, min_free_kbytes};
 use crate::sync::IrqSpinlock;
 
 /// First pfn a 32-bit device cannot address (Linux MAX_DMA32_PFN)
-pub const MAX_DMA32_PFN: u64 = 1 << (32 - 12);
+const MAX_DMA32_PFN: u64 = 1 << (32 - 12);
 
 /// Number of zones (Linux MAX_NR_ZONES)
 pub const NR_ZONES: usize = 2;
@@ -58,7 +58,7 @@ impl ZoneType {
 
 impl Gfp {
     /// The highest zone the allocation may use (Linux gfp_zone)
-    pub const fn zone_type(self) -> ZoneType {
+    const fn zone_type(self) -> ZoneType {
         if self.contains(Gfp::DMA32) {
             ZoneType::Dma32
         } else {

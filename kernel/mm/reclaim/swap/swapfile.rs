@@ -61,13 +61,13 @@ const SECTORS_PER_PAGE: u64 = PAGE_SIZE / 512;
 // Swap flags (for swapon syscall)
 
 /// Prefer this swap device (priority set to 32767)
-pub const SWAP_FLAG_PREFER: i32 = 0x8000;
+const SWAP_FLAG_PREFER: i32 = 0x8000;
 
 /// Extract priority from flags (low 15 bits when SWAP_FLAG_PREFER is set)
-pub const SWAP_FLAG_PRIO_MASK: i32 = 0x7FFF;
+const SWAP_FLAG_PRIO_MASK: i32 = 0x7FFF;
 
 /// Enable discard (TRIM) for SSD swap
-pub const SWAP_FLAG_DISCARD: i32 = 0x10000;
+const SWAP_FLAG_DISCARD: i32 = 0x10000;
 
 /// Discard the whole area at swapon (Linux SWAP_FLAG_DISCARD_ONCE)
 const SWAP_FLAG_DISCARD_ONCE: i32 = 0x20000;
@@ -88,7 +88,7 @@ const SWP_WRITEOK: u32 = 1 << 1;
 // Slot counts (Linux swap_map)
 
 /// A swap-cache page stands for the slot (Linux SWAP_HAS_CACHE)
-pub const SWAP_HAS_CACHE: u16 = 0x8000;
+const SWAP_HAS_CACHE: u16 = 0x8000;
 
 /// Most swap PTEs one slot can count (Linux continues counts on extra
 /// pages past SWAP_MAP_MAX; hk refuses, see `swap_duplicate`)
@@ -191,10 +191,10 @@ pub static SWAP_INFO: SpinRwLock<SwapTable> = SpinRwLock::new(SwapTable {
 
 /// Usable slots of every device taking new ones (Linux
 /// total_swap_pages): changed under `SWAP_INFO` with SWP_WRITEOK
-pub static TOTAL_SWAP_PAGES: AtomicU64 = AtomicU64::new(0);
+static TOTAL_SWAP_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Slots in use (counted or cached)
-pub static TOTAL_SWAP_USED: AtomicU64 = AtomicU64::new(0);
+static TOTAL_SWAP_USED: AtomicU64 = AtomicU64::new(0);
 
 /// A swap type swapon reserved (Linux alloc_swap_info: SWP_USED under
 /// swap_lock), given back on drop (Linux bad_swap: flags = 0 under
@@ -439,7 +439,7 @@ impl Drop for SwapDev {
 impl SwapInfo {
     /// The inode writes to which are ETXTBSY while active (Linux
     /// S_SWAPFILE): the swap file's, or the partition's bdev inode
-    pub fn swapfile_inode(&self) -> &Inode {
+    fn swapfile_inode(&self) -> &Inode {
         match (&self.inode, &self.bdev) {
             (Some(i), _) => i,
             (None, Some(b)) => &b.bd_inode,
@@ -565,7 +565,7 @@ impl SwapInfo {
     }
 
     /// SWAP_HAS_CACHE is set on slot `off`
-    pub fn has_cache(&self, off: u64) -> bool {
+    fn has_cache(&self, off: u64) -> bool {
         off < self.max && self.map.lock().count[off as usize] & SWAP_HAS_CACHE != 0
     }
 

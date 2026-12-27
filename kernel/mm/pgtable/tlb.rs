@@ -42,11 +42,11 @@ pub use crate::arch::tlb::ArchCtx;
 /// Stride of a 2MB-page range
 pub const PMD_SHIFT: u32 = 21;
 /// `end` of a flush of the whole address space
-pub const FLUSH_ALL: u64 = u64::MAX;
+const FLUSH_ALL: u64 = u64::MAX;
 
 /// `TlbState::loaded_mm` while `switch_mm` changes it (never an `Mm`
 /// address: those are aligned)
-pub const SWITCHING: usize = 1;
+const SWITCHING: usize = 1;
 
 /// TLB state of an address space (Linux mm_context_t)
 pub struct MmContext {
@@ -73,7 +73,7 @@ impl MmContext {
 /// only, with interrupts disabled (the flush IPI handler runs there
 /// too); atomics so that no `unsafe` is needed, Relaxed since no other
 /// CPU reads them.
-pub struct TlbState {
+struct TlbState {
     /// The `Mm` loaded (its address), 0 for the kernel's table, or
     /// [`SWITCHING`]. The loaded `Mm` stays alive until this CPU
     /// switches away: its task (or an exited task's `DeadTask`) holds a
@@ -96,7 +96,7 @@ fn this_state() -> &'static TlbState {
 }
 
 /// A flush request (Linux flush_tlb_info)
-pub struct FlushInfo {
+struct FlushInfo {
     /// The address space (compared with `loaded_mm`)
     mm: usize,
     start: u64,

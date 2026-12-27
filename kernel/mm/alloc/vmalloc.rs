@@ -77,7 +77,7 @@ impl<const W: usize> Map<W> {
 
     /// New map with index 0 permanently reserved (e.g. `vmstack` guard gap
     /// below slot 1).
-    pub(crate) const fn new_reserved_first() -> Self {
+    const fn new_reserved_first() -> Self {
         let mut used = [0; W];
         if W > 0 {
             used[0] = 1;
@@ -142,7 +142,7 @@ impl<const W: usize> Map<W> {
 
     /// Lowest `n` contiguous clean free units, searching from index 0;
     /// marked used (used by `vmstack` so page tables stay packed low).
-    pub(crate) fn take_lowest(&mut self, n: usize) -> Option<usize> {
+    fn take_lowest(&mut self, n: usize) -> Option<usize> {
         let total = Self::TOTAL;
         if n == 0 || n > total {
             return None;
@@ -214,14 +214,14 @@ impl<const W: usize> Map<W> {
 
     /// Start a purge: later frees go to the other bitmap; the units
     /// dirty now are the ones the flush will cover
-    pub(crate) fn begin_purge(&mut self) -> usize {
+    fn begin_purge(&mut self) -> usize {
         let old = self.cur;
         self.cur ^= 1;
         old
     }
 
     /// The flush is done: the units dirty at `begin_purge` are clean
-    pub(crate) fn end_purge(&mut self, old: usize) {
+    fn end_purge(&mut self, old: usize) {
         self.dirty[old].fill(0);
         self.nr_dirty[old] = 0;
     }

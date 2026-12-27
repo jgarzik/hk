@@ -301,7 +301,7 @@ impl AnonVma {
 
     /// Create a child leaf `AnonVma` sharing `parent`'s root rwsem
     /// (Linux `anon_vma_fork`).
-    pub fn fork_child(parent: &AnonVma) -> Result<Arc<Self>, KernelError> {
+    fn fork_child(parent: &AnonVma) -> Result<Arc<Self>, KernelError> {
         try_arc(Self {
             root: parent.root.clone(),
             chain: UnsafeCell::new(Chain::new()),

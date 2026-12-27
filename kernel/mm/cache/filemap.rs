@@ -1196,7 +1196,7 @@ pub fn simple_write_begin(inode: &Inode, pos: u64, len: usize) -> Result<LockedF
 /// Linux simple_write_end: a page that was not read in (a whole-page
 /// write) has the part a short copy left zeroed and is uptodate; extend
 /// i_size, dirty, unlock and release
-pub fn simple_write_end(
+fn simple_write_end(
     inode: &Inode,
     pos: u64,
     len: usize,
