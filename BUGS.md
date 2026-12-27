@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C4 consolidation within one subsystem
 
-- **mm: host-test seams come in different styles** (C4). vmscan
-  abstracts the kernel behind `ReclaimOps`; `mm/memcontrol.rs`,
-  `mm/reclaim/oom_kill.rs`, `mm/alloc/pgdat.rs` and
-  `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
-  host tests never run `try_charge_current`, `oom_synchronize` or
-  `out_of_memory`. Inject the environment as vmscan does.
 - **tree-wide: overlong functions** (C4). Led by `copy_process` and
   `publish` in `task/fork.rs`, `ip6_local_deliver` in
   `net/inet6/ipv6.rs`, `setsockopt` in `net/inet6/af_inet6.rs`,

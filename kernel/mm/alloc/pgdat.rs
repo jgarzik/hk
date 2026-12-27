@@ -143,51 +143,55 @@ impl Pgdat {
         if crate::mm::alloc::fault_inject::should_fail_alloc_page(gfp, order) {
             return None;
         }
-        self.get_page_from_freelist(order, gfp, false)
-            .or_else(|| self.slowpath(order, gfp))
+        self.alloc_pages_with(order, gfp, &mut KernelPgdatOps)
+    }
+
+    /// Core allocator fastpath + slowpath parameterized over [`PgdatOps`].
+    fn alloc_pages_with(&self, order: u32, gfp: Gfp, ops: &mut impl PgdatOps) -> Option<u64> {
+        self.get_page_from_freelist(order, gfp, false, ops)
+            .or_else(|| self.slowpath(order, gfp, ops))
     }
 
     /// The allocation failed its first attempt (Linux
     /// __alloc_pages_slowpath)
-    fn slowpath(&self, order: u32, gfp: Gfp) -> Option<u64> {
+    fn slowpath(&self, order: u32, gfp: Gfp, ops: &mut impl PgdatOps) -> Option<u64> {
         // Allocations in an interrupt handler never drain or reclaim,
         // whatever their flags: one there must pass `Gfp::ATOMIC`
         debug_assert!(
-            !(gfp.contains(Gfp::RECLAIM) && crate::sync::in_interrupt()),
+            !(gfp.contains(Gfp::RECLAIM) && ops.in_interrupt()),
             "Gfp::RECLAIM allocation in interrupt context"
         );
         // Outside allocator locks; IRQ-safe, so atomic, softirq and IRQ
         // allocations wake it too, as in Linux
-        #[cfg(not(test))]
-        crate::mm::reclaim::vmscan::wakeup_kswapd(gfp.zone_type());
-        if let Some(p) = self.get_page_from_freelist(order, gfp, true) {
+        ops.wakeup_kswapd(gfp.zone_type());
+        if let Some(p) = self.get_page_from_freelist(order, gfp, true, ops) {
             return Some(p);
         }
         // "Lacking direct_reclaim we can't do anything to reclaim
         // memory, we disregard these unreasonable nofail requests and
         // still return NULL"
-        if !gfp.contains(Gfp::RECLAIM) || crate::sync::in_interrupt() {
+        if !gfp.contains(Gfp::RECLAIM) || ops.in_interrupt() {
             return None;
         }
         let nofail = gfp.contains(Gfp::NOFAIL);
-        if !may_direct_reclaim() {
+        if !ops.may_direct_reclaim() {
             // A drain already running elsewhere is making progress:
             // retry once either way
             self.drain_all();
-            if let Some(p) = self.get_page_from_freelist(order, gfp, true) {
+            if let Some(p) = self.get_page_from_freelist(order, gfp, true, ops) {
                 return Some(p);
             }
             // Reclaim itself (PF_MEMALLOC, which had the whole reserve
             // just now: "Avoid recursion of direct reclaim", then
             // nopage), or a caller that cannot wait
-            if !nofail || !can_wait() {
+            if !nofail || !ops.can_wait() {
                 return None;
             }
             // Reclaim, with no error path: "PF_MEMALLOC request from
             // this context is rather bizarre because we cannot reclaim
             // anything and only can loop waiting for somebody to do a
             // work for us"
-            warn_memalloc_wait(order);
+            ops.warn_memalloc_wait(order);
         }
         // "Do not loop if specifically requested": the caller has a
         // fallback, which beats waiting and killing
@@ -195,8 +199,8 @@ impl Pgdat {
         loop {
             // What this round's attempts may take from the reserves
             // (Linux: alloc_flags, set at "retry")
-            let oom_reserves = matches!(reserves(), Reserves::Oom);
-            match self.reclaim_oom(order, gfp, noretry) {
+            let oom_reserves = matches!(ops.reserves(), Reserves::Oom);
+            match self.reclaim_oom(order, gfp, noretry, ops) {
                 MayOom::Page(p) => return Some(p),
                 // "Retry as long as the OOM killer is making progress",
                 // but an OOM victim that had its reserves this round
@@ -221,11 +225,8 @@ impl Pgdat {
             // accidentally go to sleep as long as we loop". For reclaim
             // itself kswapd and tasks that exit are the somebody: the
             // round's attempt (`reclaim_oom`) is at the whole reserve
-            #[cfg(not(test))]
-            {
-                crate::task::sched::yield_now();
-                crate::mm::reclaim::vmscan::wakeup_kswapd(gfp.zone_type());
-            }
+            ops.yield_now();
+            ops.wakeup_kswapd(gfp.zone_type());
         }
     }
 
@@ -233,35 +234,41 @@ impl Pgdat {
     /// and when that fails the OOM killer. No progress with
     /// `Gfp::NORETRY` (reclaim once, no kill) and for reclaim itself
     /// (PF_MEMALLOC: one more attempt, at the whole reserve).
-    fn reclaim_oom(&self, order: u32, gfp: Gfp, noretry: bool) -> MayOom {
-        let page = if may_direct_reclaim() {
+    fn reclaim_oom(&self, order: u32, gfp: Gfp, noretry: bool, ops: &mut impl PgdatOps) -> MayOom {
+        let page = if ops.may_direct_reclaim() {
             let rounds = if noretry {
                 1
             } else {
                 crate::mm::reclaim::vmscan::MAX_RECLAIM_RETRIES as usize
             };
-            self.reclaim_retry(order, gfp, rounds)
+            self.reclaim_retry(order, gfp, rounds, ops)
         } else {
             self.drain_all();
-            self.get_page_from_freelist(order, gfp, true)
+            self.get_page_from_freelist(order, gfp, true, ops)
         };
         match page {
             Some(p) => MayOom::Page(p),
-            None if noretry || !may_direct_reclaim() => MayOom::NoProgress,
+            None if noretry || !ops.may_direct_reclaim() => MayOom::NoProgress,
             // "Reclaim has failed us, start killing things"
-            None => self.may_oom(order, gfp),
+            None => self.may_oom(order, gfp, ops),
         }
     }
 
     /// Linux order: reclaim, drain, retry (should_reclaim_retry): allow up
     /// to 2 zero-progress rounds while aging clears initial PTE accessed
     /// bits before giving up, at most `rounds` total rounds.
-    fn reclaim_retry(&self, order: u32, gfp: Gfp, rounds: usize) -> Option<u64> {
+    fn reclaim_retry(
+        &self,
+        order: u32,
+        gfp: Gfp,
+        rounds: usize,
+        ops: &mut impl PgdatOps,
+    ) -> Option<u64> {
         let mut no_progress = 0usize;
         for _ in 0..rounds {
-            let freed = direct_reclaim(gfp.zone_type());
+            let freed = ops.direct_reclaim(gfp.zone_type());
             self.drain_all();
-            if let Some(p) = self.get_page_from_freelist(order, gfp, true) {
+            if let Some(p) = self.get_page_from_freelist(order, gfp, true, ops) {
                 return Some(p);
             }
             if freed < 1 << order {
@@ -294,11 +301,9 @@ impl Pgdat {
     /// caller holds, say) does not hold the caller for ever:
     /// `oom_reaper` takes its memory, or gives up on it, and the next
     /// round finds memory or the next victim.
-    fn may_oom(&self, order: u32, gfp: Gfp) -> MayOom {
-        use crate::mm::reclaim::oom_kill::{OomScope, oom_trylock, out_of_memory};
-        use crate::task::sched::{get_ticks, sleep_current_until};
-        let Some(held) = oom_trylock() else {
-            sleep_current_until(get_ticks() + 1);
+    fn may_oom(&self, order: u32, gfp: Gfp, ops: &mut impl PgdatOps) -> MayOom {
+        let Some(held) = ops.oom_trylock() else {
+            ops.sleep_tick();
             return MayOom::Progress;
         };
         if let Some(p) = self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::High))) {
@@ -310,14 +315,14 @@ impl Pgdat {
             return MayOom::NoProgress;
         }
         // "Exhausted what can be done so it's blame time"
-        out_of_memory(&held, OomScope::System);
+        ops.out_of_memory(&held);
         if gfp.contains(Gfp::NOFAIL)
             && let Some(p) = self.rmqueue_above(order, gfp, |_| None)
         {
             return MayOom::Page(p);
         }
         drop(held);
-        sleep_current_until(get_ticks() + 1);
+        ops.sleep_tick();
         MayOom::Progress
     }
 
@@ -343,10 +348,16 @@ impl Pgdat {
     /// One attempt from each zone `gfp` may use, highest first (Linux
     /// get_page_from_freelist): above the low watermark, or (`slow`)
     /// above the mark `gfp` stops at, lowered by the reserves the
-    /// current task may use ([`reserves`]): none for a task that frees
-    /// memory (Linux ALLOC_NO_WATERMARKS), half of the minimum for an
+    /// current task may use ([`PgdatOps::reserves`]): none for a task that
+    /// frees memory (Linux ALLOC_NO_WATERMARKS), half of the minimum for an
     /// OOM victim (Linux ALLOC_OOM)
-    fn get_page_from_freelist(&self, order: u32, gfp: Gfp, slow: bool) -> Option<u64> {
+    fn get_page_from_freelist(
+        &self,
+        order: u32,
+        gfp: Gfp,
+        slow: bool,
+        ops: &impl PgdatOps,
+    ) -> Option<u64> {
         if !slow {
             return self.rmqueue_above(order, gfp, |z| Some(z.wmark(Wmark::Low)));
         }
@@ -355,7 +366,7 @@ impl Pgdat {
         let reserves = if gfp.contains(Gfp::NOMEMALLOC) {
             Reserves::None
         } else {
-            reserves()
+            ops.reserves()
         };
         self.rmqueue_above(order, gfp, |z| match reserves {
             Reserves::NoMarks => None,
@@ -499,98 +510,154 @@ enum Reserves {
     NoMarks,
 }
 
-/// One pass of direct reclaim for an allocation that may use zones up to
-/// `highest` (none in host tests): pages freed
-fn direct_reclaim(highest: ZoneType) -> usize {
-    #[cfg(not(test))]
-    {
-        // Allocations made while reclaiming do not reclaim again
-        // (Linux __perform_reclaim: memalloc_noreclaim_save)
-        crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-            use crate::mm::reclaim::vmscan::{SWAP_CLUSTER_MAX, try_to_free_pages};
-            try_to_free_pages(SWAP_CLUSTER_MAX, highest)
-        })
-    }
-    #[cfg(test)]
-    {
-        let _ = highest;
-        0
-    }
+/// Kernel environment seam for the page allocator slowpath (matching
+/// `vmscan::ReclaimOps`). Monomorphized over zero-sized [`KernelPgdatOps`] in
+/// production and over an in-memory mock in host unit tests.
+trait PgdatOps {
+    type OomGuard;
+
+    fn in_interrupt(&self) -> bool;
+    fn may_direct_reclaim(&self) -> bool;
+    fn can_wait(&self) -> bool;
+    fn reserves(&self) -> Reserves;
+    fn wakeup_kswapd(&mut self, highest: ZoneType);
+    fn direct_reclaim(&mut self, highest: ZoneType) -> usize;
+    fn warn_memalloc_wait(&mut self, order: u32);
+    fn yield_now(&mut self);
+    fn sleep_tick(&mut self);
+    fn oom_trylock(&mut self) -> Option<Self::OomGuard>;
+    fn out_of_memory(&mut self, guard: &Self::OomGuard);
 }
 
-/// This allocation may run direct reclaim: it may sleep and is not
-/// made by reclaim itself (PF_MEMALLOC). Under PF_MEMALLOC_NOIO reclaim
-/// runs without I/O (`vmscan`). Linux: gfpflags_allow_blocking plus the
-/// PF_MEMALLOC check of the slowpath.
-fn may_direct_reclaim() -> bool {
-    #[cfg(not(test))]
-    {
-        crate::task::sched::can_sleep()
-            && !crate::sync::in_atomic()
-            && !crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
-    }
-    #[cfg(test)]
-    false
-}
+/// Production page-allocator slowpath backend (zero-sized: fully inlined).
+struct KernelPgdatOps;
 
-/// Say once that an allocation with no error path, made by reclaim
-/// (PF_MEMALLOC), found nothing even in the reserves and now waits for
-/// others to free memory (Linux __alloc_pages_slowpath:
-/// WARN_ON_ONCE(current->flags & PF_MEMALLOC) of a __GFP_NOFAIL
-/// request, which warns of any such request; every heap allocation
-/// without an error path is one here, so this reports the one that
-/// has to wait)
-fn warn_memalloc_wait(order: u32) {
-    #[cfg(not(test))]
-    {
-        use core::sync::atomic::{AtomicBool, Ordering};
-        static WARNED: AtomicBool = AtomicBool::new(false);
-        if !WARNED.swap(true, Ordering::Relaxed) {
-            crate::printkln!(
-                "page_alloc: order-{} allocation with no error path in reclaim (PF_MEMALLOC) waits for memory",
-                order
-            );
+impl PgdatOps for KernelPgdatOps {
+    type OomGuard = crate::mm::reclaim::oom_kill::OomLock;
+
+    #[inline]
+    fn in_interrupt(&self) -> bool {
+        crate::sync::in_interrupt()
+    }
+
+    #[inline]
+    fn may_direct_reclaim(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            crate::task::sched::can_sleep()
+                && !crate::sync::in_atomic()
+                && !crate::task::current::current().has_flag(crate::task::pf::MEMALLOC)
+        }
+        #[cfg(test)]
+        {
+            false
         }
     }
-    #[cfg(test)]
-    let _ = order;
-}
 
-/// The caller can give up the CPU: what a `Gfp::NOFAIL` allocation
-/// needs to go round again (Linux gfpflags_allow_blocking; hk's heap
-/// has no flags, so an allocation under a spin lock or before the
-/// scheduler runs can say `RECLAIM` and not mean it)
-fn can_wait() -> bool {
-    #[cfg(not(test))]
-    {
-        crate::task::sched::can_sleep() && !crate::sync::in_atomic()
-    }
-    #[cfg(test)]
-    false
-}
-
-/// The reserves the current task may use (Linux
-/// __gfp_pfmemalloc_flags), read without any cross-task `Task.flags`
-/// write: a victim is known by its process (`oom_kill::current_is_victim`),
-/// so every thread of it has them, also after SIGKILL is dequeued
-fn reserves() -> Reserves {
-    #[cfg(not(test))]
-    {
-        // "if (!in_interrupt())": a handler is not the task it
-        // interrupted
-        if crate::sync::in_interrupt() || !crate::task::sched::can_sleep() {
-            return Reserves::None;
+    #[inline]
+    fn can_wait(&self) -> bool {
+        #[cfg(not(test))]
+        {
+            crate::task::sched::can_sleep() && !crate::sync::in_atomic()
         }
-        if crate::task::current::current().has_flag(crate::task::pf::MEMALLOC) {
-            Reserves::NoMarks
-        } else if crate::mm::reclaim::oom_kill::current_is_victim() {
-            Reserves::Oom
-        } else {
+        #[cfg(test)]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn reserves(&self) -> Reserves {
+        #[cfg(not(test))]
+        {
+            // "if (!in_interrupt())": a handler is not the task it interrupted
+            if crate::sync::in_interrupt() || !crate::task::sched::can_sleep() {
+                return Reserves::None;
+            }
+            if crate::task::current::current().has_flag(crate::task::pf::MEMALLOC) {
+                Reserves::NoMarks
+            } else if crate::mm::reclaim::oom_kill::current_is_victim() {
+                Reserves::Oom
+            } else {
+                Reserves::None
+            }
+        }
+        #[cfg(test)]
+        {
             Reserves::None
         }
     }
-    #[cfg(test)]
-    tests::TASK.with(core::cell::Cell::get)
+
+    #[inline]
+    fn wakeup_kswapd(&mut self, highest: ZoneType) {
+        #[cfg(not(test))]
+        crate::mm::reclaim::vmscan::wakeup_kswapd(highest);
+        #[cfg(test)]
+        let _ = highest;
+    }
+
+    #[inline]
+    fn direct_reclaim(&mut self, highest: ZoneType) -> usize {
+        #[cfg(not(test))]
+        {
+            // Allocations made while reclaiming do not reclaim again
+            // (Linux __perform_reclaim: memalloc_noreclaim_save)
+            crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
+                use crate::mm::reclaim::vmscan::{SWAP_CLUSTER_MAX, try_to_free_pages};
+                try_to_free_pages(SWAP_CLUSTER_MAX, highest)
+            })
+        }
+        #[cfg(test)]
+        {
+            let _ = highest;
+            0
+        }
+    }
+
+    #[inline]
+    fn warn_memalloc_wait(&mut self, order: u32) {
+        #[cfg(not(test))]
+        {
+            use core::sync::atomic::{AtomicBool, Ordering};
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::Relaxed) {
+                crate::printkln!(
+                    "page_alloc: order-{} allocation with no error path in reclaim (PF_MEMALLOC) waits for memory",
+                    order
+                );
+            }
+        }
+        #[cfg(test)]
+        let _ = order;
+    }
+
+    #[inline]
+    fn yield_now(&mut self) {
+        #[cfg(not(test))]
+        crate::task::sched::yield_now();
+    }
+
+    #[inline]
+    fn sleep_tick(&mut self) {
+        #[cfg(not(test))]
+        {
+            use crate::task::sched::{get_ticks, sleep_current_until};
+            sleep_current_until(get_ticks() + 1);
+        }
+    }
+
+    #[inline]
+    fn oom_trylock(&mut self) -> Option<Self::OomGuard> {
+        crate::mm::reclaim::oom_kill::oom_trylock()
+    }
+
+    #[inline]
+    fn out_of_memory(&mut self, guard: &Self::OomGuard) {
+        crate::mm::reclaim::oom_kill::out_of_memory(
+            guard,
+            crate::mm::reclaim::oom_kill::OomScope::System,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -601,11 +668,118 @@ mod tests {
 
     const DMA32: Gfp = Gfp::KERNEL.union(Gfp::DMA32);
 
-    std::thread_local! {
-        /// What `reserves` answers on this test thread: the task it
-        /// plays (reclaim, an OOM victim, any other)
-        pub static TASK: core::cell::Cell<Reserves> =
-            const { core::cell::Cell::new(Reserves::None) };
+    struct TestPgdatOps<'a> {
+        node: Option<&'a Pgdat>,
+        in_interrupt: bool,
+        may_direct_reclaim: bool,
+        can_wait: bool,
+        reserves: Reserves,
+        oom_lock_busy_times: usize,
+        reclaim_returns: Vec<usize>,
+        reclaim_free_pfns: Vec<u64>,
+        oom_free_pfns: Vec<u64>,
+        yield_free_pfns: Vec<u64>,
+        kswapd_wakeups: usize,
+        reclaim_calls: usize,
+        oom_calls: usize,
+        warned_orders: Vec<u32>,
+        yields: usize,
+        sleeps: usize,
+    }
+
+    impl<'a> TestPgdatOps<'a> {
+        fn with_reserves(reserves: Reserves) -> Self {
+            Self {
+                node: None,
+                in_interrupt: false,
+                may_direct_reclaim: false,
+                can_wait: false,
+                reserves,
+                oom_lock_busy_times: 0,
+                reclaim_returns: Vec::new(),
+                reclaim_free_pfns: Vec::new(),
+                oom_free_pfns: Vec::new(),
+                yield_free_pfns: Vec::new(),
+                kswapd_wakeups: 0,
+                reclaim_calls: 0,
+                oom_calls: 0,
+                warned_orders: Vec::new(),
+                yields: 0,
+                sleeps: 0,
+            }
+        }
+
+        fn for_node(node: &'a Pgdat) -> Self {
+            let mut ops = Self::with_reserves(Reserves::None);
+            ops.node = Some(node);
+            ops.may_direct_reclaim = true;
+            ops.can_wait = true;
+            ops
+        }
+    }
+
+    impl PgdatOps for TestPgdatOps<'_> {
+        type OomGuard = ();
+
+        fn in_interrupt(&self) -> bool {
+            self.in_interrupt
+        }
+        fn may_direct_reclaim(&self) -> bool {
+            self.may_direct_reclaim
+        }
+        fn can_wait(&self) -> bool {
+            self.can_wait
+        }
+        fn reserves(&self) -> Reserves {
+            self.reserves
+        }
+        fn wakeup_kswapd(&mut self, _highest: ZoneType) {
+            self.kswapd_wakeups += 1;
+        }
+        fn direct_reclaim(&mut self, _highest: ZoneType) -> usize {
+            self.reclaim_calls += 1;
+            if let Some(pfn) = self.reclaim_free_pfns.pop() {
+                if let Some(n) = self.node {
+                    n.zone(pfn).free_pages(pfn, 0);
+                }
+                return 1;
+            }
+            if !self.reclaim_returns.is_empty() {
+                self.reclaim_returns.remove(0)
+            } else {
+                0
+            }
+        }
+        fn warn_memalloc_wait(&mut self, order: u32) {
+            self.warned_orders.push(order);
+        }
+        fn yield_now(&mut self) {
+            self.yields += 1;
+            if let Some(pfn) = self.yield_free_pfns.pop()
+                && let Some(n) = self.node
+            {
+                n.zone(pfn).free_pages(pfn, 0);
+            }
+        }
+        fn sleep_tick(&mut self) {
+            self.sleeps += 1;
+        }
+        fn oom_trylock(&mut self) -> Option<()> {
+            if self.oom_lock_busy_times > 0 {
+                self.oom_lock_busy_times -= 1;
+                None
+            } else {
+                Some(())
+            }
+        }
+        fn out_of_memory(&mut self, _guard: &()) {
+            self.oom_calls += 1;
+            if let Some(n) = self.node {
+                for pfn in self.oom_free_pfns.drain(..) {
+                    n.zone(pfn).free_pages(pfn, 0);
+                }
+            }
+        }
     }
 
     /// `low` free pages below 4GB, `high` above
@@ -619,10 +793,15 @@ mod tests {
     }
 
     /// Every page `gfp` gets, order 0: pfns below 4GB, and above
-    fn take_all(n: &Pgdat, gfp: Gfp) -> (usize, usize) {
-        let got: Vec<u64> = core::iter::from_fn(|| n.alloc_pages(0, gfp)).collect();
+    fn take_all_with(n: &Pgdat, gfp: Gfp, ops: &mut impl PgdatOps) -> (usize, usize) {
+        let got: Vec<u64> = core::iter::from_fn(|| n.alloc_pages_with(0, gfp, ops)).collect();
         let low = got.iter().filter(|&&p| p < MAX_DMA32_PFN).count();
         (low, got.len() - low)
+    }
+
+    /// Every page `gfp` gets, order 0: pfns below 4GB, and above
+    fn take_all(n: &Pgdat, gfp: Gfp) -> (usize, usize) {
+        take_all_with(n, gfp, &mut KernelPgdatOps)
     }
 
     /// An allocation that can use any RAM takes it above 4GB while there
@@ -695,10 +874,9 @@ mod tests {
         while t.n.alloc_pages(0, Gfp::ATOMIC).is_some() {}
         let left = t.n.free_pages_all();
         assert!(left > 0, "an atomic allocation emptied the node");
-        TASK.set(Reserves::NoMarks);
-        let light = t.n.alloc_pages(0, Gfp::TRANSHUGE_LIGHT);
-        let got = take_all(&t.n, Gfp::ATOMIC).1;
-        TASK.set(Reserves::None);
+        let mut ops = TestPgdatOps::with_reserves(Reserves::NoMarks);
+        let light = t.n.alloc_pages_with(0, Gfp::TRANSHUGE_LIGHT, &mut ops);
+        let got = take_all_with(&t.n, Gfp::ATOMIC, &mut ops).1;
         assert_eq!(light, None);
         assert_eq!(got, left);
     }
@@ -716,9 +894,8 @@ mod tests {
         let u = split_node(0, 4096);
         u.n.set_min_free_kb(Some(1024));
         while u.n.alloc_pages(0, Gfp::KERNEL).is_some() {}
-        TASK.set(Reserves::Oom);
-        let victim = take_all(&u.n, Gfp::ATOMIC).1;
-        TASK.set(Reserves::None);
+        let mut ops = TestPgdatOps::with_reserves(Reserves::Oom);
+        let victim = take_all_with(&u.n, Gfp::ATOMIC, &mut ops).1;
         assert_eq!(victim, plain);
     }
 
@@ -884,5 +1061,87 @@ mod tests {
         drop(g);
         assert!(t.n.drain_all());
         assert!(t.n.drain_lock.try_lock().is_some());
+    }
+
+    /// `reclaim_retry`: 2 zero-progress rounds stop early, progress resets
+    /// the counter, and `Gfp::NORETRY` caps reclaim at 1 round without OOM.
+    #[test]
+    fn slowpath_reclaim_retry_and_noretry() {
+        let t = split_node(0, 64);
+        let held: Vec<u64> = core::iter::from_fn(|| t.n.alloc_pages(0, Gfp::KERNEL)).collect();
+        assert_eq!(held.len(), 64);
+
+        // Two zero-progress rounds stop reclaim_retry even with rounds=16.
+        let mut ops = TestPgdatOps::for_node(&t.n);
+        assert_eq!(t.n.reclaim_retry(0, Gfp::KERNEL, 16, &mut ops), None);
+        assert_eq!(ops.reclaim_calls, 2);
+
+        // Progress on round 2 resets the zero-progress counter (0, 1, 0, 0 -> 4 calls).
+        let mut ops = TestPgdatOps::for_node(&t.n);
+        ops.reclaim_returns = alloc::vec![0, 1, 0, 0, 1];
+        assert_eq!(t.n.reclaim_retry(0, Gfp::KERNEL, 16, &mut ops), None);
+        assert_eq!(ops.reclaim_calls, 4);
+
+        // Gfp::NORETRY runs 1 reclaim pass and returns None without invoking OOM.
+        let mut ops = TestPgdatOps::for_node(&t.n);
+        assert_eq!(
+            t.n.alloc_pages_with(0, Gfp::KERNEL | Gfp::NORETRY, &mut ops),
+            None
+        );
+        assert_eq!(ops.reclaim_calls, 1);
+        assert_eq!(ops.oom_calls, 0);
+        assert!(ops.kswapd_wakeups >= 1);
+    }
+
+    /// `may_oom`: contended OOM lock sleeps and retries, costly/DMA32 skip OOM,
+    /// OOM freeing memory satisfies the next round, and `Gfp::NOFAIL` taps
+    /// reserves under the OOM lock.
+    #[test]
+    fn slowpath_may_oom_and_nofail_memalloc_wait() {
+        // 1. Contended OOM lock -> sleeps once and retries; next round runs OOM
+        //    which frees a page -> allocation succeeds.
+        let t = split_node(0, 64);
+        let held: Vec<u64> = core::iter::from_fn(|| t.n.alloc_pages(0, Gfp::KERNEL)).collect();
+        let mut ops = TestPgdatOps::for_node(&t.n);
+        ops.oom_lock_busy_times = 1;
+        ops.oom_free_pfns = alloc::vec![held[0]];
+        let got = t.n.alloc_pages_with(0, Gfp::KERNEL, &mut ops);
+        assert_eq!(got, Some(held[0]));
+        assert_eq!(ops.oom_calls, 1);
+        assert_eq!(ops.sleeps, 2);
+
+        // 2. Costly order (> COSTLY_ORDER) and DMA32 return NoProgress without OOM.
+        let mut ops = TestPgdatOps::for_node(&t.n);
+        assert_eq!(
+            t.n.alloc_pages_with(COSTLY_ORDER + 1, Gfp::KERNEL, &mut ops),
+            None
+        );
+        assert_eq!(ops.oom_calls, 0);
+        assert_eq!(t.n.alloc_pages_with(0, DMA32, &mut ops), None);
+        assert_eq!(ops.oom_calls, 0);
+
+        // 3. Gfp::NOFAIL takes the below-min reserve directly under OOM lock.
+        let u = split_node(0, 1024);
+        u.n.set_min_free_kb(Some(256));
+        while u.n.alloc_pages(0, Gfp::KERNEL).is_some() {}
+        let mut ops = TestPgdatOps::for_node(&u.n);
+        assert!(
+            u.n.alloc_pages_with(0, Gfp::KERNEL | Gfp::NOFAIL, &mut ops)
+                .is_some()
+        );
+        assert_eq!(ops.oom_calls, 1);
+
+        // 4. PF_MEMALLOC (cannot direct-reclaim) + Gfp::NOFAIL emits warn_memalloc_wait
+        //    and loops via yield_now until memory is freed.
+        let v = split_node(0, 32);
+        let held_v: Vec<u64> = core::iter::from_fn(|| v.n.alloc_pages(0, Gfp::KERNEL)).collect();
+        let mut ops = TestPgdatOps::for_node(&v.n);
+        ops.may_direct_reclaim = false;
+        ops.reserves = Reserves::NoMarks;
+        ops.yield_free_pfns = alloc::vec![held_v[0]];
+        let got = v.n.alloc_pages_with(0, Gfp::KERNEL | Gfp::NOFAIL, &mut ops);
+        assert_eq!(got, Some(held_v[0]));
+        assert_eq!(ops.warned_orders, alloc::vec![0]);
+        assert_eq!(ops.yields, 1);
     }
 }
