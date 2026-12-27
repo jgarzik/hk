@@ -12,8 +12,12 @@ use alloc::vec::Vec;
 
 use crate::arch::phys_to_virt;
 use crate::mm::pgtable::PgTables;
-use crate::mm::{Mm, PAGE_MASK, Prot, offset_in_page, page_align_down};
+use crate::mm::{Mm, Prot, offset_in_page, page_align_down};
 
+use super::binfmt_elf::{
+    ElfExecutable, apply_relocations, check_segments, image_layout, image_vmas, interp_base,
+    load_elf_segments, segment_vmas,
+};
 use super::current::{self, current};
 use super::sched;
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
@@ -22,7 +26,6 @@ use crate::fs::{File, LookupFlags, MAY_EXEC, Path, dac, flags as fflags, mount, 
 use crate::mm::PAGE_SIZE;
 use crate::mm::{ELF_ET_DYN_BASE, MmLayout, STACK_TOP};
 use crate::task::Task;
-use crate::task::binfmt_elf::ElfExecutable;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use core::convert::Infallible;
@@ -342,7 +345,7 @@ impl StackSize {
 
 /// Map the new image's page `frame` at `va`: the address space frees it
 /// from then on. It is freed automatically on drop if a page table cannot be allocated.
-fn map_frame(
+pub(super) fn map_frame(
     mm: &Mm,
     tables: PgTables<'_>,
     va: u64,
@@ -483,373 +486,10 @@ fn map_sigpage(
     Ok(Some(vma))
 }
 
-/// Every PT_LOAD segment and the entry point must land in mappable
-/// user space: past TASK_SIZE (or overflowing) is EINVAL (Linux
-/// BAD_ADDR), below mmap_min_addr EPERM (security_mmap_addr), on the
-/// stack at or above `stack_bottom` EEXIST (Linux maps the stack first
-/// and an image over it fails its MAP_FIXED_NOREPLACE, after the point
-/// of no return; hk refuses it before)
-fn check_segments(elf: &ElfExecutable, base: u64, stack_bottom: u64) -> KernelResult<()> {
-    for seg in &elf.segments {
-        let va = seg
-            .vaddr
-            .checked_add(base)
-            .ok_or(KernelError::InvalidArgument)?;
-        let end = va
-            .checked_add(seg.mem_size as u64)
-            .ok_or(KernelError::InvalidArgument)?;
-        if end > crate::mm::TASK_SIZE {
-            return Err(KernelError::InvalidArgument);
-        }
-        let start = page_align_down(va);
-        crate::mm::check_fixed(start, end - start)?;
-        if seg.mem_size > 0 && end > stack_bottom {
-            return Err(KernelError::AlreadyExists);
-        }
-    }
-    if elf
-        .entry
-        .checked_add(base)
-        .is_none_or(|e| e >= crate::mm::TASK_SIZE)
-    {
-        return Err(KernelError::InvalidArgument);
-    }
-    // Segments are populated at exec: an image larger than free memory
-    // is ENOMEM up front, not after exhausting it
-    let pages: u64 = elf
-        .segments
-        .iter()
-        .map(|s| (s.mem_size as u64).div_ceil(PAGE_SIZE) + 1)
-        .sum();
-    if pages > crate::FRAME_ALLOCATOR.free_frames() as u64 {
-        return Err(KernelError::OutOfMemory);
-    }
-    Ok(())
-}
-
-/// Code and data bounds of an image loaded `base` higher (Linux
-/// load_elf_binary): code spans the executable segments' file bytes;
-/// data runs from the highest segment start to the highest file end
-pub fn image_layout(elf: &ElfExecutable, base: u64) -> MmLayout {
-    let mut l = MmLayout {
-        start_code: u64::MAX,
-        ..MmLayout::default()
-    };
-    for seg in &elf.segments {
-        let end = seg.vaddr + seg.file_size as u64;
-        if seg.flags.execute {
-            l.start_code = l.start_code.min(seg.vaddr);
-            l.end_code = l.end_code.max(end);
-        }
-        l.start_data = l.start_data.max(seg.vaddr);
-        l.end_data = l.end_data.max(end);
-    }
-    if l.start_code == u64::MAX {
-        l.start_code = 0;
-    }
-    for x in [
-        &mut l.start_code,
-        &mut l.end_code,
-        &mut l.start_data,
-        &mut l.end_data,
-    ] {
-        *x += base;
-    }
-    l
-}
-
-/// VMAs of a freshly loaded image: one private anonymous VMA per
-/// PT_LOAD segment (pages already populated) and the stack
-/// (growsdown), so mprotect/munmap/brk and /proc/<pid>/maps see them
-pub fn image_vmas(
-    elf: &ElfExecutable,
-    base: u64,
-    stack_bottom: u64,
-    file: Option<&FileRef>,
-) -> Vec<crate::mm::Vma> {
-    use crate::mm::{Prot, VmFlags};
-    let mut vmas = segment_vmas(elf, base, file);
-    let stack =
-        anon_vma(stack_bottom, STACK_TOP, Prot::READ | Prot::WRITE).with_flags(VmFlags::GROWSDOWN);
-    vmas.push(stack);
-    vmas
-}
-
-fn anon_vma(start: u64, end: u64, prot: crate::mm::Prot) -> crate::mm::Vma {
+pub(super) fn anon_vma(start: u64, end: u64, prot: crate::mm::Prot) -> crate::mm::Vma {
     use crate::mm::{VmFlags, Vma, vma::anon_vma::AnonVma};
     // Past exec's point of no return: failure cannot be reported
     Vma::new_anon(start, end, prot, VmFlags::ANONYMOUS, AnonVma::new_nofail())
-}
-
-/// A run of pages of a loaded image that one PT_LOAD segment owns
-/// (`seg`, its index in `elf.segments`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Span {
-    start: u64,
-    end: u64,
-    seg: usize,
-}
-
-/// The page-aligned [start, end) of segment `seg` loaded `base` higher;
-/// None past u64 (check_segments rules that out for a loaded image)
-fn seg_pages(seg: &crate::task::binfmt_elf::ElfSegment, base: u64) -> Option<(u64, u64)> {
-    let start = seg.vaddr.checked_add(base)?;
-    let end = start
-        .checked_add(seg.mem_size as u64)?
-        .checked_next_multiple_of(PAGE_SIZE)?;
-    Some((page_align_down(start), end))
-}
-
-/// The pages of `elf` loaded at `base`, sorted and disjoint, each owned
-/// by the last segment in file order that covers it: Linux
-/// load_elf_binary maps every PT_LOAD in file order, each MAP_FIXED
-/// over what the earlier ones mapped, so the segments may come in any
-/// order and overlap (a page shared by two adjacent segments is the
-/// later one's)
-fn image_spans(elf: &ElfExecutable, base: u64) -> Vec<Span> {
-    let mut spans: Vec<Span> = Vec::new();
-    for (k, seg) in elf.segments.iter().enumerate() {
-        if seg.mem_size == 0 {
-            continue;
-        }
-        let Some((start, end)) = seg_pages(seg, base) else {
-            continue;
-        };
-        let mut next = Vec::with_capacity(spans.len() + 2);
-        for sp in spans {
-            if sp.end <= start || end <= sp.start {
-                next.push(sp);
-                continue;
-            }
-            if sp.start < start {
-                next.push(Span { end: start, ..sp });
-            }
-            if end < sp.end {
-                next.push(Span { start: end, ..sp });
-            }
-        }
-        next.push(Span { start, end, seg: k });
-        spans = next;
-    }
-    // Few ELF PT_LOAD segments (typically 2-4); insertion sort avoids
-    // `small_sort_general::<Span>` (~1.2 KiB stack scratch).
-    for i in 1..spans.len() {
-        let mut j = i;
-        while j > 0 && spans[j - 1].start > spans[j].start {
-            spans.swap(j - 1, j);
-            j -= 1;
-        }
-    }
-    spans
-}
-
-/// The part of `sp` a private mapping of the file supplies (Linux
-/// elf_map): its segment's whole file pages within it, as (start, end,
-/// file offset of start)
-fn span_file(elf: &ElfExecutable, base: u64, sp: &Span) -> Option<(u64, u64, u64)> {
-    let (lo, hi, off) = elf.segments[sp.seg].file_pages(base, 0)?;
-    let (a, b) = (lo.max(sp.start), hi.min(sp.end));
-    (a < b).then(|| (a, b, off + (a - lo)))
-}
-
-/// mmap protection of a segment
-fn seg_prot(f: &crate::task::binfmt_elf::SegmentFlags) -> crate::mm::Prot {
-    use crate::mm::Prot;
-    let mut prot = Prot::NONE;
-    if f.read {
-        prot |= Prot::READ;
-    }
-    if f.write {
-        prot |= Prot::WRITE;
-    }
-    if f.execute {
-        prot |= Prot::EXEC;
-    }
-    prot
-}
-
-/// The VMAs of `elf` loaded at `base`, one per span; with `file` (the
-/// image mapped from the page cache) a span's whole file pages are a
-/// private file VMA, the rest (a partial page, the bss) anonymous ones
-/// around it. They cover exactly the pages `load_elf_segments` maps.
-fn segment_vmas(elf: &ElfExecutable, base: u64, file: Option<&FileRef>) -> Vec<crate::mm::Vma> {
-    use crate::mm::{VmFlags, Vma};
-    let mut vmas: Vec<Vma> = Vec::new();
-    for sp in image_spans(elf, base) {
-        let prot = seg_prot(&elf.segments[sp.seg].flags);
-        match file.zip(span_file(elf, base, &sp)) {
-            Some((f, (a, b, off))) => {
-                if sp.start < a {
-                    vmas.push(anon_vma(sp.start, a, prot));
-                }
-                vmas.push(Vma::new_file(a, b, prot, VmFlags::empty(), f.clone(), off));
-                if b < sp.end {
-                    vmas.push(anon_vma(b, sp.end, prot));
-                }
-            }
-            None => vmas.push(anon_vma(sp.start, sp.end, prot)),
-        }
-    }
-    vmas
-}
-
-/// The page-aligned [lo, hi) of `elf`'s loaded segments (before any
-/// load bias); None for an image without one or a span past u64
-fn image_span(elf: &ElfExecutable) -> Option<(u64, u64)> {
-    let segs = elf.segments.iter().filter(|s| s.mem_size > 0);
-    let lo = segs.clone().map(|s| s.vaddr).min()? & PAGE_MASK;
-    let hi = segs
-        .map(|s| s.vaddr.checked_add(s.mem_size as u64))
-        .try_fold(0u64, |m, e| e.map(|e| m.max(e)))?
-        .checked_next_multiple_of(PAGE_SIZE)?;
-    Some((lo, hi))
-}
-
-/// Where a program interpreter goes (Linux load_elf_interp): the first
-/// free area below mmap_base big enough for all its segments, at their
-/// alignment, and below the program's own image if that is in the way;
-/// ENOMEM if there is no such room. An ET_EXEC interpreter goes at its
-/// link address, EINVAL if that overlaps the program or the stack area
-/// (Linux would map it over them).
-fn interp_base(interp: &ElfExecutable, prog: &ElfExecutable, prog_base: u64) -> KernelResult<u64> {
-    let (lo, hi) = image_span(interp).ok_or(KernelError::ExecFormat)?;
-    let (plo, phi) = image_span(prog).ok_or(KernelError::ExecFormat)?;
-    let (plo, phi) = (plo + prog_base, phi + prog_base);
-    let top = crate::mm::mmap_base();
-    let overlaps = |a: u64, b: u64| a < phi && plo < b;
-    if !interp.is_pie {
-        if overlaps(lo, hi) || hi > top {
-            return Err(KernelError::InvalidArgument);
-        }
-        return Ok(0);
-    }
-    let align = interp.align.max(PAGE_SIZE);
-    // The highest bias, a multiple of the alignment (so every segment
-    // keeps its offset modulo p_align), with the image ending at or
-    // below `limit`
-    let below = |limit: u64| limit.checked_sub(hi).map(|b| b & !(align - 1));
-    let mut bias = below(top).ok_or(KernelError::OutOfMemory)?;
-    if overlaps(lo + bias, hi + bias) {
-        bias = below(plo).ok_or(KernelError::OutOfMemory)?;
-    }
-    // Keep clear of the lowest pages (mmap_min_addr)
-    if lo + bias < PAGE_SIZE * 16 {
-        return Err(KernelError::OutOfMemory);
-    }
-    Ok(bias)
-}
-
-/// Load ELF segments into a page table: every page of every span
-/// (`image_spans`), but for those a file mapping supplies when `lazy`
-/// (`span_file`), so the VMAs of `segment_vmas` cover each page mapped
-///
-/// Returns the end address of the highest loaded segment (for setting brk).
-fn load_elf_segments(
-    elf: &ElfExecutable,
-    image: &FileImage<'_>,
-    mm: &Mm,
-    tables: PgTables<'_>,
-    base_addr: u64,
-    lazy: bool,
-) -> KernelResult<u64> {
-    for sp in image_spans(elf, base_addr) {
-        let seg = &elf.segments[sp.seg];
-        let file = if lazy {
-            span_file(elf, base_addr, &sp)
-        } else {
-            None
-        };
-        let mut prot = Prot::READ;
-        if seg.flags.write {
-            prot |= Prot::WRITE;
-        }
-        if seg.flags.execute {
-            prot |= Prot::EXEC;
-        }
-        let mut va = sp.start;
-        while va < sp.end {
-            if !file.is_some_and(|(a, b, _)| (a..b).contains(&va)) {
-                let frame = fill_page(elf, image, base_addr, va)?;
-                // The kernel wrote it: code reaches the instruction
-                // caches (arm64; Linux __sync_icache_dcache)
-                crate::arch::paging::sync_page(frame.phys_u64(), seg.flags.execute);
-                map_frame(mm, tables, va, frame, prot)?;
-            }
-            va += PAGE_SIZE;
-        }
-    }
-    // The highest segment end (Linux elf_brk); check_segments bounded
-    // each below TASK_SIZE
-    Ok(elf
-        .segments
-        .iter()
-        .filter_map(|s| {
-            s.vaddr
-                .checked_add(base_addr)?
-                .checked_add(s.mem_size as u64)
-        })
-        .max()
-        .unwrap_or(0))
-}
-
-/// A new frame for user page `va` of the image: zeroed, then the file
-/// bytes of every segment over it, in file order (each page and file
-/// range bounds-checked by elf::ElfSegment::page_fill), read straight
-/// into it. For the congruent offsets linkers produce this is what the
-/// owning segment's file page holds (Linux maps the file instead).
-fn fill_page(
-    elf: &ElfExecutable,
-    image: &FileImage<'_>,
-    base: u64,
-    va: u64,
-) -> KernelResult<crate::mm::alloc::folio::OwnedFrame> {
-    let mut frame = user_frame()?;
-    let page = frame.as_bytes_mut();
-    page.fill(0);
-    let size = usize::try_from(image.size).unwrap_or(usize::MAX);
-    for seg in &elf.segments {
-        let covers =
-            seg.mem_size > 0 && seg_pages(seg, base).is_some_and(|(lo, hi)| (lo..hi).contains(&va));
-        if !covers {
-            continue;
-        }
-        if let Some((dst, src, len)) = seg.page_fill(base, va, size) {
-            image.read_into(&mut page[dst..dst + len], src as u64)?;
-        }
-    }
-    Ok(frame)
-}
-
-/// Apply ELF relocations for PIE binaries
-fn apply_relocations(
-    elf: &ElfExecutable,
-    image: &FileImage<'_>,
-    base_addr: u64,
-    tables: PgTables<'_>,
-) {
-    elf.for_each_relocation(image, &mut |reloc| {
-        // The 8-byte store must stay inside one user page of the image:
-        // an unaligned or wrapping offset from a crafted file is skipped
-        let Some(target_vaddr) = base_addr.checked_add(reloc.offset) else {
-            return;
-        };
-        if !target_vaddr.is_multiple_of(8) || target_vaddr >= crate::mm::TASK_SIZE {
-            return;
-        }
-        let value = (base_addr as i64).wrapping_add(reloc.addend) as u64;
-
-        if let Some(phys) = tables.translate(target_vaddr) {
-            // SAFETY: `target_vaddr` is 8-byte aligned and translated to a
-            // newly allocated page owned exclusively by the not-yet-running
-            // exec address space.
-            unsafe {
-                let ptr = phys_to_virt(phys).cast::<u64>();
-                core::ptr::write_volatile(ptr, value);
-            }
-            // Text relocations land in code
-            crate::arch::paging::sync_icache(phys, 8);
-        }
-    });
 }
 
 /// The executable being loaded, read in place (Linux bprm->file and
@@ -890,10 +530,10 @@ fn resolve_scripts(
     Ok((file, argv))
 }
 
-struct FileImage<'a> {
+pub(super) struct FileImage<'a> {
     file: &'a File,
     /// Size when exec opened it (segments past it read as zeros)
-    size: u64,
+    pub(super) size: u64,
 }
 
 impl FileImage<'_> {
@@ -907,7 +547,7 @@ impl FileImage<'_> {
 
     /// Fill `buf` from offset `off`; the bytes read (fewer at the end
     /// of the file)
-    fn read_into(&self, buf: &mut [u8], off: u64) -> KernelResult<usize> {
+    pub(super) fn read_into(&self, buf: &mut [u8], off: u64) -> KernelResult<usize> {
         let mut done = 0;
         while done < buf.len() {
             let n = self
@@ -936,7 +576,7 @@ impl crate::task::binfmt_elf::ElfSource for FileImage<'_> {
 /// (`mm::vma::fault::alloc_user_charged`; Linux brings these pages in
 /// by faults on the new mm, whose owner is the caller), ENOMEM if
 /// either fails
-fn user_frame() -> KernelResult<crate::mm::alloc::folio::OwnedFrame> {
+pub(super) fn user_frame() -> KernelResult<crate::mm::alloc::folio::OwnedFrame> {
     crate::mm::vma::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon)
         .ok_or(KernelError::OutOfMemory)
 }
@@ -1625,99 +1265,6 @@ fn exec_lookup(dirfd: i32, path: &[u8], flags: i32) -> KernelResult<crate::fs::P
     filename_lookup(dirfd, path, LookupFlags::at(flags))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ElfExecutable, PAGE_SIZE, highest_gap, image_spans};
-
-    const P: u64 = PAGE_SIZE;
-
-    #[test]
-    fn gap_below_nested() {
-        // B nests in A: the page under the top is inside A
-        let mut s = [(P, 11 * P), (2 * P, 3 * P)];
-        assert_eq!(highest_gap(&mut s, 11 * P, 0), Some(0));
-    }
-
-    #[test]
-    fn gap_at_top() {
-        let mut s = [(P, 2 * P), (4 * P, 5 * P)];
-        assert_eq!(highest_gap(&mut s, 8 * P, 0), Some(7 * P));
-    }
-
-    #[test]
-    fn gap_between() {
-        let mut s = [(P, 2 * P), (3 * P, 9 * P), (4 * P, 5 * P)];
-        assert_eq!(highest_gap(&mut s, 9 * P, P), Some(2 * P));
-    }
-
-    #[test]
-    fn gap_none() {
-        let mut s = [(P, 4 * P), (2 * P, 9 * P)];
-        assert_eq!(highest_gap(&mut s, 9 * P, P), None);
-        assert_eq!(highest_gap(&mut [], P, P), None);
-    }
-
-    fn elf(segs: &[(u64, usize)]) -> ElfExecutable {
-        use crate::task::binfmt_elf::{ElfSegment, SegmentFlags};
-        ElfExecutable {
-            entry: 0,
-            segments: segs
-                .iter()
-                .map(|&(vaddr, mem_size)| ElfSegment {
-                    vaddr,
-                    mem_size,
-                    file_size: 0,
-                    flags: SegmentFlags::from_elf_flags(4),
-                    offset: 0,
-                })
-                .collect(),
-            is_pie: false,
-            rela: None,
-            phdr: 0,
-            phent: 56,
-            phnum: segs.len() as u64,
-            align: P,
-            interp: None,
-        }
-    }
-
-    fn spans(segs: &[(u64, usize)]) -> Vec<(u64, u64, usize)> {
-        image_spans(&elf(segs), 0)
-            .iter()
-            .map(|s| (s.start, s.end, s.seg))
-            .collect()
-    }
-
-    #[test]
-    fn spans_sorted_whatever_the_file_order() {
-        let s = spans(&[(6 * P, 2 * P as usize), (4 * P, P as usize)]);
-        assert_eq!(s, [(4 * P, 5 * P, 1), (6 * P, 8 * P, 0)]);
-    }
-
-    #[test]
-    fn spans_later_segment_owns_shared_page() {
-        // Text ends mid-page, data starts in that page
-        let s = spans(&[(4 * P, P as usize + 0x10), (5 * P + 0x10, P as usize)]);
-        assert_eq!(s, [(4 * P, 5 * P, 0), (5 * P, 7 * P, 1)]);
-    }
-
-    #[test]
-    fn spans_overlap_goes_to_the_later() {
-        // A later segment inside an earlier one splits it
-        let s = spans(&[(4 * P, 4 * P as usize), (5 * P, P as usize), (0, 0)]);
-        assert_eq!(s, [(4 * P, 5 * P, 0), (5 * P, 6 * P, 1), (6 * P, 8 * P, 0)]);
-        // An earlier one inside a later one vanishes
-        let s = spans(&[(5 * P, P as usize), (4 * P, 4 * P as usize)]);
-        assert_eq!(s, [(4 * P, 8 * P, 1)]);
-    }
-
-    #[test]
-    fn gap_span_above_top() {
-        let mut s = [(2 * P, 3 * P), (10 * P, 12 * P)];
-        assert_eq!(highest_gap(&mut s, 8 * P, 0), Some(7 * P));
-    }
-}
-
 /// A thread of group `tgid` other than `tid` that an exec by `tid`
 /// still waits for (Linux de_thread: notify_count, dropped at each
 /// thread's release_task, then the leader's exit_state): any other
@@ -1932,5 +1479,44 @@ pub fn exec_replace_image(
     // stack top are fully initialized and all locks/guards were dropped.
     unsafe {
         CurrentArch::jump_to_user(entry_point, user_sp, kstack_top, syscall_nr);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PAGE_SIZE, highest_gap};
+
+    const P: u64 = PAGE_SIZE;
+
+    #[test]
+    fn gap_below_nested() {
+        // B nests in A: the page under the top is inside A
+        let mut s = [(P, 11 * P), (2 * P, 3 * P)];
+        assert_eq!(highest_gap(&mut s, 11 * P, 0), Some(0));
+    }
+
+    #[test]
+    fn gap_at_top() {
+        let mut s = [(P, 2 * P), (4 * P, 5 * P)];
+        assert_eq!(highest_gap(&mut s, 8 * P, 0), Some(7 * P));
+    }
+
+    #[test]
+    fn gap_between() {
+        let mut s = [(P, 2 * P), (3 * P, 9 * P), (4 * P, 5 * P)];
+        assert_eq!(highest_gap(&mut s, 9 * P, P), Some(2 * P));
+    }
+
+    #[test]
+    fn gap_none() {
+        let mut s = [(P, 4 * P), (2 * P, 9 * P)];
+        assert_eq!(highest_gap(&mut s, 9 * P, P), None);
+        assert_eq!(highest_gap(&mut [], P, P), None);
+    }
+
+    #[test]
+    fn gap_span_above_top() {
+        let mut s = [(2 * P, 3 * P), (10 * P, 12 * P)];
+        assert_eq!(highest_gap(&mut s, 8 * P, 0), Some(7 * P));
     }
 }
