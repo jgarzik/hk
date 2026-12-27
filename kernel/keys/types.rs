@@ -45,7 +45,7 @@ pub trait KeyType: Send + Sync {
 ///
 /// This is the most common key type, used for storing passwords, tokens,
 /// encryption keys, and other security-related data.
-pub struct UserKeyType;
+struct UserKeyType;
 
 impl KeyType for UserKeyType {
     fn name(&self) -> &'static str {
@@ -96,7 +96,7 @@ pub fn user_key_type() -> &'static dyn KeyType {
 ///
 /// Keyrings can contain links to other keys (including other keyrings),
 /// allowing hierarchical organization of keys.
-pub struct KeyringKeyType;
+struct KeyringKeyType;
 
 impl KeyType for KeyringKeyType {
     fn name(&self) -> &'static str {

@@ -319,9 +319,9 @@ pub fn convert(prog: &[Insn]) -> Result<alloc::vec::Vec<BpfInsn>, KernelError> {
 
 /// What a converted program runs against: its context bytes and the
 /// classic environment its helpers read
-pub struct ClassicEnv<'a, E: classic::Env> {
-    pub ctx: &'a [u8],
-    pub env: &'a E,
+struct ClassicEnv<'a, E: classic::Env> {
+    ctx: &'a [u8],
+    env: &'a E,
 }
 
 impl<E: classic::Env> interp::Env for ClassicEnv<'_, E> {

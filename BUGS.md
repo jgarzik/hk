@@ -1542,16 +1542,6 @@ correctness, C2 hygiene (dead code, lint suppressions, stray cfg,
 comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
-### C5 layout
-
-- **tree-wide: pub items used only in their own file** (C5). The crate
-  is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
-  users are in its file (`syslog_read`, `LogBuf` in `printk/kmsg.rs`;
-  `UnpublishedTask` in `task/fork.rs`; `pci_write8`, `assign_bar` in
-  `hw/pci/mod.rs`); the real surface of each module is hidden. Narrow
-  visibility per subsystem once its files have their final places (after
-  the splits and moves of this phase), largest files first.
-
 ### C6 redesign
 
 - **net: several socket-address models** (C6). `TcpAddr` and `UdpAddr`

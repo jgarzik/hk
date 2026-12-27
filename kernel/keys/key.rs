@@ -23,17 +23,17 @@ pub type KeyPerm = u32;
 
 // Possessor permissions (bits 24-29)
 /// Possessor can change key attributes
-pub const KEY_POS_SETATTR: u32 = 0x20000000;
+const KEY_POS_SETATTR: u32 = 0x20000000;
 /// All possessor permissions
 pub const KEY_POS_ALL: u32 = 0x3f000000;
 
 // User (owner) permissions (bits 16-21)
 /// Owner can view key attributes
-pub const KEY_USR_VIEW: u32 = 0x00010000;
+const KEY_USR_VIEW: u32 = 0x00010000;
 /// Owner can read key payload
-pub const KEY_USR_READ: u32 = 0x00020000;
+const KEY_USR_READ: u32 = 0x00020000;
 /// Owner can link key to keyring
-pub const KEY_USR_LINK: u32 = 0x00100000;
+const KEY_USR_LINK: u32 = 0x00100000;
 /// All owner permissions
 pub const KEY_USR_ALL: u32 = 0x003f0000;
 
@@ -62,7 +62,7 @@ pub const KEY_NEED_SETATTR: u32 = 0x20;
 
 /// Deepest a keyring search or reachability walk goes (Linux
 /// KEYRING_SEARCH_MAX_DEPTH): bounds recursion over nested keyrings
-pub(crate) const KEYRING_SEARCH_MAX_DEPTH: u32 = 6;
+const KEYRING_SEARCH_MAX_DEPTH: u32 = 6;
 
 /// Serializes linking keyrings into keyrings, from the cycle check to
 /// the link (Linux keyring_serialise_link_lock; sleeping, above

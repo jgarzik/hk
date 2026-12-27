@@ -38,7 +38,7 @@ use super::{SECCOMP_RET_ACTION_FULL, SeccompData};
 
 /// Most instructions on one path through stacked filters (Linux
 /// MAX_INSNS_PER_PATH: 256 KiB of sock_filter)
-pub const MAX_INSNS_PER_PATH: usize = (1 << 18) / 8;
+const MAX_INSNS_PER_PATH: usize = (1 << 18) / 8;
 
 /// Syscall numbers the action cache covers (both syscall tables fit;
 /// higher numbers always run the filters)

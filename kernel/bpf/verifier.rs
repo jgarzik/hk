@@ -36,7 +36,7 @@ use crate::util::error::KernelError;
 
 /// Most instructions processed over all paths (Linux
 /// BPF_COMPLEXITY_LIMIT_INSNS)
-pub const COMPLEXITY_LIMIT: usize = 1_000_000;
+const COMPLEXITY_LIMIT: usize = 1_000_000;
 
 /// Most states kept for pruning (bounds the verifier's memory)
 const MAX_STORED: usize = 4096;

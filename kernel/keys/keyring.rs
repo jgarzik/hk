@@ -70,13 +70,13 @@ struct UserKeyrings {
 }
 
 /// The keyrings of task `t` (`Task.keyrings`, Linux cred keyrings)
-pub fn get_task_keyrings(t: &Task) -> TaskKeyrings {
+fn get_task_keyrings(t: &Task) -> TaskKeyrings {
     t.keyrings.lock().clone()
 }
 
 /// Set the keyrings of task `t`; the old ones are dropped after the
 /// task's lock
-pub fn set_task_keyrings(t: &Task, keyrings: TaskKeyrings) {
+fn set_task_keyrings(t: &Task, keyrings: TaskKeyrings) {
     let old = core::mem::replace(&mut *t.keyrings.lock(), keyrings);
     drop(old);
 }

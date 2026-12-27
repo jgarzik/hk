@@ -19,7 +19,7 @@ use crate::util::error::KernelError;
 // BPF Map File Operations
 
 /// File operations for BPF maps
-pub struct BpfMapFileOps;
+struct BpfMapFileOps;
 
 static BPF_MAP_FOPS: BpfMapFileOps = BpfMapFileOps;
 
@@ -67,7 +67,7 @@ struct BpfProgFile {
 }
 
 /// File operations for BPF programs
-pub struct BpfProgFileOps;
+struct BpfProgFileOps;
 
 static BPF_PROG_FOPS: BpfProgFileOps = BpfProgFileOps;
 

@@ -33,7 +33,7 @@ const MAP_PTR_BASE: u64 = 0x1000_0000;
 const MAP_VAL_BASE: u64 = 0x2000_0000;
 
 /// Instructions one run may execute before it is stopped
-pub const MAX_STEPS: u64 = 1 << 20;
+const MAX_STEPS: u64 = 1 << 20;
 
 /// Why a run stopped without reaching EXIT
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

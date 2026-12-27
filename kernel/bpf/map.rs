@@ -31,11 +31,11 @@ pub const BPF_MAP_TYPE_ARRAY: u32 = 2;
 
 /// Create new element or update existing
 #[cfg(test)]
-pub const BPF_ANY: u64 = 0;
+const BPF_ANY: u64 = 0;
 /// Create new element only if it doesn't exist
-pub const BPF_NOEXIST: u64 = 1;
+const BPF_NOEXIST: u64 = 1;
 /// Update existing element only
-pub const BPF_EXIST: u64 = 2;
+const BPF_EXIST: u64 = 2;
 /// Update under the value's bpf_spin_lock
 pub const BPF_F_LOCK: u64 = 4;
 /// Percpu maps: the CPU in the upper 32 bits / every CPU
@@ -56,9 +56,9 @@ fn update_flags_ok(flags: u64) -> Result<(), KernelError> {
 /// Maximum key size in bytes
 pub const BPF_MAX_KEY_SIZE: u32 = 256;
 /// Maximum value size in bytes
-pub const BPF_MAX_VALUE_SIZE: u32 = 65536;
+const BPF_MAX_VALUE_SIZE: u32 = 65536;
 /// Maximum number of entries
-pub const BPF_MAX_ENTRIES: u32 = 1 << 20; // 1M entries
+const BPF_MAX_ENTRIES: u32 = 1 << 20; // 1M entries
 
 // Map Operations Trait
 
@@ -255,7 +255,7 @@ impl Drop for MapCharge {
 
 /// Hash map (Linux BPF_MAP_TYPE_HASH, kernel/bpf/hashtab.c): a
 /// preallocated chained table of byte-string keys and values
-pub struct BpfHashMap {
+struct BpfHashMap {
     /// The table, every element preallocated at create (Linux htab
     /// prealloc_init): an update takes one from the free list and copies
     /// in, so nothing allocates under the lock
@@ -575,7 +575,7 @@ impl BpfMapOps for BpfHashMap {
 /// Entries are accessed by u32 index (stored in key). The array is
 /// pre-allocated as one contiguous zero-initialized buffer of
 /// `max_entries * value_size` bytes under a single `IrqSpinlock`.
-pub struct BpfArrayMap {
+pub(super) struct BpfArrayMap {
     /// Flat contiguous value area (`max_entries * value_size` bytes)
     data: IrqSpinlock<Vec<u8>>,
     /// Value size in bytes
