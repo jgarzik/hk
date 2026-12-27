@@ -24,10 +24,6 @@ use crate::task::tasklist::{TASKLIST, TaskRef};
 use crate::task::{KthreadClass, Task, TaskKind};
 use crate::util::error::{KernelError, KernelResult};
 
-/// Size of kernel stack per thread (16KB, with a guard gap below it:
-/// `mm::alloc::vmstack`)
-pub const KERNEL_STACK_SIZE: usize = crate::mm::alloc::vmstack::THREAD_SIZE;
-
 /// Sleep state of a task (Linux TASK_RUNNING / TASK_INTERRUPTIBLE /
 /// TASK_UNINTERRUPTIBLE / TASK_KILLABLE / TASK_DEAD), kept in the task
 /// (`Task.se`): set by the task itself before it re-checks its wait
@@ -204,7 +200,7 @@ impl CpuRunQueue {
     /// `t` belongs to this run queue (Linux task_rq(p) == rq): its
     /// `Task.cpu` names it, so its `se.rq` is ours to touch
     fn owns(&self, t: &Task) -> bool {
-        PERCPU_SCHEDS.get(t.cpu()).lock.owns(self)
+        cpu_rq(t.cpu()).lock.owns(self)
     }
 
     /// `t`'s run-queue fields (panics unless `t` belongs here)
@@ -277,7 +273,7 @@ impl CpuRunQueue {
         // p->sched_contributes_to_load, rq->nr_uninterruptible--); a
         // run queue's count may go negative, the sum is right
         if self.with_ent(p, |e| core::mem::take(&mut e.contrib_load)) {
-            crate::sync::Sole::sole_add(&PERCPU_SCHEDS.get(self.cpu).nr_uninterruptible, -1);
+            crate::sync::Sole::sole_add(&cpu_rq(self.cpu).nr_uninterruptible, -1);
         }
         if !p.se.on_rq() {
             self.place_fair(p, false);
@@ -332,7 +328,7 @@ impl CpuRunQueue {
     fn add_nr(&self, d: i32) {
         // Under this rq's lock, read lock-free elsewhere (Linux
         // rq->nr_running, READ_ONCE): a load and a store
-        crate::sync::Sole::sole_add(&PERCPU_SCHEDS.get(self.cpu).nr_running, d as u32);
+        crate::sync::Sole::sole_add(&cpu_rq(self.cpu).nr_running, d as u32);
     }
 
     /// Make the running task switch at its next scheduling point: flag
@@ -576,19 +572,17 @@ crate::percpu! {
 /// Timer tick counter (global)
 static TICK_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// CPU `cpu`'s scheduler, if it exists (membarrier reads its
-/// `curr_mm` and `membarrier_state`)
-pub fn cpu_sched(cpu: u32) -> Option<&'static PerCpuScheduler> {
-    PERCPU_SCHEDS.try_get(cpu)
+/// CPU `cpu`'s run-queue / scheduler (Linux `cpu_rq`).
+pub fn cpu_rq(cpu: u32) -> &'static PerCpuScheduler {
+    PERCPU_SCHEDS.get(cpu)
 }
 
-fn get_percpu_sched(cpu_id: u32) -> &'static PerCpuScheduler {
-    PERCPU_SCHEDS.get(cpu_id)
-}
-
-/// Get the per-CPU scheduler for the current CPU
-pub fn current_percpu_sched() -> Option<&'static PerCpuScheduler> {
-    crate::cpu::try_this_id().map(|cpu_id| PERCPU_SCHEDS.get(cpu_id))
+/// This CPU's initialized run-queue / scheduler (Linux `this_rq`), or `None`
+/// before scheduler init or in host unit tests.
+pub fn this_rq() -> Option<&'static PerCpuScheduler> {
+    crate::cpu::try_this_id()
+        .map(cpu_rq)
+        .filter(|s| s.initialized.load(Ordering::Acquire))
 }
 
 /// Idle task entry function - runs when no other work is available
@@ -630,7 +624,7 @@ pub(in crate::task) fn set_idle(cpu: u32, idle: &TaskRef) {
     // CPU bring-up: failure cannot be reported
     let q = box_nofail(ClassQueues::new());
     idle.se.set_on_rq(true);
-    let mut rq = get_percpu_sched(cpu).lock.lock();
+    let mut rq = cpu_rq(cpu).lock.lock();
     rq.queue = Some(q);
     rq.cpu = cpu;
     // The run queue's reference, kept for good
@@ -666,7 +660,7 @@ pub(in crate::task) fn install_boot_init_task(cpu: u32, task: &TaskRef) {
     task.se.set_state(RUNNING);
     task.se.set_on_rq(true);
     task.se.set_on_cpu(true);
-    let sched = get_percpu_sched(cpu);
+    let sched = cpu_rq(cpu);
     // SAFETY: the task is not running yet; only its creator sees it
     let mm = unsafe { task.mm() }
         .as_ref()
@@ -690,7 +684,7 @@ pub(in crate::task) fn wake_up_new_task(p: &TaskRef) {
     p.started.store(true, Ordering::Release);
     let _pi = p.pi_lock.lock();
     set_task_cpu(p, select_task_rq(p, Placement::Fork));
-    let mut rq = get_percpu_sched(p.cpu()).lock.lock();
+    let mut rq = cpu_rq(p.cpu()).lock.lock();
     let raw = Arc::into_raw(p.clone());
     p.se.set_rq_ref(raw);
     p.se.set_state(RUNNING);
@@ -711,9 +705,7 @@ fn create_idle_task(cpu_id: u32) -> Result<(), KernelError> {
     // Its ticks report quiescent states from here (Linux
     // rcutree_online_cpu), before anything runs on it
     crate::sync::rcu::cpu_online(cpu_id);
-    get_percpu_sched(cpu_id)
-        .initialized
-        .store(true, Ordering::Release);
+    cpu_rq(cpu_id).initialized.store(true, Ordering::Release);
     sched_cpu_update(cpu_id);
     printkln!("IDLE_TASK_CREATED: cpu={} tid=0", cpu_id);
     Ok(())
@@ -759,7 +751,7 @@ pub fn init() {
 /// (both tid 0, which never sleep; Linux: no might_sleep before
 /// SYSTEM_SCHEDULING, and idle never sleeps)
 pub fn can_sleep() -> bool {
-    current_tid() != 0 && this_sched().is_some()
+    current_tid() != 0 && this_rq().is_some()
 }
 
 /// The exiting current task's last switch (Linux do_task_dead): Dead
@@ -774,7 +766,7 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
         me.se.set_state(DEAD);
     }
 
-    let sched = current_percpu_sched().expect("No scheduler");
+    let sched = this_rq().expect("No scheduler");
     let mut rq = sched.lock.lock();
     // Its last slice (Linux do_task_dead -> __schedule -> put_prev_task
     // -> update_curr): its runtime, its group's running CPU-timer totals
@@ -855,20 +847,19 @@ fn make_current(
     let mm = unsafe { t.mm() }
         .as_ref()
         .map_or(core::ptr::null(), |m| Arc::as_ptr(m.arc()));
-    if let Some(s) = current_percpu_sched() {
-        // Full barrier: a membarrier caller that misses this CPU's new
-        // address space is ordered before the task's return to user
-        // mode (Linux: the barriers around rq->curr's update)
-        s.curr_mm.store(mm as usize, Ordering::SeqCst);
-        // Then its registrations (Linux membarrier_switch_mm, after
-        // rq->curr): a registration either sees this CPU in the mm and
-        // updates its cache by IPI, or is seen here
-        core::sync::atomic::fence(Ordering::SeqCst);
-        // SAFETY: the task's address space, alive while it runs
-        let st = unsafe { mm.as_ref() }.map_or(0, |m| m.membarrier_state().load(Ordering::Relaxed));
-        s.membarrier_state.store(st, Ordering::Relaxed);
-        s.curr_rank.store(rank(t), Ordering::Relaxed);
-    }
+    let s = cpu_rq(rq.cpu);
+    // Full barrier: a membarrier caller that misses this CPU's new
+    // address space is ordered before the task's return to user
+    // mode (Linux: the barriers around rq->curr's update)
+    s.curr_mm.store(mm as usize, Ordering::SeqCst);
+    // Then its registrations (Linux membarrier_switch_mm, after
+    // rq->curr): a registration either sees this CPU in the mm and
+    // updates its cache by IPI, or is seen here
+    core::sync::atomic::fence(Ordering::SeqCst);
+    // SAFETY: the task's address space, alive while it runs
+    let st = unsafe { mm.as_ref() }.map_or(0, |m| m.membarrier_state().load(Ordering::Relaxed));
+    s.membarrier_state.store(st, Ordering::Relaxed);
+    s.curr_rank.store(rank(t), Ordering::Relaxed);
     // SAFETY: the task this CPU switches to: its run queue's `curr`,
     // whose reference is dropped only after the switch away from it
     // (`finish_task_switch`); `next` retains `Arc::into_raw` provenance
@@ -948,7 +939,7 @@ fn context_switch_locked(
     // Back on `prev`, holding the rq lock of the CPU it runs on now
     // (taken by the task that switched to it there), which need not be
     // the one `rq` locked
-    let this = current_percpu_sched().expect("No scheduler");
+    let this = this_rq().expect("No scheduler");
     // SAFETY: the switch handed this CPU's rq lock to us
     finish_task_switch(unsafe { rq.rebind(&this.lock) });
 }
@@ -986,11 +977,6 @@ fn check_switch_atomic() {
     }
 }
 
-/// This CPU's scheduler, if initialized
-fn this_sched() -> Option<&'static PerCpuScheduler> {
-    current_percpu_sched().filter(|s| s.initialized.load(Ordering::Acquire))
-}
-
 /// Set the current task's sleep state (Linux set_current_state)
 ///
 /// Call before re-checking the wait condition (a full barrier orders the
@@ -1007,7 +993,7 @@ pub fn set_current_state(state: SleepState) {
 /// wakeup already arrived (state back to Running) it returns at once.
 pub fn schedule() {
     crate::sync::might_sleep();
-    let Some(sched) = this_sched() else { return };
+    let Some(sched) = this_rq() else { return };
     let me = current();
     // Held bios go out before a sleep that may wait for them (Linux
     // sched_submit_work: blk_flush_plug)
@@ -1068,7 +1054,7 @@ pub fn schedule_timeout(timeout: u64) -> u64 {
         schedule();
         return MAX_SCHEDULE_TIMEOUT;
     }
-    if this_sched().is_none() {
+    if this_rq().is_none() {
         return 0;
     }
     let me = current();
@@ -1102,7 +1088,7 @@ fn process_timeout(t: &crate::time::timer::TimerList) {
 fn task_rq_lock(p: &Task) -> crate::sync::IrqSpinlockGuard<'static, CpuRunQueue> {
     loop {
         let cpu = p.cpu();
-        let rq = get_percpu_sched(cpu).lock.lock();
+        let rq = cpu_rq(cpu).lock.lock();
         if p.cpu() == cpu {
             return rq;
         }
@@ -1209,7 +1195,7 @@ fn rank(p: &Task) -> u32 {
 /// else its previous one
 fn select_task_rq_rt(p: &Task, allowed: &crate::util::cpumask::CpuSet, prev: u32) -> u32 {
     let r = rank(p);
-    let at = |c: u32| PERCPU_SCHEDS.get(c).curr_rank.load(Ordering::Relaxed);
+    let at = |c: u32| cpu_rq(c).curr_rank.load(Ordering::Relaxed);
     if allowed.test(prev) && at(prev) < r {
         return prev;
     }
@@ -1223,7 +1209,7 @@ fn select_task_rq_rt(p: &Task, allowed: &crate::util::cpumask::CpuSet, prev: u32
 
 /// CPU `cpu` has nothing to run but its idle task (Linux idle_cpu)
 fn idle_cpu(cpu: u32) -> bool {
-    PERCPU_SCHEDS.get(cpu).nr_running.load(Ordering::Relaxed) == 0
+    cpu_rq(cpu).nr_running.load(Ordering::Relaxed) == 0
 }
 
 /// The CPU to run `p` on (Linux select_task_rq): one it may run on, as
@@ -1253,7 +1239,7 @@ fn find_idlest_cpu(allowed: &crate::util::cpumask::CpuSet, from: u32) -> u32 {
     for i in 0..n {
         let cpu = (from + i) % n;
         if allowed.test(cpu) {
-            let nr = PERCPU_SCHEDS.get(cpu).nr_running.load(Ordering::Relaxed);
+            let nr = cpu_rq(cpu).nr_running.load(Ordering::Relaxed);
             if nr < best.0 {
                 best = (nr, cpu);
             }
@@ -1326,7 +1312,7 @@ pub fn try_to_wake_up(p: &Task, mode: WakeMode) -> bool {
     }
     let cpu = select_task_rq(p, Placement::Wake);
     set_task_cpu(p, cpu);
-    get_percpu_sched(cpu).lock.lock().activate(p);
+    cpu_rq(cpu).lock.lock().activate(p);
     true
 }
 
@@ -1360,9 +1346,9 @@ impl DoubleRq {
 /// first (Linux double_rq_lock)
 fn double_rq_lock(a: u32, b: u32) -> DoubleRq {
     let (lo, hi) = if a < b { (a, b) } else { (b, a) };
-    let outer = get_percpu_sched(lo).lock.lock();
+    let outer = cpu_rq(lo).lock.lock();
     DoubleRq {
-        inner: get_percpu_sched(hi).lock.lock(),
+        inner: cpu_rq(hi).lock.lock(),
         outer,
         swapped: a > b,
     }
@@ -1371,7 +1357,7 @@ fn double_rq_lock(a: u32, b: u32) -> DoubleRq {
 /// Runnable tasks on every CPU (Linux nr_running())
 pub fn nr_running_all() -> u32 {
     (0..crate::cpu::num_online_cpus())
-        .filter_map(|c| PERCPU_SCHEDS.try_get(c))
+        .map(cpu_rq)
         .map(|s| s.nr_running.load(Ordering::Relaxed))
         .sum()
 }
@@ -1380,7 +1366,7 @@ pub fn nr_running_all() -> u32 {
 /// (Linux calc_load_fold_active, summed at once)
 pub fn nr_active() -> u64 {
     let unint: i64 = (0..crate::cpu::num_online_cpus())
-        .filter_map(|c| PERCPU_SCHEDS.try_get(c))
+        .map(cpu_rq)
         .map(|s| s.nr_uninterruptible.load(Ordering::Relaxed))
         .sum();
     u64::from(nr_running_all()) + unint.max(0) as u64
@@ -1398,7 +1384,7 @@ pub fn total_idle_ticks() -> u64 {
 /// stop task runs there, which keeps the tasks queued behind it from
 /// running (Linux lowers such a CPU's capacity, scale_rt_capacity)
 fn balance_load(cpu: u32) -> u32 {
-    let s = PERCPU_SCHEDS.get(cpu);
+    let s = cpu_rq(cpu);
     s.nr_running.load(Ordering::Relaxed) + u32::from(s.curr_rank.load(Ordering::Relaxed) > 1)
 }
 
@@ -1416,7 +1402,7 @@ fn sched_balance_rq(this: u32) {
     for c in cpus.iter() {
         let n = balance_load(c);
         // Something queued to pull (Linux: busiest->nr_running > 1)
-        let queued = PERCPU_SCHEDS.get(c).nr_running.load(Ordering::Relaxed) > 1;
+        let queued = cpu_rq(c).nr_running.load(Ordering::Relaxed) > 1;
         if c != this && queued && n > max {
             (busiest, max) = (c, n);
         }
@@ -1467,7 +1453,7 @@ fn sched_balance_rq(this: u32) {
 fn balance_tick(cpu: u32) {
     let interval = if idle_cpu(cpu) { 1 } else { 8 };
     // This CPU's tick count, written only by its tick
-    let ticks = &PERCPU_SCHEDS.get(cpu).ticks;
+    let ticks = &cpu_rq(cpu).ticks;
     let t = ticks.load(Ordering::Relaxed);
     ticks.store(t.wrapping_add(1), Ordering::Relaxed);
     if t.is_multiple_of(interval) {
@@ -1489,7 +1475,7 @@ struct Migration<'a> {
 fn migration_cpu_stop(m: &Migration<'_>) {
     let p = m.task;
     let _pi = p.pi_lock.lock();
-    let Some(sched) = this_sched() else { return };
+    let Some(sched) = this_rq() else { return };
     let rq = sched.lock.lock();
     if p.cpu() != rq.cpu || !p.cpus_mask.test(m.dest) {
         return;
@@ -1512,7 +1498,7 @@ fn move_queued_task(mut rq: crate::sync::IrqSpinlockGuard<'_, CpuRunQueue>, p: &
     rq.add_nr(-1);
     set_task_cpu(p, dest);
     drop(rq);
-    let mut d = get_percpu_sched(dest).lock.lock();
+    let mut d = cpu_rq(dest).lock.lock();
     d.place_fair(p, false);
     d.add_nr(1);
     d.enqueue(raw);
@@ -1623,7 +1609,7 @@ pub(crate) fn do_timer() {
 pub(crate) fn account_tick(from_user: bool) {
     let me = current();
     super::cputime::account_process_tick(&me, from_user);
-    if let Some(s) = this_sched() {
+    if let Some(s) = this_rq() {
         let ctr = if me.se.class() == Class::Idle {
             &s.idle_ticks
         } else if from_user {
@@ -1653,14 +1639,14 @@ pub fn scheduler_tick() {
     let resched = match me.se.class() {
         Class::Stop => false,
         // Under the rq lock (Linux scheduler_tick -> task_tick_rt)
-        Class::Rt => this_sched().is_some_and(|s| {
+        Class::Rt => this_rq().is_some_and(|s| {
             let mut rq = s.lock.lock();
             let rr = me.se.policy() == crate::task::SCHED_RR && rq.with_ent(&me, SeRq::rr_tick);
             rr | rq.rt_tick(now)
         }),
         // A used-up slice (new deadline) lets EEVDF pick again (Linux
         // task_tick_fair -> update_deadline)
-        Class::Fair => this_sched().is_some_and(|s| {
+        Class::Fair => this_rq().is_some_and(|s| {
             let mut rq = s.lock.lock();
             rq.update_curr(now) | rq.rt_period_tick(now)
         }),
@@ -1674,15 +1660,6 @@ pub fn scheduler_tick() {
 /// Get current tick count
 pub fn get_ticks() -> u64 {
     TICK_COUNT.load(Ordering::Relaxed)
-}
-
-/// Sleep until CLOCK_MONOTONIC reaches `deadline_ns` (see [`sleep_until`])
-pub fn sleep_until_ns(deadline_ns: u64, interruptible: bool) -> Result<(), u64> {
-    sleep_until(
-        deadline_ns,
-        crate::time::hrtimer::HrClock::Monotonic,
-        interruptible,
-    )
 }
 
 /// Sleep until `clock` reaches `deadline` ns (Linux hrtimer_nanosleep)
@@ -1711,7 +1688,7 @@ pub fn sleep_until(
             set_current_state(SleepState::Running);
             return Err(deadline - now);
         }
-        if this_sched().is_none() || current_tid() == 0 {
+        if this_rq().is_none() || current_tid() == 0 {
             set_current_state(SleepState::Running);
             core::hint::spin_loop();
             continue;
@@ -1729,7 +1706,7 @@ pub fn sleep_current_ms(ms: u64) {
 /// switch to it (Linux schedule_tail -> finish_task_switch). Interrupts
 /// stay disabled; the trampoline enables them.
 pub fn finish_context_switch() {
-    let Some(sched) = current_percpu_sched() else {
+    let Some(sched) = this_rq() else {
         return;
     };
     // SAFETY: the switch handed this CPU's rq lock to the new task
@@ -1764,7 +1741,7 @@ pub extern "C" fn write_child_tid_if_needed() {
 
 /// Put current task to sleep (uninterruptibly) until the specified tick
 pub fn sleep_current_until(wake_tick: u64) {
-    if this_sched().is_none() || current_tid() == 0 {
+    if this_rq().is_none() || current_tid() == 0 {
         // Early boot / no task: busy-wait with interrupts enabled
         CurrentArch::enable_interrupts();
         while get_ticks() < wake_tick {
@@ -1819,7 +1796,7 @@ fn preempt_schedule() {
 /// not sched_yield, so an rt task keeps its place (`enqueue_prev`)
 fn yield_cpu(preempted: bool) -> bool {
     crate::sync::might_sleep();
-    let Some(sched) = this_sched() else {
+    let Some(sched) = this_rq() else {
         return false;
     };
     let me = current();
@@ -1898,7 +1875,7 @@ fn esrch_if_reaped(t: &Task) -> KernelResult<()> {
 /// `exec_replace_image` switches away from the old `Mm` (Linux
 /// `membarrier_exec_mmap`).
 pub fn membarrier_exec_mm(mm: &crate::mm::Mm) {
-    if let Some(s) = current_percpu_sched() {
+    if let Some(s) = this_rq() {
         s.curr_mm
             .store(core::ptr::from_ref(mm).addr(), Ordering::SeqCst);
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -2067,9 +2044,7 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
     } else if running {
         // Its CPU's rank follows now: it may run on without a switch
         // (Linux updates cpupri in __sched_setscheduler)
-        get_percpu_sched(rq.cpu)
-            .curr_rank
-            .store(rank(p), Ordering::Relaxed);
+        cpu_rq(rq.cpu).curr_rank.store(rank(p), Ordering::Relaxed);
         rq.resched_curr();
     }
 }
@@ -2079,7 +2054,7 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
 /// (`init_ap_schedulers`), then a switch off the boot stack (tid 0) to
 /// the first task, for good. Called by a task it is `yield_now()`.
 pub fn try_schedule() {
-    let Some(sched) = this_sched() else { return };
+    let Some(sched) = this_rq() else { return };
     if current().tid() != 0 {
         yield_now();
         return;

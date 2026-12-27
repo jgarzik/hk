@@ -1724,12 +1724,6 @@ layout (file splits and moves), C6 redesign.
   (Linux timer_container_of). The cross-call word has the same shape:
   `smp::call_ref` passes its `info` (`usize`) through `util::addr::word`
   to recover the sender's pair.
-- **task: redundant per-CPU scheduler accessors** (C4).
-  `task/sched/core.rs`: `get_percpu_sched(cpu)` is
-  `PERCPU_SCHEDS.get(cpu)` and both are used; `cpu_sched`,
-  `current_percpu_sched` and `this_sched` overlap; `sleep_until_ns` is a
-  thin wrapper; `KERNEL_STACK_SIZE` aliases `vmstack::THREAD_SIZE`. Keep
-  one by-cpu and one this-cpu accessor (Linux cpu_rq, this_rq).
 - **task: workqueue flush names are inverted versus Linux** (C4).
   `flush_workqueue` (`task/workqueue.rs`) runs pending work in the
   caller's context, for the file's own use; `flush_workqueue_sync` is

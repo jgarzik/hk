@@ -335,7 +335,7 @@ pub fn sys_clock_getres(clockid: i32, res: UserPtr<LinuxTimespec>) -> KernelResu
 /// -ERESTART_RESTARTBLOCK: -EINTR once a handler runs, else the sleep
 /// goes on to the same deadline (Linux hrtimer_nanosleep).
 pub fn do_nanosleep(deadline: u64, rem: UserPtr<LinuxTimespec>) -> KernelResult<()> {
-    let Err(left) = crate::task::sched::sleep_until_ns(deadline, true) else {
+    let Err(left) = crate::task::sched::sleep_until(deadline, HrClock::Monotonic, true) else {
         return Ok(());
     };
     if !rem.is_null() {

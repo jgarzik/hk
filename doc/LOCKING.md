@@ -95,7 +95,7 @@ unsafe fn IrqSpinlockGuard::rebind(self, lock)           // context switch only
 
 **Example:**
 ```rust
-let sched = get_percpu_sched(cpu_id);
+let sched = cpu_rq(cpu_id);
 let mut rq = sched.lock.lock();  // IRQs disabled, preemption disabled
 // ... critical section ...
 // IRQs and preemption restored automatically on drop

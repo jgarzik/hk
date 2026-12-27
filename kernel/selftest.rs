@@ -15,7 +15,7 @@ use crate::task::kthread::{
     kthread_park, kthread_parkme, kthread_run, kthread_should_park, kthread_should_stop,
     kthread_stop, kthread_unpark,
 };
-use crate::task::sched::{TICK_MS, cpu_has_scheduler, get_ticks, sleep_until_ns};
+use crate::task::sched::{TICK_MS, cpu_has_scheduler, get_ticks, sleep_until};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 
 mod hardware;
@@ -35,7 +35,11 @@ pub fn start() {
 }
 
 fn sleep_ms(ms: u64) {
-    let _ = sleep_until_ns(crate::time::monotonic_ns() + ms * 1_000_000, false);
+    let _ = sleep_until(
+        crate::time::monotonic_ns() + ms * 1_000_000,
+        crate::time::hrtimer::HrClock::Monotonic,
+        false,
+    );
 }
 
 fn selftest_thread() {

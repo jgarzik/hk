@@ -133,7 +133,7 @@ fn ipi_sync_core() {
 /// Refresh this CPU's cached registrations if it runs address space
 /// `mm` (Linux ipi_sync_rq_state)
 fn ipi_sync_state(mm: &Mm) {
-    if let Some(s) = super::core::current_percpu_sched()
+    if let Some(s) = super::core::this_rq()
         && s.curr_mm.load(Ordering::Relaxed) == core::ptr::from_ref(mm).addr()
     {
         let st = mm.membarrier_state().load(Ordering::Relaxed);
@@ -148,7 +148,7 @@ fn barrier_cpus(f: fn(), pick: impl Fn(&PerCpuScheduler) -> bool) {
     fence(Ordering::SeqCst);
     let mut mask = CpuSet::default();
     for cpu in crate::smp::active_cpus().iter() {
-        if super::core::cpu_sched(cpu).is_some_and(&pick) {
+        if pick(super::core::cpu_rq(cpu)) {
             mask.set(cpu);
         }
     }
@@ -219,8 +219,7 @@ fn register(set: u32, ready: u32) -> KernelResult<()> {
         fence(Ordering::SeqCst);
         let mut mask = CpuSet::default();
         for cpu in crate::smp::active_cpus().iter() {
-            if super::core::cpu_sched(cpu).is_some_and(|s| s.curr_mm.load(Ordering::Relaxed) == me)
-            {
+            if super::core::cpu_rq(cpu).curr_mm.load(Ordering::Relaxed) == me {
                 mask.set(cpu);
             }
         }

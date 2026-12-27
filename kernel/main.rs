@@ -234,7 +234,7 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
     let kernel_stack = mm::alloc::vmstack::alloc()
         .expect("Failed to allocate kernel stack for init")
         .leak()
-        + task::sched::KERNEL_STACK_SIZE as u64;
+        + mm::alloc::vmstack::THREAD_SIZE as u64;
 
     cgroup::cgroup_init_early();
     task::sched::init();

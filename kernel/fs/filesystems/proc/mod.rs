@@ -499,15 +499,7 @@ impl SeqOps for StatSeqOps {
         if pos >= footer {
             return Ok(None);
         }
-        let mut next = pos + 1;
-        while next < footer {
-            let cpu = (next - 1) as u32;
-            if crate::task::sched::core::cpu_sched(cpu).is_some() {
-                return Ok(Some(next));
-            }
-            next += 1;
-        }
-        Ok(Some(footer))
+        Ok(Some(pos + 1))
     }
 
     fn show(&self, m: &mut SeqBuf, pos: u64) -> Result<(), KernelError> {
@@ -516,29 +508,26 @@ impl SeqOps for StatSeqOps {
         if pos == 0 {
             let (mut tot_user, mut tot_sys, mut tot_idle) = (0u64, 0u64, 0u64);
             for cpu in 0..ncpus {
-                if let Some(s) = crate::task::sched::core::cpu_sched(cpu) {
-                    tot_user += s.user_ticks.load(Ordering::Relaxed);
-                    tot_sys += s.sys_ticks.load(Ordering::Relaxed);
-                    tot_idle += s.idle_ticks.load(Ordering::Relaxed);
-                }
+                let s = crate::task::sched::core::cpu_rq(cpu);
+                tot_user += s.user_ticks.load(Ordering::Relaxed);
+                tot_sys += s.sys_ticks.load(Ordering::Relaxed);
+                tot_idle += s.idle_ticks.load(Ordering::Relaxed);
             }
             let _ = writeln!(m, "cpu  {tot_user} 0 {tot_sys} {tot_idle} 0 0 0 0 0 0");
         } else if pos < footer {
             let cpu = (pos - 1) as u32;
-            if let Some(s) = crate::task::sched::core::cpu_sched(cpu) {
-                let u = s.user_ticks.load(Ordering::Relaxed);
-                let k = s.sys_ticks.load(Ordering::Relaxed);
-                let id = s.idle_ticks.load(Ordering::Relaxed);
-                let _ = writeln!(m, "cpu{cpu} {u} 0 {k} {id} 0 0 0 0 0 0");
-            }
+            let s = crate::task::sched::core::cpu_rq(cpu);
+            let u = s.user_ticks.load(Ordering::Relaxed);
+            let k = s.sys_ticks.load(Ordering::Relaxed);
+            let id = s.idle_ticks.load(Ordering::Relaxed);
+            let _ = writeln!(m, "cpu{cpu} {u} 0 {k} {id} 0 0 0 0 0 0");
         } else {
             let mut tot_ctxt = 0u64;
             let mut unint = 0i64;
             for cpu in 0..ncpus {
-                if let Some(s) = crate::task::sched::core::cpu_sched(cpu) {
-                    tot_ctxt += s.nr_switches.load(Ordering::Relaxed);
-                    unint += s.nr_uninterruptible.load(Ordering::Relaxed);
-                }
+                let s = crate::task::sched::core::cpu_rq(cpu);
+                tot_ctxt += s.nr_switches.load(Ordering::Relaxed);
+                unint += s.nr_uninterruptible.load(Ordering::Relaxed);
             }
             let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime);
             let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic);

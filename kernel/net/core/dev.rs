@@ -391,7 +391,7 @@ pub fn napi_enable(napi: &Napi) {
 /// Back off while a poll finishes
 fn napi_wait() {
     let ms = crate::time::monotonic_ns() + 1_000_000;
-    let _ = crate::task::sched::sleep_until_ns(ms, false);
+    let _ = crate::task::sched::sleep_until(ms, crate::time::hrtimer::HrClock::Monotonic, false);
 }
 
 /// Per-CPU receive state (Linux struct softnet_data)
