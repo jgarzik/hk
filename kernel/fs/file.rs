@@ -2182,8 +2182,7 @@ mod tests {
 
         let f = File::try_alloc(dentry, None, flags::O_RDONLY, &OPS).unwrap();
         assert!(f.f_mode().contains(FMode::OPENED));
-        drop(f);
-        flush_delayed_fput();
+        fput_close_sync(f);
         assert_eq!(RELEASES.load(Ordering::Relaxed), before + 2);
     }
 }
