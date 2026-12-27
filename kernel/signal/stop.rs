@@ -176,7 +176,7 @@ pub fn signal_wake_up(t: &Task, s: &mut TaskSignalState, fatal: bool) {
     } else {
         WakeMode::Interruptible
     };
-    super::signal_wake_task(t, mode);
+    super::send::signal_wake_task(t, mode);
 }
 
 /// A tracee has a trap or the end of its tracer to act on (Linux
@@ -191,7 +191,7 @@ pub fn ptrace_signal_wake_up(t: &Task, s: &mut TaskSignalState, resume: bool) {
     } else {
         WakeMode::Interruptible
     };
-    super::signal_wake_task(t, mode);
+    super::send::signal_wake_task(t, mode);
 }
 
 /// A seized tracee is to report a job-control change in a trap (Linux

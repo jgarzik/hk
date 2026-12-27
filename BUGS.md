@@ -1544,11 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **signal: `signal/mod.rs` mixes types with fork, exec and sigaction
-  code** (C5). After the signal types come the fork paths
-  (`fork_signal`, `install_fork_signal`), `exec_signals` and
-  `do_sigaction`, with `use` statements mid-file and glob re-exports. Move the paths to `signal/fork.rs`,
-  `signal/exec.rs` and `signal/syscall.rs`.
 - **sync: `sync/waitqueue.rs` hosts the page wait table and signal
   checks** (C5). `PAGE_WAIT_TABLE` with `page_wait_queue` serves mm and
   fs only (Linux folio_wait_table in mm/filemap.c); `signal_pending`,

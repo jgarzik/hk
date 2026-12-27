@@ -6,9 +6,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use crate::signal::siginfo::SigInfo;
-use crate::task::Task;
 use crate::task::rlimit::RLIMIT_SIGPENDING;
 use crate::task::tasklist::{TASKLIST, TaskRef};
+use crate::task::{Pid, Task};
 use crate::util::error::{KernelError, KernelResult};
 
 use super::*;

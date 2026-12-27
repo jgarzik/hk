@@ -11,10 +11,12 @@
 //!
 //! Note: rt_sigreturn (15) is implemented in arch-specific signal.rs files
 
+use super::with_sig_send;
 use crate::signal::{
-    AltStack, KillSig, SendInfo, SigAction, SigInfo, SigSet, Signal, UserSigInfo, UserStack,
-    dequeue_signal, get_task_sighand, kill_pgrp, proc_target, send_group_signal, send_sig_info,
-    si_code, ss_flags, with_task_signal_state,
+    AltStack, KillSig, SendInfo, SigAction, SigGuard, SigInfo, SigPending, SigSet, Signal,
+    SignalStruct, UserSigInfo, UserStack, dequeue_signal, get_task_sighand, kill_pgrp,
+    lock_task_sighand, proc_target, send_group_signal, send_sig_info, si_code, ss_flags,
+    with_task_signal_state,
 };
 use crate::task::current::{current, current_tid};
 use crate::task::tasklist::TaskRef;
@@ -106,8 +108,49 @@ pub fn sys_rt_sigaction(
     };
     // The install and its flush or timer requeue in one siglock hold
     // (Linux do_sigaction); the old action written after it
-    let old = crate::signal::do_sigaction(sig, new)?;
+    let old = do_sigaction(sig, new)?;
     write_oact(oact, &old)
+}
+
+/// Group `s`'s pending `sig` is discarded, every queued instance with
+/// it, from its set and each thread's, under its siglock `g` (Linux
+/// do_sigaction once the action ignores it: flush_sigqueue_mask on
+/// shared_pending and for_each_thread; POSIX, whether or not it is
+/// blocked); a timer's entry goes back to it, the rest to `gone`
+fn flush_group_signal(g: &SigGuard<'_>, s: &SignalStruct, sig: Signal, gone: &mut SigPending) {
+    let mask = SigSet::of(sig);
+    s.shared(g).flush_mask_into(&mask, gone);
+    for t in s.threads(g) {
+        with_sig_send(g, t, |_, st| st.pending.flush_mask_into(&mask, gone));
+    }
+    crate::time::posix_timer::flush_ignored(g, s, gone);
+}
+
+/// Install `new` as the current process's action for `sig` (not
+/// SIGKILL or SIGSTOP), the old one returned (Linux do_sigaction), in
+/// one hold of its siglock: the install, the flush of what it now
+/// ignores, or the requeue of interval timers whose signal it no
+/// longer ignores (Linux posixtimer_sig_unignore). Flushed entries are
+/// freed after it. ESRCH if the caller has no table.
+fn do_sigaction(sig: Signal, new: SigAction) -> KernelResult<SigAction> {
+    if sig.kernel_only() {
+        return Err(KernelError::InvalidArgument);
+    }
+    let me = current();
+    let mut gone = SigPending::new();
+    let rcu = crate::sync::rcu::read_lock();
+    let mut g = lock_task_sighand(&me, &rcu).ok_or(KernelError::NoProcess)?;
+    let ignores = new.ignores(sig);
+    let old = core::mem::replace(&mut g[sig.idx()], new);
+    if let Some(s) = me.signal() {
+        if ignores {
+            flush_group_signal(&g, s, sig, &mut gone);
+        } else if old.is_ignore() {
+            crate::time::posix_timer::sig_unignore(&g, s, sig);
+        }
+    }
+    drop(g);
+    Ok(old)
 }
 
 /// The old action to `oact` unless it is NULL, written after the action

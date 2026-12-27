@@ -5,6 +5,10 @@ use crate::arch::UserFrame;
 use crate::signal::siginfo::SigInfo;
 use crate::task::Task;
 
+use super::send::{
+    complete_signal, current_unkillable, group_dying, prepare_signal, send_task,
+    send_task_force_dfl, sig_ignored, target,
+};
 use super::*;
 
 // Signal Delivery

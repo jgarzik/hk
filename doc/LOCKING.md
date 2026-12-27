@@ -5503,9 +5503,10 @@ under its lock, one CPU at a time.
 
 ### 3.7 Signal Infrastructure
 
-**Location:** `signal/mod.rs`, `signal/send.rs`, `signal/deliver.rs`,
-`signal/group.rs`, `signal/pending.rs`, `signal/syscall.rs`,
-`signal/stop.rs`, `signal/notify.rs`, `signal/restart.rs`, `signal/sig.rs`,
+**Location:** `signal/mod.rs`, `signal/fork.rs`, `signal/exec.rs`,
+`signal/send.rs`, `signal/deliver.rs`, `signal/group.rs`,
+`signal/pending.rs`, `signal/syscall.rs`, `signal/stop.rs`,
+`signal/notify.rs`, `signal/restart.rs`, `signal/sig.rs`,
 `signal/siginfo.rs`
 
 The signal subsystem manages signal handlers (SigHand) and per-task signal state
