@@ -33,7 +33,7 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::abi::*;
-use super::armed::{ArmedAdapter, ArmedKind, ArmedReq};
+use super::armed::{self, ArmedAdapter, ArmedKind, ArmedReq, CancelMatch, CancelTargets};
 use super::req::{
     ArmedTail, IoReq, IssueFlags, IssueResult, OpData, TimeoutPrep, chain_holds_ring, done,
 };
@@ -369,9 +369,9 @@ pub fn prep_timeout_remove(
     })
 }
 
-/// `IORING_OP_TIMEOUT_REMOVE` issue: cancel the first armed [`TimeoutArm`]
-/// matching `target_user_data`, posting `-ECANCELED` for it and returning `0`
-/// (or `-ENOENT` if none matched).
+/// `IORING_OP_TIMEOUT_REMOVE` issue: cancel the first armed timeout
+/// [`ArmedReq`] matching `target_user_data`, posting `-ECANCELED` for it and
+/// returning `0` (or `-ENOENT` if none matched).
 pub fn issue_timeout_remove(
     req: Arc<IoReq>,
     _flags: IssueFlags,
@@ -380,7 +380,15 @@ pub fn issue_timeout_remove(
     let OpData::TimeoutRemove { target_user_data } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
-    let n = cancel_timeouts(&req.ring, target_user_data, false);
+    let n = armed::cancel_armed(
+        &req.ring,
+        CancelMatch::UserData {
+            ring: &req.ring,
+            user_data: target_user_data,
+            all: false,
+        },
+        CancelTargets::TIMEOUTS,
+    );
     if n == 0 {
         done(Err(KernelError::NotFound))
     } else {
@@ -431,24 +439,22 @@ pub(super) fn flush_count_timeouts_locked(ring: &IoRing, cq: &mut Cq) -> bool {
     any_tail
 }
 
-/// Shared cancellation core for [`cancel_timeouts`] and
-/// [`cancel_tctx_timeouts`]: unlinks matching armed timeouts in place under
+/// Cancel armed timeouts on `ring` matching `m` for the unified
+/// [`armed::cancel_armed`] walk: unlinks matching timeouts in place under
 /// `IoRing.cq` (preserving sorted order without rebuilding the list), posts
 /// `-ECANCELED`, wakes CQ waiters, and synchronously cancels their `HrTimer`s
 /// + dispatches any linked tail strictly outside `IoRing.cq`.
-fn cancel_timeouts_matching(
-    ring: &IoRing,
-    mut pred: impl FnMut(&ArmedReq, i32) -> bool,
-    respect_hardlink: bool,
-) -> i32 {
+pub(super) fn cancel_matching(ring: &IoRing, m: CancelMatch<'_>) -> i32 {
     reap_done_timeouts(ring);
+    let stop_after_first = m.stop_after_first();
+    let respect_hardlink = m.respect_hardlink();
     let mut cancelled = 0i32;
     let mut removed = ArcList::<ArmedAdapter>::new();
     {
         let mut cq = ring.cq.lock();
         let mut matched = 0i32;
         cq.timeouts.move_if(&mut removed, |arm| {
-            if pred(arm, matched) {
+            if (!stop_after_first || matched == 0) && m.matches_armed(arm) {
                 matched += 1;
                 true
             } else {
@@ -484,24 +490,6 @@ fn cancel_timeouts_matching(
         drop(arm);
     }
     cancelled
-}
-
-/// Cancel one (`all == false`) or all (`all == true`) armed timeout
-/// [`ArmedReq`]s on `ring` whose `user_data == target`, posting `-ECANCELED`
-/// for each one cancelled and cancelling their `HrTimer`s cleanly outside
-/// `IoRing.cq`.
-pub fn cancel_timeouts(ring: &IoRing, target: u64, all: bool) -> i32 {
-    cancel_timeouts_matching(
-        ring,
-        |arm, cancelled| arm.matches_user_data(target) && (all || cancelled == 0),
-        true,
-    )
-}
-
-/// Cancel every armed timeout [`ArmedReq`] on `ring` submitted by `owner`
-/// (called on task exit/exec via `Tctx::cancel`).
-pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx, all: bool) {
-    let _ = cancel_timeouts_matching(ring, |arm, _| arm.matches_tctx(owner, all), false);
 }
 
 /// Reap completed/expired timeout [`ArmedReq`]s in thread context (running

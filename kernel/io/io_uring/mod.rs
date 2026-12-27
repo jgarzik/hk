@@ -418,13 +418,12 @@ impl IoRing {
         mask
     }
 
-    /// Disarm all pending `PollArm`s and cancel/wait out all pending
-    /// `TimeoutArm` `HrTimer`s (idempotent; called from `IoUringFileOps::release`
+    /// Disarm all pending armed polls and cancel/wait out all pending
+    /// `HrTimer` timeouts (idempotent; called from `IoUringFileOps::release`
     /// and `IoRing::drop`).
     fn teardown(&self) {
         self.closed.store(true, Ordering::Release);
-        poll::teardown_polls(self);
-        timeout::teardown_timeouts(self);
+        armed::teardown_armed(self);
         self.wq.wake_poll(u32::from(POLLHUP));
     }
 
@@ -713,22 +712,19 @@ impl IoRing {
         None
     }
 
-    /// End the held-back requests of `tctx`'s task that its exit or
-    /// exec ends: all of them (`all`: its group exits, or an exec), else
-    /// those that hold an io_uring file. Everything held back before
-    /// the last of them ends with it, whoever's it is (Linux
-    /// io_cancel_defer_files: list_cut_position at the last match of
-    /// io_match_task_safe); the rest stays for the drain to let go.
-    pub(super) fn cancel_tctx_deferred(&self, tctx: &tctx::Tctx, all: bool) {
-        let ends = |r: &IoReq| {
-            r.tctx()
-                .is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), tctx))
-                && (all || r.holds_ring())
-        };
+    /// End the held-back requests matching `m` (task exit/exec): everything
+    /// held back before the last matching request ends with it, whoever's it
+    /// is (Linux `io_cancel_defer_files`: `list_cut_position` at the last
+    /// match of `io_match_task_safe`); the rest stays for the drain to let go.
+    fn cancel_tctx_deferred(&self, m: armed::CancelMatch<'_>) {
         let mut canceled = ArcList::<req::WorkAdapter>::new();
         {
             let mut d = self.defer.lock();
-            let last = d.iter().zip(1usize..).filter(|(f, _)| ends(f)).last();
+            let last = d
+                .iter()
+                .zip(1usize..)
+                .filter(|(f, _)| m.matches_req(f))
+                .last();
             for _ in 0..last.map_or(0, |(_, n)| n) {
                 if let Some(item) = d.pop_front() {
                     canceled.push_back(item);

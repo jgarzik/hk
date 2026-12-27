@@ -26,14 +26,172 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::IoRing;
 use super::abi::IOSQE_IO_HARDLINK;
+use super::iowq::Found;
 use super::poll::PollPayload;
-use super::req::{ArmedTail, IoReq};
+use super::req::{ArmedTail, IoReq, IssueResult, done};
 use super::tctx::Tctx;
 use super::timeout::TimeoutPayload;
 use crate::sync::Mutex;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
 use crate::util::list::Link;
+
+/// Unified cancellation criteria (Linux `struct io_cancel_data`) shared
+/// across `io-wq`, `IoRing.defer`, armed polls, and armed timeouts.
+#[derive(Clone, Copy)]
+pub(super) enum CancelMatch<'a> {
+    /// `IORING_OP_ASYNC_CANCEL` / `POLL_REMOVE` / `TIMEOUT_REMOVE`:
+    /// match by `(ring, user_data)`, stopping after the first match unless
+    /// `all` is set (`IORING_ASYNC_CANCEL_ALL`), and respecting
+    /// `IOSQE_IO_HARDLINK` on cancelled tails.
+    UserData {
+        ring: &'a IoRing,
+        user_data: u64,
+        all: bool,
+    },
+    /// Task exit or exec (`Tctx::cancel`): match every armed/deferred request
+    /// owned by `owner` (`all` or `tracked`), never continuing hardlinked
+    /// tails.
+    Task { owner: &'a Tctx, all: bool },
+}
+
+impl CancelMatch<'_> {
+    /// True when cancellation stops after cancelling the first matching
+    /// request (`UserData { all: false }`). Task-exit / exec scopes always
+    /// cancel every matching request.
+    #[inline]
+    pub(super) fn stop_after_first(&self) -> bool {
+        matches!(self, Self::UserData { all: false, .. })
+    }
+
+    /// True when cancelling a request with `IOSQE_IO_HARDLINK` should still
+    /// dispatch its linked tail.
+    #[inline]
+    pub(super) fn respect_hardlink(&self) -> bool {
+        matches!(self, Self::UserData { .. })
+    }
+
+    /// Match a running `io-wq` worker's `(ring, user_data)` pair.
+    #[inline]
+    pub(super) fn matches_ring_ud(&self, ring: &IoRing, user_data: u64) -> bool {
+        match *self {
+            Self::UserData {
+                ring: target_ring,
+                user_data: target_ud,
+                ..
+            } => core::ptr::eq(target_ring, ring) && target_ud == user_data,
+            Self::Task { .. } => false,
+        }
+    }
+
+    /// Match a queued `IoReq` on `io-wq` or `IoRing.defer`.
+    #[inline]
+    pub(super) fn matches_req(&self, req: &IoReq) -> bool {
+        match *self {
+            Self::UserData { .. } => self.matches_ring_ud(&req.ring, req.user_data),
+            Self::Task { owner, all } => {
+                req.tctx()
+                    .is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), owner))
+                    && (all || req.holds_ring())
+            }
+        }
+    }
+
+    /// Match an armed poll or timeout [`ArmedReq`].
+    #[inline]
+    pub(super) fn matches_armed(&self, arm: &ArmedReq) -> bool {
+        match *self {
+            Self::UserData { user_data, .. } => arm.matches_user_data(user_data),
+            Self::Task { owner, all } => arm.matches_tctx(owner, all),
+        }
+    }
+}
+
+bitflags::bitflags! {
+    /// Which armed-request classes a cancellation walk targets.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct CancelTargets: u8 {
+        const POLLS    = 1 << 0;
+        const TIMEOUTS = 1 << 1;
+        const ALL      = Self::POLLS.bits() | Self::TIMEOUTS.bits();
+    }
+}
+
+/// Unified armed-request cancellation walk (Linux `io_try_cancel` armed
+/// half): cancels matching armed polls and/or armed timeouts in one place.
+pub(super) fn cancel_armed(ring: &IoRing, m: CancelMatch<'_>, targets: CancelTargets) -> i32 {
+    let mut n = 0i32;
+    if targets.contains(CancelTargets::POLLS) {
+        let mut removed = super::poll::take_for_cancel(ring, m);
+        while let Some(arm) = removed.pop_front() {
+            if super::poll::finish_cancel(&arm, ring, m.respect_hardlink() && arm.is_hardlink()) {
+                n += 1;
+            }
+        }
+    }
+    if targets.contains(CancelTargets::TIMEOUTS) && (!m.stop_after_first() || n == 0) {
+        n += super::timeout::cancel_matching(ring, m);
+    }
+    n
+}
+
+/// Full `IORING_OP_ASYNC_CANCEL` walk (Linux `io_try_cancel`): submitter's
+/// `io-wq` first, then armed polls, then armed timeouts.
+pub(super) fn try_cancel(
+    ring: &IoRing,
+    tctx: Option<Arc<Tctx>>,
+    user_data: u64,
+    all: bool,
+) -> IssueResult {
+    let m = CancelMatch::UserData {
+        ring,
+        user_data,
+        all,
+    };
+    let found = tctx.map_or_else(Found::default, |c| c.cancel_work(m));
+    if found.ended != 0 && !all {
+        return IssueResult::Done(0);
+    }
+    let n = cancel_armed(ring, m, CancelTargets::ALL);
+    if all {
+        // Each request found counts, running ones too (Linux __io_async_cancel)
+        IssueResult::Done(n + (found.ended + found.running) as i32)
+    } else if n != 0 {
+        IssueResult::Done(0)
+    } else if found.running != 0 {
+        done(Err(KernelError::AlreadyInProgress))
+    } else {
+        done(Err(KernelError::NotFound))
+    }
+}
+
+/// Cancel a task's armed polls and timeouts on `ring` according to its
+/// exit/exec scope (Linux `io_uring_cancel_generic`).
+pub(super) fn cancel_tctx_armed(ring: &IoRing, owner: &Tctx, all_polls: bool, all_timeouts: bool) {
+    let _ = cancel_armed(
+        ring,
+        CancelMatch::Task {
+            owner,
+            all: all_polls,
+        },
+        CancelTargets::POLLS,
+    );
+    let _ = cancel_armed(
+        ring,
+        CancelMatch::Task {
+            owner,
+            all: all_timeouts,
+        },
+        CancelTargets::TIMEOUTS,
+    );
+}
+
+/// Disarm and wait out every armed poll and timeout on `ring` during
+/// close / drop.
+pub(super) fn teardown_armed(ring: &IoRing) {
+    super::poll::teardown_polls(ring);
+    super::timeout::teardown_timeouts(ring);
+}
 
 /// Opcode-specific payload stored inside an [`ArmedReq`].
 pub(super) enum ArmedKind {

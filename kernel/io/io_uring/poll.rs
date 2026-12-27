@@ -33,7 +33,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::abi::*;
-use super::armed::{ArmedAdapter, ArmedKind, ArmedReq};
+use super::armed::{self, ArmedAdapter, ArmedKind, ArmedReq, CancelMatch, CancelTargets};
 use super::req::{ArmedTail, IoReq, IssueFlags, IssueResult, OpData, chain_holds_ring, done};
 use super::tctx::{Tctx, tctx};
 use super::{IoRing, Submit};
@@ -388,7 +388,7 @@ impl PollPayload {
 
 /// End an armed poll `ECANCELED` unless it has already ended, failing or
 /// (`cont`) continuing its linked chain; returns `true` iff this call ended it.
-fn cancel_arm(arm: &ArmedReq, ring: &IoRing, cont: bool) -> bool {
+pub(super) fn finish_cancel(arm: &ArmedReq, ring: &IoRing, cont: bool) -> bool {
     if !arm.poll_payload().disarm(true) {
         return false;
     }
@@ -478,7 +478,7 @@ fn end_orphan(arm: &Arc<ArmedReq>) {
     };
     let removed = ring.polls.lock().remove(arm);
     drop(removed);
-    cancel_arm(arm, &ring, false);
+    finish_cancel(arm, &ring, false);
 }
 
 /// `IORING_OP_POLL_ADD` prep: validate flags and compute masked events
@@ -710,9 +710,9 @@ pub fn prep_poll_remove(
     })
 }
 
-/// `IORING_OP_POLL_REMOVE` issue: cancel the first armed [`PollArm`] matching
-/// `target_user_data`, posting `-ECANCELED` for it and returning `0` (or
-/// `-ENOENT` if none matched).
+/// `IORING_OP_POLL_REMOVE` issue: cancel the first armed poll [`ArmedReq`]
+/// matching `target_user_data`, posting `-ECANCELED` for it and returning `0`
+/// (or `-ENOENT` if none matched).
 pub fn issue_poll_remove(
     req: Arc<IoReq>,
     _flags: IssueFlags,
@@ -721,7 +721,15 @@ pub fn issue_poll_remove(
     let OpData::PollRemove { target_user_data } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
-    let n = cancel_polls(&req.ring, target_user_data, false);
+    let n = armed::cancel_armed(
+        &req.ring,
+        CancelMatch::UserData {
+            ring: &req.ring,
+            user_data: target_user_data,
+            all: false,
+        },
+        CancelTargets::POLLS,
+    );
     if n == 0 {
         done(Err(KernelError::NotFound))
     } else {
@@ -729,32 +737,14 @@ pub fn issue_poll_remove(
     }
 }
 
-/// Cancel one (`all == false`) or all (`all == true`) armed poll [`ArmedReq`]s
-/// on `ring` whose `user_data == target`, posting `-ECANCELED` for each one
-/// actually cancelled. Returns the number cancelled.
-pub fn cancel_polls(ring: &IoRing, target: u64, all: bool) -> i32 {
-    let mut removed = ring.polls.lock().take_by_user_data(target, all);
-    let mut cancelled = 0i32;
-    while let Some(arm) = removed.pop_front() {
-        if cancel_arm(&arm, ring, arm.is_hardlink()) {
-            cancelled += 1;
-        }
-    }
-    cancelled
-}
-
-/// Cancel the armed poll [`ArmedReq`]s on `ring` submitted by `owner`, at its
-/// exit or exec (`Tctx::cancel`, Linux io_poll_remove_all with
-/// io_match_task_safe): every one (`all`), or only those that hold an
-/// io_uring file. Single O(N + B) pass, allocation-free so OOM during exit
-/// cannot leave armed polls pinned.
-pub fn cancel_tctx_polls(ring: &IoRing, owner: &Tctx, all: bool) {
-    let mut removed = ring
-        .polls
-        .lock()
-        .take_matching(|a| a.matches_tctx(owner, all));
-    while let Some(arm) = removed.pop_front() {
-        cancel_arm(&arm, ring, false);
+/// Unlink matching armed poll [`ArmedReq`]s from `ring.polls` for the unified
+/// [`armed::cancel_armed`] walk (O(1) single-bucket lookup for `UserData`,
+/// allocation-free O(N + B) pass for `Task`).
+pub(super) fn take_for_cancel(ring: &IoRing, m: CancelMatch<'_>) -> ArcList<ArmedAdapter> {
+    let mut polls = ring.polls.lock();
+    match m {
+        CancelMatch::UserData { user_data, all, .. } => polls.take_by_user_data(user_data, all),
+        CancelMatch::Task { .. } => polls.take_matching(|arm| m.matches_armed(arm)),
     }
 }
 

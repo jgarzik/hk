@@ -11,10 +11,9 @@
 use alloc::sync::Arc;
 
 use super::abi::*;
-use super::iowq::{Found, Target};
 use super::req::{IoReq, IssueFlags, IssueResult, OpData, OpenArgs, done};
 use super::tctx::tctx_get;
-use super::{IoRing, Submit, poll, timeout};
+use super::{IoRing, Submit};
 use crate::fs::FileRef;
 use crate::net::msg::MSG_DONTWAIT;
 use crate::net::socket::{SOCK_CLOEXEC, SOCK_NONBLOCK};
@@ -627,33 +626,6 @@ pub fn issue_async_cancel(
     else {
         return done(Err(KernelError::InvalidArgument));
     };
-    // The submitter's io-wq first, then the armed polls, then the
-    // timeouts (Linux io_try_cancel)
-    let t = Target {
-        ring: &req.ring,
-        user_data: target_user_data,
-    };
-    let found = req
-        .tctx()
-        .cloned()
-        .or_else(tctx_get)
-        .map_or_else(Found::default, |c| c.cancel_work(t, all));
-    if found.ended != 0 && !all {
-        return IssueResult::Done(0);
-    }
-    let mut n = poll::cancel_polls(&req.ring, target_user_data, all);
-    if all || n == 0 {
-        n += timeout::cancel_timeouts(&req.ring, target_user_data, all);
-    }
-    if all {
-        // Each request found counts, running ones too (Linux
-        // __io_async_cancel)
-        IssueResult::Done(n + (found.ended + found.running) as i32)
-    } else if n != 0 {
-        IssueResult::Done(0)
-    } else if found.running != 0 {
-        done(Err(KernelError::AlreadyInProgress))
-    } else {
-        done(Err(KernelError::NotFound))
-    }
+    let tctx = req.tctx().cloned().or_else(tctx_get);
+    super::armed::try_cancel(&req.ring, tctx, target_user_data, all)
 }

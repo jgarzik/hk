@@ -247,11 +247,11 @@ impl Tctx {
         self.io_wq.get_or_make(IoWq::new)
     }
 
-    /// Cancel `t`'s work on its io-wq (`IoWq::cancel_work`); nothing
+    /// Cancel work matching `m` on its io-wq (`IoWq::cancel_work`); nothing
     /// is found without one
-    pub fn cancel_work(&self, t: super::iowq::Target<'_>, all: bool) -> super::iowq::Found {
+    pub(super) fn cancel_work(&self, m: super::armed::CancelMatch<'_>) -> super::iowq::Found {
         match self.io_wq.get_live() {
-            Ok(Some(wq)) => wq.cancel_work(t, all),
+            Ok(Some(wq)) => wq.cancel_work(m),
             _ => super::iowq::Found::default(),
         }
     }
@@ -293,9 +293,11 @@ impl Tctx {
         let mut rings = core::mem::replace(&mut *self.rings.lock(), KVec::new());
         prune(&mut rings);
         for r in rings.iter().filter_map(Weak::upgrade) {
-            r.cancel_tctx_deferred(self, scope != Scope::Thread);
-            super::poll::cancel_tctx_polls(&r, self, scope != Scope::Thread);
-            super::timeout::cancel_tctx_timeouts(&r, self, scope == Scope::Exec);
+            r.cancel_tctx_deferred(super::armed::CancelMatch::Task {
+                owner: self,
+                all: scope != Scope::Thread,
+            });
+            super::armed::cancel_tctx_armed(&r, self, scope != Scope::Thread, scope == Scope::Exec);
         }
         loop {
             task_work_run();

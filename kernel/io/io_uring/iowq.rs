@@ -46,6 +46,7 @@ use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::IoRing;
+use super::armed::CancelMatch;
 use super::req::{self, IoReq};
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -59,24 +60,6 @@ use crate::util::list::{ArcList, Link};
 /// A worker idle this long exits, unless it is its pool's last (Linux
 /// WORKER_IDLE_TIMEOUT: 5 s)
 const IDLE_MS: u64 = 5000;
-
-/// What a cancel looks for: a ring's requests with a user_data (Linux
-/// io_cancel_data, as io_cancel_req_match reads it by user_data)
-#[derive(Clone, Copy)]
-pub struct Target<'a> {
-    pub ring: &'a IoRing,
-    pub user_data: u64,
-}
-
-impl Target<'_> {
-    fn is(&self, ring: &IoRing, user_data: u64) -> bool {
-        core::ptr::eq(self.ring, ring) && self.user_data == user_data
-    }
-
-    fn is_req(&self, r: &IoReq) -> bool {
-        self.is(&r.ring, r.user_data)
-    }
-}
 
 /// What a cancel found on an io-wq (Linux enum io_wq_cancel, counted
 /// for IORING_ASYNC_CANCEL_ALL)
@@ -352,21 +335,22 @@ impl IoWq {
             && self.retries.load(Ordering::Relaxed) < WORKER_INIT_LIMIT
     }
 
-    /// Cancel `t`'s work (Linux io_wq_cancel_cb): the first found, or
-    /// (`all`) all of it. Queued work ends unrun, ECANCELED. A worker
-    /// that runs it is told and interrupted (TIF_NOTIFY_SIGNAL, as
-    /// Linux __io_wq_worker_cancel): a request in the wait Linux arms a
-    /// poll for ends ECANCELED, as that poll's cancel would end it;
-    /// any other ends as its operation does.
-    pub fn cancel_work(&self, t: Target<'_>, all: bool) -> Found {
+    /// Cancel work matching `m` (Linux io_wq_cancel_cb): the first found, or
+    /// all of it when `!m.stop_after_first()`. Queued work ends unrun,
+    /// ECANCELED. A worker that runs it is told and interrupted
+    /// (TIF_NOTIFY_SIGNAL, as Linux __io_wq_worker_cancel): a request in the
+    /// wait Linux arms a poll for ends ECANCELED, as that poll's cancel would
+    /// end it; any other ends as its operation does.
+    pub(super) fn cancel_work(&self, m: CancelMatch<'_>) -> Found {
+        let all = !m.stop_after_first();
         let mut found = Found::default();
         let mut gone = ArcList::<req::WorkAdapter>::new();
         for a in &self.accts {
             let mut q = a.q.lock();
             if all {
-                q.list.move_if(&mut gone, |w| t.is_req(w));
+                q.list.move_if(&mut gone, |w| m.matches_req(w));
             } else if gone.is_empty()
-                && let Some(w) = q.list.remove_first(|w| t.is_req(w))
+                && let Some(w) = q.list.remove_first(|w| m.matches_req(w))
             {
                 gone.push_back(w);
             }
@@ -374,7 +358,8 @@ impl IoWq {
         let mut requeue = ArcList::<req::WorkAdapter>::new();
         while let Some(mut head) = gone.pop_front() {
             found.ended += 1;
-            if head.in_chain
+            if m.respect_hardlink()
+                && head.in_chain
                 && head.sqe_flags & super::abi::IOSQE_IO_HARDLINK != 0
                 && let Some(next) = IoReq::take_next(&mut head)
             {
@@ -385,7 +370,7 @@ impl IoWq {
             }
         }
         if found.ended == 0 || all {
-            self.cancel_running(t, all, &mut found);
+            self.cancel_running(m, &mut found);
         }
         while let Some(req) = requeue.pop_front() {
             let unbound = req.work_unbound();
@@ -394,8 +379,9 @@ impl IoWq {
         found
     }
 
-    /// Tell the workers that run `t`'s requests, one or (`all`) each
-    fn cancel_running(&self, t: Target<'_>, all: bool, found: &mut Found) {
+    /// Tell the workers that run requests matching `m`, one or each
+    fn cancel_running(&self, m: CancelMatch<'_>, found: &mut Found) {
+        let all = !m.stop_after_first();
         // Woken after `workers` and `cur` are released
         let mut wq = crate::task::sched::wake_q::WakeQ::new();
         {
@@ -403,7 +389,7 @@ impl IoWq {
             for w in workers.iter() {
                 let mut c = w.cur.lock();
                 let Some(task) = w.task.get() else { continue };
-                if !c.tell(t, all) {
+                if !c.tell(m) {
                     continue;
                 }
                 task.set_tif(crate::task::tif::NOTIFY_SIGNAL);
@@ -513,13 +499,17 @@ impl Cur {
         }
     }
 
-    /// A cancel of `t` looks at it: true if it is `t`'s and is told
+    /// A cancel matching `m` looks at it: true if it matches and is told
     /// now. One told before is told again unless its end is settled:
     /// the cancel counts each once (`all`, Linux's cancel sequence),
     /// or it ends ECANCELED (the poll Linux would have removed is not
     /// found a second time)
-    fn tell(&mut self, t: Target<'_>, all: bool) -> bool {
-        let mine = self.req.as_ref().is_some_and(|(r, ud)| t.is(r, *ud));
+    fn tell(&mut self, m: CancelMatch<'_>) -> bool {
+        let all = !m.stop_after_first();
+        let mine = self
+            .req
+            .as_ref()
+            .is_some_and(|(r, ud)| m.matches_ring_ud(r, *ud));
         if !mine || (self.canceled && (all || self.pollable)) {
             return false;
         }

@@ -1189,7 +1189,18 @@ fn drain_waits_for_armed_poll() {
     assert_eq!(ring.inflight.load(Ordering::Acquire), 1);
 
     // Cancel multishot poll -> releases inflight and runs deferred drain NOP!
-    assert_eq!(poll::cancel_polls(&ring, 0xD011, false), 1);
+    assert_eq!(
+        armed::cancel_armed(
+            &ring,
+            armed::CancelMatch::UserData {
+                ring: &ring,
+                user_data: 0xD011,
+                all: false,
+            },
+            armed::CancelTargets::POLLS,
+        ),
+        1
+    );
     drain_iowq();
     let cc = ring.rings.test_pop_cqe().expect("cancelled multishot CQE");
     let cd = ring.rings.test_pop_cqe().expect("drained NOP CQE");
@@ -1765,8 +1776,30 @@ fn count_timeouts_stay_sorted_and_flush_in_order() {
 
     // Huge-count and timer-only timeouts remain armed.
     assert_eq!(ring.cq.lock().timeouts.len(), 2);
-    assert_eq!(timeout::cancel_timeouts(&ring, 77, false), 1);
-    assert_eq!(timeout::cancel_timeouts(&ring, 99, false), 1);
+    assert_eq!(
+        armed::cancel_armed(
+            &ring,
+            armed::CancelMatch::UserData {
+                ring: &ring,
+                user_data: 77,
+                all: false,
+            },
+            armed::CancelTargets::TIMEOUTS,
+        ),
+        1
+    );
+    assert_eq!(
+        armed::cancel_armed(
+            &ring,
+            armed::CancelMatch::UserData {
+                ring: &ring,
+                user_data: 99,
+                all: false,
+            },
+            armed::CancelTargets::TIMEOUTS,
+        ),
+        1
+    );
     assert!(ring.cq.lock().timeouts.is_empty());
     timeout::reap_done_timeouts(&ring);
 }
@@ -1808,13 +1841,46 @@ fn poll_hash_single_all_and_tctx_cancel() {
     assert_eq!(ring.polls.lock().len(), 15);
 
     // Single cancel removes exactly one `user_data == 7`.
-    assert_eq!(poll::cancel_polls(&ring, 7, false), 1);
+    assert_eq!(
+        armed::cancel_armed(
+            &ring,
+            armed::CancelMatch::UserData {
+                ring: &ring,
+                user_data: 7,
+                all: false,
+            },
+            armed::CancelTargets::POLLS,
+        ),
+        1
+    );
     assert_eq!(ring.polls.lock().len(), 14);
     // `all == true` cancels the remaining two `user_data == 7`.
-    assert_eq!(poll::cancel_polls(&ring, 7, true), 2);
+    assert_eq!(
+        armed::cancel_armed(
+            &ring,
+            armed::CancelMatch::UserData {
+                ring: &ring,
+                user_data: 7,
+                all: true,
+            },
+            armed::CancelTargets::POLLS,
+        ),
+        2
+    );
     assert_eq!(ring.polls.lock().len(), 12);
     // Non-existent user_data hits one bucket and cancels 0.
-    assert_eq!(poll::cancel_polls(&ring, 9999, true), 0);
+    assert_eq!(
+        armed::cancel_armed(
+            &ring,
+            armed::CancelMatch::UserData {
+                ring: &ring,
+                user_data: 9999,
+                all: true,
+            },
+            armed::CancelTargets::POLLS,
+        ),
+        0
+    );
 
     // Verify `PollHash::remove` is a safe no-op while an arm is still
     // linked on a detached `ArcList` returned by `take_by_user_data`.
