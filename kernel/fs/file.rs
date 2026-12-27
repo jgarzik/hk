@@ -2091,7 +2091,8 @@ mod tests {
     /// the device is unregistered from the registry.
     #[test]
     fn chardev_file_ops_uses_bound_cdev_after_unregister() {
-        use crate::fs::chardev::{DevId, NullCharDevice, register_chardev, unregister_chardev};
+        use crate::chrdev::mem::NullCharDevice;
+        use crate::fs::chardev::{DevId, register_chardev, unregister_chardev};
 
         let devt = DevId::new(240, 7);
         let dev: Arc<dyn CharDevice> = Arc::new(NullCharDevice);

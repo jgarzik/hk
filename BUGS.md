@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **fs: `fs/chardev.rs` mixes registry, mem devices and misc class**
-  (C5). It holds the registry (Linux fs/char_dev.c), the mem devices
-  (drivers/char/mem.c), the misc class and majors; `get_chardev`
-  special-cases `tty::pty` because the registry holds no minor range.
-  Keep the registry, add range registration (register_chrdev_region);
-  move mem and misc devices to a char directory.
 - **fs: `fs/mount/api.rs` and `mount_api.rs` split one topic** (C5).
   `fs/mount/api.rs` holds the `do_*` helpers of the new mount API,
   autofs mount open, test fixtures (`test_mnt`) and a mount test module;

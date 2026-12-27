@@ -134,7 +134,7 @@ impl TtyOpenPolicy for ConsolePolicy {
 /// `/dev/console`, `/dev/ptmx`, `/sys/class/tty`, and virtual terminals.
 /// Called from `chr_dev_init()` after heap and workqueues are available.
 pub fn init_tty_chardevs() {
-    use crate::fs::chardev::{major, register_chardev};
+    use crate::fs::chardev::{MINORBITS, major, register_chardev, register_chardev_region};
 
     crate::console::init_null_console();
     vt::con_init();
@@ -158,6 +158,13 @@ pub fn init_tty_chardevs() {
     let _ = register_chardev(
         DevId::new(major::TTYAUX, 2),
         arc_nofail(TtyCharNode(pty::PtmxPolicy)),
+    );
+
+    // Register Unix98 pty slave range (/dev/pts/*, major 136, all 2^20 minors)
+    let _ = register_chardev_region(
+        DevId::new(major::UNIX98_PTY_SLAVE_MAJOR, 0),
+        1u32 << MINORBITS,
+        pty::pts_chardev(),
     );
 
     TTY_CLASS.call_once(|| {

@@ -1,7 +1,8 @@
-//! Character Device Framework
+//! Character Device Framework (Linux `fs/char_dev.c`)
 //!
-//! This module provides the character device abstraction layer following
-//! Linux conventions with major/minor device numbers.
+//! This module provides the character device abstraction layer and registry
+//! following Linux conventions with major/minor device numbers and minor-range
+//! registration (`register_chardev_region`).
 //!
 //! ## Architecture
 //!
@@ -11,16 +12,14 @@
 //! Top:          console framework (kernel log + active console(s)).
 //! ```
 
-use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
-use crate::util::kalloc::{arc_nofail, box_nofail};
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
-use spin::Once;
+use alloc::vec::Vec;
 
 /// Major device number (Linux MAJOR of a dev_t: 12 bits)
 pub type DevMajor = u16;
@@ -236,11 +235,35 @@ pub trait CharDevice: core::any::Any + Send + Sync {
     }
 }
 
+struct CharDevRegion {
+    first: DevId,
+    count: u32,
+    device: Arc<dyn CharDevice>,
+}
+
+impl CharDevRegion {
+    fn contains(&self, id: DevId) -> bool {
+        let first = self.first.encode();
+        let val = id.encode();
+        val >= first && (val - first) < self.count
+    }
+
+    fn overlaps(&self, first: DevId, count: u32) -> bool {
+        let a0 = u64::from(self.first.encode());
+        let a1 = a0 + u64::from(self.count);
+        let b0 = u64::from(first.encode());
+        let b1 = b0 + u64::from(count);
+        a0 < b1 && b0 < a1
+    }
+}
+
 /// Global character device registry
 ///
-/// Maps DevId to character device instances.
+/// Maps single `DevId`s and contiguous minor ranges (`CharDevRegion`) to
+/// character device instances.
 pub struct CharDeviceRegistry {
     devices: BTreeMap<DevId, Arc<dyn CharDevice>>,
+    regions: Vec<CharDevRegion>,
 }
 
 impl CharDeviceRegistry {
@@ -248,26 +271,74 @@ impl CharDeviceRegistry {
     pub const fn new() -> Self {
         Self {
             devices: BTreeMap::new(),
+            regions: Vec::new(),
         }
     }
 
-    /// Register a character device
+    /// Register a single character device
     pub fn register(&mut self, id: DevId, device: Arc<dyn CharDevice>) -> Result<(), KernelError> {
-        if self.devices.contains_key(&id) {
+        if self.devices.contains_key(&id) || self.regions.iter().any(|r| r.contains(id)) {
             return Err(KernelError::AlreadyExists);
         }
         self.devices.insert(id, device);
         Ok(())
     }
 
-    /// Unregister a character device
+    /// Register a contiguous range `[first, first + count)` of character device
+    /// numbers backed by `device` (Linux `register_chrdev_region` + `cdev_add`).
+    pub fn register_region(
+        &mut self,
+        first: DevId,
+        count: u32,
+        device: Arc<dyn CharDevice>,
+    ) -> Result<(), KernelError> {
+        let end = u64::from(first.encode()) + u64::from(count);
+        if count == 0 || end > u64::from(u32::MAX) + 1 {
+            return Err(KernelError::InvalidArgument);
+        }
+        if self.regions.iter().any(|r| r.overlaps(first, count))
+            || self
+                .devices
+                .range(first..)
+                .next()
+                .is_some_and(|(&k, _)| u64::from(k.encode()) < end)
+        {
+            return Err(KernelError::AlreadyExists);
+        }
+        self.regions
+            .try_reserve(1)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        self.regions.push(CharDevRegion {
+            first,
+            count,
+            device,
+        });
+        Ok(())
+    }
+
+    /// Unregister a single character device
     pub fn unregister(&mut self, id: DevId) -> Option<Arc<dyn CharDevice>> {
         self.devices.remove(&id)
     }
 
+    /// Unregister a previously registered minor range
+    pub fn unregister_region(&mut self, first: DevId, count: u32) -> Option<Arc<dyn CharDevice>> {
+        let idx = self
+            .regions
+            .iter()
+            .position(|r| r.first == first && r.count == count)?;
+        Some(self.regions.swap_remove(idx).device)
+    }
+
     /// Look up a character device by ID
     pub fn get(&self, id: DevId) -> Option<Arc<dyn CharDevice>> {
-        self.devices.get(&id).cloned()
+        if let Some(dev) = self.devices.get(&id) {
+            return Some(dev.clone());
+        }
+        self.regions
+            .iter()
+            .find(|r| r.contains(id))
+            .map(|r| r.device.clone())
     }
 }
 
@@ -281,317 +352,110 @@ pub fn register_chardev(id: DevId, device: Arc<dyn CharDevice>) -> Result<(), Ke
     CHARDEV_REGISTRY.write().register(id, device)
 }
 
+/// Register a contiguous character device number range globally
+/// (Linux `register_chrdev_region` + `cdev_add`).
+pub fn register_chardev_region(
+    first: DevId,
+    count: u32,
+    device: Arc<dyn CharDevice>,
+) -> Result<(), KernelError> {
+    CHARDEV_REGISTRY
+        .write()
+        .register_region(first, count, device)
+}
+
 /// Unregister a character device globally
 pub fn unregister_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
     CHARDEV_REGISTRY.write().unregister(id)
 }
 
+/// Unregister a character device range globally
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "symmetry with register_chardev_region")
+)]
+pub fn unregister_chardev_region(first: DevId, count: u32) -> Option<Arc<dyn CharDevice>> {
+    CHARDEV_REGISTRY.write().unregister_region(first, count)
+}
+
 /// Look up a character device by ID
 pub fn get_chardev(id: DevId) -> Option<Arc<dyn CharDevice>> {
-    if id.major() == major::UNIX98_PTY_SLAVE_MAJOR {
-        return Some(crate::tty::pty::pts_chardev());
-    }
     CHARDEV_REGISTRY.read().get(id)
-}
-
-/// Null character device - discards writes, returns EOF on read
-pub struct NullCharDevice;
-
-impl CharDevice for NullCharDevice {
-    fn positional(&self) -> bool {
-        true
-    }
-
-    /// Linux null_lseek: the position is always 0
-    fn llseek(&self, file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
-        file.set_pos(0);
-        Ok(0)
-    }
-
-    fn seekable(&self) -> bool {
-        true
-    }
-
-    fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        Ok(0) // EOF
-    }
-
-    fn write(&self, _file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        Ok(from.len()) // Discard
-    }
-}
-
-/// Zeros to fill `to` (Linux read_iter_zero): a page at a time, ending
-/// early at a signal
-fn read_zero(to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-    let mut done = 0;
-    while !to.is_empty() {
-        if done > 0 {
-            if crate::sync::waitqueue::signal_pending() {
-                break;
-            }
-            crate::task::sched::cond_resched();
-        }
-        let n = to.len().min(crate::mm::PAGE_SIZE as usize);
-        match to.zero(n) {
-            Ok(c) if c == n => done += c,
-            Ok(c) => return Ok(done + c),
-            Err(e) if done == 0 => return Err(e),
-            Err(_) => break,
-        }
-    }
-    Ok(done)
-}
-
-/// Zero character device - returns zeros on read, discards writes
-pub struct ZeroCharDevice;
-
-impl CharDevice for ZeroCharDevice {
-    fn positional(&self) -> bool {
-        true
-    }
-
-    /// Linux null_lseek: the position is always 0
-    fn llseek(&self, file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
-        file.set_pos(0);
-        Ok(0)
-    }
-
-    fn seekable(&self) -> bool {
-        true
-    }
-
-    /// Linux mmap_zero: private zero pages, or shared anonymous memory
-    fn mmap(
-        &self,
-        _file: &File,
-        req: &crate::fs::file::MmapReq,
-    ) -> Result<crate::fs::file::MmapSpec, KernelError> {
-        Ok(if req.shared {
-            crate::fs::file::MmapSpec::shared_anon()
-        } else {
-            crate::fs::file::MmapSpec::page_cache()
-        })
-    }
-
-    fn read(&self, _file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        read_zero(to)
-    }
-
-    fn write(&self, _file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        Ok(from.len()) // Discard
-    }
-}
-
-/// /dev/full (Linux drivers/char/mem.c): reads zeros, every write fails
-/// with ENOSPC
-pub struct FullCharDevice;
-
-impl CharDevice for FullCharDevice {
-    fn positional(&self) -> bool {
-        true
-    }
-
-    /// Linux null_lseek: the position is always 0
-    fn llseek(&self, file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
-        file.set_pos(0);
-        Ok(0)
-    }
-
-    fn seekable(&self) -> bool {
-        true
-    }
-
-    fn read(&self, _file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        read_zero(to)
-    }
-
-    fn write(&self, _file: &File, _from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        Err(KernelError::NoSpace)
-    }
-}
-
-/// /dev/random and /dev/urandom (Linux random_fops/urandom_fops): reads
-/// come from the CRNG, which is ready from boot, so neither blocks (as
-/// on Linux once the CRNG is initialized); writes are mixed into it
-pub struct RandomCharDevice(&'static str);
-
-impl CharDevice for RandomCharDevice {
-    /// random_fops has random_poll, urandom_fops none
-    fn can_poll(&self) -> bool {
-        self.0 == "random"
-    }
-
-    fn positional(&self) -> bool {
-        true
-    }
-
-    /// Linux noop_llseek: the position stays
-    fn llseek(&self, file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
-        Ok(file.get_pos())
-    }
-
-    fn seekable(&self) -> bool {
-        true
-    }
-
-    /// Straight from the CRNG stream (no lock held) to `to`
-    fn read(&self, _file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
-        let mut got = 0;
-        let mut fault = None;
-        crate::random::stream(to.len(), |_, b| match to.copy_to(b) {
-            Ok(c) => {
-                got += c;
-                c == b.len()
-            }
-            Err(e) => {
-                fault = Some(e);
-                false
-            }
-        });
-        match fault {
-            Some(e) if got == 0 => Err(e),
-            _ => Ok(got),
-        }
-    }
-
-    /// Mixed in a block at a time (Linux write_pool_user)
-    fn write(&self, _file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        let mut block = [0u8; 64];
-        let mut done = 0;
-        while !from.is_empty() {
-            let c = match from.copy_from(&mut block) {
-                Ok(c) => c,
-                Err(e) if done == 0 => return Err(e),
-                Err(_) => break,
-            };
-            crate::random::add_device_randomness(&block[..c]);
-            done += c;
-        }
-        block.fill(0);
-        Ok(done)
-    }
-}
-
-struct MemClassOps;
-
-impl ClassOps for MemClassOps {
-    fn devnode(&self, d: &Arc<Device>) -> Option<DevNode> {
-        mem_devnode(d)
-    }
-}
-
-/// The mem class (Linux drivers/char/mem.c mem_class)
-static MEM_CLASS: Once<ClassReg> = Once::new();
-
-fn mem_class() -> &'static Arc<Class> {
-    MEM_CLASS.get().expect("register_builtin_chardevs").class()
-}
-
-/// Name and minor of each mem device, and its node mode (Linux devlist)
-const MEM_DEVS: [(&str, DevMinor, u16); 6] = [
-    ("null", 3, 0o666),
-    ("zero", 5, 0o666),
-    ("full", 7, 0o666),
-    ("random", 8, 0o666),
-    ("urandom", 9, 0o666),
-    ("kmsg", 11, 0o644),
-];
-
-fn mem_devnode(d: &Device) -> Option<DevNode> {
-    let minor = d.devt?.minor();
-    let &(name, _, mode) = MEM_DEVS.iter().find(|m| m.1 == minor)?;
-    Some(DevNode {
-        name: name.into(),
-        mode,
-    })
-}
-
-struct MiscClassOps;
-
-impl ClassOps for MiscClassOps {
-    fn devnode(&self, d: &Arc<Device>) -> Option<DevNode> {
-        misc_devnode(d)
-    }
-}
-
-/// The misc class (Linux drivers/char/misc.c misc_class)
-static MISC_CLASS: Once<ClassReg> = Once::new();
-
-fn misc_class() -> &'static Arc<Class> {
-    MISC_CLASS.get().expect("register_builtin_chardevs").class()
-}
-
-fn misc_devnode(d: &Device) -> Option<DevNode> {
-    let minor = d.devt?.minor();
-    let mode = match minor {
-        // /dev/autofs (Linux AUTOFS_MINOR = 235)
-        235 => 0o600,
-        _ => 0o660,
-    };
-    Some(DevNode {
-        name: alloc::string::String::from(&*d.name()),
-        mode,
-    })
-}
-
-/// Register a miscellaneous character device (major 10, Linux `misc_register`),
-/// creating both `/dev/<name>` and `/sys/class/misc/<name>`.
-pub fn register_misc_device(
-    name: &str,
-    minor: DevMinor,
-    dev: Arc<dyn CharDevice>,
-) -> Result<(), KernelError> {
-    let devt = DevId::new(major::MISC, minor);
-    register_chardev(devt, dev)?;
-    let _ = device_create(DeviceInfo {
-        class: Some(misc_class().clone()),
-        devt: Some(devt),
-        ..DeviceInfo::named(name)
-    });
-    Ok(())
-}
-
-/// Register the mem character devices (Linux chr_dev_init): the
-/// drivers, the class and its devices
-pub fn register_builtin_chardevs() {
-    // /dev/null = major 1 (MEM), minor 3 (Linux convention)
-    let null_dev = arc_nofail(NullCharDevice);
-    let _ = register_chardev(DevId::new(major::MEM, 3), null_dev);
-
-    // /dev/zero = major 1 (MEM), minor 5 (Linux convention)
-    let zero_dev = arc_nofail(ZeroCharDevice);
-    let _ = register_chardev(DevId::new(major::MEM, 5), zero_dev);
-
-    // /dev/full (1,7), /dev/random (1,8), /dev/urandom (1,9)
-    let _ = register_chardev(DevId::new(major::MEM, 7), arc_nofail(FullCharDevice));
-    let random = arc_nofail(RandomCharDevice("random"));
-    let _ = register_chardev(DevId::new(major::MEM, 8), random);
-    let urandom = arc_nofail(RandomCharDevice("urandom"));
-    let _ = register_chardev(DevId::new(major::MEM, 9), urandom);
-    // /dev/kmsg (1,11)
-    let kmsg = arc_nofail(crate::kmsg::KmsgCharDevice);
-    let _ = register_chardev(DevId::new(major::MEM, 11), kmsg);
-
-    MEM_CLASS.call_once(|| {
-        Class::register("mem", box_nofail(MemClassOps), false, None).expect("mem class")
-    });
-    for (name, minor, _) in MEM_DEVS {
-        let _ = device_create(DeviceInfo {
-            class: Some(mem_class().clone()),
-            devt: Some(DevId::new(major::MEM, minor)),
-            ..DeviceInfo::named(name)
-        });
-    }
-    MISC_CLASS.call_once(|| {
-        Class::register("misc", box_nofail(MiscClassOps), false, None).expect("misc class")
-    });
-    crate::fs::filesystems::autofs::init_autofs_dev();
 }
 
 #[cfg(test)]
 mod tests {
-    use super::DevId;
+    use super::{CharDevice, CharDeviceRegistry, DevId, MINORBITS};
+    use crate::fs::File;
+    use crate::fs::iov_iter::{IovDest, IovSource};
+    use crate::util::error::KernelError;
+    use alloc::sync::Arc;
+
+    struct DummyCharDev;
+
+    impl CharDevice for DummyCharDev {
+        fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
+            Ok(0)
+        }
+
+        fn write(&self, _file: &File, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
+            Ok(from.len())
+        }
+    }
+
+    #[test]
+    fn chardev_region_lookup_overlap_and_unregister() {
+        let mut reg = CharDeviceRegistry::new();
+        let dev_a: Arc<dyn CharDevice> = Arc::new(DummyCharDev);
+        let dev_b: Arc<dyn CharDevice> = Arc::new(DummyCharDev);
+
+        // Invalid count / overflow rejected
+        assert!(matches!(
+            reg.register_region(DevId::new(136, 0), 0, dev_a.clone()),
+            Err(KernelError::InvalidArgument)
+        ));
+        assert!(matches!(
+            reg.register_region(DevId::new(0xfff, 0xfffff), 2, dev_a.clone()),
+            Err(KernelError::InvalidArgument)
+        ));
+
+        // Full major range (e.g. UNIX98_PTY_SLAVE_MAJOR)
+        let first = DevId::new(136, 0);
+        let count = 1u32 << MINORBITS;
+        reg.register_region(first, count, dev_a.clone()).unwrap();
+        assert!(reg.get(DevId::new(136, 0)).is_some());
+        assert!(reg.get(DevId::new(136, 42)).is_some());
+        assert!(reg.get(DevId::new(136, count - 1)).is_some());
+        assert!(reg.get(DevId::new(135, count - 1)).is_none());
+        assert!(reg.get(DevId::new(137, 0)).is_none());
+
+        // Overlapping single or region registration rejected
+        assert!(matches!(
+            reg.register(DevId::new(136, 7), dev_b.clone()),
+            Err(KernelError::AlreadyExists)
+        ));
+        assert!(matches!(
+            reg.register_region(DevId::new(136, 10), 4, dev_b.clone()),
+            Err(KernelError::AlreadyExists)
+        ));
+
+        // Existing single device blocks overlapping region registration
+        reg.register(DevId::new(200, 5), dev_b.clone()).unwrap();
+        assert!(matches!(
+            reg.register_region(DevId::new(200, 0), 10, dev_a.clone()),
+            Err(KernelError::AlreadyExists)
+        ));
+        // Non-overlapping adjacent ranges succeed
+        reg.register_region(DevId::new(200, 0), 5, dev_a.clone())
+            .unwrap();
+        reg.register_region(DevId::new(200, 6), 4, dev_a.clone())
+            .unwrap();
+
+        // Unregister frees range for reuse
+        assert!(reg.unregister_region(first, count).is_some());
+        assert!(reg.get(DevId::new(136, 0)).is_none());
+        reg.register(DevId::new(136, 0), dev_b).unwrap();
+    }
 
     #[test]
     fn dev_t_layout_is_linux() {

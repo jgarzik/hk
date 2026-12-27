@@ -22,6 +22,7 @@ extern crate alloc;
 
 mod base;
 mod block;
+mod chrdev;
 mod console;
 mod cpu;
 mod entry;
@@ -429,7 +430,7 @@ fn pseudo_init(p: &'static fs::filesystems::pseudo::Pseudo) {
 fn chr_dev_init() {
     use crate::fs::chardev::DevId;
 
-    crate::fs::chardev::register_builtin_chardevs();
+    crate::chrdev::register_builtin_chardevs();
 
     // Linux chr_dev_init ends in tty_init
     crate::tty::init_tty_chardevs();

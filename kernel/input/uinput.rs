@@ -13,8 +13,9 @@ use alloc::sync::Arc;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::chrdev::misc::register_misc_device;
 use crate::fs::File;
-use crate::fs::chardev::{CharDevice, register_misc_device};
+use crate::fs::chardev::CharDevice;
 use crate::fs::flags::O_NONBLOCK;
 use crate::fs::ioctl::{IocDir, IoctlCmd};
 use crate::fs::iov_iter::{IovDest, IovSource};

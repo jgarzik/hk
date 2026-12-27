@@ -13,7 +13,8 @@ use alloc::vec::Vec;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use crate::fs::chardev::{CharDevice, register_misc_device};
+use crate::chrdev::misc::register_misc_device;
+use crate::fs::chardev::CharDevice;
 use crate::fs::dac::{MAY_WRITE, generic_permission};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, flags as fflags};
