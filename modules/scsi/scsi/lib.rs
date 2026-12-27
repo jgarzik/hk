@@ -52,8 +52,15 @@ fn reports_reset(op: u8, c: &HkScsiCompletion) -> bool {
 fn parse_scan_field(tok: &str) -> ModResult<u64> {
     if tok == "-" {
         Ok(SCAN_WILD_CARD)
+    } else if tok.is_empty() {
+        Err(EINVAL)
     } else {
-        tok.parse::<u64>().map_err(|_| EINVAL)
+        // Linux drivers/scsi/scsi_sysfs.c check_set: simple_strtoull(src, &last, 0)
+        let (val, rest) = hk_mod::kstrtox::simple_strtoull(tok.as_bytes(), 0);
+        if !rest.is_empty() {
+            return Err(EINVAL);
+        }
+        Ok(val)
     }
 }
 

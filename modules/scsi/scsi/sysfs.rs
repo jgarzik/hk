@@ -209,12 +209,12 @@ pub(crate) fn sdev_attrs(dev: &DeviceRef) -> ModResult<()> {
         },
         move |data| {
             let s = w_store.upgrade().ok_or(ENODEV)?;
-            let txt = core::str::from_utf8(data).map_err(|_| EINVAL)?.trim();
-            let secs = txt.parse::<u32>().map_err(|_| EINVAL)?;
-            if secs == 0 {
+            // Linux drivers/scsi/scsi_sysfs.c sdev_store_timeout: kstrtoint(buf, 0)
+            let secs = hk_mod::kstrtox::kstrtoint(until_nul(data), 0)?;
+            if secs <= 0 {
                 return Err(EINVAL);
             }
-            s.set_timeout_secs(secs);
+            s.set_timeout_secs(secs as u32);
             Ok(data.len())
         },
     )?;

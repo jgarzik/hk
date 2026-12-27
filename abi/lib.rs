@@ -8,6 +8,7 @@
 //! - `pod`: plain-old-data (`FromBytes`, `IntoBytes`, `Pod`, `pod!`)
 //! - `string`: NUL-terminated fixed-buffer string helpers (`strnlen`, `until_nul`,
 //!   `cstr`, `strscpy_pad`, `isspace`, `skip_spaces`, `strim`)
+//! - `kstrtox`: Linux `kstrto*`, `simple_strtoull`, `sscanf_uint`, `memparse`
 //! - `module`: ELF module loader descriptors (`KernelSymbol`, `ModVersionInfo`,
 //!   `ThisModule`, `MODULE_NAME_LEN`)
 //! - `hash`: the lockdep class-key string hash (`fnv1a_64`)
@@ -22,6 +23,7 @@
 pub mod drv;
 pub mod fs;
 pub mod hash;
+pub mod kstrtox;
 pub mod module;
 pub mod pod;
 pub mod string;

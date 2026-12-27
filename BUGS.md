@@ -1597,15 +1597,6 @@ layout (file splits and moves), C6 redesign.
     bitmap (`task/fdbits.rs`; fs/file.c open_fds), and `MQ_NEXT_ID`
     (`ipc/mqueue.rs`), which numbers inodes (get_next_ino) and names
     nothing.
-- **modules: user-written numbers are parsed with `str::parse`** (C3).
-  The kernel parses them with `util/kstrtox.rs`, which a module cannot
-  reach: `modules/fs/vfat/lib.rs` (mount options), `modules/hk_mod/lib.rs`
-  (`modparam_get`), `modules/scsi/scsi/lib.rs` and
-  `modules/scsi/scsi/sysfs.rs` (sysfs stores) and
-  `modules/usb/core/lib.rs` use `str::parse` and `from_str_radix`,
-  which differ from Linux on prefixes and signs. One definition for
-  both sides must live in `hk-abi` (re-exported by `hk_mod` as `pod`
-  is): move kstrtox there and use the call Linux uses at each site.
 - **tree-wide: uapi constants are defined per file** (C3). Redefined in
   differing integer types: `AF_*`, `IPPROTO_*`, `ETH_P_IP`,
   `MSG_DONTWAIT` and rtnetlink attribute ids in `net/` and

@@ -35,6 +35,7 @@ pub mod hash;
 pub mod input;
 pub mod ioport;
 pub mod irq;
+pub mod kstrtox;
 pub mod net;
 pub mod pci;
 pub mod pod;
@@ -113,9 +114,10 @@ pub fn modparam_get(modname: &str, param: &str) -> Option<alloc::string::String>
         .map(alloc::string::String::from)
 }
 
-/// Look up a `u32` module parameter for `modname`.
+/// Look up a `u32` module parameter for `modname` (Linux `param_set_uint`:
+/// `kstrtouint(..., 0)`).
 pub fn modparam_u32(modname: &str, param: &str) -> Option<u32> {
-    modparam_get(modname, param)?.parse().ok()
+    kstrtox::kstrtouint(modparam_get(modname, param)?.as_bytes(), 0).ok()
 }
 
 /// The online CPUs (Linux num_online_cpus): hk has no CPU hotplug, so

@@ -700,7 +700,12 @@ pub mod ko {
     // ========================================================================
 
     fn root_hub_desc(super_speed: bool) -> UsbDevice {
-        let ver = |s: &str| s.parse::<u8>().unwrap_or(0);
+        let ver = |s: &str| {
+            hk_mod::kstrtox::kstrtouint(s.as_bytes(), 10)
+                .ok()
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(0)
+        };
         let bcd_dev = bcd(ver(env!("CARGO_PKG_VERSION_MAJOR"))) << 8
             | bcd(ver(env!("CARGO_PKG_VERSION_MINOR")));
         let mut d = UsbDevice::new(
