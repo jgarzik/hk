@@ -11,7 +11,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::paging;
 use crate::fs::KernelError;
-use crate::mm::alloc::page::{Page, phys_to_page};
+use crate::mm::alloc::page::Page;
+use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::cache::filemap::AsFlags;
 use crate::mm::pgtable::pagewalk::{PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgTables, Pmd};

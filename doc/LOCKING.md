@@ -2165,7 +2165,7 @@ pub struct Zone {
 
 #### struct page (vmemmap)
 
-**Location:** `mm/alloc/page.rs`
+**Location:** `mm/alloc/page.rs`, `mm/alloc/sparse.rs`
 
 - The memory map is built on the boot CPU before SMP and never changes
   afterwards: `pfn_valid` / `phys_to_page` read the section bitmap

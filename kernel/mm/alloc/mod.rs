@@ -14,6 +14,7 @@ pub mod page_alloc;
 pub mod page_frag;
 pub mod pgdat;
 pub mod slab;
+pub mod sparse;
 pub mod vmalloc;
 pub mod vmstack;
 pub mod vmstat;

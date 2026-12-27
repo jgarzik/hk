@@ -74,7 +74,7 @@ pub fn pmd_settled(pmd: &core::sync::atomic::AtomicU64) -> u64 {
 pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
     assert_eq!(l.pgd(), pmd.pgd(), "page_table_lock of another mm");
     let head = pmd.table_page().as_pgtable();
-    let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+    let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
     ptp.set_deposit_next(head.deposit_head());
@@ -92,7 +92,7 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
         return None;
     }
     let pt = (v - 1) << PAGE_SHIFT;
-    let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+    let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
     head.set_deposit_head(ptp.take_deposit_next());
@@ -102,13 +102,13 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
 /// Free every table deposited on the PMD table `table`, which is being
 /// freed with its address space (Linux zap_deposited_table at exit)
 pub fn free_deposits(table: u64) {
-    let Some(tp) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(table)) else {
+    let Some(tp) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(table)) else {
         return;
     };
     let mut v = tp.as_pgtable().take_deposit_head();
     while v != 0 {
         let pt = (v - 1) << PAGE_SHIFT;
-        let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
+        let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
             .expect("page table outside RAM")
             .as_pgtable();
         v = ptp.take_deposit_next();
@@ -195,7 +195,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelErro
 /// caller should enqueue the 512 pages onto the LRU after dropping
 /// `Mm.page_table_lock`.
 fn split_rmap_locked(base: u64) -> bool {
-    use crate::mm::alloc::page::phys_to_page;
+    use crate::mm::alloc::sparse::phys_to_page;
     let Some(head) = phys_to_page(crate::mm::PhysAddr::new(base)) else {
         return false;
     };

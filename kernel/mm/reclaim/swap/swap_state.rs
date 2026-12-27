@@ -24,7 +24,8 @@ use super::swapfile::{
     SwapInfo, get_swap_device, swap_count, swap_read_page, swapcache_clear, swapcache_prepare,
 };
 use crate::FRAME_ALLOCATOR;
-use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags, PageGuard, phys_to_page};
+use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags, PageGuard};
+use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::vma::fault::VmFault;
 use crate::util::error::KernelError;
 

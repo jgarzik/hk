@@ -32,9 +32,8 @@ use super::truncate::truncate_final;
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::mm::alloc::page::{
-    Folio, FolioLock, LockedFolio, Page, PageFlags, PageGuard, phys_to_page,
-};
+use crate::mm::alloc::page::{Folio, FolioLock, LockedFolio, Page, PageFlags, PageGuard};
+use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::mm::vma::anon_vma::IMmap;
 use crate::mm::vma::fault::VmFault;

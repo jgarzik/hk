@@ -350,7 +350,7 @@ fn own_page(e: &AtomicU64, anon_only: bool, pageout: bool, has_swap: bool) -> Op
         return None;
     }
     let phys = paging::pte_addr(pte);
-    crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
+    crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys))
         .filter(|pg| {
             if pg.mapcount() != 1 {
                 return false;

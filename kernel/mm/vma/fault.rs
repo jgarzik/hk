@@ -682,7 +682,7 @@ fn do_fault(
 /// The private mapping that just mapped `phys` owns it alone (Linux
 /// RMAP_EXCLUSIVE)
 fn set_exclusive(phys: u64) {
-    if let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
+    if let Some(pg) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys)) {
         pg.set_anon_exclusive();
     }
 }
@@ -926,7 +926,7 @@ fn wp_locked(
 /// page may be reused in place. PTE lock held: trylock only.
 fn reuse_swap_page(phys: u64) {
     let pa = crate::mm::PhysAddr::new(phys);
-    let cached = crate::mm::alloc::page::phys_to_page(pa).is_some_and(|p| p.is_swapcache());
+    let cached = crate::mm::alloc::sparse::phys_to_page(pa).is_some_and(|p| p.is_swapcache());
     if cached && let Some(_guard) = crate::mm::alloc::page::PageGuard::try_lock(pa) {
         crate::mm::reclaim::swap::swap_state::try_free_swap(phys);
     }
@@ -938,12 +938,12 @@ fn reuse_swap_page(phys: u64) {
 /// Safe under PTE lock (`PTE lock -> batch lock | lru_lock`).
 fn drain_for_reuse(phys: u64) {
     let pa = crate::mm::PhysAddr::new(phys);
-    if crate::mm::alloc::page::phys_to_page(pa).is_some_and(|p| p.is_on_lru()) {
+    if crate::mm::alloc::sparse::phys_to_page(pa).is_some_and(|p| p.is_on_lru()) {
         return;
     }
     crate::mm::reclaim::lru::lru_add_drain_local();
     if FRAME_ALLOCATOR.refcount(phys) > 1
-        && !crate::mm::alloc::page::phys_to_page(pa).is_some_and(|p| p.is_on_lru())
+        && !crate::mm::alloc::sparse::phys_to_page(pa).is_some_and(|p| p.is_on_lru())
     {
         crate::mm::reclaim::lru::lru_add_drain_all();
     }

@@ -391,7 +391,7 @@ fn follow_pin(
     }
     let phys = paging::pte_addr(pte);
     let pa = crate::mm::PhysAddr::new(phys);
-    let pg = crate::mm::alloc::page::phys_to_page(pa)
+    let pg = crate::mm::alloc::sparse::phys_to_page(pa)
         .filter(|_| super::remote::ordinary(phys))
         .ok_or(KernelError::BadAddress)?;
     let private = !vma.is_shared();

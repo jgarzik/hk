@@ -49,7 +49,8 @@ use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use self::ptl::{PtLock, PteLock, table_lock};
-use super::alloc::page::{Page, phys_to_page};
+use super::alloc::page::Page;
+use super::alloc::sparse::phys_to_page;
 use super::vma::huge_page::{HUGE_PAGE_MASK, pmd_settled};
 use super::{Mm, PAGE_SIZE, VmaMap};
 use crate::arch::{

@@ -25,8 +25,9 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::FRAME_ALLOCATOR;
 use crate::mm::PAGE_SHIFT;
-use crate::mm::alloc::page::{Page, pfn_to_page, phys_to_page};
+use crate::mm::alloc::page::Page;
 use crate::mm::alloc::pgdat::{NR_ZONES, ZoneType};
+use crate::mm::alloc::sparse::{pfn_to_page, phys_to_page};
 use crate::sync::IrqSpinlock;
 
 /// The four reclaimable LRU lists (Linux enum lru_list)

@@ -162,7 +162,7 @@ fn boot_memory() {
     discover_boot_framebuffer();
     hw::swiotlb::reserve();
     let (lo, hi) = mm::alloc::memblock::MEMBLOCK.lock().span();
-    mm::alloc::page::vmemmap_init();
+    mm::alloc::sparse::vmemmap_init();
     FRAME_ALLOCATOR.init(lo, hi - lo);
     mm::alloc::memblock::MEMBLOCK
         .lock()

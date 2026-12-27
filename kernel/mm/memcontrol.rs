@@ -594,7 +594,7 @@ fn subtree_slot_mask(root: &MemoryState) -> [u64; MEMCG_SLOT_WORDS] {
 /// to check whether `phys` is charged to a cgroup in `mask`.
 #[inline]
 pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool {
-    let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) else {
+    let Some(pg) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys)) else {
         return false;
     };
     let slot = usize::from(pg.memcg_id() & SLOT_MASK);
@@ -711,7 +711,7 @@ impl MemcgOps for KernelMemcgOps {
 
     #[inline]
     fn stamp_page(&mut self, phys: u64, kind: ChargeKind, slot_id: u16) {
-        if let Some(pg) = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys)) {
+        if let Some(pg) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys)) {
             pg.set_memcg_id(make_tag(kind, slot_id));
         }
     }

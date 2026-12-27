@@ -1052,7 +1052,7 @@ unsafe fn create_empty_buffers<'a>(
 /// The caller holds the page lock for `'a`.
 unsafe fn folio_create_buffers<'a>(inode: &Inode, phys: u64, b_state: u32) -> &'a BufferHead {
     assert!(
-        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+        crate::mm::alloc::sparse::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
     );
     // SAFETY: the caller holds the page lock
     if let Some(h) = unsafe { folio_buffers(phys) } {
@@ -1527,7 +1527,7 @@ fn drop_buffers(phys: u64, head: &BufferHead) -> bool {
 /// clean too. `m`: its mapping (None: removed from it). Never sleeps.
 pub fn try_to_free_buffers(m: Option<&AddressSpace>, phys: u64) -> bool {
     debug_assert!(
-        crate::mm::alloc::page::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
+        crate::mm::alloc::sparse::phys_to_page(PhysAddr::new(phys)).is_some_and(|p| p.is_locked())
     );
     if filemap::writeback(phys) {
         return false;

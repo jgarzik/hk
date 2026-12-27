@@ -677,14 +677,14 @@ unsafe impl SlabPages for KernelPages {
 
     fn page(&self, base: usize) -> &Page {
         let pa = crate::mm::PhysAddr::new(crate::arch::virt_to_phys(base as u64));
-        match crate::mm::alloc::page::phys_to_page(pa) {
+        match crate::mm::alloc::sparse::phys_to_page(pa) {
             Some(pg) => pg,
             None => panic!("slab: no struct page (base={base:#x}, pa={pa:#x})"),
         }
     }
 
     fn base(&self, pg: &Page) -> usize {
-        let pa = crate::mm::alloc::page::page_to_pfn(pg).phys();
+        let pa = crate::mm::alloc::sparse::page_to_pfn(pg).phys();
         crate::arch::phys_to_virt(pa.as_u64()) as usize
     }
 }

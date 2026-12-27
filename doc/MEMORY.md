@@ -121,7 +121,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   early allocations (top down below the direct-map end). Every free
   range (memory minus reserved) is then handed to the frame allocator
   once; MemTotal counts those pages (Linux totalram_pages).
-- **struct page** (`mm/alloc/page.rs`, Linux SPARSEMEM_VMEMMAP): every pfn
+- **struct page** (`mm/alloc/page.rs`, `mm/alloc/sparse.rs`, Linux SPARSEMEM_VMEMMAP): every pfn
   of a 128 MB section holding RAM has a 64-byte `Page` at
   `VMEMMAP_START + pfn * 64`, in memory memblock gives at boot (a
   section's 2 MB of struct pages is one 2 MB block mapping, 4 KB pages

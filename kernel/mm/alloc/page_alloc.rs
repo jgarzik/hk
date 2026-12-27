@@ -44,7 +44,7 @@ pub const MAX_ORDER: u32 = 10;
 const ORDERS: usize = MAX_ORDER as usize + 1;
 
 // The largest block never crosses a memory section (pfn_valid unit)
-const _: () = assert!(crate::mm::alloc::page::SECTION_PFNS >= 1 << MAX_ORDER);
+const _: () = assert!(crate::mm::alloc::sparse::SECTION_PFNS >= 1 << MAX_ORDER);
 
 // GFP flags
 
@@ -338,7 +338,7 @@ impl Zone {
     pub fn valid(&self, pfn: u64) -> bool {
         self.spans(pfn)
             && (!self.span().sections
-                || crate::mm::alloc::page::pfn_valid(crate::mm::Pfn::new(pfn)))
+                || crate::mm::alloc::sparse::pfn_valid(crate::mm::Pfn::new(pfn)))
     }
 
     /// A page in a state it must not be in (Linux bad_page): reported

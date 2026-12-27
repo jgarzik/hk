@@ -13,7 +13,7 @@ use super::Vma;
 use super::huge_page::{HUGE_PAGE_SIZE, split_huge_pmd, take_huge_pmd};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::{Leaf, paging};
-use crate::mm::alloc::page::phys_to_page;
+use crate::mm::alloc::sparse::phys_to_page;
 use crate::mm::pgtable::gather::Gather;
 use crate::mm::pgtable::pagewalk::{PteRange, PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgPrune, PgTables, Pmd, PruneDir};
