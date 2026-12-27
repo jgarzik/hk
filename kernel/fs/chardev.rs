@@ -146,17 +146,10 @@ pub mod major {
 /// Implementations provide the file operations of a character device;
 /// `CharDevFileOps` routes the VFS ones here. Errors are the errno the
 /// syscall returns.
-pub trait CharDevice: Send + Sync {
+pub trait CharDevice: core::any::Any + Send + Sync {
     /// Open (Linux f_op->open): `file` carries the open flags and may
     /// take per-open state in `file.private`
     fn open(&self, _file: &File) -> Result<(), KernelError> {
-        Ok(())
-    }
-
-    /// Bind this exact `Arc<dyn CharDevice>` to `file` during `open()` right
-    /// after pinning `owner()` into `file.mod_ref`, before `f_op.open()`
-    /// runs (avoids a second registry lookup that could race module reuse).
-    fn prepare_file(self: Arc<Self>, _file: &File) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -282,7 +275,7 @@ impl CharDeviceRegistry {
 
 /// Global character device registry instance (Linux chrdevs and
 /// cdev_map, each under a mutex: chrdevs_lock, cdev_map->lock):
-/// registration at probe, lookup at open and mmap, all thread context
+/// registration at probe, lookup at open only, all thread context
 pub static CHARDEV_REGISTRY: RwSem<CharDeviceRegistry> = RwSem::new(CharDeviceRegistry::new());
 
 /// Register a character device globally

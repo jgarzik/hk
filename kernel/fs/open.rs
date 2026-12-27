@@ -421,6 +421,29 @@ pub fn file_open_root(root: &Path, flags: u32) -> Result<FileRef, KernelError> {
     filp_open(OpenAt::Root(root), b"", &op)
 }
 
+/// Character device state resolved once at open (Linux `chrdev_open`):
+/// pins the `Arc<dyn CharDevice>` and its owning module (if any), and
+/// selects its `FileOps`.
+struct BoundChrdev {
+    cdev: alloc::sync::Arc<dyn crate::fs::chardev::CharDevice>,
+    mod_ref: Option<crate::module::ModuleRef>,
+    f_op: &'static dyn super::FileOps,
+}
+
+fn bind_chrdev(inode: &super::inode::Inode) -> Result<BoundChrdev, KernelError> {
+    let cdev = crate::fs::chardev::get_chardev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)?;
+    let mod_ref = match cdev.owner() {
+        Some(m) => Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?),
+        None => None,
+    };
+    let f_op = cdev.fops().unwrap_or_else(|| inode.i_fop());
+    Ok(BoundChrdev {
+        cdev,
+        mod_ref,
+        f_op,
+    })
+}
+
 /// Open a character device directly at `path`, bypassing `may_open` DAC and
 /// `MNT_NODEV` checks (Linux `dentry_open`, as called by `ptm_open_peer_file` /
 /// `TIOCGPTPEER` where holding the master fd authorizes opening the slave).
@@ -430,22 +453,15 @@ pub fn dentry_open_chrdev(path: &Path, raw_flags: u32) -> Result<FileRef, Kernel
     if !inode.mode().is_chrdev() {
         return Err(KernelError::NoDeviceOrAddress);
     }
-    let cdev = crate::fs::chardev::get_chardev(inode.rdev);
-    let mod_ref = match cdev.as_ref().and_then(|d| d.owner()) {
-        Some(m) => Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?),
-        None => None,
-    };
-    let f_op: &'static dyn super::FileOps = cdev
-        .as_ref()
-        .and_then(|d| d.fops())
-        .unwrap_or_else(|| inode.i_fop());
+    let bound = bind_chrdev(&inode)?;
     File::try_alloc_with(
         path.dentry.clone(),
         Some(path.mnt.clone()),
         flags,
-        f_op,
+        bound.f_op,
         |file| {
-            file.mod_ref = mod_ref;
+            file.mod_ref = bound.mod_ref;
+            file.f_cdev = Some(bound.cdev);
             dentry_open_in_place(file)
         },
     )
@@ -565,24 +581,13 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
         None
     };
 
-    // Get the file operations from inode->i_fop (with cdev lookup for chrdev,
-    // matching Linux chrdev_open)
-    let mut mod_ref: Option<crate::module::ModuleRef> = None;
-    let mut bound_cdev: Option<alloc::sync::Arc<dyn crate::fs::chardev::CharDevice>> = None;
-    let f_op: &'static dyn super::FileOps = if inode.mode().is_chrdev() {
-        let cdev = crate::fs::chardev::get_chardev(inode.rdev);
-        if let Some(m) = cdev.as_ref().and_then(|d| d.owner()) {
-            mod_ref =
-                Some(crate::module::try_module_get(&m).ok_or(KernelError::NoDeviceOrAddress)?);
-        }
-        let ops = cdev
-            .as_ref()
-            .and_then(|d| d.fops())
-            .unwrap_or_else(|| inode.i_fop());
-        bound_cdev = cdev;
-        ops
+    // Resolve file operations once at open (with cdev binding for chrdev,
+    // matching Linux `chrdev_open`).
+    let (f_op, mod_ref, bound_cdev) = if inode.mode().is_chrdev() {
+        let bound = bind_chrdev(&inode)?;
+        (bound.f_op, bound.mod_ref, Some(bound.cdev))
     } else {
-        inode.i_fop()
+        (inode.i_fop(), None, None)
     };
 
     // The file keeps the write access of an open for writing; an
@@ -597,9 +602,7 @@ fn filp_open(at: OpenAt<'_>, path: &[u8], op: &OpenFlags) -> Result<FileRef, Ker
     };
     let file = File::try_alloc_with(dentry, Some(path.mnt.clone()), flags, f_op, |file| {
         file.mod_ref = mod_ref;
-        if let Some(cdev) = bound_cdev {
-            cdev.prepare_file(file)?;
-        }
+        file.f_cdev = bound_cdev;
         file.write_access = fw;
         file.i_write = fiw;
         dentry_open_in_place(file)

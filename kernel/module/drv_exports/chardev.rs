@@ -12,7 +12,6 @@ use crate::fs::file::{FileOps, RwFlags, generic_llseek};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
 use crate::module::{Module, out_bytes};
-use crate::sync::RwSem;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
@@ -43,13 +42,10 @@ impl Drop for ModCharDev {
     }
 }
 
-/// Per-open state stored in `File.private` for every `ModCharDev` open so
-/// `read`/`write`/`ioctl`/`poll`/`release` keep working even after hot-unplug
-/// (`unregister_chardev`) while `File.mod_ref` keeps the owning `.ko` pinned.
-struct ModCharFile {
-    cdev: Arc<ModCharDev>,
-    priv_ptr: AtomicPtr<c_void>,
-}
+/// Per-open private pointer slot stored in `File.private` for `ModCharDev`
+/// opens (`hk_file_set_private` / `hk_file_get_private`). The `ModCharDev`
+/// itself is pinned directly on `File.f_cdev` by `bind_chrdev`.
+struct ModCharPriv(AtomicPtr<c_void>);
 
 struct ModCharFileOps;
 
@@ -61,20 +57,16 @@ impl FileOps for ModCharFileOps {
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        // Bound directly by `ModCharDev::prepare_file` from the exact
-        // `CharDevice` whose module `open.rs` pinned into `file.mod_ref`
-        // (no second `MOD_CHARDEVS` lookup that could race `(major, minor)` reuse).
-        let state = file
-            .private_arc::<ModCharFile>()
+        let cdev = file
+            .cdev_as::<ModCharDev>()
             .ok_or(KernelError::NoDeviceOrAddress)?;
-        if let Some(open_fn) = state.cdev.ops.open {
+        // Install the per-open private pointer slot BEFORE `open_fn` runs so
+        // `hk_file_set_private` works inside the module's open callback.
+        let slot = try_arc(ModCharPriv(AtomicPtr::new(core::ptr::null_mut())))?;
+        file.private.call_once(|| slot);
+        if let Some(open_fn) = cdev.ops.open {
             // SAFETY: `file` is valid for the duration of `open_fn`.
-            let rc = unsafe {
-                open_fn(
-                    state.cdev.ops.ctx,
-                    core::ptr::from_ref(file).cast::<HkFile>(),
-                )
-            };
+            let rc = unsafe { open_fn(cdev.ops.ctx, core::ptr::from_ref(file).cast::<HkFile>()) };
             if rc != 0 {
                 return Err(errno_to_err(rc));
             }
@@ -83,11 +75,12 @@ impl FileOps for ModCharFileOps {
     }
 
     fn release(&self, file: &File) -> Result<(), KernelError> {
-        if let Some(st) = file.private_arc::<ModCharFile>()
-            && let Some(rel_fn) = st.cdev.ops.release
+        if let Some(cdev) = file.cdev_as::<ModCharDev>()
+            && let Some(rel_fn) = cdev.ops.release
         {
-            // SAFETY: `file` and `st.cdev` are live; `File.mod_ref` drops after `release`.
-            unsafe { rel_fn(st.cdev.ops.ctx, core::ptr::from_ref(file).cast::<HkFile>()) };
+            // SAFETY: `file` and `cdev` are live; `File.f_cdev` and `File.mod_ref`
+            // drop after `release`.
+            unsafe { rel_fn(cdev.ops.ctx, core::ptr::from_ref(file).cast::<HkFile>()) };
         }
         Ok(())
     }
@@ -99,20 +92,18 @@ impl FileOps for ModCharFileOps {
         at: Option<u64>,
         flags: RwFlags,
     ) -> Result<usize, KernelError> {
-        let st = file
-            .private_ref::<ModCharFile>()
-            .ok_or(KernelError::BadFd)?;
-        if (at.is_some() && !st.cdev.ops.positional) || flags.nowait() {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        if (at.is_some() && !cdev.ops.positional) || flags.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let Some(read_fn) = st.cdev.ops.read else {
+        let Some(read_fn) = cdev.ops.read else {
             return Err(KernelError::OperationNotSupported);
         };
         let mut n = 0usize;
         // SAFETY: `file`, `to`, and `n` are valid for the duration of `read_fn`.
         let rc = unsafe {
             read_fn(
-                st.cdev.ops.ctx,
+                cdev.ops.ctx,
                 core::ptr::from_ref(file).cast::<HkFile>(),
                 core::ptr::from_mut(to).cast::<HkIovDest>(),
                 at.is_some(),
@@ -134,20 +125,18 @@ impl FileOps for ModCharFileOps {
         at: Option<u64>,
         flags: RwFlags,
     ) -> Result<usize, KernelError> {
-        let st = file
-            .private_ref::<ModCharFile>()
-            .ok_or(KernelError::BadFd)?;
-        if (at.is_some() && !st.cdev.ops.positional) || flags.nowait() {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        if (at.is_some() && !cdev.ops.positional) || flags.nowait() {
             return Err(KernelError::OperationNotSupported);
         }
-        let Some(write_fn) = st.cdev.ops.write else {
+        let Some(write_fn) = cdev.ops.write else {
             return Err(KernelError::OperationNotSupported);
         };
         let mut n = 0usize;
         // SAFETY: `file`, `from`, and `n` are valid for the duration of `write_fn`.
         let rc = unsafe {
             write_fn(
-                st.cdev.ops.ctx,
+                cdev.ops.ctx,
                 core::ptr::from_ref(file).cast::<HkFile>(),
                 core::ptr::from_mut(from).cast::<HkIovSource>(),
                 at.is_some(),
@@ -164,27 +153,25 @@ impl FileOps for ModCharFileOps {
 
     /// With the module's llseek, once `open` has bound the device
     fn seekable(&self, file: &File) -> bool {
-        file.private_ref::<ModCharFile>()
-            .is_some_and(|st| st.cdev.ops.llseek.is_some())
+        file.cdev_as::<ModCharDev>()
+            .is_some_and(|cdev| cdev.ops.llseek.is_some())
     }
 
     fn positional(&self, file: &File) -> bool {
-        file.private_ref::<ModCharFile>()
-            .is_some_and(|st| st.cdev.ops.positional)
+        file.cdev_as::<ModCharDev>()
+            .is_some_and(|cdev| cdev.ops.positional)
     }
 
     fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
-        let st = file
-            .private_ref::<ModCharFile>()
-            .ok_or(KernelError::BadFd)?;
-        let Some(llseek_fn) = st.cdev.ops.llseek else {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        let Some(llseek_fn) = cdev.ops.llseek else {
             return Err(KernelError::OperationNotSupported);
         };
         let mut new_pos = 0u64;
         // SAFETY: `file` and `new_pos` are valid for the duration of `llseek_fn`.
         let rc = unsafe {
             llseek_fn(
-                st.cdev.ops.ctx,
+                cdev.ops.ctx,
                 core::ptr::from_ref(file).cast::<HkFile>(),
                 offset,
                 whence,
@@ -199,17 +186,15 @@ impl FileOps for ModCharFileOps {
     }
 
     fn ioctl(&self, file: &File, cmd: crate::fs::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
-        let st = file
-            .private_ref::<ModCharFile>()
-            .ok_or(KernelError::BadFd)?;
-        let Some(ioctl_fn) = st.cdev.ops.ioctl else {
+        let cdev = file.cdev_as::<ModCharDev>().ok_or(KernelError::BadFd)?;
+        let Some(ioctl_fn) = cdev.ops.ioctl else {
             return Err(KernelError::NotTty);
         };
         let mut ret = 0i64;
         // SAFETY: `file` and `ret` are valid for the duration of `ioctl_fn`.
         let rc = unsafe {
             ioctl_fn(
-                st.cdev.ops.ctx,
+                cdev.ops.ctx,
                 core::ptr::from_ref(file).cast::<HkFile>(),
                 cmd.raw(),
                 arg,
@@ -224,10 +209,10 @@ impl FileOps for ModCharFileOps {
     }
 
     fn poll<'f>(&self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
-        let Some(st) = file.private_ref::<ModCharFile>() else {
+        let Some(cdev) = file.cdev_as::<ModCharDev>() else {
             return crate::io::poll::POLLERR | crate::io::poll::POLLHUP;
         };
-        let Some(poll_fn) = st.cdev.ops.poll else {
+        let Some(poll_fn) = cdev.ops.poll else {
             return crate::io::poll::POLLIN
                 | crate::io::poll::POLLRDNORM
                 | crate::io::poll::POLLOUT
@@ -240,7 +225,7 @@ impl FileOps for ModCharFileOps {
         // SAFETY: `file` and optional `pt_ptr` are valid for the duration of `poll_fn`.
         unsafe {
             poll_fn(
-                st.cdev.ops.ctx,
+                cdev.ops.ctx,
                 core::ptr::from_ref(file).cast::<HkFile>(),
                 pt_ptr,
             )
@@ -249,8 +234,8 @@ impl FileOps for ModCharFileOps {
 
     fn f_mode(&self, file: &File) -> crate::fs::FMode {
         if file
-            .private_ref::<ModCharFile>()
-            .is_some_and(|st| st.cdev.ops.can_poll)
+            .cdev_as::<ModCharDev>()
+            .is_some_and(|cdev| cdev.ops.can_poll)
         {
             crate::fs::FMode::CAN_POLL
         } else {
@@ -258,11 +243,6 @@ impl FileOps for ModCharFileOps {
         }
     }
 }
-
-/// Typed lookup of active module character devices (sleeping `RwSem`, never
-/// nested inside `CHARDEV_REGISTRY`; taken in `open`, `register`, `unregister`).
-static MOD_CHARDEVS: RwSem<alloc::collections::BTreeMap<DevId, Arc<ModCharDev>>> =
-    RwSem::new(alloc::collections::BTreeMap::new());
 
 impl CharDevice for ModCharDev {
     fn fops(&self) -> Option<&'static dyn FileOps> {
@@ -279,15 +259,6 @@ impl CharDevice for ModCharDev {
 
     fn owner(&self) -> Option<Arc<Module>> {
         self.owner.clone()
-    }
-
-    fn prepare_file(self: Arc<Self>, file: &File) -> Result<(), KernelError> {
-        let state = try_arc(ModCharFile {
-            cdev: self,
-            priv_ptr: AtomicPtr::new(core::ptr::null_mut()),
-        })?;
-        file.private.call_once(|| state);
-        Ok(())
     }
 
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -341,16 +312,7 @@ pub unsafe extern "C" fn hk_register_chardev(
     let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
         return KernelError::InvalidArgument.to_errno_neg();
     };
-    {
-        let mut map = MOD_CHARDEVS.write();
-        if map.contains_key(&devt) {
-            return KernelError::AlreadyExists.to_errno_neg();
-        }
-        map.insert(devt, cdev.clone());
-    }
     if let Err(e) = chardev::register_chardev(devt, cdev) {
-        let removed = MOD_CHARDEVS.write().remove(&devt);
-        drop(removed);
         return e.to_errno_neg();
     }
     0
@@ -364,8 +326,6 @@ pub extern "C" fn hk_unregister_chardev(major: u16, minor: u16) {
     let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
         return;
     };
-    let removed = MOD_CHARDEVS.write().remove(&devt);
-    drop(removed);
     chardev::unregister_chardev(devt);
 }
 export_symbol!(hk_unregister_chardev);
@@ -381,8 +341,8 @@ pub unsafe extern "C" fn hk_file_set_private(file: *const HkFile, priv_ptr: *mut
     }
     // SAFETY: caller contract.
     let f = unsafe { &*file.cast::<File>() };
-    if let Some(st) = f.private_ref::<ModCharFile>() {
-        st.priv_ptr.store(priv_ptr, Ordering::Release);
+    if let Some(st) = f.private_ref::<ModCharPriv>() {
+        st.0.store(priv_ptr, Ordering::Release);
     }
 }
 export_symbol!(hk_file_set_private);
@@ -398,10 +358,8 @@ pub unsafe extern "C" fn hk_file_get_private(file: *const HkFile) -> *mut c_void
     }
     // SAFETY: caller contract.
     let f = unsafe { &*file.cast::<File>() };
-    f.private_ref::<ModCharFile>()
-        .map_or(core::ptr::null_mut(), |st| {
-            st.priv_ptr.load(Ordering::Acquire)
-        })
+    f.private_ref::<ModCharPriv>()
+        .map_or(core::ptr::null_mut(), |st| st.0.load(Ordering::Acquire))
 }
 export_symbol!(hk_file_get_private);
 

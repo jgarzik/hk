@@ -22,7 +22,7 @@ use super::{jobctrl, pty, vt};
 
 /// Policy defining how a TTY character device node resolves and opens its target
 /// [`Tty`] (and reports its owning module).
-pub trait TtyOpenPolicy: Send + Sync {
+pub trait TtyOpenPolicy: Send + Sync + 'static {
     /// Owning loadable module, if this device node belongs to a `.ko`.
     fn owner(&self) -> Option<Arc<crate::module::Module>> {
         None

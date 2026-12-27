@@ -738,8 +738,14 @@ pub struct File {
     /// f_task_work / f_llist): on one list at a time, once
     f_task_work: CallbackHead,
 
+    /// Bound character device resolved once at open (Linux `cdev_get` in
+    /// `chrdev_open`): pinned for the lifetime of the open file so I/O,
+    /// ioctl, poll, and mmap never re-query `CHARDEV_REGISTRY` and survive
+    /// `unregister_chardev`. Dropped after `release()` and before `mod_ref`.
+    pub(crate) f_cdev: Option<Arc<dyn CharDevice>>,
+
     /// Owning loadable module pinned across the lifetime of this open file
-    /// (dropped last in `File::drop`, after `release()` and `private`).
+    /// (dropped last in `File::drop`, after `release()`, `private`, and `f_cdev`).
     pub(crate) mod_ref: Option<crate::module::ModuleRef>,
 }
 
@@ -807,6 +813,7 @@ impl File {
             f_wb_err: AtomicU32::new(0),
             f_sb_err: AtomicU32::new(0),
             f_task_work: CallbackHead::new(____fput),
+            f_cdev: None,
             mod_ref: None,
         };
         if !base_mode.contains(FMode::PATH) {
@@ -879,6 +886,19 @@ impl File {
     /// The per-open state, if it is a `T`
     pub fn private_ref<T: core::any::Any>(&self) -> Option<&T> {
         self.private.get()?.downcast_ref::<T>()
+    }
+
+    /// Bound character device for a chrdev file (resolved once at open).
+    #[inline]
+    pub fn cdev(&self) -> Option<&Arc<dyn CharDevice>> {
+        self.f_cdev.as_ref()
+    }
+
+    /// Bound character device downcast to concrete type `T`.
+    #[inline]
+    pub fn cdev_as<T: core::any::Any>(&self) -> Option<&T> {
+        let any: &dyn core::any::Any = self.f_cdev.as_deref()?;
+        any.downcast_ref::<T>()
     }
 
     /// A reference to the per-open state, if it is a `T`
@@ -1012,8 +1032,8 @@ impl File {
         self.f_mode
     }
 
-    /// Recompute `f_mode` before the file is shared (e.g. after `->open` or
-    /// `prepare_file` populates `file.private`).
+    /// Recompute `f_mode` before the file is shared (e.g. after `f_cdev` is
+    /// bound or `->open` populates `file.private`).
     pub fn refresh_f_mode(&mut self) {
         let open_flags = *self.f_lock.get_mut();
         let base = FMode::from_open_flags(open_flags, &self.dentry);
@@ -1314,6 +1334,7 @@ impl File {
                 f_wb_err: AtomicU32::new(0),
                 f_sb_err: AtomicU32::new(0),
                 f_task_work: CallbackHead::new(____fput),
+                f_cdev: None,
                 mod_ref: None,
             });
         }
@@ -1393,6 +1414,7 @@ impl Drop for File {
         drop(core::mem::take(&mut self.f_mapping));
         drop(self.i_write.take());
         drop(self.write_access.take());
+        drop(self.f_cdev.take());
         drop(self.mod_ref.take());
     }
 }
@@ -1886,19 +1908,21 @@ pub fn generic_file_write_iter(
 
 // Character Device File Operations
 
-use crate::fs::chardev::{CharDevice, get_chardev};
+use crate::fs::chardev::CharDevice;
 
 /// Character device file operations.
 ///
-/// Routes VFS file operations to the CharDevice trait via the chardev registry.
-/// Device is looked up by major/minor stored in the inode's rdev field.
+/// Routes VFS file operations to the `CharDevice` bound onto `file.f_cdev`
+/// once at open (Linux `chrdev_open`), without re-querying `CHARDEV_REGISTRY`.
 pub struct CharDevFileOps;
 
 impl CharDevFileOps {
-    /// The device `file` was opened on (ENXIO once it is unregistered)
-    fn dev(file: &File) -> Result<Arc<dyn CharDevice>, KernelError> {
-        let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-        get_chardev(inode.rdev).ok_or(KernelError::NoDeviceOrAddress)
+    /// The device bound to `file` at open (ENXIO if unbound)
+    #[inline]
+    fn dev(file: &File) -> Result<&dyn CharDevice, KernelError> {
+        file.cdev()
+            .map(Arc::as_ref)
+            .ok_or(KernelError::NoDeviceOrAddress)
     }
 }
 
@@ -2124,5 +2148,55 @@ mod tests {
         assert!(!cleared.contains(RwFlags::APPEND));
         assert!(!cleared.contains(RwFlags::NOAPPEND));
         assert!(cleared.contains(RwFlags::DIRECT));
+    }
+
+    /// `CharDevFileOps` dispatches through `File.f_cdev` bound at open rather
+    /// than querying `CHARDEV_REGISTRY`, so I/O continues to work even after
+    /// the device is unregistered from the registry.
+    #[test]
+    fn chardev_file_ops_uses_bound_cdev_after_unregister() {
+        use crate::fs::chardev::{DevId, NullCharDevice, register_chardev, unregister_chardev};
+
+        let devt = DevId::new(240, 7);
+        let dev: Arc<dyn CharDevice> = Arc::new(NullCharDevice);
+        register_chardev(devt, dev.clone()).unwrap();
+
+        let inode = Inode::alloc(Inode::new_device(
+            30,
+            InodeMode::chardev(0o666),
+            0,
+            0,
+            devt,
+            Timespec::ZERO,
+            None,
+            &NULL_INODE_OPS,
+        ))
+        .unwrap();
+        let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
+
+        let file = File::try_alloc_with(dentry, None, flags::O_RDWR, &CHAR_FILE_OPS, |f| {
+            f.f_cdev = Some(dev);
+            f.f_op.open(f)?;
+            f.refresh_f_mode();
+            Ok(())
+        })
+        .unwrap();
+
+        // Unregister from the global registry; open file must still work via `f_cdev`.
+        assert!(unregister_chardev(devt).is_some());
+        assert!(file.cdev_as::<NullCharDevice>().is_some());
+        assert!(file.f_op.positional(&file));
+        let mut buf = [0u8; 4];
+        let mut dst = IovDest::kernel(&mut buf);
+        assert_eq!(
+            file.f_op.read_iter(&file, &mut dst, None, RwFlags::empty()),
+            Ok(0)
+        );
+        let mut src = IovSource::kernel(b"hello");
+        assert_eq!(
+            file.f_op
+                .write_iter(&file, &mut src, None, RwFlags::empty()),
+            Ok(5)
+        );
     }
 }

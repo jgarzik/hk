@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: chardev I/O looks up the registry on every call** (C4).
-  `CharDevFileOps::dev` (`fs/file.rs`) calls `get_chardev` per call;
-  `CharDevice::fops` and `prepare_file` are other routes; `filp_open`
-  and `dentry_open_chrdev` (`fs/open.rs`) duplicate the open sequence
-  and only the former calls `prepare_file`. Bind f_op once at open
-  (Linux chrdev_open).
 - **fs: `File` has parallel construction APIs** (C4).
   `File::new`/`new_anon` followed by `alloc`, and the in-place
   `File::try_alloc_with`/`try_alloc`, each spell the full field list.
