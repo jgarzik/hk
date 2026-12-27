@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **io: pipe has separate `FileOps` per end and for FIFOs** (C4).
-  `PipeReadFileOps`, `PipeWriteFileOps` and `FifoFileOps` (`io/pipe.rs`)
-  each carry llseek, ioctl, poll, release, fasync, read and write, and
-  the copies disagree. Linux has pipefifo_fops and pipeanon_fops,
-  differing only in write. One pipe `FileOps` keyed on the f_mode of the
-  file.
 - **io: copied sequences inside io_uring** (C4). Poll disarm repeats in
   `issue_poll_add_with_tail`, `disarm_for_cancel` and
   `poll_complete_work`; `cancel_timeouts` and `cancel_tctx_timeouts`

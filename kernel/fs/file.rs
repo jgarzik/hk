@@ -2036,7 +2036,7 @@ mod tests {
         assert!((default_reg.i_fop() as &dyn core::any::Any).is::<NoOpenFileOps>());
 
         let fifo = test_inode(12, InodeMode::fifo(0o600), None);
-        assert!((fifo.i_fop() as &dyn core::any::Any).is::<crate::io::pipe::FifoFileOps>());
+        assert!((fifo.i_fop() as &dyn core::any::Any).is::<crate::io::pipe::PipeFileOps>());
 
         let chr = test_inode(13, InodeMode::chardev(0o600), None);
         assert!((chr.i_fop() as &dyn core::any::Any).is::<CharDevFileOps>());

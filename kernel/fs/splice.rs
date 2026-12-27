@@ -21,9 +21,7 @@ use crate::fs::iov::IoVec;
 use crate::fs::superblock::MAX_LFS_FILESIZE;
 use crate::fs::syscall::MAX_RW_COUNT;
 use crate::io::pipe::PipePage;
-use crate::io::pipe::{
-    Pipe, PipeBuffer, PipeGuard, PipeReadFileOps, PipeWriteFileOps, pipe_buf_flags, sigpipe,
-};
+use crate::io::pipe::{Pipe, PipeBuffer, PipeGuard, pipe_arc, pipe_buf_flags, sigpipe};
 use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::uaccess::{UserPtr, copy_from_user};
@@ -111,17 +109,7 @@ pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usiz
 /// The pipe behind `file`, a pipe end or a FIFO (Linux get_pipe_info);
 /// callers check the file's direction on the same `File` they looked up
 fn pipe_of_file(file: &File) -> Option<Arc<Pipe>> {
-    let ops: &dyn core::any::Any = file.f_op;
-    // A FIFO is a pipe too (Linux get_pipe_info)
-    if ops.is::<crate::io::pipe::FifoFileOps>() {
-        return file
-            .private_arc::<crate::io::pipe::FifoFile>()
-            .map(|f| f.pipe());
-    }
-    if !ops.is::<PipeReadFileOps>() && !ops.is::<PipeWriteFileOps>() {
-        return None;
-    }
-    file.private_arc::<Pipe>()
+    pipe_arc(file)
 }
 
 /// Read a user `loff_t *` (NULL = use and advance the file position)
