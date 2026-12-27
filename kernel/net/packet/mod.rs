@@ -276,7 +276,7 @@ fn bound_to(s: &PacketSock, dev: &NetDevice) -> bool {
 
 /// `dev` came up (Linux packet_notifier NETDEV_UP, RTNL held): a
 /// socket bound to it with a protocol is hooked again
-pub fn netdev_up(net: &crate::net::NetNamespace, dev: &NetDevice) {
+fn netdev_up(net: &crate::net::NetNamespace, dev: &NetDevice) {
     net.packet.for_each(|s| {
         let g = s.bind_lock.lock();
         if bound_to(s, dev) && s.bound().0 != 0 {
@@ -288,7 +288,7 @@ pub fn netdev_up(net: &crate::net::NetNamespace, dev: &NetDevice) {
 /// `dev` went down (Linux packet_notifier NETDEV_DOWN, RTNL held): a
 /// socket hooked on it is unhooked and gets ENETDOWN, reported
 /// (sk_error_report: POLLERR, a blocked receive wakes)
-pub fn netdev_down(net: &crate::net::NetNamespace, dev: &NetDevice) {
+fn netdev_down(net: &crate::net::NetNamespace, dev: &NetDevice) {
     net.packet.for_each(|s| {
         let g = s.bind_lock.lock();
         if bound_to(s, dev) {
@@ -301,7 +301,7 @@ pub fn netdev_down(net: &crate::net::NetNamespace, dev: &NetDevice) {
 /// its memberships go, and a socket bound to it is unhooked (ENETDOWN)
 /// and left bound to no device (ifindex -1), so it receives nothing
 /// and sends fail ENXIO
-pub fn netdev_unregister(
+fn netdev_unregister(
     r: &crate::net::core::rtnl::RtnlGuard,
     net: &crate::net::NetNamespace,
     dev: &NetDevice,

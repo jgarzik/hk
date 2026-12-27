@@ -90,8 +90,8 @@ use crate::util::error::KernelError;
 
 pub use crate::net::uapi::AF_NETLINK;
 pub const NETLINK_ROUTE: i32 = 0;
-pub const NETLINK_USERSOCK: i32 = 2;
-pub const NETLINK_SOCK_DIAG: i32 = 4;
+const NETLINK_USERSOCK: i32 = 2;
+const NETLINK_SOCK_DIAG: i32 = 4;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const NETLINK_GENERIC: i32 = 16;
 pub const SOL_NETLINK: i32 = 270;
@@ -109,7 +109,7 @@ pub const NETLINK_EXT_ACK: i32 = 11;
 pub const NETLINK_GET_STRICT_CHK: i32 = 12;
 
 pub const NLMSG_ERROR: u16 = 2;
-pub const NLMSG_DONE: u16 = 3;
+const NLMSG_DONE: u16 = 3;
 pub const NLMSG_MIN_TYPE: u16 = 0x10;
 
 /// Header flags
@@ -118,10 +118,10 @@ pub const NLM_F_MULTI: u16 = 0x02;
 pub const NLM_F_ACK: u16 = 0x04;
 pub const NLM_F_ECHO: u16 = 0x08;
 /// The table changed since the dump's last part
-pub const NLM_F_DUMP_INTR: u16 = 0x10;
+const NLM_F_DUMP_INTR: u16 = 0x10;
 pub const NLM_F_DUMP_FILTERED: u16 = 0x20;
-pub const NLM_F_ROOT: u16 = 0x100;
-pub const NLM_F_MATCH: u16 = 0x200;
+const NLM_F_ROOT: u16 = 0x100;
+const NLM_F_MATCH: u16 = 0x200;
 pub const NLM_F_DUMP: u16 = NLM_F_ROOT | NLM_F_MATCH;
 /// NLMSG_ERROR flags
 pub const NLM_F_CAPPED: u16 = 0x100;
@@ -136,7 +136,7 @@ pub const NLMSGERR_ATTR_POLICY: u16 = 4;
 /// sizeof(struct sockaddr_nl)
 pub const SOCKADDR_NL_LEN: usize = 12;
 /// Multicast groups of NETLINK_ROUTE (RTNLGRP_MAX)
-pub const RTNL_NGROUPS: u32 = 39;
+const RTNL_NGROUPS: u32 = 39;
 
 /// Notification origin (Linux struct nl_info): the request's portid
 /// and sequence (0 = kernel), and whether it asked for the
@@ -598,7 +598,7 @@ impl NlSock {
     }
 
     /// Linux `netlink_allowed(sock, NL_CFG_F_NONROOT_RECV)`.
-    pub fn may_recv_mc(&self) -> bool {
+    fn may_recv_mc(&self) -> bool {
         self.proto.nonroot_recv || self.net_capable(crate::task::CAP_NET_ADMIN, true)
     }
 

@@ -28,10 +28,10 @@ use super::{Dest, PacketSock, SLL_LEN, VLAN_HLEN, pf};
 use crate::net::core::wmem::Charge;
 
 /// Frame header status words (transmit)
-pub const TP_STATUS_AVAILABLE: u32 = 0;
-pub const TP_STATUS_SEND_REQUEST: u32 = 1 << 0;
-pub const TP_STATUS_SENDING: u32 = 1 << 1;
-pub const TP_STATUS_WRONG_FORMAT: u32 = 1 << 2;
+const TP_STATUS_AVAILABLE: u32 = 0;
+const TP_STATUS_SEND_REQUEST: u32 = 1 << 0;
+const TP_STATUS_SENDING: u32 = 1 << 1;
+const TP_STATUS_WRONG_FORMAT: u32 = 1 << 2;
 
 /// The transmit ring's state (Linux po->tx_ring)
 #[derive(Default)]

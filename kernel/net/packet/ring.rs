@@ -46,7 +46,7 @@ pub const TPACKET_V3: u32 = 2;
 /// Frame header status words (receive)
 pub const TP_STATUS_KERNEL: u32 = 0;
 pub const TP_STATUS_USER: u32 = 1 << 0;
-pub const TP_STATUS_COPY: u32 = 1 << 1;
+const TP_STATUS_COPY: u32 = 1 << 1;
 pub const TP_STATUS_LOSING: u32 = 1 << 2;
 pub const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
 
@@ -54,8 +54,8 @@ const TPACKET_ALIGNMENT: usize = 16;
 
 /// sizeof(struct tpacket_hdr) (64-bit: an unsigned long status),
 /// struct tpacket2_hdr, struct tpacket3_hdr
-pub const TPACKET1_SIZE: usize = 32;
-pub const TPACKET2_SIZE: usize = 32;
+const TPACKET1_SIZE: usize = 32;
+const TPACKET2_SIZE: usize = 32;
 pub const TPACKET3_SIZE: usize = 48;
 
 /// TPACKET_ALIGN(x)
@@ -123,7 +123,7 @@ impl Req {
 /// Frames per block of a valid ring request, else EINVAL (Linux
 /// packet_set_ring's sanity tests; the per-block frame count is checked
 /// against overflow before the total, CVE-2017-7308's fix)
-pub fn check_req(version: u32, hdrlen: u32, reserve: u32, r: &Req) -> Result<u32, KernelError> {
+fn check_req(version: u32, hdrlen: u32, reserve: u32, r: &Req) -> Result<u32, KernelError> {
     let inval = Err(KernelError::InvalidArgument);
     if r.block_size as i32 <= 0 || !(r.block_size as usize).is_multiple_of(PAGE_SIZE as usize) {
         return inval;
@@ -212,11 +212,11 @@ impl Frame<'_> {
         self.r.read::<u16>(self.off + o)
     }
 
-    pub fn put32(&self, o: usize, v: u32) {
+    fn put32(&self, o: usize, v: u32) {
         self.r.write::<u32>(self.off + o, v);
     }
 
-    pub fn put16(&self, o: usize, v: u16) {
+    fn put16(&self, o: usize, v: u16) {
         self.r.write::<u16>(self.off + o, v);
     }
 

@@ -18,10 +18,10 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 
 /// Generic netlink header length (`sizeof(struct genlmsghdr)`)
-pub const GENL_HDRLEN: usize = 4;
+const GENL_HDRLEN: usize = 4;
 
 // Family numbers (Linux include/uapi/linux/genetlink.h)
-pub const GENL_ID_CTRL: u16 = NLMSG_MIN_TYPE;
+const GENL_ID_CTRL: u16 = NLMSG_MIN_TYPE;
 const GENL_START_ALLOC: u16 = NLMSG_MIN_TYPE + 3;
 const GENL_MAX_ID: u16 = 1023;
 const GENL_NAMSIZ: u16 = 16;

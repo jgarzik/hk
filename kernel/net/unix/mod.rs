@@ -108,11 +108,11 @@ use core::pin::Pin;
 
 use scm::{Creds, FpList};
 
-pub const PF_UNIX: i32 = 1;
+const PF_UNIX: i32 = 1;
 /// offsetof(struct sockaddr_un, sun_path)
 pub const SUN_PATH: usize = 2;
 /// sizeof(struct sockaddr_un)
-pub const SOCKADDR_UN_LEN: usize = 110;
+const SOCKADDR_UN_LEN: usize = 110;
 
 /// Socket states (Linux reuses the TCP numbers)
 pub const ESTABLISHED: u8 = 1;

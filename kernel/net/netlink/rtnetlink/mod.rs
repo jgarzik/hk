@@ -33,11 +33,11 @@ use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 
 // Message types (Linux RTM_*)
-pub const RTM_BASE: u16 = 16;
+const RTM_BASE: u16 = 16;
 pub const RTM_NEWLINK: u16 = 16;
 pub const RTM_DELLINK: u16 = 17;
-pub const RTM_GETLINK: u16 = 18;
-pub const RTM_SETLINK: u16 = 19;
+const RTM_GETLINK: u16 = 18;
+const RTM_SETLINK: u16 = 19;
 pub const RTM_NEWADDR: u16 = 20;
 pub const RTM_DELADDR: u16 = 21;
 pub const RTM_GETADDR: u16 = 22;
@@ -45,9 +45,9 @@ pub const RTM_NEWROUTE: u16 = 24;
 pub const RTM_DELROUTE: u16 = 25;
 pub const RTM_GETROUTE: u16 = 26;
 pub use crate::net::core::neigh_nl::{RTM_DELNEIGH, RTM_NEWNEIGH};
-pub const RTM_GETNEIGH: u16 = 30;
+const RTM_GETNEIGH: u16 = 30;
 pub use crate::net::core::fib_rules::{RTM_DELRULE, RTM_NEWRULE};
-pub const RTM_GETRULE: u16 = 34;
+const RTM_GETRULE: u16 = 34;
 pub const RTM_NEWNEXTHOP: u16 = 104;
 pub const RTM_DELNEXTHOP: u16 = 105;
 pub const RTM_GETNEXTHOP: u16 = 106;
@@ -62,7 +62,7 @@ pub use link::{notify_dellink, notify_link, rtnetlink_netdev_event};
 pub(crate) const RTNL_FLAG_NONE: u32 = 0;
 /// On an `AF_UNSPEC` entry: match ONLY `family == AF_UNSPEC`, do not act as a
 /// fallback for arbitrary unknown address families.
-pub(crate) const RTNL_FLAG_EXACT_FAMILY: u32 = 1 << 0;
+const RTNL_FLAG_EXACT_FAMILY: u32 = 1 << 0;
 
 /// Single-request handler (`doit` in Linux `rtnl_link`).
 pub(crate) type RtnlDoFn = fn(&NlSock, &Hdr, &[u8], NlInfo, &ExtAck) -> Result<(), KernelError>;
@@ -109,7 +109,7 @@ static RTNL_HANDLERS: SpinRwLock<[Option<RtnlHandler>; MAX_RTNL_HANDLERS]> =
 
 /// Register one `(family, msg_type)` rtnetlink handler (idempotent on
 /// `(family, msg_type)` so boot init and host unit tests may safely re-invoke).
-pub(crate) fn rtnl_register(h: RtnlHandler) {
+fn rtnl_register(h: RtnlHandler) {
     let mut table = RTNL_HANDLERS.write();
     for slot in table.iter() {
         if let Some(existing) = slot
@@ -184,7 +184,7 @@ pub(crate) fn rtnl_af_lookup(family: u16) -> Option<RtnlAfOps> {
 
 /// Look up a handler for `(family, msg_type)` matching `pick`, falling back
 /// to `AF_UNSPEC` unless marked [`RTNL_FLAG_EXACT_FAMILY`].
-pub(crate) fn lookup_handler<F: Copy>(
+fn lookup_handler<F: Copy>(
     family: u16,
     msg_type: u16,
     pick: impl Fn(&RtnlHandler) -> Option<F>,
@@ -582,7 +582,7 @@ impl DumpStart {
 }
 
 /// Cursor that produces no messages.
-pub(crate) struct EmptyCursor;
+struct EmptyCursor;
 
 impl DumpCursor for EmptyCursor {
     fn fill(
@@ -597,7 +597,7 @@ impl DumpCursor for EmptyCursor {
 
 /// Cursor that terminates immediately with an errno and optional extack message
 /// in `NLMSG_DONE` (used when strict dump request validation fails).
-pub(crate) struct ErrorCursor {
+struct ErrorCursor {
     err: KernelError,
     msg: Option<&'static str>,
 }

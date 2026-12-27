@@ -45,7 +45,7 @@ use crate::util::error::KernelError;
 pub const SCM_RIGHTS: i32 = 1;
 pub const SCM_CREDENTIALS: i32 = 2;
 /// A pidfd of the sender (Linux SCM_PIDFD)
-pub const SCM_PIDFD: i32 = 4;
+const SCM_PIDFD: i32 = 4;
 /// Most files in one message (Linux SCM_MAX_FD)
 pub const SCM_MAX_FD: usize = 253;
 /// struct cmsghdr

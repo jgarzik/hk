@@ -36,11 +36,11 @@ use super::ring::{
 };
 
 /// Block retired by the timer (Linux TP_STATUS_BLK_TMO)
-pub const TP_STATUS_BLK_TMO: u32 = 1 << 5;
+const TP_STATUS_BLK_TMO: u32 = 1 << 5;
 /// tp_feature_req_word: fill tp_rxhash
 const TP_FT_REQ_FILL_RXHASH: u32 = 0x1;
 /// Linux DEFAULT_PRB_RETIRE_TOV (ms)
-pub const DEFAULT_PRB_RETIRE_TOV: u32 = 8;
+const DEFAULT_PRB_RETIRE_TOV: u32 = 8;
 const NS_PER_MS: u64 = 1_000_000;
 
 /// struct tpacket_block_desc offsets
@@ -206,7 +206,7 @@ impl PacketSock {
 
     /// Linux prb_open_block: a fresh header (the private area kept),
     /// the queue thawed, the timer refreshed
-    pub(super) fn open_block(&self, k: &mut Kbdq, ring: &PgRing) {
+    fn open_block(&self, k: &mut Kbdq, ring: &PgRing) {
         let b = blk(ring, k.kactive_blk_num);
         fence(Ordering::SeqCst);
         b.write::<u64>(BD_SEQ, k.knxt_seq_num);

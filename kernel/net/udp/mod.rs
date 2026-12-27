@@ -92,11 +92,11 @@ const IP_MAX_MTU: usize = route::IP_MAX_MTU as usize;
 /// UDP header length
 pub const UDP_HLEN: usize = 8;
 /// Largest IPv4 payload (65535 - IP and UDP headers)
-pub const UDP_MAX: usize = 65507;
+const UDP_MAX: usize = 65507;
 /// Largest IPv6 payload (65535 - UDP header)
 const UDP6_MAX: usize = 65535 - UDP_HLEN;
 /// Socket level of UDP options
-pub const SOL_UDP: i32 = 17;
+const SOL_UDP: i32 = 17;
 /// `SOL_UDP` options (Linux `include/uapi/linux/udp.h`)
 const UDP_CORK: i32 = 1;
 const UDP_ENCAP: i32 = 100;
