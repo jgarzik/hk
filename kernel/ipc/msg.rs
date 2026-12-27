@@ -151,9 +151,9 @@ pub struct MsgQueue {
 
 impl MsgQueue {
     /// Create a new message queue
-    pub fn new(key: i32, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
+    pub fn new(key: i32, mode: u16, ns: Arc<IpcNamespace>, cred: &Cred) -> KernelResult<Arc<Self>> {
         try_arc(Self {
-            perm: KernIpcPerm::new(key, mode),
+            perm: KernIpcPerm::new(key, mode, cred),
             q: Spinlock::new(MsgState {
                 qbytes: u64::from(ns.msg_ctlmnb),
                 ..Default::default()
@@ -292,11 +292,13 @@ pub fn sys_msgget(key: i32, msgflg: i32) -> KernelResult<i32> {
     let ns_clone = ns.clone();
 
     let ops = IpcOps {
-        new: move |k, mode| MsgQueue::new(k, mode, ns_clone.clone()),
+        new: move |k, mode, cred| MsgQueue::new(k, mode, ns_clone.clone(), cred),
         more_checks: |_: &MsgQueue| Ok(()),
         added: |_: &MsgQueue| {},
     };
-    ipcget(ns.msg_ids(), key, msgflg, ns.msg_ctlmni, ops)
+    crate::task::with_current_cred(|cred| {
+        ipcget(ns.msg_ids(), key, msgflg, ns.msg_ctlmni, cred, ops)
+    })
 }
 
 /// msgsnd - send message: `msgp` points to a msgbuf (mtype, then
@@ -331,9 +333,10 @@ pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> 
     })?;
 
     // Find queue and check write permission
-    let queue = ns
-        .msg_ids()
-        .obtain_check(msqid, |p| ipc_checkperm(p, IPC_PERM_WRITE))?;
+    let queue = crate::task::with_current_cred(|cred| {
+        ns.msg_ids()
+            .obtain_check(msqid, |p| ipc_checkperm(p, IPC_PERM_WRITE, cred))
+    })?;
 
     let nowait = msgflg & IPC_NOWAIT != 0;
     let pid = current_pid() as i32;
@@ -352,7 +355,7 @@ pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> 
             .wait_event_interruptible(room)
             .map_err(|_| KernelError::RestartNoHand)?;
         // Permissions may have changed while it slept (Linux rechecks)
-        ipc_checkperm(&queue.perm, IPC_PERM_WRITE)?;
+        crate::task::with_current_cred(|cred| ipc_checkperm(&queue.perm, IPC_PERM_WRITE, cred))?;
     }
     // Wake any waiting receivers
     queue.waitq.wake_all();
@@ -375,9 +378,10 @@ pub fn sys_msgrcv(
     let ns = current_ipc_ns();
 
     // Find queue and check read permission
-    let queue = ns
-        .msg_ids()
-        .obtain_check(msqid, |p| ipc_checkperm(p, IPC_PERM_READ))?;
+    let queue = crate::task::with_current_cred(|cred| {
+        ns.msg_ids()
+            .obtain_check(msqid, |p| ipc_checkperm(p, IPC_PERM_READ, cred))
+    })?;
 
     let nowait = msgflg & IPC_NOWAIT != 0;
     let noerror = msgflg & MSG_NOERROR != 0;
@@ -418,7 +422,7 @@ pub fn sys_msgrcv(
             return Err(KernelError::IdentifierRemoved);
         }
         // Permissions may have changed while it slept (Linux rechecks)
-        ipc_checkperm(&queue.perm, IPC_PERM_READ)?;
+        crate::task::with_current_cred(|cred| ipc_checkperm(&queue.perm, IPC_PERM_READ, cred))?;
     }
 }
 
@@ -462,7 +466,7 @@ fn msgctl_in(
                 MSG_STAT_ANY => StatKind::IndexAny,
                 _ => unreachable!(),
             };
-            let (queue, ret) = ns.msg_ids().stat_object_cred(msqid, kind, cred)?;
+            let (queue, ret) = ns.msg_ids().stat_object(msqid, kind, cred)?;
 
             let mut ds = Msqid64Ds::default();
             queue.fill_msqid64_ds(&mut ds);
@@ -502,7 +506,7 @@ fn msgctl_in(
             // may fault)
             let ds = buf.read()?;
             let _w = ns.msg_ids().rwsem.write();
-            let queue = ns.msg_ids().obtain_for_set_or_rmid_cred(msqid, cred)?;
+            let queue = ns.msg_ids().obtain_for_set_or_rmid(msqid, cred)?;
 
             // Linux msgctl_down: past MSGMNB needs CAP_SYS_RESOURCE; below
             // it anyone allowed to IPC_SET may lower or raise the limit
@@ -513,8 +517,7 @@ fn msgctl_in(
             }
             {
                 let mut q = queue.q.lock();
-                ns.msg_ids().update_perm(
-                    queue.perm(),
+                queue.perm().update_perm(
                     Uid::new(ds.msg_perm.uid),
                     Gid::new(ds.msg_perm.gid),
                     ds.msg_perm.mode,
@@ -529,7 +532,7 @@ fn msgctl_in(
 
         IPC_RMID => {
             let _w = ns.msg_ids().rwsem.write();
-            let _queue = ns.msg_ids().obtain_for_set_or_rmid_cred(msqid, cred)?;
+            let _queue = ns.msg_ids().obtain_for_set_or_rmid(msqid, cred)?;
 
             if let Some(removed) = ns.msg_ids().remove(msqid) {
                 removed.destroy();
@@ -552,7 +555,7 @@ mod tests {
 
     fn make_queue(ns: &Arc<IpcNamespace>, key: i32, mode: u16, cred: &Cred) -> Arc<MsgQueue> {
         Arc::new(MsgQueue {
-            perm: KernIpcPerm::new_with_cred(key, mode, cred),
+            perm: KernIpcPerm::new(key, mode, cred),
             q: Spinlock::new(MsgState {
                 qbytes: u64::from(ns.msg_ctlmnb),
                 ..Default::default()

@@ -1915,12 +1915,6 @@ layout (file splits and moves), C6 redesign.
   disagree if a path changes one alone. Linux struct nsproxy has none.
   Remove the field; pass the new user namespace explicitly and read it
   from the credentials.
-- **ipc: helpers exist in cred and non-cred shapes** (C4). msg and sem
-  use `stat_object_cred`, `obtain_for_set_or_rmid_cred` and
-  `KernIpcPerm::new_with_cred`; shm the non-cred ones (`ipc/util.rs`).
-  `IpcIds::update_perm` only forwards; `KernIpcPerm.deleted` is an
-  atomic though lookups hold the perm lock. One shape taking the
-  caller's credential; a plain `deleted` field.
 - **seccomp: every filtered syscall takes the shared siglock** (C4).
   `secure_computing_in` (`seccomp/check.rs`) calls `lock_task_sighand`
   and clones the filter `Arc` per syscall, so all threads of a sandboxed

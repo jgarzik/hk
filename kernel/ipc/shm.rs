@@ -35,7 +35,7 @@ use crate::ipc::{
 use crate::mm::{PAGE_SIZE, offset_in_page, page_align_down};
 use crate::mm::{Prot, VmFlags, Vma};
 use crate::task::current::current_pid;
-use crate::task::{Gid, Uid};
+use crate::task::{Cred, Gid, Uid};
 use crate::time::realtime_secs;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
@@ -103,7 +103,13 @@ pub struct ShmidKernel {
 impl ShmidKernel {
     /// Create a new shared memory segment
     /// (Pages are allocated as they are first touched.)
-    pub fn new(key: i32, size: usize, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
+    pub fn new(
+        key: i32,
+        size: usize,
+        mode: u16,
+        ns: Arc<IpcNamespace>,
+        cred: &Cred,
+    ) -> KernelResult<Arc<Self>> {
         let pid = current_pid() as i32;
         let file = crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(
             alloc::format!("SYSV{:08x}", key as u32).as_bytes(),
@@ -112,7 +118,7 @@ impl ShmidKernel {
         let inode = file.get_inode().ok_or(KernelError::Io)?;
 
         try_arc(Self {
-            perm: KernIpcPerm::new(key, mode),
+            perm: KernIpcPerm::new(key, mode, cred),
             segsz: size,
             cpid: pid,
             state: Spinlock::new(ShmState {
@@ -206,8 +212,8 @@ impl ShmAttach {
     fn attach_live(seg: Arc<ShmidKernel>, rdonly: bool) -> Option<Self> {
         {
             let mut st = seg.state.lock();
-            let _l = seg.perm().lock.lock();
-            if seg.perm().is_deleted() {
+            let l = seg.perm().lock.lock();
+            if l.deleted {
                 return None;
             }
             st.nattch += 1;
@@ -274,7 +280,7 @@ impl Drop for ShmAttach {
         let pid = current_pid() as i32;
         let last = {
             let mut st = shp.state.lock();
-            let p = shp.perm().lock.lock();
+            let mut p = shp.perm().lock.lock();
             if open {
                 st.dtim = now;
                 st.lpid = pid;
@@ -282,7 +288,7 @@ impl Drop for ShmAttach {
             st.nattch -= 1;
             let last = st.nattch == 0 && p.mode & SHM_DEST != 0;
             if last {
-                shp.perm().mark_deleted();
+                p.deleted = true;
             }
             last.then_some(p.id)
         };
@@ -311,7 +317,7 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
     let pages = (size as u64).div_ceil(PAGE_SIZE);
     let ops = IpcOps {
         // Linux newseg: ENOSPC past SHMALL
-        new: move |k, mode| {
+        new: move |k, mode, cred| {
             // Linux newseg: whole pages that cannot hold `size` (the
             // page-rounded size wraps), or past SHMALL, are ENOSPC
             if pages.checked_mul(PAGE_SIZE).is_none() {
@@ -329,7 +335,7 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
             if size as u64 > crate::fs::superblock::MAX_LFS_FILESIZE {
                 return Err(KernelError::InvalidArgument);
             }
-            ShmidKernel::new(k, size, mode, ns_clone.clone())
+            ShmidKernel::new(k, size, mode, ns_clone.clone(), cred)
         },
         // Linux shm_more_checks
         more_checks: |shm: &ShmidKernel| {
@@ -342,7 +348,9 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
             ns_added.shm_tot.fetch_add(pages, Ordering::Relaxed);
         },
     };
-    ipcget(ns.shm_ids(), key, shmflg, ns.shm_ctlmni, ops)
+    crate::task::with_current_cred(|cred| {
+        ipcget(ns.shm_ids(), key, shmflg, ns.shm_ctlmni, cred, ops)
+    })
 }
 
 /// shmat - attach shared memory segment at `shmaddr` (0: the kernel
@@ -356,9 +364,10 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     } else {
         IPC_PERM_READ | IPC_PERM_WRITE
     };
-    let shm_obj = ns
-        .shm_ids()
-        .obtain_check(shmid, |p| ipc_checkperm(p, access))?;
+    let shm_obj = crate::task::with_current_cred(|cred| {
+        ns.shm_ids()
+            .obtain_check(shmid, |p| ipc_checkperm(p, access, cred))
+    })?;
     let shm_kernel: &ShmidKernel = &shm_obj;
     let size = (shm_kernel.segsz as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
     let file = shm_kernel.file.clone();
@@ -477,6 +486,17 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
 /// shmctl - shared memory control
 pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult<i32> {
     let ns = current_ipc_ns();
+    crate::task::with_current_cred(|cred| shmctl_in(&ns, shmid, cmd, buf, cred))
+}
+
+/// Core `shmctl` implementation taking explicit namespace and credentials.
+fn shmctl_in(
+    ns: &IpcNamespace,
+    shmid: i32,
+    cmd: i32,
+    buf: UserPtr<Shmid64Ds>,
+    cred: &Cred,
+) -> KernelResult<i32> {
     let cmd_only = cmd & !IPC_64;
 
     match cmd_only {
@@ -489,7 +509,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 SHM_STAT_ANY => StatKind::IndexAny,
                 _ => unreachable!(),
             };
-            let (shm, ret) = ns.shm_ids().stat_object(shmid, kind)?;
+            let (shm, ret) = ns.shm_ids().stat_object(shmid, kind, cred)?;
             let mut ds = Shmid64Ds::default();
             shm.fill_shmid64_ds(&mut ds);
             buf.write(&ds)?;
@@ -516,8 +536,8 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                 used_ids: ids.in_use() as i32,
                 pad: 0,
                 shm_tot: ns.shm_tot.load(Ordering::Relaxed),
-                shm_rss: shm_rss(&ns),
-                shm_swp: shm_swp(&ns),
+                shm_rss: shm_rss(ns),
+                shm_swp: shm_swp(ns),
                 swap_attempts: 0,
                 swap_successes: 0,
             };
@@ -531,13 +551,12 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
             // may fault)
             let ds = buf.read()?;
             let _w = ns.shm_ids().rwsem.write();
-            let shm = ns.shm_ids().obtain_for_set_or_rmid(shmid)?;
+            let shm = ns.shm_ids().obtain_for_set_or_rmid(shmid, cred)?;
 
             // Hold state lock above perm.lock so fill_shmid64_ds sees a
             // coherent snapshot; SHM_DEST stays (only low 9 bits change)
             let _st = shm.state.lock();
-            ns.shm_ids().update_perm(
-                shm.perm(),
+            shm.perm().update_perm(
                 Uid::new(ds.shm_perm.uid),
                 Gid::new(ds.shm_perm.gid),
                 ds.shm_perm.mode,
@@ -548,7 +567,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
 
         IPC_RMID => {
             let _w = ns.shm_ids().rwsem.write();
-            let shm = ns.shm_ids().obtain_for_set_or_rmid(shmid)?;
+            let shm = ns.shm_ids().obtain_for_set_or_rmid(shmid, cred)?;
             let perm = shm.perm();
 
             // Linux do_shm_rmid: attached, it becomes SHM_DEST without a
@@ -563,7 +582,7 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
                     p.mode |= SHM_DEST;
                     false
                 } else {
-                    perm.mark_deleted();
+                    p.deleted = true;
                     true
                 }
             };
@@ -580,9 +599,9 @@ pub fn sys_shmctl(shmid: i32, cmd: i32, buf: UserPtr<Shmid64Ds>) -> KernelResult
             // Without CAP_IPC_LOCK only the owner or creator (Linux
             // shmctl_do_lock); nothing to lock (pages are never swapped)
             let _shm = ns.shm_ids().obtain_check(shmid, |perm| {
-                let uid = crate::task::current_euid().raw();
+                let uid = cred.euid.raw();
                 let owner = perm.lock.lock().uid;
-                if crate::task::capable(crate::task::CAP_IPC_LOCK)
+                if crate::fs::dac::capable(cred, crate::task::CAP_IPC_LOCK)
                     || uid == owner
                     || uid == perm.cuid
                 {

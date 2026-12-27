@@ -680,7 +680,13 @@ fn unlink_queue(l: &mut SemLock<'_>, q: &SemQueue) {
 
 impl SemArray {
     /// Create a new semaphore array
-    pub fn new(key: i32, nsems: u32, mode: u16, ns: Arc<IpcNamespace>) -> KernelResult<Arc<Self>> {
+    pub fn new(
+        key: i32,
+        nsems: u32,
+        mode: u16,
+        ns: Arc<IpcNamespace>,
+        cred: &Cred,
+    ) -> KernelResult<Arc<Self>> {
         let sems = (0..nsems)
             .map(|_| SemSlot {
                 lock: Spinlock::new(()),
@@ -688,7 +694,7 @@ impl SemArray {
             })
             .collect();
         try_arc(Self {
-            perm: KernIpcPerm::new(key, mode),
+            perm: KernIpcPerm::new(key, mode, cred),
             nsems,
             sems,
             global: Spinlock::new(GlobalState {
@@ -862,7 +868,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> KernelResult<i32> {
     let ns_added = ns.clone();
     let ops = IpcOps {
         // Linux newary: EINVAL for no semaphores, ENOSPC past SEMMNS
-        new: move |k, mode| {
+        new: move |k, mode, cred| {
             if nsems_u32 == 0 {
                 return Err(KernelError::InvalidArgument);
             }
@@ -870,7 +876,7 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> KernelResult<i32> {
             if used + u64::from(nsems_u32) > ns_clone.sem_ctls[1] as u64 {
                 return Err(KernelError::NoSpace);
             }
-            SemArray::new(k, nsems_u32, mode, ns_clone.clone())
+            SemArray::new(k, nsems_u32, mode, ns_clone.clone(), cred)
         },
         // Linux sem_more_checks
         more_checks: |sem: &SemArray| {
@@ -883,7 +889,9 @@ pub fn sys_semget(key: i32, nsems: i32, semflg: i32) -> KernelResult<i32> {
             ns_added.used_sems.fetch_add(sem.nsems, Ordering::Relaxed);
         },
     };
-    ipcget(ns.sem_ids(), key, semflg, ns.sem_ctls[3] as u32, ops)
+    crate::task::with_current_cred(|cred| {
+        ipcget(ns.sem_ids(), key, semflg, ns.sem_ctls[3] as u32, cred, ops)
+    })
 }
 
 /// semop - semaphore operations
@@ -935,7 +943,7 @@ pub fn sys_semtimedop(
         return Err(KernelError::FileTooLarge);
     }
     let access = if alter { IPC_PERM_WRITE } else { IPC_PERM_READ };
-    ipc_checkperm(&sem_array.perm, access)?;
+    crate::task::with_current_cred(|cred| ipc_checkperm(&sem_array.perm, access, cred))?;
 
     // The caller's undo structure for this array, made before the lock
     // (Linux find_alloc_undo)
@@ -1053,16 +1061,22 @@ fn semctl_in(
         IPC_INFO | SEM_INFO => semctl_info(ns, cmd_only, arg),
         IPC_SET => semctl_set(ns, semid, arg, cred),
         IPC_RMID => semctl_rmid(ns, semid, cred),
-        GETVAL | GETPID | GETNCNT | GETZCNT => semctl_get_single(ns, semid, semnum, cmd_only),
-        SETVAL => semctl_setval(ns, semid, semnum, arg as i32),
-        GETALL => semctl_getall(ns, semid, arg),
-        SETALL => semctl_setall(ns, semid, arg),
+        GETVAL | GETPID | GETNCNT | GETZCNT => semctl_get_single(ns, semid, semnum, cmd_only, cred),
+        SETVAL => semctl_setval(ns, semid, semnum, arg as i32, cred),
+        GETALL => semctl_getall(ns, semid, arg, cred),
+        SETALL => semctl_setall(ns, semid, arg, cred),
         _ => Err(KernelError::InvalidArgument),
     }
 }
 
-fn semctl_lookup(ns: &super::IpcNamespace, semid: i32, perm: u16) -> KernelResult<Arc<SemArray>> {
-    ns.sem_ids().obtain_check(semid, |p| ipc_checkperm(p, perm))
+fn semctl_lookup(
+    ns: &super::IpcNamespace,
+    semid: i32,
+    perm: u16,
+    cred: &Cred,
+) -> KernelResult<Arc<SemArray>> {
+    ns.sem_ids()
+        .obtain_check(semid, |p| ipc_checkperm(p, perm, cred))
 }
 
 fn semctl_index(sem: &SemArray, semnum: i32) -> KernelResult<usize> {
@@ -1087,7 +1101,7 @@ fn semctl_stat(
         SEM_STAT_ANY => StatKind::IndexAny,
         _ => unreachable!(),
     };
-    let (sem, ret) = ns.sem_ids().stat_object_cred(semid, kind, cred)?;
+    let (sem, ret) = ns.sem_ids().stat_object(semid, kind, cred)?;
     let mut ds = Semid64Ds::default();
     let mut l = sem.lock_all();
     sem.fill_semid64_ds(&mut l, &mut ds);
@@ -1127,10 +1141,9 @@ fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64, cred: &Cred) -> Ke
     // Copied in first, before the IPC locks (Linux: the copy may fault).
     let ds: Semid64Ds = UserPtr::<Semid64Ds>::new(arg).read()?;
     let _w = ns.sem_ids().rwsem.write();
-    let sem = ns.sem_ids().obtain_for_set_or_rmid_cred(semid, cred)?;
+    let sem = ns.sem_ids().obtain_for_set_or_rmid(semid, cred)?;
     let _l = sem.lock_all();
-    ns.sem_ids().update_perm(
-        sem.perm(),
+    sem.perm().update_perm(
         Uid::new(ds.sem_perm.uid),
         Gid::new(ds.sem_perm.gid),
         ds.sem_perm.mode,
@@ -1140,7 +1153,7 @@ fn semctl_set(ns: &super::IpcNamespace, semid: i32, arg: u64, cred: &Cred) -> Ke
 
 fn semctl_rmid(ns: &super::IpcNamespace, semid: i32, cred: &Cred) -> KernelResult<i32> {
     let _w = ns.sem_ids().rwsem.write();
-    let _sem = ns.sem_ids().obtain_for_set_or_rmid_cred(semid, cred)?;
+    let _sem = ns.sem_ids().obtain_for_set_or_rmid(semid, cred)?;
     if let Some(removed) = ns.sem_ids().remove(semid) {
         removed.destroy();
     }
@@ -1152,8 +1165,9 @@ fn semctl_get_single(
     semid: i32,
     semnum: i32,
     cmd: i32,
+    cred: &Cred,
 ) -> KernelResult<i32> {
-    let sem = semctl_lookup(ns, semid, IPC_PERM_READ)?;
+    let sem = semctl_lookup(ns, semid, IPC_PERM_READ, cred)?;
     let idx = semctl_index(&sem, semnum)?;
     let mut l = sem.lock_valid()?;
     if cmd == GETPID {
@@ -1168,7 +1182,13 @@ fn semctl_get_single(
     })
 }
 
-fn semctl_setval(ns: &super::IpcNamespace, semid: i32, semnum: i32, val: i32) -> KernelResult<i32> {
+fn semctl_setval(
+    ns: &super::IpcNamespace,
+    semid: i32,
+    semnum: i32,
+    val: i32,
+    cred: &Cred,
+) -> KernelResult<i32> {
     // Linux semctl_setval order: value range (ERANGE), id (EINVAL), semnum
     // (EINVAL), then write permission (EACCES).
     if !(0..=SEMVMX).contains(&val) {
@@ -1179,7 +1199,7 @@ fn semctl_setval(ns: &super::IpcNamespace, semid: i32, semnum: i32, val: i32) ->
         .find_by_id(semid)
         .ok_or(KernelError::InvalidArgument)?;
     let idx = semctl_index(&sem, semnum)?;
-    ipc_checkperm(sem.perm(), IPC_PERM_WRITE)?;
+    ipc_checkperm(sem.perm(), IPC_PERM_WRITE, cred)?;
     let mut l = sem.lock_valid()?;
     l.clear_adj(Some(idx));
     let s = l.sem(idx);
@@ -1190,8 +1210,8 @@ fn semctl_setval(ns: &super::IpcNamespace, semid: i32, semnum: i32, val: i32) ->
     Ok(0)
 }
 
-fn semctl_getall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
-    let sem = semctl_lookup(ns, semid, IPC_PERM_READ)?;
+fn semctl_getall(ns: &super::IpcNamespace, semid: i32, arg: u64, cred: &Cred) -> KernelResult<i32> {
+    let sem = semctl_lookup(ns, semid, IPC_PERM_READ, cred)?;
     let mut vals = crate::util::kmem::try_vec(sem.nsems as usize, 0i32)?;
     {
         let mut l = sem.lock_valid()?;
@@ -1206,8 +1226,8 @@ fn semctl_getall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult
     Ok(0)
 }
 
-fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult<i32> {
-    let sem = semctl_lookup(ns, semid, IPC_PERM_WRITE)?;
+fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64, cred: &Cred) -> KernelResult<i32> {
+    let sem = semctl_lookup(ns, semid, IPC_PERM_WRITE, cred)?;
     let mut vals = crate::util::kmem::try_vec(sem.nsems as usize, 0i32)?;
     let mut r = UserSlice::new(arg, vals.len() * 2).reader();
     for v in vals.iter_mut() {
@@ -1477,7 +1497,7 @@ mod tests {
             })
             .collect();
         Arc::new(SemArray {
-            perm: KernIpcPerm::new_with_cred(IPC_PRIVATE, mode, cred),
+            perm: KernIpcPerm::new(IPC_PRIVATE, mode, cred),
             nsems,
             sems,
             global: Spinlock::new(GlobalState {
