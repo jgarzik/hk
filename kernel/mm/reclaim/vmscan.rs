@@ -870,8 +870,8 @@ static KSWAPD_HIGHEST: AtomicU32 = AtomicU32::new(0);
 /// reaches `MAX_RECLAIM_RETRIES`, `wakeup_kswapd()` stops waking `kswapd0`
 /// until page frees or direct reclaim make progress.
 static KSWAPD_FAILURES: AtomicU32 = AtomicU32::new(0);
-/// Maximum consecutive no-progress kswapd runs before backoff (Linux `MAX_RECLAIM_RETRIES`)
-const MAX_RECLAIM_RETRIES: u32 = 16;
+/// Maximum consecutive no-progress reclaim rounds before backoff (Linux `MAX_RECLAIM_RETRIES`)
+pub(crate) const MAX_RECLAIM_RETRIES: u32 = 16;
 
 /// Clear `kswapd_failures` after memory is freed or direct reclaim succeeds
 /// (Linux `zone->zone_pgdat->kswapd_failures = 0`). Lock-free fast path.

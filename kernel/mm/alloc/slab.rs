@@ -693,29 +693,25 @@ pub static KERNEL_PAGES: KernelPages = KernelPages;
 
 // kmalloc
 
-/// kmalloc size classes (Linux kmalloc caches: powers of two plus 96
-/// and 192, up to 8KB; larger allocations take pages directly)
-const SIZES: [usize; 13] = [
-    8, 16, 32, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096, 8192,
-];
+/// Define the kmalloc size table, per-class caches, and maximum cache size
+/// from one size list (Linux kmalloc caches: powers of two plus 96 and 192,
+/// up to 8KB; larger allocations take pages directly).
+macro_rules! define_kmalloc_caches {
+    ($($n:literal),+ $(,)?) => {
+        const SIZES: &[usize] = &[$($n),+];
 
-macro_rules! kmalloc_caches {
-    ($($n:literal),*) => {
-        [$({
+        static KMALLOC: [KmemCache; SIZES.len()] = [$({
             crate::percpu! {
                 static CPU: CpuCell = CpuCell::new();
             }
             KmemCache::new(concat!("kmalloc-", stringify!($n)), $n, 8, &KERNEL_PAGES, &CPU)
-        }),*]
+        }),+];
     };
 }
 
-static KMALLOC: [KmemCache; 13] = kmalloc_caches!(
+define_kmalloc_caches!(
     8, 16, 32, 64, 96, 128, 192, 256, 512, 1024, 2048, 4096, 8192
 );
-
-/// Largest kmalloc cache size
-const KMALLOC_MAX: usize = 8192;
 
 /// The kmalloc class for a layout: the smallest size that holds it and
 /// is a multiple of its alignment (objects sit at multiples of their
@@ -969,8 +965,6 @@ impl crate::mm::reclaim::shrinker::Shrinker for SlabShrinker {
         16
     }
 }
-
-const _: () = assert!(SIZES[SIZES.len() - 1] == KMALLOC_MAX);
 
 #[cfg(test)]
 pub mod tests {

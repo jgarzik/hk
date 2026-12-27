@@ -20,14 +20,6 @@ use crate::mm::pgtable::{PgPrune, PgTables, Pmd, PruneDir};
 use crate::mm::{Mm, PAGE_SIZE, SwapEntry, VmaMap};
 use crate::util::error::{KernelError, KernelResult};
 
-/// Drop one mapping's reference to the 4KB user page `phys` (Linux
-/// zap_present_pte: rmap removal + put). The last reference frees it
-/// (the allocator resets its struct page, the mapping released).
-pub fn put_page(phys: u64) {
-    super::rmap::page_remove_rmap(phys);
-    crate::FRAME_ALLOCATOR.decref(phys);
-}
-
 /// Release the 4KB page a zapped PTE mapped, after the TLB flush (Linux
 /// free_pages_and_swap_cache): a swap-cache page no one maps any more
 /// leaves the cache when no swap PTE needs its slot either

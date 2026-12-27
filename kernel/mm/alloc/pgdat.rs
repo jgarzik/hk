@@ -235,7 +235,11 @@ impl Pgdat {
     /// (PF_MEMALLOC: one more attempt, at the whole reserve).
     fn reclaim_oom(&self, order: u32, gfp: Gfp, noretry: bool) -> MayOom {
         let page = if may_direct_reclaim() {
-            let rounds = if noretry { 1 } else { MAX_RECLAIM_RETRIES };
+            let rounds = if noretry {
+                1
+            } else {
+                crate::mm::reclaim::vmscan::MAX_RECLAIM_RETRIES as usize
+            };
             self.reclaim_retry(order, gfp, rounds)
         } else {
             self.drain_all();
@@ -466,10 +470,6 @@ impl Pgdat {
         self.zones.iter().for_each(Zone::clear_wmarks);
     }
 }
-
-/// Rounds of direct reclaim before an allocation fails (Linux
-/// MAX_RECLAIM_RETRIES)
-const MAX_RECLAIM_RETRIES: usize = 16;
 
 /// The largest order the OOM killer is run for (Linux
 /// PAGE_ALLOC_COSTLY_ORDER)

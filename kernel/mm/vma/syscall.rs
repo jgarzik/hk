@@ -200,7 +200,7 @@ pub fn do_mmap(
     let _writable = WritableHold::new(&vma)?;
     vma.set_vm_ops(prep.hold);
 
-    let should_populate = mmap_apply_lock_flags(&mut mm_guard, &mut vma, length, flags)?;
+    let (vma, should_populate) = mmap_apply_lock_flags(&mut mm_guard, vma, length, flags)?;
     let locked = vma.is_locked();
     let replace = (flags.fixed == MapFixed::Fixed).then_some(&mut replaced);
     let start = mmap_insert(&mut mm_guard, &mm, vma, replace).inspect_err(|_| {
@@ -383,10 +383,10 @@ fn mmap_choose_addr(
 /// __mmap_complete: vma_supports_mlock).
 fn mmap_apply_lock_flags(
     mm_guard: &mut crate::mm::VmaMap,
-    vma: &mut Vma,
+    mut vma: Vma,
     length: u64,
     flags: MmapFlags,
-) -> KernelResult<bool> {
+) -> KernelResult<(Vma, bool)> {
     let def_flags = mm_guard.def_flags();
     let pages = length / PAGE_SIZE;
     let lock = if flags.locked {
@@ -402,14 +402,17 @@ fn mmap_apply_lock_flags(
             return Err(KernelError::WouldBlock);
         }
         if !vma.flags().intersects(VmFlags::SPECIAL) {
-            vma.add_flags_unlinked(lock);
+            vma = vma.with_flags(lock);
             mm_guard.add_locked_vm(pages);
         }
     }
 
-    Ok(flags.locked
-        || (!def_flags.is_empty() && !def_flags.contains(VmFlags::LOCKONFAULT))
-        || flags.populate)
+    Ok((
+        vma,
+        flags.locked
+            || (!def_flags.is_empty() && !def_flags.contains(VmFlags::LOCKONFAULT))
+            || flags.populate,
+    ))
 }
 
 /// munmap syscall (Linux do_vmi_munmap): EINVAL for an unaligned start,

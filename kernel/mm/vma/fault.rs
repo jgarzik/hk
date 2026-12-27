@@ -54,15 +54,10 @@ pub enum VmFault {
 /// What a fault needs of its VMA, copied out under the mm lock
 #[derive(Default)]
 struct Area {
-    start: u64,
-    end: u64,
-    prot: Prot,
+    core: super::VmaCore,
     shared: bool,
     anon: bool,
     thp: bool,
-    offset: u64,
-    /// Anonymous page index of `start` (Linux vm_pgoff)
-    pgoff: u64,
     file: Option<FileRef>,
     anon_vma: Option<Arc<AnonVma>>,
     /// Root ancestor AnonVma for shared (COW) swap-in (Linux `anon_vma->root`)
@@ -71,15 +66,18 @@ struct Area {
     mixed: bool,
 }
 
-impl Area {
-    /// Linear page index of `addr` (Linux linear_page_index)
-    fn index(&self, addr: u64) -> u64 {
-        self.pgoff + (addr - self.start) / PAGE_SIZE
-    }
+impl core::ops::Deref for Area {
+    type Target = super::VmaCore;
 
+    fn deref(&self) -> &Self::Target {
+        &self.core
+    }
+}
+
+impl Area {
     /// Byte offset of the page at `addr` in the mapped object
     fn pgoff(&self, addr: u64) -> u64 {
-        self.offset + page_align_down(addr) - self.start
+        self.core.offset + page_align_down(addr) - self.core.start
     }
 
     /// Private anonymous: its pages go on the rmap and LRU
@@ -120,20 +118,12 @@ fn area_of(vma: &super::Vma) -> Area {
     // No 2MB page in an inaccessible VMA: hk has no protnone 2MB
     // entry (`mprotect::split_huge`), so a fault that gets there (a
     // forced one) maps 4KB pages, which are protnone
-    let thp = anon
-        && !shared
-        && !c.prot.is_empty()
-        && !c.flags.contains(VmFlags::NOHUGEPAGE)
-        && c.flags.contains(VmFlags::HUGEPAGE);
+    let thp = c.is_thp_eligible() && !c.prot.is_empty();
     Area {
-        start: c.start,
-        end: c.end,
-        prot: c.prot,
+        core: c,
         shared,
         anon,
         thp,
-        offset: c.offset,
-        pgoff: c.pgoff,
         file: vma.file().cloned(),
         anon_vma: vma.anon_vma().cloned(),
         anon_vma_root: vma.anon_vma_ancestors().first().or(vma.anon_vma()).cloned(),
@@ -211,7 +201,7 @@ fn replace_pte(mm: &Mm, t: &PteTable<'_>, addr: u64, old: u64, new: u64) -> bool
 /// A new anonymous page at `addr` joins the rmap and LRU
 fn add_anon(phys: u64, area: &Area, addr: u64) {
     if let Some(av) = &area.anon_vma {
-        super::rmap::page_add_anon_rmap(phys, av, area.index(addr));
+        super::rmap::page_add_anon_rmap(phys, av, area.index_of(addr));
     } else {
         super::rmap::page_add_file_rmap(phys);
     }
@@ -777,7 +767,7 @@ fn map_swap_page(
         area.anon_vma_root.as_ref().or(area.anon_vma.as_ref())
     };
     if let Some(av) = rmap_av {
-        super::rmap::page_add_anon_rmap(page, av, area.index(addr));
+        super::rmap::page_add_anon_rmap(page, av, area.index_of(addr));
     } else {
         super::rmap::page_add_file_rmap(page);
     }
@@ -926,7 +916,8 @@ fn wp_locked(
     if !area.shared {
         set_exclusive(new_phys);
     }
-    super::memory::put_page(old);
+    super::rmap::page_remove_rmap(old);
+    FRAME_ALLOCATOR.decref(old);
     Ok(true)
 }
 
@@ -1025,11 +1016,14 @@ pub fn unshare_for_write(
     // read-only mapping leaves it read-only to the task (Linux
     // maybe_mkwrite: writable only with VM_WRITE)
     let area = Area {
-        start: page,
-        end: page + PAGE_SIZE,
-        prot,
+        core: super::VmaCore {
+            start: page,
+            end: page + PAGE_SIZE,
+            prot,
+            pgoff: index,
+            ..Default::default()
+        },
         anon: anon_vma.is_some(),
-        pgoff: index,
         anon_vma,
         ..Default::default()
     };

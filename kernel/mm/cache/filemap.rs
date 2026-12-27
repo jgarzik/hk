@@ -691,7 +691,7 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
             drop(pages);
             count_file(m, 1);
             if !m.has_flag(AsFlags::UNEVICTABLE) {
-                crate::mm::reclaim::lru::lru_add_file(phys);
+                crate::mm::reclaim::lru::lru_add(phys);
             }
             Ok(())
         }

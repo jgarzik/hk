@@ -243,12 +243,6 @@ pub fn lru_add(phys: u64) {
     }
 }
 
-/// Add a page-cache file page to `InactiveFile` (Linux folio_add_lru)
-#[inline]
-pub fn lru_add_file(phys: u64) {
-    lru_add(phys);
-}
-
 /// Record a cache/read access on `phys` (Linux folio_mark_accessed):
 /// - inactive + unreferenced -> set `PG_REFERENCED`
 /// - inactive + referenced -> promote to active list, clear `PG_REFERENCED`

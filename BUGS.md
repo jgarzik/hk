@@ -1693,11 +1693,6 @@ layout (file splits and moves), C6 redesign.
   Killed and InProgress arms; `oom_synchronize` repeats the
   `out_of_memory` match; `try_charge_hierarchy` only forwards. Add a
   stamp helper and a retry helper; inline the wrapper.
-- **mm: small duplicated helpers** (C4). `fault::Area` recomputes
-  `Vma::is_thp_eligible` and `index_of`; `Vma::with_flags` equals `add_flags_unlinked`;
-  `MAX_RECLAIM_RETRIES` is defined in pgdat and vmscan; `SIZES`
-  duplicates `kmalloc_caches!`; `lru_add_file` aliases `lru_add`;
-  `filemap::put_page` and `memory::put_page` differ. Keep one of each.
 - **mm: kernel stacks have no per-CPU cache** (C4). Every
   `vmstack::alloc` and free takes the global `SLOTS` spinlock and maps
   or unmaps the stack; the module doc does not justify the global. Linux
