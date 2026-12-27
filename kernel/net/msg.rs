@@ -14,7 +14,7 @@ use crate::fs::io::import_ubuf;
 use crate::fs::iov::{IoVec, import_iovec};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::syscall::UIO_MAXIOV;
-use crate::net::skb::data::View;
+use crate::net::core::skb_data::View;
 use crate::task::fdtable::UnusedFd;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};
 use crate::util::error::KernelError;

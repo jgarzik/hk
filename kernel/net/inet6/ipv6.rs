@@ -7,6 +7,7 @@ use core::fmt;
 
 use crate::net::NetNamespace;
 use crate::net::core::neigh::Lladdr;
+use crate::net::core::skb::{Ip6Meta, SkBuff};
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, EtherType};
 use crate::net::inet::ipv4::Ipv4Addr;
@@ -16,7 +17,6 @@ use crate::net::inet6::frag::{
 use crate::net::inet6::icmpv6;
 use crate::net::inet6::route::{Input6, Rt6Info, ip6_route_input};
 use crate::net::mib::*;
-use crate::net::skb::{Ip6Meta, SkBuff};
 use crate::util::error::KernelError;
 
 pub const IPV6_HLEN: usize = 40;
@@ -743,7 +743,7 @@ fn reassemble_frag6(
         return None;
     };
     // A fragment stands for itself: clear GSO metadata before queuing.
-    skb.gso = crate::net::gso::Gso::default();
+    skb.gso = crate::net::core::gso::Gso::default();
     match net.frags6.add(net, skb, cur.off, cur.nexthdr_off, fh) {
         Reasm6::Pending | Reasm6::Invalid => None,
         Reasm6::ParamProblem { skb: bad, ptr } => {
@@ -1023,14 +1023,18 @@ pub fn ip6_output(
             hop_limit,
             tclass,
         });
-        if crate::net::gso::validate_network_len(&mut skb, 0, mtu) {
+        if crate::net::core::gso::validate_network_len(&mut skb, 0, mtu) {
             return ip6_finish_output2(net, rt, skb, hop_limit, mc_loop);
         }
         // Segments exceed current MTU: cut up in software and output each
         // segment (fragmenting if needed, Linux ip6_finish_output_gso).
         let f = rt.dev.features() & !crate::net::core::features::GSO_SOFTWARE;
-        let mut q =
-            crate::net::gso::segment(&mut skb, 0, f, crate::mm::alloc::page_alloc::Gfp::ATOMIC)?;
+        let mut q = crate::net::core::gso::segment(
+            &mut skb,
+            0,
+            f,
+            crate::mm::alloc::page_alloc::Gfp::ATOMIC,
+        )?;
         let mut r = Ok(());
         while let Some(mut s) = q.pop_front() {
             if s.pull(IPV6_HLEN).is_none() {
@@ -1173,7 +1177,7 @@ mod tests {
             Some((12, NEXTHDR_TCP))
         );
     }
-    use crate::net::csum;
+    use crate::net::core::csum;
     use alloc::format;
 
     #[test]

@@ -12,6 +12,10 @@ use crate::io::poll::{
 };
 use crate::net::IpAddr;
 use crate::net::core::dev;
+use crate::net::core::sock::{
+    RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, SO_ERROR, SO_KEEPALIVE, SO_RCVLOWAT, SOL_SOCKET,
+    Sock,
+};
 use crate::net::core::sock_reuseport;
 use crate::net::inet::af_inet;
 use crate::net::inet::ipv4::Ipv4Addr;
@@ -20,10 +24,6 @@ use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
     RecvMsg, SendMsg,
-};
-use crate::net::sock::{
-    RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, SO_ERROR, SO_KEEPALIVE, SO_RCVLOWAT, SOL_SOCKET,
-    Sock,
 };
 use crate::net::socket::{
     AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, shut_bits,
@@ -279,7 +279,7 @@ pub(super) fn wait_memory(
     g: &mut Guard<'_>,
     timeo: &mut u64,
 ) -> Result<(), KernelError> {
-    use crate::net::sock::TIMEO_FOREVER;
+    use crate::net::core::sock::TIMEO_FOREVER;
     s.sk.send_nospace(*timeo);
     // SOCK_NOSPACE, whether it waits or not
     s.live.nospace.store(true, Ordering::Release);
@@ -456,7 +456,7 @@ pub(super) fn sendmsg_locked(
     }
 }
 
-impl crate::net::wmem::SkbSock for TcpSock {
+impl crate::net::core::wmem::SkbSock for TcpSock {
     fn sk(&self) -> &Sock {
         &self.sk
     }

@@ -109,6 +109,9 @@ use self::table::Ent;
 use self::timewait::{TimeWait, TwCb, TwInit};
 use crate::io::fasync::{POLL_HUP, POLL_IN, POLL_OUT};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::skb_data::View;
+use crate::net::core::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::core::sock_reuseport::ReuseCb;
 use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
@@ -118,9 +121,6 @@ use crate::net::inet6::af_inet6::{self, Inet6, ip6f};
 use crate::net::inet6::icmpv6::{self, Icmp6Err};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::skb::data::View;
-use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, WakeHow, sf};
 use crate::net::socket::{AF_INET, AF_INET6, ProtoOps, SOCK_STREAM};
 use crate::net::uapi::{Family, SOL_TCP as PROTO_TCP};
 use crate::net::{IpAddr, KernelError, NetNamespace};
@@ -1481,7 +1481,7 @@ pub fn tcp6_rcv(skb: Box<SkBuff>) {
     }
     let csum = |seg: View<'_>| {
         let init = pseudo_header_checksum(saddr, daddr, NEXTHDR_TCP, seg.len() as u32);
-        crate::net::csum::finish(init, crate::net::csum::csum_view(seg))
+        crate::net::core::csum::finish(init, crate::net::core::csum::csum_view(seg))
     };
     let tuple = |s: &Seg| Tuple::v6(daddr, s.dport, saddr, s.sport);
     rcv(&net, skb, csum, tuple, &IPV6_SPECIFIC);

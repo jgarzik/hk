@@ -13,8 +13,9 @@ use alloc::boxed::Box;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::gso;
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::PktType;
-use crate::net::gso;
 use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::icmp::{self, Offender, code, icmp_type};
 use crate::net::inet::ipv4::{self, Ipv4Addr, ip_checksum};
@@ -22,7 +23,6 @@ use crate::net::inet::options;
 use crate::net::inet::peer::RedirectLimit;
 use crate::net::inet::route::{self, Rtable};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;
 

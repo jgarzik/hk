@@ -8,16 +8,16 @@ use core::ffi::c_void;
 use crate::export_symbol;
 use crate::hw::dma::{self, DmaDirection};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::csum::Summed;
 use crate::net::core::dev::{
     self as netdev_core, Napi, NapiPoll, napi_complete_done, napi_disable, napi_enable,
     napi_schedule, netif_napi_add, netif_napi_del,
 };
-use crate::net::csum::Summed;
+use crate::net::core::gso::GsoType;
+use crate::net::core::skb::SkBuff;
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DriverName, EthtoolChannels, EthtoolInfo, EthtoolRing};
-use crate::net::gso::GsoType;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 

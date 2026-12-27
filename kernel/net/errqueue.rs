@@ -12,12 +12,12 @@ use alloc::vec::Vec;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::IpAddr;
-use crate::net::dgram::RxInfo;
+use crate::net::core::dgram::RxInfo;
+use crate::net::core::skb::{SkBuff, SkbCb};
+use crate::net::core::sock::Sock;
 use crate::net::inet::af_inet::{self, IP_RECVERR, SOL_IP};
 use crate::net::inet6::af_inet6::{self, IPV6_RECVERR, SOL_IPV6};
 use crate::net::msg::{Cmsg, MSG_ERRQUEUE, MSG_TRUNC, RecvMsg};
-use crate::net::skb::{SkBuff, SkbCb};
-use crate::net::sock::Sock;
 use crate::net::socket::AF_INET6;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box_gfp;

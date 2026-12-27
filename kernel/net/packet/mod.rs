@@ -59,13 +59,13 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::PAGE_SIZE;
+use crate::net::core::skb::{NET_SKB_PAD, SkBuff};
+use crate::net::core::skb_data::MAX_SKB_FRAGS;
+use crate::net::core::sock::{SOL_SOCKET, Sock};
 use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
-use crate::net::skb::data::MAX_SKB_FRAGS;
-use crate::net::skb::{NET_SKB_PAD, SkBuff};
-use crate::net::sock::{SOL_SOCKET, Sock};
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_PACKET, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
@@ -600,7 +600,7 @@ fn extra_vlan_allowed(dev: &NetDevice, frame: &[u8]) -> bool {
     dev.link().dev_type == ARPHRD_ETHER && frame.get(12..14) == Some(&ETH_P_8021Q.to_be_bytes()[..])
 }
 
-impl crate::net::wmem::SkbSock for PacketSock {
+impl crate::net::core::wmem::SkbSock for PacketSock {
     fn sk(&self) -> &Sock {
         &self.sk
     }

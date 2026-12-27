@@ -26,8 +26,8 @@ use super::ofo::Ins;
 use super::output::HLEN;
 use super::recovery::{CaState, Rexmit, flag, tag};
 use super::sack::SackState;
+use crate::net::core::skb::SkBuff;
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 use alloc::boxed::Box;
 

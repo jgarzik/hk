@@ -74,14 +74,14 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsiz
 
 use self::attr::NlBuf;
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::net::core::skb::{SkBuff, SkbCb, SkbQueue};
 use crate::sync::Spinlock;
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{LockedBy, UniqueOwner};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
-use crate::net::sock::{Sock, wait_on};
+use crate::net::core::sock::{Sock, wait_on};
 use crate::net::socket::{ProtoOps, SOCK_DGRAM, SOCK_RAW};
 use crate::net::unix::scm::Creds;
 use crate::net::{NetNamespace, NetRef};
@@ -844,7 +844,7 @@ impl NlSock {
     ) -> Result<AttachedCookie, KernelError> {
         let skb = try_arc_gfp(kernel_skb(cookie, 0), Gfp::KERNEL)?;
         let ts = skb.truesize();
-        let mut timeo = crate::net::sock::TIMEO_FOREVER;
+        let mut timeo = crate::net::core::sock::TIMEO_FOREVER;
         loop {
             if self.dead.load(Ordering::Acquire) {
                 return Err(KernelError::ConnectionRefused);

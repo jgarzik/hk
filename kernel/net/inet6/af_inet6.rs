@@ -5,14 +5,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
-use crate::net::dgram::RxInfo;
+use crate::net::core::dgram::RxInfo;
+use crate::net::core::sock::Sock;
 use crate::net::errqueue::{EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr, err_skb};
 use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
-use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
@@ -441,7 +441,7 @@ impl Inet6 {
 
     /// Emit requested IPv6 receive cmsgs (`IPV6_PKTINFO`, `IPV6_HOPLIMIT`,
     /// `IPV6_TCLASS`, `IPV6_ORIGDSTADDR`) from family-neutral [`RxInfo`].
-    pub fn recv_cmsgs(&self, cmsg_out: &mut Cmsg, info: &crate::net::dgram::RxInfo) {
+    pub fn recv_cmsgs(&self, cmsg_out: &mut Cmsg, info: &crate::net::core::dgram::RxInfo) {
         let daddr = info.daddr_v6();
         if self.flag(ip6f::RECVPKTINFO) {
             let mut data = [0u8; 20];

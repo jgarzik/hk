@@ -7,9 +7,9 @@ use core::any::Any;
 
 use super::*;
 use crate::io::poll::{POLLERR, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM};
+use crate::net::core::sock::SOL_SOCKET;
+use crate::net::core::sock::sf;
 use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
-use crate::net::sock::SOL_SOCKET;
-use crate::net::sock::sf;
 use crate::net::socket::{AF_UNSPEC, OptIn, OptOut};
 use crate::net::unix::scm::{self, Creds, Scm};
 

@@ -12,12 +12,12 @@ use alloc::vec::Vec;
 use crate::fs::file::File;
 use crate::fs::io::fget;
 use crate::fs::syscall::UIO_MAXIOV;
+use crate::net::core::sock::{
+    SO_GET_FILTER, SOL_SOCKET, sock_get_filter, sock_getsockopt, sock_setsockopt,
+};
 use crate::net::msg::{
     self, Dst, Iov, MMsgHdr, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB,
     MSG_WAITFORONE, MsgHdr, RecvMsg, SendMsg, Src, UserMsgHdr, addr_in, addr_out,
-};
-use crate::net::sock::{
-    SO_GET_FILTER, SOL_SOCKET, sock_get_filter, sock_getsockopt, sock_setsockopt,
 };
 use crate::net::socket::{
     NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, file_nb, put_opt,
@@ -569,7 +569,7 @@ fn do_recvmmsg(
 
 /// An error after a message came: the next call or SO_ERROR reports it
 /// (Linux do_recvmmsg), but for a signal's, which is delivered now
-fn mmsg_err(sk: &crate::net::sock::Sock, e: KernelError) {
+fn mmsg_err(sk: &crate::net::core::sock::Sock, e: KernelError) {
     if !matches!(
         e,
         KernelError::WouldBlock | KernelError::RestartSys | KernelError::Interrupted

@@ -319,7 +319,7 @@ fn sndbuf_moderate() {
     assert_eq!(p.a.sndbuf as usize, q / 2);
     let mut p = snd_pair(0);
     p.a.moderate_sndbuf();
-    assert_eq!(p.a.sndbuf, crate::net::sock::MIN_SNDBUF);
+    assert_eq!(p.a.sndbuf, crate::net::core::sock::MIN_SNDBUF);
     let mut p = snd_pair(crate::net::tcp::buf::SNDBUF_LOCK);
     p.a.moderate_sndbuf();
     assert_eq!(p.a.sndbuf, 16_384);

@@ -19,7 +19,7 @@
 //! `Weak` to its socket; it is stopped (sync) after a ring is swapped
 //! out, and finding no V3 ring it does not re-arm.
 
-use crate::net::skb::data::View;
+use crate::net::core::skb_data::View;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{Ordering, fence};
 
@@ -133,7 +133,7 @@ fn blk_status(b: &SharedRegion) -> u32 {
 }
 
 fn now_ts() -> (u32, u32) {
-    let ns = crate::net::dgram::now();
+    let ns = crate::net::core::dgram::now();
     (
         ns.div_euclid(1_000_000_000) as u32,
         ns.rem_euclid(1_000_000_000) as u32,

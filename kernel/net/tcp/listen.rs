@@ -6,9 +6,9 @@ use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use crate::net::IpAddr;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::sock::Sock;
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::sock::Sock;
 use crate::net::tcp::af_ops::TcpAfOps;
 use crate::net::tcp::cb::{Open, SegIn, TcpCb, flags};
 use crate::net::tcp::output::Tuple;

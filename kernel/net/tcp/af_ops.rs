@@ -22,6 +22,7 @@ use super::output::{self, Tuple};
 use super::syncookies;
 use super::timewait::TimeWait;
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::skb::SkBuff;
 use crate::net::inet::af_inet::{self, SOL_IP};
 use crate::net::inet::ipv4::{self, IPPROTO_TCP, IpParams, Ipv4Addr, TxOpt, pmtu};
 use crate::net::inet::options::IpOptions;
@@ -31,7 +32,6 @@ use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_TCP};
 use crate::net::inet6::route::{Flowi6, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
 use crate::net::msg::RecvMsg;
-use crate::net::skb::SkBuff;
 use crate::net::socket::{OptIn, OptOut};
 use crate::net::uapi::{Family, RouteType};
 use crate::net::{IpAddr, NetNamespace};
@@ -1096,13 +1096,13 @@ mod tests {
     use crate::net::EtherType;
     use crate::net::core::dev;
     use crate::net::core::filter::{Filter, Insn};
+    use crate::net::core::sock::Sock;
     use crate::net::device::flags as dev_flags;
     use crate::net::inet6::af_inet6::{
         IPV6_V6ONLY, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6,
     };
     use crate::net::inet6::devconf::ci as ci6;
     use crate::net::rtnl;
-    use crate::net::sock::Sock;
     use crate::net::socket::{AF_INET, AF_INET6, AF_UNSPEC, OptOut, ProtoOps, SOCK_STREAM};
     use crate::net::tcp::table::Ent;
     use crate::net::tcp::{TCP_CONGESTION, TCP_NODELAY};

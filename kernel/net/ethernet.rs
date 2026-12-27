@@ -1,7 +1,7 @@
 //! Ethernet frame parsing, building, and EtherType demultiplexing.
 
+use crate::net::core::skb::SkBuff;
 use crate::net::device::NetDevice;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 
 pub const ETH_ALEN: usize = 6;

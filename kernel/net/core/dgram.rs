@@ -17,11 +17,11 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
+use crate::net::core::skb::{InetCb, NetMeta, SkBuff, SkbCb, SkbQueue};
+use crate::net::core::sock::{RCV_SHUTDOWN, SHUTDOWN_MASK, SO_RXQ_OVFL, SOL_SOCKET, Sock, sf};
 use crate::net::inet::af_inet::{self, Inet};
 use crate::net::inet6::af_inet6::{self, Inet6};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
-use crate::net::skb::{InetCb, NetMeta, SkBuff, SkbCb, SkbQueue};
-use crate::net::sock::{RCV_SHUTDOWN, SHUTDOWN_MASK, SO_RXQ_OVFL, SOL_SOCKET, Sock, sf};
 use crate::net::{EtherType, IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::util::error::KernelError;
 

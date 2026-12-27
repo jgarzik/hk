@@ -31,8 +31,10 @@ use core::any::Any;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::csum::{csum, finish};
-use crate::net::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::csum::{csum, finish};
+use crate::net::core::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::skb::SkBuff;
+use crate::net::core::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP};
 use crate::net::inet::icmp::{IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
@@ -45,8 +47,6 @@ use crate::net::inet6::icmpv6::{ICMPV6_HLEN, Icmp6Err, ty as icmp6_ty};
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
 use crate::net::inet6::route::ip6_route_output;
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_OOB, MSG_PROBE, MSG_TRUNC, RecvMsg, SendMsg};
-use crate::net::skb::SkBuff;
-use crate::net::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, shut_bits,
 };
@@ -1142,7 +1142,7 @@ mod tests {
     use crate::bpf::classic::*;
     use crate::net::EtherType;
     use crate::net::core::filter::{Filter, Insn};
-    use crate::net::skb::{Ip4Meta, Ip6Meta};
+    use crate::net::core::skb::{Ip4Meta, Ip6Meta};
     use crate::net::socket::ProtoOps;
 
     fn stmt(code: u16, k: u32) -> Insn {
@@ -1253,7 +1253,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(s.rxq.rmem(), 0);
-        if let crate::net::skb::SkbCb::Inet(cb) = got.cb {
+        if let crate::net::core::skb::SkbCb::Inet(cb) = got.cb {
             assert_eq!(cb.info.saddr, IpAddr::V6(src));
             assert_eq!(cb.info.daddr, IpAddr::V6(dst));
             assert_eq!(cb.info.ttl, 42);

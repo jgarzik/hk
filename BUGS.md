@@ -1557,12 +1557,6 @@ layout (file splits and moves), C6 redesign.
   `netif_receive_skb` carry IPv4 code, against the no-single-family
   rule. Move the IPv4 handlers under `net/inet/` (Linux devinet.c);
   register per-family handlers and notifier subscribers.
-- **net: misplaced types, drivers and near-empty directories** (C5).
-  `net/skb.rs` defines the TCP-only `TcpSkbCb`, `SentLink` and `Sacks`;
-  `net/ethtool/netlink/` and `net/skb/` hold one file each;
-  `net/netns.rs` hosts the loopback driver; `net/vdev.rs` hosts
-  `dev_valid_name` and the `eth_*` helpers. Move the cb types to
-  `net/tcp/`, flatten both, loopback beside veth, the helpers into core.
 - **fs: `fs/chardev.rs` mixes registry, mem devices and misc class**
   (C5). It holds the registry (Linux fs/char_dev.c), the mem devices
   (drivers/char/mem.c), the misc class and majors; `get_chardev`

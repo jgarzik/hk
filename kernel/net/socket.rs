@@ -28,8 +28,8 @@ use crate::fs::inode::{
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::PollTable;
+use crate::net::core::sock::Sock;
 use crate::net::msg::{Dst, MSG_DONTWAIT, MSG_NOSIGNAL, RecvMsg, SendMsg, Src};
-use crate::net::sock::Sock;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user};
 use crate::util::error::KernelError;
 
@@ -534,7 +534,7 @@ pub fn put_opt(
 
 /// Read a shutdown(2) `how` into shutdown bits (EINVAL otherwise)
 pub fn shut_bits(how: i32) -> Result<u8, KernelError> {
-    use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN};
+    use crate::net::core::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN};
     match how {
         SHUT_RD => Ok(RCV_SHUTDOWN),
         SHUT_WR => Ok(SEND_SHUTDOWN),

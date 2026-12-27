@@ -89,12 +89,12 @@ use crate::fs::path_ref::Path;
 use crate::fs::seq_file::SeqBuf;
 use crate::io::fasync::{POLL_HUP, POLL_IN};
 use crate::io::poll::{POLLOUT, POLLWRBAND, POLLWRNORM};
-use crate::net::msg::{RecvMsg, SendMsg};
-use crate::net::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
-use crate::net::sock::{
+use crate::net::core::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
+use crate::net::core::sock::{
     RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, SO_INQ, SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD,
     SO_RIGHTS_NOTRUNC, SOL_SOCKET, Sock, WakeHow, peercred_bytes, sf,
 };
+use crate::net::msg::{RecvMsg, SendMsg};
 use crate::net::socket::{
     AF_UNIX, OptIn, OptOut, ProtoOps, SIOCATMARK, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, SOCK_RAW,
     SOCK_SEQPACKET, SOCK_STREAM,
@@ -1244,7 +1244,7 @@ impl ProtoOps for UnixSock {
     }
 }
 
-impl crate::net::wmem::SkbSock for UnixSock {
+impl crate::net::core::wmem::SkbSock for UnixSock {
     fn sk(&self) -> &Sock {
         &self.sk
     }

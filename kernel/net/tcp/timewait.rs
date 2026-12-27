@@ -36,13 +36,13 @@ use super::af_ops::TcpAfOps;
 use super::cb::{OOW_RATELIMIT, PAWS_WRAP, Seg, SegIn, Seq, TIMEWAIT_LEN, TcpCb, TcpState, flags};
 use super::output::Tuple;
 use crate::net::NetNamespace;
+use crate::net::core::skb::SkBuff;
 use crate::net::inet::ipv4::IpParams;
 use crate::net::inet::port::BindInfo;
 use crate::net::mib::{
     LINUX_MIB_PAWS_TW_REJECTED, LINUX_MIB_TCPACKSKIPPEDFINWAIT2, LINUX_MIB_TCPACKSKIPPEDTIMEWAIT,
     NetMib,
 };
-use crate::net::skb::SkBuff;
 use crate::net::uapi::Family;
 use crate::sync::rcu::RcuPuts;
 use crate::time::monotonic_ms;

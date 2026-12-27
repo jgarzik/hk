@@ -1301,7 +1301,7 @@ fn interp_map_helpers_and_atomics() {
         fn ctx(&self) -> &[u8] {
             &self.ctx
         }
-        fn skb_data(&self) -> Option<crate::net::skb::data::View<'_>> {
+        fn skb_data(&self) -> Option<crate::net::core::skb_data::View<'_>> {
             Some(self.pkt[..].into())
         }
         fn maps(&self) -> &[Arc<BpfMap>] {

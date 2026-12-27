@@ -23,7 +23,7 @@ use alloc::sync::Arc;
 
 use super::insn::*;
 use super::map::{BPF_MAX_KEY_SIZE, BpfMap, BpfMapOps, SlotAtomic};
-use crate::net::skb::data::View;
+use crate::net::core::skb_data::View;
 use crate::util::error::KernelError;
 
 /// Synthetic non-zero base offset for `CONST_PTR_TO_MAP` pointers.

@@ -48,8 +48,8 @@ use super::sack::{Dsack, NUM_SACKS, Sacks};
 pub use super::seq::Seq;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::mm::alloc::page_frag::PageFrag;
+use crate::net::core::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
 use crate::net::mib::*;
-use crate::net::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
 use crate::sync::{SoleCell, Word};
 use crate::util::error::KernelError;
 

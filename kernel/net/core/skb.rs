@@ -1,6 +1,6 @@
 //! Network Buffer (SkBuff)
 //!
-//! Linux's sk_buff: a packet's bytes ([`data::SkbData`]: a linear head
+//! Linux's sk_buff: a packet's bytes ([`super::skb_data::SkbData`]: a linear head
 //! and page fragments, both shared between clones) and what each layer
 //! knows about it, which every clone has its own copy of.
 //!
@@ -23,8 +23,6 @@
 //! skb->users). Queueing never allocates. An skb taken off under the
 //! lock is dropped after it (its device reference may be the last).
 
-pub mod data;
-
 use crate::util::kalloc::{try_arc_gfp_with, try_box_gfp};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -35,10 +33,10 @@ use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::list::{Link, ListPtr, OwnedList, Owner, PtrList};
 use crate::util::rbtree::{RbNode, RbRoot};
 
-use self::data::{MAX_SKB_FRAGS, SkbData, View};
+use super::skb_data::{MAX_SKB_FRAGS, SkbData, View};
 use crate::mm::alloc::page_frag::{Frag, PageFrag};
+use crate::net::core::dgram::RxInfo;
 use crate::net::device::NetDevice;
-use crate::net::dgram::RxInfo;
 use crate::net::ethernet::{EtherType, PktType};
 use crate::net::tcp::{SentLink, cb::TcpSkbCb};
 use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -129,9 +127,9 @@ pub struct SkBuff {
     pub owner: usize,
     /// What is known of the transport checksum (Linux ip_summed,
     /// csum_offset); set with `net/csum.rs`
-    pub ip_summed: crate::net::csum::Summed,
+    pub ip_summed: crate::net::core::csum::Summed,
     /// The packets it stands for, if more than one (`net/gso.rs`)
-    pub gso: crate::net::gso::Gso,
+    pub gso: crate::net::core::gso::Gso,
     /// The sender saw forward progress: the next hop's neighbour entry
     /// is confirmed as the packet goes out (Linux dst_pending_confirm,
     /// skb_set_dst_pending_confirm; sock_confirm_neigh)
@@ -142,7 +140,7 @@ pub struct SkBuff {
     pub destructor: Option<Box<dyn SkbDestructor>>,
     /// The socket that sent it and its charge, given back when the skb
     /// is freed or orphaned (Linux skb->sk with sock_wfree); not cloned
-    pub sk: Option<crate::net::wmem::Charge>,
+    pub sk: Option<crate::net::core::wmem::Charge>,
     /// Shared by an skb on a retransmit queue and its transmit copies,
     /// where it moves into their charge (`set_owner_w`): while a copy
     /// has an owner it waits on this host (Linux skb->fclone and
@@ -357,8 +355,8 @@ impl SkBuff {
         let d = self.d.segment(TX_HEADROOM, hdr, off, n, sg, gfp)?;
         let mut s = self.with_data(d);
         s.truesize = s.d.capacity() + s.d.data_len() + core::mem::size_of::<Self>();
-        s.gso = crate::net::gso::Gso::default();
-        s.ip_summed = crate::net::csum::Summed::None;
+        s.gso = crate::net::core::gso::Gso::default();
+        s.ip_summed = crate::net::core::csum::Summed::None;
         s.sk = self.sk.as_ref().map(|c| c.another(s.truesize));
         try_box_gfp(s, gfp).ok()
     }

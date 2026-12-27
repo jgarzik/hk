@@ -946,4 +946,5 @@ pub fn selftest() -> crate::selftest::TestResult {
 }
 
 #[cfg(test)]
+#[path = "skb_data_tests.rs"]
 mod tests;

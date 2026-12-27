@@ -49,7 +49,7 @@ const TESTS: &[fn() -> TestResult] = &[
     crate::mm::reclaim::lru::selftest,
     crate::hw::dma::selftest,
     // No skb head for a device lies in vmalloc memory
-    crate::net::skb::data::selftest,
+    crate::net::core::skb_data::selftest,
     // Fallible Arc: std's Arc takes the block kalloc reserved
     crate::util::kalloc::selftest,
     // ... in an interrupt handler too

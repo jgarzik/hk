@@ -43,13 +43,18 @@ pub fn init() {
 }
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::core::features;
-use crate::net::core::sock_reuseport::{self, ReuseCb};
 #[cfg(test)]
-use crate::net::csum::csum as raw_csum;
-use crate::net::csum::{csum_view, finish, pseudo};
-use crate::net::dgram;
-use crate::net::gso::{Gso, GsoType};
+use crate::net::core::csum::csum as raw_csum;
+use crate::net::core::csum::{csum_view, finish, pseudo};
+use crate::net::core::dgram;
+use crate::net::core::features;
+use crate::net::core::gso::{Gso, GsoType};
+#[cfg(test)]
+use crate::net::core::skb::Ip6Meta;
+use crate::net::core::skb::{SkBuff, SkbCb};
+use crate::net::core::skb_data::View;
+use crate::net::core::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
+use crate::net::core::sock_reuseport::{self, ReuseCb};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP};
 use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt, pmtu};
 use crate::net::inet::port::{BindInfo, Flow};
@@ -67,11 +72,6 @@ use crate::net::msg::{
     MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_PROBE, RecvMsg, SendMsg, cmsgs,
 };
 use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
-#[cfg(test)]
-use crate::net::skb::Ip6Meta;
-use crate::net::skb::data::View;
-use crate::net::skb::{SkBuff, SkbCb};
-use crate::net::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, shut_bits,
@@ -2388,8 +2388,8 @@ mod tests {
     use crate::fs::iov_iter::IovDest;
     use crate::net::core::dev;
     use crate::net::core::filter::{Filter, Insn};
+    use crate::net::core::skb::Ip4Meta;
     use crate::net::msg::{Cmsg, Dst};
-    use crate::net::skb::Ip4Meta;
 
     fn stmt(code: u16, k: u32) -> Insn {
         Insn {

@@ -801,8 +801,8 @@ pub fn dev_change_net_namespace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::core::skb::SkBuff;
     use crate::net::device::{LinkInfo, NetDeviceOps};
-    use crate::net::skb::SkBuff;
     use crate::util::kalloc::arc_nofail;
     use alloc::boxed::Box;
     use alloc::string::String;
@@ -923,7 +923,7 @@ mod tests {
     impl NetDeviceOps for PromiscOps {
         fn xmit(
             &self,
-            _skb: alloc::boxed::Box<crate::net::skb::SkBuff>,
+            _skb: alloc::boxed::Box<crate::net::core::skb::SkBuff>,
         ) -> Result<(), KernelError> {
             Ok(())
         }

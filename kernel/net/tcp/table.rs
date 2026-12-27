@@ -57,11 +57,11 @@ use super::output::Tuple;
 use super::reqsk::ReqSock;
 use super::timewait::{Reuse, TimeWait};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::sock::sf;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::ipv4::{IPPROTO_TCP, Ipv4Addr};
 use crate::net::inet::port::{self, BindInfo, Flow, Parity};
 use crate::net::inet6::ipv6::Ipv6Addr;
-use crate::net::sock::sf;
 use crate::net::uapi::{AF_INET, AF_INET6, Family};
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
@@ -1161,8 +1161,8 @@ impl TcpTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::core::sock::Sock;
     use crate::net::inet6::af_inet6::{Inet6, ip6f};
-    use crate::net::sock::Sock;
     use crate::net::socket::{AF_INET, AF_INET6, SOCK_STREAM};
     use crate::net::tcp::af_ops::IPV4_SPECIFIC;
     use crate::net::uapi::SOL_TCP as PROTO_TCP;

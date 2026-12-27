@@ -15,9 +15,9 @@ use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::ETH_HLEN;
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
-use crate::net::skb::SkBuff;
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{SOCK_DGRAM, SOCK_RAW};
 use crate::util::error::KernelError;
@@ -25,7 +25,7 @@ use crate::util::error::KernelError;
 use super::ring::{Frame, PgRing, TPACKET_V2, TPACKET_V3};
 use super::vnet::{VNET_HDR_LEN, VnetHdr};
 use super::{Dest, PacketSock, SLL_LEN, VLAN_HLEN, pf};
-use crate::net::wmem::Charge;
+use crate::net::core::wmem::Charge;
 
 /// Frame header status words (transmit)
 pub const TP_STATUS_AVAILABLE: u32 = 0;
@@ -186,7 +186,7 @@ pub fn tpacket_snd(s: &PacketSock, m: &SendMsg<'_>, flags: i32) -> Result<usize,
                 // po->skb_completion: wait until all in-flight frames
                 // finish (`TxDone::drop` wakes `tx_wq` when `tx_pending`
                 // reaches 0).
-                match crate::net::sock::wait_on(&s.tx_wq, timeo, || {
+                match crate::net::core::sock::wait_on(&s.tx_wq, timeo, || {
                     s.tx_pending.load(Ordering::Acquire) == 0
                 }) {
                     Ok(left) => timeo = left,
@@ -294,7 +294,7 @@ struct TxDone {
     frame: u32,
 }
 
-impl crate::net::skb::SkbDestructor for TxDone {}
+impl crate::net::core::skb::SkbDestructor for TxDone {}
 
 impl Drop for TxDone {
     fn drop(&mut self) {

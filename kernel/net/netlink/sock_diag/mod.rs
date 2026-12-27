@@ -16,7 +16,7 @@ use core::mem::size_of;
 
 use super::attr::{Attrs, Hdr, NLMSG_HDRLEN, NlBuf, nlmsg_new};
 use super::{Creds, DumpCb, NLM_F_DUMP, NLM_F_MULTI, NlSock, fit, kernel_skb, rcv_skb};
-use crate::net::sock::Sock;
+use crate::net::core::sock::Sock;
 use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;

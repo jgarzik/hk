@@ -33,12 +33,12 @@ use crate::net::core::frag::{
     FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
     reasm_ecn,
 };
+use crate::net::core::skb::SkBuff;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::PktType;
 use crate::net::inet6::icmpv6;
 use crate::net::inet6::ipv6::{IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_FRAGMENT};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 use crate::util::error::KernelError;
 
 /// Size of IPv6 Fragment Header (`struct frag_hdr`).
@@ -358,7 +358,7 @@ fn assemble_atomic(
     let ip6_plen = u16::try_from(ext_len.checked_add(payload_len)?).ok()?;
     let mac = skb.mac_header().unwrap_or_default();
     let total = mac.len() + unfrag_len + payload_len;
-    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
+    let mut s = SkBuff::alloc(crate::net::core::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
     s.mark_mac_header();
     s.put_slice(mac)?;
     s.pull(mac.len())?;
@@ -407,7 +407,7 @@ fn assemble6(dead: &FragState<Ip6QueueMeta>, last: &PktMeta) -> Option<Reasm6> {
 
     let mac = first.mac_header().unwrap_or_default();
     let total = mac.len() + unfrag_len + dead.len;
-    let mut s = SkBuff::alloc(crate::net::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
+    let mut s = SkBuff::alloc(crate::net::core::skb::NET_SKB_PAD, total, Gfp::ATOMIC)?;
     s.mark_mac_header();
     s.put_slice(mac)?;
     s.pull(mac.len())?;

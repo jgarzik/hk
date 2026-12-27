@@ -48,7 +48,7 @@ pub(super) struct SegLen {
 
 impl SegLen {
     /// `skb`'s, its header pulled
-    pub fn of(skb: &crate::net::skb::SkBuff) -> Self {
+    pub fn of(skb: &crate::net::core::skb::SkBuff) -> Self {
         let len = skb.len() as u32;
         Self {
             len,

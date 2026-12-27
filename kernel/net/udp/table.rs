@@ -34,13 +34,13 @@ use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::UdpSock;
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::sock::sf;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::port::{self, BindInfo, Flow, Parity};
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::sock::sf;
 use crate::net::uapi::Family;
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuReadGuard;

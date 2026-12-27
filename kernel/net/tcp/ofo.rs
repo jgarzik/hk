@@ -5,7 +5,7 @@ use alloc::boxed::Box;
 
 use super::sack::Dsack;
 use super::seq::Seq;
-use crate::net::skb::{SkBuff, SkbHead, SkbTree};
+use crate::net::core::skb::{SkBuff, SkbHead, SkbTree};
 
 /// The out-of-order queue (Linux tp->out_of_order_queue): received
 /// skbs beyond RCV.NXT in an rbtree by sequence number, linked through

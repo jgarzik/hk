@@ -186,7 +186,7 @@ pub fn confirm_neigh(rt: &Rtable, daddr: Ipv4Addr) {
 pub const LOOPBACK_IFINDEX: u32 = 1;
 
 /// Family-neutral output lookup key re-exported for IPv4 routing callers.
-pub use crate::net::sock::OutKey;
+pub use crate::net::core::sock::OutKey;
 
 impl OutKey {
     /// The flow from `saddr` to `daddr` through `oif` a lookup of ours

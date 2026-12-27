@@ -30,13 +30,13 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::csum::Summed;
 use crate::net::core::dev::Tap;
 use crate::net::core::filter::{Ctx, Filter};
-use crate::net::csum::Summed;
+use crate::net::core::gso::Gso;
+use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::{ETH_HLEN, PktType};
-use crate::net::gso::Gso;
 use crate::net::inet::frag::{self, Defrag};
-use crate::net::skb::SkBuff;
 use crate::net::socket::{OptIn, OptOut};
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
@@ -219,7 +219,7 @@ fn pick(f: &Fanout, t: &Tap<'_>, proto: u16) -> Option<Arc<PacketSock>> {
     if num == 0 {
         return None;
     }
-    let truesize = t.frame.len() + crate::net::skb::NET_SKB_PAD;
+    let truesize = t.frame.len() + crate::net::core::skb::NET_SKB_PAD;
     let hash = super::rcv::flow_hash(t.frame, false);
     let mut idx = match f.ty {
         PACKET_FANOUT_LB => {

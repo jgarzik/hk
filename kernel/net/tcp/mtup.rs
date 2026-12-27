@@ -15,8 +15,8 @@ use super::cb::{Out, Seq, TcpCb};
 use super::output::{HEAD_TRUESIZE, stream_alloc};
 use super::recovery::CaState;
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::skb::SkBuff;
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 
 /// The search (Linux icsk_mtup); MTUs count the IP header
 #[derive(Clone, Copy, Debug, Default)]

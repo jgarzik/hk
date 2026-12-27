@@ -6,8 +6,8 @@ use core::sync::atomic::Ordering;
 
 use super::rcv::{PACKET_AUXDATA, SOL_PACKET};
 use super::{PacketSock, pf, ring};
+use crate::net::core::sock::SOL_SOCKET;
 use crate::net::rtnl;
-use crate::net::sock::SOL_SOCKET;
 use crate::net::socket::{OptIn, OptOut};
 use crate::util::error::KernelError;
 

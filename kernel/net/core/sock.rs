@@ -29,7 +29,7 @@ use crate::io::poll::{
     POLLERR, POLLIN, POLLOUT, POLLPRI, POLLRDBAND, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
 use crate::net::NetRef;
-use crate::net::skb::{SkBuff, SkbHead};
+use crate::net::core::skb::{SkBuff, SkbHead};
 use crate::net::socket::{AF_INET, AF_INET6, AF_UNIX, OptIn, OptOut, ProtoOps, SOCK_STREAM};
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Cred;
@@ -323,7 +323,7 @@ impl Sock {
             incoming_cpu: AtomicI32::new(-1),
             drops: AtomicU32::new(0),
             ino: AtomicU64::new(0),
-            mode: AtomicU16::new(super::socket::SOCK_MODE),
+            mode: AtomicU16::new(crate::net::socket::SOCK_MODE),
             errq: crate::sync::Spinlock::new(ErrQueue::new()),
             fasync: FasyncList::new(),
             fown: spin::Once::new(),
@@ -444,7 +444,7 @@ impl Sock {
     /// when smaller than `skb.len()`.
     pub fn filter_trim_cap(
         &self,
-        skb: &mut crate::net::skb::SkBuff,
+        skb: &mut crate::net::core::skb::SkBuff,
         cap: usize,
         protocol: u16,
     ) -> bool {

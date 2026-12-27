@@ -28,12 +28,12 @@
 
 use alloc::boxed::Box;
 
-use super::core::features;
 use super::csum::{Summed, pseudo};
-use super::inet::ipv4::{IP_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr, ip_checksum};
-use super::inet6::ipv6::{IPV6_HLEN, Ipv6Addr, NEXTHDR_UDP};
+use super::features;
 use super::skb::{SkBuff, SkbHead};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::inet::ipv4::{IP_HLEN_MIN, IPPROTO_TCP, IPPROTO_UDP, Ipv4Addr, ip_checksum};
+use crate::net::inet6::ipv6::{IPV6_HLEN, Ipv6Addr, NEXTHDR_UDP};
 use crate::util::error::KernelError;
 
 /// Smallest payload of a TCP segment (Linux TCP_MIN_GSO_SIZE): with it
@@ -330,12 +330,12 @@ impl Cut {
                     t[4..6].copy_from_slice(&len.to_be_bytes());
                     IPPROTO_UDP
                 };
-                super::inet::ipv4::pseudo_header_checksum(saddr, daddr, proto, len)
+                crate::net::inet::ipv4::pseudo_header_checksum(saddr, daddr, proto, len)
             }
             CutNet::V6 { saddr, daddr } => {
                 ip[4..6].copy_from_slice(&len.to_be_bytes());
                 t[4..6].copy_from_slice(&len.to_be_bytes());
-                super::inet6::ipv6::pseudo_header_checksum(
+                crate::net::inet6::ipv6::pseudo_header_checksum(
                     saddr,
                     daddr,
                     NEXTHDR_UDP,
@@ -388,7 +388,7 @@ impl SkBuff {
 mod tests {
     use super::*;
     use crate::mm::alloc::page_frag::PageFrag;
-    use crate::net::csum::{csum_view, finish};
+    use crate::net::core::csum::{csum_view, finish};
     use crate::net::inet::ipv4::pseudo_header_checksum;
     use alloc::vec::Vec;
 

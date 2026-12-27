@@ -28,8 +28,8 @@ use crate::mm::PAGE_SIZE;
 use crate::mm::vma::shared::{PgVec, SharedRegion};
 use crate::mm::vma::{VmHold, VmOps};
 use crate::net::core::dev::Tap;
+use crate::net::core::skb_data::View;
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
-use crate::net::skb::data::View;
 use crate::net::socket::{AF_PACKET, SOCK_DGRAM};
 use crate::util::bitmap;
 use crate::util::error::KernelError;
@@ -458,7 +458,7 @@ impl PacketSock {
                 at += d.len();
             }
         }
-        let ns = crate::net::dgram::now();
+        let ns = crate::net::core::dgram::now();
         let (sec, nsec) = (ns.div_euclid(1_000_000_000), ns.rem_euclid(1_000_000_000));
         let len = data.len() as u32;
         if version == TPACKET_V1 {

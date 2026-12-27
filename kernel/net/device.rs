@@ -9,9 +9,9 @@ use crate::sync::SpinRwLock;
 
 use crate::net::KernelError;
 use crate::net::core::dev_addr::{HwAddr, HwAddrs, RxMode};
+use crate::net::core::skb::SkBuff;
 use crate::net::inet::ifaddr::InDevice;
 use crate::net::inet6::ifaddr::Inet6Dev;
-use crate::net::skb::SkBuff;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::util::kalloc::try_arc;
 

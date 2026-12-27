@@ -54,7 +54,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
+use crate::net::core::skb::{SkBuff, SkbCb, SkbHead, SkbTree};
 use crate::sync::rcu::{HasRcuPuts, RcuPuts};
 use crate::sync::{Spinlock, SpinlockGuard};
 use crate::time::timer::ArcTimer;

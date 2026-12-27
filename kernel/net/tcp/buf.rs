@@ -33,7 +33,7 @@ const SKB_TRUESIZE_4K: u32 = 4096 + 256 + 320;
 /// SKB_TRUESIZE(4096) until segments are measured
 pub const DEFAULT_SCALING_RATIO: u8 = ((1200 << RMEM_TO_WIN_SCALE) / SKB_TRUESIZE_4K) as u8;
 /// Linux SOCK_MIN_RCVBUF / 2: the least TCP_WINDOW_CLAMP
-const MIN_WINDOW_CLAMP: u32 = crate::net::sock::MIN_RCVBUF / 2;
+const MIN_WINDOW_CLAMP: u32 = crate::net::core::sock::MIN_RCVBUF / 2;
 /// Linux tcp_grow_window's segments: shorter ones do not grow it
 const GROW_MIN_LEN: u32 = 128;
 /// Linux TCP_INIT_CWND
@@ -98,7 +98,7 @@ pub(super) fn initial_window(
     if wscale_ok {
         let s = space
             .max(rmem_max)
-            .max(crate::net::sock::BUF_MAX)
+            .max(crate::net::core::sock::BUF_MAX)
             .min(clamp)
             .max(1);
         let log = 31 - s.leading_zeros();
@@ -526,7 +526,7 @@ impl TcpCb {
         }
         let queued = self.wmem_queued.min(u32::MAX as usize) as u32;
         let val = self.sndbuf.min(queued >> 1);
-        self.sndbuf = val.max(crate::net::sock::MIN_SNDBUF);
+        self.sndbuf = val.max(crate::net::core::sock::MIN_SNDBUF);
     }
 
     /// SO_RCVLOWAT's value for TCP (Linux tcp_set_rcvlowat): at most

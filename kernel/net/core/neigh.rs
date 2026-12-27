@@ -78,8 +78,8 @@ use crate::util::list::{Link, OwnedList, Owner};
 use crate::util::rcuhlist::{HNode, RcuHList};
 use crate::util::rculist::RcuRef;
 
+use crate::net::core::skb::{SkBuff, SkbHead};
 use crate::net::device::NetDevice;
-use crate::net::skb::{SkBuff, SkbHead};
 use crate::util::error::KernelError;
 
 /// NUD states (Linux include/uapi/linux/neighbour.h)
@@ -702,12 +702,12 @@ pub struct NeighCb {
 impl NeighCb {
     /// `skb` came back from a proxy queue
     pub fn locally_enqueued(skb: &SkBuff) -> bool {
-        matches!(skb.cb, crate::net::skb::SkbCb::Neigh(c) if c.locally_enqueued)
+        matches!(skb.cb, crate::net::core::skb::SkbCb::Neigh(c) if c.locally_enqueued)
     }
 
     fn sched_next(skb: &SkBuff) -> u64 {
         match skb.cb {
-            crate::net::skb::SkbCb::Neigh(c) => c.sched_next,
+            crate::net::core::skb::SkbCb::Neigh(c) => c.sched_next,
             _ => 0,
         }
     }
@@ -1706,7 +1706,7 @@ impl NeighTable {
         } else {
             now
         };
-        skb.cb = crate::net::skb::SkbCb::Neigh(NeighCb {
+        skb.cb = crate::net::core::skb::SkbCb::Neigh(NeighCb {
             sched_next,
             locally_enqueued: true,
         });

@@ -19,8 +19,8 @@
 use super::cb::{RTO_INIT, RTO_MIN, Seq, TcpCb, TcpState, Tmr, skb_mstamp_us};
 use super::cong::{CaEvent, INFINITE_SSTHRESH};
 use super::timer::usecs_to_jiffies;
+use crate::net::core::skb::SkBuff;
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
 
 /// Congestion states (Linux enum tcp_ca_state, its values)
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

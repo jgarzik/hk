@@ -21,8 +21,8 @@
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
-use crate::net::skb::SkBuff;
-use crate::net::sock::Sock;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::sock::Sock;
 use crate::util::error::KernelError;
 
 /// A protocol socket that owns skbs
@@ -127,7 +127,7 @@ impl Sock {
     /// leaves without room has armed the write-space SIGIO
     /// (`wait_room`)
     pub fn wmem_wait(&self, nonblock: bool) -> Result<(), KernelError> {
-        use crate::net::sock::SEND_SHUTDOWN;
+        use crate::net::core::sock::SEND_SHUTDOWN;
         let mut timeo = self.snd_timeo(nonblock);
         let shut = || self.shutdown() & SEND_SHUTDOWN != 0;
         loop {

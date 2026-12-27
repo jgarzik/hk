@@ -55,13 +55,13 @@ use crate::util::list::{ArcList, Link};
 use crate::util::rculist::RcuList;
 use spin::Once;
 
+use crate::net::core::csum::Summed;
 use crate::net::core::features;
-use crate::net::csum::Summed;
+use crate::net::core::gso::{self, Gso};
+use crate::net::core::skb::{SkBuff, SkbHead, SkbQueue};
+use crate::net::core::skb_data::View;
 use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
-use crate::net::gso::{self, Gso};
-use crate::net::skb::data::View;
-use crate::net::skb::{SkBuff, SkbHead, SkbQueue};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;

@@ -7,10 +7,10 @@ use core::sync::atomic::Ordering;
 
 use super::{AF_INET, AF_INET6, Attrs, NlBuf, Pos, Reply, SkMemInfo, bc, cookie, cookie_ok};
 use crate::net::NetNamespace;
+use crate::net::core::sock::Sock;
 use crate::net::inet::af_inet::{Inet, ipf};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::ipv6::Ipv6Addr;
-use crate::net::sock::Sock;
 use crate::net::uapi::{IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP, IpAddr};
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};

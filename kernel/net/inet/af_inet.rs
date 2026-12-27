@@ -18,11 +18,11 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, AtomicU32, Ordering};
 use crate::sync::Spinlock;
 
 use crate::net::IpAddr;
+use crate::net::core::sock::{SOL_SOCKET, Sock};
 use crate::net::inet::icmp::IcmpErr;
 use crate::net::inet::ipv4::{self, IP_DEFAULT_TTL, IpParams, Ipv4Addr, pmtu};
 use crate::net::inet::route;
 use crate::net::msg::{Cmsg, cmsgs};
-use crate::net::sock::{SOL_SOCKET, Sock};
 use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
@@ -32,7 +32,7 @@ use crate::net::uapi::{
 };
 use crate::util::error::KernelError;
 
-pub use crate::net::dgram::RxInfo;
+pub use crate::net::core::dgram::RxInfo;
 
 pub const SOL_IP: i32 = 0;
 
@@ -418,7 +418,7 @@ impl Inet {
         net: &crate::net::NetNamespace,
         c: &mut Cmsg,
         info: &RxInfo,
-        skb: Option<&crate::net::skb::SkBuff>,
+        skb: Option<&crate::net::core::skb::SkBuff>,
     ) {
         if self.flag(ipf::PKTINFO) {
             let mut b = [0u8; 12];

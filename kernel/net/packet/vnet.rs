@@ -8,12 +8,12 @@
 //! segment is a GSO skb, `dodgy` until `net/gso.rs` checked its headers
 //! (`dev::dev_queue_xmit`), as the sender may have written anything.
 
+use crate::net::core::csum::Summed;
 use crate::net::core::dev::Tap;
-use crate::net::csum::Summed;
+use crate::net::core::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
+use crate::net::core::skb::SkBuff;
+use crate::net::core::skb_data::View;
 use crate::net::ethernet::ETH_HLEN;
-use crate::net::gso::{Gso, GsoType, TCP_MIN_GSO_SIZE};
-use crate::net::skb::SkBuff;
-use crate::net::skb::data::View;
 use crate::util::error::KernelError;
 
 /// sizeof(struct virtio_net_hdr), sizeof(struct

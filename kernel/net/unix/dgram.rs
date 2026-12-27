@@ -21,8 +21,8 @@ use core::sync::atomic::Ordering;
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
+use crate::net::core::sock::SHUTDOWN_MASK;
 use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_TRUNC, RecvMsg, SendMsg};
-use crate::net::sock::SHUTDOWN_MASK;
 use crate::net::socket::{AF_UNSPEC, SOCK_SEQPACKET};
 use crate::sync::waitqueue::WaitEntry;
 use crate::task::sched::WakeMode;
@@ -33,7 +33,7 @@ use super::{
     CLOSE, ESTABLISHED, LISTEN, SUN_PATH, UnixSock, add_creds, family, find_other, peek_fds, queue,
     rcv_shut, ucb, ucb_mut, unix_len, unix_skb, validate,
 };
-use crate::net::skb::SkBuff;
+use crate::net::core::skb::SkBuff;
 
 /// Linux unix_may_send: `other` (whose peer is `other_peer`) takes
 /// messages from `s` unless connected to someone else
@@ -199,7 +199,7 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
                 }
             }
             Tx::Full if timeo > 0 => {
-                match crate::net::sock::wait_on(&other.peer_wait, timeo, || {
+                match crate::net::core::sock::wait_on(&other.peer_wait, timeo, || {
                     other.is_dead() || rcv_shut(&other) || !other.recvq_full()
                 }) {
                     Ok(t) => timeo = t,

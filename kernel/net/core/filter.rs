@@ -22,7 +22,7 @@ use crate::bpf::{
     BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID, BPF_FUNC_KTIME_GET_NS, BpfInsn,
     BpfMap, BpfProg, convert, interp,
 };
-use crate::net::skb::data::View;
+use crate::net::core::skb_data::View;
 use crate::util::error::KernelError;
 
 /// What a program may inspect besides the packet bytes

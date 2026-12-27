@@ -17,10 +17,11 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::csum::{csum, finish};
 use crate::net::core::neigh::{
     self, HASH_RND, Key, Lladdr, NeighOps, NeighTable, Neighbour, nud, upd,
 };
-use crate::net::csum::{csum, finish};
+use crate::net::core::skb::{Ip6Meta, SkBuff};
 use crate::net::device::{NetDevice, flags as dev_flags};
 use crate::net::ethernet::{ETH_ALEN, EtherType, eth_header};
 use crate::net::inet6::devconf::{self, ci};
@@ -34,7 +35,6 @@ use crate::net::inet6::ipv6::{
 };
 use crate::net::mib::*;
 use crate::net::rtnl::RtnlGuard;
-use crate::net::skb::{Ip6Meta, SkBuff};
 use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};

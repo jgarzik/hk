@@ -44,7 +44,7 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 
 use crate::fs::FileRef;
-use crate::net::skb::SkbOwned;
+use crate::net::core::skb::SkbOwned;
 use crate::sync::IrqSpinlock;
 use crate::sync::{LockedBy, SeqLock, UniqueOwner};
 use crate::sync::{Spinlock, SpinlockGuard};

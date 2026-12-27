@@ -30,7 +30,7 @@ use core::cell::UnsafeCell;
 use core::marker::PhantomData;
 use core::ops::{Deref, DerefMut};
 
-use crate::net::skb::{SkBuff, SkbHead};
+use crate::net::core::skb::{SkBuff, SkbHead};
 use crate::sync::lockdep::{self, Class};
 use crate::sync::waitqueue::{Relock, WaitQueue};
 use crate::sync::{Spinlock, SpinlockGuard};

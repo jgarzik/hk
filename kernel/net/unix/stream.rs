@@ -24,9 +24,9 @@ use core::sync::atomic::Ordering;
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLPRI, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
+use crate::net::core::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, sf};
+use crate::net::core::sock::{SO_INQ, SOL_SOCKET};
 use crate::net::msg::{MSG_DONTWAIT, MSG_OOB, MSG_PEEK, MSG_WAITALL, RecvMsg, SendMsg};
-use crate::net::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, sf};
-use crate::net::sock::{SO_INQ, SOL_SOCKET};
 use crate::net::socket::{SOCK_SEQPACKET, SOCK_STREAM};
 use crate::util::error::KernelError;
 
@@ -35,7 +35,7 @@ use super::{
     CLOSE, ESTABLISHED, LISTEN, PeerCred, UnixSock, add_creds, find_other, peek_fds, queue,
     queue_oob, ucb, ucb_mut, unix_len, unix_skb, validate,
 };
-use crate::net::skb::SkBuff;
+use crate::net::core::skb::SkBuff;
 
 /// Largest message one stream write queues (Linux: half of sndbuf less
 /// 64, at most SKB_MAX_HEAD(0) + 32 KiB of pages)
@@ -102,7 +102,7 @@ fn connect_to(
                     return Err(KernelError::WouldBlock);
                 }
                 // Linux unix_wait_for_peer
-                match crate::net::sock::wait_on(&other.peer_wait, *timeo, || {
+                match crate::net::core::sock::wait_on(&other.peer_wait, *timeo, || {
                     other.is_dead() || super::rcv_shut(&other) || !other.recvq_full()
                 }) {
                     Ok(t) => *timeo = t,

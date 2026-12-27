@@ -22,10 +22,10 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use super::mem;
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::dgram::{QueueErr, now};
+use crate::net::core::dgram::{QueueErr, now};
+use crate::net::core::skb::{SkBuff, SkbHead};
+use crate::net::core::sock::{RCV_SHUTDOWN, Sock, sf};
 use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK};
-use crate::net::skb::{SkBuff, SkbHead};
-use crate::net::sock::{RCV_SHUTDOWN, Sock, sf};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc_gfp;

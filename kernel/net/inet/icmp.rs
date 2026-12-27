@@ -30,7 +30,9 @@ use crate::mm::alloc::page_alloc::Gfp;
 use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use crate::net::NetNamespace;
-use crate::net::csum::csum_view;
+use crate::net::core::csum::csum_view;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::skb_data::View;
 use crate::net::ethernet::PktType;
 use crate::net::inet::af_inet::RxInfo;
 use crate::net::inet::ipv4::{
@@ -38,8 +40,6 @@ use crate::net::inet::ipv4::{
 };
 use crate::net::inet::route;
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::skb::data::View;
 use crate::net::uapi::RouteType;
 use crate::sync::waitqueue::WaitQueue;
 

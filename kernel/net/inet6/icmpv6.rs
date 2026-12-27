@@ -11,7 +11,9 @@ use core::sync::atomic::Ordering::Relaxed;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::csum::{csum, csum_view, finish};
+use crate::net::core::csum::{csum, csum_view, finish};
+use crate::net::core::skb::SkBuff;
+use crate::net::core::sock::Sock;
 use crate::net::device::NetDevice;
 use crate::net::inet::raw;
 use crate::net::inet6::ipv6::{
@@ -19,8 +21,6 @@ use crate::net::inet6::ipv6::{
 };
 use crate::net::inet6::route::{Flowi6, Rt6Info, ip6_route_output, ip6_update_pmtu};
 use crate::net::mib::*;
-use crate::net::skb::SkBuff;
-use crate::net::sock::Sock;
 use crate::net::uapi::IpAddr;
 use crate::util::error::KernelError;
 
@@ -352,7 +352,7 @@ fn send_echo_reply(
 fn handle_error(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
-    outer: &crate::net::skb::Ip6Meta,
+    outer: &crate::net::core::skb::Ip6Meta,
     hdr: Icmp6Hdr,
     quote: &[u8],
 ) {

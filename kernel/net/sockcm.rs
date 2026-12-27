@@ -3,9 +3,9 @@
 
 use core::sync::atomic::Ordering;
 
+use super::core::sock::Sock;
+use super::core::sock::{SO_MARK, SO_PRIORITY, SOL_SOCKET, mark_allowed, prio_allowed};
 use super::msg::cmsgs;
-use super::sock::Sock;
-use super::sock::{SO_MARK, SO_PRIORITY, SOL_SOCKET, mark_allowed, prio_allowed};
 use super::unix::scm::{SCM_CREDENTIALS, SCM_RIGHTS};
 use crate::util::error::KernelError;
 

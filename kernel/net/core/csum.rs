@@ -16,8 +16,8 @@
 //! does IP before it fragments. A partial skb that loops back, through
 //! lo or a veth pair, never left memory: its receiver takes it as right.
 
-use crate::net::skb::SkBuff;
-use crate::net::skb::data::View;
+use crate::net::core::skb::SkBuff;
+use crate::net::core::skb_data::View;
 
 /// What is known of an skb's transport checksum (Linux ip_summed)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -153,7 +153,7 @@ mod tests {
     use super::*;
     use crate::mm::alloc::page_alloc::Gfp;
     use crate::mm::alloc::page_frag::PageFrag;
-    use crate::net::skb::data::SkbData;
+    use crate::net::core::skb_data::SkbData;
     use alloc::vec::Vec;
 
     /// RFC 1071, word by word

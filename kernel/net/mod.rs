@@ -11,7 +11,7 @@
 //! Socket Syscalls (socket, connect, read, write, etc.)
 //!         |
 //!         v
-//! Socket layer (socket.rs: sockfs + per-family ops; sock.rs: common state)
+//! Socket layer (socket.rs: sockfs + per-family ops; core/sock.rs: common state)
 //!         |
 //!         v
 //! Transport Layer (tcp/, udp/, inet/{raw,ping})
@@ -47,14 +47,11 @@ pub use crate::ns::current_net_ns;
 pub use netns::{NetNamespace, NetRef, init_net, init_net_ns};
 
 pub mod core;
-pub mod csum;
 pub mod device;
 pub mod devioctl;
-pub mod dgram;
 pub mod errqueue;
 pub mod ethernet;
 pub mod ethtool;
-pub mod gso;
 pub mod inet;
 pub mod inet6;
 pub mod mib;
@@ -64,8 +61,6 @@ pub mod netns;
 pub mod packet;
 pub mod proc;
 pub mod rtnl;
-pub mod skb;
-pub mod sock;
 pub mod sockcm;
 pub mod socket;
 pub mod syscall;
@@ -76,7 +71,6 @@ pub mod uapi;
 pub mod udp;
 pub mod unix;
 pub mod vdev;
-pub mod wmem;
 
 pub use device::NetDevice;
 pub use ethernet::EtherType;

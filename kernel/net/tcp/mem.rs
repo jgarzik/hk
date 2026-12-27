@@ -248,7 +248,7 @@ impl Drop for Held {
 /// A connection with `wmem` (sk_wmem_queued) of its own queued while
 /// the total is past the hard limit (Linux tcp_out_of_memory)
 pub fn out_of_memory(wmem: usize) -> bool {
-    wmem > crate::net::sock::MIN_SNDBUF as usize && allocated() > limit(2)
+    wmem > crate::net::core::sock::MIN_SNDBUF as usize && allocated() > limit(2)
 }
 
 /// /proc/sys/net/ipv4/tcp_mem (machine-wide: in the initial network

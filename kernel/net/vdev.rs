@@ -21,11 +21,11 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 
 use crate::net::core::features;
+use crate::net::core::skb::SkBuff;
 use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::{ETH_HLEN, ETH_MAX_MTU, eth_mac_addr};
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
-use crate::net::skb::SkBuff;
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
