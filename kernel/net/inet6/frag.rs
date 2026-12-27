@@ -44,9 +44,9 @@ use crate::util::error::KernelError;
 /// Size of IPv6 Fragment Header (`struct frag_hdr`).
 pub const FRAG6_HLEN: usize = 8;
 /// More Fragments bit in `frag_off`.
-pub const IP6_MF: u16 = 0x0001;
+const IP6_MF: u16 = 0x0001;
 /// Offset mask in `frag_off` (top 13 bits, already in 8-byte units when masked).
-pub const IP6_OFFSET: u16 = 0xfff8;
+const IP6_OFFSET: u16 = 0xfff8;
 
 /// Maximum IPv6 payload length (16-bit `payload_len` field, RFC 8200).
 const IPV6_MAXPLEN: usize = 65535;
@@ -86,7 +86,7 @@ impl Frag6Hdr {
 
 /// IPv6 fragment queue identity (Linux `struct frag_v6_compare_key`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct Frag6Key {
+struct Frag6Key {
     pub saddr: Ipv6Addr,
     pub daddr: Ipv6Addr,
     pub id: u32,
@@ -98,7 +98,7 @@ pub struct Frag6Key {
 /// fragment's `SkBuff` (`first()`), so only their offsets and next-header
 /// values are stored here.
 #[derive(Default)]
-pub struct Ip6QueueMeta {
+struct Ip6QueueMeta {
     /// Length of the first fragment's unfragmentable part (fixed header +
     /// extension headers preceding the Fragment Header).
     unfrag_len: usize,
@@ -110,7 +110,7 @@ pub struct Ip6QueueMeta {
 }
 
 /// One IPv6 datagram being reassembled (Linux `struct frag_queue`).
-pub type Frag6Queue = CoreFragQueue<Frag6Key, Ip6QueueMeta>;
+type Frag6Queue = CoreFragQueue<Frag6Key, Ip6QueueMeta>;
 
 /// Global IPv6 fragment hash table.
 static FRAG6_CACHE: FragCache<Frag6Key, Ip6QueueMeta> =

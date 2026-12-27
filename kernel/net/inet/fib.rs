@@ -1571,7 +1571,7 @@ fn fib_sync_down_dev(
 /// `dev`'s MTU changed from `orig`: so do the path MTUs learned on the
 /// nexthops through it (Linux fib_sync_mtu; nexthop objects:
 /// `nexthop_sync_mtu`)
-pub fn fib_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
+fn fib_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
     let new = dev.mtu();
     let g = crate::sync::rcu::read_lock();
     for e in net.fib.entries(&g) {

@@ -37,23 +37,23 @@ pub use crate::net::core::dgram::RxInfo;
 pub const SOL_IP: i32 = 0;
 
 /// IP-level options
-pub const IP_TOS: i32 = 1;
+const IP_TOS: i32 = 1;
 pub const IP_TTL: i32 = 2;
-pub const IP_HDRINCL: i32 = 3;
+const IP_HDRINCL: i32 = 3;
 pub const IP_OPTIONS: i32 = 4;
-pub const IP_RECVOPTS: i32 = 6;
-pub const IP_RETOPTS: i32 = 7;
-pub const IP_PKTINFO: i32 = 8;
-pub const IP_MTU_DISCOVER: i32 = 10;
+const IP_RECVOPTS: i32 = 6;
+const IP_RETOPTS: i32 = 7;
+const IP_PKTINFO: i32 = 8;
+const IP_MTU_DISCOVER: i32 = 10;
 pub const IP_RECVERR: i32 = 11;
-pub const IP_RECVTTL: i32 = 12;
-pub const IP_RECVTOS: i32 = 13;
+const IP_RECVTTL: i32 = 12;
+const IP_RECVTOS: i32 = 13;
 pub const IP_MTU: i32 = 14;
-pub const IP_TRANSPARENT: i32 = 19;
-pub const IP_FREEBIND: i32 = 15;
-pub const IP_BIND_ADDRESS_NO_PORT: i32 = 24;
-pub const IP_MULTICAST_TTL: i32 = 33;
-pub const IP_MULTICAST_LOOP: i32 = 34;
+const IP_TRANSPARENT: i32 = 19;
+const IP_FREEBIND: i32 = 15;
+const IP_BIND_ADDRESS_NO_PORT: i32 = 24;
+const IP_MULTICAST_TTL: i32 = 33;
+const IP_MULTICAST_LOOP: i32 = 34;
 pub const IP_PROTOCOL: i32 = 52;
 
 /// sizeof(struct sockaddr_in)
@@ -284,7 +284,7 @@ impl Inet {
     }
 
     /// The first of the next `n` IP IDs of a connected socket
-    pub fn next_ids(&self, n: u16) -> u16 {
+    fn next_ids(&self, n: u16) -> u16 {
         self.id.fetch_add(n, Ordering::Relaxed)
     }
 
@@ -512,7 +512,7 @@ pub fn parse_ip_options(
 
 /// A sender's options from `user` bytes in `net` (Linux
 /// ip_options_get; CAP_NET_RAW asked only where needed)
-pub fn options_get(
+fn options_get(
     net: &crate::net::NetNamespace,
     user: &[u8],
 ) -> Result<crate::net::inet::options::IpOptions, KernelError> {

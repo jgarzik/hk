@@ -22,7 +22,7 @@ use crate::net::uapi::{AF_INET6, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::util::error::KernelError;
 
 /// Multicast group (`RTNLGRP_IPV6_RULE`).
-pub const RTNLGRP_IPV6_RULE: u32 = 19;
+const RTNLGRP_IPV6_RULE: u32 = 19;
 /// Upper 6 bits of IPv6 traffic class (`INET_DSCP_MASK`).
 const INET_DSCP_MASK: u8 = 0xfc;
 /// Low 20 bits of an IPv6 flow label (`IPV6_FLOWLABEL_MASK` in host order).
@@ -49,7 +49,7 @@ pub struct Fib6Rule {
 pub type Rule = FibRule<Fib6Rule>;
 
 /// The IPv6 rules' operations (Linux `fib6_rules_ops_template`).
-pub static FIB6_RULES_OPS: RulesOps<Fib6Rule> = RulesOps {
+static FIB6_RULES_OPS: RulesOps<Fib6Rule> = RulesOps {
     family: AF_INET6 as u8,
     addr_size: 16,
     nlgroup: RTNLGRP_IPV6_RULE,

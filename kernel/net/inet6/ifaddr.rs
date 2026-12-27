@@ -36,10 +36,10 @@ pub const IFA_F_DADFAILED: u32 = 0x08;
 pub const IFA_F_TENTATIVE: u32 = 0x40;
 
 /// Address originating protocol (`IFAPROT_*`, Linux `include/uapi/linux/if_addr.h`).
-pub const IFAPROT_UNSPEC: u8 = 0;
-pub const IFAPROT_KERNEL_LO: u8 = 1;
-pub const IFAPROT_KERNEL_RA: u8 = 2;
-pub const IFAPROT_KERNEL_LL: u8 = 3;
+const IFAPROT_UNSPEC: u8 = 0;
+const IFAPROT_KERNEL_LO: u8 = 1;
+const IFAPROT_KERNEL_RA: u8 = 2;
+const IFAPROT_KERNEL_LL: u8 = 3;
 
 /// The least an advertisement leaves of an address's valid lifetime,
 /// seconds (Linux MIN_VALID_LIFETIME: two hours)
@@ -49,7 +49,7 @@ const MIN_VALID_LIFETIME: u32 = 2 * 3600;
 /// INET6_IFADDR_STATE_PREDAD, _DAD, _POSTDAD; an address taken off its
 /// device is _DEAD). It changes with `Inet6Ifaddr.meta` held.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Dad {
+enum Dad {
     /// To run when the device is up: not begun, or the device went
     /// down under it
     Pre,
@@ -137,7 +137,7 @@ impl Inet6Ifaddr {
     }
 
     /// Made by [`Inet6Ifaddr::autoconf`]
-    pub fn is_autoconf(&self) -> bool {
+    fn is_autoconf(&self) -> bool {
         self.autoconf
     }
 
@@ -162,7 +162,7 @@ impl Inet6Ifaddr {
     }
 
     /// Where it is in duplicate address detection
-    pub fn dad(&self) -> Dad {
+    fn dad(&self) -> Dad {
         self.meta.read().dad
     }
 
@@ -222,7 +222,7 @@ impl Inet6Ifaddr {
     /// addrconf_ifdown: addrconf_del_dad_work, PREDAD): a run under way
     /// is off, and the address is tentative, unless it runs no
     /// detection, until a run begun after the device is up ends
-    pub fn dad_park(&self) {
+    fn dad_park(&self) {
         let mut m = self.meta.write();
         m.dad = Dad::Pre;
         if self.flags() & IFA_F_NODAD == 0 {
@@ -230,12 +230,12 @@ impl Inet6Ifaddr {
         }
     }
 
-    pub fn is_deprecated(&self) -> bool {
+    fn is_deprecated(&self) -> bool {
         self.flags() & IFA_F_DEPRECATED != 0
     }
 
     /// True if usable for normal communication (not tentative and not DAD-failed).
-    pub fn is_usable(&self) -> bool {
+    fn is_usable(&self) -> bool {
         self.flags() & (IFA_F_TENTATIVE | IFA_F_DADFAILED) == 0
     }
 
@@ -465,7 +465,7 @@ impl Inet6Dev {
         self.if_flags.fetch_or(bit, Ordering::AcqRel);
     }
 
-    pub fn clear_if_flags(&self) {
+    fn clear_if_flags(&self) {
         self.if_flags.store(0, Ordering::Release);
     }
 
@@ -531,7 +531,7 @@ impl Inet6Dev {
         self.mc_list.read().iter().any(|(a, _)| *a == mc)
     }
 
-    pub fn mc_clear(&self) {
+    fn mc_clear(&self) {
         self.mc_list.write().clear();
     }
 
@@ -624,7 +624,7 @@ pub fn inet6_del_ifa(
 }
 
 /// Remove every IPv6 address on `dev` under RTNL.
-pub fn inet6_flush_addrs(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inet6_flush_addrs(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let addrs = dev.in6_dev().addrs();
     for ifa in addrs {
         let _ = inet6_del_ifa(rtnl, net, dev, ifa.addr);
@@ -774,7 +774,7 @@ pub fn routed_elsewhere(net: &NetNamespace, addr: Ipv6Addr, but: Option<&NetDevi
 }
 
 /// Permanently tear down IPv6 state on `NETDEV_UNREGISTER`.
-pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let idev = dev.in6_dev();
     idev.clear_if_flags();
     net.fib6.sync_down_dev(rtnl, dev);
@@ -793,7 +793,7 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
 /// Handle `NETDEV_CHANGEMTU` for IPv6 (Linux `addrconf_notify`): below
 /// `IPV6_MIN_MTU` tear down IPv6; at or above `IPV6_MIN_MTU` update `MTU6`
 /// and bring IPv6 back up if the device is up and was not ready.
-pub fn inet6dev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inet6dev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let mtu = dev.mtu();
     if mtu < IPV6_MIN_MTU {
         inet6dev_down(rtnl, net, dev);
@@ -808,7 +808,7 @@ pub fn inet6dev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDev
 
 /// Handle `NETDEV_CHANGENAME` for IPv6 (Linux `addrconf_notify`): move its
 /// sysctl directories to the new name and re-announce IPv6 netconf.
-pub fn inet6dev_changename(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+fn inet6dev_changename(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
     let dev_name = dev.name();
     let idev = dev.in6_dev();
     idev.sysctl_unregister();
@@ -831,7 +831,7 @@ fn lifetime_work6() -> &'static Arc<IrqSpinlock<DelayedWork>> {
 
 /// Schedule `check_lifetimes6` to run after at most `delay_ms` milliseconds.
 #[cfg(not(test))]
-pub(crate) fn schedule_lifetime_check6(delay_ms: u64) {
+fn schedule_lifetime_check6(delay_ms: u64) {
     let now = monotonic_ms();
     let target = now.saturating_add(delay_ms);
     let mut cur = NEXT_WAKE6_MS.load(Ordering::Acquire);
@@ -849,7 +849,7 @@ pub(crate) fn schedule_lifetime_check6(delay_ms: u64) {
 }
 
 #[cfg(test)]
-pub(crate) fn schedule_lifetime_check6(_delay_ms: u64) {}
+fn schedule_lifetime_check6(_delay_ms: u64) {}
 
 /// Periodic IPv6 address lifetime verification (Linux `addrconf_verify`):
 /// deprecates addresses past `prefered_lft` (`IFA_F_DEPRECATED` + `RTM_NEWADDR`),

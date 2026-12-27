@@ -24,15 +24,15 @@ pub const IPV6_MIN_MTU: u32 = 1280;
 pub const IPV6_DEFAULT_HOPLIMIT: u8 = 64;
 
 /// IPv6 Next Header protocol numbers (Linux `include/net/ipv6.h`).
-pub const NEXTHDR_HOP: u8 = 0;
+const NEXTHDR_HOP: u8 = 0;
 pub const NEXTHDR_TCP: u8 = 6;
 pub const NEXTHDR_UDP: u8 = 17;
-pub const NEXTHDR_ROUTING: u8 = 43;
+const NEXTHDR_ROUTING: u8 = 43;
 pub const NEXTHDR_FRAGMENT: u8 = 44;
-pub const NEXTHDR_AUTH: u8 = 51;
+const NEXTHDR_AUTH: u8 = 51;
 pub const NEXTHDR_ICMP: u8 = 58;
-pub const NEXTHDR_NONE: u8 = 59;
-pub const NEXTHDR_DEST: u8 = 60;
+const NEXTHDR_NONE: u8 = 59;
+const NEXTHDR_DEST: u8 = 60;
 
 /// Skip the extension headers of the packet `pkt`, where a header of
 /// type `nexthdr` starts at `start`: where its transport header starts
@@ -72,7 +72,7 @@ pub fn skip_exthdr(pkt: &[u8], mut start: usize, mut nexthdr: u8) -> Option<(usi
 }
 
 /// Hard limit on traversed IPv6 extension headers (Linux `IP6_MAX_EXT_HDRS_CNT`).
-pub const IP6_MAX_EXT_HDRS_CNT: usize = 12;
+const IP6_MAX_EXT_HDRS_CNT: usize = 12;
 
 /// Address type bits (Linux `IPV6_ADDR_*` in `include/net/ipv6.h`).
 pub mod addr_type {
@@ -152,11 +152,11 @@ impl Ipv6Addr {
         ]
     }
 
-    pub fn to_u128(self) -> u128 {
+    fn to_u128(self) -> u128 {
         u128::from_be_bytes(self.0)
     }
 
-    pub const fn from_u128(v: u128) -> Self {
+    const fn from_u128(v: u128) -> Self {
         Self(v.to_be_bytes())
     }
 
@@ -211,7 +211,7 @@ impl Ipv6Addr {
     }
 
     /// Multicast scope nibble (RFC 4291 section 2.7; Linux `IPV6_ADDR_MC_SCOPE`).
-    pub const fn mc_scope(self) -> u8 {
+    const fn mc_scope(self) -> u8 {
         self.0[1] & 0x0f
     }
 

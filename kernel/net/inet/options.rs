@@ -16,14 +16,14 @@
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::uapi::RouteType;
 
-pub const IPOPT_END: u8 = 0;
-pub const IPOPT_NOOP: u8 = 1;
-pub const IPOPT_LSRR: u8 = 131;
-pub const IPOPT_TIMESTAMP: u8 = 68;
-pub const IPOPT_CIPSO: u8 = 134;
-pub const IPOPT_RR: u8 = 7;
-pub const IPOPT_SSRR: u8 = 137;
-pub const IPOPT_RA: u8 = 148;
+const IPOPT_END: u8 = 0;
+const IPOPT_NOOP: u8 = 1;
+const IPOPT_LSRR: u8 = 131;
+const IPOPT_TIMESTAMP: u8 = 68;
+const IPOPT_CIPSO: u8 = 134;
+const IPOPT_RR: u8 = 7;
+const IPOPT_SSRR: u8 = 137;
+const IPOPT_RA: u8 = 148;
 const IPOPT_TS_TSONLY: u8 = 0;
 const IPOPT_TS_TSANDADDR: u8 = 1;
 const IPOPT_TS_PRESPEC: u8 = 3;

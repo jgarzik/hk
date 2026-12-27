@@ -70,7 +70,7 @@ use crate::util::kalloc::try_arc_with;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
 /// Socket level of raw options and `ICMP_FILTER`
-pub const SOL_RAW: i32 = 255;
+const SOL_RAW: i32 = 255;
 const ICMP_FILTER: i32 = 1;
 
 /// A packet under construction (Linux `inet->cork` and the
@@ -111,7 +111,7 @@ struct Raw6 {
 }
 
 /// A dual-stack family-aware raw socket (`AF_INET` or `AF_INET6`).
-pub struct RawSock {
+struct RawSock {
     sk: Sock,
     family: Family,
     /// Every raw socket's (Linux inet_sock): an `AF_INET` socket's
@@ -1090,7 +1090,7 @@ crate::rcu_puts!(RawSock, rcu);
 ///
 /// # Invariants
 /// One value exists, in [`RAW_TABLE`].
-pub struct RawLocked(());
+struct RawLocked(());
 
 // SAFETY: one value exists (type invariant), reachable only through the
 // table's lock

@@ -91,7 +91,7 @@ pub static ICMP_IN_ECHO_REPS: AtomicU64 = AtomicU64::new(0);
 pub static ICMP_ECHO_REPLY_WQ: WaitQueue = WaitQueue::new();
 
 /// Linux icmp_pointers[].error; unknown types count as errors
-pub fn is_error(ty: u8) -> bool {
+fn is_error(ty: u8) -> bool {
     use icmp_type::*;
     ty > MAX
         || matches!(

@@ -506,7 +506,7 @@ impl Fib6 {
         self.tables.find(|t| t.id == id)
     }
 
-    pub fn get_or_create_table(
+    fn get_or_create_table(
         &self,
         _rtnl: &RtnlGuard,
         id: u32,
@@ -569,7 +569,7 @@ impl Fib6 {
 
     /// Unlink every table's expired routes; true if a route that
     /// expires is left (Linux fib6_run_gc)
-    pub fn run_gc(&self, rtnl: &RtnlGuard) -> bool {
+    fn run_gc(&self, rtnl: &RtnlGuard) -> bool {
         let mut more = false;
         for t in self.tables.snapshot() {
             more |= t.run_gc(rtnl);

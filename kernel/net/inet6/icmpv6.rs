@@ -80,7 +80,7 @@ crate::pod!(Icmp6Hdr {
 });
 
 impl Icmp6Hdr {
-    pub fn data_u32(&self) -> u32 {
+    fn data_u32(&self) -> u32 {
         u32::from_be_bytes(self.icmp6_data)
     }
 }

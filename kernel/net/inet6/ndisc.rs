@@ -63,7 +63,7 @@ const PIO_FLAG_ONLINK: u8 = 0x80;
 const PIO_FLAG_AUTOCONF: u8 = 0x40;
 
 /// ND neighbour table operations (Linux `nd_tbl`).
-pub static ND_OPS: NeighOps = NeighOps {
+static ND_OPS: NeighOps = NeighOps {
     family: 10,
     key_len: 16,
     key: |dev, key| if dev.is_loopback() { [0; 16] } else { *key },
@@ -220,7 +220,7 @@ fn send_nd_frame(
 }
 
 /// Send Neighbor Solicitation (RFC 4861 section 4.3).
-pub fn ndisc_send_ns(
+fn ndisc_send_ns(
     net: &NetNamespace,
     dev: &Arc<NetDevice>,
     target: Ipv6Addr,
@@ -310,7 +310,7 @@ fn ndisc_send_na(
 }
 
 /// Send Router Solicitation to `ff02::2` (RFC 4861 section 4.1).
-pub fn ndisc_send_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn ndisc_send_rs(net: &NetNamespace, dev: &Arc<NetDevice>) {
     let saddr = ipv6_dev_get_saddr(net, Some(dev), Ipv6Addr::ALL_ROUTERS_LINK_LOCAL)
         .unwrap_or(Ipv6Addr::UNSPECIFIED);
     let mut msg = [0u8; 16];

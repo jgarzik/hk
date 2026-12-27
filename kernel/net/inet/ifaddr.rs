@@ -54,7 +54,7 @@ use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList, RcuUnlinked};
 
 /// Address flags (Linux IFA_F_*)
-pub const IFA_F_SECONDARY: u32 = 0x01;
+const IFA_F_SECONDARY: u32 = 0x01;
 pub const IFA_F_DEPRECATED: u32 = 0x20;
 pub const IFA_F_NOPREFIXROUTE: u32 = 0x200;
 pub const IFA_F_PERMANENT: u32 = 0x80;
@@ -182,7 +182,7 @@ impl InIfaddr {
     }
 
     /// Update label under RTNL (Linux `inetdev_changename`).
-    pub fn set_label(&self, _rtnl: &RtnlGuard, label: IfaLabel) {
+    fn set_label(&self, _rtnl: &RtnlGuard, label: IfaLabel) {
         self.meta.write().label = label;
     }
 
@@ -345,7 +345,7 @@ impl InIfaddr {
     }
 
     /// Same subnet as `o` (Linux: equal ifa_mask, inet_ifa_match)
-    pub fn same_subnet(&self, o: &InIfaddr) -> bool {
+    fn same_subnet(&self, o: &InIfaddr) -> bool {
         self.prefixlen == o.prefixlen && self.matches(o.address)
     }
 }
@@ -396,7 +396,7 @@ pub struct InDevice {
 
 /// The least MTU IPv4 works on a device with (Linux IPV4_MIN_MTU,
 /// inetdev_valid_mtu)
-pub const IPV4_MIN_MTU: u32 = 68;
+const IPV4_MIN_MTU: u32 = 68;
 
 impl Default for InDevice {
     fn default() -> Self {
@@ -871,7 +871,7 @@ pub fn devconf_setall(dev: &NetDevice) {
 /// has its settings marked its own (`devconf_setall`) and gets
 /// 127.0.0.1/8 if it has no address; the link is told of the addresses
 /// with arp_notify; every address's routes are (re)installed
-pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if !dev.in_dev().is_on() {
         return;
     }
@@ -896,7 +896,7 @@ pub fn inetdev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 /// `dev`'s MTU changed (Linux inetdev_event NETDEV_CHANGEMTU): below
 /// IPV4_MIN_MTU IPv4 leaves it, with its addresses, routes and
 /// settings; back above that it starts anew
-pub fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let in_dev = dev.in_dev();
     match (dev.mtu() >= IPV4_MIN_MTU, in_dev.is_on()) {
         (true, false) => {
@@ -939,7 +939,7 @@ fn ip_mc_down(rtnl: &RtnlGuard, dev: &NetDevice) {
 /// `dev` came up or has another MAC address: with arp_notify its link
 /// hears of its addresses (Linux inetdev_event NETDEV_UP,
 /// NETDEV_CHANGEADDR)
-pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     if devconf::maxconf(net, &dev.in_dev().cnf, ci::ARP_NOTIFY) != 0 {
         crate::net::inet::arp::send_gratuitous_arp(rtnl, dev);
     }
@@ -947,7 +947,7 @@ pub fn arp_notify(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 
 /// Device went down (Linux fib_netdev_event NETDEV_DOWN): routes through
 /// it go, except host-scope (local) ones, and its ARP entries
-pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     ip_mc_down(rtnl, dev);
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, false);
     fib::fib_disable_ip(rtnl, net, dev, false, false);
@@ -956,7 +956,7 @@ pub fn inetdev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) 
 /// Device unregistered (Linux inetdev_event NETDEV_UNREGISTER ->
 /// inetdev_destroy, then fib_netdev_event -> fib_disable_ip(force)):
 /// every address is deleted and announced, then every route through it
-pub fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
+fn inetdev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     inetdev_off(rtnl, net, dev, true);
     crate::net::inet::nexthop::nexthop_flush_dev(rtnl, net, dev, true);
 }
@@ -979,7 +979,7 @@ fn inetdev_off(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, unreg
 /// `RTM_NEWADDR` for each (Linux `inetdev_changename`), then move its
 /// sysctl directories to the new name (`devinet_sysctl_unregister` +
 /// `devinet_sysctl_register`).
-pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
+fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice) {
     if !dev.in_dev().is_on() {
         return;
     }

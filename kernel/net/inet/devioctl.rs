@@ -19,14 +19,14 @@ use crate::net::uapi::{
 use crate::uaccess::{UaccessError, ioctl_rw, ioctl_write, strndup_user_bytes};
 use crate::util::error::KernelError;
 
-pub const SIOCADDRT: u32 = 0x890B;
-pub const SIOCDELRT: u32 = 0x890C;
-pub const SIOCGIFADDR: u32 = 0x8915;
-pub const SIOCSIFADDR: u32 = 0x8916;
-pub const SIOCGIFBRDADDR: u32 = 0x8919;
-pub const SIOCSIFBRDADDR: u32 = 0x891A;
-pub const SIOCGIFNETMASK: u32 = 0x891B;
-pub const SIOCSIFNETMASK: u32 = 0x891C;
+const SIOCADDRT: u32 = 0x890B;
+const SIOCDELRT: u32 = 0x890C;
+const SIOCGIFADDR: u32 = 0x8915;
+const SIOCSIFADDR: u32 = 0x8916;
+const SIOCGIFBRDADDR: u32 = 0x8919;
+const SIOCSIFBRDADDR: u32 = 0x891A;
+const SIOCGIFNETMASK: u32 = 0x891B;
+const SIOCSIFNETMASK: u32 = 0x891C;
 
 // rtentry.rt_flags
 const RTF_GATEWAY: u16 = 0x0002;

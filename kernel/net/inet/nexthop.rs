@@ -482,7 +482,7 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
 
 /// `dev`'s MTU changed from `orig`: so do the path MTUs learned on the
 /// nexthop objects through it (Linux nexthop_sync_mtu)
-pub fn nexthop_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
+fn nexthop_sync_mtu(_rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, orig: u32) {
     let g = crate::sync::rcu::read_lock();
     for n in net.nexthops.iter(&g) {
         if let NhKind::Single(e) = n.kind().as_ref()

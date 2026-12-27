@@ -37,16 +37,16 @@ pub const ARPHRD_ETHER: u16 = 1;
 /// IEEE 802.2 hardware type, treated as Ethernet.
 const ARPHRD_IEEE802: u16 = 6;
 
-pub const ARPOP_REQUEST: u16 = 1;
-pub const ARPOP_REPLY: u16 = 2;
+const ARPOP_REQUEST: u16 = 1;
+const ARPOP_REPLY: u16 = 2;
 
 /// Ethernet/IPv4 ARP header size in bytes.
-pub const ARP_HLEN: usize = 28;
+const ARP_HLEN: usize = 28;
 
 /// Ethernet/IPv4 ARP header (big-endian fields).
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
-pub struct ArpHdr {
+struct ArpHdr {
     pub ar_hrd: [u8; 2],
     pub ar_pro: [u8; 2],
     pub ar_hln: u8,
@@ -70,23 +70,23 @@ crate::pod!(ArpHdr {
 });
 
 impl ArpHdr {
-    pub fn hardware_type(&self) -> u16 {
+    fn hardware_type(&self) -> u16 {
         u16::from_be_bytes(self.ar_hrd)
     }
 
-    pub fn protocol_type(&self) -> u16 {
+    fn protocol_type(&self) -> u16 {
         u16::from_be_bytes(self.ar_pro)
     }
 
-    pub fn operation(&self) -> u16 {
+    fn operation(&self) -> u16 {
         u16::from_be_bytes(self.ar_op)
     }
 
-    pub fn sender_ip(&self) -> Ipv4Addr {
+    fn sender_ip(&self) -> Ipv4Addr {
         Ipv4Addr::from_be_bytes(self.ar_sip)
     }
 
-    pub fn target_ip(&self) -> Ipv4Addr {
+    fn target_ip(&self) -> Ipv4Addr {
         Ipv4Addr::from_be_bytes(self.ar_tip)
     }
 }
@@ -208,7 +208,7 @@ fn arp_filter(net: &NetNamespace, dev: &Arc<NetDevice>, sip: Ipv4Addr, tip: Ipv4
 }
 
 /// The ARP table hooks
-pub static ARP_OPS: NeighOps = NeighOps {
+static ARP_OPS: NeighOps = NeighOps {
     family: 2,
     key_len: 4,
     key: |dev, key| if dev.is_loopback() { [0; 16] } else { *key },

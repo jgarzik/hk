@@ -36,8 +36,8 @@ use crate::net::uapi::{
 use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 
-pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
-pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
+const RTNLGRP_IPV4_IFADDR: u32 = 5;
+const RTNLGRP_IPV4_ROUTE: u32 = 7;
 
 const IFADDRMSG_LEN: usize = 8;
 const RTMSG_LEN: usize = 12;

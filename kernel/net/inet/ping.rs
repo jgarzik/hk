@@ -88,7 +88,7 @@ struct Ping6 {
 }
 
 /// A dual-stack family-aware ping socket (`AF_INET` or `AF_INET6`).
-pub struct PingSock {
+struct PingSock {
     sk: Sock,
     family: Family,
     /// Every ping socket's (Linux inet_sock): an `AF_INET` socket's

@@ -18,7 +18,7 @@ use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC, RTNH_F_ONLINK};
 use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 
-pub const RTNLGRP_NEXTHOP: u32 = 32;
+const RTNLGRP_NEXTHOP: u32 = 32;
 
 // NHA_* (Linux include/uapi/linux/nexthop.h)
 const NHA_ID: u16 = 1;

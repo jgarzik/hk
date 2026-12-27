@@ -23,7 +23,7 @@ use crate::net::uapi::{RT_TABLE_DEFAULT, RT_TABLE_LOCAL, RT_TABLE_MAIN};
 use crate::util::error::KernelError;
 
 /// Multicast group (Linux RTNLGRP_IPV4_RULE)
-pub const RTNLGRP_IPV4_RULE: u32 = 8;
+const RTNLGRP_IPV4_RULE: u32 = 8;
 /// Linux INET_DSCP_MASK, IPTOS_TOS_MASK, INET_DSCP_LEGACY_TOS_MASK
 const INET_DSCP_MASK: u8 = 0xfc;
 const IPTOS_TOS_MASK: u8 = 0x1e;

@@ -452,7 +452,7 @@ const FNHE_RECLAIM_DEPTH: usize = 5;
 
 /// The data of `FNHE_LOCK`: every nexthop's exception chains belong to
 /// it (Linux fnhe_lock)
-pub struct FnheLock(());
+struct FnheLock(());
 
 // SAFETY: the one value is FNHE_LOCK's, made by its initializer only
 unsafe impl crate::sync::UniqueOwner for FnheLock {}
@@ -465,7 +465,7 @@ static FNHE_LOCK: crate::sync::Spinlock<FnheLock> = crate::sync::Spinlock::new(F
 /// A learned exception for one destination through a nexthop (Linux
 /// struct fib_nh_exception). Peer-driven (ICMP frag needed, redirects),
 /// so bounded per chain; it expires after 10 minutes, 5 for a redirect.
-pub struct FibNhException {
+struct FibNhException {
     daddr: Ipv4Addr,
     /// Sequence counter written under `FNHE_LOCK` so lockless RCU readers
     /// observe a tear-free snapshot of
@@ -488,7 +488,7 @@ pub struct FibNhException {
     rcu: RcuHead,
 }
 
-crate::hadapter!(pub FnheLink, FibNhException, link);
+crate::hadapter!(FnheLink, FibNhException, link);
 crate::rcu_head!(FibNhException, rcu);
 
 type FnheChain = RcuHList<FnheLink, FnheLock>;
@@ -761,7 +761,7 @@ pub fn learn(net: &NetNamespace, e: &IcmpErr<'_>, oif: u32, k: &OutKey) {
 /// __ip_do_redirect): `from`, received on `dev`, says that `gw` is the
 /// better way. Believed from the present gateway alone, of a gateway
 /// that may be one, and once its link address is known.
-pub fn do_redirect(net: &NetNamespace, rt: &Rtable, key: &FlowKey, e: &IcmpErr<'_>) {
+fn do_redirect(net: &NetNamespace, rt: &Rtable, key: &FlowKey, e: &IcmpErr<'_>) {
     // Net, net and TOS, host, host and TOS
     if e.code & 7 > 3 || rt.gateway != Some(e.from) {
         return;
@@ -832,7 +832,7 @@ fn fnhe_genid(net: &NetNamespace) -> u32 {
 }
 
 /// Start a new exception generation (Linux fnhe_genid_bump)
-pub fn fnhe_genid_bump(net: &NetNamespace) {
+fn fnhe_genid_bump(net: &NetNamespace) {
     net.fnhe_genid.fetch_add(1, Relaxed);
 }
 

@@ -15,8 +15,8 @@ use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::ipv6::Ipv6Addr;
 
 /// Linux net.ipv4.ip_local_port_range default
-pub const PORT_LO: u16 = 32768;
-pub const PORT_HI: u16 = 60999;
+const PORT_LO: u16 = 32768;
+const PORT_HI: u16 = 60999;
 
 /// A namespace's `ip_local_port_range` (writable via `/proc/sys/net/ipv4/`).
 pub struct PortRange {
