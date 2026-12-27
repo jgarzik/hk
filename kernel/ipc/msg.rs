@@ -21,7 +21,7 @@ use crate::ipc::{
 };
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::current::current_pid;
+use crate::task::pid::{Pid, current_tgid_pid};
 use crate::task::{Cred, Gid, Uid};
 use crate::time::realtime_secs;
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user};
@@ -133,10 +133,10 @@ pub struct MsgState {
     stime: i64,
     /// Last msgrcv time
     rtime: i64,
-    /// Last sender PID
-    lspid: i32,
-    /// Last receiver PID
-    lrpid: i32,
+    /// Last sender thread-group `Pid` (Linux `msg_lspid`: `struct pid *`)
+    lspid: Option<Arc<Pid>>,
+    /// Last receiver thread-group `Pid` (Linux `msg_lrpid`: `struct pid *`)
+    lrpid: Option<Arc<Pid>>,
 }
 
 /// Message queue
@@ -176,27 +176,31 @@ impl MsgQueue {
         search: Search,
         msgsz: usize,
         noerror: bool,
-        pid: i32,
+        pid: Option<&Arc<Pid>>,
     ) -> KernelResult<Option<Box<MsgMsg>>> {
-        let mut q = self.q.lock();
-        let mut found = q.list.iter().filter(|m| search.test(m.mtype));
-        // min_by_key keeps the first of equal keys
-        let m = match search {
-            Search::LessEqual(_) => found.min_by_key(|m| m.mtype),
-            _ => found.next(),
+        let (msg, old_pid) = {
+            let mut q = self.q.lock();
+            let mut found = q.list.iter().filter(|m| search.test(m.mtype));
+            // min_by_key keeps the first of equal keys
+            let m = match search {
+                Search::LessEqual(_) => found.min_by_key(|m| m.mtype),
+                _ => found.next(),
+            };
+            let Some(m) = m else {
+                return Ok(None);
+            };
+            if m.mtext.len() > msgsz && !noerror {
+                return Err(KernelError::ArgListTooLong);
+            }
+            let m: *const MsgMsg = m;
+            // SAFETY: found on the queue's list
+            let msg = unsafe { q.list.remove(&*m) };
+            self.account(&mut q, -(msg.mtext.len() as i64));
+            q.rtime = realtime_secs();
+            let old_pid = core::mem::replace(&mut q.lrpid, pid.cloned());
+            (msg, old_pid)
         };
-        let Some(m) = m else {
-            return Ok(None);
-        };
-        if m.mtext.len() > msgsz && !noerror {
-            return Err(KernelError::ArgListTooLong);
-        }
-        let m: *const MsgMsg = m;
-        // SAFETY: found on the queue's list
-        let msg = unsafe { q.list.remove(&*m) };
-        self.account(&mut q, -(msg.mtext.len() as i64));
-        q.rtime = realtime_secs();
-        q.lrpid = pid;
+        drop(old_pid);
         Ok(Some(msg))
     }
 
@@ -206,19 +210,26 @@ impl MsgQueue {
     /// never pass qbytes and a removed queue takes nothing. A message that
     /// does not fit comes back. It was allocated before the lock (Linux
     /// load_msg before ipc_lock_object): queueing allocates nothing.
-    fn try_send(&self, msg: Box<MsgMsg>, pid: i32) -> KernelResult<Option<Box<MsgMsg>>> {
-        let mut q = self.q.lock();
-        if self.perm.is_deleted() {
-            return Err(KernelError::IdentifierRemoved);
-        }
-        if !Self::fits(&q, msg.mtext.len()) {
-            return Ok(Some(msg));
-        }
-        let len = msg.mtext.len() as i64;
-        q.list.push_back(msg);
-        self.account(&mut q, len);
-        q.stime = realtime_secs();
-        q.lspid = pid;
+    fn try_send(
+        &self,
+        msg: Box<MsgMsg>,
+        pid: Option<&Arc<Pid>>,
+    ) -> KernelResult<Option<Box<MsgMsg>>> {
+        let old_pid = {
+            let mut q = self.q.lock();
+            if self.perm.is_deleted() {
+                return Err(KernelError::IdentifierRemoved);
+            }
+            if !Self::fits(&q, msg.mtext.len()) {
+                return Ok(Some(msg));
+            }
+            let len = msg.mtext.len() as i64;
+            q.list.push_back(msg);
+            self.account(&mut q, len);
+            q.stime = realtime_secs();
+            core::mem::replace(&mut q.lspid, pid.cloned())
+        };
+        drop(old_pid);
         Ok(None)
     }
 
@@ -251,12 +262,10 @@ impl MsgQueue {
         ds.msg_cbytes = q.cbytes;
         ds.msg_qnum = q.qnum;
         ds.msg_qbytes = q.qbytes;
-        let lspid = q.lspid;
-        let lrpid = q.lrpid;
+        // In the caller's namespace (Linux msg: pid_vnr, lock-free)
+        ds.msg_lspid = q.lspid.as_deref().map_or(0, Pid::vnr) as i32;
+        ds.msg_lrpid = q.lrpid.as_deref().map_or(0, Pid::vnr) as i32;
         drop(q);
-        // In the caller's namespace (Linux msg: pid_vnr)
-        ds.msg_lspid = crate::task::pid::vnr(lspid as u64) as i32;
-        ds.msg_lrpid = crate::task::pid::vnr(lrpid as u64) as i32;
         ds.__unused4 = 0;
         ds.__unused5 = 0;
     }
@@ -339,10 +348,10 @@ pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> 
     })?;
 
     let nowait = msgflg & IPC_NOWAIT != 0;
-    let pid = current_pid() as i32;
+    let pid = current_tgid_pid();
 
     let mut msg = msg;
-    while let Some(back) = queue.try_send(msg, pid)? {
+    while let Some(back) = queue.try_send(msg, pid.as_ref())? {
         msg = back;
         if nowait {
             return Err(KernelError::WouldBlock);
@@ -385,11 +394,11 @@ pub fn sys_msgrcv(
 
     let nowait = msgflg & IPC_NOWAIT != 0;
     let noerror = msgflg & MSG_NOERROR != 0;
-    let pid = current_pid() as i32;
+    let pid = current_tgid_pid();
 
     let search = Search::new(msgtyp, msgflg);
     loop {
-        if let Some(msg) = queue.take_msg(search, msgsz, noerror, pid)? {
+        if let Some(msg) = queue.take_msg(search, msgsz, noerror, pid.as_ref())? {
             // Wake waiting senders immediately once queue space is freed,
             // before usercopy (which may EFAULT and return early).
             queue.waitq.wake_all();
@@ -706,8 +715,8 @@ mod tests {
             mtype: 2,
             mtext: vec![b'b'; 25],
         });
-        assert!(q1.try_send(m1, 100).expect("send m1").is_none());
-        assert!(q2.try_send(m2, 100).expect("send m2").is_none());
+        assert!(q1.try_send(m1, None).expect("send m1").is_none());
+        assert!(q2.try_send(m2, None).expect("send m2").is_none());
 
         assert_eq!(msgctl_in(&ns, 0, IPC_INFO, buf, &owner), Ok(id2 & 0x7fff));
         assert_eq!(msgctl_in(&ns, 0, MSG_INFO, buf, &owner), Ok(id2 & 0x7fff));

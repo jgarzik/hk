@@ -23,7 +23,7 @@ use crate::ipc::{
     current_ipc_ns,
 };
 use crate::sync::Spinlock;
-use crate::task::current::current_pid;
+use crate::task::pid::{Pid, current_tgid_pid};
 use crate::task::sched::SleepState;
 use crate::task::sched::wake_q::WakeQ;
 use crate::task::{Cred, Gid, Task, Uid};
@@ -129,9 +129,10 @@ struct SemQueue {
     link: Link,
     /// The sleeping task (alive while the entry is queued)
     sleeper: *const Task,
-    /// Global thread-group id recorded as sempid when it completes
-    /// (translated to the reader's PID namespace on GETPID)
-    pid: i32,
+    /// Counted thread-group `Pid` recorded as `sempid` when it completes
+    /// (Linux `sem_queue.pid`, translated with `Pid::vnr` on `GETPID` even
+    /// after the writer exits)
+    pid: Option<Arc<Pid>>,
     /// Operations to perform
     sops: Vec<Sembuf>,
     /// Does this alter semaphore values?
@@ -209,9 +210,10 @@ unsafe fn complete(q: *const SemQueue, r: KernelResult<()>, wq: &mut WakeQ) {
 /// One semaphore's state (Linux struct sem)
 struct PerSem {
     val: i32,
-    /// Last modifier's global tgid (translated to the reader's PID namespace
-    /// on GETPID, matching msg/shm)
-    pid: i32,
+    /// Last modifier's counted thread-group `Pid` (Linux `sem->sempid`,
+    /// translated to the reader's PID namespace via `Pid::vnr` on `GETPID`,
+    /// surviving writer exit)
+    pid: Option<Arc<Pid>>,
     /// Last semop on it (Linux sem_otime; IPC_STAT reports the latest)
     otime: i64,
     /// Single-operation waiters that alter it, oldest first; they move
@@ -226,10 +228,26 @@ impl PerSem {
     const fn new() -> Self {
         Self {
             val: 0,
-            pid: 0,
+            pid: None,
             otime: 0,
             pending_alter: List::new(),
             pending_const: List::new(),
+        }
+    }
+
+    /// Update `self.pid` under `SemLock` without dropping an old `Arc<Pid>`
+    /// (and potentially its `PidNamespace`) inline under the spinlock.
+    fn set_pid(&mut self, pid: Option<&Arc<Pid>>) {
+        let same = match (&self.pid, pid) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if same {
+            return;
+        }
+        if let Some(old) = core::mem::replace(&mut self.pid, pid.cloned()) {
+            crate::sync::rcu::put_rcu(old);
         }
     }
 }
@@ -451,7 +469,7 @@ enum Semop {
 fn perform_atomic_semop(
     l: &mut SemLock<'_>,
     sops: &[Sembuf],
-    pid: i32,
+    pid: Option<&Arc<Pid>>,
     un: Option<&SemUndo>,
     blocking: &mut usize,
 ) -> KernelResult<Semop> {
@@ -496,7 +514,7 @@ fn perform_atomic_semop(
     let now = realtime_secs();
     for sop in sops {
         let s = l.sem(sop.sem_num as usize);
-        s.pid = pid;
+        s.set_pid(pid);
         s.otime = now;
     }
     Ok(Semop::Done)
@@ -506,7 +524,7 @@ fn perform_atomic_semop(
 /// still blocks
 fn retry(l: &mut SemLock<'_>, q: &SemQueue) -> KernelResult<Semop> {
     let mut blocking = 0;
-    let r = perform_atomic_semop(l, &q.sops, q.pid, q.undo.as_deref(), &mut blocking);
+    let r = perform_atomic_semop(l, &q.sops, q.pid.as_ref(), q.undo.as_deref(), &mut blocking);
     if r == Ok(Semop::Blocks) {
         q.blocking.store(blocking, Ordering::Relaxed);
     }
@@ -953,7 +971,7 @@ pub fn sys_semtimedop(
     } else {
         None
     };
-    let pid = current_pid() as i32;
+    let pid = current_tgid_pid();
     let mut wq = WakeQ::new();
     let mut l = sem_array.lock_for(&sops);
     if sem_array.perm.is_deleted() {
@@ -965,7 +983,7 @@ pub fn sys_semtimedop(
         return Err(KernelError::IdentifierRemoved);
     }
     let mut blocking = 0;
-    let r = perform_atomic_semop(&mut l, &sops, pid, un.as_deref(), &mut blocking);
+    let r = perform_atomic_semop(&mut l, &sops, pid.as_ref(), un.as_deref(), &mut blocking);
     if r != Ok(Semop::Blocks) {
         if r == Ok(Semop::Done) && alter {
             do_smart_update(&mut l, Some(&sops), &mut wq);
@@ -1171,9 +1189,7 @@ fn semctl_get_single(
     let idx = semctl_index(&sem, semnum)?;
     let mut l = sem.lock_valid()?;
     if cmd == GETPID {
-        let pid = l.sem(idx).pid;
-        drop(l);
-        return Ok(crate::task::pid::vnr(pid as u64) as i32);
+        return Ok(l.sem(idx).pid.as_deref().map_or(0, Pid::vnr) as i32);
     }
     Ok(match cmd {
         GETVAL => l.sem(idx).val,
@@ -1200,11 +1216,12 @@ fn semctl_setval(
         .ok_or(KernelError::InvalidArgument)?;
     let idx = semctl_index(&sem, semnum)?;
     ipc_checkperm(sem.perm(), IPC_PERM_WRITE, cred)?;
+    let pid = current_tgid_pid();
     let mut l = sem.lock_valid()?;
     l.clear_adj(Some(idx));
     let s = l.sem(idx);
     s.val = val;
-    s.pid = current_pid() as i32;
+    s.set_pid(pid.as_ref());
     sem.perm().touch_ctime();
     sem.unlock_and_wake(l, None);
     Ok(0)
@@ -1236,13 +1253,13 @@ fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64, cred: &Cred) ->
     if vals.iter().any(|&v| v > SEMVMX) {
         return Err(KernelError::Range);
     }
-    let pid = current_pid() as i32;
+    let pid = current_tgid_pid();
     let mut l = sem.lock_valid()?;
     l.clear_adj(None);
     for (i, &v) in vals.iter().enumerate() {
         let s = l.sem(i);
         s.val = v;
-        s.pid = pid;
+        s.set_pid(pid.as_ref());
     }
     sem.perm().touch_ctime();
     sem.unlock_and_wake(l, None);
@@ -1429,7 +1446,7 @@ pub fn exit_sem(t: &Task) {
     if ulp.refcnt.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
-    let pid = current_pid() as i32;
+    let pid = current_tgid_pid();
     loop {
         let (first, semid, sma) = match ulp.list_proc.lock().front() {
             Some(un) => (core::ptr::from_ref(un), un.semid(), un.sma.upgrade()),
@@ -1472,7 +1489,7 @@ pub fn exit_sem(t: &Task) {
             if a != 0 {
                 let s = l.sem(i);
                 s.val = (s.val + i32::from(a)).clamp(0, SEMVMX);
-                s.pid = pid;
+                s.set_pid(pid.as_ref());
             }
         }
         sma.unlock_and_wake(l, None);
@@ -1602,5 +1619,37 @@ mod tests {
         admin.cap_permitted = admin.cap_effective;
         assert_eq!(semctl_in(&ns, full_id, 0, IPC_RMID, 0, &admin), Ok(0));
         assert_eq!(ns.used_sems.load(Ordering::Relaxed), 0);
+    }
+
+    /// Regression test: storing a counted `Arc<Pid>` in `PerSem` preserves
+    /// PID-namespace translation even after the writer exits and its numbers
+    /// are released from the IDR (`release_numbers()`), whereas looking up a
+    /// bare global PID via `pid::nr_ns` would return 0.
+    #[test]
+    fn sempid_survives_writer_exit_in_child_pidns() {
+        let child_ns =
+            crate::ns::PidNamespace::clone_ns(crate::ns::init_pid_ns(), crate::ns::init_user_ns())
+                .expect("clone child pidns");
+        let writer = crate::task::pid::alloc_pid(&child_ns).expect("alloc writer pid");
+        let root_nr = writer.nr();
+        let child_nr = writer.nr_ns(&child_ns);
+        assert_eq!(child_nr, 1);
+
+        let mut slot = PerSem::new();
+        slot.set_pid(Some(&writer));
+
+        // Simulate writer exit: numbers leave the IDR so `pid::nr_ns` fails.
+        let _ = writer.release_numbers();
+        drop(writer);
+        assert_eq!(
+            crate::task::pid::nr_ns(u64::from(root_nr), &child_ns),
+            0,
+            "IDR lookup must fail after exit"
+        );
+        // The counted `Arc<Pid>` kept by `PerSem` still translates accurately
+        // in both the child and root PID namespaces.
+        let kept = slot.pid.as_deref().expect("PerSem retains Arc<Pid>");
+        assert_eq!(kept.nr_ns(&child_ns), child_nr);
+        assert_eq!(kept.nr_ns(crate::ns::init_pid_ns()), root_nr);
     }
 }

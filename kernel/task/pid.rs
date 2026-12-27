@@ -639,6 +639,16 @@ pub fn find_pid(ns: &PidNamespace, nr: u32) -> Option<Arc<Pid>> {
     find_pid_ns(ns, nr, &g).map(get_pid)
 }
 
+/// Counted reference to the caller's thread-group leader [`Pid`]
+/// (Linux `get_pid(task_tgid(current))`). Returns `None` for kernel
+/// threads without a `SignalStruct` or once the group is detached.
+pub fn current_tgid_pid() -> Option<Arc<Pid>> {
+    let me = crate::task::current::current();
+    let s = me.signal()?;
+    let g = crate::sync::rcu::read_lock();
+    s.leader_pid.read(&g).map(get_pid)
+}
+
 /// A new reference to `p`, a `Pid` reached through the hash under RCU
 /// (Linux get_pid)
 pub fn get_pid(p: &Pid) -> Arc<Pid> {

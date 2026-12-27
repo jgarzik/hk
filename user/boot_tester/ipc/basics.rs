@@ -729,6 +729,36 @@ fn test_semctl_getpid_pidns() {
             if sys_semctl(semid, 0, sem::GETPID, 0) != 1 {
                 sys_exit(25);
             }
+            // Spawn a child inside the child pidns that runs `semop` and exits
+            // before we read `GETPID`: Linux keeps a counted `struct pid` so
+            // `GETPID` still returns the exited writer's pid (not 0).
+            let worker = sys_fork();
+            if worker < 0 {
+                sys_exit(26);
+            }
+            if worker == 0 {
+                let op = [Sembuf {
+                    sem_num: 0,
+                    sem_op: 1,
+                    sem_flg: 0,
+                }];
+                if sys_semop(semid, &op) != 0 {
+                    sys_exit(27);
+                }
+                sys_exit(0);
+            }
+            let mut wst = 0i32;
+            if sys_wait4(worker, Some(&mut wst), 0, None) != worker || wst != 0 {
+                sys_exit(28);
+            }
+            if sys_semctl(semid, 0, sem::GETPID, 0) != worker {
+                sys_exit(29);
+            }
+            // Reset sempid back to `gc` via SETVAL so helper can verify it
+            // both while `gc` is alive and after `gc` exits.
+            if sys_semctl(semid, 0, sem::SETVAL, 9) != 0 {
+                sys_exit(30);
+            }
             let _ = sys_write(c2p[1] as u64, b"2");
             let _ = sys_read(p2c[0] as u64, &mut b);
             sys_exit(0);
@@ -757,7 +787,7 @@ fn test_semctl_getpid_pidns() {
         if sys_read(c2p[0] as u64, &mut b) != 1 {
             reap(gc, p2c[1], 17);
         }
-        // Same after grandchild's SETVAL.
+        // Same after grandchild's SETVAL, both before and after `gc` exits.
         let got = sys_semctl(semid, 0, sem::GETPID, 0);
         let _ = sys_write(p2c[1] as u64, b"2");
         let mut gst = 0i32;
@@ -768,6 +798,9 @@ fn test_semctl_getpid_pidns() {
         }
         if got != gc {
             sys_exit(19);
+        }
+        if sys_semctl(semid, 0, sem::GETPID, 0) != gc {
+            sys_exit(31);
         }
         sys_exit(0);
     }

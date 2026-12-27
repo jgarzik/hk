@@ -34,7 +34,7 @@ use crate::ipc::{
 };
 use crate::mm::{PAGE_SIZE, offset_in_page, page_align_down};
 use crate::mm::{Prot, VmFlags, Vma};
-use crate::task::current::current_pid;
+use crate::task::pid::{Pid, current_tgid_pid};
 use crate::task::{Cred, Gid, Uid};
 use crate::time::realtime_secs;
 use crate::uaccess::UserPtr;
@@ -76,8 +76,8 @@ pub struct ShmState {
     pub atim: i64,
     /// Last detach time
     pub dtim: i64,
-    /// Last operation PID
-    pub lpid: i32,
+    /// Last operation thread-group `Pid` (Linux `shm_lprid`: `struct pid *`)
+    pub lpid: Option<Arc<Pid>>,
     /// Destroyed (namespace totals given back): at most once
     destroyed: bool,
 }
@@ -88,8 +88,8 @@ pub struct ShmidKernel {
     pub perm: KernIpcPerm,
     /// Size in bytes
     pub segsz: usize,
-    /// Creator PID
-    pub cpid: i32,
+    /// Creator thread-group `Pid` (Linux `shm_cprid`: `struct pid *`)
+    pub cpid: Option<Arc<Pid>>,
     /// Mutable segment metadata (attach count, timestamps, lpid, destroyed)
     pub state: Spinlock<ShmState>,
     /// The segment's file on the kernel's tmpfs (its pages)
@@ -110,7 +110,7 @@ impl ShmidKernel {
         ns: Arc<IpcNamespace>,
         cred: &Cred,
     ) -> KernelResult<Arc<Self>> {
-        let pid = current_pid() as i32;
+        let pid = current_tgid_pid();
         let file = crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(
             alloc::format!("SYSV{:08x}", key as u32).as_bytes(),
             size as u64,
@@ -126,7 +126,7 @@ impl ShmidKernel {
                 atim: 0,
                 dtim: 0,
                 // No attach or detach yet (Linux newseg: shm_lprid NULL)
-                lpid: 0,
+                lpid: None,
                 destroyed: false,
             }),
             file,
@@ -143,13 +143,11 @@ impl ShmidKernel {
         ds.shm_segsz = self.segsz;
         ds.shm_atime = st.atim;
         ds.shm_dtime = st.dtim;
-        let lpid = st.lpid;
-        let nattch = st.nattch;
+        // In the caller's namespace (Linux shm: pid_vnr, lock-free)
+        ds.shm_cpid = self.cpid.as_deref().map_or(0, Pid::vnr) as i32;
+        ds.shm_lpid = st.lpid.as_deref().map_or(0, Pid::vnr) as i32;
+        ds.shm_nattch = u64::from(st.nattch);
         drop(st);
-        // In the caller's namespace (Linux shm: pid_vnr)
-        ds.shm_cpid = crate::task::pid::vnr(self.cpid as u64) as i32;
-        ds.shm_lpid = crate::task::pid::vnr(lpid as u64) as i32;
-        ds.shm_nattch = u64::from(nattch);
         ds.__unused4 = 0;
         ds.__unused5 = 0;
     }
@@ -228,12 +226,13 @@ impl ShmAttach {
     /// Its VMA is made: attach time and last pid (Linux __shm_open)
     fn open(&self) {
         let now = realtime_secs();
-        let pid = current_pid() as i32;
-        {
+        let pid = current_tgid_pid();
+        let old = {
             let mut st = self.seg.state.lock();
             st.atim = now;
-            st.lpid = pid;
-        }
+            core::mem::replace(&mut st.lpid, pid)
+        };
+        drop(old);
         self.open.store(true, Ordering::Release);
     }
 
@@ -253,13 +252,14 @@ impl Clone for ShmAttach {
     /// attached, so it is not destroyed
     fn clone(&self) -> Self {
         let now = realtime_secs();
-        let pid = current_pid() as i32;
-        {
+        let pid = current_tgid_pid();
+        let old = {
             let mut st = self.seg.state.lock();
             st.nattch += 1;
             st.atim = now;
-            st.lpid = pid;
-        }
+            core::mem::replace(&mut st.lpid, pid)
+        };
+        drop(old);
         Self {
             seg: self.seg.clone(),
             rdonly: self.rdonly,
@@ -277,21 +277,24 @@ impl Drop for ShmAttach {
         let open = *self.open.get_mut();
         let shp = self.shm();
         let now = realtime_secs();
-        let pid = current_pid() as i32;
-        let last = {
+        let pid = open.then(current_tgid_pid).flatten();
+        let (last, old) = {
             let mut st = shp.state.lock();
             let mut p = shp.perm().lock.lock();
-            if open {
+            let old = if open {
                 st.dtim = now;
-                st.lpid = pid;
-            }
+                core::mem::replace(&mut st.lpid, pid)
+            } else {
+                None
+            };
             st.nattch -= 1;
             let last = st.nattch == 0 && p.mode & SHM_DEST != 0;
             if last {
                 p.deleted = true;
             }
-            last.then_some(p.id)
+            (last.then_some(p.id), old)
         };
+        drop(old);
         if let Some(id) = last {
             if let Some(ns) = shp.ns.upgrade() {
                 ns.shm_ids().remove_obj(id, &self.seg);
@@ -713,10 +716,17 @@ fn proc_sysvipc_shm(m: &mut SeqBuf) -> Result<(), KernelError> {
             let st = s.state.lock();
             let l = p.lock.lock();
             (
-                l.uid, l.gid, l.mode, st.lpid, st.nattch, st.atim, st.dtim, l.ctime,
+                l.uid,
+                l.gid,
+                l.mode,
+                st.lpid.as_deref().map_or(0, Pid::vnr) as i32,
+                st.nattch,
+                st.atim,
+                st.dtim,
+                l.ctime,
             )
         };
-        let vnr = |pid: i32| crate::task::pid::vnr(pid as u64) as i32;
+        let cpid = s.cpid.as_deref().map_or(0, Pid::vnr) as i32;
         let _ = writeln!(
             m,
             "{:>10} {:>10}  {:>4o} {:>21} {:>5} {:>5}  {:>5} {:>5} {:>5} {:>5} {:>5} {:>10} {:>10} {:>10} {:>21} {:>21}",
@@ -724,8 +734,8 @@ fn proc_sysvipc_shm(m: &mut SeqBuf) -> Result<(), KernelError> {
             id,
             mode,
             s.segsz,
-            vnr(s.cpid),
-            vnr(lpid),
+            cpid,
+            lpid,
             nattch,
             uid,
             gid,
