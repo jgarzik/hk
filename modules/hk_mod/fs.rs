@@ -8,10 +8,10 @@ use core::sync::atomic::AtomicU64;
 
 use crate::abi::{
     FS_REQUIRES_DEV, HkDentry, HkDentryOps, HkDirCtx, HkExportOps, HkFile, HkFound, HkFsHandle,
-    HkFsOps, HkIattr, HkInode, HkInodeAttr, HkMapBh, HkSb, HkStatFs, HkTimespec, hk_bdev_bread,
-    hk_bdev_getblk, hk_clean_bdev_aliases, hk_dentry_d_time, hk_dentry_inode, hk_dentry_set_d_time,
-    hk_dir_emit, hk_dir_pos, hk_dir_set_pos, hk_file_inode, hk_icache_iget5, hk_icache_insert,
-    hk_icache_lookup, hk_icache_lookup_ino, hk_icache_rehash, hk_icache_remove,
+    HkFsOps, HkIattr, HkInode, HkInodeAttr, HkMapBh, HkRcuInode, HkSb, HkStatFs, HkTimespec,
+    hk_bdev_bread, hk_bdev_getblk, hk_clean_bdev_aliases, hk_dentry_d_time, hk_dentry_inode,
+    hk_dentry_set_d_time, hk_dir_emit, hk_dir_pos, hk_dir_set_pos, hk_file_inode, hk_icache_iget5,
+    hk_icache_insert, hk_icache_lookup, hk_icache_lookup_ino, hk_icache_rehash, hk_icache_remove,
     hk_inode_balance_dirty_pages, hk_inode_blkbits, hk_inode_block_truncate_page,
     hk_inode_cont_expand, hk_inode_data, hk_inode_dec_nlink, hk_inode_dio_wait,
     hk_inode_filemap_write_and_wait_range, hk_inode_gen, hk_inode_gid, hk_inode_inc_iversion,
@@ -22,14 +22,16 @@ use crate::abi::{
     hk_inode_set_mode_perm, hk_inode_set_nlink, hk_inode_set_size, hk_inode_set_times_raw,
     hk_inode_set_uid_gid, hk_inode_size, hk_inode_sync_metadata, hk_inode_times,
     hk_inode_truncate_pagecache, hk_inode_truncate_setsize, hk_inode_uid, hk_inode_write_now,
-    hk_name_hash_nocase, hk_register_fs, hk_sb_alloc_ino, hk_sb_bdev, hk_sb_blocksize,
-    hk_sb_blocksize_bits, hk_sb_bread, hk_sb_flag_word, hk_sb_flags, hk_sb_fs_info, hk_sb_getblk,
-    hk_sb_is_rdonly, hk_sb_min_blocksize, hk_sb_set_blocksize, hk_sb_set_fs_info,
-    hk_sb_set_maxbytes, hk_sb_set_root, hk_sb_set_sync_flags, hk_sb_sync_filesystem,
-    hk_simple_fsync_noflush, hk_unregister_fs,
+    hk_name_hash_nocase, hk_rcu_inode_data, hk_rcu_inode_gid, hk_rcu_inode_ino,
+    hk_rcu_inode_iversion, hk_rcu_inode_mode, hk_rcu_inode_rdev, hk_rcu_inode_uid, hk_register_fs,
+    hk_sb_alloc_ino, hk_sb_bdev, hk_sb_blocksize, hk_sb_blocksize_bits, hk_sb_bread,
+    hk_sb_flag_word, hk_sb_flags, hk_sb_fs_info, hk_sb_getblk, hk_sb_is_rdonly,
+    hk_sb_min_blocksize, hk_sb_set_blocksize, hk_sb_set_fs_info, hk_sb_set_maxbytes,
+    hk_sb_set_root, hk_sb_set_sync_flags, hk_sb_sync_filesystem, hk_simple_fsync_noflush,
+    hk_unregister_fs,
 };
 use crate::blk::{Bdev, Bh, MapBh};
-use crate::err::{EIO, ENOENT, ENOMEM, EOPNOTSUPP, ModResult, check};
+use crate::err::{ECHILD, EIO, ENOENT, ENOMEM, EOPNOTSUPP, ModResult, check};
 
 /// Borrowed output emitter passed to [`FileSystem::show_options`].
 pub struct OptionsEmitter {
@@ -134,6 +136,7 @@ pub trait FileSystem: 'static {
     const HAS_GETATTR: bool = false;
     const HAS_XATTRS: bool = false;
     const HAS_D_OPS: bool = false;
+    const HAS_D_REVALIDATE_RCU: bool = false;
     const HAS_EXPORT_OPS: bool = false;
 
     fn fill_super(sb: Sb, opts: &[u8]) -> ModResult<()>;
@@ -251,6 +254,14 @@ pub trait FileSystem: 'static {
     }
     fn d_revalidate(_dir: Inode, _dentry: Dentry, _inode: Option<Inode>, _flags: u32) -> i32 {
         1
+    }
+    fn d_revalidate_rcu(
+        _dir: RcuInode,
+        _dentry: Dentry,
+        _inode: Option<RcuInode>,
+        _flags: u32,
+    ) -> i32 {
+        ECHILD
     }
 
     fn encode_fh(_inode: Inode, _fh: &mut [u32]) -> EncodeFhResult {
@@ -834,6 +845,25 @@ impl FsHandle {
             F::d_revalidate(dir_ref, dentry_ref, inode_opt, flags)
         }
 
+        extern "C" fn tramp_d_revalidate_rcu<F: FileSystem>(
+            dir: *const HkRcuInode,
+            dentry: *const HkDentry,
+            inode: *const HkRcuInode,
+            flags: u32,
+        ) -> i32 {
+            // SAFETY: kernel passes valid RCU-borrowed `dir` and `dentry`; `inode` may be null.
+            let dir_ref = unsafe { RcuInode::from_raw(dir) };
+            // SAFETY: `dentry` is live under the RCU guard.
+            let dentry_ref = unsafe { Dentry::from_raw(dentry) };
+            let inode_opt = if inode.is_null() {
+                None
+            } else {
+                // SAFETY: non-null `inode` is valid under the RCU guard.
+                Some(unsafe { RcuInode::from_raw(inode) })
+            };
+            F::d_revalidate_rcu(dir_ref, dentry_ref, inode_opt, flags)
+        }
+
         extern "C" fn tramp_encode_fh<F: FileSystem>(
             inode: *const HkInode,
             fh: *mut u32,
@@ -994,6 +1024,7 @@ impl FsHandle {
                 d_hash: Some(tramp_d_hash::<F>),
                 d_compare: Some(tramp_d_compare::<F>),
                 d_revalidate: Some(tramp_d_revalidate::<F>),
+                d_revalidate_rcu: F::HAS_D_REVALIDATE_RCU.then_some(tramp_d_revalidate_rcu::<F>),
             };
         }
         if F::HAS_EXPORT_OPS {
@@ -1594,6 +1625,71 @@ impl Inode {
     pub fn icache_rehash(self, hashval: u64) {
         // SAFETY: `self.0` is valid.
         unsafe { hk_icache_rehash(self.0, hashval) };
+    }
+}
+
+/// RCU-borrowed inode handle passed into [`FileSystem::d_revalidate_rcu`].
+///
+/// Exposes only the drop-glue-free fields (`ino`, `mode`, `uid`, `gid`,
+/// `iversion`, `rdev`) and RCU-freed private `data` that remain valid
+/// concurrently with `destroy_inode`.
+#[derive(Clone, Copy)]
+pub struct RcuInode(*const HkRcuInode);
+
+impl RcuInode {
+    /// Wrap a borrowed `*const HkRcuInode` from a `d_revalidate_rcu` callback.
+    ///
+    /// # Safety
+    /// `ptr` must be valid for the duration of the RCU callback.
+    pub unsafe fn from_raw(ptr: *const HkRcuInode) -> Self {
+        Self(ptr)
+    }
+
+    pub fn ino(self) -> u64 {
+        // SAFETY: `self.0` is valid under the RCU guard.
+        unsafe { hk_rcu_inode_ino(self.0) }
+    }
+
+    pub fn mode(self) -> u16 {
+        // SAFETY: `self.0` is valid under the RCU guard.
+        unsafe { hk_rcu_inode_mode(self.0) }
+    }
+
+    pub fn uid(self) -> u32 {
+        // SAFETY: `self.0` is valid under the RCU guard.
+        unsafe { hk_rcu_inode_uid(self.0) }
+    }
+
+    pub fn gid(self) -> u32 {
+        // SAFETY: `self.0` is valid under the RCU guard.
+        unsafe { hk_rcu_inode_gid(self.0) }
+    }
+
+    pub fn iversion(self) -> u64 {
+        // SAFETY: `self.0` is valid under the RCU guard.
+        unsafe { hk_rcu_inode_iversion(self.0) }
+    }
+
+    pub fn rdev(self) -> u64 {
+        // SAFETY: `self.0` is valid under the RCU guard.
+        unsafe { hk_rcu_inode_rdev(self.0) }
+    }
+
+    /// Borrow private inode data attached via `Sb::new_inode::<T>`.
+    ///
+    /// # Safety
+    /// Caller must ensure `T` matches the type originally attached to this inode
+    /// and that the returned reference does not outlive the RCU callback.
+    pub unsafe fn data<'a, T: Send + Sync + 'static>(self) -> Option<&'a T> {
+        // SAFETY: `self.0` is valid under the RCU guard; private data is freed
+        // only in `i_callback` after the grace period.
+        let p = unsafe { hk_rcu_inode_data(self.0) };
+        if p.is_null() {
+            None
+        } else {
+            // SAFETY: caller guarantees type matches and borrow stays within RCU guard.
+            Some(unsafe { &*p.cast::<T>() })
+        }
     }
 }
 

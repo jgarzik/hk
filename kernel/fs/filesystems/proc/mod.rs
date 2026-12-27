@@ -292,9 +292,9 @@ pub(super) fn set_data(inode: &InodeRef, mut data: ProcfsInodeData) -> Result<()
     inode.set_data(data)
 }
 
-/// `proc_revalidate` under `LOOKUP_RCU` (Linux `pid_revalidate`,
+/// `proc_revalidate_rcu` under `LOOKUP_RCU` (Linux `pid_revalidate`,
 /// `tid_fd_revalidate`, `proc_sys_revalidate`, `proc_net_d_revalidate`).
-fn revalidate_rcu(inode: &Inode) -> Result<bool, KernelError> {
+fn revalidate_rcu(inode: crate::fs::inode::RcuInode<'_>) -> Result<bool, KernelError> {
     use ProcfsInodeData as D;
     let d = inode.data::<D>().ok_or(KernelError::NoChild)?;
     match d {
@@ -483,6 +483,7 @@ static PROCFS_SUPER_OPS: ProcfsSuperOps = ProcfsSuperOps;
 static PROC_DENTRY_OPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps {
     d_compare: Some(proc_sysctl::compare),
     d_revalidate: Some(proc_revalidate),
+    d_revalidate_rcu: Some(proc_revalidate_rcu),
     d_delete: Some(proc_d_delete),
     ..crate::fs::dentry::DentryOps::NONE
 };
@@ -501,15 +502,24 @@ fn proc_revalidate(
     _: &Inode,
     _: &Dentry,
     inode: Option<&Inode>,
-    flags: crate::fs::dentry::LookupBits,
+    _: crate::fs::dentry::LookupBits,
 ) -> Result<bool, KernelError> {
     let Some(inode) = inode else {
         return Ok(false);
     };
-    if flags.contains(crate::fs::dentry::LookupBits::RCU) {
-        return revalidate_rcu(inode);
-    }
     Ok(revalidate_ref(inode))
+}
+
+fn proc_revalidate_rcu(
+    _: crate::fs::inode::RcuInode<'_>,
+    _: &Dentry,
+    inode: Option<crate::fs::inode::RcuInode<'_>>,
+    _: crate::fs::dentry::LookupBits,
+) -> Result<bool, KernelError> {
+    let Some(inode) = inode else {
+        return Ok(false);
+    };
+    revalidate_rcu(inode)
 }
 
 fn proc_kill_sb(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {

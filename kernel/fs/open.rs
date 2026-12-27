@@ -744,8 +744,22 @@ mod tests {
         Ok(true)
     }
 
+    fn reval_rcu(
+        _: crate::fs::inode::RcuInode<'_>,
+        _: &Dentry,
+        i: Option<crate::fs::inode::RcuInode<'_>>,
+        f: LookupBits,
+    ) -> Result<bool, KernelError> {
+        if i.is_some_and(|i| i.ino() == SEEN) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            BITS.store(f.bits(), Ordering::Relaxed);
+        }
+        Ok(true)
+    }
+
     static OPS: DentryOps = DentryOps {
         d_revalidate: Some(reval),
+        d_revalidate_rcu: Some(reval_rcu),
         ..DentryOps::NONE
     };
 

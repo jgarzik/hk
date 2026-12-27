@@ -10,9 +10,16 @@ pub struct HkSb {
     _opaque: [u8; 0],
 }
 
-/// Opaque handle to a kernel `Inode`.
+/// Opaque handle to a kernel `Inode` (ref-counted / live).
 #[repr(C)]
 pub struct HkInode {
+    _opaque: [u8; 0],
+}
+
+/// Opaque handle to an RCU-borrowed kernel `Inode` (`RcuInode`) restricted to
+/// drop-glue-free fields during `d_revalidate_rcu`.
+#[repr(C)]
+pub struct HkRcuInode {
     _opaque: [u8; 0],
 }
 
@@ -216,12 +223,23 @@ pub struct HkDentryOps {
             name_len: usize,
         ) -> bool,
     >,
-    /// Returns: >0 valid, 0 invalid (drop), <0 negative errno (e.g. -ECHILD in RCU).
+    /// Ref-mode revalidation: >0 valid, 0 invalid (drop), <0 negative errno.
     pub d_revalidate: Option<
         extern "C" fn(
             dir: *const HkInode,
             dentry: *const HkDentry,
             inode: *const HkInode,
+            lookup_bits: u32,
+        ) -> i32,
+    >,
+    /// RCU-walk revalidation over drop-glue-free `HkRcuInode` handles (never
+    /// sleeps): >0 valid, 0 invalid, <0 negative errno (e.g. -ECHILD).
+    /// When `None`, the kernel falls back to ref-mode `d_revalidate` with `-ECHILD`.
+    pub d_revalidate_rcu: Option<
+        extern "C" fn(
+            dir: *const HkRcuInode,
+            dentry: *const HkDentry,
+            inode: *const HkRcuInode,
             lookup_bits: u32,
         ) -> i32,
     >,
@@ -233,6 +251,7 @@ impl HkDentryOps {
         d_hash: None,
         d_compare: None,
         d_revalidate: None,
+        d_revalidate_rcu: None,
     };
 }
 

@@ -753,7 +753,8 @@ impl Mount {
         let mp = child.get_mountpoint(&*g)?;
         let ino = {
             let rcu = crate::sync::rcu::read_lock();
-            mp.d_inode_rcu(&rcu).map_or(1, |i| i.ino)
+            mp.d_inode_rcu(&rcu)
+                .map_or(1, crate::fs::inode::RcuInode::ino)
         };
         Some((mp.name().to_vec(), ino))
     }

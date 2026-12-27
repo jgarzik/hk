@@ -16,8 +16,8 @@ use crate::fs::direct_io::{self, DirectIoOps};
 use crate::fs::fhandle::{Encoded, ExportOps};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::inode::{
-    DevId, Found, Iattr, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, TimeUpdate, Timespec,
-    generic_fillattr, generic_update_time, setattr_copy, setattr_prepare,
+    DevId, Found, Iattr, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, RcuInode, TimeUpdate,
+    Timespec, generic_fillattr, generic_update_time, setattr_copy, setattr_prepare,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::pageio::buffer::{self, MapBh, MappingMetadataBhs};
@@ -37,7 +37,7 @@ use super::super::fs_abi::{
     HK_ATTR_FORCE, HK_ATTR_GID, HK_ATTR_KILL_SGID, HK_ATTR_KILL_SUID, HK_ATTR_MODE, HK_ATTR_MTIME,
     HK_ATTR_MTIME_SET, HK_ATTR_OPEN, HK_ATTR_SIZE, HK_ATTR_TOUCH, HK_ATTR_UID, HK_TIME_ATIME,
     HK_TIME_MTIME_CTIME, HkDentry, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr, HkInode,
-    HkInodeAttr, HkMapBh, HkSb, HkStatFs, HkTimespec,
+    HkInodeAttr, HkMapBh, HkRcuInode, HkSb, HkStatFs, HkTimespec,
 };
 use super::super::loader::Module;
 use super::super::{errno_to_err, errno_to_result};
@@ -296,6 +296,7 @@ fn fs_of_inode(inode: &Inode) -> Option<&ModuleFs> {
 pub(crate) struct ModuleFs {
     pub(crate) ops: HkFsOps,
     has_d_ops: bool,
+    has_d_revalidate_rcu: bool,
 }
 
 /// Opaque registration handle returned to `hk_register_fs` / `hk_unregister_fs`.
@@ -314,6 +315,14 @@ static MOD_DENTRY_OPS: DentryOps = DentryOps {
     d_hash: Some(mod_d_hash),
     d_compare: Some(mod_d_compare),
     d_revalidate: Some(mod_d_revalidate),
+    ..DentryOps::NONE
+};
+
+static MOD_DENTRY_OPS_RCU: DentryOps = DentryOps {
+    d_hash: Some(mod_d_hash),
+    d_compare: Some(mod_d_compare),
+    d_revalidate: Some(mod_d_revalidate),
+    d_revalidate_rcu: Some(mod_d_revalidate_rcu),
     ..DentryOps::NONE
 };
 
@@ -371,6 +380,34 @@ fn mod_d_revalidate(
         return Ok(rc != 0);
     }
     Ok(true)
+}
+
+fn mod_d_revalidate_rcu(
+    dir: RcuInode<'_>,
+    dentry: &Dentry,
+    inode: Option<RcuInode<'_>>,
+    flags: LookupBits,
+) -> Result<bool, KernelError> {
+    // Reach the filesystem via `dentry.superblock()` (whose `Weak<SuperBlock>`
+    // outlives RCU readers until `Dentry::drop` after the grace period) rather
+    // than `dir.superblock()`, which `destroy_inode` drops immediately.
+    if let Some(sb) = dentry.superblock()
+        && let Some(fs) = fs_of_sb(&sb)
+        && let Some(f) = fs.ops.d_ops.d_revalidate_rcu
+    {
+        let i_ptr = inode.map_or(core::ptr::null(), |i| i.as_ptr().cast::<HkRcuInode>());
+        let rc = f(
+            dir.as_ptr().cast::<HkRcuInode>(),
+            core::ptr::from_ref(dentry).cast::<HkDentry>(),
+            i_ptr,
+            flags.bits(),
+        );
+        if rc < 0 {
+            return Err(errno_to_err(rc));
+        }
+        return Ok(rc != 0);
+    }
+    Err(KernelError::NoChild)
 }
 
 impl ModuleFs {
@@ -1349,7 +1386,9 @@ fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     let fs = fc.fs_type.mod_fs.as_deref().ok_or(KernelError::NoDevice)?;
     let s_op = fs.s_ops();
     get_tree_bdev(fc, s_op, |sb| {
-        if fs.has_d_ops {
+        if fs.has_d_revalidate_rcu {
+            sb.set_d_op(&MOD_DENTRY_OPS_RCU);
+        } else if fs.has_d_ops {
             sb.set_d_op(&MOD_DENTRY_OPS);
         }
         let sb_data = try_arc(ModuleSbData {
@@ -1388,11 +1427,17 @@ pub(super) fn register_mod_fs(
         .map_err(|_| KernelError::OutOfMemory)?;
     name_buf.push_str(name_str);
 
+    let has_d_revalidate_rcu = ops.d_ops.d_revalidate_rcu.is_some();
     let has_d_ops = ops.d_ops.d_hash.is_some()
         || ops.d_ops.d_compare.is_some()
-        || ops.d_ops.d_revalidate.is_some();
+        || ops.d_ops.d_revalidate.is_some()
+        || has_d_revalidate_rcu;
 
-    let mfs = try_box(ModuleFs { ops, has_d_ops })?;
+    let mfs = try_box(ModuleFs {
+        ops,
+        has_d_ops,
+        has_d_revalidate_rcu,
+    })?;
     let fs_type = try_arc(FileSystemType {
         name: Cow::Owned(name_buf),
         fs_flags: ops.fs_flags,

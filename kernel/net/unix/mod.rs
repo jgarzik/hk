@@ -527,7 +527,7 @@ fn find_bsd(inode: &crate::fs::Inode) -> Option<Arc<UnixSock>> {
             // bucket's spin lock (Linux d_backing_inode == i)
             p.dentry
                 .d_inode_rcu(&crate::sync::rcu::read_lock())
-                .is_some_and(|i| core::ptr::eq(i, inode))
+                .is_some_and(|i| i.ptr_eq(inode))
         })
     });
     drop(b);

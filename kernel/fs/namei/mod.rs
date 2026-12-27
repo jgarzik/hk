@@ -717,7 +717,7 @@ impl<'a> Nd<'a> {
     /// The last name is looked up in `dir` (Linux link_path_walk's end:
     /// nd->dir_mode, nd->dir_vfsuid); its mode and owner are atomics,
     /// read in RCU mode too
-    fn set_dir(&self, dir: &Inode) {
+    fn set_dir(&self, dir: crate::fs::inode::RcuInode<'_>) {
         self.dir.set((dir.mode().raw(), dir.uid()));
     }
 
@@ -872,7 +872,7 @@ impl<'a> Nd<'a> {
         while let Some(c) = w.next()? {
             let dir = may_lookup(&self.cred(), &cur.dentry)?;
             if c.last {
-                self.set_dir(&dir);
+                self.set_dir(dir.as_rcu());
             }
             let found = match w.name(&c)? {
                 b"." => None,
@@ -1777,8 +1777,22 @@ mod tests {
         }
     }
 
+    fn reval_rcu(
+        _: crate::fs::inode::RcuInode<'_>,
+        _: &Dentry,
+        i: Option<crate::fs::inode::RcuInode<'_>>,
+        _: LookupBits,
+    ) -> Result<bool, KernelError> {
+        match i.map(crate::fs::inode::RcuInode::ino) {
+            None | Some(STALE) => Ok(false),
+            Some(BROKEN) => Err(KernelError::Io),
+            Some(_) => Ok(true),
+        }
+    }
+
     static OPS: DentryOps = DentryOps {
         d_revalidate: Some(reval),
+        d_revalidate_rcu: Some(reval_rcu),
         ..DentryOps::NONE
     };
 

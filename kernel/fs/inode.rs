@@ -1630,33 +1630,9 @@ impl Inode {
         mnt.put_write();
     }
 
-    /// An access through `mnt` would change the atime (Linux
-    /// atime_needs_update)
-    pub fn atime_needs_update(&self, mnt: &super::mount::Mount) -> bool {
-        self.atime_update(mnt).is_some()
-    }
-
     /// The new atime an access through `mnt` sets, if any
     fn atime_update(&self, mnt: &super::mount::Mount) -> Option<Timespec> {
-        use super::mount::{MNT_NOATIME, MNT_NODIRATIME, MNT_RELATIME};
-        let f = mnt.flags();
-        if f & MNT_NOATIME != 0
-            || (f & MNT_NODIRATIME != 0 && self.mode().is_dir())
-            || mnt.is_readonly()
-        {
-            return None;
-        }
-        let now = current_time();
-        let atime = self.atime();
-        let stale = |t: Timespec| (t.sec, t.nsec) >= (atime.sec, atime.nsec);
-        let relatime_ok = stale(self.mtime())
-            || stale(self.ctime())
-            || now.sec.wrapping_sub(atime.sec) >= 24 * 60 * 60;
-        if (f & MNT_RELATIME != 0 && !relatime_ok) || (now.sec, now.nsec) == (atime.sec, atime.nsec)
-        {
-            return None;
-        }
-        Some(now)
+        atime_update_fields(self.mode(), self.atime(), self.mtime(), self.ctime(), mnt)
     }
 
     /// ctime becomes the current time (Linux inode_set_ctime_current).
@@ -2507,6 +2483,59 @@ impl<'g> RcuInode<'g> {
         Self(ptr, core::marker::PhantomData)
     }
 
+    /// Raw pointer to the underlying `Inode` (for identity comparison or ABI
+    /// handles).
+    #[inline]
+    pub fn as_ptr(self) -> *const Inode {
+        self.0.as_ptr().cast_const()
+    }
+
+    /// True if this RCU view points at the same `Inode` as `other`.
+    #[inline]
+    pub fn ptr_eq(self, other: &Inode) -> bool {
+        core::ptr::eq(self.0.as_ptr(), other)
+    }
+
+    /// Inode number (`ino`, immutable after init).
+    #[inline]
+    pub fn ino(self) -> InodeId {
+        // SAFETY: `self.0` stays allocated for `'g`; `ino` is `u64` (no drop
+        // glue, immutable after init).
+        unsafe { (*self.0.as_ptr()).ino }
+    }
+
+    /// Change counter (`i_version`, lock-free atomic load).
+    #[inline]
+    pub fn iversion(self) -> u64 {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_version` is `AtomicU64`.
+        let v = unsafe { &(*self.0.as_ptr()).i_version };
+        v.load(Ordering::Acquire)
+    }
+
+    /// True if an access through `mnt` would update atime (Linux
+    /// `atime_needs_update`), reading only lock-free timestamp/mode atomics.
+    pub fn atime_needs_update(self, mnt: &super::mount::Mount) -> bool {
+        // SAFETY: `self.0` stays allocated for `'g`; `atime`, `mtime`, `ctime`
+        // are `InodeTime` (two atomics, no drop glue, untouched by `destroy_inode`).
+        let (atime, mtime, ctime) = unsafe {
+            let p = self.0.as_ptr();
+            ((*p).atime.get(), (*p).mtime.get(), (*p).ctime.get())
+        };
+        atime_update_fields(self.mode(), atime, mtime, ctime, mnt).is_some()
+    }
+
+    /// Cached symlink target (`i_link`), if present.
+    ///
+    /// Safe under RCU: `i_link` is set once before publish and dropped only in
+    /// `i_callback` after the grace period that `'g` holds off.
+    #[inline]
+    pub fn i_link(self) -> Option<&'g [u8]> {
+        // SAFETY: `self.0` stays allocated for `'g`; `i_link` is untouched by
+        // `destroy_inode` and dropped only in `i_callback`.
+        let slot = unsafe { &(*self.0.as_ptr()).i_link };
+        slot.get().map(|b| &**b)
+    }
+
     /// Device ID for character/block devices (`rdev`, immutable after init).
     #[inline]
     pub fn rdev(self) -> DevId {
@@ -2603,6 +2632,30 @@ impl<'g> RcuInode<'g> {
         let slot = unsafe { &(*self.0.as_ptr()).i_private };
         slot.get()?.downcast_ref::<T>()
     }
+}
+
+/// Shared relatime / noatime check used by both `Inode::atime_update` and
+/// `RcuInode::atime_needs_update`.
+fn atime_update_fields(
+    mode: InodeMode,
+    atime: Timespec,
+    mtime: Timespec,
+    ctime: Timespec,
+    mnt: &super::mount::Mount,
+) -> Option<Timespec> {
+    use super::mount::{MNT_NOATIME, MNT_NODIRATIME, MNT_RELATIME};
+    let f = mnt.flags();
+    if f & MNT_NOATIME != 0 || (f & MNT_NODIRATIME != 0 && mode.is_dir()) || mnt.is_readonly() {
+        return None;
+    }
+    let now = current_time();
+    let stale = |t: Timespec| (t.sec, t.nsec) >= (atime.sec, atime.nsec);
+    let relatime_ok =
+        stale(mtime) || stale(ctime) || now.sec.wrapping_sub(atime.sec) >= 24 * 60 * 60;
+    if (f & MNT_RELATIME != 0 && !relatime_ok) || (now.sec, now.nsec) == (atime.sec, atime.nsec) {
+        return None;
+    }
+    Some(now)
 }
 
 /// Compile-time check that every non-`i_callback` field projected by

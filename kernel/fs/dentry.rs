@@ -203,15 +203,17 @@ pub struct DentryOps {
     /// d_compare)
     pub d_compare: Option<CompareFn>,
     /// A cached dentry in directory `dir`, positive or negative
-    /// (`inode` None), is still good for the lookup whose flags are
-    /// given (Linux d_revalidate(dir, name, dentry, flags)): Ok(false)
-    /// drops it and the name is looked up again. With
-    /// [`LookupBits::RCU`] an RCU walk asks: the dentry, `dir` and
-    /// `inode` are borrowed with no reference and may be torn down
-    /// already, so only fields with no drop glue may be read (`Inode`);
-    /// ECHILD where that is not enough, and the walk asks again in ref
-    /// mode.
+    /// (`inode` None), is still good for a ref-mode lookup whose flags are
+    /// given (Linux `d_revalidate(dir, name, dentry, flags)` without
+    /// `LOOKUP_RCU`): `Ok(false)` drops it and the name is looked up again.
     pub d_revalidate: Option<RevalidateFn>,
+    /// RCU-walk counterpart to [`DentryOps::d_revalidate`] (Linux
+    /// `d_revalidate` with `LOOKUP_RCU`): `dir` and `inode` are [`super::inode::RcuInode`]
+    /// views restricted to drop-glue-free fields; nothing may sleep; return
+    /// `Err(ECHILD)` to fall back to ref-mode [`DentryOps::d_revalidate`].
+    /// When `None` and `d_revalidate` is `Some`, [`Dentry::revalidate_rcu`]
+    /// automatically returns `Err(ECHILD)`.
+    pub d_revalidate_rcu: Option<RevalidateRcuFn>,
     /// A dentry no one holds any more is killed, not kept cached (Linux
     /// d_delete, asked by retain_dentry at the last dput of any hashed
     /// dentry: ramfs's always_delete_dentry, proc_sys_delete). A
@@ -245,9 +247,18 @@ pub type ManageFn = fn(&Path, bool, bool) -> Result<(), KernelError>;
 pub type CompareFn = fn(dentry: &Dentry, stored: &[u8], name: &[u8]) -> bool;
 
 /// [`DentryOps::d_revalidate`]: the directory, the dentry, its inode
-/// as the caller read it (None: negative), the lookup's flags
+/// as the caller read it (None: negative), the lookup's flags (ref mode).
 pub type RevalidateFn =
     fn(&Inode, &Dentry, Option<&Inode>, LookupBits) -> Result<bool, KernelError>;
+
+/// [`DentryOps::d_revalidate_rcu`]: RCU-walk revalidation over drop-glue-free
+/// [`super::inode::RcuInode`] views.
+pub type RevalidateRcuFn = fn(
+    super::inode::RcuInode<'_>,
+    &Dentry,
+    Option<super::inode::RcuInode<'_>>,
+    LookupBits,
+) -> Result<bool, KernelError>;
 
 bitflags::bitflags! {
     /// What a d_revalidate learns of the lookup asking (Linux nd->flags
@@ -295,6 +306,7 @@ impl DentryOps {
         d_hash: None,
         d_compare: None,
         d_revalidate: None,
+        d_revalidate_rcu: None,
         d_delete: None,
         d_prune: None,
         d_manage: None,
@@ -866,23 +878,23 @@ impl Dentry {
     /// took it off this dentry: then it is negative
     pub fn get_inode(&self) -> Option<InodeRef> {
         let g = crate::sync::rcu::read_lock();
-        self.d_inode_rcu(&g).and_then(Inode::igrab)
+        self.d_inode_rcu(&g).and_then(super::inode::RcuInode::igrab)
     }
 
-    /// Its inode, borrowed for an RCU read guard with no reference
-    /// (Linux READ_ONCE(dentry->d_inode) in an RCU walk), None when
-    /// negative: what it was at the read, which a walk confirms with
-    /// `d_seq` (the inode changes inside a write section). Only the
-    /// inode's fields with no drop glue may be read through it (atomics,
-    /// `ino`, `i_op`): it may be torn down already (`inode::Inode`).
-    pub fn d_inode_rcu<'g>(&self, _g: &'g RcuReadGuard) -> Option<&'g Inode> {
+    /// Its inode as a drop-glue-free [`super::inode::RcuInode`] view for an
+    /// RCU read guard with no reference (Linux `READ_ONCE(dentry->d_inode)`
+    /// in an RCU walk), `None` when negative: what it was at the read, which
+    /// a walk confirms with `d_seq` (the inode changes inside a write
+    /// section).
+    pub fn d_inode_rcu<'g>(&self, _g: &'g RcuReadGuard) -> Option<super::inode::RcuInode<'g>> {
         let p = self.d_inode.load(Ordering::Acquire);
+        let nn = NonNull::new(p)?;
         // SAFETY: a non-null `d_inode` held a counted reference when it
         // was read, under the guard; a writer clears the pointer before
         // it drops that reference, and an inode's memory is freed a
         // grace period after its teardown (`inode::i_callback`, Linux
-        // i_callback), which `_g` holds off
-        unsafe { p.as_ref() }
+        // i_callback), which `_g` holds off.
+        Some(unsafe { super::inode::RcuInode::from_raw(nn) })
     }
 
     /// Point `d_inode` at `inode` (Linux __d_set_inode_and_type), under
@@ -961,10 +973,10 @@ impl Dentry {
         }
     }
 
-    /// Its filesystem's d_revalidate, else valid (Linux d_revalidate
-    /// without DCACHE_OP_REVALIDATE): in directory `dir`, `inode` its
-    /// inode as the caller read it, None for a negative dentry;
-    /// `flags` as [`DentryOps::d_revalidate`]
+    /// Its filesystem's `d_revalidate` in ref mode, else valid (Linux
+    /// `d_revalidate` without `DCACHE_OP_REVALIDATE`): in directory `dir`,
+    /// `inode` its inode as the caller read it, `None` for a negative dentry;
+    /// `flags` as [`DentryOps::d_revalidate`].
     pub fn revalidate(
         &self,
         dir: &Inode,
@@ -974,6 +986,29 @@ impl Dentry {
         match self.d_op.and_then(|o| o.d_revalidate) {
             Some(f) => f(dir, self, inode, flags),
             None => Ok(true),
+        }
+    }
+
+    /// Its filesystem's `d_revalidate_rcu` in an RCU walk (`LookupBits::RCU`).
+    ///
+    /// If the filesystem provides `d_revalidate` without `d_revalidate_rcu`,
+    /// returns `Err(KernelError::NoChild)` (`ECHILD`) so the walk falls back
+    /// to ref mode without ever fabricating `&Inode`.
+    pub fn revalidate_rcu(
+        &self,
+        dir: super::inode::RcuInode<'_>,
+        inode: Option<super::inode::RcuInode<'_>>,
+        flags: LookupBits,
+    ) -> Result<bool, KernelError> {
+        let Some(ops) = self.d_op else {
+            return Ok(true);
+        };
+        if let Some(f) = ops.d_revalidate_rcu {
+            f(dir, self, inode, flags)
+        } else if ops.d_revalidate.is_some() {
+            Err(KernelError::NoChild)
+        } else {
+            Ok(true)
         }
     }
 

@@ -25,13 +25,11 @@ use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use hk_mod::abi::{
     DT_DIR, DT_REG, FALLOC_FL_KEEP_SIZE, FS_REQUIRES_DEV, HkIattr, HkInode, HkInodeAttr, HkStatFs,
-    HkTimespec as Timespec, LOOKUP_CREATE, LOOKUP_RCU, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR,
-    S_IFREG,
+    HkTimespec as Timespec, LOOKUP_CREATE, LOOKUP_RENAME_TARGET, PAGE_SIZE, S_IFDIR, S_IFREG,
 };
 use hk_mod::blk::{Bdev, MapBh};
 use hk_mod::err::{
-    EBADF, ECHILD, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOMEM, ENOTBLK, ENOTDIR, EOPNOTSUPP,
-    ModResult,
+    EBADF, EFBIG, EINVAL, EIO, ENAMETOOLONG, ENOMEM, ENOTBLK, ENOTDIR, EOPNOTSUPP, ModResult,
 };
 use hk_mod::fs::{
     Dentry, DirCtx, File, FileSystem, Found, FsHandle, Inode, OwnedInode, Sb, name_hash_nocase,
@@ -674,9 +672,6 @@ fn vfat_d_compare(_d: Dentry, stored: &[u8], name: &[u8]) -> bool {
 }
 
 fn vfat_d_revalidate(dir: Inode, d: Dentry, inode: Option<Inode>, flags: u32) -> i32 {
-    if flags & LOOKUP_RCU != 0 {
-        return ECHILD;
-    }
     if inode.is_some() {
         return 1;
     }

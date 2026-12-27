@@ -10,7 +10,7 @@ use crate::export_symbol;
 use crate::fs::dentry::Dentry;
 use crate::fs::file::{DirContext, DirEntry, File};
 use crate::fs::icache;
-use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeRef};
+use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeRef, RcuInode};
 use crate::fs::pageio::buffer::{self, MappingMetadataBhs};
 use crate::fs::pageio::fs_writeback;
 use crate::fs::superblock::{SB_DIRSYNC, SB_SYNCHRONOUS, sb_flag_word};
@@ -18,7 +18,7 @@ use crate::mm::cache::filemap;
 
 use super::super::err_to_i32;
 use super::super::fs_abi::{
-    HkBdev, HkDentry, HkDirCtx, HkFile, HkFsHandle, HkFsOps, HkInode, HkSb, HkTimespec,
+    HkBdev, HkDentry, HkDirCtx, HkFile, HkFsHandle, HkFsOps, HkInode, HkRcuInode, HkSb, HkTimespec,
 };
 use super::bdev::{inode_ref, sb_ref};
 use super::fs_bridge::{
@@ -399,6 +399,100 @@ pub unsafe extern "C" fn hk_inode_ino(inode: *const HkInode) -> u64 {
     unsafe { inode_ref(inode) }.ino
 }
 export_symbol!(hk_inode_ino);
+
+/// Wrap a borrowed `*const HkRcuInode` as a drop-glue-free [`RcuInode`].
+///
+/// # Safety
+/// `inode` must be a non-null pointer to an `Inode` whose memory stays
+/// allocated for `'a` (e.g. passed into `d_revalidate_rcu` under an RCU guard).
+unsafe fn rcu_inode_view<'a>(inode: *const HkRcuInode) -> RcuInode<'a> {
+    // SAFETY: caller guarantees non-null valid `Inode` allocation for `'a`.
+    unsafe {
+        RcuInode::from_raw(core::ptr::NonNull::new_unchecked(
+            inode.cast::<Inode>().cast_mut(),
+        ))
+    }
+}
+
+/// Return an RCU-borrowed inode's inode number.
+///
+/// # Safety
+/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_rcu_inode_ino(inode: *const HkRcuInode) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { rcu_inode_view(inode) }.ino()
+}
+export_symbol!(hk_rcu_inode_ino);
+
+/// Return an RCU-borrowed inode's raw mode bits.
+///
+/// # Safety
+/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_rcu_inode_mode(inode: *const HkRcuInode) -> u16 {
+    // SAFETY: caller contract.
+    unsafe { rcu_inode_view(inode) }.mode().raw()
+}
+export_symbol!(hk_rcu_inode_mode);
+
+/// Return an RCU-borrowed inode's owner UID.
+///
+/// # Safety
+/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_rcu_inode_uid(inode: *const HkRcuInode) -> u32 {
+    // SAFETY: caller contract.
+    unsafe { rcu_inode_view(inode) }.uid()
+}
+export_symbol!(hk_rcu_inode_uid);
+
+/// Return an RCU-borrowed inode's owner GID.
+///
+/// # Safety
+/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_rcu_inode_gid(inode: *const HkRcuInode) -> u32 {
+    // SAFETY: caller contract.
+    unsafe { rcu_inode_view(inode) }.gid()
+}
+export_symbol!(hk_rcu_inode_gid);
+
+/// Return an RCU-borrowed inode's change counter (`i_version`).
+///
+/// # Safety
+/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_rcu_inode_iversion(inode: *const HkRcuInode) -> u64 {
+    // SAFETY: caller contract.
+    unsafe { rcu_inode_view(inode) }.iversion()
+}
+export_symbol!(hk_rcu_inode_iversion);
+
+/// Return an RCU-borrowed inode's encoded device number (`i_rdev`).
+///
+/// # Safety
+/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_rcu_inode_rdev(inode: *const HkRcuInode) -> u64 {
+    // SAFETY: caller contract.
+    u64::from(unsafe { rcu_inode_view(inode) }.rdev().to_user())
+}
+export_symbol!(hk_rcu_inode_rdev);
+
+/// Retrieve module's private data pointer attached to an RCU-borrowed inode.
+///
+/// # Safety
+/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_rcu_inode_data(inode: *const HkRcuInode) -> *mut c_void {
+    // SAFETY: caller contract; `i_private` is dropped only in `i_callback`
+    // after the RCU grace period.
+    unsafe { rcu_inode_view(inode) }
+        .data::<ModuleInodeData>()
+        .map_or(core::ptr::null_mut(), ModuleInodeData::ptr)
+}
+export_symbol!(hk_rcu_inode_data);
 
 /// Return `inode`'s raw mode bits.
 ///

@@ -333,7 +333,7 @@ fn d_inode_rcu_and_igrab() {
     {
         let g = crate::sync::rcu::read_lock();
         let b = a.d_inode_rcu(&g).unwrap();
-        assert!(core::ptr::eq(b, InodeRef::as_ptr(&i)) && InodeRef::count(&i) == n);
+        assert!(b.ptr_eq(&i) && InodeRef::count(&i) == n);
     }
     let got = a.get_inode().unwrap();
     assert!(InodeRef::ptr_eq(&got, &i) && InodeRef::count(&i) == n + 1);

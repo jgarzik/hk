@@ -347,22 +347,19 @@ static KERNFS_DOPS: crate::fs::dentry::DentryOps = crate::fs::dentry::DentryOps 
     ..crate::fs::dentry::DentryOps::NONE
 };
 
-/// Linux kernfs_dop_revalidate: ECHILD in an RCU walk; a negative
-/// dentry is valid while its directory's revision is the one its
-/// lookup saw (kernfs_dir_changed); a positive one while its node is
-/// active, still the child of `dir`'s node, matches the mount's
-/// namespace tag (if tagged), and has the dentry's name (a node's name
-/// and namespace tag can change via `rename_ns`, e.g. netdev rename /
-/// netns move).
+/// Linux kernfs_dop_revalidate: ref-mode only (`d_revalidate_rcu` is `None`,
+/// so RCU walks fall back with `ECHILD`). A negative dentry is valid while
+/// its directory's revision is the one its lookup saw (`kernfs_dir_changed`);
+/// a positive one while its node is active, still the child of `dir`'s node,
+/// matches the mount's namespace tag (if tagged), and has the dentry's name
+/// (a node's name and namespace tag can change via `rename_ns`, e.g. netdev
+/// rename / netns move).
 fn kernfs_revalidate(
     dir: &Inode,
     d: &crate::fs::dentry::Dentry,
     inode: Option<&Inode>,
-    flags: crate::fs::dentry::LookupBits,
+    _flags: crate::fs::dentry::LookupBits,
 ) -> Result<bool, KernelError> {
-    if flags.contains(crate::fs::dentry::LookupBits::RCU) {
-        return Err(KernelError::NoChild);
-    }
     let parent = knode(dir);
     let Some(inode) = inode else {
         return Ok(parent.is_none_or(|p| p.rev() == d.d_time()));

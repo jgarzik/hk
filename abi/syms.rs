@@ -161,7 +161,7 @@ macro_rules! hk_syms_blk_fs {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/fs.rs` (69 symbols).
+/// Exported kernel symbols from `kernel/module/exports/fs.rs` (76 symbols).
 #[macro_export]
 macro_rules! hk_syms_fs {
     ($($mode:tt)+) => {
@@ -236,6 +236,13 @@ macro_rules! hk_syms_fs {
             unsafe fn hk_dir_emit(ctx: *mut $crate::fs::HkDirCtx, pos: u64, ino: u64, ftype: u8, name: *const u8, len: usize) -> bool;
             unsafe fn hk_name_hash_nocase(name: *const u8, len: usize) -> u64;
             unsafe fn hk_simple_fsync_noflush(file: *const $crate::fs::HkFile, start: u64, end: u64, datasync: bool) -> i32;
+            unsafe fn hk_rcu_inode_ino(inode: *const $crate::fs::HkRcuInode) -> u64;
+            unsafe fn hk_rcu_inode_mode(inode: *const $crate::fs::HkRcuInode) -> u16;
+            unsafe fn hk_rcu_inode_uid(inode: *const $crate::fs::HkRcuInode) -> u32;
+            unsafe fn hk_rcu_inode_gid(inode: *const $crate::fs::HkRcuInode) -> u32;
+            unsafe fn hk_rcu_inode_iversion(inode: *const $crate::fs::HkRcuInode) -> u64;
+            unsafe fn hk_rcu_inode_rdev(inode: *const $crate::fs::HkRcuInode) -> u64;
+            unsafe fn hk_rcu_inode_data(inode: *const $crate::fs::HkRcuInode) -> *mut core::ffi::c_void;
         }
     };
 }
@@ -713,7 +720,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 375);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 376);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 382);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 383);
     }
 }
