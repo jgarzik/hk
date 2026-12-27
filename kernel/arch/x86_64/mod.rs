@@ -208,8 +208,8 @@ impl SchedArch for X86_64Arch {
 // Kernel Initialization Trait Implementations
 
 use crate::arch::{
-    ArchBusOps, EarlyConOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps, LocalTimerOps,
-    MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps,
+    ArchBusOps, EarlyConOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps, PlatformInfo,
+    PlatformOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps,
 };
 
 impl HaltOps for X86_64Arch {
@@ -268,6 +268,9 @@ impl EarlyConOps for X86_64Arch {
     }
 }
 
+/// Physical base address of the Local APIC discovered from ACPI MADT.
+static LAPIC_BASE: crate::sync::BootOnce<u64> = crate::sync::BootOnce::new();
+
 impl PlatformOps for X86_64Arch {
     fn numa_init() -> bool {
         // No SRAT: one node
@@ -283,8 +286,8 @@ impl PlatformOps for X86_64Arch {
 
     fn platform_info() -> Option<PlatformInfo> {
         let info = acpi::parse_acpi().ok()?;
+        LAPIC_BASE.set(info.lapic_base);
         Some(PlatformInfo {
-            interrupt_controller_base: info.lapic_base,
             cpus: info
                 .cpus
                 .iter()
@@ -293,6 +296,22 @@ impl PlatformOps for X86_64Arch {
                 .collect(),
             power_info: info.power_info,
         })
+    }
+
+    fn current_hw_cpu_id() -> HwCpuId {
+        HwCpuId::from(lapic::current_apic_id())
+    }
+
+    fn irq_init() {
+        let lapic_phys = *LAPIC_BASE.expect("LAPIC base not discovered from ACPI");
+        // SAFETY: the Local APIC MMIO page from ACPI MADT
+        let ic_virt =
+            unsafe { crate::mm::pgtable::ioremap::ioremap(lapic_phys, crate::mm::PAGE_SIZE) }
+                .unwrap_or_else(|e| panic!("cannot map the local APIC: {e:?}"));
+        // SAFETY: the LAPIC MMIO page just mapped, on the BSP, once
+        unsafe {
+            lapic::LocalApic::init(ic_virt as u64);
+        }
     }
 }
 
@@ -306,35 +325,13 @@ impl SmpOps for X86_64Arch {
     }
 }
 
-impl LocalTimerOps for X86_64Arch {
-    const TIMER_VECTOR: u8 = interrupts::LAPIC_TIMER_VECTOR;
-
-    unsafe fn init_local_interrupt_controller(base_virt: u64) {
-        // SAFETY: caller guarantees `base_virt` is the mapped LAPIC MMIO
-        // page, on the boot CPU before the others start
-        unsafe {
-            lapic::LocalApic::init(base_virt);
-        }
-    }
-
-    fn current_hw_cpu_id() -> HwCpuId {
-        HwCpuId::from(lapic::current_apic_id())
-    }
-
-    fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32 {
-        lapic::calibrate_and_start_timer(vector, interval_ms)
-    }
-}
-
 impl TimekeeperOps for X86_64Arch {
-    type ClockSource = tsc::TscClockSource;
-
-    fn init_clock_source() -> Option<Self::ClockSource> {
-        tsc::TscClockSource::new()
+    fn timer_init(interval_ms: u32) -> u32 {
+        lapic::calibrate_and_start_timer(interrupts::LAPIC_TIMER_VECTOR, interval_ms)
     }
 
-    fn clock_frequency(source: &Self::ClockSource) -> u64 {
-        source.frequency_hz()
+    fn clock_freq() -> Option<u64> {
+        Some(tsc::clock_freq())
     }
 
     fn read_cycles() -> u64 {
@@ -433,12 +430,6 @@ impl MemoryLayoutOps for X86_64Arch {
         let (start, end) = crate::mm::pgtable::swapper::image_range();
         mb.reserve(start, end - start);
         crate::arch::x86_64::multiboot2::boot_ranges(|_, s, e| mb.reserve(s, e.saturating_sub(s)));
-    }
-}
-
-impl ExceptionOps for X86_64Arch {
-    fn init_exceptions() {
-        // No-op on x86_64 - exception handling (IDT, PIC) is done in early_init()
     }
 }
 

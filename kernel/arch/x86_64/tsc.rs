@@ -6,51 +6,34 @@
 
 use crate::printkln;
 
-/// TSC clocksource implementation
-pub struct TscClockSource {
-    /// Calibrated TSC frequency in Hz
-    frequency_hz: u64,
+/// Return the calibrated TSC frequency in Hz (logging a warning once if
+/// invariant TSC is not reported by CPUID).
+pub fn clock_freq() -> u64 {
+    if !has_invariant_tsc() {
+        printkln!("TSC: Warning - invariant TSC not detected, clock may drift");
+    }
+    hz()
 }
 
-impl TscClockSource {
-    /// Detect TSC capabilities and calibrate frequency
-    ///
-    /// Always succeeds on x86-64 (TSC is mandatory). Logs a warning if
-    /// invariant TSC is not available (may drift with CPU power states).
-    pub fn new() -> Option<Self> {
-        if !has_invariant_tsc() {
-            printkln!("TSC: Warning - invariant TSC not detected, clock may drift");
-        }
-
-        // Calibrated against the PIT before the other CPUs started
-        Some(Self { frequency_hz: hz() })
+/// Read the current TSC value (ordered with `lfence`, Linux `rdtsc_ordered`).
+#[inline]
+pub fn read_tsc() -> u64 {
+    let low: u32;
+    let high: u32;
+    // SAFETY: `lfence; rdtsc` is an architectural timestamp counter read
+    // with no memory side effects.
+    unsafe {
+        // lfence: not before earlier loads (Linux rdtsc_ordered), so
+        // a timekeeper read never sees a count older than its base
+        ::core::arch::asm!(
+            "lfence",
+            "rdtsc",
+            out("eax") low,
+            out("edx") high,
+            options(nostack, preserves_flags)
+        );
     }
-
-    /// Get the calibrated TSC frequency in Hz
-    pub fn frequency_hz(&self) -> u64 {
-        self.frequency_hz
-    }
-
-    /// Read the current TSC value
-    #[inline]
-    pub fn read_tsc() -> u64 {
-        let low: u32;
-        let high: u32;
-        // SAFETY: `lfence; rdtsc` is an architectural timestamp counter read
-        // with no memory side effects.
-        unsafe {
-            // lfence: not before earlier loads (Linux rdtsc_ordered), so
-            // a timekeeper read never sees a count older than its base
-            ::core::arch::asm!(
-                "lfence",
-                "rdtsc",
-                out("eax") low,
-                out("edx") high,
-                options(nostack, preserves_flags)
-            );
-        }
-        (u64::from(high) << 32) | u64::from(low)
-    }
+    (u64::from(high) << 32) | u64::from(low)
 }
 
 /// Check CPUID for invariant TSC (constant rate across power states)
@@ -134,12 +117,6 @@ pub fn delay_ms(ms: u32) {
     while !span.over() {
         core::hint::spin_loop();
     }
-}
-
-/// Global function to read TSC (for use when TscClockSource isn't available)
-#[inline]
-pub fn read_tsc() -> u64 {
-    TscClockSource::read_tsc()
 }
 
 #[cfg(test)]

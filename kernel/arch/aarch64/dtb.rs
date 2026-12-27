@@ -32,25 +32,21 @@ pub fn boot_phys() -> u64 {
     DTB_PHYS.get_or(0)
 }
 
-/// What the device tree says of the machine's interrupt controller and
-/// CPUs
+/// What the device tree says of the machine's CPUs
 #[derive(Debug, PartialEq, Eq)]
 pub struct DtInfo {
-    /// Physical base of the GIC distributor
-    pub gic_base: u64,
     /// The CPUs' MPIDR affinities, the boot CPU's first
     pub cpus: Vec<HwCpuId>,
 }
 
-/// The machine's interrupt controller and CPUs. Without a usable DTB:
-/// QEMU virt's GIC, and the boot CPU alone, as nothing names another
+/// The machine's CPUs (and PCI INTx routing). Without a usable DTB:
+/// the boot CPU alone, as nothing names another
 pub fn parse_dtb() -> DtInfo {
     let dt = blob().and_then(|b| DeviceTree::from_fdt(b).ok());
     let boot = super::cpu::hw_id();
     let Some(dt) = dt else {
         crate::printkln!("DTB: none usable, booting CPU {boot:#x} alone");
         return DtInfo {
-            gic_base: GicDt::QEMU_VIRT_DIST.0,
             cpus: alloc::vec![boot],
         };
     };
@@ -63,12 +59,8 @@ pub fn parse_dtb() -> DtInfo {
         crate::printkln!("DTB: {} CPUs, using {NR_CPUS}", cpus.len());
         cpus.truncate(NR_CPUS);
     }
-    let gic = parse_gic(&dt).map_or(GicDt::QEMU_VIRT_DIST.0, |g| g.dist.0);
-    crate::printkln!("DTB: GIC at {:#x}, {} CPUs", gic, cpus.len());
-    DtInfo {
-        gic_base: gic,
-        cpus,
-    }
+    crate::printkln!("DTB: {} CPUs", cpus.len());
+    DtInfo { cpus }
 }
 
 /// A GICv3's register regions, as (physical base, size) (Linux

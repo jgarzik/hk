@@ -41,9 +41,8 @@ pub mod uapi;
 use core::arch::asm;
 
 use crate::arch::{
-    Arch, ArchBusOps, ContextOps, CpuOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps,
-    LocalTimerOps, MemoryLayoutOps, PlatformInfo, PlatformOps, PowerInfo, PowerOps, SchedArch,
-    SmpOps, TimekeeperOps, UserModeOps,
+    Arch, ArchBusOps, ContextOps, CpuOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps,
+    PlatformInfo, PlatformOps, PowerInfo, PowerOps, SchedArch, SmpOps, TimekeeperOps, UserModeOps,
 };
 
 /// AArch64 trap frame for saving/restoring CPU state on exception entry
@@ -233,11 +232,24 @@ impl PlatformOps for Aarch64Arch {
     fn platform_info() -> Option<PlatformInfo> {
         let dt = dtb::parse_dtb();
         Some(PlatformInfo {
-            interrupt_controller_base: dt.gic_base,
             cpus: dt.cpus,
             // PSCI, not ACPI power ports
             power_info: None,
         })
+    }
+
+    fn current_hw_cpu_id() -> HwCpuId {
+        cpu::hw_id()
+    }
+
+    fn irq_init() {
+        // ASID width and TLB tagging of the boot CPU
+        tlb::init_cpu();
+        // Debug state: no step, OS lock open
+        ptrace::debug_init_cpu();
+        // Initialize GIC (distributor, the boot CPU's redistributor and
+        // CPU interface)
+        gic::init();
     }
 }
 
@@ -253,50 +265,19 @@ impl SmpOps for Aarch64Arch {
     }
 }
 
-// LocalTimerOps trait implementation
+// TimekeeperOps trait implementation
 
-impl LocalTimerOps for Aarch64Arch {
-    const TIMER_VECTOR: u8 = 30; // GIC PPI 30 for physical timer
-
-    unsafe fn init_local_interrupt_controller(_base_virt: u64) {
-        // Done by `init_exceptions` (gic::init), and by each AP for itself
-    }
-
-    fn current_hw_cpu_id() -> HwCpuId {
-        cpu::hw_id()
-    }
-
-    fn calibrate_and_start_timer(_vector: u8, interval_ms: u32) -> u32 {
+impl TimekeeperOps for Aarch64Arch {
+    fn timer_init(interval_ms: u32) -> u32 {
         // Initialize timer (reads and caches frequency)
         timer::init();
         timer::start(interval_ms);
         // Return ticks per ms (frequency / 1000)
         (timer::read_frequency() / 1000) as u32
     }
-}
 
-// TimekeeperOps trait implementation
-
-/// ARM Generic Timer clock source
-pub struct GenericTimerClockSource {
-    frequency: u64,
-}
-
-impl TimekeeperOps for Aarch64Arch {
-    type ClockSource = GenericTimerClockSource;
-
-    fn init_clock_source() -> Option<Self::ClockSource> {
-        // Read counter frequency from CNTFRQ_EL0
-        let freq: u64;
-        // SAFETY: `cntfrq_el0` is a read-only architectural register.
-        unsafe {
-            asm!("mrs {}, cntfrq_el0", out(reg) freq);
-        }
-        Some(GenericTimerClockSource { frequency: freq })
-    }
-
-    fn clock_frequency(source: &Self::ClockSource) -> u64 {
-        source.frequency
+    fn clock_freq() -> Option<u64> {
+        Some(timer::read_frequency())
     }
 
     fn read_cycles() -> u64 {
@@ -527,20 +508,6 @@ impl MemoryLayoutOps for Aarch64Arch {
     }
 }
 
-impl ExceptionOps for Aarch64Arch {
-    fn init_exceptions() {
-        // Install exception vectors early
-        exceptions::init();
-        // ASID width and TLB tagging of the boot CPU
-        tlb::init_cpu();
-        // Debug state: no step, OS lock open
-        ptrace::debug_init_cpu();
-        // Initialize GIC (distributor, the boot CPU's redistributor and
-        // CPU interface)
-        gic::init();
-    }
-}
-
 impl InitramfsOps for Aarch64Arch {
     fn get_initramfs() -> crate::fs::filesystems::ramfs::cpio::Initrd {
         // The boot loader's, from the DTB
@@ -614,14 +581,17 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     unsafe { dtb::set_boot(dtb_pa) };
 
     // CPU features and the RTC. The final page tables come next
-    // (`kmap::init`); exception vectors and the GIC are set up from
-    // `kmain` (`ExceptionOps::init_exceptions`)
+    // (`kmap::init`), followed immediately by EL1 exception vectors; the GIC
+    // and per-CPU TLB/debug setup run in `PlatformOps::irq_init()`.
     early_init();
 
     // Final kernel page tables (linear map of all RAM, which goes to
     // memblock)
     // SAFETY: once, on the BSP, before SMP or any user mm
     unsafe { kmap::init() };
+
+    // Install EL1 exception vectors early (matching x86_64 IDT in early_init)
+    exceptions::init();
 
     // Extract and parse kernel command line from DTB /chosen/bootargs
     let cmdline = dtb::extract_bootargs().unwrap_or("");

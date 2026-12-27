@@ -1569,12 +1569,6 @@ layout (file splits and moves), C6 redesign.
   `SCHEDULING_ENABLED` gate, `enable_ap_scheduling`, `ap_idle_loop`.
   Linux: bringup_cpu, secondary_start_kernel. Add `smp::secondary_start`
   and `smp::wait_online` in `smp.rs`.
-- **arch: boot traits are x86-shaped** (C4). `main.rs` passes
-  `LocalTimerOps::TIMER_VECTOR` back to its arch, ioremaps an
-  interrupt-controller window aarch64 ignores, and builds a
-  `TimekeeperOps::ClockSource` only to read a frequency;
-  `ExceptionOps::init_exceptions` is empty on x86. Collapse to arch
-  `irq_init`, `timer_init`, `clock_freq` (Linux init_IRQ, time_init).
 - **arch: x86 AP boot stack bypasses vmstack** (C4). `allocate_ap_stack`
   (`arch/x86_64/smp.rs`) takes a fixed-size frame block through the
   direct map, with no guard page and its own `AP_STACK_SIZE`; arm64 uses

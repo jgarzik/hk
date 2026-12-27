@@ -22,8 +22,7 @@
 //! - [`DmaSyncOps`] - Cache maintenance for streaming DMA
 //! - [`PlatformOps`] - Platform hardware discovery (ACPI, device tree)
 //! - [`SmpOps`] - Multi-processor initialization
-//! - [`LocalTimerOps`] - Per-CPU timer operations
-//! - [`TimekeeperOps`] - Clock source and RTC operations
+//! - [`TimekeeperOps`] - Local timer, clock source, and RTC operations
 //! - [`PowerOps`] - Power management (shutdown, reboot)
 
 extern crate alloc;
@@ -1457,9 +1456,6 @@ pub struct PowerInfo {
 /// `acpi::AcpiInfo`, arm64 `dtb::DtInfo`)
 #[derive(Debug, Default)]
 pub struct PlatformInfo {
-    /// Physical base of the interrupt controller (x86-64 local APIC,
-    /// arm64 GIC distributor)
-    pub interrupt_controller_base: u64,
     /// Every usable CPU, in the order they come up (Linux
     /// cpu_possible_mask); the boot CPU may be anywhere or missing
     pub cpus: Vec<HwCpuId>,
@@ -1473,6 +1469,13 @@ pub trait PlatformOps {
     /// The machine as the firmware describes it; None without a usable
     /// description the arch can do without
     fn platform_info() -> Option<PlatformInfo>;
+
+    /// The calling CPU's hardware id (LAPIC ID on x86-64, MPIDR affinity on arm64)
+    fn current_hw_cpu_id() -> HwCpuId;
+
+    /// Initialize the boot CPU's interrupt controller and per-CPU IRQ/TLB/debug
+    /// state (Linux `init_IRQ`: LAPIC ioremap+init on x86-64; TLB/debug/GIC on arm64).
+    fn irq_init();
 
     /// Set up the NUMA topology from firmware (ACPI SRAT/SLIT, DT
     /// numa-node-id); false if it describes none (one node then)
@@ -1499,46 +1502,18 @@ pub trait SmpOps {
     fn enable_ap_scheduling();
 }
 
-/// Local interrupt controller and timer operations
+/// Local timer, clock source, and RTC operations (Linux `time_init`)
 ///
-/// Abstracts the local interrupt controller (LAPIC on x86, GIC redistributor
-/// on ARM) and its associated per-CPU timer.
-pub trait LocalTimerOps {
-    /// Interrupt vector number for the local timer
-    const TIMER_VECTOR: u8;
-
-    /// Initialize the local interrupt controller, whose registers are
-    /// mapped at `base_virt`
-    ///
-    /// # Safety
-    /// The base_virt address must be a valid mapped address for the
-    /// interrupt controller registers.
-    unsafe fn init_local_interrupt_controller(base_virt: u64);
-
-    /// The calling CPU's hardware id
-    fn current_hw_cpu_id() -> HwCpuId;
-
-    /// Calibrate the local timer and start it on interrupt `vector`, first
-    /// firing `interval_ms` from now. Returns the timer's ticks per
-    /// millisecond.
-    fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32;
-}
-
-/// Clock source and RTC operations
-///
-/// Abstracts timekeeping hardware - high-resolution cycle counters
-/// (TSC on x86, generic timer on ARM) and real-time clocks.
+/// Abstracts per-CPU tick timers (LAPIC timer on x86-64, ARM Generic Timer
+/// on aarch64), high-resolution cycle counters (TSC / CNTPCT_EL0), and RTC.
 pub trait TimekeeperOps {
-    /// Clock source type (TSC info on x86, etc.)
-    type ClockSource;
+    /// Calibrate and start the boot CPU's local timer, first firing
+    /// `interval_ms` from now. Returns the timer's ticks per millisecond.
+    fn timer_init(interval_ms: u32) -> u32;
 
-    /// Initialize and detect the clock source
-    ///
-    /// Returns None if no suitable clock source is available.
-    fn init_clock_source() -> Option<Self::ClockSource>;
-
-    /// Get the clock source frequency in Hz
-    fn clock_frequency(source: &Self::ClockSource) -> u64;
+    /// Return the cycle counter's frequency in Hz (Linux `time_init`), or
+    /// `None` if no suitable clock source is available.
+    fn clock_freq() -> Option<u64>;
 
     /// Read the current cycle count
     ///
@@ -1594,19 +1569,6 @@ pub trait MemoryLayoutOps {
     /// (kernel image, boot modules, DTB, initrd, firmware-reserved
     /// ranges)
     fn memblock_init();
-}
-
-/// Exception and interrupt controller initialization
-///
-/// Abstracts late exception/interrupt setup that happens after early_init.
-/// On x86_64 this is typically a no-op since IDT/PIC are set up in early_init.
-/// On aarch64 this installs exception vectors and initializes the GIC.
-pub trait ExceptionOps {
-    /// Initialize exception vectors and interrupt controller
-    ///
-    /// On x86_64: No-op (done in early_init via IDT/PIC)
-    /// On aarch64: Install exception vectors + init GIC
-    fn init_exceptions();
 }
 
 /// Initramfs/boot module discovery operations

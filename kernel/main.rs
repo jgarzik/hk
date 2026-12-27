@@ -83,8 +83,7 @@ use crate::arch::ArchBusOps;
 use crate::arch::ArchPageTable;
 use crate::arch::CurrentArch;
 use crate::arch::{
-    CpuOps, ExceptionOps, HaltOps, InitramfsOps, LocalTimerOps, MemoryLayoutOps, PlatformOps,
-    PowerOps, SmpOps, TimekeeperOps,
+    CpuOps, HaltOps, InitramfsOps, MemoryLayoutOps, PlatformOps, PowerOps, SmpOps, TimekeeperOps,
 };
 
 /// Kernel heap: boot arena, then slab (host unit tests use the std
@@ -137,7 +136,6 @@ fn discover_boot_framebuffer() {
 pub(crate) fn kmain() -> ! {
     boot_memory();
     init_numa_topology();
-    CurrentArch::init_exceptions();
 
     boot_platform_smp();
     hw::swiotlb::init();
@@ -193,26 +191,16 @@ fn boot_platform_smp() {
         CurrentArch::power_init(power_info);
     }
 
-    // An invariant of the boot, as the platform tables above are:
-    // without its interrupt controller the kernel has no timer, clock
-    // or other CPU
-    // SAFETY: the interrupt controller's registers from ACPI/DTB
-    let ic_virt = unsafe {
-        crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, mm::PAGE_SIZE)
-    }
-    .unwrap_or_else(|e| panic!("cannot map the interrupt controller: {e:?}"));
-    // SAFETY: the controller just mapped, on the BSP, once
-    unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
+    CurrentArch::irq_init();
 
     let online = CurrentArch::smp_init(&platform);
     smp::init(online as u32);
     mm::alloc::numa::print_topology();
 
-    let ticks_per_ms = CurrentArch::calibrate_and_start_timer(CurrentArch::TIMER_VECTOR, 10);
+    let ticks_per_ms = CurrentArch::timer_init(10);
     printkln!("TIMER: {} ticks/ms, {} CPUs", ticks_per_ms, online);
 
-    if let Some(clock) = CurrentArch::init_clock_source() {
-        let freq = CurrentArch::clock_frequency(&clock);
+    if let Some(freq) = CurrentArch::clock_freq() {
         let rtc_time = CurrentArch::read_rtc();
         crate::time::TIMEKEEPER.init(rtc_time, freq, CurrentArch::read_cycles);
         printkln!("CLOCK: {} Hz, RTC={}", freq, rtc_time);
