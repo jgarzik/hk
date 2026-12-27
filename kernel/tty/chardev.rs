@@ -123,7 +123,7 @@ struct ConsolePolicy;
 
 impl TtyOpenPolicy for ConsolePolicy {
     fn open_tty(&self, file: &File) -> Result<(), KernelError> {
-        let tty = crate::console::console_device().ok_or(KernelError::NoDevice)?;
+        let tty = crate::printk::console::console_device().ok_or(KernelError::NoDevice)?;
         Redirect::open(file, tty, Via::Console)
     }
 }
@@ -136,7 +136,7 @@ impl TtyOpenPolicy for ConsolePolicy {
 pub fn init_tty_chardevs() {
     use crate::fs::chardev::{MINORBITS, major, register_chardev, register_chardev_region};
 
-    crate::console::init_null_console();
+    crate::printk::console::init_null_console();
     vt::con_init();
     for tty in crate::arch::serial_ttys() {
         let _ = register_chardev(tty.dev(), arc_nofail(tty_chardev(tty.clone())));

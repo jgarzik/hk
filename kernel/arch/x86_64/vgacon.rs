@@ -11,8 +11,8 @@
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 
-use crate::console::{ConsoleDriver, ConsoleFlags, register_console};
 use crate::mm::pgtable::mmio::IoMem;
+use crate::printk::console::{ConsoleDriver, ConsoleFlags, register_console};
 use crate::sync::IrqSpinlock;
 use crate::tty::vt::consw::{BlankMode, Consw, ScrollDir};
 use crate::tty::vt::font::{FontSetResult, KD_FONT_FLAG_DONT_RECALC, VtFont};

@@ -613,7 +613,7 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
     }
 
     // Register CON_BOOT earlycon if requested on cmdline (and ttynull if console=null)
-    crate::console::init_earlycon();
+    crate::printk::console::init_earlycon();
 
     if !cmdline.is_empty() {
         crate::printkln!("Cmdline: {}", cmdline);

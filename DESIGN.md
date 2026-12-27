@@ -94,8 +94,8 @@ resident kernel image:
   `define_syscalls!` table with typed dispatch and Spectre v1 clamp),
   `kernel/sync/`, `kernel/signal/`, `kernel/ipc/`, `kernel/ns/`,
   `kernel/cgroup/` (v2 over `kernfs`), `kernel/seccomp/`, `kernel/bpf/`,
-  `kernel/keys/`, `kernel/time/`, and `kernel/printk.rs` + `kernel/kmsg.rs`
-  (single structured record ring `kmsg::LOG`).
+  `kernel/keys/`, `kernel/time/`, and `kernel/printk/` (`mod.rs`, `console.rs`,
+  `kmsg.rs`, single structured record ring `printk::kmsg::LOG`).
 - **VFS and essential virtual filesystems**: VFS core plus `ramfs`, `tmpfs`,
   `devtmpfs`, `devpts`, `procfs`, `sysfs`, `cgroup2`, `nsfs`, `debugfs`, and
   `tracefs` (concrete filesystems under `kernel/fs/filesystems/`).

@@ -418,7 +418,7 @@ pub(crate) fn push_record(pri: u16, text: &[u8], panicking: bool) -> Option<u64>
 
 /// Add a record directly (a /dev/kmsg write) and show it on the console
 fn emit(pri: u16, text: &[u8]) {
-    crate::printk::emit_kmsg_record(pri, text);
+    super::emit_kmsg_record(pri, text);
 }
 
 /// Append `n` in decimal

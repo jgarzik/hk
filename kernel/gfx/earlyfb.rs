@@ -6,11 +6,11 @@
 //! Keeps the text in a shadow array: framebuffer reads are uncached and
 //! very slow, so scrolling redraws the cells that changed.
 
-use crate::console::{ConsoleDriver, ConsoleFlags, register_console};
 use crate::gfx::fb::FbSurface;
 use crate::gfx::font::DEFAULT_FONT;
 use crate::gfx::{BOOT_FRAMEBUFFER, Color};
 use crate::mm::pgtable::mmio::IoMem;
+use crate::printk::console::{ConsoleDriver, ConsoleFlags, register_console};
 use crate::sync::IrqSpinlock;
 
 /// Text size limits; a larger screen is used in part

@@ -656,7 +656,7 @@ define_syscalls! {
     SyncFileRange        => (277,  84, crate::fs::syscall::sys_sync_file_range),
     Syncfs               => (306, 267, crate::fs::syscall::sys_syncfs),
     Sysinfo              => ( 99, 179, crate::task::rusage::sys_sysinfo),
-    Syslog               => (103, 116, crate::kmsg::sys_syslog),
+    Syslog               => (103, 116, crate::printk::kmsg::sys_syslog),
     Tee                  => (276,  77, crate::fs::splice::sys_tee),
     Tgkill               => (234, 131, crate::signal::syscall::sys_tgkill),
     Time                 => (201,   -, crate::time::time_syscall::sys_time),

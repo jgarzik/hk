@@ -468,7 +468,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
 
     // Initialize COM1 hardware so earlycon (if requested) and panic fallback work.
     serial::init_serial_hardware();
-    crate::console::init_earlycon();
+    crate::printk::console::init_earlycon();
     vgacon::init_early_vgacon();
 
     // Messages before real console attach are buffered (or sent to earlycon)

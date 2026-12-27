@@ -853,7 +853,7 @@ impl Tty {
             self.wait_until_sent(u64::from(wait));
         }
         self.flush_input();
-        let console = crate::console::console_ttys()
+        let console = crate::printk::console::console_ttys()
             .iter()
             .flatten()
             .any(|t| core::ptr::eq(Arc::as_ptr(t), self));

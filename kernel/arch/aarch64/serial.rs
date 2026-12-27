@@ -6,10 +6,10 @@
 
 use alloc::sync::Arc;
 
-use crate::console::ConsoleDriver;
 use crate::fs::chardev::{DevId, major};
 use crate::irq::{IrqFn, IrqRegistration, IrqReturn};
 use crate::mm::pgtable::mmio::IoMem;
+use crate::printk::console::ConsoleDriver;
 use crate::sync::{BootOnce, Spinlock};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -568,8 +568,8 @@ impl crate::arch::EarlyConOps for super::Aarch64Arch {
 
 /// Make ttyAMA0 a console (Linux pl011 console; `/dev/console`'s tty)
 pub fn register_console() {
-    use crate::console::ConsoleFlags;
-    crate::console::register_console(&PL011_CONSOLE, ConsoleFlags::PRINTBUFFER);
+    use crate::printk::console::ConsoleFlags;
+    crate::printk::console::register_console(&PL011_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 
 /// Initialize the early serial console at physical address `phys` (from DT
@@ -652,7 +652,7 @@ impl crate::base::Bound for Pl011Port {
         }
         let tty = &serial_ttys()[0];
         tty.hangup(false);
-        crate::console::unregister_console(tty.name());
+        crate::printk::console::unregister_console(tty.name());
         let irq = self.irq.lock().take();
         if let Some(irq) = irq {
             rx_irq_exit(irq);

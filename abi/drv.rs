@@ -314,7 +314,7 @@ pub const HK_NET_SKB_PAD: usize = 64;
 /// Ethtool driver string length (match `net::ethtool::ETH_GSTRING_LEN`).
 pub const HK_ETH_GSTRING_LEN: usize = 32;
 
-/// Console flags (match `console::ConsoleFlags`).
+/// Console flags (match `printk::console::ConsoleFlags`).
 pub const HK_CON_ENABLED: u16 = 1 << 0;
 pub const HK_CON_BOOT: u16 = 1 << 1;
 pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;

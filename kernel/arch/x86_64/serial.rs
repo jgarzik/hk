@@ -5,8 +5,8 @@
 //! This provides the hardware interface for serial ports like /dev/ttyS0.
 
 use super::io::PortRange;
-use crate::console::{ConsoleDriver, register_console};
 use crate::irq::{IrqRegistration, IrqReturn};
+use crate::printk::console::{ConsoleDriver, register_console};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc, try_box};
@@ -717,7 +717,7 @@ pub fn init_serial_hardware() {
 /// Selection against `console=` and log replay via `CON_PRINTBUFFER` are
 /// handled by `console::register_console`.
 pub fn init_serial_console() {
-    use crate::console::ConsoleFlags;
+    use crate::printk::console::ConsoleFlags;
 
     register_console(&SERIAL_CONSOLE_S0, ConsoleFlags::PRINTBUFFER);
 }
@@ -812,7 +812,7 @@ impl crate::base::Bound for Serial8250 {
             tty.hangup(false);
         }
         for tty in serial_ttys().iter().rev() {
-            crate::console::unregister_console(tty.name());
+            crate::printk::console::unregister_console(tty.name());
         }
         for tty in serial_ttys() {
             tty.port_remove();
@@ -853,13 +853,13 @@ fn serial8250_probe(
     // uart_add_one_port's uart_configure_port -> register_console)
     register_console(
         &SERIAL_CONSOLE_S0,
-        crate::console::ConsoleFlags::PRINTBUFFER,
+        crate::printk::console::ConsoleFlags::PRINTBUFFER,
     );
     // COM2 is set up as COM1 was at boot (Linux serial8250_config_port)
     SERIAL_DRIVER_S1.init_hardware(115200);
     register_console(
         &SERIAL_CONSOLE_S1,
-        crate::console::ConsoleFlags::PRINTBUFFER,
+        crate::printk::console::ConsoleFlags::PRINTBUFFER,
     );
     // COM1's interrupt as the device names it (Linux 8250_pnp)
     if let Some(irq) = crate::base::platform::pdev(dev).and_then(|p| p.irq) {

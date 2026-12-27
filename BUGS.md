@@ -1580,7 +1580,7 @@ layout (file splits and moves), C6 redesign.
   `net_with_lo`. Extract to `tests` children; share builders.
 - **tree-wide: pub items used only in their own file** (C5). The crate
   is a binary, so no lint flags a `pub` or `pub(crate)` item whose only
-  users are in its file (`syslog_read`, `LogBuf` in `kmsg.rs`;
+  users are in its file (`syslog_read`, `LogBuf` in `printk/kmsg.rs`;
   `UnpublishedTask` in `task/fork.rs`; `pci_write8`, `assign_bar` in
   `hw/pci/mod.rs`); the real surface of each module is hidden. Narrow
   visibility per subsystem once its files have their final places (after
@@ -1807,7 +1807,7 @@ Tag = roadmap phase (doc/ROADMAP.md).
 
 ## No console log level
 
-**Location**: `kmsg.rs` (`sys_syslog`), `console.rs`
+**Location**: `printk/kmsg.rs` (`sys_syslog`), `printk/console.rs`
 
 Every record goes to the console whatever its level. syslog(2)'s
 SYSLOG_ACTION_CONSOLE_OFF, CONSOLE_ON and CONSOLE_LEVEL check their

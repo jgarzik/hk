@@ -352,7 +352,7 @@ hk/
 │   ├── arch/            # x86_64/ and aarch64/ boot, traps, paging, syscalls
 │   ├── module/          # .ko ELF loader and versioned driver C-ABI exports
 │   └── base/ block/ bpf/ cgroup/ fs/ gfx/ hw/ io/ ipc/ keys/ mm/
-│       net/ ns/ seccomp/ signal/ sync/ task/ time/ tty/ util/ *.rs
+│       net/ ns/ printk/ seccomp/ signal/ sync/ task/ time/ tty/ util/ *.rs
 ├── modules/             # Unconditional loadable .ko workspace
 │   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build
 │   ├── hk_mod/          # Safe no_std driver/fs SDK over hk-abi

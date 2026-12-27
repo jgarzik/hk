@@ -9,7 +9,7 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::console::ConsoleDriver;
+use crate::printk::console::ConsoleDriver;
 use crate::sync::IrqSpinlock;
 use crate::tty::Tty;
 use crate::util::kfifo::Kfifo;

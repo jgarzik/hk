@@ -246,7 +246,7 @@ pub(super) fn init() {
     // /dev/kmsg (1,11)
     let _ = register_chardev(
         DevId::new(major::MEM, 11),
-        arc_nofail(crate::kmsg::KmsgCharDevice),
+        arc_nofail(crate::printk::kmsg::KmsgCharDevice),
     );
 
     MEM_CLASS.call_once(|| {

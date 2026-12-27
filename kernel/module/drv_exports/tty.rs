@@ -5,9 +5,9 @@ use alloc::string::String;
 use alloc::sync::Arc;
 
 use crate::base::core::Device;
-use crate::console::{self, ConsoleFlags, ConsoleReg};
 use crate::export_symbol;
 use crate::fs::chardev::{self, DevId};
+use crate::printk::console::{self, ConsoleFlags, ConsoleReg};
 use crate::tty::termios::{KTermios, Termios};
 use crate::tty::{self, Tty, TtyConsole, TtyDriver, tty_chardev};
 use crate::util::error::KernelError;

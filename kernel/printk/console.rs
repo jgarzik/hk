@@ -458,7 +458,7 @@ static CONSOLE_REGISTRY: IrqSpinlock<ConsoleRegistry> = IrqSpinlock::new(Console
 /// Upper bound on bytes replayed in one `register_console` call before snapping
 /// to `kmsg::next_seq`, preventing livelock under a continuous concurrent
 /// printk flood.
-const REPLAY_MAX_BYTES: usize = crate::kmsg::LOG_BUF_LEN * 4;
+const REPLAY_MAX_BYTES: usize = super::kmsg::LOG_BUF_LEN * 4;
 
 /// Replay missed records from `kmsg::LOG` to `console` one record at a time,
 /// releasing `OUTPUT_LOCK` (and re-enabling IRQs) between records so slow
@@ -475,10 +475,10 @@ fn replay_console(console: &ConsoleRef, replay_gen: u64) {
     let mut hint: Option<(u64, usize)> = None;
 
     loop {
-        if crate::printk::oops_in_progress() {
+        if super::oops_in_progress() {
             break;
         }
-        let step = crate::printk::with_output_lock_buf(|line_buf| {
+        let step = super::with_output_lock_buf(|line_buf| {
             let Some(mut seq) = CONSOLE_REGISTRY
                 .lock()
                 .replay_cursor(drv.name(), replay_gen)
@@ -486,9 +486,9 @@ fn replay_console(console: &ConsoleRef, replay_gen: u64) {
                 return Step::Done;
             };
 
-            let oops = crate::printk::oops_in_progress();
+            let oops = super::oops_in_progress();
             if replayed_bytes >= REPLAY_MAX_BYTES {
-                let cur = crate::kmsg::next_seq(oops).unwrap_or(seq);
+                let cur = super::kmsg::next_seq(oops).unwrap_or(seq);
                 drv.write(b"\n*** printk replay throttled - some messages skipped ***\n");
                 CONSOLE_REGISTRY
                     .lock()
@@ -497,7 +497,7 @@ fn replay_console(console: &ConsoleRef, replay_gen: u64) {
             }
 
             let (rec, dropped) =
-                crate::kmsg::read_console_record(&mut seq, &mut hint, line_buf, oops);
+                super::kmsg::read_console_record(&mut seq, &mut hint, line_buf, oops);
             if dropped {
                 drv.write(b"\n*** printk buffer overflow - some messages lost ***\n");
             }
@@ -544,8 +544,8 @@ fn register_console_ref(console: ConsoleRef, flags: ConsoleFlags) -> bool {
     let match_res = cmdline::match_console(console.name());
     let keep = cmdline::keep_bootcon();
 
-    let (outcome, removed_boots) = crate::printk::with_output_lock(|| {
-        let next_seq = crate::kmsg::next_seq(crate::printk::oops_in_progress()).unwrap_or(0);
+    let (outcome, removed_boots) = super::with_output_lock(|| {
+        let next_seq = super::kmsg::next_seq(super::oops_in_progress()).unwrap_or(0);
         let outcome =
             CONSOLE_REGISTRY
                 .lock()
@@ -593,7 +593,7 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
 /// Unregister a console driver by name (Linux `unregister_console`).
 /// Flushes the console before removal and notifies `console/active`.
 pub fn unregister_console(name: &str) -> bool {
-    let res = crate::printk::with_output_lock(|| {
+    let res = super::with_output_lock(|| {
         let con = CONSOLE_REGISTRY.lock().find(name);
         if let Some(ref c) = con {
             c.as_driver().flush();
@@ -668,7 +668,7 @@ pub(crate) fn panic_flush(data: &[u8]) {
 /// Write `data` (at ring position `next_seq`) to all enabled consoles.
 /// Called from `printk` with `OUTPUT_LOCK` held.
 pub(crate) fn console_write_at(data: &[u8], next_seq: u64) {
-    let oops = crate::printk::oops_in_progress();
+    let oops = super::oops_in_progress();
     let snapshot = {
         let mut registry = if oops {
             // Panic path: CONSOLE_REGISTRY is acquired without OUTPUT_LOCK
@@ -901,4 +901,5 @@ impl ConsoleDriver for NullConsole {
 pub static NULL_CONSOLE: NullConsole = NullConsole;
 
 #[cfg(test)]
+#[path = "console_tests.rs"]
 mod tests;

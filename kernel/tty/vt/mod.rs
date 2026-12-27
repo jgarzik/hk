@@ -25,9 +25,9 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 
 use crate::base::{DeviceInfo, device_create};
-use crate::console::{ConsoleFlags, register_console};
 use crate::fs::File;
 use crate::fs::chardev::{DevId, major, register_chardev};
+use crate::printk::console::{ConsoleFlags, register_console};
 use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -427,7 +427,7 @@ impl TtyDriver for VtTtyDriver {
     }
 
     fn console_write(&self, data: &[u8]) {
-        use crate::console::ConsoleDriver;
+        use crate::printk::console::ConsoleDriver;
         console::VT_CONSOLE.write(data);
     }
 }
@@ -592,7 +592,7 @@ pub fn con_init() {
     if let Some(idx) = crate::cmdline::vt_console_index() {
         console::set_console_index(idx);
     }
-    crate::console::register_panic_flush(console::console_flush_on_panic);
+    crate::printk::console::register_panic_flush(console::console_flush_on_panic);
     register_console(&console::VT_CONSOLE, ConsoleFlags::PRINTBUFFER);
 }
 

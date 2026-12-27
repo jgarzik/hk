@@ -319,7 +319,7 @@ fn dynamic_console_arc_unregister_returns_ref() {
 
 #[test]
 fn replay_structured_records_from_seq_zero_and_wraparound() {
-    use crate::kmsg::{CONSOLE_LINE_MAX, LogBuf, format_console};
+    use super::super::kmsg::{CONSOLE_LINE_MAX, LogBuf, format_console};
     use alloc::boxed::Box;
     use alloc::vec::Vec;
 

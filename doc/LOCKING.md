@@ -912,7 +912,7 @@ Printk locks (ALL IRQ-safe - can be acquired from interrupt context):
                       `seq` cursors; released before console I/O; never
                       held simultaneously with LOG)
 
-/dev/kmsg (kmsg.rs):
+/dev/kmsg (printk/kmsg.rs):
     KmsgUser.cur (spin, per open; never held across a wait or the
     copy to the reader) → LOG
     KmsgUser.rate (spin leaf)
@@ -5265,7 +5265,7 @@ raw samples (Linux do_notify_parent).
 
 ### 3.6 Kernel Logging (printk)
 
-**Location:** `printk.rs`, `kmsg.rs`, `console.rs`
+**Location:** `printk/mod.rs`, `printk/kmsg.rs`, `printk/console.rs`
 
 The printk subsystem uses IRQ-safe locks and a single statically-allocated
 structured record ring (`kmsg::LOG`, shared by consoles, `/dev/kmsg`, and
@@ -5294,7 +5294,7 @@ static CONSOLE_REGISTRY: IrqSpinlock<ConsoleRegistry> = IrqSpinlock::new(...);
 4. Console driver `write()` (e.g., `UartPort.xmit`)
 ```
 
-**The single record log** (`kmsg.rs`): `LOG` (IrqSpinlock leaf) is the
+**The single record log** (`printk/kmsg.rs`): `LOG` (IrqSpinlock leaf) is the
 sole kernel log ring buffer, shared by consoles, `/dev/kmsg`, and
 `syslog(2)`. It is statically allocated (zero heap allocation, usable
 from the very first `printk!` before heap init). Both `printk` and
@@ -5920,7 +5920,7 @@ Robust futexes are cleaned up during task exit via `exit_robust_list()`:
 
 ### 3.9 TTY and Console Subsystem
 
-**Location:** `tty/`, `gfx/fbcon.rs`, `arch/x86_64/vgacon.rs`, `console.rs`, `printk.rs`, `kmsg.rs`
+**Location:** `tty/`, `gfx/fbcon.rs`, `arch/x86_64/vgacon.rs`, `printk/console.rs`, `printk/mod.rs`, `printk/kmsg.rs`
 
 The TTY and console subsystem handles terminal I/O and kernel message output.
 Console framework locks are IRQ-safe (IrqSpinlock) to support printk from interrupt
@@ -5931,9 +5931,9 @@ in process context only (`Tty.flip` apart).
 
 | Variable | Location | Type | Purpose |
 |----------|----------|------|---------|
-| `OUTPUT_LOCK` | `printk.rs` | `IrqSpinlock<LineBuf>` | Serializes all console writes across CPUs and stages/formats lines |
-| `LOG` | `kmsg.rs` | `IrqSpinlock<Log>` | Single structured kernel log record ring shared by consoles, `/dev/kmsg`, and `syslog(2)` |
-| `CONSOLE_REGISTRY` | `console.rs` | `IrqSpinlock<ConsoleRegistry>` | Protects console driver list and per-console `seq` cursors |
+| `OUTPUT_LOCK` | `printk/mod.rs` | `IrqSpinlock<LineBuf>` | Serializes all console writes across CPUs and stages/formats lines |
+| `LOG` | `printk/kmsg.rs` | `IrqSpinlock<Log>` | Single structured kernel log record ring shared by consoles, `/dev/kmsg`, and `syslog(2)` |
+| `CONSOLE_REGISTRY` | `printk/console.rs` | `IrqSpinlock<ConsoleRegistry>` | Protects console driver list and per-console `seq` cursors |
 | `UartPort.cfg` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | `Spinlock<UartCfg>`, thread context | What TIOCSSERIAL changes of a port (Linux uart_port's irq, flags, uartclk, custom_divisor, fifosize under port->mutex): taken under the tty's `port` mutex by TIOC[GS]SERIAL, alone by probe (the interrupt number). A leaf |
 | `UartPort.xmit` (8250 `SerialTty`, PL011) | `tty/serial_core.rs` | `IrqSpinlock<Xmit>` | A UART's port lock (Linux uart_port.lock) and its transmit buffer (4 KiB, Linux xmit_fifo). A tty write (under the tty's `write_lock`, or N_TTY echo from flip work) copies into it and starts the transmitter under it (Linux uart_write); the TX interrupt (8250 THRE, PL011 TXIS) or, for a port without one, its HARD poll timer refills the transmitter under it (Linux serial8250_tx_chars, pl011_tx_chars, serial8250_timeout); the driver's interrupt-enable shadow (8250 IER, PL011 IMSC), the base of the 8250's claimed registers (`SerialTty.port`, a word stored under it by `request_port` and `release_port`, a move's under the tty's `port`, and read with no lock by each register access: none while the port has no registers, so a console write holding the lock sees one value and a write in any context touches only claimed ports), the stopped flag (Linux tty->flow.stopped as uart_tx_stopped reads it; uart_stop, uart_start) and the pending flow control character (Linux x_char, uart_send_xchar) change under it. A console write holds it for the whole message (under `OUTPUT_LOCK`, any context; only tried during an oops, as Linux), so console output never interleaves with a tty write's bytes. Order: -> the timer wheel lock (arming the poll timer); nothing else. Writers are woken (`Tty.write_wait`) after it is released: a wakeup takes run-queue locks, and printk, so the console write, may run under one; the interrupt handler reads input (the flip buffer) before taking it |
 

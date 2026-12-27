@@ -1,7 +1,7 @@
 //! Kernel printk frontend
 //!
 //! Implements Linux-style printk backed by the single structured record ring
-//! in [`crate::kmsg`]:
+//! in [`kmsg`]:
 //! - Messages are appended once into `kmsg`'s statically-allocated record ring
 //!   (usable from the very first `printk!` before heap init)
 //! - Each registered console tracks its own record sequence cursor (`seq`)
@@ -26,10 +26,12 @@
 //! `CurrentArch::early_write` / `console::panic_flush` if contended or
 //! recursive on the same CPU.
 
+pub mod console;
+pub mod kmsg;
+
 use ::core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use super::console;
 use crate::arch::{CurrentArch, EarlyConOps};
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard};
 
@@ -39,14 +41,14 @@ use crate::sync::{IrqSpinlock, IrqSpinlockGuard};
 /// call, then reuses the same static buffer (zero stack allocation) to format
 /// completed records out of `kmsg::LOG` for `console::console_write_at()`.
 struct LineBuf {
-    buf: [u8; crate::kmsg::CONSOLE_LINE_MAX],
+    buf: [u8; kmsg::CONSOLE_LINE_MAX],
     len: usize,
 }
 
 impl LineBuf {
     const fn new() -> Self {
         Self {
-            buf: [0; crate::kmsg::CONSOLE_LINE_MAX],
+            buf: [0; kmsg::CONSOLE_LINE_MAX],
             len: 0,
         }
     }
@@ -92,7 +94,7 @@ impl OutputGuard {
         }
         self.lock.len = 0;
         let oops = oops_in_progress();
-        let Some((start_seq, end_seq)) = crate::kmsg::log_text(&self.lock.buf[..len], oops) else {
+        let Some((start_seq, end_seq)) = kmsg::log_text(&self.lock.buf[..len], oops) else {
             // Panic path with kmsg::LOG contended: emit staged bytes directly
             // so panic output is never lost or deadlocked.
             console::console_write_oops_raw(&self.lock.buf[..len]);
@@ -117,7 +119,7 @@ impl OutputGuard {
         let mut emitted = 0usize;
         while seq < end_seq {
             let (rec, _dropped) =
-                crate::kmsg::read_console_record(&mut seq, &mut hint, &mut self.lock.buf, oops);
+                kmsg::read_console_record(&mut seq, &mut hint, &mut self.lock.buf, oops);
             let Some(n) = rec else {
                 break;
             };
@@ -211,7 +213,7 @@ pub fn oops_in_progress() -> bool {
 pub(crate) fn emit_kmsg_record(pri: u16, text: &[u8]) {
     let oops = oops_in_progress();
     let Some(mut output) = output_lock() else {
-        let _ = crate::kmsg::push_record(pri, text, true);
+        let _ = kmsg::push_record(pri, text, true);
         direct_serial_write(text);
         direct_serial_write(b"\n");
         if oops {
@@ -220,7 +222,7 @@ pub(crate) fn emit_kmsg_record(pri: u16, text: &[u8]) {
         }
         return;
     };
-    if let Some(seq) = crate::kmsg::push_record(pri, text, oops) {
+    if let Some(seq) = kmsg::push_record(pri, text, oops) {
         if output.emit_records(seq, seq + 1, oops) == 0 && oops {
             console::console_write_oops_raw(text);
             console::console_write_oops_raw(b"\n");
@@ -270,10 +272,10 @@ impl Write for PrintkWriter {
         } else {
             // Panic/nested path: couldn't get lock, write directly to serial
             // and flush straight to the foreground VT screen on panic.
-            let _ = crate::kmsg::log_text(s.as_bytes(), true);
+            let _ = kmsg::log_text(s.as_bytes(), true);
             direct_serial_write(s.as_bytes());
             if OOPS_IN_PROGRESS.load(Ordering::Acquire) {
-                crate::console::panic_flush(s.as_bytes());
+                console::panic_flush(s.as_bytes());
             }
         }
         Ok(())
@@ -335,7 +337,7 @@ macro_rules! printkln {
 
 /// Get kernel log record ring statistics (non-blocking during oops)
 pub fn stats() -> (usize, usize, bool) {
-    crate::kmsg::stats(oops_in_progress())
+    kmsg::stats(oops_in_progress())
 }
 
 #[cfg(test)]
@@ -351,6 +353,6 @@ mod tests {
     #[test]
     fn stats_reflects_single_kmsg_ring() {
         let (_used, cap, _overflow) = stats();
-        assert_eq!(cap, crate::kmsg::LOG_BUF_LEN);
+        assert_eq!(cap, kmsg::LOG_BUF_LEN);
     }
 }
