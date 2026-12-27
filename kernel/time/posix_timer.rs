@@ -39,7 +39,7 @@ use crate::time::uapi::{ITimerSpec, ITimerVal, SigEvent, sigev_notify};
 use alloc::boxed::Box;
 
 /// timer_settime flags
-pub mod timer_flags {
+mod timer_flags {
     /// Use absolute time
     pub use crate::time::uapi::TIMER_ABSTIME;
 }
@@ -573,7 +573,7 @@ impl PosixTimer {
 
     /// The last delivered signal's overrun count (Linux
     /// timer_getoverrun: it_overrun_last)
-    pub fn getoverrun(&self) -> i32 {
+    fn getoverrun(&self) -> i32 {
         overrun_int(self.inner.lock().overrun_last)
     }
 
@@ -978,7 +978,7 @@ fn with_timers<R>(t: &Task, f: impl FnOnce(&mut PosixTimerRegistry) -> R) -> Opt
 /// registry lock, the timer made and the id copied out with no lock
 /// held, then the timer made visible, or the placeholder removed on an
 /// error (the id is never visible as a timer that does not exist)
-pub fn create_posix_timer(
+fn create_posix_timer(
     me: &Task,
     clockid: i32,
     sigevent: Option<SigEvent>,
@@ -1175,7 +1175,7 @@ pub fn cpu_nanosleep(clockid: i32, abs: bool, value_ns: u64) -> Result<(), (Kern
 type KernelErrorT = crate::util::error::KernelError;
 
 /// Task `t`'s POSIX timer `timer_id`
-pub fn get_posix_timer(t: &Task, timer_id: TimerT) -> Option<Arc<PosixTimer>> {
+fn get_posix_timer(t: &Task, timer_id: TimerT) -> Option<Arc<PosixTimer>> {
     with_timers(t, |reg| reg.get(timer_id)).flatten()
 }
 
@@ -1188,7 +1188,7 @@ fn user_timer(t: &Task, timer_id: TimerT) -> Option<Arc<PosixTimer>> {
 }
 
 /// Delete task `t`'s POSIX timer: EINVAL if there is none
-pub fn delete_posix_timer(t: &Task, timer_id: TimerT) -> Result<(), KernelError> {
+fn delete_posix_timer(t: &Task, timer_id: TimerT) -> Result<(), KernelError> {
     let node = with_timers(t, |reg| reg.remove(timer_id, |t| !t.sleeper)).flatten();
     let timer = node.and_then(node_timer);
     timer.ok_or(KernelError::InvalidArgument)?.delete();

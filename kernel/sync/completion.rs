@@ -55,7 +55,7 @@ impl Completion {
     }
 
     /// Consume one completion if there is one (Linux try_wait_for_completion)
-    pub fn try_wait(&self) -> bool {
+    fn try_wait(&self) -> bool {
         let mut d = self.done.lock();
         if *d == 0 {
             return false;

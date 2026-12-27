@@ -132,7 +132,7 @@ impl GroupCputimer {
     }
 
     /// The group's CPU time, if kept (Linux proc_sample_cputime_atomic)
-    pub fn totals(&self) -> Option<TaskCputime> {
+    fn totals(&self) -> Option<TaskCputime> {
         self.active.load(Ordering::Acquire).then(|| TaskCputime {
             utime: self.sums[0].load(Ordering::Relaxed),
             stime: self.sums[1].load(Ordering::Relaxed),
@@ -206,7 +206,7 @@ pub fn cpu_clock_sample(t: &crate::task::Task, s: Sample) -> u64 {
 }
 
 /// Thread `tid`'s clock `s` now, if it is alive
-pub fn thread_sample(tid: Tid, s: Sample) -> Option<u64> {
+fn thread_sample(tid: Tid, s: Sample) -> Option<u64> {
     let me = crate::task::current::current();
     if me.tid() == tid {
         return Some(cpu_clock_sample(&me, s));

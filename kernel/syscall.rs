@@ -18,7 +18,7 @@ use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult, SysRet};
 
 /// Convert a raw 64-bit syscall argument register into a typed handler parameter.
-pub trait FromReg {
+trait FromReg {
     fn from_reg(raw: u64) -> Self;
 }
 
@@ -93,7 +93,7 @@ impl<T> FromReg for UserPtr<T> {
 }
 
 /// Convert a syscall handler's return value into the raw 64-bit return register.
-pub trait IntoSysRet {
+trait IntoSysRet {
     fn into_sys_ret(self) -> u64;
 }
 
@@ -129,7 +129,7 @@ where
 }
 
 /// Invoke a typed syscall handler function from raw register arguments `[u64; 6]`.
-pub trait SyscallHandler<Args> {
+trait SyscallHandler<Args> {
     fn invoke(self, a: [u64; 6]) -> u64;
 }
 

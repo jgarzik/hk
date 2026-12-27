@@ -52,7 +52,7 @@ const SHIFT: u32 = 6;
 const SLOTS: usize = 1 << SHIFT;
 
 /// Marks an entry can carry (`XA_MARK_0..2`).
-pub const MARKS: usize = 3;
+const MARKS: usize = 3;
 
 /// Page cache marks (Linux `PAGECACHE_TAG_DIRTY`, `PAGECACHE_TAG_WRITEBACK`).
 pub const MARK_DIRTY: usize = 0;
@@ -1200,7 +1200,7 @@ impl XArray {
 
     /// Erase every entry with index in `[from, to]`, handing each to `f`.
     #[cfg(test)]
-    pub fn erase_range(&mut self, from: u64, to: u64, f: &mut dyn FnMut(u64, u64)) {
+    fn erase_range(&mut self, from: u64, to: u64, f: &mut dyn FnMut(u64, u64)) {
         let mut at = from;
         while let Some((i, e)) = self.find(at, to, None) {
             self.erase(i);

@@ -71,9 +71,9 @@ pub static RANDOM_CTLS: &[crate::sysctl::Ctl] = &[
 ];
 
 /// Flags for getrandom syscall
-pub const GRND_NONBLOCK: u32 = 0x0001;
-pub const GRND_RANDOM: u32 = 0x0002;
-pub const GRND_INSECURE: u32 = 0x0004;
+const GRND_NONBLOCK: u32 = 0x0001;
+const GRND_RANDOM: u32 = 0x0002;
+const GRND_INSECURE: u32 = 0x0004;
 
 /// Valid flags mask
 const GRND_VALID_FLAGS: u32 = GRND_NONBLOCK | GRND_RANDOM | GRND_INSECURE;
@@ -86,7 +86,7 @@ const SIGMA: [u32; 4] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
 
 /// One ChaCha20 block (RFC 7539 2.3) for `key`, block `counter` and
 /// `nonce`
-pub fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u32; 16] {
+fn chacha20_block(key: &[u32; 8], counter: u32, nonce: &[u32; 3]) -> [u32; 16] {
     let mut init = [0u32; 16];
     init[..4].copy_from_slice(&SIGMA);
     init[4..12].copy_from_slice(key);

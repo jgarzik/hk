@@ -180,7 +180,7 @@ impl TimerList {
 
     /// Disarm (Linux del_timer / timer_delete); true if it was pending.
     /// A callback already running may still be running.
-    pub fn del_timer(&self) -> bool {
+    fn del_timer(&self) -> bool {
         let Some(base) = base_ref(self.base.load(Ordering::Acquire)) else {
             return false;
         };
@@ -199,7 +199,7 @@ impl TimerList {
     /// Like [`Self::del_timer_sync`], returning the exact number of pending
     /// armings detached across retries (used by `ArcTimer::stop_sync` so a
     /// callback that re-arms before finishing never leaks an `Arc`).
-    pub fn del_timer_sync_count(&self) -> usize {
+    fn del_timer_sync_count(&self) -> usize {
         let Some(base) = base_ref(self.base.load(Ordering::Acquire)) else {
             return 0;
         };
@@ -472,7 +472,7 @@ pub fn init_cpu(cpu: u32) {
 
 /// Tick work of this CPU's timers (interrupt context): run the due
 /// HARD callbacks, wake `ktimers/N` if a SOFT one is due
-pub fn run_local() {
+fn run_local() {
     let cpu = crate::cpu::this_id();
     let now = get_ticks();
     let [hard, soft] = BASES.get(cpu);

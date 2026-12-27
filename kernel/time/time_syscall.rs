@@ -22,9 +22,9 @@ pub use crate::time::uapi::{
 
 /// CPU clock kinds (Linux CPUCLOCK_PROF/VIRT/SCHED): user+system,
 /// user only, scheduler runtime
-pub const CPUCLOCK_PROF: u8 = 0;
-pub const CPUCLOCK_VIRT: u8 = 1;
-pub const CPUCLOCK_SCHED: u8 = 2;
+const CPUCLOCK_PROF: u8 = 0;
+const CPUCLOCK_VIRT: u8 = 1;
+const CPUCLOCK_SCHED: u8 = 2;
 
 /// A clock id decoded (Linux clockid_to_kclock and the CPU clock
 /// encoding of posix-cpu-timers)
@@ -94,7 +94,7 @@ impl PosixClock {
 
     /// The clock's resolution in ns (Linux clock_getres: hrtimer clocks
     /// 1, coarse clocks a tick, CPU clocks 1 for SCHED else a tick)
-    pub fn res_ns(self) -> u64 {
+    fn res_ns(self) -> u64 {
         match self {
             Self::RealtimeCoarse | Self::MonotonicCoarse => crate::task::sched::TICK_NS,
             Self::Cpu {
@@ -125,7 +125,7 @@ impl PosixClock {
     /// The clock exists for clock_getres (Linux posix_cpu_clock_getres:
     /// lookup_task without gettime, so a process clock needs a group
     /// leader's pid, not the caller's own tid)
-    pub fn getres_ok(self) -> bool {
+    fn getres_ok(self) -> bool {
         match self {
             Self::Cpu { pid, thread, which } => cpu_clock_ns(pid, thread, which, false).is_ok(),
             _ => self.now_ns().is_ok(),
@@ -549,20 +549,20 @@ crate::pod!(Timex {
 });
 
 /// ADJ_* mode flags for adjtimex
-pub const ADJ_FREQUENCY: u32 = 0x0002;
-pub const ADJ_MAXERROR: u32 = 0x0004;
-pub const ADJ_ESTERROR: u32 = 0x0008;
-pub const ADJ_STATUS: u32 = 0x0010;
-pub const ADJ_TIMECONST: u32 = 0x0020;
-pub const ADJ_TAI: u32 = 0x0080;
-pub const ADJ_SETOFFSET: u32 = 0x0100;
-pub const ADJ_MICRO: u32 = 0x1000;
-pub const ADJ_NANO: u32 = 0x2000;
-pub const ADJ_TICK: u32 = 0x4000;
+const ADJ_FREQUENCY: u32 = 0x0002;
+const ADJ_MAXERROR: u32 = 0x0004;
+const ADJ_ESTERROR: u32 = 0x0008;
+const ADJ_STATUS: u32 = 0x0010;
+const ADJ_TIMECONST: u32 = 0x0020;
+const ADJ_TAI: u32 = 0x0080;
+const ADJ_SETOFFSET: u32 = 0x0100;
+const ADJ_MICRO: u32 = 0x1000;
+const ADJ_NANO: u32 = 0x2000;
+const ADJ_TICK: u32 = 0x4000;
 
 /// Clock time states (return values)
-pub const TIME_OK: i32 = 0;
-pub const TIME_ERROR: i32 = 5;
+const TIME_OK: i32 = 0;
+const TIME_ERROR: i32 = 5;
 
 /// Largest time constant (Linux MAXTC)
 const MAXTC: i64 = 10;

@@ -279,7 +279,7 @@ fn fill<T>(slot: &mut core::mem::MaybeUninit<T>, f: impl FnOnce() -> T) {
 
 /// `Arc::<[T]>::from(s)`, or ENOMEM (a refcounted copy of a slice:
 /// Linux's external_name)
-pub fn try_arc_slice<T: Copy>(s: &[T]) -> Result<Arc<[T]>, KernelError> {
+fn try_arc_slice<T: Copy>(s: &[T]) -> Result<Arc<[T]>, KernelError> {
     let counts = Layout::new::<[AtomicUsize; 2]>();
     let data = Layout::array::<T>(s.len()).map_err(|_| KernelError::OutOfMemory)?;
     let (l, _) = counts.extend(data).map_err(|_| KernelError::OutOfMemory)?;

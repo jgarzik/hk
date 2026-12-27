@@ -404,7 +404,7 @@ fn timerfd_fire(t: &HrTimer) {
 }
 
 /// File operations for timerfd
-pub struct TimerfdFileOps;
+struct TimerfdFileOps;
 
 static TIMERFD_FOPS: TimerfdFileOps = TimerfdFileOps;
 

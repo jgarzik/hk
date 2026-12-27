@@ -2,7 +2,7 @@
 //! include/linux/hash.h)
 
 /// Linux GOLDEN_RATIO_32: 2^32 over the golden ratio, negated
-pub const GOLDEN_RATIO_32: u32 = 0x61C8_8647;
+const GOLDEN_RATIO_32: u32 = 0x61C8_8647;
 /// Linux GOLDEN_RATIO_64
 pub const GOLDEN_RATIO_64: u64 = 0x61C8_8646_80B5_83EB;
 

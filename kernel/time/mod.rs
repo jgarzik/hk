@@ -456,11 +456,10 @@ fn cycles_delta(now: u64, base: u64) -> u64 {
 
 /// Largest settable CLOCK_REALTIME second (Linux TIME_SETTOD_SEC_MAX:
 /// KTIME_SEC_MAX less 30 years of uptime, so realtime ns never overflow)
-pub const TIME_SETTOD_SEC_MAX: i64 =
-    (KTIME_MAX / NSEC_PER_SEC as u64) as i64 - 30 * 365 * 24 * 3600;
+const TIME_SETTOD_SEC_MAX: i64 = (KTIME_MAX / NSEC_PER_SEC as u64) as i64 - 30 * 365 * 24 * 3600;
 
 /// A wall-clock time that may be set (Linux timespec64_valid_settod)
-pub fn settod_valid(t: &Timespec) -> bool {
+fn settod_valid(t: &Timespec) -> bool {
     t.sec >= 0 && t.sec < TIME_SETTOD_SEC_MAX && t.nsec < NSEC_PER_SEC as u32
 }
 

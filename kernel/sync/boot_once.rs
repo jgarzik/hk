@@ -56,7 +56,7 @@ impl<T: Copy> BootOnce<T> {
     /// Return a copy of the stored value, or `None` before initialization.
     #[cfg(test)]
     #[inline]
-    pub fn get_copy(&self) -> Option<T> {
+    fn get_copy(&self) -> Option<T> {
         self.0.get().copied()
     }
 

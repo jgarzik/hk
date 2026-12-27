@@ -156,7 +156,7 @@ impl Idr {
     /// node availability so `id` can be embedded into the object before
     /// publishing its pointer to RCU readers (Linux `idr_alloc_u32`).
     #[cfg(test)]
-    pub fn alloc_with(
+    fn alloc_with(
         &mut self,
         min: u32,
         max: u32,

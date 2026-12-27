@@ -59,11 +59,7 @@ impl<T, O: UniqueOwner> LockedBy<T, O> {
     /// Two different cells at once, under a mutable borrow of the owner
     /// (panics if they are the same cell)
     #[cfg(test)]
-    pub fn access_pair_mut<'a>(
-        &'a self,
-        other: &'a Self,
-        owner: &'a mut O,
-    ) -> (&'a mut T, &'a mut T) {
+    fn access_pair_mut<'a>(&'a self, other: &'a Self, owner: &'a mut O) -> (&'a mut T, &'a mut T) {
         assert!(
             !core::ptr::eq(self, other),
             "LockedBy: one cell borrowed twice"

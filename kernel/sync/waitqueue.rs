@@ -96,14 +96,14 @@ use crate::util::list::{Link, List};
 
 /// Woken one at a time (Linux WQ_FLAG_EXCLUSIVE): appended, and a
 /// `wake_one` stops after waking one
-pub const WQ_EXCLUSIVE: u8 = 1;
+const WQ_EXCLUSIVE: u8 = 1;
 /// Unlinked by the waker that woke it (Linux autoremove_wake_function)
-pub const WQ_AUTOREMOVE: u8 = 2;
+const WQ_AUTOREMOVE: u8 = 2;
 /// Unlinked by the wakeup that calls it, whatever its function returns
 /// (a one-shot relay such as AF_UNIX `peer_wake_relay`, which Linux
 /// has remove itself). The function runs first: the entry stays
 /// claimed until it has returned, so its owner cannot go meanwhile
-pub const WQ_ONCE: u8 = 4;
+const WQ_ONCE: u8 = 4;
 
 /// Outcome of a wait-queue entry's wake callback.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +255,7 @@ impl<'q> WaitEntry<'q> {
     }
 
     /// Linked on a queue (Linux !list_empty_careful)
-    pub fn is_queued(&self) -> bool {
+    fn is_queued(&self) -> bool {
         !self.wq.load(Ordering::Acquire).is_null()
     }
 
@@ -352,7 +352,7 @@ impl WaitQueue {
 
     /// `prepare_to_wait` for an exclusive waiter (Linux
     /// prepare_to_wait_exclusive)
-    pub fn prepare_to_wait_exclusive<'q>(&'q self, w: Pin<&WaitEntry<'q>>, state: SleepState) {
+    fn prepare_to_wait_exclusive<'q>(&'q self, w: Pin<&WaitEntry<'q>>, state: SleepState) {
         let mut list = self.head.lock();
         self.link(&mut list, w, WQ_AUTOREMOVE | WQ_EXCLUSIVE);
         set_current_state(state);
@@ -363,7 +363,7 @@ impl WaitQueue {
     /// kind live in objects and use [`Self::add_wait_queue_unbound`];
     /// the host tests link stack entries
     #[cfg(test)]
-    pub fn add_wait_queue<'q>(&'q self, w: Pin<&WaitEntry<'q>>) {
+    fn add_wait_queue<'q>(&'q self, w: Pin<&WaitEntry<'q>>) {
         let mut list = self.head.lock();
         self.link(&mut list, w, 0);
     }

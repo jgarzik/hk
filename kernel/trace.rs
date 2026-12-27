@@ -239,7 +239,7 @@ impl TraceEvent {
         }
     }
 
-    pub fn new_owned(name: String) -> Self {
+    fn new_owned(name: String) -> Self {
         Self {
             name: Cow::Owned(name),
             enabled: AtomicBool::new(false),
@@ -278,7 +278,7 @@ pub struct TraceSystem {
 }
 
 impl TraceSystem {
-    pub fn from_static(sys: &'static StaticTraceSystem) -> Self {
+    fn from_static(sys: &'static StaticTraceSystem) -> Self {
         Self {
             name: Cow::Borrowed(sys.name),
             events: TraceEvents::Static(sys.events),
@@ -300,12 +300,12 @@ impl TraceSystem {
         }
     }
 
-    pub fn iter_events(&self) -> TraceEventIter<'_> {
+    fn iter_events(&self) -> TraceEventIter<'_> {
         TraceEventIter { sys: self, idx: 0 }
     }
 }
 
-pub struct TraceEventIter<'a> {
+struct TraceEventIter<'a> {
     sys: &'a TraceSystem,
     idx: usize,
 }
@@ -452,7 +452,7 @@ fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
 /// Unregister a previously registered trace system (Linux
 /// `trace_module_remove_events`): disables every event, removes the system
 /// from `EVENT_MUTEX`, and removes its tracefs subtree outside `EVENT_MUTEX`.
-pub fn unregister_system(sys: &Arc<TraceSystem>) {
+fn unregister_system(sys: &Arc<TraceSystem>) {
     let removed = {
         let mut systems = EVENT_MUTEX.lock();
         for ev in sys.iter_events() {

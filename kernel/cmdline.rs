@@ -64,7 +64,7 @@ impl ConsoleSpec {
     }
 
     /// Get device name as str
-    pub fn device_name(&self) -> &str {
+    fn device_name(&self) -> &str {
         core::str::from_utf8(&self.device[..self.device_len]).unwrap_or("")
     }
 
@@ -128,7 +128,7 @@ impl ConsoleCmdline {
     }
 
     /// True if any entry came from `console=` on the kernel command line
-    pub fn has_user_specified(&self) -> bool {
+    fn has_user_specified(&self) -> bool {
         self.specs[..self.count].iter().any(|s| s.user_specified)
     }
 

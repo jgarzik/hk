@@ -19,7 +19,7 @@ pub const NSEC_PER_SEC: i64 = 1_000_000_000;
 /// Microseconds per second.
 pub const USEC_PER_SEC: i64 = 1_000_000;
 /// Nanoseconds per microsecond.
-pub const NSEC_PER_USEC: i64 = 1_000;
+const NSEC_PER_USEC: i64 = 1_000;
 
 /// Linux POSIX clock IDs (`CLOCK_*`, `include/uapi/linux/time.h`).
 pub const CLOCK_REALTIME: i32 = 0;
@@ -157,7 +157,7 @@ impl LinuxTimeval {
 
     /// Convert a [`LinuxTimespec`] to `LinuxTimeval`, rounding up any partial
     /// microsecond (Linux `itimer` remaining time never rounds down to 0).
-    pub const fn from_timespec_ceil(ts: LinuxTimespec) -> Self {
+    const fn from_timespec_ceil(ts: LinuxTimespec) -> Self {
         let mut sec = ts.tv_sec;
         let mut usec = (ts.tv_nsec + (NSEC_PER_USEC - 1)) / NSEC_PER_USEC;
         if usec >= USEC_PER_SEC {
@@ -177,7 +177,7 @@ impl LinuxTimeval {
 
     /// Strictly validate (`tv_sec >= 0 && 0..1_000_000`) and convert to
     /// [`LinuxTimespec`], returning `EINVAL` otherwise.
-    pub fn to_timespec(self) -> KernelResult<LinuxTimespec> {
+    fn to_timespec(self) -> KernelResult<LinuxTimespec> {
         if !self.is_valid() {
             return Err(KernelError::InvalidArgument);
         }
@@ -368,7 +368,7 @@ const _: () = assert!(core::mem::size_of::<SigEvent>() == 64);
 
 impl SigEvent {
     /// Default POSIX timer `sigevent` (`SIGEV_SIGNAL`, `SIGALRM`).
-    pub fn timer_default() -> Self {
+    fn timer_default() -> Self {
         Self {
             sigev_signo: i32::from(crate::signal::SIGALRM),
             sigev_notify: sigev_notify::SIGEV_SIGNAL,

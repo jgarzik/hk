@@ -37,20 +37,20 @@ pub mod ioc {
 /// Linux `struct rtc_time` (36 bytes)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct RtcTime {
-    pub tm_sec: i32,
-    pub tm_min: i32,
-    pub tm_hour: i32,
-    pub tm_mday: i32,
+struct RtcTime {
+    tm_sec: i32,
+    tm_min: i32,
+    tm_hour: i32,
+    tm_mday: i32,
     /// Months since January (0..=11)
-    pub tm_mon: i32,
+    tm_mon: i32,
     /// Years since 1900
-    pub tm_year: i32,
+    tm_year: i32,
     /// Days since Sunday (0..=6)
-    pub tm_wday: i32,
+    tm_wday: i32,
     /// Days since January 1 (0..=365)
-    pub tm_yday: i32,
-    pub tm_isdst: i32,
+    tm_yday: i32,
+    tm_isdst: i32,
 }
 
 crate::pod!(
@@ -96,7 +96,7 @@ fn civil_from_days(days: i64) -> (i64, usize, i64) {
 }
 
 /// Convert Unix epoch seconds to [`RtcTime`] (Linux `rtc_time64_to_tm`).
-pub fn unix_to_rtc_time(secs: i64) -> RtcTime {
+fn unix_to_rtc_time(secs: i64) -> RtcTime {
     let days = secs.div_euclid(86_400);
     let rem = secs.rem_euclid(86_400);
     let tm_hour = (rem / 3600) as i32;
@@ -154,7 +154,7 @@ pub fn ymd_hms_to_unix(
 
 /// Validate [`RtcTime`] and convert to Unix epoch seconds in O(1) (Linux
 /// `rtc_valid_tm` + `rtc_tm_to_time64`).
-pub fn rtc_time_to_unix(tm: &RtcTime) -> Result<i64, KernelError> {
+fn rtc_time_to_unix(tm: &RtcTime) -> Result<i64, KernelError> {
     ymd_hms_to_unix(
         i64::from(tm.tm_year) + 1900,
         i64::from(tm.tm_mon) + 1,
