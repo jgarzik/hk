@@ -168,27 +168,13 @@ impl PeerCred {
     }
 }
 
-/// A sender's buffer charge for one message, returned when the skb is
-/// freed (Linux skb->sk + sock_wfree, the skb destructor)
-pub struct Wmem {
-    /// The sender (its address is the message's source)
-    pub from: Arc<UnixSock>,
-    truesize: usize,
-}
-
-impl Drop for Wmem {
-    /// Linux sock_wfree: return the charge, wake a blocked writer
-    fn drop(&mut self) {
-        self.from.wfree(self.truesize);
-    }
-}
-
 /// What a queued AF_UNIX message keeps beside its bytes (Linux UNIXCB
 /// and the skb's owner). Queued messages and the files they carry are
-/// freed only with no spin lock held: their drop returns the charge
-/// (waking writers) and may release sockets.
+/// freed only with no spin lock held: their drop returns the `SkBuff.sk`
+/// charge (waking writers) and may release sockets.
 pub struct UnixCb {
-    pub wmem: Wmem,
+    /// The sender (its address is the message's source)
+    pub from: Arc<UnixSock>,
     pub creds: Option<Creds>,
     /// The files (Linux UNIXCB.fp): changed only by the `iolock`
     /// holder (the reader that takes them, a peek that copies them);
@@ -204,18 +190,13 @@ pub struct UnixCb {
     pub embryo: Option<Arc<UnixSock>>,
 }
 
-/// A message from `from` of `data`, charged to it (call `wmem_wait`
-/// first), allocated directly inside its `Arc` so the ~400 B `SkBuff`
-/// never sits on the syscall stack.
+/// A message from `from` of `data`, charged to it via `SkBuff::set_owner_w`
+/// (call `sk.wmem_wait` first), allocated directly inside its `Arc` so the
+/// ~400 B `SkBuff` never sits on the syscall stack.
 fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<Arc<SkBuff>, KernelError> {
     let truesize = data.len() + SKB_OVERHEAD;
-    from.wmem.fetch_add(truesize, Ordering::AcqRel);
-    let wmem = Wmem {
-        from: from.clone(),
-        truesize,
-    };
     let cb = try_box(UnixCb {
-        wmem,
+        from: from.clone(),
         creds: None,
         fp: Spinlock::new(None),
         consumed: AtomicUsize::new(0),
@@ -226,7 +207,10 @@ fn unix_skb(from: &Arc<UnixSock>, data: Vec<u8>) -> Result<Arc<SkBuff>, KernelEr
         crate::util::kalloc::try_arc_gfp_with(crate::mm::alloc::page_alloc::Gfp::KERNEL, || {
             SkBuff::from_vec(data)
         })?;
-    Arc::get_mut(&mut skb).expect("unix_skb: unshared").cb = SkbCb::Unix(cb);
+    let raw = Arc::get_mut(&mut skb).expect("unix_skb: unshared");
+    raw.set_truesize(truesize);
+    raw.set_owner_w(from.clone());
+    raw.cb = SkbCb::Unix(cb);
     Ok(skb)
 }
 
@@ -324,8 +308,6 @@ pub struct UnixSock {
     /// (0 = none; Linux peer_wake.private): set under that socket's
     /// `relay`, cleared under it or by the relay wakeup
     peer_wake_to: AtomicUsize,
-    /// Bytes charged for our messages not yet consumed (sk_wmem_alloc)
-    wmem: AtomicUsize,
     /// Released (Linux SOCK_DEAD), set under `st`
     dead: AtomicBool,
     /// Queue length limit (Linux sk_max_ack_backlog)
@@ -575,7 +557,6 @@ impl UnixSock {
             peer_wait: WaitQueue::new(),
             relay: Spinlock::new(()),
             peer_wake_to: AtomicUsize::new(0),
-            wmem: AtomicUsize::new(0),
             dead: AtomicBool::new(false),
             backlog: AtomicU32::new(qlen),
             inq_cmsg: AtomicBool::new(false),
@@ -676,39 +657,7 @@ impl UnixSock {
 
     /// Linux unix_writable: under a quarter of sndbuf in flight
     fn writable(&self) -> bool {
-        self.state() != LISTEN && self.wmem.load(Ordering::Acquire) * 4 <= self.sk.sndbuf() as usize
-    }
-
-    /// Linux sock_wfree + unix_write_space
-    fn wfree(&self, truesize: usize) {
-        self.wmem.fetch_sub(truesize, Ordering::AcqRel);
-        if self.writable() {
-            self.sk.write_space();
-        }
-    }
-
-    /// Wait until a message may be charged (Linux sock_alloc_send_pskb):
-    /// a pending error first, EPIPE after SHUT_WR, then room below
-    /// sndbuf (one message may overshoot it); SO_SNDTIMEO starts anew
-    /// with each call
-    fn wmem_wait(&self, nonblock: bool) -> Result<(), KernelError> {
-        let mut timeo = self.sk.snd_timeo(nonblock);
-        loop {
-            if let Some(e) = self.sk.take_err() {
-                return Err(e);
-            }
-            if self.sk.shutdown() & SEND_SHUTDOWN != 0 {
-                return Err(KernelError::BrokenPipe);
-            }
-            if self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize {
-                return Ok(());
-            }
-            timeo = self.sk.wait_room(timeo, || {
-                self.wmem.load(Ordering::Acquire) < self.sk.sndbuf() as usize
-                    || self.sk.has_err()
-                    || self.sk.shutdown() & SEND_SHUTDOWN != 0
-            })?;
-        }
+        self.state() != LISTEN && self.sk.wmem() * 4 <= self.sk.sndbuf() as usize
     }
 
     /// Lock two sockets' `st` in address order (Linux
@@ -898,6 +847,7 @@ impl UnixSock {
         drop(q);
         self.relay_wake();
         drop(path);
+        self.sk.free();
         gc::schedule(None);
     }
 
@@ -1170,7 +1120,7 @@ impl ProtoOps for UnixSock {
 
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
-            SIOCOUTQ => self.wmem.load(Ordering::Acquire),
+            SIOCOUTQ => self.sk.wmem(),
             SIOCINQ => self.inq_len()?,
             SIOCATMARK => usize::from(self.atmark()?),
             SIOCUNIXFILE => return self.open_file().map(i64::from),
@@ -1291,6 +1241,19 @@ impl ProtoOps for UnixSock {
     /// datagram EPIPE comes from sock_alloc_send_pskb without one)
     fn sigpipe(&self) -> bool {
         self.sk.stype == SOCK_STREAM
+    }
+}
+
+impl crate::net::wmem::SkbSock for UnixSock {
+    fn sk(&self) -> &Sock {
+        &self.sk
+    }
+
+    fn wfree(&self) {
+        // Linux unix_write_space: quarter-of-sndbuf threshold and !LISTEN
+        if self.writable() {
+            self.sk.write_space();
+        }
     }
 }
 

@@ -289,7 +289,7 @@ fn send_skb(
     nonblock: bool,
     urg: bool,
 ) -> Result<(), KernelError> {
-    s.wmem_wait(nonblock)?;
+    s.sk.wmem_wait(nonblock)?;
     let data = m.data.take_at(at.start, at.len())?;
     let mut skb = unix_skb(&s.arc(), data)?;
     {
@@ -468,7 +468,7 @@ fn read_locked(
         };
         drop(st);
         let cb = ucb(&skb);
-        if !may_join(s, cb.creds.as_ref(), &cb.wmem.from, m, g) {
+        if !may_join(s, cb.creds.as_ref(), &cb.from, m, g) {
             return Ok(None);
         }
         let off = cb.consumed.load(Ordering::Acquire) + skip;

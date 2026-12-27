@@ -154,7 +154,7 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
         return Err(KernelError::MessageTooLong);
     }
     let nonblock = flags & MSG_DONTWAIT != 0;
-    s.wmem_wait(nonblock)?;
+    s.sk.wmem_wait(nonblock)?;
     let mut timeo = s.sk.snd_timeo(nonblock);
     let mut skb = unix_skb(&s.arc(), m.data.take(len)?)?;
     {
@@ -453,7 +453,7 @@ fn deliver(
     mut rx: Rx,
 ) -> Result<usize, KernelError> {
     if m.want_name {
-        m.name = ucb(&rx.skb).wmem.from.addr().map(|a| a.name.clone());
+        m.name = ucb(&rx.skb).from.addr().map(|a| a.name.clone());
     }
     let n = rx.skb.len() - rx.skip;
     let size = n.min(m.data.len());

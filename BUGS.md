@@ -1560,12 +1560,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: AF_UNIX keeps a parallel sk_wmem_alloc** (C4). `UnixSock.wmem`,
-  `Wmem`, `UnixSock::wmem_wait` and `writable` (`net/unix/mod.rs`)
-  re-implement `Sock.wmem_alloc`, `Charge`, `Sock::wmem_wait` and
-  `Sock::writable` (`net/wmem.rs`), and the copies differ. Linux:
-  sock_alloc_send_pskb, sock_wfree. Charge unix skbs through `Charge`;
-  delete the copy.
 - **net: netlink builder `attr::Msg` allocates infallibly** (C4).
   `attr::Msg` (`net/netlink/attr.rs`) grows a `Vec` with no failure path
   beside `NlBuf` with `nlmsg_new` (preallocated, EMSGSIZE). Its users:
