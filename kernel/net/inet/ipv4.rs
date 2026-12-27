@@ -7,7 +7,6 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use crate::net::KernelError;
 use crate::net::NetNamespace;
 use crate::net::core::skb::SkBuff;
 use crate::net::ethernet::{self, ETH_ALEN, EtherType};
@@ -20,6 +19,7 @@ use crate::net::mib::*;
 use crate::net::tcp;
 use crate::net::uapi::RouteType;
 use crate::net::udp;
+use crate::util::error::KernelError;
 
 pub use crate::net::uapi::{IPPROTO_ICMP, IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP};
 

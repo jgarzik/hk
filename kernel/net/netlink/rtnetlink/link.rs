@@ -521,7 +521,7 @@ pub(super) fn dellink(
         if dev.link_kind().is_none() {
             return Err(KernelError::OperationNotSupported);
         }
-        rtnl::unregister_netdevice(&r, &dev);
+        crate::net::core::dev::unregister_netdevice(&r, &dev);
         drop(dev);
         return Ok(());
     }
@@ -546,7 +546,7 @@ pub(super) fn dellink(
         return Err(KernelError::OperationNotSupported);
     }
     for dev in devs {
-        rtnl::unregister_netdevice(&r, &dev);
+        crate::net::core::dev::unregister_netdevice(&r, &dev);
     }
     Ok(())
 }
@@ -656,12 +656,12 @@ fn configure_created_link(
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::change_flags(r, dev, f)?;
+        crate::net::core::dev::change_flags(r, dev, f)?;
     }
     if let Ok(data) = build_link_msg(dev, RTM_NEWLINK, nl.seq, nl.portid, !0) {
         rtnl_notify(net, data, RTNLGRP_LINK, nl);
     }
-    rtnl::flags_changed(r, net, dev, old);
+    crate::net::core::dev::flags_changed(r, net, dev, old);
     Ok(())
 }
 
@@ -700,7 +700,7 @@ fn create_dummy(
     tnet.passive()
         .register_device_at(r, Arc::clone(&dev), ifm.index)?;
     configure_created_link(r, tnet, &dev, ifm, nl)
-        .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
+        .inspect_err(|_| crate::net::core::dev::unregister_netdevice(r, &dev))
 }
 
 /// Create and register a `veth` pair (Linux `veth_newlink`).
@@ -775,7 +775,7 @@ fn create_veth(
         .passive()
         .register_device_at(r, Arc::clone(&peer), peer_ifm.index)?;
     if let Err(e) = configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default()) {
-        rtnl::unregister_netdevice(r, &peer);
+        crate::net::core::dev::unregister_netdevice(r, &peer);
         return Err(e);
     }
 
@@ -797,7 +797,7 @@ fn create_veth(
     let (dev, dev_ops) = match primary {
         Ok(pair) => pair,
         Err(e) => {
-            rtnl::unregister_netdevice(r, &peer);
+            crate::net::core::dev::unregister_netdevice(r, &peer);
             return Err(e);
         }
     };
@@ -812,7 +812,7 @@ fn create_veth(
     dev.linkwatch_init();
 
     configure_created_link(r, tnet, &dev, ifm, nl)
-        .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
+        .inspect_err(|_| crate::net::core::dev::unregister_netdevice(r, &dev))
 }
 
 /// Linux `validate_linkmsg`.
@@ -897,7 +897,7 @@ fn do_setlink(
         && !dev.net_is(t)
     {
         let pat = a.str(IFLA_IFNAME, IFNAMSIZ)?;
-        rtnl::dev_change_net_namespace(r, dev, t, pat)?;
+        crate::net::core::dev::dev_change_net_namespace(r, dev, t, pat)?;
         active_net = t;
     }
     if a.has(IFLA_MAP) {
@@ -905,10 +905,10 @@ fn do_setlink(
     }
     if let Some(m) = a.get(IFLA_ADDRESS) {
         let m = m.first_chunk().ok_or(InvalidArgument)?;
-        rtnl::dev_set_mac_address(r, active_net, dev, m)?;
+        crate::net::core::dev::dev_set_mac_address(r, active_net, dev, m)?;
     }
     if let Some(mtu) = a.u32(IFLA_MTU)? {
-        rtnl::dev_set_mtu(r, active_net, dev, mtu.cast_signed())?;
+        crate::net::core::dev::dev_set_mtu(r, active_net, dev, mtu.cast_signed())?;
     }
     let mut notify = false;
     if let Some(g) = a.u32(IFLA_GROUP)? {
@@ -920,7 +920,7 @@ fn do_setlink(
         && !n.is_empty()
         && !dev.name_eq(n)
     {
-        rtnl::dev_change_name(r, active_net, dev, n)?;
+        crate::net::core::dev::dev_change_name(r, active_net, dev, n)?;
     }
     if let Some(al) = a.get(IFLA_IFALIAS) {
         dev_set_alias(r, dev, al)?;
@@ -937,7 +937,7 @@ fn do_setlink(
         if ifm.change != 0 {
             f = (f & ifm.change) | (dev.get_flags() & !ifm.change);
         }
-        rtnl::dev_change_flags(r, active_net, dev, f)?;
+        crate::net::core::dev::dev_change_flags(r, active_net, dev, f)?;
     }
     if let Some(m) = a.u32(IFLA_MASTER)?
         && m != 0

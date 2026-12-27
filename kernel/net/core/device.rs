@@ -7,12 +7,12 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::SpinRwLock;
 
-use crate::net::KernelError;
 use crate::net::core::dev_addr::{HwAddr, HwAddrs, RxMode};
 use crate::net::core::skb::SkBuff;
 use crate::net::inet::ifaddr::InDevice;
 use crate::net::inet6::ifaddr::Inet6Dev;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
+use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
 /// Interface flags (matches Linux IFF_* flags)
@@ -136,7 +136,7 @@ pub trait NetDeviceOps: Send + Sync {
     }
 
     /// May take address `mac`, the device up or not (Linux
-    /// ndo_set_mac_address; `rtnl::dev_set_mac_address` stores it)
+    /// ndo_set_mac_address; `crate::net::core::dev::dev_set_mac_address` stores it)
     fn set_mac(&self, _mac: &[u8; 6]) -> Result<(), KernelError> {
         Err(KernelError::OperationNotSupported)
     }
@@ -405,7 +405,7 @@ pub struct NetDevice {
     /// Transmit was activated with the carrier on (Linux: the queue's
     /// qdisc is not noop); written under RTNL
     tx_active: AtomicBool,
-    /// Runs `rtnl::dev_restart`, for a driver that asked for it
+    /// Runs `crate::net::core::dev::dev_restart`, for a driver that asked for it
     /// (`schedule_restart`); made before the registration
     restart_work: spin::Once<Arc<crate::sync::IrqSpinlock<Work>>>,
 
@@ -904,7 +904,7 @@ impl NetDevice {
         (self.link.min_mtu, self.max_mtu)
     }
 
-    /// Store a validated MTU (RTNL held; see `rtnl::dev_set_mtu`)
+    /// Store a validated MTU (RTNL held; see `crate::net::core::dev::dev_set_mtu`)
     pub(crate) fn store_mtu(&self, mtu: u32) {
         self.mtu.store(mtu, Ordering::Release);
     }
@@ -971,7 +971,7 @@ impl NetDevice {
         self.running.load(Ordering::SeqCst)
     }
 
-    /// Open the device (RTNL held; see `rtnl::dev_change_flags`). Like
+    /// Open the device (RTNL held; see `crate::net::core::dev::dev_change_flags`). Like
     /// Linux __dev_open, running is set before the driver's open, so a
     /// poll scheduled by an interrupt it enables re-enables them.
     pub(crate) fn open(self: &Arc<Self>) -> Result<(), KernelError> {
@@ -1001,7 +1001,7 @@ impl NetDevice {
     }
 
     /// Stop the driver and open it again, the device staying up (RTNL
-    /// held; see `rtnl::dev_restart`). If it does not open, the device is
+    /// held; see `crate::net::core::dev::dev_restart`). If it does not open, the device is
     /// down.
     pub(crate) fn restart(self: &Arc<Self>) -> Result<(), KernelError> {
         let ops = self.ops().ok_or(KernelError::NoDevice)?;
@@ -1027,7 +1027,7 @@ impl NetDevice {
         let work = Work::try_new(move || {
             let r = crate::net::core::rtnl::lock();
             if let Some(dev) = weak.upgrade() {
-                crate::net::core::rtnl::dev_restart(&r, &dev);
+                crate::net::core::dev::dev_restart(&r, &dev);
             }
         })?;
         let work = try_arc(crate::sync::IrqSpinlock::new(work))?;
@@ -1055,7 +1055,7 @@ impl NetDevice {
         self.ops.read().is_none()
     }
 
-    /// Detach the driver (RTNL held; `rtnl::unregister_netdevice`): waits
+    /// Detach the driver (RTNL held; `crate::net::core::dev::unregister_netdevice`): waits
     /// for a transmit in flight; no driver callback runs after it
     pub(crate) fn detach_ops(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard) {
         let ops = self.ops.write().take();
@@ -1064,7 +1064,7 @@ impl NetDevice {
     }
 
     /// Add or remove a promiscuity user (Linux __dev_set_promiscuity
-    /// without its announcement, see `rtnl::dev_set_promiscuity`; RTNL
+    /// without its announcement, see `crate::net::core::dev::dev_set_promiscuity`; RTNL
     /// held): the driver is told on the first and last one
     pub(crate) fn set_promiscuity(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, inc: i32) {
         if self.promisc_users(inc) {

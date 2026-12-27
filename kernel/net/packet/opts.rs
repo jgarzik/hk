@@ -332,7 +332,7 @@ fn dev_mc(
     match m.ty {
         PACKET_MR_MULTICAST => dev.mc_change(r, addr()?, add)?,
         PACKET_MR_UNICAST => dev.uc_change(r, addr()?, add)?,
-        PACKET_MR_PROMISC => rtnl::dev_set_promiscuity(r, dev, inc),
+        PACKET_MR_PROMISC => crate::net::core::dev::dev_set_promiscuity(r, dev, inc),
         PACKET_MR_ALLMULTI => dev.set_allmulti(r, inc),
         _ => {}
     }

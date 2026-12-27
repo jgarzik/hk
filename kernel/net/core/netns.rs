@@ -513,11 +513,11 @@ impl NetNamespace {
         // Dispatch NETDEV_REGISTER to the subscribers, in their order
         // (in_dev/in6_dev init, IPv4+IPv6 netconf, FIB rules attach) before
         // publishing `dev` to RCU walkers via `list_device_inner`.
-        crate::net::core::rtnl::call_netdevice_notifiers(
+        crate::net::core::dev::call_netdevice_notifiers(
             rtnl,
             self,
             &dev,
-            crate::net::core::rtnl::NetdevEvent::Register,
+            crate::net::core::dev::NetdevEvent::Register,
         );
         self.list_device_inner(dev.clone());
         // Linux linkwatch_init_dev: reconcile pre-registration carrier state
@@ -572,7 +572,7 @@ impl NetNamespace {
 
     /// Take a device off this namespace's list (Linux
     /// unlist_netdevice, then synchronize_net; RTNL held by
-    /// `rtnl::unregister_netdevice`): no lookup finds it again, and no
+    /// `crate::net::core::dev::unregister_netdevice`): no lookup finds it again, and no
     /// reader still walks over it on return; its ifindex is never reused
     pub fn unlist_device(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, dev: &NetDevice) {
         let gone = self.devices.remove_first(|d| core::ptr::eq(d, dev));
@@ -689,7 +689,7 @@ fn cleanup_net() {
     for net in &nets {
         // Linux the sysctl pernet exits: unregister_net_sysctl_table
         net.sysctls.start_unregistering();
-        crate::net::core::rtnl::netns_exit(net);
+        crate::net::core::dev::netns_exit(net);
         // Linux ipv4_frags_exit_net / ipv6_frags_exit_net
         crate::net::inet::frag::net_exit(net);
         crate::net::inet6::frag::net_exit(net);

@@ -160,5 +160,10 @@ fn do_dev(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
 /// RTM_NEWLINK (Linux netif_state_change)
 fn state_change(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
     let Some(net) = dev.net() else { return };
-    rtnl::call_netdevice_notifiers(rtnl, &net, dev, rtnl::NetdevEvent::ChangeCarrier);
+    crate::net::core::dev::call_netdevice_notifiers(
+        rtnl,
+        &net,
+        dev,
+        crate::net::core::dev::NetdevEvent::ChangeCarrier,
+    );
 }

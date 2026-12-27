@@ -41,8 +41,6 @@
 //! addresses and routes with NETLINK_ROUTE (`netlink/`) or SIOC* ioctls
 //! (`core/devioctl.rs`); all changes serialize on RTNL (`core/rtnl.rs`).
 
-use alloc::sync::Arc;
-
 pub use crate::ns::current_net_ns;
 pub use core::netns::{NetNamespace, NetRef, init_net, init_net_ns};
 
@@ -72,8 +70,6 @@ pub use ethernet::EtherType;
 pub use inet::ipv4::Ipv4Addr;
 pub use inet6::ipv6::Ipv6Addr;
 pub use uapi::IpAddr;
-
-use crate::util::error::KernelError;
 
 /// May the network log another line (Linux net_ratelimit: one limit
 /// for all it says about packets)?
@@ -122,61 +118,4 @@ pub fn init() {
     core::dev::dev_add_pack(&ARP_PACKET_TYPE);
     // AF_PACKET sees frames in both directions
     core::dev::dev_add_tap(packet::tap);
-}
-
-/// A new physical device named from `template` ("eth%d"), with RTNL
-/// held until `register_netdev` lists it (Linux alloc_netdev +
-/// register_netdev: the name is chosen and the device registered under
-/// one RTNL hold, so concurrent probes cannot pick the same name)
-pub fn alloc_netdev(
-    template: &str,
-    mac: [u8; 6],
-    link: core::device::LinkInfo,
-    ops: Arc<dyn core::device::NetDeviceOps>,
-) -> Result<(core::rtnl::RtnlGuard, Arc<NetDevice>), crate::util::error::KernelError> {
-    let r = core::rtnl::lock();
-    let name = match init_net_ns().dev_get_valid_name(template) {
-        Ok(name) => name,
-        Err(e) => {
-            // Drop RTNL before `ops` drops on error so module `drop_ctx` never
-            // runs while holding RTNL.
-            drop(r);
-            return Err(e);
-        }
-    };
-    // Device probe has no allocation failure path (boot-time driver init)
-    Ok((r, NetDevice::new_arc_nofail(name, mac, link, ops)))
-}
-
-/// Register a device from `alloc_netdev` in the init namespace and drop
-/// RTNL; it starts down and unconfigured
-pub fn register_netdev(rtnl: core::rtnl::RtnlGuard, dev: Arc<NetDevice>) {
-    let m = dev.mac();
-    crate::printkln!(
-        "net: registered {} (MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
-        dev.name(),
-        m[0],
-        m[1],
-        m[2],
-        m[3],
-        m[4],
-        m[5]
-    );
-    let net = init_net_ns();
-    net.passive().register_device(&rtnl, dev.clone());
-    // Linux register_netdevice's rtmsg_ifinfo(RTM_NEWLINK)
-    netlink::rtnetlink::notify_link(&net, &dev, !0);
-    drop(rtnl);
-}
-
-/// Unregister a driver's device (Linux unregister_netdev: takes RTNL;
-/// see `core::rtnl::unregister_netdevice`; the RTNL release waits until only
-/// the caller's reference is left, Linux netdev_run_todo). On return no
-/// driver callback runs for it again; the driver then stops its NAPI
-/// and frees the hardware.
-pub fn unregister_netdev(dev: &Arc<NetDevice>) {
-    let r = core::rtnl::lock();
-    core::rtnl::unregister_netdevice(&r, dev);
-    drop(r);
-    crate::printkln!("net: unregistered {}", dev.name());
 }

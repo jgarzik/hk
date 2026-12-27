@@ -538,14 +538,15 @@ pub unsafe extern "C" fn hk_netdev_register(
             return core::ptr::null_mut();
         }
     };
-    let (rtnl, dev) = match crate::net::alloc_netdev(tmpl, mac_arr, LinkInfo::ETHER, mod_ops) {
-        Ok(pair) => pair,
-        Err(e) => {
-            // SAFETY: `err_out` is null or writable (the caller's contract)
-            unsafe { set_err(err_out, e) };
-            return core::ptr::null_mut();
-        }
-    };
+    let (rtnl, dev) =
+        match crate::net::core::dev::alloc_netdev(tmpl, mac_arr, LinkInfo::ETHER, mod_ops) {
+            Ok(pair) => pair,
+            Err(e) => {
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
+                return core::ptr::null_mut();
+            }
+        };
     if mac_random {
         dev.store_mac(&mac_arr, crate::net::core::device::addr_assign::RANDOM);
     }
@@ -578,7 +579,7 @@ pub unsafe extern "C" fn hk_netdev_register(
         return core::ptr::null_mut();
     }
     let out = Arc::clone(&dev);
-    crate::net::register_netdev(rtnl, dev);
+    crate::net::core::dev::register_netdev(rtnl, dev);
     Arc::into_raw(out).cast_mut().cast::<HkNetDev>()
 }
 export_symbol!(hk_netdev_register);
@@ -595,7 +596,7 @@ pub unsafe extern "C" fn hk_netdev_unregister(dev: *mut HkNetDev) {
     }
     // SAFETY: caller transfers ownership of the registration's `Arc<NetDevice>`.
     let d = unsafe { Arc::from_raw(dev.cast::<NetDevice>()) };
-    crate::net::unregister_netdev(&d);
+    crate::net::core::dev::unregister_netdev(&d);
     drop(d);
 }
 export_symbol!(hk_netdev_unregister);

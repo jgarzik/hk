@@ -1150,7 +1150,7 @@ mod tests {
         let lo = net.loopback().expect("loopback device");
         let r = rtnl::lock();
         lo.in6_dev().cnf.set(ci6::DAD_TRANSMITS, 0);
-        rtnl::dev_change_flags(&r, &net, &lo, dev_flags::IFF_UP).unwrap();
+        crate::net::core::dev::dev_change_flags(&r, &net, &lo, dev_flags::IFF_UP).unwrap();
         drop(r);
         net
     }

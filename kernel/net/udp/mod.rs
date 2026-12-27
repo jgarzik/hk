@@ -2842,7 +2842,7 @@ mod tests {
         lo.in6_dev()
             .cnf
             .set(crate::net::inet6::devconf::ci::DAD_TRANSMITS, 0);
-        crate::net::core::rtnl::dev_change_flags(
+        crate::net::core::dev::dev_change_flags(
             &r,
             &net,
             &lo,
@@ -3107,7 +3107,7 @@ mod tests {
             full.in6_dev()
                 .cnf
                 .set(crate::net::inet6::devconf::ci::DAD_TRANSMITS, 0);
-            rtnl::dev_change_flags(&r, &net, &full, flags::IFF_UP).unwrap();
+            crate::net::core::dev::dev_change_flags(&r, &net, &full, flags::IFF_UP).unwrap();
             inet6_insert_ifa(&r, &net, &full, Inet6Ifaddr::new(src, 64)).unwrap();
         }
         let nd = crate::net::inet6::ndisc::nd_tbl();

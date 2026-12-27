@@ -17,7 +17,7 @@ pub(super) fn loopback_and_cleanup() -> TestResult {
     let extra = Ipv4Addr::new(192, 0, 2, 1);
     if let Some(lo) = net.loopback() {
         let r = rtnl::lock();
-        rtnl::dev_change_flags(&r, &net, &lo, lo.admin_flags() | IFF_UP)
+        crate::net::core::dev::dev_change_flags(&r, &net, &lo, lo.admin_flags() | IFF_UP)
             .map_err(|_| ("netns_lo_up", 0))?;
         let ifa = InIfaddr::new(extra, 24, &lo.name());
         inet_insert_ifa(&r, &net, &lo, ifa, NlInfo::default(), None)

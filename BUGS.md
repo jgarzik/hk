@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **net: the `net/core` split is partial** (C5). `net/core/` claims
-  Linux net/core, yet `device.rs`, `rtnl.rs`, `netns.rs`, `skb.rs`,
-  `sock.rs`, `wmem.rs`, `dgram.rs`, `gso.rs`, `csum.rs`, `sysctl.rs` and
-  `devioctl.rs` sit at `net/` top level, and the device lifecycle of
-  Linux dev.c is spread over several of them and `net/mod.rs`. Move the
-  files into `core/`; gather the lifecycle in `core/dev.rs`.
 - **net: IPv4 code lives in shared layers, IPv6 under `net/inet6/`**
   (C5). `net/proc.rs`, `net/devioctl.rs`, `net/sysctl.rs`, the addr,
   route, nexthop and netconf files of `net/netlink/rtnetlink/`, the

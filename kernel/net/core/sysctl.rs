@@ -1325,12 +1325,12 @@ pub static INIT_CTLS: &[NetCtl] = &[
         "net/core/netdev_unregister_timeout_secs",
         0o644,
         |_| {
-            let s = crate::net::core::rtnl::UNREGISTER_TIMEOUT_SECS.load(Ordering::Relaxed);
+            let s = crate::net::core::dev::UNREGISTER_TIMEOUT_SECS.load(Ordering::Relaxed);
             vec![i64::from(s)]
         },
         |_, v| {
             range(v[0], 1, 3600)?;
-            crate::net::core::rtnl::UNREGISTER_TIMEOUT_SECS.store(v[0] as u32, Ordering::Relaxed);
+            crate::net::core::dev::UNREGISTER_TIMEOUT_SECS.store(v[0] as u32, Ordering::Relaxed);
             Ok(())
         },
     ),

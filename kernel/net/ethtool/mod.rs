@@ -248,11 +248,11 @@ pub fn want_features(
 ) {
     if dev.features.want(rtnl, val, mask) {
         netlink::notify(rtnl, net, dev, netlink::Ntf::Features);
-        crate::net::core::rtnl::call_netdevice_notifiers(
+        crate::net::core::dev::call_netdevice_notifiers(
             rtnl,
             net,
             dev,
-            crate::net::core::rtnl::NetdevEvent::ChangeFeatures,
+            crate::net::core::dev::NetdevEvent::ChangeFeatures,
         );
     }
 }

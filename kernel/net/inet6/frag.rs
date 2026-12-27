@@ -910,7 +910,7 @@ mod tests {
             let r = rtnl::lock();
             net.passive().register_device(&r, Arc::clone(&dev));
             dev.in6_dev().cnf.set(ci6::DAD_TRANSMITS, 0);
-            rtnl::dev_change_flags(&r, &net, &dev, flags::IFF_UP).unwrap();
+            crate::net::core::dev::dev_change_flags(&r, &net, &dev, flags::IFF_UP).unwrap();
             inet6_insert_ifa(&r, &net, &dev, Inet6Ifaddr::new(dst, 64)).unwrap();
         }
         let n = nd.create(&dev, &key6(src), false).unwrap();
@@ -990,9 +990,14 @@ mod tests {
 
         // Clean up test device.
         let r = rtnl::lock();
-        rtnl::dev_close(&r, &net, &dev);
+        crate::net::core::dev::dev_close(&r, &net, &dev);
         net.unlist_device(&r, &dev);
-        rtnl::call_netdevice_notifiers(&r, &net, &dev, rtnl::NetdevEvent::Unregister);
+        crate::net::core::dev::call_netdevice_notifiers(
+            &r,
+            &net,
+            &dev,
+            crate::net::core::dev::NetdevEvent::Unregister,
+        );
     }
 
     #[test]
