@@ -298,7 +298,7 @@ pub fn vt_tty_get_or_alloc(vc_idx: usize) -> Result<Arc<Tty>, KernelError> {
 }
 
 /// Write `data` to virtual console `vc_idx` (Linux `do_con_write`).
-pub fn con_write(vc_idx: usize, data: &[u8]) -> usize {
+fn con_write(vc_idx: usize, data: &[u8]) -> usize {
     if vc_idx >= MAX_NR_CONSOLES || data.is_empty() {
         return 0;
     }

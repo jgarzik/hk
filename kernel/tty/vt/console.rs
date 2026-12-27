@@ -71,7 +71,7 @@ pub(super) fn set_console_index(idx: usize) {
 /// Returns `true` if the bytes were rendered (or intentionally dropped because
 /// the target VC is in `KD_GRAPHICS` or unallocated), or `false` if a
 /// `try_lock` contended so the caller can queue `data` in `VT_PRINTK_PENDING`.
-pub(super) fn render_printk_locked(g: &VtGlobal, data: &[u8]) -> bool {
+fn render_printk_locked(g: &VtGlobal, data: &[u8]) -> bool {
     if data.is_empty() {
         return true;
     }

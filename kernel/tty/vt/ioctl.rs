@@ -37,80 +37,80 @@ use super::{
 // Linux uapi ioctl numbers (include/uapi/linux/kd.h, vt.h, ioctls.h, tiocl.h)
 
 /// Start sound generation (`0` = off, else `PIT_TICK_RATE / arg` Hz).
-pub const KIOCSOUND: u32 = 0x4B2F;
+const KIOCSOUND: u32 = 0x4B2F;
 /// Generate timed tone (`(ms << 16) | divisor`, `PIT_TICK_RATE / divisor` Hz).
-pub const KDMKTONE: u32 = 0x4B30;
+const KDMKTONE: u32 = 0x4B30;
 /// Get current LED lights (`LED_SCR` | `LED_NUM` | `LED_CAP`).
-pub const KDGETLED: u32 = 0x4B31;
+const KDGETLED: u32 = 0x4B31;
 /// Set current LED lights (`<= 7` enters `LED_SHOW_IOCTL`; `> 7` reverts to flags).
-pub const KDSETLED: u32 = 0x4B32;
+const KDSETLED: u32 = 0x4B32;
 /// Get keyboard type (returns `KB_101`).
-pub const KDGKBTYPE: u32 = 0x4B33;
+const KDGKBTYPE: u32 = 0x4B33;
 /// Set display mode (`KD_TEXT` / `KD_GRAPHICS`).
-pub const KDSETMODE: u32 = 0x4B3A;
+const KDSETMODE: u32 = 0x4B3A;
 /// Get display mode (`KD_TEXT` / `KD_GRAPHICS`).
-pub const KDGETMODE: u32 = 0x4B3B;
+const KDGETMODE: u32 = 0x4B3B;
 /// Get keyboard mode (`K_RAW` / `K_XLATE` / `K_MEDIUMRAW` / `K_UNICODE` / `K_OFF`).
-pub const KDGKBMODE: u32 = 0x4B44;
+const KDGKBMODE: u32 = 0x4B44;
 /// Get 8-bit screen map (`E_TABSZ = 256` bytes).
-pub const GIO_SCRNMAP: u32 = 0x4B40;
+const GIO_SCRNMAP: u32 = 0x4B40;
 /// Set 8-bit screen map (`E_TABSZ = 256` bytes).
-pub const PIO_SCRNMAP: u32 = 0x4B41;
+const PIO_SCRNMAP: u32 = 0x4B41;
 /// Set keyboard mode.
-pub const KDSKBMODE: u32 = 0x4B45;
+const KDSKBMODE: u32 = 0x4B45;
 /// Get one keymap entry (`struct kbentry`).
-pub const KDGKBENT: u32 = 0x4B46;
+const KDGKBENT: u32 = 0x4B46;
 /// Set one keymap entry (`struct kbentry`).
-pub const KDSKBENT: u32 = 0x4B47;
+const KDSKBENT: u32 = 0x4B47;
 /// Get one function-key string (`struct kbsentry`).
-pub const KDGKBSENT: u32 = 0x4B48;
+const KDGKBSENT: u32 = 0x4B48;
 /// Set one function-key string (`struct kbsentry`).
-pub const KDSKBSENT: u32 = 0x4B49;
+const KDSKBSENT: u32 = 0x4B49;
 /// Get 8-bit accent/diacritic table (`struct kbdiacrs`).
-pub const KDGKBDIACR: u32 = 0x4B4A;
+const KDGKBDIACR: u32 = 0x4B4A;
 /// Set 8-bit accent/diacritic table (`struct kbdiacrs`).
-pub const KDSKBDIACR: u32 = 0x4B4B;
+const KDSKBDIACR: u32 = 0x4B4B;
 /// Read scancode->keycode mapping (`struct kbkeycode`).
-pub const KDGETKEYCODE: u32 = 0x4B4C;
+const KDGETKEYCODE: u32 = 0x4B4C;
 /// Write scancode->keycode mapping (`struct kbkeycode`).
-pub const KDSETKEYCODE: u32 = 0x4B4D;
+const KDSETKEYCODE: u32 = 0x4B4D;
 /// Register signal for `K_SPAWNCONSOLE`.
-pub const KDSIGACCEPT: u32 = 0x4B4E;
+const KDSIGACCEPT: u32 = 0x4B4E;
 /// Get/set keyboard autorepeat delay and period (`struct kbd_repeat`).
-pub const KDKBDREP: u32 = 0x4B52;
+const KDKBDREP: u32 = 0x4B52;
 /// Get meta key mode (`K_METABIT` / `K_ESCPREFIX`).
-pub const KDGKBMETA: u32 = 0x4B62;
+const KDGKBMETA: u32 = 0x4B62;
 /// Set meta key mode (`K_METABIT` / `K_ESCPREFIX`).
-pub const KDSKBMETA: u32 = 0x4B63;
+const KDSKBMETA: u32 = 0x4B63;
 /// Get keyboard LED flags (`K_SCROLLLOCK`/`K_NUMLOCK`/`K_CAPSLOCK` + defaults).
-pub const KDGKBLED: u32 = 0x4B64;
+const KDGKBLED: u32 = 0x4B64;
 /// Set keyboard LED flags.
-pub const KDSKBLED: u32 = 0x4B65;
+const KDSKBLED: u32 = 0x4B65;
 /// Get Unicode-to-font mapping table (`struct unimapdesc`).
-pub const GIO_UNIMAP: u32 = 0x4B66;
+const GIO_UNIMAP: u32 = 0x4B66;
 /// Put Unicode-to-font mapping table (`struct unimapdesc`).
-pub const PIO_UNIMAP: u32 = 0x4B67;
+const PIO_UNIMAP: u32 = 0x4B67;
 /// Clear Unicode-to-font mapping table.
-pub const PIO_UNIMAPCLR: u32 = 0x4B68;
+const PIO_UNIMAPCLR: u32 = 0x4B68;
 /// Get 16-bit Unicode screen map (`256 * u16`).
-pub const GIO_UNISCRNMAP: u32 = 0x4B69;
+const GIO_UNISCRNMAP: u32 = 0x4B69;
 /// Set 16-bit Unicode screen map (`256 * u16`).
-pub const PIO_UNISCRNMAP: u32 = 0x4B6A;
+const PIO_UNISCRNMAP: u32 = 0x4B6A;
 /// Get 16-color VGA palette colormap (`48` bytes).
-pub const GIO_CMAP: u32 = 0x4B70;
+const GIO_CMAP: u32 = 0x4B70;
 /// Set 16-color VGA palette colormap (`48` bytes).
-pub const PIO_CMAP: u32 = 0x4B71;
+const PIO_CMAP: u32 = 0x4B71;
 /// Console font operations (`struct console_font_op`).
-pub const KDFONTOP: u32 = 0x4B72;
+const KDFONTOP: u32 = 0x4B72;
 /// Standard PC PIT oscillator rate (Hz, Linux `PIT_TICK_RATE`).
 const PIT_TICK_RATE: u64 = 1_193_182;
 /// Get Unicode accent/diacritic table (`struct kbdiacrsuc`).
-pub const KDGKBDIACRUC: u32 = 0x4BFA;
+const KDGKBDIACRUC: u32 = 0x4BFA;
 /// Set Unicode accent/diacritic table (`struct kbdiacrsuc`).
-pub const KDSKBDIACRUC: u32 = 0x4BFB;
+const KDSKBDIACRUC: u32 = 0x4BFB;
 
 /// Linux console sub-ioctl (`TIOCLINUX`).
-pub const TIOCLINUX: u32 = 0x541C;
+const TIOCLINUX: u32 = 0x541C;
 
 /// `TIOCLINUX` subcodes (`include/uapi/linux/tiocl.h`).
 const TIOCL_UNBLANKSCREEN: u8 = 4;
@@ -125,40 +125,40 @@ const TIOCL_BLANKEDSCREEN: u8 = 15;
 const TIOCL_GETKMSGREDIRECT: u8 = 17;
 
 /// Query first available (not-in-use) VT number (`1..=63`, or `-1`).
-pub const VT_OPENQRY: u32 = 0x5600;
+const VT_OPENQRY: u32 = 0x5600;
 /// Get VT switching mode (`struct vt_mode`).
-pub const VT_GETMODE: u32 = 0x5601;
+const VT_GETMODE: u32 = 0x5601;
 /// Set VT switching mode (`struct vt_mode`).
-pub const VT_SETMODE: u32 = 0x5602;
+const VT_SETMODE: u32 = 0x5602;
 /// Get active VT and bitmask of in-use VTs (`struct vt_stat`).
-pub const VT_GETSTATE: u32 = 0x5603;
+const VT_GETSTATE: u32 = 0x5603;
 /// Release/acknowledge display during `VT_PROCESS` switch.
-pub const VT_RELDISP: u32 = 0x5605;
+const VT_RELDISP: u32 = 0x5605;
 /// Request switch to 1-based VT `arg`.
-pub const VT_ACTIVATE: u32 = 0x5606;
+const VT_ACTIVATE: u32 = 0x5606;
 /// Sleep interruptibly until 1-based VT `arg` is foreground.
-pub const VT_WAITACTIVE: u32 = 0x5607;
+const VT_WAITACTIVE: u32 = 0x5607;
 /// Disallocate unused VT `arg` (`0` = all unused VTs > 1).
-pub const VT_DISALLOCATE: u32 = 0x5608;
+const VT_DISALLOCATE: u32 = 0x5608;
 /// Resize all allocated VCs (`struct vt_sizes`).
-pub const VT_RESIZE: u32 = 0x5609;
+const VT_RESIZE: u32 = 0x5609;
 /// Extended resize of all allocated VCs (`struct vt_consize`).
-pub const VT_RESIZEX: u32 = 0x560A;
+const VT_RESIZEX: u32 = 0x560A;
 /// Disallow VT switching (`CAP_SYS_TTY_CONFIG`).
-pub const VT_LOCKSWITCH: u32 = 0x560B;
+const VT_LOCKSWITCH: u32 = 0x560B;
 /// Allow VT switching (`CAP_SYS_TTY_CONFIG`).
-pub const VT_UNLOCKSWITCH: u32 = 0x560C;
+const VT_UNLOCKSWITCH: u32 = 0x560C;
 /// Return high font mask (`0` for 256-glyph fonts).
-pub const VT_GETHIFONTMASK: u32 = 0x560D;
+const VT_GETHIFONTMASK: u32 = 0x560D;
 /// Wait for a VT event (`struct vt_event`).
-pub const VT_WAITEVENT: u32 = 0x560E;
+const VT_WAITEVENT: u32 = 0x560E;
 /// Atomically set mode and activate a VT (`struct vt_setactivate`).
-pub const VT_SETACTIVATE: u32 = 0x560F;
+const VT_SETACTIVATE: u32 = 0x560F;
 /// Get console size and cursor position (`_IOR('V', 0x10, struct vt_consizecsrpos)`).
-pub const VT_GETCONSIZECSRPOS: u32 = 0x8008_5610;
+const VT_GETCONSIZECSRPOS: u32 = 0x8008_5610;
 
 /// Linux `KB_101` (include/uapi/linux/kd.h).
-pub const KB_101: u8 = 0x02;
+const KB_101: u8 = 0x02;
 
 /// Linux `struct vt_sizes` (include/uapi/linux/vt.h).
 #[repr(C)]

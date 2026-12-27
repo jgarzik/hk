@@ -21,24 +21,24 @@ use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vt_tty_ptr};
 
 // Linux uapi constants & structs (include/uapi/linux/kd.h)
 
-pub const KD_FONT_OP_SET: u32 = 0;
-pub const KD_FONT_OP_GET: u32 = 1;
-pub const KD_FONT_OP_SET_DEFAULT: u32 = 2;
-pub const KD_FONT_OP_COPY: u32 = 3;
-pub const KD_FONT_OP_SET_TALL: u32 = 4;
-pub const KD_FONT_OP_GET_TALL: u32 = 5;
+const KD_FONT_OP_SET: u32 = 0;
+const KD_FONT_OP_GET: u32 = 1;
+const KD_FONT_OP_SET_DEFAULT: u32 = 2;
+const KD_FONT_OP_COPY: u32 = 3;
+const KD_FONT_OP_SET_TALL: u32 = 4;
+const KD_FONT_OP_GET_TALL: u32 = 5;
 
 pub const KD_FONT_FLAG_DONT_RECALC: u32 = 1;
 
-pub const MAX_FONT_WIDTH: u32 = 64;
-pub const MAX_FONT_HEIGHT: u32 = 128;
-pub const MAX_FONT_GLYPHS: u32 = 512;
+const MAX_FONT_WIDTH: u32 = 64;
+const MAX_FONT_HEIGHT: u32 = 128;
+const MAX_FONT_GLYPHS: u32 = 512;
 const MAX_FONT_NAME: usize = 32;
 
 /// Linux `struct console_font_op` (LP64: 32 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ConsoleFontOp {
+struct ConsoleFontOp {
     pub op: u32,
     pub flags: u32,
     pub width: u32,
@@ -51,7 +51,7 @@ pub struct ConsoleFontOp {
 /// Linux `struct unipair` (4 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Unipair {
+struct Unipair {
     pub unicode: u16,
     pub fontpos: u16,
 }
@@ -59,7 +59,7 @@ pub struct Unipair {
 /// Linux `struct unimapdesc` (LP64: 16 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-pub struct UnimapDesc {
+struct UnimapDesc {
     pub entry_ct: u16,
     pub _pad: [u8; 6],
     pub entries: u64,

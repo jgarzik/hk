@@ -34,7 +34,7 @@ use crate::util::error::KernelError;
 use crate::util::kfifo::Kfifo;
 
 /// The transmit buffer's size (Linux UART_XMIT_SIZE, PAGE_SIZE)
-pub const UART_XMIT_SIZE: usize = crate::mm::PAGE_SIZE as usize;
+const UART_XMIT_SIZE: usize = crate::mm::PAGE_SIZE as usize;
 
 /// Port types (Linux uapi/linux/serial.h, serial_core.h)
 pub const PORT_UNKNOWN: i32 = 0;
@@ -60,19 +60,19 @@ pub const UPIO_PORT: u8 = 0;
 pub const UPIO_MEM: u8 = 2;
 
 /// Port flags (Linux UPF_*, the ASYNC_* bits user space sees)
-pub const UPF_SPD_HI: u32 = 1 << 4;
-pub const UPF_SPD_VHI: u32 = 1 << 5;
+const UPF_SPD_HI: u32 = 1 << 4;
+const UPF_SPD_VHI: u32 = 1 << 5;
 #[cfg_attr(
     all(target_arch = "aarch64", not(test)),
     expect(dead_code, reason = "x86-64 only")
 )]
 pub const UPF_SKIP_TEST: u32 = 1 << 6;
-pub const UPF_SPD_SHI: u32 = 1 << 12;
-pub const UPF_SPD_WARP: u32 = UPF_SPD_HI | UPF_SPD_SHI;
-pub const UPF_SPD_MASK: u32 = 0x1030;
-pub const UPF_LOW_LATENCY: u32 = 1 << 13;
+const UPF_SPD_SHI: u32 = 1 << 12;
+const UPF_SPD_WARP: u32 = UPF_SPD_HI | UPF_SPD_SHI;
+const UPF_SPD_MASK: u32 = 0x1030;
+const UPF_LOW_LATENCY: u32 = 1 << 13;
 pub const UPF_BOOT_AUTOCONF: u32 = 1 << 28;
-pub const UPF_FIXED_PORT: u32 = 1 << 29;
+const UPF_FIXED_PORT: u32 = 1 << 29;
 /// What TIOCSSERIAL changes with CAP_SYS_ADMIN, and without
 const UPF_CHANGE_MASK: u32 = 0x17fff;
 const UPF_USR_MASK: u32 = UPF_SPD_MASK | UPF_LOW_LATENCY;
@@ -368,7 +368,7 @@ impl UartPort {
 
     /// Update modem control outputs and write to hardware if changed (Linux
     /// `uart_update_mctrl`)
-    pub fn update_mctrl(&self, ops: &dyn UartOps, set: u32, clear: u32) {
+    fn update_mctrl(&self, ops: &dyn UartOps, set: u32, clear: u32) {
         let mut x = self.xmit.lock();
         let old = x.mctrl;
         x.mctrl = (old & !clear) | set;
@@ -695,7 +695,7 @@ impl UartPort {
     /// caller may go on (Linux returns 1: an unknown port type, or a
     /// failed startup for CAP_SYS_ADMIN, so setserial can reconfigure
     /// it); else the driver's error
-    pub fn port_startup(
+    fn port_startup(
         &self,
         ops: &dyn UartOps,
         tty: &super::Tty,
@@ -758,7 +758,7 @@ impl UartPort {
 
     /// TIOCGSERIAL (Linux uart_get_info), under the tty's `port`:
     /// ENODEV once the port's device is gone
-    pub fn get_info(&self, port: &TtyPort) -> Result<SerialStruct, KernelError> {
+    fn get_info(&self, port: &TtyPort) -> Result<SerialStruct, KernelError> {
         if self.gone() {
             return Err(KernelError::NoDevice);
         }
@@ -796,7 +796,7 @@ impl UartPort {
     /// they are taken), then brings it up again where it can (a port
     /// that does not start stays down, the tty's I/O failing with EIO
     /// until a new open: Linux TTY_IO_ERROR)
-    pub fn set_info(
+    fn set_info(
         &self,
         ops: &dyn UartOps,
         tty: &super::Tty,

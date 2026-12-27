@@ -81,7 +81,7 @@ pub const DEFAULT_PALETTE: [u8; 48] = [
 /// unicode buffer to 1.5 MiB so fills/scrolls under `Vc.draw` cannot stall CPUs).
 pub const MAX_COLS: usize = 32767;
 pub const MAX_ROWS: usize = 32767;
-pub const MAX_VT_CELLS: usize = 256 * 1024;
+const MAX_VT_CELLS: usize = 256 * 1024;
 
 /// Control-plane VC state accessed exclusively under `CONSOLE_SEM`.
 pub struct VcCtl {
@@ -736,7 +736,7 @@ impl VcState {
     }
 
     #[inline]
-    pub fn encode_cell_with(hi_font_mask: u16, glyph: u16, attr: u8) -> u16 {
+    fn encode_cell_with(hi_font_mask: u16, glyph: u16, attr: u8) -> u16 {
         if hi_font_mask == 0x0800 {
             let a = attr & !0x08;
             let hi = if glyph >= 256 { 0x0800 } else { 0 };

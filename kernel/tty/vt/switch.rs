@@ -22,16 +22,16 @@ use super::{
 
 // Linux uapi constants (include/uapi/linux/vt.h, kd.h)
 
-pub const VT_ACKACQ: u64 = 0x02;
+const VT_ACKACQ: u64 = 0x02;
 
-pub const VT_EVENT_SWITCH: u32 = 0x0001;
-pub const VT_EVENT_BLANK: u32 = 0x0002;
-pub const VT_EVENT_UNBLANK: u32 = 0x0004;
+const VT_EVENT_SWITCH: u32 = 0x0001;
+const VT_EVENT_BLANK: u32 = 0x0002;
+const VT_EVENT_UNBLANK: u32 = 0x0004;
 pub const VT_EVENT_RESIZE: u32 = 0x0008;
-pub const VT_MAX_EVENT: u32 = 0x000f;
+const VT_MAX_EVENT: u32 = 0x000f;
 
-pub const KD_TEXT0: u64 = 0x02;
-pub const KD_TEXT1: u64 = 0x03;
+const KD_TEXT0: u64 = 0x02;
+const KD_TEXT1: u64 = 0x03;
 
 /// Linux `struct vt_event` (include/uapi/linux/vt.h).
 #[repr(C)]
@@ -317,7 +317,7 @@ fn send_vt_signal(pid: &Pid, sig: i16) -> bool {
 
 /// Reset a VC whose `VT_PROCESS` owner has died back to `VT_AUTO` + `KD_TEXT`
 /// (Linux `reset_vc`). Caller holds `CONSOLE_SEM`.
-pub fn reset_vc_locked(vc: &Vc, g: &mut VtGlobal) {
+fn reset_vc_locked(vc: &Vc, g: &mut VtGlobal) {
     let ctl = vc.ctl_mut(g);
     ctl.vt_mode = VtMode::default();
     ctl.vt_pid = None;
@@ -331,7 +331,7 @@ pub fn reset_vc_locked(vc: &Vc, g: &mut VtGlobal) {
 }
 
 /// Front-end of a VT switch (Linux `change_console`). Caller holds `CONSOLE_SEM`.
-pub fn change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
+fn change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
     if new_vc_idx >= MAX_NR_CONSOLES || g.lock_switch {
         return;
     }
@@ -377,7 +377,7 @@ pub fn change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
 }
 
 /// Back-end of a VT switch (Linux `complete_change_console`). Caller holds `CONSOLE_SEM`.
-pub fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
+fn complete_change_console_locked(new_vc_idx: usize, g: &mut VtGlobal) {
     if new_vc_idx >= MAX_NR_CONSOLES {
         return;
     }

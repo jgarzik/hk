@@ -115,7 +115,7 @@ pub fn proc_take_tty(s: &SignalStruct) -> Option<Arc<Tty>> {
 
 /// Take a process's controlling tty away (Linux proc_clear_tty); call with
 /// no spinlock held.
-pub fn proc_clear_tty(s: &SignalStruct) {
+fn proc_clear_tty(s: &SignalStruct) {
     drop(proc_take_tty(s));
 }
 

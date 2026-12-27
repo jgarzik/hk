@@ -10,7 +10,7 @@ use crate::sync::IrqSpinlock;
 /// Start of Linux Direct Font Region (`UNI_DIRECT_BASE`).
 pub const UNI_DIRECT_BASE: u16 = 0xF000;
 /// Direct Font Region bitmask (`UNI_DIRECT_MASK`, up to 512 glyphs).
-pub const UNI_DIRECT_MASK: u16 = 0x01FF;
+const UNI_DIRECT_MASK: u16 = 0x01FF;
 
 /// Build the default Linux `USER_MAP` (`0xF000..=0xF0FF` direct-to-font).
 const fn default_user_scrnmap() -> [u16; 256] {
@@ -78,7 +78,7 @@ pub enum CharsetMap {
 
 /// Standard IBM CP437 codepoints (`0x00..=0xFF`, matching Linux default VGA font unimap).
 #[rustfmt::skip]
-pub const CP437_TO_UNI: [u32; 256] = [
+const CP437_TO_UNI: [u32; 256] = [
     // 0x00..0x0F
     0x0000, 0x263A, 0x263B, 0x2665, 0x2666, 0x2663, 0x2660, 0x2022,
     0x25D8, 0x25CB, 0x25D9, 0x2642, 0x2640, 0x266A, 0x266B, 0x263C,
@@ -131,7 +131,7 @@ pub const CP437_TO_UNI: [u32; 256] = [
 
 /// Translate a byte through DEC Special Graphics (`ESC ( 0`) into a Unicode codepoint.
 /// Matches Linux `translations[GRAF_MAP]` in `drivers/tty/vt/consolemap.c`.
-pub fn dec_graf_to_uni(ch: u8) -> u32 {
+fn dec_graf_to_uni(ch: u8) -> u32 {
     match ch {
         b'_' => 0x00A0, // NBSP
         b'`' => 0x25C6, // diamond
