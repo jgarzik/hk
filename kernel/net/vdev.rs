@@ -101,7 +101,7 @@ pub fn new_loopback_nofail() -> Arc<NetDevice> {
 }
 
 /// Driver operations for a `dummy` interface (Linux `drivers/net/dummy.c`).
-pub struct DummyOps;
+struct DummyOps;
 
 impl NetDeviceOps for DummyOps {
     /// Linux dummy_xmit

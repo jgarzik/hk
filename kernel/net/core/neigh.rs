@@ -344,7 +344,7 @@ pub enum Send {
 
 /// One entry's state (Linux struct neighbour fields), times in ms
 #[derive(Clone, Copy, Debug)]
-pub struct NState {
+struct NState {
     pub state: u8,
     pub ha: Lladdr,
     pub probes: u32,
@@ -410,7 +410,7 @@ impl NState {
 
     /// A packet wants to go out (Linux __neigh_event_send). Returns the
     /// verdict and a probe to send right away, if any.
-    pub fn event_send(&mut self, p: &Parms, now: u64) -> (Send, Act) {
+    fn event_send(&mut self, p: &Parms, now: u64) -> (Send, Act) {
         self.used = now;
         let s = self.state;
         if s & (nud::CONNECTED | nud::DELAY | nud::PROBE) != 0 {
@@ -441,7 +441,7 @@ impl NState {
     /// The entry's timer fired (Linux neigh_timer_handler): the action
     /// and whether the change is announced (to STALE, back to REACHABLE,
     /// to PROBE, to FAILED)
-    pub fn timer(&mut self, p: &Parms, now: u64) -> (Act, bool) {
+    fn timer(&mut self, p: &Parms, now: u64) -> (Act, bool) {
         let s = self.state;
         if s & nud::IN_TIMER == 0 {
             self.timer = None;
@@ -504,7 +504,7 @@ impl NState {
     /// New information (Linux __neigh_update): an administrative one
     /// sets the flags too, even if the rest is refused. Returns
     /// `change`'s verdict and whether to announce the entry.
-    pub fn update(
+    fn update(
         &mut self,
         p: &Parms,
         ll: Option<Lladdr>,
@@ -627,7 +627,7 @@ impl NState {
     }
 
     /// Removable by GC (Linux neigh_periodic_work rule)
-    pub fn stale_gc(&self, p: &Parms, now: u64) -> bool {
+    fn stale_gc(&self, p: &Parms, now: u64) -> bool {
         if self.state & (nud::PERMANENT | nud::IN_TIMER) != 0 || self.flags & ntf::NO_GC != 0 {
             return false;
         }
@@ -642,7 +642,7 @@ impl NState {
 
     /// Removable under memory pressure (Linux neigh_forced_gc rule:
     /// not updated within the last 5 s)
-    pub fn forced_gc(&self, now: u64) -> bool {
+    fn forced_gc(&self, now: u64) -> bool {
         if self.gc_exempt() {
             return false;
         }

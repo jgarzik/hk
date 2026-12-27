@@ -39,7 +39,7 @@ use crate::util::kalloc::try_arc;
 use crate::util::string::until_nul;
 
 /// Linux rmem_default / wmem_default
-pub const BUF_DEFAULT: u32 = 212_992;
+const BUF_DEFAULT: u32 = 212_992;
 /// Linux rmem_max / wmem_max (4 MiB since 6.18)
 pub const BUF_MAX: u32 = 4 << 20;
 /// Linux SOCK_MIN_RCVBUF / SOCK_MIN_SNDBUF (2048 + sizeof(sk_buff), x2)
@@ -400,7 +400,7 @@ impl Sock {
 
     /// `SO_LOCK_FILTER`: once locked, unlocking returns `EPERM` and
     /// concurrent calls cannot clear the lock bit.
-    pub fn lock_filter(&self, lock: bool) -> Result<(), KernelError> {
+    fn lock_filter(&self, lock: bool) -> Result<(), KernelError> {
         let mut slot = self.filter.write();
         if !lock && slot.locked {
             return Err(KernelError::NotPermitted);
@@ -490,7 +490,7 @@ impl Sock {
     /// Atomically update `SO_TIMESTAMP` / `SO_TIMESTAMPNS` flags in one CAS
     /// (switching either off clears both, switching one on sets it and clears
     /// the other).
-    pub fn set_timestamp_flag(&self, ns: bool, on: bool) {
+    fn set_timestamp_flag(&self, ns: bool, on: bool) {
         let _ = self
             .flags
             .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -698,7 +698,7 @@ impl Sock {
 
     /// SO_SNDBUF: as SO_RCVBUF; writers may have room now (Linux
     /// sk_write_space)
-    pub fn set_sndbuf(&self, v: i32, force: bool) {
+    fn set_sndbuf(&self, v: i32, force: bool) {
         self.sndbuf
             .store(buf_size(v, force, MIN_SNDBUF), Ordering::Release);
         self.set_flag(sf::SNDBUF_LOCK, true);
@@ -748,14 +748,14 @@ impl Sock {
     }
 
     /// SO_LINGER (l_onoff, l_linger) as getsockopt gives them
-    pub fn linger_opt(&self) -> (bool, i32) {
+    fn linger_opt(&self) -> (bool, i32) {
         let v = self.linger.load(Ordering::Acquire);
         (v & LINGER_ON != 0, v as i32)
     }
 
     /// Set SO_LINGER (Linux sk_setsockopt): switched off, the time
     /// stays; a negative one has no limit
-    pub fn set_linger(&self, on: bool, secs: i32) {
+    fn set_linger(&self, on: bool, secs: i32) {
         if on {
             let secs = u64::try_from(secs).unwrap_or(LINGER_MAX);
             self.linger.store(LINGER_ON | secs, Ordering::Release);
@@ -775,7 +775,7 @@ impl Sock {
     /// Atomically bind `bound_dev_if` when `privileged` (`CAP_NET_RAW`) or
     /// currently unbound (`0`), closing the check-then-act race on unprivileged
     /// concurrent `SO_BINDTODEVICE`.
-    pub fn try_set_bound_dev_if(&self, i: u32, privileged: bool) -> bool {
+    fn try_set_bound_dev_if(&self, i: u32, privileged: bool) -> bool {
         if privileged {
             self.bound_dev_if.store(i, Ordering::Release);
             return true;
@@ -785,15 +785,15 @@ impl Sock {
             .is_ok()
     }
 
-    pub fn rcvtimeo(&self) -> u64 {
+    fn rcvtimeo(&self) -> u64 {
         self.rcvtimeo.load(Ordering::Acquire)
     }
 
-    pub fn sndtimeo(&self) -> u64 {
+    fn sndtimeo(&self) -> u64 {
         self.sndtimeo.load(Ordering::Acquire)
     }
 
-    pub fn set_timeo(&self, rcv: bool, ns: u64) {
+    fn set_timeo(&self, rcv: bool, ns: u64) {
         let t = if rcv { &self.rcvtimeo } else { &self.sndtimeo };
         t.store(ns, Ordering::Release);
     }
@@ -985,54 +985,54 @@ fn buf_size(v: i32, force: bool, min: u32) -> u32 {
 
 /// SOL_SOCKET options (Linux sk_setsockopt / sk_getsockopt)
 pub const SOL_SOCKET: i32 = 1;
-pub const SO_DEBUG: i32 = 1;
-pub const SO_REUSEADDR: i32 = 2;
-pub const SO_TYPE: i32 = 3;
+const SO_DEBUG: i32 = 1;
+const SO_REUSEADDR: i32 = 2;
+const SO_TYPE: i32 = 3;
 pub const SO_ERROR: i32 = 4;
-pub const SO_DONTROUTE: i32 = 5;
-pub const SO_BROADCAST: i32 = 6;
-pub const SO_SNDBUF: i32 = 7;
-pub const SO_RCVBUF: i32 = 8;
+const SO_DONTROUTE: i32 = 5;
+const SO_BROADCAST: i32 = 6;
+const SO_SNDBUF: i32 = 7;
+const SO_RCVBUF: i32 = 8;
 pub const SO_KEEPALIVE: i32 = 9;
-pub const SO_OOBINLINE: i32 = 10;
-pub const SO_NO_CHECK: i32 = 11;
+const SO_OOBINLINE: i32 = 10;
+const SO_NO_CHECK: i32 = 11;
 pub const SO_PRIORITY: i32 = 12;
-pub const SO_LINGER: i32 = 13;
-pub const SO_REUSEPORT: i32 = 15;
-pub const SO_PASSCRED: i32 = 16;
+const SO_LINGER: i32 = 13;
+const SO_REUSEPORT: i32 = 15;
+const SO_PASSCRED: i32 = 16;
 pub const SO_PEERCRED: i32 = 17;
 pub const SO_RCVLOWAT: i32 = 18;
-pub const SO_SNDLOWAT: i32 = 19;
-pub const SO_RCVTIMEO_OLD: i32 = 20;
-pub const SO_SNDTIMEO_OLD: i32 = 21;
-pub const SO_BINDTODEVICE: i32 = 25;
-pub const SO_ATTACH_FILTER: i32 = 26;
+const SO_SNDLOWAT: i32 = 19;
+const SO_RCVTIMEO_OLD: i32 = 20;
+const SO_SNDTIMEO_OLD: i32 = 21;
+const SO_BINDTODEVICE: i32 = 25;
+const SO_ATTACH_FILTER: i32 = 26;
 pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
-pub const SO_DETACH_FILTER: i32 = 27;
-pub const SO_INCOMING_CPU: i32 = 49;
-pub const SO_ATTACH_BPF: i32 = 50;
-pub const SO_TIMESTAMP_OLD: i32 = 29;
-pub const SO_ACCEPTCONN: i32 = 30;
-pub const SO_SNDBUFFORCE: i32 = 32;
-pub const SO_RCVBUFFORCE: i32 = 33;
-pub const SO_PASSSEC: i32 = 34;
-pub const SO_TIMESTAMPNS_OLD: i32 = 35;
+const SO_DETACH_FILTER: i32 = 27;
+const SO_INCOMING_CPU: i32 = 49;
+const SO_ATTACH_BPF: i32 = 50;
+const SO_TIMESTAMP_OLD: i32 = 29;
+const SO_ACCEPTCONN: i32 = 30;
+const SO_SNDBUFFORCE: i32 = 32;
+const SO_RCVBUFFORCE: i32 = 33;
+const SO_PASSSEC: i32 = 34;
+const SO_TIMESTAMPNS_OLD: i32 = 35;
 pub const SO_MARK: i32 = 36;
-pub const SO_PROTOCOL: i32 = 38;
-pub const SO_DOMAIN: i32 = 39;
+const SO_PROTOCOL: i32 = 38;
+const SO_DOMAIN: i32 = 39;
 pub const SO_RXQ_OVFL: i32 = 40;
-pub const SO_PEEK_OFF: i32 = 42;
-pub const SO_LOCK_FILTER: i32 = 44;
-pub const SO_COOKIE: i32 = 57;
+const SO_PEEK_OFF: i32 = 42;
+const SO_LOCK_FILTER: i32 = 44;
+const SO_COOKIE: i32 = 57;
 pub const SO_PEERGROUPS: i32 = 59;
-pub const SO_PASSPIDFD: i32 = 76;
+const SO_PASSPIDFD: i32 = 76;
 const SO_PASSRIGHTS: i32 = 83;
 pub const SO_INQ: i32 = 84;
 pub const SO_RIGHTS_NOTRUNC: i32 = 85;
 pub const SO_PEERPIDFD: i32 = 77;
-pub const SO_BINDTOIFINDEX: i32 = 62;
-pub const SO_RCVTIMEO_NEW: i32 = 66;
-pub const SO_SNDTIMEO_NEW: i32 = 67;
+const SO_BINDTOIFINDEX: i32 = 62;
+const SO_RCVTIMEO_NEW: i32 = 66;
+const SO_SNDTIMEO_NEW: i32 = 67;
 
 /// Boolean SOL_SOCKET options and their flag
 fn bool_opt(opt: i32) -> Option<u32> {

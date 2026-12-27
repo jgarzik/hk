@@ -58,7 +58,7 @@ impl ExtErr {
 
     /// Encode `msg_name`: `sockaddr_in6` for an `AF_INET6` reader (`v6`,
     /// an IPv4 address v4-mapped), else `sockaddr_in`.
-    pub fn msg_name(&self, v6: bool) -> Vec<u8> {
+    fn msg_name(&self, v6: bool) -> Vec<u8> {
         if !v6 {
             return af_inet::sin_bytes(self.addr.as_v4().unwrap_or_default(), self.port);
         }
@@ -76,7 +76,7 @@ impl ExtErr {
     /// `struct sock_extended_err` (16 bytes) followed by `SO_EE_OFFENDER`:
     /// `sockaddr_in6` (28 bytes, 44 in all) for an `AF_INET6` reader
     /// (`v6`), else `sockaddr_in` (16 bytes, 32 in all).
-    pub fn encode_cmsg(&self, v6: bool) -> (i32, i32, Vec<u8>) {
+    fn encode_cmsg(&self, v6: bool) -> (i32, i32, Vec<u8>) {
         if v6 {
             let mut data = alloc::vec![0u8; SOCK_EXTENDED_ERR_LEN + af_inet6::SIN6_LEN];
             data[0..4].copy_from_slice(&self.errno.to_ne_bytes());

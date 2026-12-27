@@ -19,19 +19,19 @@ use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
 use crate::util::string::{strscpy_pad, until_nul};
 
-pub const SIOCGIFNAME: u32 = 0x8910;
-pub const SIOCGIFCONF: u32 = 0x8912;
-pub const SIOCGIFFLAGS: u32 = 0x8913;
-pub const SIOCSIFFLAGS: u32 = 0x8914;
-pub const SIOCGIFMTU: u32 = 0x8921;
-pub const SIOCSIFMTU: u32 = 0x8922;
-pub const SIOCSIFNAME: u32 = 0x8923;
-pub const SIOCSIFHWADDR: u32 = 0x8924;
-pub const SIOCGIFHWADDR: u32 = 0x8927;
-pub const SIOCGIFINDEX: u32 = 0x8933;
-pub const SIOCGIFTXQLEN: u32 = 0x8942;
-pub const SIOCSIFTXQLEN: u32 = 0x8943;
-pub const SIOCETHTOOL: u32 = 0x8946;
+const SIOCGIFNAME: u32 = 0x8910;
+const SIOCGIFCONF: u32 = 0x8912;
+const SIOCGIFFLAGS: u32 = 0x8913;
+const SIOCSIFFLAGS: u32 = 0x8914;
+const SIOCGIFMTU: u32 = 0x8921;
+const SIOCSIFMTU: u32 = 0x8922;
+const SIOCSIFNAME: u32 = 0x8923;
+const SIOCSIFHWADDR: u32 = 0x8924;
+const SIOCGIFHWADDR: u32 = 0x8927;
+const SIOCGIFINDEX: u32 = 0x8933;
+const SIOCGIFTXQLEN: u32 = 0x8942;
+const SIOCSIFTXQLEN: u32 = 0x8943;
+const SIOCETHTOOL: u32 = 0x8946;
 
 // Linux UAPI interface ioctl structures (64-bit LP64), verified zero-padding
 // via `pod!` and exact ABI sizes at compile time.
@@ -98,7 +98,7 @@ impl Ifreq {
         self.data_get::<i32>()
     }
 
-    pub(crate) fn set_i32(&mut self, v: i32) {
+    fn set_i32(&mut self, v: i32) {
         self.data_set(&v);
     }
 
@@ -111,7 +111,7 @@ impl Ifreq {
         self.data_get::<u16>()
     }
 
-    pub(crate) fn set_short(&mut self, v: u16) {
+    fn set_short(&mut self, v: u16) {
         self.data_set(&v);
     }
 

@@ -95,11 +95,11 @@ pub fn dev_valid_name(name: &str) -> bool {
 }
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
-pub const NAPI_POLL_WEIGHT: usize = 64;
+const NAPI_POLL_WEIGHT: usize = 64;
 /// Packets processed per softnet round before yielding (Linux netdev_budget)
-pub const NETDEV_BUDGET: usize = 300;
+const NETDEV_BUDGET: usize = 300;
 /// Per-CPU backlog limit (Linux netdev_max_backlog)
-pub const NETDEV_MAX_BACKLOG: usize = 1000;
+const NETDEV_MAX_BACKLOG: usize = 1000;
 
 /// Protocol handlers (Linux packet_type / dev_add_pack).
 ///

@@ -130,7 +130,7 @@ pub const INUSE_TW: usize = 4;
 pub const INUSE_TCP6: usize = 5;
 pub const INUSE_UDP6: usize = 6;
 pub const INUSE_RAW6: usize = 7;
-pub const INUSE_MAX: usize = 8;
+const INUSE_MAX: usize = 8;
 
 /// ICMPv6 MIB indices (Linux `include/uapi/linux/snmp.h`).
 pub const ICMP6_MIB_INMSGS: usize = 1;
@@ -138,7 +138,7 @@ pub const ICMP6_MIB_INERRORS: usize = 2;
 pub const ICMP6_MIB_OUTMSGS: usize = 3;
 pub const ICMP6_MIB_CSUMERRORS: usize = 5;
 pub const ICMP6_MIB_RATELIMITHOST: usize = 6;
-pub const ICMP6_MIB_MAX: usize = 7;
+const ICMP6_MIB_MAX: usize = 7;
 
 /// A namespace's MIBs (Linux struct netns_mib)
 pub struct NetMib {
@@ -282,7 +282,7 @@ pub const IPSTATS_MIB_OUTBCASTOCTETS: usize = 35;
 pub const IPSTATS_MIB_CSUMERRORS: usize = 36;
 pub const IPSTATS_MIB_REASM_OVERLAPS: usize = 37;
 /// Entries (Linux IPSTATS_MIB_MAX)
-pub const IPSTATS_MIB_MAX: usize = 38;
+const IPSTATS_MIB_MAX: usize = 38;
 
 pub const ICMP_MIB_INMSGS: usize = 1;
 pub const ICMP_MIB_INERRORS: usize = 2;
@@ -292,7 +292,7 @@ pub const ICMP_MIB_CSUMERRORS: usize = 27;
 pub const ICMP_MIB_RATELIMITGLOBAL: usize = 28;
 pub const ICMP_MIB_RATELIMITHOST: usize = 29;
 /// Entries (Linux ICMP_MIB_MAX)
-pub const ICMP_MIB_MAX: usize = 30;
+const ICMP_MIB_MAX: usize = 30;
 
 pub const TCP_MIB_RTOALGORITHM: usize = 1;
 pub const TCP_MIB_RTOMIN: usize = 2;
@@ -322,7 +322,7 @@ pub const UDP_MIB_CSUMERRORS: usize = 7;
 pub const UDP_MIB_IGNOREDMULTI: usize = 8;
 pub const UDP_MIB_MEMERRORS: usize = 9;
 /// Entries (Linux UDP_MIB_MAX)
-pub const UDP_MIB_MAX: usize = 10;
+const UDP_MIB_MAX: usize = 10;
 
 pub const LINUX_MIB_SYNCOOKIESSENT: usize = 1;
 pub const LINUX_MIB_SYNCOOKIESRECV: usize = 2;
@@ -460,4 +460,4 @@ pub const LINUX_MIB_TCPAOKEYNOTFOUND: usize = 133;
 pub const LINUX_MIB_TCPAOGOOD: usize = 134;
 pub const LINUX_MIB_TCPAODROPPEDICMPS: usize = 135;
 /// Entries (Linux LINUX_MIB_MAX)
-pub const LINUX_MIB_MAX: usize = 136;
+const LINUX_MIB_MAX: usize = 136;

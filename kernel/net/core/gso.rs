@@ -113,7 +113,7 @@ fn count(len: usize, size: u16) -> Option<u16> {
 
 /// Where a GSO skb's headers are, all in the linear part
 #[derive(Clone, Copy, Debug)]
-pub struct Hdrs {
+struct Hdrs {
     /// The transport header's offset
     pub th: usize,
     /// The payload's offset
@@ -124,7 +124,7 @@ pub struct Hdrs {
 /// its data, against its GSO type, and pull them into the linear part;
 /// EINVAL if they are not whole or the payload is no longer than one
 /// packet's (Linux inet_gso_segment, tcp_gso_segment)
-pub fn headers(skb: &mut SkBuff, nhoff: usize) -> Result<Hdrs, KernelError> {
+fn headers(skb: &mut SkBuff, nhoff: usize) -> Result<Hdrs, KernelError> {
     let bad = KernelError::InvalidArgument;
     let (proto, min) = match skb.gso.ty {
         GsoType::Tcp4 => (IPPROTO_TCP, TCP_HLEN),

@@ -57,7 +57,7 @@ pub mod operstate {
 }
 
 /// RFC 2863 link modes (Linux IF_LINK_MODE_*)
-pub mod linkmode {
+mod linkmode {
     pub const IF_LINK_MODE_DEFAULT: u8 = 0;
     pub const IF_LINK_MODE_DORMANT: u8 = 1;
     pub const IF_LINK_MODE_TESTING: u8 = 2;
@@ -95,7 +95,7 @@ pub mod addr_assign {
 
 /// Link-layer types (Linux ARPHRD_*)
 pub const ARPHRD_ETHER: u16 = 1;
-pub const ARPHRD_LOOPBACK: u16 = 772;
+const ARPHRD_LOOPBACK: u16 = 772;
 
 /// Network device operations implemented by drivers (Linux `net_device_ops`).
 pub trait NetDeviceOps: Send + Sync {
@@ -242,7 +242,7 @@ impl NetDeviceStats {
         self.mib.inc(stat::RX_ERRORS);
     }
 
-    pub fn inc_tx_errors(&self) {
+    fn inc_tx_errors(&self) {
         self.mib.inc(stat::TX_ERRORS);
     }
 

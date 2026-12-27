@@ -21,7 +21,7 @@ pub const QUANTUM: usize = crate::mm::PAGE_SIZE as usize;
 
 /// Linux `SK_MEMORY_PCPU_RESERVE`: 1 MiB in quanta, the default and minimum
 /// for `net.core.mem_pcpu_rsv`.
-pub const PCPU_RSV_MIN: i32 = (1 << 20) / QUANTUM as i32;
+const PCPU_RSV_MIN: i32 = (1 << 20) / QUANTUM as i32;
 
 /// `net.core.mem_pcpu_rsv`
 static PCPU_RSV: AtomicI32 = AtomicI32::new(PCPU_RSV_MIN);

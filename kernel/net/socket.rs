@@ -42,15 +42,15 @@ pub const SOCK_DGRAM: i32 = 2;
 pub const SOCK_RAW: i32 = 3;
 pub const SOCK_SEQPACKET: i32 = 5;
 /// Linux SOCK_MAX (SOCK_PACKET + 1)
-pub const SOCK_MAX: i32 = 11;
+const SOCK_MAX: i32 = 11;
 pub const SOCK_TYPE_MASK: i32 = 0xf;
 pub const SOCK_NONBLOCK: i32 = 0o4000;
 pub const SOCK_CLOEXEC: i32 = 0o2000000;
 
 /// shutdown(2) how
-pub const SHUT_RD: i32 = 0;
-pub const SHUT_WR: i32 = 1;
-pub const SHUT_RDWR: i32 = 2;
+const SHUT_RD: i32 = 0;
+const SHUT_WR: i32 = 1;
+const SHUT_RDWR: i32 = 2;
 
 /// A user option buffer (setsockopt / getsockopt)
 #[derive(Clone, Copy, Debug, Default)]
@@ -336,8 +336,8 @@ static FAMILIES: &[(u16, CreateFn)] = &[
 ];
 
 /// File operations shared by all sockets (Linux socket_file_ops)
-pub struct SockFile;
-pub static SOCK_FOPS: SockFile = SockFile;
+struct SockFile;
+static SOCK_FOPS: SockFile = SockFile;
 
 /// MSG_DONTWAIT when the file is non-blocking (checked per call)
 pub fn file_nb(file: &File, flags: i32) -> i32 {

@@ -64,7 +64,7 @@ use crate::util::siphash::SipHasher;
 
 /// Maximum fragments per reassembly queue (a 64 KiB datagram over the minimum
 /// 68-byte IPv4 MTU needs 1366).
-pub const MAX_FRAGS: usize = 2048;
+const MAX_FRAGS: usize = 2048;
 
 /// Where a queued fragment's payload lies (Linux `FRAG_CB`'s
 /// `ip_defrag_offset`): payload bytes `[off, end)` of the datagram, after its
@@ -441,7 +441,7 @@ impl<K, M> FragQueue<K, M> {
 }
 
 /// Intrusive hash adapter for [`FragQueue<K, M>`].
-pub struct FragHash<K, M>(PhantomData<fn() -> (K, M)>);
+struct FragHash<K, M>(PhantomData<fn() -> (K, M)>);
 
 // SAFETY: `link`, `link_ptr`, and `item` name `FragQueue::link` via `offset_of!`.
 unsafe impl<K, M> NullsAdapter for FragHash<K, M> {
@@ -501,7 +501,7 @@ impl FqDir {
     }
 
     /// Release `bytes` previously charged to this namespace.
-    pub fn sub_mem(&self, bytes: usize) {
+    fn sub_mem(&self, bytes: usize) {
         if bytes != 0 {
             self.mem.fetch_sub(bytes, Ordering::Relaxed);
         }

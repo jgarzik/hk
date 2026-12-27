@@ -87,7 +87,7 @@ pub enum NetMeta {
 pub const NET_SKB_PAD: usize = 64;
 
 /// Largest buffer: a 64 KB IP datagram plus headroom (loopback MTU).
-pub const MAX_SKB_SIZE: usize = 65536 + 512;
+const MAX_SKB_SIZE: usize = 65536 + 512;
 
 /// Headroom of a transmitted skb: Ethernet (14) + IP (20-60) + TCP
 /// (20-60) headers
