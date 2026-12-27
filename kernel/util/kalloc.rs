@@ -318,6 +318,19 @@ pub fn arc_nofail<T>(v: T) -> Arc<T> {
     Arc::new(v)
 }
 
+/// `Arc::new(f())` built in place on the heap, infallible: see [`try_arc_with`]
+#[inline(always)]
+#[track_caller]
+pub fn arc_nofail_with<T>(f: impl FnOnce() -> T) -> Arc<T> {
+    let mut a = Arc::new_uninit();
+    fill(
+        Arc::get_mut(&mut a).expect("arc_nofail_with: a new Arc is unshared"),
+        f,
+    );
+    // SAFETY: the value was written just above
+    unsafe { a.assume_init() }
+}
+
 /// `Arc::new_cyclic`, infallible: see [`box_nofail`]
 #[track_caller]
 pub fn arc_cyclic_nofail<T>(f: impl FnOnce(&Weak<T>) -> T) -> Arc<T> {

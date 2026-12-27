@@ -468,8 +468,36 @@ crate::adapter!(pub TodoList, NetDevice, todo_list);
 crate::adapter!(pub LinkWatchList, NetDevice, link_watch_list);
 
 impl NetDevice {
-    /// Create a device named `name` (see `NetNamespace::dev_alloc_name`)
+    /// Allocate and initialize a device named `name` directly inside an `Arc`
+    /// via `try_arc_with`, avoiding placing the ~2 KiB `NetDevice` struct on
+    /// the caller's stack (see `NetNamespace::dev_alloc_name`).
+    pub fn try_new_arc(
+        name: String,
+        mac: [u8; 6],
+        link: LinkInfo,
+        ops: Arc<dyn NetDeviceOps>,
+    ) -> Result<Arc<Self>, KernelError> {
+        crate::util::kalloc::try_arc_with(|| Self::init(name, mac, link, ops))
+    }
+
+    /// Infallible variant of [`Self::try_new_arc`] for boot-time driver init.
+    pub fn new_arc_nofail(
+        name: String,
+        mac: [u8; 6],
+        link: LinkInfo,
+        ops: Arc<dyn NetDeviceOps>,
+    ) -> Arc<Self> {
+        crate::util::kalloc::arc_nofail_with(|| Self::init(name, mac, link, ops))
+    }
+
+    /// Create a device named `name` (test-only by-value constructor).
+    #[cfg(test)]
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
+        Self::init(name, mac, link, ops)
+    }
+
+    #[inline(always)]
+    fn init(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
         let features =

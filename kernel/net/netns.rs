@@ -278,7 +278,12 @@ impl NetNamespace {
     /// device, or ENOMEM (Linux copy_net_ns -> setup_net)
     pub fn create(user_ns: &Arc<UserNamespace>) -> Result<NetRef, KernelError> {
         // The device first: nothing to undo but itself
-        let lo = try_arc(loopback_device(try_arc(LoopbackOps)?))?;
+        let lo = NetDevice::try_new_arc(
+            alloc::string::String::from("lo"),
+            [0; 6],
+            LinkInfo::LOOPBACK,
+            try_arc(LoopbackOps)?,
+        )?;
         let nodes = tree::Nodes::new()?;
         let common = NsCommon::new(inum::Inum::alloc()?);
         let ns = Self::fresh_arc(common, user_ns.clone())?;
@@ -319,7 +324,12 @@ impl NetNamespace {
             INIT_USER_NS.clone(),
         )
         .expect("init_net: no memory at boot");
-        let lo = arc_nofail(loopback_device(arc_nofail(LoopbackOps)));
+        let lo = NetDevice::new_arc_nofail(
+            alloc::string::String::from("lo"),
+            [0; 6],
+            LinkInfo::LOOPBACK,
+            arc_nofail(LoopbackOps),
+        );
         Self::attach(ns, lo, tree::Nodes::nofail())
     }
 
@@ -640,12 +650,6 @@ impl NetDeviceOps for LoopbackOps {
     fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
         crate::net::vdev::eth_mac_addr(mac)
     }
-}
-
-/// A loopback device (down, no addresses)
-fn loopback_device(ops: Arc<LoopbackOps>) -> NetDevice {
-    use alloc::string::String;
-    NetDevice::new(String::from("lo"), [0; 6], LinkInfo::LOOPBACK, ops)
 }
 
 // Global Init Network Namespace

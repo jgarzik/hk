@@ -131,7 +131,7 @@ impl NetDeviceOps for DummyOps {
 /// Construct a new unregistered `dummy` device.
 pub fn new_dummy(name: String, mac: [u8; 6]) -> Result<Arc<NetDevice>, KernelError> {
     let ops = try_arc(DummyOps)?;
-    try_arc(NetDevice::new(name, mac, LinkInfo::DUMMY, ops))
+    NetDevice::try_new_arc(name, mac, LinkInfo::DUMMY, ops)
 }
 
 /// Driver operations for one end of a `veth` pair (Linux
@@ -302,18 +302,18 @@ pub fn new_veth_pair(
 ) -> Result<(Arc<NetDevice>, Arc<NetDevice>), KernelError> {
     let ops_a = try_arc(VethOps::new())?;
     let ops_b = try_arc(VethOps::new())?;
-    let dev_a = try_arc(NetDevice::new(
+    let dev_a = NetDevice::try_new_arc(
         name,
         mac,
         LinkInfo::ETHER,
         Arc::clone(&ops_a) as Arc<dyn NetDeviceOps>,
-    ))?;
-    let dev_b = try_arc(NetDevice::new(
+    )?;
+    let dev_b = NetDevice::try_new_arc(
         peer_name,
         peer_mac,
         LinkInfo::ETHER,
         Arc::clone(&ops_b) as Arc<dyn NetDeviceOps>,
-    ))?;
+    )?;
     dev_a.init_carrier_off();
     dev_b.init_carrier_off();
     ops_a.set_peer(&dev_b);
