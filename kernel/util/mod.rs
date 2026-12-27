@@ -15,6 +15,7 @@ pub mod hlist_bl;
 pub mod hlist_nulls;
 pub mod id_batch;
 pub mod ida;
+pub mod idr;
 pub mod jhash;
 pub mod kalloc;
 pub mod kfifo;

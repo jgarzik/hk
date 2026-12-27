@@ -563,6 +563,12 @@ impl XArray {
         self.head_marks = if self.track_free { 1 << MARK_FREE } else { 0 };
     }
 
+    /// True if `store(idx, _, pre)` has all nodes it needs and will succeed
+    /// without mutating anything on failure.
+    pub fn can_store(&self, idx: u64, pre: Option<&Preload>) -> bool {
+        self.nodes_needed(idx) <= pre.map_or(0, Preload::available)
+    }
+
     /// Store `val` (nonzero, not an internal tag: `(val & 3) != 2`) at `idx`
     /// (Linux `xa_store`), taking any needed nodes from `pre`.
     ///
@@ -571,8 +577,7 @@ impl XArray {
     /// `MARK_FREE` on an allocating tree) are preserved.
     pub fn store(&mut self, idx: u64, val: u64, mut pre: Option<&mut Preload>) -> Option<u64> {
         debug_assert!(val != 0 && (val & 3) != NODE_TAG);
-        let need = self.nodes_needed(idx);
-        if need > pre.as_deref().map_or(0, Preload::available) {
+        if !self.can_store(idx, pre.as_deref()) {
             return None;
         }
         if self.height == 0 && idx == 0 {
