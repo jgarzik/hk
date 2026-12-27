@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: hand-rolled mount-option parsers beside `fs_parse`** (C4).
-  `fs_parse` serves debugfs, devpts and tracefs only; procfs
-  (`opts::parse`), ramfs (`root_mode`, `parse_octal`), autofs
-  (`parse_autofs_opts`) and tmpfs parse by hand. Move procfs, ramfs and
-  autofs onto `fs_parse` specs (Linux proc_fs_parameters,
-  autofs_param_specs); tmpfs keeps its splitter.
 - **fs: tracefs and debugfs duplicate their superblock plumbing** (C4).
   `fs/filesystems/tracefs.rs` and `fs/filesystems/debugfs.rs` carry
   identical `FsInfo`, option struct, `OPT_SPECS`, `parse_opts`, remount,

@@ -5,7 +5,6 @@
 //! (`autofs_v5_packet`), `AUTOFS_IOC_*` ioctls on mount FDs, and
 //! `AUTOFS_DEV_IOCTL_*` ioctls on `/dev/autofs` (major 10, minor 235).
 
-use crate::util::kstrtox::kstrtouint;
 use crate::util::string::strnlen;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -901,13 +900,24 @@ struct AutofsOpts {
     gid: u32,
 }
 
-/// An option's number (Linux fs_param_is_u32: kstrtouint, base 0)
-fn opt_u32(v: Option<&[u8]>) -> Result<u32, KernelError> {
-    v.and_then(|v| kstrtouint(v, 0).ok())
-        .ok_or(KernelError::InvalidArgument)
-}
+/// Linux `autofs_param_specs`.
+const OPT_SPECS: &[crate::fs::fs_parse::OptSpec] = &[
+    crate::fs::fs_parse::OptSpec::u32("fd"),
+    crate::fs::fs_parse::OptSpec::u32("pgrp"),
+    crate::fs::fs_parse::OptSpec::u32("minproto"),
+    crate::fs::fs_parse::OptSpec::u32("maxproto"),
+    crate::fs::fs_parse::OptSpec::u32("uid"),
+    crate::fs::fs_parse::OptSpec::u32("gid"),
+    crate::fs::fs_parse::OptSpec::flag("direct"),
+    crate::fs::fs_parse::OptSpec::flag("indirect"),
+    crate::fs::fs_parse::OptSpec::flag("offset"),
+    crate::fs::fs_parse::OptSpec::flag("strictexpire"),
+    crate::fs::fs_parse::OptSpec::flag("ignore"),
+];
 
 fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
+    use crate::fs::fs_parse::{OptVal, UnknownOptPolicy, fs_parse_bytes};
+
     let (uid, gid) = with_current_cred(|c| (c.uid.raw(), c.gid.raw()));
     let mut opts = AutofsOpts {
         pipefd: None,
@@ -919,39 +929,26 @@ fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
         gid,
     };
 
-    for kv in data.split(|&b| b == b',').filter(|s| !s.is_empty()) {
-        let (k, v) = match kv.iter().position(|&b| b == b'=') {
-            Some(i) => (&kv[..i], Some(&kv[i + 1..])),
-            None => (kv, None),
-        };
-        match k {
-            b"fd" => {
+    fs_parse_bytes(data, OPT_SPECS, UnknownOptPolicy::Reject, |k, v| {
+        match (k, v) {
+            ("fd", OptVal::U32(n)) => {
                 // Linux fs_param_is_fd: a u32 no greater than INT_MAX
-                let fd = i32::try_from(opt_u32(v)?).map_err(|_| KernelError::InvalidArgument)?;
+                let fd = i32::try_from(n).map_err(|_| KernelError::InvalidArgument)?;
                 opts.pipefd = Some(fd);
             }
-            b"pgrp" => {
-                opts.pgrp = opt_u32(v)?;
-            }
-            b"minproto" => {
-                opts.min_proto = opt_u32(v)?;
-            }
-            b"maxproto" => {
-                opts.max_proto = opt_u32(v)?;
-            }
-            b"uid" => {
-                opts.uid = opt_u32(v)?;
-            }
-            b"gid" => {
-                opts.gid = opt_u32(v)?;
-            }
-            b"direct" if v.is_none() => opts.autofs_type = AUTOFS_TYPE_DIRECT,
-            b"indirect" if v.is_none() => opts.autofs_type = AUTOFS_TYPE_INDIRECT,
-            b"offset" if v.is_none() => opts.autofs_type = AUTOFS_TYPE_OFFSET,
-            b"strictexpire" | b"ignore" if v.is_none() => {}
+            ("pgrp", OptVal::U32(n)) => opts.pgrp = n,
+            ("minproto", OptVal::U32(n)) => opts.min_proto = n,
+            ("maxproto", OptVal::U32(n)) => opts.max_proto = n,
+            ("uid", OptVal::U32(n)) => opts.uid = n,
+            ("gid", OptVal::U32(n)) => opts.gid = n,
+            ("direct", OptVal::Flag) => opts.autofs_type = AUTOFS_TYPE_DIRECT,
+            ("indirect", OptVal::Flag) => opts.autofs_type = AUTOFS_TYPE_INDIRECT,
+            ("offset", OptVal::Flag) => opts.autofs_type = AUTOFS_TYPE_OFFSET,
+            ("strictexpire" | "ignore", OptVal::Flag) => {}
             _ => return Err(KernelError::InvalidArgument),
         }
-    }
+        Ok(())
+    })?;
 
     if opts.min_proto > AUTOFS_MAX_PROTO_VERSION || opts.max_proto < AUTOFS_MIN_PROTO_VERSION {
         return Err(KernelError::InvalidArgument);
@@ -1273,4 +1270,34 @@ fn lookup_requester_for_path(file: &File, req_path: &[u8]) -> Result<(u32, u32),
 /// Register `/dev/autofs` (major 10, minor 235) under `MISC_CLASS`.
 pub fn init_autofs_dev() {
     let _ = register_misc_device("autofs", AUTOFS_MINOR, arc_nofail(AutofsDevCharDevice));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autofs_opts_fs_parse() {
+        let o = parse_autofs_opts(b"rw,fd=7,pgrp=42,minproto=5,maxproto=5,direct,uid=100,gid=200")
+            .unwrap();
+        assert_eq!(o.pipefd, Some(7));
+        assert_eq!(o.pgrp, 42);
+        assert_eq!((o.min_proto, o.max_proto), (5, 5));
+        assert_eq!(o.autofs_type, AUTOFS_TYPE_DIRECT);
+        assert_eq!((o.uid, o.gid), (100, 200));
+
+        // Reject overflow fd (> INT_MAX), inverted proto range, flag=val, and unknown option.
+        for bad in [
+            &b"fd=2147483648"[..],
+            b"fd",
+            b"minproto=5,maxproto=4",
+            b"direct=1",
+            b"bogus",
+        ] {
+            assert!(
+                parse_autofs_opts(bad).is_err(),
+                "expected EINVAL for {bad:?}"
+            );
+        }
+    }
 }

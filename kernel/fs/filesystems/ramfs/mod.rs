@@ -46,7 +46,6 @@ use crate::fs::inode::{
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
-use crate::util::kstrtox::kstrtouint;
 
 // Ramfs Address Space Operations
 
@@ -1336,18 +1335,24 @@ fn add_dentry(
     Dentry::alloc(parent, name, Some(inode))
 }
 
+/// Linux `ramfs_fs_parameters`.
+const OPT_SPECS: &[crate::fs::fs_parse::OptSpec] =
+    &[crate::fs::fs_parse::OptSpec::octal_mode("mode")];
+
 /// The root's mode from ramfs options (Linux ramfs_parse_param):
 /// `mode=` in octal (fsparam_u32oct: kstrtouint, base 8; EINVAL if it
 /// is not that), its permission bits kept; default 0755. Other options
 /// are ignored, as Linux ramfs does
 fn root_mode(opts: &[u8]) -> Result<u16, KernelError> {
+    use crate::fs::fs_parse::{OptVal, UnknownOptPolicy, fs_parse_bytes};
+
     let mut mode = 0o755;
-    for o in opts.split(|&c| c == b',') {
-        if let Some(v) = o.strip_prefix(b"mode=") {
-            let m = kstrtouint(v, 8).map_err(|_| KernelError::InvalidArgument)?;
-            mode = (m & 0o7777) as u16;
+    fs_parse_bytes(opts, OPT_SPECS, UnknownOptPolicy::Ignore, |k, v| {
+        if let ("mode", OptVal::OctalMode(m)) = (k, v) {
+            mode = m;
         }
-    }
+        Ok(())
+    })?;
     Ok(mode)
 }
 
@@ -1505,7 +1510,7 @@ mod tests {
         assert_eq!(root_mode(b"mode=0700"), Ok(0o700));
         assert_eq!(root_mode(b"mode=+700"), Ok(0o700));
         assert_eq!(root_mode(b"mode=200755"), Ok(0o755));
-        for bad in [&b"mode="[..], b"mode=8", b"mode=0x1ff", b"mode=-1"] {
+        for bad in [&b"mode="[..], b"mode", b"mode=8", b"mode=0x1ff", b"mode=-1"] {
             assert_eq!(root_mode(bad), Err(KernelError::InvalidArgument));
         }
         assert_eq!(
