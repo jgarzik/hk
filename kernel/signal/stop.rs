@@ -30,7 +30,7 @@ use crate::task::Task;
 use crate::task::sched::WakeMode;
 
 /// SignalStruct.flags' stop bits (Linux SIGNAL_STOP_*, SIGNAL_CLD_*)
-pub mod flags {
+mod flags {
     /// The group stop is complete (Linux SIGNAL_STOP_STOPPED)
     pub const STOP_STOPPED: u32 = 1 << 0;
     /// SIGCONT ended a stop: WCONTINUED reports it once (Linux

@@ -144,7 +144,7 @@ struct TaskStateSegment {
 }
 
 impl TaskStateSegment {
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             reserved1: 0,
             privilege_stack_table: [0; 3],

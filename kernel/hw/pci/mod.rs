@@ -239,7 +239,7 @@ struct EcamConfigAccess {
 )]
 impl EcamConfigAccess {
     /// ECAM accessor over a mapped window
-    pub const fn new(regs: crate::mm::pgtable::mmio::IoMem) -> Self {
+    const fn new(regs: crate::mm::pgtable::mmio::IoMem) -> Self {
         Self { regs }
     }
 

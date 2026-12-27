@@ -9,7 +9,7 @@ pub mod cpu;
 pub mod dd;
 pub mod driver;
 pub mod firmware;
-pub mod node;
+mod node;
 pub mod platform;
 pub mod resource;
 pub mod uevent;

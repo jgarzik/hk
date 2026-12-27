@@ -99,7 +99,7 @@ struct GfxCharDevice {
 
 impl GfxCharDevice {
     /// Create a new DRM character device
-    pub fn new(driver: Arc<DrmCore>, minor: u32) -> Result<Self, KernelError> {
+    fn new(driver: Arc<DrmCore>, minor: u32) -> Result<Self, KernelError> {
         let open_count = try_arc(AtomicUsize::new(0))?;
         Ok(Self {
             driver,

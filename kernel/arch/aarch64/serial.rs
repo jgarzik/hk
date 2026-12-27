@@ -208,7 +208,7 @@ impl Pl011 {
     ///
     /// Note: QEMU's PL011 comes pre-initialized, but we configure it anyway
     /// for completeness and to ensure consistent behavior.
-    pub fn init(&self) {
+    fn init(&self) {
         if self.regs.get().is_none() {
             return;
         }

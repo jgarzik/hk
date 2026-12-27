@@ -30,7 +30,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 use bitflags::bitflags;
 
-pub mod frame;
+mod frame;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86_64;

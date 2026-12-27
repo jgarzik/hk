@@ -192,7 +192,7 @@ impl SerialTty {
     /// # Safety
     /// Ports `port..port + 8` are a UART's registers, which the
     /// platform gives to this driver: it drives them from here on.
-    pub const unsafe fn new(line: i32, port: u16, irq: i32, poll: &'static TimerList) -> Self {
+    const unsafe fn new(line: i32, port: u16, irq: i32, poll: &'static TimerList) -> Self {
         assert!(port <= u16::MAX - (UART_PORTS - 1));
         Self {
             // INVARIANT: the UART's registers (the caller), in range
@@ -653,7 +653,7 @@ impl ConsoleDriver for SerialConsole {
 }
 
 /// Standard COM port addresses
-pub mod ports {
+mod ports {
     /// COM1 - Primary serial port
     pub const COM1: u16 = 0x3F8;
     /// COM2 - Secondary serial port

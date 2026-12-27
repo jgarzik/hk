@@ -24,7 +24,7 @@ use crate::util::ida::Ida;
 use crate::util::kalloc::try_arc;
 
 /// Linux `include/uapi/linux/rtc.h` ioctl numbers
-pub mod ioc {
+mod ioc {
     use super::RtcTime;
     use crate::fs::IoctlCmd;
 

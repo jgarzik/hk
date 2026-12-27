@@ -335,7 +335,7 @@ impl BpfHashMap {
     }
 
     /// Create a new hash map
-    pub fn new(key_size: u32, value_size: u32, max_entries: u32) -> Result<Arc<Self>, KernelError> {
+    fn new(key_size: u32, value_size: u32, max_entries: u32) -> Result<Arc<Self>, KernelError> {
         if key_size == 0 || key_size > BPF_MAX_KEY_SIZE {
             return Err(KernelError::InvalidArgument);
         }

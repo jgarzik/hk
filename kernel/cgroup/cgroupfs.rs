@@ -134,7 +134,7 @@ impl CgroupControlFileType {
     }
 
     /// Permission mode bits
-    pub fn mode(&self) -> u16 {
+    fn mode(&self) -> u16 {
         match self {
             Self::Procs | Self::SubtreeControl => 0o644,
             Self::Controllers | Self::Events | Self::Type | Self::Stat => 0o444,
@@ -142,7 +142,7 @@ impl CgroupControlFileType {
     }
 
     /// All built-in core control files
-    pub fn all() -> &'static [Self] {
+    fn all() -> &'static [Self] {
         &[
             Self::Procs,
             Self::Controllers,

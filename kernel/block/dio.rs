@@ -662,7 +662,7 @@ struct Cursor {
 
 impl Cursor {
     /// Every byte was taken
-    pub fn done(&self, segs: &[PageSeg]) -> bool {
+    fn done(&self, segs: &[PageSeg]) -> bool {
         self.i >= segs.len()
     }
 

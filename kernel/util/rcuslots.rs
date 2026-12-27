@@ -279,7 +279,7 @@ impl<R: RcuRef> RcuSlots<R> {
 }
 
 #[cfg(test)]
-pub mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A host test's reference: an `Arc` (no reader runs concurrently)

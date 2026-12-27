@@ -66,7 +66,7 @@ struct CpuState {
 
 impl CpuState {
     /// Create a new CPU state
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             bw: crate::sync::Spinlock::new(CpuBw {
                 weight: CPU_WEIGHT_DEFAULT,

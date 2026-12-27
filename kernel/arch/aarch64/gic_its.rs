@@ -166,7 +166,7 @@ impl ItsCmd {
     }
 
     /// `SYNC`: synchronize all prior commands targeting `rd_base_field`.
-    pub const fn sync(rd_base_field: u64) -> Self {
+    const fn sync(rd_base_field: u64) -> Self {
         Self([CMD_SYNC, 0, rd_base_field & 0x000f_ffff_ffff_0000, 0])
     }
 }

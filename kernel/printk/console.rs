@@ -168,7 +168,7 @@ struct ConsoleRegistry {
 
 impl ConsoleRegistry {
     /// Create a new empty registry
-    pub const fn new() -> Self {
+    const fn new() -> Self {
         Self {
             consoles: [const { ConsoleEntry::empty() }; MAX_CONSOLES],
             count: 0,

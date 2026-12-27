@@ -23,14 +23,14 @@
 //! A namespace's data lock is a leaf, taken with no task lock held: the
 //! `Arc<NsProxy>` is cloned out under `alloc_lock` first (doc/LOCKING.md).
 
-pub mod cgroup;
-pub mod common;
+mod cgroup;
+mod common;
 pub mod inum;
 pub mod listns;
 pub mod pid;
 mod setns;
 pub mod tree;
-pub mod user;
+mod user;
 pub mod uts;
 
 use crate::util::error::{KernelError, KernelResult};

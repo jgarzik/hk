@@ -40,10 +40,10 @@ pub mod subsys;
 pub mod cgroupfs;
 
 // Re-export controller modules
-pub mod cpu;
+mod cpu;
 mod freezer;
 pub mod io;
-pub mod pids;
+mod pids;
 
 pub use subsys::{CgroupSubsysOps, ControllerType, CssPrivate};
 
