@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **mm: kernel stacks have no per-CPU cache** (C4). Every
-  `vmstack::alloc` and free takes the global `SLOTS` spinlock and maps
-  or unmaps the stack; the module doc does not justify the global. Linux
-  keeps cached_stacks per CPU (alloc_thread_stack_node). Performance
-  only: add a small per-CPU cache of mapped stacks, with
-  `doc/LOCKING.md`, or document why the global is acceptable.
 - **mm: host-test seams come in different styles** (C4). vmscan
   abstracts the kernel behind `ReclaimOps`; `mm/memcontrol.rs`,
   `mm/reclaim/oom_kill.rs`, `mm/alloc/pgdat.rs` and

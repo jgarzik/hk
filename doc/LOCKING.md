@@ -2910,8 +2910,15 @@ layout in `doc/MEMORY.md`
   is freed; arm64 broadcasts, x86 sends IPIs.
 - Kernel stacks (`mm::vmstack`, Linux VMAP_STACK): 16KB of single
   pages at the start of a 64KB slot, the rest unmapped (the guard gap
-  the next stack's overflow faults in). Freeing (a `VmStack` dropped,
-  from `DeadTask::drop`, possibly with interrupts off) unmaps and frees
+  the next stack's overflow faults in). Each CPU keeps a lock-free
+  cache of up to `NR_CACHED_STACKS` (2) already-mapped stacks in
+  `vmstack::CACHED_STACKS` (`PerCpu<StackCache>`, `AtomicU64` slots
+  claimed with `swap`/`compare_exchange`, Linux `cached_stacks` in
+  `kernel/fork.c`): `VmStack::drop` (from `DeadTask::drop`, possibly
+  with interrupts off; skipped before per-CPU init or in IRQ context)
+  parks the stack there keeping its exact VA→PA mapping intact (no TLB
+  flush needed), and `alloc` pops and re-zeroes it without touching
+  any global lock. On cache miss/overflow, freeing unmaps and frees
   the pages with a local flush and marks the slot dirty in
   `vmstack::VMAP` (`LazyVmap`); `alloc` (thread context) flushes the
   whole area on every CPU once 64 slots are dirty, with `VMAP.map` not
