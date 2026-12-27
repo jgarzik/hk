@@ -16,7 +16,7 @@ pub mod ctx;
 pub mod kiocb;
 pub mod poll;
 pub mod ring;
-pub mod rw;
+mod rw;
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;

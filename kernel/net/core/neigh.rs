@@ -345,18 +345,18 @@ pub enum Send {
 /// One entry's state (Linux struct neighbour fields), times in ms
 #[derive(Clone, Copy, Debug)]
 struct NState {
-    pub state: u8,
-    pub ha: Lladdr,
-    pub probes: u32,
-    pub updated: u64,
+    state: u8,
+    ha: Lladdr,
+    probes: u32,
+    updated: u64,
     /// Signed: in the first minute after boot "never" is before it
     /// (Linux jiffies wrap)
-    pub confirmed: i64,
-    pub used: u64,
+    confirmed: i64,
+    used: u64,
     /// Timer deadline (IN_TIMER states)
-    pub timer: Option<u64>,
+    timer: Option<u64>,
     /// `ntf` bits (Linux neigh->flags)
-    pub flags: u32,
+    flags: u32,
 }
 
 /// The time an entry never confirmed has: two base reachable times ago

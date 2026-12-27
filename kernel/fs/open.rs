@@ -53,7 +53,7 @@ crate::pod!(OpenHow {
 const OPENAT2_REGULAR: u64 = 1 << 32;
 
 /// open_how.resolve (Linux include/uapi/linux/openat2.h)
-pub mod resolve {
+mod resolve {
     /// No mount crossing, symlinks and magic links included
     pub const RESOLVE_NO_XDEV: u64 = 0x01;
     /// No /proc-style magic links

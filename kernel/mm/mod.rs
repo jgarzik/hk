@@ -10,7 +10,7 @@ pub mod cache;
 pub mod check;
 pub mod dma;
 pub mod memcontrol;
-pub mod mm_types;
+mod mm_types;
 pub mod pgtable;
 pub mod reclaim;
 pub mod vma;

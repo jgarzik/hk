@@ -193,7 +193,7 @@ pub trait BinAttr: Send + Sync {
 }
 
 /// Read-only attribute from a closure
-struct ShowFn<F>(pub F);
+struct ShowFn<F>(F);
 
 impl<F: Fn(&mut SeqBuf) + Send + Sync> Attr for ShowFn<F> {
     fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {

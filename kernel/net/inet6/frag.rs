@@ -87,9 +87,9 @@ impl Frag6Hdr {
 /// IPv6 fragment queue identity (Linux `struct frag_v6_compare_key`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Frag6Key {
-    pub saddr: Ipv6Addr,
-    pub daddr: Ipv6Addr,
-    pub id: u32,
+    saddr: Ipv6Addr,
+    daddr: Ipv6Addr,
+    id: u32,
 }
 
 /// IPv6-specific per-queue metadata stored under `FragQueue.st`.

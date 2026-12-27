@@ -32,7 +32,7 @@ pub enum DmaDirection {
 }
 
 /// Common DMA mask values
-pub mod dma_mask {
+mod dma_mask {
     /// 24-bit DMA mask (ISA DMA, 16MB limit)
     #[cfg(test)]
     pub const DMA_BIT_MASK_24: u64 = (1 << 24) - 1;

@@ -42,13 +42,13 @@ use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_vec;
 
 /// Inode private data: the node
-struct KfInode(pub Arc<KNode>);
+struct KfInode(Arc<KNode>);
 
 /// A kernfs superblock's identity (Linux `struct kernfs_super_info`):
 /// its kernfs hierarchy root (`root`) and namespace tag (`ns`, 0 for untagged).
 struct KfSuper {
-    pub root: Arc<KernfsRoot>,
-    pub ns: u64,
+    root: Arc<KernfsRoot>,
+    ns: u64,
 }
 
 impl crate::fs::superblock::SuperBlockData for KfSuper {}

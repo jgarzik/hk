@@ -162,10 +162,10 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
 /// Ramfs inode private data
 struct RamfsInodeData {
     /// Children (for directories) - maps name to inode
-    pub children: RwSem<Children>,
+    children: RwSem<Children>,
 
     /// Extended attributes (name -> value) and charged byte total
-    pub xattrs: Xattrs,
+    xattrs: Xattrs,
 
     /// The superblock's xattr space this inode's attributes are charged
     /// to (set by the first charge), returned when the inode is freed

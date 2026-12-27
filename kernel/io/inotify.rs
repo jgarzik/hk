@@ -131,13 +131,13 @@ const INOTIFY_MAX_QUEUED_EVENTS: usize = 16384;
 #[derive(Clone, Copy, Debug)]
 struct InotifyEventHeader {
     /// Watch descriptor
-    pub wd: i32,
+    wd: i32,
     /// Watch mask / event type
-    pub mask: u32,
+    mask: u32,
     /// Cookie for rename synchronization
-    pub cookie: u32,
+    cookie: u32,
     /// Length of name (including padding/nulls)
-    pub len: u32,
+    len: u32,
 }
 
 crate::pod!(InotifyEventHeader {

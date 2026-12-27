@@ -68,11 +68,11 @@
 //! - Wakeups (`Sock.wq`, `peer_wait`) happen after unlocking; queued
 //!   messages and their files are always dropped with no lock held.
 
-pub mod dgram;
+mod dgram;
 mod diag;
 pub mod gc;
 pub mod scm;
-pub mod stream;
+mod stream;
 
 use crate::util::kalloc::{try_arc, try_arc_cyclic, try_box};
 use crate::util::string::strnlen;

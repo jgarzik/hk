@@ -130,19 +130,19 @@ const FAN_Q_OVERFLOW: u64 = 0x00004000;
 #[derive(Clone, Copy, Debug)]
 struct FanotifyEventMetadata {
     /// Total size of this event (including info records if any)
-    pub event_len: u32,
+    event_len: u32,
     /// Metadata version (FANOTIFY_METADATA_VERSION)
-    pub vers: u8,
+    vers: u8,
     /// Reserved
-    pub reserved: u8,
+    reserved: u8,
     /// Size of this metadata structure
-    pub metadata_len: u16,
+    metadata_len: u16,
     /// Event mask
-    pub mask: u64,
+    mask: u64,
     /// File descriptor to affected file (-1 if FAN_NOFD or FID mode)
-    pub fd: i32,
+    fd: i32,
     /// PID of process causing the event
-    pub pid: i32,
+    pid: i32,
 }
 
 crate::pod!(FanotifyEventMetadata {

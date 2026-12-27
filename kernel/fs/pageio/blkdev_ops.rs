@@ -43,7 +43,7 @@ use crate::fs::file::{File, FileOps, RwFlags, generic_write_sync, seek};
 use crate::fs::iov_iter::{IovDest, IovSource};
 
 /// Block device ioctls (Linux include/uapi/linux/fs.h, hdreg.h)
-pub mod ioc {
+mod ioc {
     pub const HDIO_GETGEO: u32 = 0x0301;
     pub const BLKROSET: u32 = 0x125d;
     pub const BLKROGET: u32 = 0x125e;
@@ -73,7 +73,7 @@ pub static BLOCK_FILE_OPS: BlockFileOps = BlockFileOps;
 /// An open block device file's state (Linux the file's bdev and its
 /// private_data holder)
 struct BdevFile {
-    pub bdev: Arc<BlockDevice>,
+    bdev: Arc<BlockDevice>,
     /// Opened O_EXCL: claimed, its holder this state's address
     excl: bool,
 }

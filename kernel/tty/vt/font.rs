@@ -39,30 +39,30 @@ const MAX_FONT_NAME: usize = 32;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct ConsoleFontOp {
-    pub op: u32,
-    pub flags: u32,
-    pub width: u32,
-    pub height: u32,
-    pub charcount: u32,
-    pub _pad: u32,
-    pub data: u64,
+    op: u32,
+    flags: u32,
+    width: u32,
+    height: u32,
+    charcount: u32,
+    _pad: u32,
+    data: u64,
 }
 
 /// Linux `struct unipair` (4 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Unipair {
-    pub unicode: u16,
-    pub fontpos: u16,
+    unicode: u16,
+    fontpos: u16,
 }
 
 /// Linux `struct unimapdesc` (LP64: 16 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 struct UnimapDesc {
-    pub entry_ct: u16,
-    pub _pad: [u8; 6],
-    pub entries: u64,
+    entry_ct: u16,
+    _pad: [u8; 6],
+    entries: u64,
 }
 
 crate::pod!(

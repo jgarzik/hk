@@ -145,20 +145,20 @@ fn copy_args(
 /// What the new image tells the program through the auxiliary vector
 struct ExecInfo<'a> {
     /// Entry point (AT_ENTRY)
-    pub entry: u64,
+    entry: u64,
     /// Program headers in memory (AT_PHDR, AT_PHENT, AT_PHNUM)
-    pub phdr: u64,
-    pub phent: u64,
-    pub phnum: u64,
+    phdr: u64,
+    phent: u64,
+    phnum: u64,
     /// Path the program was executed as (AT_EXECFN)
-    pub execfn: &'a [u8],
+    execfn: &'a [u8],
     /// Where the program interpreter was loaded (AT_BASE; 0 without one)
-    pub base: u64,
+    base: u64,
     /// The new image's credentials (AT_UID/AT_EUID/AT_GID/AT_EGID):
     /// the caller's, or the staged set-id creds (`exec_creds`)
-    pub cred: &'a crate::task::Cred,
+    cred: &'a crate::task::Cred,
     /// A secure exec (set-id: Linux `bprm->secureexec`, AT_SECURE)
-    pub secure: bool,
+    secure: bool,
 }
 
 /// Writes the initial stack image through the new page table
@@ -610,16 +610,16 @@ fn check_unsafe_fs() -> (bool, Option<crate::fs::fsstruct::InExecGuard>) {
 /// gets (Linux `begin_new_exec` sets them after `exec_mmap`, under
 /// `cred_guard_mutex` and `exec_update_lock`)
 struct ExecIdentity {
-    pub name: [u8; 16],
-    pub dumpable: u8,
+    name: [u8; 16],
+    dumpable: u8,
     /// A secure exec (Linux `bprm->secureexec`)
-    pub secure: bool,
+    secure: bool,
     /// Effective/fs ids or permitted caps changed (`commit_creds`)
-    pub creds_raised: bool,
+    creds_raised: bool,
     /// Personality bits cleared on set-id/cap-gaining exec
-    pub per_clear: u32,
+    per_clear: u32,
     /// Staged credentials to publish under `exec_update_lock`
-    pub cred: Option<Arc<crate::task::Cred>>,
+    cred: Option<Arc<crate::task::Cred>>,
 }
 
 /// The new image's identity, decided before the point of no return and

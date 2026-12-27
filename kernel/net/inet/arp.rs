@@ -47,15 +47,15 @@ const ARP_HLEN: usize = 28;
 #[repr(C, packed)]
 #[derive(Clone, Copy)]
 struct ArpHdr {
-    pub ar_hrd: [u8; 2],
-    pub ar_pro: [u8; 2],
-    pub ar_hln: u8,
-    pub ar_pln: u8,
-    pub ar_op: [u8; 2],
-    pub ar_sha: [u8; ETH_ALEN],
-    pub ar_sip: [u8; 4],
-    pub ar_tha: [u8; ETH_ALEN],
-    pub ar_tip: [u8; 4],
+    ar_hrd: [u8; 2],
+    ar_pro: [u8; 2],
+    ar_hln: u8,
+    ar_pln: u8,
+    ar_op: [u8; 2],
+    ar_sha: [u8; ETH_ALEN],
+    ar_sip: [u8; 4],
+    ar_tha: [u8; ETH_ALEN],
+    ar_tip: [u8; 4],
 }
 crate::pod!(ArpHdr {
     ar_hrd,

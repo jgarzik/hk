@@ -154,9 +154,9 @@ impl ElfSegment {
 #[derive(Debug, Clone, Copy)]
 struct ElfRelocation {
     /// Offset where to apply the relocation (relative to base)
-    pub offset: u64,
+    offset: u64,
     /// Addend to add to base address
-    pub addend: i64,
+    addend: i64,
 }
 
 /// Parsed ELF executable

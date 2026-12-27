@@ -975,7 +975,7 @@ impl crate::mm::reclaim::shrinker::Shrinker for SlabShrinker {
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
     use std::alloc::Layout;
     use std::collections::BTreeMap;

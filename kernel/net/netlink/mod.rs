@@ -61,7 +61,7 @@ mod ack;
 pub mod attr;
 mod diag;
 pub mod genetlink;
-pub mod ops;
+mod ops;
 pub mod policy;
 pub mod rtnetlink;
 pub mod sock_diag;

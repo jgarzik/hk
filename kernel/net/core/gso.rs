@@ -115,9 +115,9 @@ fn count(len: usize, size: u16) -> Option<u16> {
 #[derive(Clone, Copy, Debug)]
 struct Hdrs {
     /// The transport header's offset
-    pub th: usize,
+    th: usize,
     /// The payload's offset
-    pub len: usize,
+    len: usize,
 }
 
 /// Check the headers of `skb`, whose IPv4 header is `nhoff` bytes into

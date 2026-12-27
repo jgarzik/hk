@@ -42,7 +42,7 @@ pub mod pagewalk;
 pub mod ptl;
 pub mod swapper;
 pub mod tlb;
-pub mod walker;
+mod walker;
 
 pub use walker::{NoEntry, UserPageTable, UserTables};
 

@@ -81,25 +81,25 @@ const KEY_BRL_DOT10: u16 = 0x1fa;
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct KbEntry {
-    pub kb_table: u8,
-    pub kb_index: u8,
-    pub kb_value: u16,
+    kb_table: u8,
+    kb_index: u8,
+    kb_value: u16,
 }
 
 /// Linux `struct kbkeycode` (include/uapi/linux/kd.h).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct KbKeycode {
-    pub scancode: u32,
-    pub keycode: u32,
+    scancode: u32,
+    keycode: u32,
 }
 
 /// Linux `struct kbd_repeat` (include/uapi/linux/kd.h).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
 struct KbdRepeat {
-    pub delay: i32,
-    pub period: i32,
+    delay: i32,
+    period: i32,
 }
 
 crate::pod!(

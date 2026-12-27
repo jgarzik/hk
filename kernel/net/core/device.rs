@@ -47,7 +47,7 @@ pub mod flags {
 }
 
 /// RFC 2863 operational states (Linux IF_OPER_*)
-pub mod operstate {
+mod operstate {
     pub const IF_OPER_UNKNOWN: u8 = 0;
     pub const IF_OPER_DOWN: u8 = 2;
     pub const IF_OPER_LOWERLAYERDOWN: u8 = 3;

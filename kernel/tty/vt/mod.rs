@@ -5,12 +5,12 @@
 //! the `Consw` renderer interface (`dummycon`, `vgacon`, `fbcon`),
 //! and the `vt` kernel console driver (`console=tty0` / `console=ttyN`).
 
-pub mod console;
+mod console;
 pub mod consolemap;
 pub mod consw;
 pub mod dummycon;
 pub mod font;
-pub mod ioctl;
+mod ioctl;
 pub mod keyboard;
 pub mod keymap;
 pub mod parse;

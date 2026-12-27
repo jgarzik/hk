@@ -54,43 +54,43 @@ const ACCT_VERSION: u8 = 3;
 #[derive(Clone, Copy)]
 struct AcctV3 {
     /// Flags: AFORK, ASU, ACORE, AXSIG
-    pub ac_flag: u8,
+    ac_flag: u8,
     /// Always ACCT_VERSION (3)
-    pub ac_version: u8,
+    ac_version: u8,
     /// Controlling terminal (dev_t)
-    pub ac_tty: u16,
+    ac_tty: u16,
     /// Exit code
-    pub ac_exitcode: u32,
+    ac_exitcode: u32,
     /// Real user ID
-    pub ac_uid: u32,
+    ac_uid: u32,
     /// Real group ID
-    pub ac_gid: u32,
+    ac_gid: u32,
     /// Process ID
-    pub ac_pid: u32,
+    ac_pid: u32,
     /// Parent process ID
-    pub ac_ppid: u32,
+    ac_ppid: u32,
     /// Process creation time (Unix timestamp)
-    pub ac_btime: u32,
+    ac_btime: u32,
     /// Elapsed time (IEEE float encoding)
-    pub ac_etime: u32,
+    ac_etime: u32,
     /// User CPU time (comp_t)
-    pub ac_utime: u16,
+    ac_utime: u16,
     /// System CPU time (comp_t)
-    pub ac_stime: u16,
+    ac_stime: u16,
     /// Average memory usage (comp_t)
-    pub ac_mem: u16,
+    ac_mem: u16,
     /// Characters transferred (comp_t)
-    pub ac_io: u16,
+    ac_io: u16,
     /// Blocks read/written (comp_t)
-    pub ac_rw: u16,
+    ac_rw: u16,
     /// Minor page faults (comp_t)
-    pub ac_minflt: u16,
+    ac_minflt: u16,
     /// Major page faults (comp_t)
-    pub ac_majflt: u16,
+    ac_majflt: u16,
     /// Number of swaps (comp_t)
-    pub ac_swaps: u16,
+    ac_swaps: u16,
     /// Command name (16 bytes, no null terminator in v3)
-    pub ac_comm: [u8; 16],
+    ac_comm: [u8; 16],
 }
 
 /// Size of acct_v3 record

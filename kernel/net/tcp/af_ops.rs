@@ -555,12 +555,12 @@ impl TcpAfOps for Ipv4Specific {
 /// `tcp_v6_send_response` fill, with `ip6_xmit`'s tclass and hop limit)
 #[derive(Clone, Copy, Default)]
 struct Tx6 {
-    pub oif: u32,
+    oif: u32,
     /// None: the route's hop limit
-    pub hops: Option<u8>,
-    pub tclass: u8,
-    pub mark: u32,
-    pub uid: u32,
+    hops: Option<u8>,
+    tclass: u8,
+    mark: u32,
+    uid: u32,
 }
 
 /// Route and transmit an IPv6 TCP `skb` (its TCP header and checksum already

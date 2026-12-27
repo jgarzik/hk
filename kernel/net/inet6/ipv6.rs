@@ -87,7 +87,7 @@ pub mod addr_type {
 }
 
 /// Multicast / IPv6 address scopes (Linux `IPV6_ADDR_SCOPE_*`).
-pub mod scope {
+mod scope {
     pub const NODELOCAL: u8 = 0x01;
     pub const LINKLOCAL: u8 = 0x02;
     pub const SITELOCAL: u8 = 0x05;
