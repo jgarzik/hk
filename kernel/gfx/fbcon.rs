@@ -9,9 +9,9 @@ use alloc::vec::Vec;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::gfx::fb::{BOOT_FRAMEBUFFER, Color, FramebufferInfo};
 use crate::gfx::fb::{FbSurface, GlyphImage};
 use crate::gfx::font::{DEFAULT_FONT, Font};
-use crate::gfx::{BOOT_FRAMEBUFFER, Color, FramebufferInfo};
 use crate::irq_work::IrqWork;
 use crate::mm::pgtable::mmio::IoMem;
 use crate::mm::vma::shared::SharedRegion;
@@ -915,7 +915,7 @@ pub fn fbcon_restore() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::{FramebufferInfo, PixelFormat};
+    use crate::gfx::fb::{FramebufferInfo, PixelFormat};
     use alloc::vec;
     use core::ptr::NonNull;
 

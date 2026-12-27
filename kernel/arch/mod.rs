@@ -1430,7 +1430,7 @@ pub trait PlatformOps {
 
     /// The boot framebuffer the firmware set up (multiboot2 tag, DT
     /// simple-framebuffer)
-    fn boot_framebuffer() -> Option<crate::gfx::FramebufferInfo>;
+    fn boot_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo>;
 }
 
 /// Symmetric Multi-Processing operations

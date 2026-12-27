@@ -824,8 +824,8 @@ fn modeinfo_to_drmmode(info: &GfxModeModeinfo) -> GfxModeInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::PixelFormat;
     use crate::gfx::core::{DrmConfig, HeadConfig, ScanoutOps, SgRun};
+    use crate::gfx::fb::PixelFormat;
     use crate::uaccess::UserMem;
     use crate::util::pod::IntoBytes;
     use alloc::string::String;

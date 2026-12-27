@@ -106,7 +106,7 @@ fn init_numa_topology() {
 /// x86-64, DT simple-framebuffer on aarch64): stored in
 /// BOOT_FRAMEBUFFER, its memory reserved
 fn discover_boot_framebuffer() {
-    use gfx::BOOT_FRAMEBUFFER;
+    use gfx::fb::BOOT_FRAMEBUFFER;
 
     if let Some(info) = CurrentArch::boot_framebuffer() {
         printkln!(

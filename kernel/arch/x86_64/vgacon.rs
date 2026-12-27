@@ -240,7 +240,7 @@ fn probe_vga_buffer(io: &IoMem) -> bool {
 /// Map and probe the legacy `0xB8000` VGA text aperture (returns `None` when a
 /// linear firmware framebuffer is active or VGA RAM does not respond).
 fn probe_legacy_vga() -> Option<IoMem> {
-    if crate::gfx::has_boot_framebuffer() {
+    if crate::gfx::fb::has_boot_framebuffer() {
         return None;
     }
     let base = NonNull::new(super::paging::phys_to_virt(VGA_BUFFER_PHYS))?;

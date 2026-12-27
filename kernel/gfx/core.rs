@@ -20,7 +20,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::gfx::dumb::DumbBuffer;
+use crate::gfx::fb::{FramebufferInfo, PixelFormat};
 use crate::gfx::fbcon::{
     DirtyRect, FbFlushOps, attach_scanout, can_attach_scanout, detach_scanout, fbcon_restore,
 };
@@ -31,7 +31,18 @@ use crate::gfx::ioctl::{
 use crate::gfx::mode::{
     GfxConnector, GfxCrtc, GfxEncoder, GfxFramebuffer, GfxModeInfo, GfxModeResources, GfxModeSet,
 };
-use crate::gfx::{FramebufferInfo, PixelFormat, register_gfx_device, unregister_gfx_device};
+use crate::gfx::{register_gfx_device, unregister_gfx_device};
+
+/// Dumb buffer descriptor returned from `CREATE_DUMB`.
+#[derive(Debug, Clone, Copy)]
+pub struct DumbBuffer {
+    /// Handle for this buffer (used in subsequent operations)
+    pub handle: u32,
+    /// Pitch (bytes per scanline) - may be larger than width * bpp/8
+    pub pitch: u32,
+    /// Total buffer size in bytes
+    pub size: u64,
+}
 use crate::mm::vma::shared::SharedRegion;
 use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Mutex;

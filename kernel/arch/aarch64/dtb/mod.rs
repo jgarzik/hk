@@ -408,8 +408,8 @@ pub fn extract_stdout_pl011() -> Option<StdoutPl011<'static>> {
 ///
 /// Looks for nodes with compatible = "simple-framebuffer" and extracts
 /// the framebuffer parameters (address, size, width, height, stride, format).
-pub fn extract_simple_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
-    use crate::gfx::{FramebufferInfo, PixelFormat};
+pub fn extract_simple_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
+    use crate::gfx::fb::{FramebufferInfo, PixelFormat};
 
     let dtb_data = blob()?;
 

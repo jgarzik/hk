@@ -241,7 +241,7 @@ impl PlatformOps for Aarch64Arch {
         dtb::init_numa_topology()
     }
 
-    fn boot_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
+    fn boot_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
         dtb::extract_simple_framebuffer()
     }
 

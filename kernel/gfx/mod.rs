@@ -30,7 +30,6 @@
 extern crate alloc;
 
 pub mod core;
-pub mod dumb;
 pub mod earlyfb;
 pub mod fb;
 pub mod fbcon;
@@ -39,6 +38,8 @@ pub mod ioctl;
 pub mod mode;
 
 pub use self::core::{DrmConfig, DrmCore, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
+
+use self::fb::{FramebufferInfo, get_boot_framebuffer};
 
 use crate::base::{Class, ClassOps, ClassReg, DevNode, Device, DeviceInfo, device_create};
 use crate::fs::File;
@@ -311,131 +312,4 @@ pub fn init() {
         register_simple_framebuffer_device(fb);
     }
     crate::printkln!("gfx: subsystem initialized");
-}
-
-// Framebuffer Types
-
-/// Pixel format enumeration
-///
-/// Describes the byte order and bit layout of pixels in the framebuffer.
-/// These match common firmware framebuffer formats from UEFI GOP and
-/// device tree simple-framebuffer nodes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PixelFormat {
-    /// 32-bit XRGB: 0x00RRGGBB (X ignored, then R, G, B)
-    /// Most common format from UEFI GOP
-    Xrgb8888,
-    /// 32-bit XBGR: 0x00BBGGRR (X ignored, then B, G, R)
-    Xbgr8888,
-    /// 24-bit RGB888 (3 bytes per pixel in memory: B, G, R; common VBE mode)
-    Rgb888,
-    /// 16-bit RGB565: RRRRRGGGGGGBBBBB
-    Rgb565,
-}
-
-impl PixelFormat {
-    /// Get bytes per pixel for this format
-    pub const fn bytes_per_pixel(&self) -> u32 {
-        match self {
-            PixelFormat::Xrgb8888 | PixelFormat::Xbgr8888 => 4,
-            PixelFormat::Rgb888 => 3,
-            PixelFormat::Rgb565 => 2,
-        }
-    }
-}
-
-/// Framebuffer information descriptor
-///
-/// Platform-agnostic representation of a firmware-provided framebuffer.
-/// Can be populated from:
-/// - Multiboot2 framebuffer tag (x86-64)
-/// - Device tree simple-framebuffer node (aarch64)
-#[derive(Debug, Clone, Copy)]
-pub struct FramebufferInfo {
-    /// Physical base address of framebuffer memory
-    pub phys_addr: u64,
-    /// Total size in bytes
-    pub size: u64,
-    /// Width in pixels
-    pub width: u32,
-    /// Height in pixels
-    pub height: u32,
-    /// Pitch (bytes per scanline)
-    /// NOTE: Never assume pitch == width * bytes_per_pixel
-    pub pitch: u32,
-    /// Pixel format
-    pub format: PixelFormat,
-}
-
-impl FramebufferInfo {
-    /// Create a new framebuffer info descriptor
-    pub const fn new(
-        phys_addr: u64,
-        size: u64,
-        width: u32,
-        height: u32,
-        pitch: u32,
-        format: PixelFormat,
-    ) -> Self {
-        Self {
-            phys_addr,
-            size,
-            width,
-            height,
-            pitch,
-            format,
-        }
-    }
-}
-
-/// Global boot framebuffer info
-///
-/// Set during early boot when parsing multiboot2 (x86-64) or device tree (aarch64).
-/// Used by SimpleDRM and graphics console initialization.
-pub static BOOT_FRAMEBUFFER: spin::Once<FramebufferInfo> = spin::Once::new();
-
-/// Check if a boot framebuffer is available
-#[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
-pub fn has_boot_framebuffer() -> bool {
-    BOOT_FRAMEBUFFER.get().is_some()
-}
-
-/// Get the boot framebuffer info if available
-pub fn get_boot_framebuffer() -> Option<&'static FramebufferInfo> {
-    BOOT_FRAMEBUFFER.get()
-}
-
-/// RGB color representation
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Color {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-impl Color {
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
-    }
-
-    /// Standard VGA colors
-    pub const BLACK: Color = Color::new(0, 0, 0);
-    pub const WHITE: Color = Color::new(255, 255, 255);
-
-    /// Convert to pixel value for given format
-    pub const fn to_pixel(self, format: PixelFormat) -> u32 {
-        match format {
-            PixelFormat::Xrgb8888 | PixelFormat::Rgb888 => {
-                ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
-            }
-            PixelFormat::Xbgr8888 => {
-                ((self.b as u32) << 16) | ((self.g as u32) << 8) | (self.r as u32)
-            }
-            PixelFormat::Rgb565 => {
-                (((self.r as u32) >> 3) << 11)
-                    | (((self.g as u32) >> 2) << 5)
-                    | ((self.b as u32) >> 3)
-            }
-        }
-    }
 }

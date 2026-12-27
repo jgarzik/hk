@@ -160,8 +160,8 @@ const INITRD: &str = "initramfs";
 /// The framebuffer the bootloader set up, if it is direct RGB.
 /// Tag layout: header(8) addr(8) pitch(4) width(4) height(4) bpp(1)
 /// type(1) reserved(2), then the color info (positions and sizes).
-pub fn get_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
-    use crate::gfx::{FramebufferInfo, PixelFormat};
+pub fn get_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
+    use crate::gfx::fb::{FramebufferInfo, PixelFormat};
 
     let t = tags_of(TAG_FRAMEBUFFER).next()?;
     let addr = le64(t, 8)?;

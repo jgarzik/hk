@@ -278,7 +278,7 @@ impl PlatformOps for X86_64Arch {
         })
     }
 
-    fn boot_framebuffer() -> Option<crate::gfx::FramebufferInfo> {
+    fn boot_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
         multiboot2::get_framebuffer()
     }
 

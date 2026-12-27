@@ -9,7 +9,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::export_symbol;
-use crate::gfx::{DrmConfig, DrmRegistration, PixelFormat, ScanoutOps, SgRun, register_drm_device};
+use crate::gfx::fb::{PixelFormat, get_boot_framebuffer};
+use crate::gfx::{DrmConfig, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -188,7 +189,7 @@ pub unsafe extern "C" fn hk_boot_fb_info(out: *mut drv_abi::HkBootFbInfo) -> i32
     if out.is_null() {
         return KernelError::InvalidArgument.to_errno_neg();
     }
-    let Some(fb) = crate::gfx::get_boot_framebuffer() else {
+    let Some(fb) = get_boot_framebuffer() else {
         return KernelError::NoDevice.to_errno_neg();
     };
     let info = drv_abi::HkBootFbInfo {
