@@ -796,7 +796,7 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // SAFETY: interrupts off (the rq lock), the switch to `next`, a task
     // of this run queue (alive while it holds it, not running), follows
     unsafe { crate::arch::thread_switch(&*next) };
-    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, next);
+    let (next_kstack, next_mm) = make_current(&mut rq, next);
     rq.curr = next;
     rq.prev = prev;
     // Under the rq lock (Linux rq->nr_switches++)
@@ -814,23 +814,20 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // kernel stack, and `finish_task_switch` will release the rq lock.
     unsafe {
         switch_mm(next_mm);
-        CurrentArch::context_switch_first((*next).se.ctx(), next_kstack, next_tls, next_gs);
+        CurrentArch::context_switch_first((*next).se.ctx(), next_kstack);
     }
 }
 
 /// Make `next` (on this run queue) this CPU's current task: per-CPU
 /// `curr` points at it. Returns its kernel stack for user entry (0 for
-/// kernel threads, which never return to user mode), its address space
-/// (null for none) and its user TLS register and GS base.
+/// kernel threads, which never return to user mode) and its address space
+/// (null for none).
 ///
 /// The caller holds the rq lock and `next` is not running, so nothing
 /// changes its address space meanwhile (only the task itself does, or
 /// its creator before it first runs), and the run queue's reference
 /// keeps it alive until it has switched away for good.
-fn make_current(
-    rq: &mut CpuRunQueue,
-    next: *const Task,
-) -> (u64, *const crate::mm::Mm, (u64, u64)) {
+fn make_current(rq: &mut CpuRunQueue, next: *const Task) -> (u64, *const crate::mm::Mm) {
     // SAFETY: `next` is a live task owned by this run queue
     let t = unsafe { &*next };
     // Running: its owner fields are its own from now on (owner_check;
@@ -869,11 +866,7 @@ fn make_current(
     // Its runtime counts from now (Linux set_next_entity, set_next_task_*)
     let now = crate::time::monotonic_ns();
     rq.with_ent(t, |e| e.exec_start = now);
-    let tls = (
-        t.tls.load(Ordering::Relaxed),
-        t.gsbase.load(Ordering::Relaxed),
-    );
-    (kstack, mm, tls)
+    (kstack, mm)
 }
 
 /// Load the address space of the task switched to (`make_current`)
@@ -900,15 +893,6 @@ fn context_switch_locked(
 ) {
     check_switch_atomic();
     crate::sync::rcu::note_context_switch();
-    // Save the outgoing task's user TLS register and GS base (user code
-    // may have changed them without a syscall, e.g. msr tpidr_el0, mov
-    // gs); the arch switch loads `next`'s
-    if !prev.has_flag(crate::task::pf::KTHREAD) {
-        prev.tls
-            .store(crate::arch::read_user_tls(), Ordering::Relaxed);
-        prev.gsbase
-            .store(crate::arch::read_user_gsbase(), Ordering::Relaxed);
-    }
     // SAFETY: a task of this run queue, alive while it holds it
     let n = unsafe { &*next };
     // The outgoing task's runtime up to now if it stays on the run
@@ -919,12 +903,12 @@ fn context_switch_locked(
     if prev.se.on_rq() {
         rq.update_curr(crate::time::monotonic_ns());
     }
-    // The arch thread state while `current` is still `prev` (Linux
-    // __switch_to: fpsimd_thread_switch)
+    // The arch thread state (TLS/FS/GS bases, arm64 lazy FP/SIMD) while
+    // `current` is still `prev` (Linux __switch_to)
     // SAFETY: interrupts off (the rq lock), the switch to `n` (not
     // running) follows
     unsafe { crate::arch::thread_switch(n) };
-    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, next);
+    let (next_kstack, next_mm) = make_current(&mut rq, next);
     let prev_ptr = rq.curr;
     rq.curr = next;
     rq.prev = prev_ptr;
@@ -934,7 +918,7 @@ fn context_switch_locked(
     // SAFETY: both frames are under the rq lock we hold
     unsafe {
         switch_mm(next_mm);
-        CurrentArch::context_switch(prev.se.ctx(), n.se.ctx(), next_kstack, next_tls, next_gs);
+        CurrentArch::context_switch(prev.se.ctx(), n.se.ctx(), next_kstack);
     }
     // Back on `prev`, holding the rq lock of the CPU it runs on now
     // (taken by the task that switched to it there), which need not be
@@ -2059,7 +2043,7 @@ pub fn try_schedule() {
     // SAFETY: interrupts off (the rq lock), the switch to `next`, a task
     // of this run queue (alive while it holds it, not running), follows
     unsafe { crate::arch::thread_switch(&*next) };
-    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, next);
+    let (next_kstack, next_mm) = make_current(&mut rq, next);
     rq.curr = next;
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
@@ -2072,6 +2056,6 @@ pub fn try_schedule() {
     // kernel stack, and the incoming task releases the rq lock.
     unsafe {
         switch_mm(next_mm);
-        CurrentArch::context_switch_first((*next).se.ctx(), next_kstack, next_tls, next_gs);
+        CurrentArch::context_switch_first((*next).se.ctx(), next_kstack);
     }
 }

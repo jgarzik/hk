@@ -405,26 +405,6 @@ impl PerCpuOps for X86_64Arch {
         // SAFETY: caller upholds `PerCpuOps::local_xadd_u64` invariants.
         unsafe { local_xadd_u64(p, v) }
     }
-
-    #[inline]
-    fn read_user_tls() -> u64 {
-        read_fs_base()
-    }
-
-    #[inline]
-    fn user_tls_ok(addr: u64) -> bool {
-        fs_base_ok(addr)
-    }
-
-    #[inline]
-    fn read_user_gsbase() -> u64 {
-        read_user_gsbase()
-    }
-
-    #[inline]
-    fn write_user_gsbase(addr: u64) {
-        write_user_gsbase(addr);
-    }
 }
 
 /// Add `v` to the word at `p` in one unlocked instruction (Linux

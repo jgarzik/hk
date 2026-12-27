@@ -1708,7 +1708,7 @@ A `Task` has eight kinds of fields: fixed at creation (`tid`, `pid`,
 settings written by the task itself (or its creator before it first
 runs, or a sibling under siglock) and read lock-free by anyone
 (`flags` = Linux PF_*, `thread_flags` = TIF_*, `cpu`, `start_time`,
-`seccomp_mode`, `tls`, `gsbase`, `robust_list`, `personality`,
+`seccomp_mode`, `robust_list`, `personality`,
 `no_new_privs`, `pdeath_signal`, `timer_slack_ns`, `thp_disable`,
 utime/stime and the other counters; utime/stime are tick samples,
 added (a load and a store) only by the tick of the CPU running the
@@ -1720,8 +1720,8 @@ only by `cputime_adjust` (times, getrusage, wait's rusage,
 `set_child_tid`, and `tsc_mode`, written/read only through `&Cur` on
 the running task with an atomic re-entrancy guard, or via `&mut Task`
 at fork before sharing, zero locks); arch thread state (`Task.thread`:
-`arch::ThreadStruct` — x86-64 emulated `iopl_emul` atomic, arm64 lazy
-user FP/SIMD state); `cred` (below); the `alloc_lock` fields (`mm`,
+`arch::ThreadStruct` — x86-64 emulated `iopl_emul` and user `fsbase`/
+`gsbase` atomics, arm64 `tp_value` atomic and lazy user FP/SIMD state); `cred` (below); the `alloc_lock` fields (`mm`,
 `files`, `fs`, `nsproxy`, `comm`, `mempolicy`, `io_context`,
 `sysvsem`); the `siglock` fields (`Task.sig`: signal state under the
 `siglock` of `Task.sighand`, and `Task.seccomp_filter` written under

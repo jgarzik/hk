@@ -1878,11 +1878,6 @@ pub fn exec_replace_image(
         old
     });
 
-    // The new image starts with no user GS base (Linux start_thread:
-    // load_gs_index(0), gsbase 0)
-    current().gsbase.store(0, Ordering::Relaxed);
-    crate::arch::write_user_gsbase(0);
-
     // Leave the old tables before releasing them: their frames may be
     // reused at once by another CPU
     crate::mm::pgtable::tlb::switch_mm(Some(&new));

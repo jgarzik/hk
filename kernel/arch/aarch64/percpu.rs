@@ -342,16 +342,6 @@ impl PerCpuOps for Aarch64Arch {
         // SAFETY: caller upholds `PerCpuOps::local_xadd_u64` invariants.
         unsafe { local_xadd_u64(p, v) }
     }
-
-    #[inline]
-    fn read_user_tls() -> u64 {
-        read_tpidr_el0()
-    }
-
-    #[inline]
-    fn user_tls_ok(addr: u64) -> bool {
-        tpidr_ok(addr)
-    }
 }
 
 /// Add `v` to the word at `p` (Linux `this_cpu_add` on arm64: an atomic

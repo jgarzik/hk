@@ -934,16 +934,17 @@ fn copy_mm(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<()> {
 
 /// Linux copy_thread: the child's user registers, those of the
 /// caller's syscall returning 0 on its own stack unless it shares the
-/// caller's (fork: child_stack 0), its inherited FP/SIMD state, the
-/// context its first switch starts from, and its TLS and GS bases
+/// caller's (fork: child_stack 0), its inherited arch thread state
+/// (TLS/GS/IOPL/FP/SIMD via `arch::dup_thread`), and the context its
+/// first switch starts from.
 fn copy_thread(t: &Task, config: &CloneConfig) -> KernelResult<()> {
     use crate::arch::Arch;
     use crate::task::clone_flags::CLONE_SETTLS;
-    // A TLS base the register cannot take (Linux set_new_tls ->
-    // do_arch_prctl_64)
-    if config.flags & CLONE_SETTLS != 0 && !crate::arch::user_tls_ok(config.tls) {
-        return Err(KernelError::NotPermitted);
-    }
+    let tls = (config.flags & CLONE_SETTLS != 0).then_some(config.tls);
+    // Validate CLONE_SETTLS and copy arch thread registers / lazy FP state
+    // before touching the child's kernel stack.
+    // SAFETY: `t` is our unpublished child, not yet on any run queue.
+    unsafe { crate::arch::dup_thread(t, tls)? };
     // The TrapFrame at the top of the child's kernel stack (its
     // pt_regs), the inherited FP/SIMD state below it if the arch keeps
     // that apart (loaded by clone_child_entry before it returns to user
@@ -978,19 +979,6 @@ fn copy_thread(t: &Task, config: &CloneConfig) -> KernelResult<()> {
     };
     // SAFETY: not on a run queue yet
     unsafe { *t.se.ctx() = context };
-    // CLONE_SETTLS: its TLS pointer, loaded by clone_child_entry into
-    // the arch's register (FS base on x86_64, TPIDR_EL0 on aarch64);
-    // else the parent's, as every other user register (Linux
-    // copy_thread: fsbase / tpidr_el0) ...
-    let tls = if config.flags & CLONE_SETTLS != 0 {
-        config.tls
-    } else {
-        crate::arch::read_user_tls()
-    };
-    t.tls.store(tls, Ordering::Relaxed);
-    // ... and its user GS base (Linux copy_thread: gsbase)
-    t.gsbase
-        .store(crate::arch::read_user_gsbase(), Ordering::Relaxed);
     Ok(())
 }
 
@@ -1046,10 +1034,6 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
     // 4. Allocate kernel stack (boot init brings its pre-allocated stack)
     if !matches!(spec, CopySpec::InitUser(_)) {
         guard.alloc_stack()?;
-    }
-    if matches!(spec, CopySpec::Fork { .. }) {
-        // SAFETY: our unpublished child, not yet on a run queue
-        unsafe { crate::arch::dup_thread(guard.task()) };
     }
 
     // 5. Credentials, keyrings, RLIMIT_NPROC charge, and scheduling class

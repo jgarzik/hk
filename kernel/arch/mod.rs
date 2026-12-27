@@ -134,30 +134,6 @@ pub unsafe fn local_xadd_u64(p: *mut u64, v: u64) -> u64 {
     unsafe { <CurrentArch as PerCpuOps>::local_xadd_u64(p, v) }
 }
 
-/// The current task's user TLS register (FS base / TPIDR_EL0).
-#[inline]
-pub fn read_user_tls() -> u64 {
-    <CurrentArch as PerCpuOps>::read_user_tls()
-}
-
-/// Whether `addr` is a legal user TLS register value.
-#[inline]
-pub fn user_tls_ok(addr: u64) -> bool {
-    <CurrentArch as PerCpuOps>::user_tls_ok(addr)
-}
-
-/// The current task's user GS base (x86-64 `MSR_KERNEL_GS_BASE`; 0 on arm64).
-#[inline]
-pub fn read_user_gsbase() -> u64 {
-    <CurrentArch as PerCpuOps>::read_user_gsbase()
-}
-
-/// Set the current task's user GS base (no-op on arm64).
-#[inline]
-pub fn write_user_gsbase(addr: u64) {
-    <CurrentArch as PerCpuOps>::write_user_gsbase(addr);
-}
-
 // Ptrace architecture-specific support
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::ptrace;
@@ -492,7 +468,8 @@ const _: () = {
     let _: fn() -> ThreadStruct = ThreadStruct::new;
     let _: fn() = flush_thread;
     let _: unsafe fn(&crate::task::Task) = thread_switch;
-    let _: unsafe fn(&crate::task::Task) = dup_thread;
+    let _: unsafe fn(&crate::task::Task, Option<u64>) -> crate::util::error::KernelResult<()> =
+        dup_thread;
     let _: fn(u32) = exit_to_user_mode_work;
 };
 
@@ -1039,20 +1016,6 @@ pub trait PerCpuOps {
     /// # Safety
     /// As [`Self::local_add_u64`].
     unsafe fn local_xadd_u64(p: *mut u64, v: u64) -> u64;
-
-    /// Read the current task's user TLS register (FS base / TPIDR_EL0).
-    fn read_user_tls() -> u64;
-
-    /// Whether `addr` is a legal value for the user TLS register.
-    fn user_tls_ok(addr: u64) -> bool;
-
-    /// Read the current task's user GS base (0 on architectures without one).
-    fn read_user_gsbase() -> u64 {
-        0
-    }
-
-    /// Write the current task's user GS base (no-op on architectures without one).
-    fn write_user_gsbase(_addr: u64) {}
 }
 
 /// Per-CPU IRQ stacks (`crate::irq_stack`)
@@ -1198,12 +1161,10 @@ pub trait ContextOps: Sized {
     /// `kstack_with_trapframe`
     fn new_clone_child_context(kstack_with_trapframe: u64) -> Self::TaskContext;
 
-    /// Switch from current task to a new task, saving current context
+    /// Switch from current task to a new task, saving current context.
     ///
-    /// Handles TLS save/restore in Rust before calling assembly, following
-    /// the Linux kernel pattern (tls_thread_switch before cpu_switch_to):
-    /// `next_tls` is the next task's user TLS register, `next_gs` its
-    /// user GS base (x86-64; ignored on arm64).
+    /// Arch-specific thread registers (TLS/FS/GS bases, lazy FP/SIMD) are
+    /// switched by [`thread_switch`] right before this call.
     ///
     /// # Safety
     /// - `old_ctx` must point to valid, writable memory
@@ -1213,23 +1174,15 @@ pub trait ContextOps: Sized {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
-        next_tls: u64,
-        next_gs: u64,
     );
 
-    /// Switch to a task without saving current context
+    /// Switch to a task without saving current context.
     ///
     /// Used for the initial switch to the first task or when exiting.
-    /// Handles TLS load for the new task before calling assembly.
     ///
     /// # Safety
     /// Same requirements as `context_switch`, except no saving occurs.
-    unsafe fn context_switch_first(
-        new_ctx: *const Self::TaskContext,
-        new_kstack: u64,
-        next_tls: u64,
-        next_gs: u64,
-    ) -> !;
+    unsafe fn context_switch_first(new_ctx: *const Self::TaskContext, new_kstack: u64) -> !;
 }
 
 /// User mode transition operations
@@ -1256,7 +1209,7 @@ pub trait UserModeOps {
 /// # Example
 /// ```ignore
 /// fn switch<A: SchedArch>(old: *mut A::TaskContext, new: *const A::TaskContext) {
-///     unsafe { A::context_switch(old, new, 0, 0, 0) };
+///     unsafe { A::context_switch(old, new, 0) };
 /// }
 /// ```
 pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {

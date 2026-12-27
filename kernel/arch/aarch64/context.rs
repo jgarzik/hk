@@ -5,11 +5,6 @@
 //! callee-saved registers per AAPCS64 (ARM ABI).
 //!
 //! The actual context switch is implemented in switch_to.S (pure assembly).
-//!
-//! TLS (Thread Local Storage) handling follows the Linux kernel pattern:
-//! save/restore TPIDR_EL0 in Rust before calling the pure-asm switch.
-
-use super::percpu::write_tpidr_el0;
 
 // External assembly functions from switch_to.S
 unsafe extern "C" {
@@ -175,9 +170,10 @@ extern "C" fn ret_from_fork(regs: &crate::arch::UserFrame) {
     crate::entry::syscall_exit_to_user_mode(regs);
 }
 
-/// Switch from the current task context to a new task context
+/// Switch from the current task context to a new task context.
 ///
-/// Follows Linux kernel pattern: handle TLS in Rust wrapper, then call pure-asm switch.
+/// User TLS (`TPIDR_EL0`) and FP/SIMD state are switched beforehand in
+/// [`super::fpsimd::thread_switch`].
 ///
 /// # Safety
 /// - `old_ctx` must point to valid, writable memory for storing the current context
@@ -185,16 +181,11 @@ extern "C" fn ret_from_fork(regs: &crate::arch::UserFrame) {
 /// - `new_kstack` should be the new kernel stack top (informational on aarch64)
 /// - the next task's TTBR0 is loaded (`mm::pgtable::tlb::switch_mm`)
 /// - Interrupts should be disabled during the switch
-/// - `next_tls` is the next task's user TLS register value
 pub unsafe fn context_switch(
     old_ctx: *mut Aarch64TaskContext,
     new_ctx: *const Aarch64TaskContext,
     new_kstack: u64,
-    next_tls: u64,
 ) {
-    // Load next task's user TLS register (TPIDR_EL0)
-    write_tpidr_el0(next_tls);
-
     // SAFETY: caller guarantees `old_ctx`, `new_ctx`, and `new_kstack` are
     // valid, TTBR0 is switched, and interrupts are disabled.
     unsafe {
@@ -203,21 +194,13 @@ pub unsafe fn context_switch(
     // When we return here, we're a different task that was switched back to us
 }
 
-/// Switch to a new task without saving the old context
+/// Switch to a new task without saving the old context.
 ///
 /// Used for the initial switch to the first task or when exiting.
-/// Follows Linux kernel pattern: load TLS for new task, then call pure-asm switch.
 ///
 /// # Safety
 /// Same requirements as context_switch, except old_ctx is not used.
-pub unsafe fn context_switch_first(
-    new_ctx: *const Aarch64TaskContext,
-    new_kstack: u64,
-    next_tls: u64,
-) -> ! {
-    // Load next task's user TLS register (TPIDR_EL0)
-    write_tpidr_el0(next_tls);
-
+pub unsafe fn context_switch_first(new_ctx: *const Aarch64TaskContext, new_kstack: u64) -> ! {
     // SAFETY: caller guarantees `new_ctx` and `new_kstack` are valid, TTBR0 is
     // switched, and interrupts are disabled; `__switch_to_asm_first` does not
     // return.

@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **arch: thread registers are generic `Task` fields** (C4). `Task::tls`
-  and `Task::gsbase` (`task/mod.rs`) sit beside `arch::ThreadStruct`;
-  generic switch, fork and exec code handles the GS base through
-  `read_user_gsbase`/`write_user_gsbase`, no-ops on arm64. Linux keeps
-  both in thread_struct. Move them into each `ThreadStruct`, handled by
-  arch `thread_switch`, `dup_thread` and `flush_thread`.
 - **boot: boot parameters are handled several ways** (C4).
   `parse_cmdline` (`cmdline.rs`) is an if-chain of setters;
   `KERNEL_PARAMS` is a second list filtering what init receives;

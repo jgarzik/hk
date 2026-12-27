@@ -42,10 +42,11 @@
 //! and a new task at a reused address has no `fpsimd_cpu`.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicU32, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering, compiler_fence};
 
 use super::percpu::{ArchPerCpu, current_cpu};
 use crate::task::{Task, tif};
+use crate::util::error::{KernelError, KernelResult};
 
 /// The user FP/SIMD registers (Linux struct user_fpsimd_state)
 #[repr(C, align(16))]
@@ -96,10 +97,13 @@ pub struct ThreadStruct {
     /// The CPU whose registers it was last loaded into (Linux
     /// thread.fpsimd_cpu), `NO_CPU` if none may hold it
     fpsimd_cpu: AtomicU32,
+    /// Saved user TLS register `TPIDR_EL0` (Linux `thread.uw.tp_value`),
+    /// saved on switch-out and loaded on switch-in.
+    tp_value: AtomicU64,
 }
 
 // SAFETY: `fpsimd_state` is accessed by one task at a time (type
-// invariant); `fpsimd_cpu` is atomic
+// invariant); `fpsimd_cpu` and `tp_value` are atomic
 unsafe impl Sync for ThreadStruct {}
 
 impl ThreadStruct {
@@ -108,7 +112,20 @@ impl ThreadStruct {
         Self {
             fpsimd_state: UnsafeCell::new(UserFpsimdState::ZERO),
             fpsimd_cpu: AtomicU32::new(NO_CPU),
+            tp_value: AtomicU64::new(0),
         }
+    }
+
+    /// Saved user TLS register (`TPIDR_EL0`).
+    #[inline]
+    pub fn tp_value(&self) -> u64 {
+        self.tp_value.load(Ordering::Relaxed)
+    }
+
+    /// Update saved user TLS register (`TPIDR_EL0`).
+    #[inline]
+    pub fn set_tp_value(&self, val: u64) {
+        self.tp_value.store(val, Ordering::Relaxed);
     }
 
     /// The saved state's address
@@ -246,6 +263,13 @@ fn save_user_state() {
 /// Interrupts are off, `current` is the outgoing task and the switch to
 /// `next` (not running) follows on this CPU.
 pub unsafe fn thread_switch(next: &Task) {
+    // Save/restore user TLS register TPIDR_EL0 (Linux tls_thread_switch)
+    let prev = crate::task::current::current();
+    if !prev.has_flag(crate::task::pf::KTHREAD) {
+        prev.thread.set_tp_value(super::percpu::read_tpidr_el0());
+    }
+    super::percpu::write_tpidr_el0(next.thread.tp_value());
+
     save_user_state();
     let cpu = this_cpu();
     let wrong_task = cpu.fpsimd_last_state.load(Ordering::Relaxed) != next.thread.st();
@@ -343,25 +367,37 @@ pub fn update_current_state(state: &UserFpsimdState) {
     unsafe { *me.thread.st() = *state };
 }
 
-/// The new program image's initial FP/SIMD state: all zero (Linux
-/// flush_thread -> fpsimd_flush_thread), loaded on the return to user
-/// mode
+/// The new program image's initial thread state: zero `TPIDR_EL0` and
+/// FP/SIMD state (Linux `flush_thread` -> `fpsimd_flush_thread`), loaded
+/// on the return to user mode.
 pub fn flush_thread() {
     let me = crate::task::current::current();
     let _ctx = CpuFpContext::get();
+    me.thread.set_tp_value(0);
+    super::percpu::write_tpidr_el0(0);
     flush_task_state(&me);
     // SAFETY: the running task's own state, flushed: only it accesses it
     // (type invariant)
     unsafe { *me.thread.st() = UserFpsimdState::ZERO };
 }
 
-/// A fork child `child` gets the running task's FP/SIMD state (Linux
-/// arch_dup_task_struct: fpsimd_save_and_flush_current_state, then the
-/// copy; copy_thread: fpsimd_flush_task_state)
+/// A fork/clone child `child` gets the running task's TLS (`TPIDR_EL0`, or
+/// `tls` for `CLONE_SETTLS`) and FP/SIMD state (Linux `arch_dup_task_struct`
+/// + `copy_thread`).
 ///
 /// # Safety
 /// `child` was made by the running task and has not run.
-pub unsafe fn dup_thread(child: &Task) {
+pub unsafe fn dup_thread(child: &Task, tls: Option<u64>) -> KernelResult<()> {
+    let tp = match tls {
+        Some(addr) => {
+            if !super::percpu::tpidr_ok(addr) {
+                return Err(KernelError::NotPermitted);
+            }
+            addr
+        }
+        None => super::percpu::read_tpidr_el0(),
+    };
+    child.thread.set_tp_value(tp);
     save_and_flush_current_state();
     let me = crate::task::current::current();
     // SAFETY: the parent's state is flushed and its own; the child has
@@ -369,4 +405,18 @@ pub unsafe fn dup_thread(child: &Task) {
     // (type invariant, the caller's contract)
     unsafe { core::ptr::copy_nonoverlapping(me.thread.st(), child.thread.st(), 1) };
     flush_task_state(child);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_struct_defaults_and_tp_value() {
+        let ts = ThreadStruct::new();
+        assert_eq!(ts.tp_value(), 0);
+        ts.set_tp_value(0xdead_beef_cafe_babe);
+        assert_eq!(ts.tp_value(), 0xdead_beef_cafe_babe);
+    }
 }

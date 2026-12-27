@@ -661,17 +661,9 @@ pub struct Task {
     /// before its CPU's rq lock (`try_to_wake_up`)
     pub pi_lock: crate::sync::IrqSpinlock<()>,
 
-    /// User TLS register (x86-64 FS base, arm64 TPIDR_EL0), saved at
-    /// switch-out and loaded at switch-in; set by the task itself or its
-    /// creator (CLONE_SETTLS)
-    pub tls: AtomicU64,
-    /// User GS base (x86-64 ARCH_SET_GS, `mov gs`; Linux
-    /// thread.gsbase; 0 on arm64), saved at switch-out and loaded at
-    /// switch-in like `tls`; inherited by a fork child, 0 after exec
-    pub gsbase: AtomicU64,
-    /// Arch thread state (Linux thread_struct): x86-64 emulated IOPL,
-    /// arm64 the user FP/SIMD state while it is not live in a CPU's
-    /// registers; its own access rules (`arch::ThreadStruct`)
+    /// Arch thread state (Linux `thread_struct`): x86-64 emulated IOPL and
+    /// user FS/GS bases; arm64 `TPIDR_EL0` and lazy user FP/SIMD state; its
+    /// own access rules (`arch::ThreadStruct`).
     pub thread: crate::arch::ThreadStruct,
     /// Seccomp mode (0 = DISABLED, 1 = STRICT, 2 = FILTER), written under
     /// `sighand->siglock` (by the task itself or a sibling's TSYNC); read
@@ -1621,8 +1613,6 @@ macro_rules! task_literal {
             se: sched::SchedEntity::new(0),
             started: AtomicBool::new($started),
             pi_lock: new_task_pi_lock(),
-            tls: AtomicU64::new(0),
-            gsbase: AtomicU64::new(0),
             thread: crate::arch::ThreadStruct::new(),
             seccomp_mode: AtomicU8::new(crate::seccomp::SECCOMP_MODE_DISABLED),
             seccomp_filter: crate::seccomp::SeccompFilterSlot::none(),

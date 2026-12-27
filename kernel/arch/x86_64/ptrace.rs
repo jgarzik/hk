@@ -105,8 +105,8 @@ pub fn get_user_regs(t: &Task) -> KernelResult<UserRegsStruct> {
         eflags: tf.rflags,
         rsp: tf.rsp,
         ss: tf.ss,
-        fs_base: t.tls.load(core::sync::atomic::Ordering::Relaxed),
-        gs_base: t.gsbase.load(core::sync::atomic::Ordering::Relaxed),
+        fs_base: t.thread.fsbase(),
+        gs_base: t.thread.gsbase(),
         ds: 0x2b,
         es: 0x2b,
         fs: 0,
@@ -156,10 +156,8 @@ fn put_regs(t: &Task, tf: &mut crate::task::ptrace::PtRegs, regs: &UserRegsStruc
     tf.rflags = sanitize_rflags(regs.eflags);
     tf.rsp = regs.rsp;
 
-    t.tls
-        .store(regs.fs_base, core::sync::atomic::Ordering::Relaxed);
-    t.gsbase
-        .store(regs.gs_base, core::sync::atomic::Ordering::Relaxed);
+    t.thread.set_fsbase(regs.fs_base);
+    t.thread.set_gsbase(regs.gs_base);
 }
 
 /// Sanitize RFLAGS to prevent setting dangerous flags.

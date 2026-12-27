@@ -7,12 +7,8 @@
 //! The actual context switch is implemented in switch_to.S (pure assembly)
 //! to avoid Rust inline assembly ABI issues, following the Linux kernel's
 //! __switch_to_asm pattern.
-//!
-//! TLS (Thread Local Storage) handling follows the Linux kernel pattern:
-//! save/restore FS base in Rust before calling the pure-asm switch.
 
 use super::fpu::{self, FpuArea};
-use super::percpu::{write_fs_base, write_user_gsbase};
 
 // External assembly functions from switch_to.S
 unsafe extern "C" {
@@ -246,13 +242,11 @@ impl TaskContext {
     }
 }
 
-/// Switch from the current task context to a new task context
+/// Switch from the current task context to a new task context.
 ///
-/// Follows Linux kernel pattern: handle TLS in Rust wrapper, then call pure-asm switch.
 /// The current context is saved to `old_ctx` and `new_ctx` restored;
-/// `new_kstack` is the next task's kernel stack top (for TSS.RSP0),
-/// `next_tls` its user TLS register value and `next_gs` its user GS
-/// base (swapped in on its return to user).
+/// `new_kstack` is the next task's kernel stack top (for TSS.RSP0).
+/// User FS/GS bases are switched beforehand in [`super::process::thread_switch`].
 ///
 /// # Safety
 /// - `old_ctx` must point to valid, writable memory for storing the current context
@@ -264,13 +258,7 @@ pub unsafe fn context_switch(
     old_ctx: *mut TaskContext,
     new_ctx: *const TaskContext,
     new_kstack: u64,
-    next_tls: u64,
-    next_gs: u64,
 ) {
-    // Load next task's user TLS register (FS base) and GS base
-    write_fs_base(next_tls);
-    write_user_gsbase(next_gs);
-
     // The external assembly function uses a stack-based context.
     // It saves/restores callee-saved registers via push/pop on the stack,
     // with RSP stored in TaskContext.rsp.
@@ -297,23 +285,13 @@ pub unsafe fn context_switch(
     }
 }
 
-/// Switch to a new task without saving the old context
+/// Switch to a new task without saving the old context.
 ///
 /// Used for the initial switch to the first task or when exiting.
-/// Follows Linux kernel pattern: load TLS for new task, then call pure-asm switch.
 ///
 /// # Safety
 /// Same requirements as context_switch, except old_ctx is not used.
-pub unsafe fn context_switch_first(
-    new_ctx: *const TaskContext,
-    new_kstack: u64,
-    next_tls: u64,
-    next_gs: u64,
-) {
-    // Load next task's user TLS register (FS base) and GS base
-    write_fs_base(next_tls);
-    write_user_gsbase(next_gs);
-
+pub unsafe fn context_switch_first(new_ctx: *const TaskContext, new_kstack: u64) {
     // The external assembly function handles:
     // - Loading next task's RSP
     // - Setting the kernel stack of entries from user mode
@@ -361,25 +339,18 @@ impl ContextOps for X86_64Arch {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
-        next_tls: u64,
-        next_gs: u64,
     ) {
         // SAFETY: caller upholds `ContextOps::context_switch` invariants.
         unsafe {
-            context_switch(old_ctx, new_ctx, new_kstack, next_tls, next_gs);
+            context_switch(old_ctx, new_ctx, new_kstack);
         }
     }
 
-    unsafe fn context_switch_first(
-        new_ctx: *const Self::TaskContext,
-        new_kstack: u64,
-        next_tls: u64,
-        next_gs: u64,
-    ) -> ! {
+    unsafe fn context_switch_first(new_ctx: *const Self::TaskContext, new_kstack: u64) -> ! {
         // SAFETY: caller upholds `ContextOps::context_switch_first` invariants;
         // `context_switch_first` never returns.
         unsafe {
-            context_switch_first(new_ctx, new_kstack, next_tls, next_gs);
+            context_switch_first(new_ctx, new_kstack);
             // The above never returns, but we need to satisfy the type system
             core::hint::unreachable_unchecked()
         }
