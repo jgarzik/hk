@@ -607,13 +607,13 @@ pub fn sys_signalfd4(
     let mask = SigSet::from_bits(mask.read()?);
     if fd == -1 {
         let file = create_signalfd(mask, flags)?;
-        return crate::fs::io::fd_install(
+        return crate::task::fdtable::fd_install(
             file,
             crate::time::time_syscall::cloexec(flags & sfd_flags::SFD_CLOEXEC != 0),
         );
     }
     let fd = crate::task::Fd::from_raw(fd);
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
     let signalfd = get_signalfd(&file).ok_or(KernelError::InvalidArgument)?; // not a signalfd
     signalfd.update_mask(mask);
     Ok(fd)

@@ -11,9 +11,9 @@ use crate::uaccess::{UserPtr, UserSlice, access_ok};
 use crate::util::error::KernelResult;
 
 use super::file::flags::AT_FDCWD;
-use super::io::fget;
 use super::link::no_op_eperm;
 use super::syscall::MAX_RW_COUNT;
+use crate::task::fdtable::fget;
 
 /// Linux dirent64 structure for getdents64
 #[repr(C, packed)]

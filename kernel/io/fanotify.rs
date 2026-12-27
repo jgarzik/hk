@@ -504,7 +504,7 @@ pub fn sys_fanotify_init(init_flags: u32, event_f_flags: u32) -> KernelResult<cr
     } else {
         0
     };
-    crate::fs::io::fd_install(file, fd_flags)
+    crate::task::fdtable::fd_install(file, fd_flags)
 }
 
 /// sys_fanotify_mark(fd, flags, mask, dirfd, pathname) - add/remove/flush marks
@@ -515,7 +515,7 @@ pub fn sys_fanotify_mark(
     dirfd: i32,
     pathname: UserPtr<u8>,
 ) -> KernelResult<()> {
-    use crate::fs::io::fget;
+    use crate::task::fdtable::fget;
 
     // Linux fanotify_mark checks the request before the descriptor:
     // the mask's high half, unknown flags, the mark type (no mount

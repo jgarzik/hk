@@ -298,5 +298,5 @@ pub fn sys_eventfd2(initval: u32, flags: i32) -> crate::util::error::KernelResul
     } else {
         0
     };
-    crate::fs::io::fd_install(file, fd_flags)
+    crate::task::fdtable::fd_install(file, fd_flags)
 }

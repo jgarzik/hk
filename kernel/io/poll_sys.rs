@@ -10,7 +10,7 @@ use crate::uaccess::UserPtr;
 use crate::util::bitmap;
 use crate::util::error::KernelResult;
 
-use crate::fs::syscall::current_fd_table;
+use crate::task::fdtable::current_fd_table;
 
 // Poll sleep helpers
 

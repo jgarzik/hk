@@ -19,7 +19,6 @@ use crate::fs::dac::{MAY_WRITE, generic_permission};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, flags as fflags};
 use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeOps, InodeRef, Timespec};
-use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::mount::{follow_mount, is_mountpoint_at, open_autofs_mount};
 use crate::fs::open::sys_close;
@@ -34,6 +33,7 @@ use crate::task::Cred;
 use crate::task::current::{
     current_fs, current_pgid_vnr, current_pid, current_tid, with_current_cred,
 };
+use crate::task::fdtable::{fd_install, fget};
 use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;

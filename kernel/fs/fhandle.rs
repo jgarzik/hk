@@ -159,7 +159,7 @@ fn handle_type(dentry: &DentryRef, ty: u8, fh_flags: u32) -> i32 {
 /// EBADF otherwise. FD_PIDFS_ROOT is EBADF: hk has no pidfs (BUGS.md).
 fn path_anchor(fd: i32) -> Result<Path, KernelError> {
     if fd >= 0 {
-        return super::io::fget(crate::task::Fd::from_raw(fd))?
+        return crate::task::fdtable::fget(crate::task::Fd::from_raw(fd))?
             .f_path()
             .ok_or(KernelError::BadFd);
     }
@@ -297,7 +297,7 @@ pub fn sys_open_by_handle_at(
     } else {
         0
     };
-    let fd = super::io::get_unused_fd_flags(fd_flags)?;
+    let fd = crate::task::fdtable::get_unused_fd_flags(fd_flags)?;
     let file = file_open_handle(&path, flags)?;
     Ok(fd.install(file))
 }

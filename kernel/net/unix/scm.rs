@@ -422,7 +422,7 @@ fn put_fds(m: &mut RecvMsg<'_>, fpl: FpList) {
         // Linux receive_fd: reserved, its number copied out, then
         // installed (here once the control data is copied out)
         for f in files.iter().take(want) {
-            match crate::fs::io::get_unused_fd_flags(fl) {
+            match crate::task::fdtable::get_unused_fd_flags(fl) {
                 Ok(fd) => {
                     let n = m.cmsg.defer_install(fd, f.clone());
                     fds.extend_from_slice(&n.to_ne_bytes());

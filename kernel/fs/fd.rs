@@ -11,13 +11,13 @@ use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
 use super::file::File;
-use super::io::fget;
 use super::posix_lock::{
     Flock, ofd_getlk, ofd_setlk, ofd_setlkw, posix_getlk, posix_setlk, posix_setlkw,
 };
-use super::syscall::{current_fd_table, get_nofile_limit};
 use crate::task::Fd;
 use crate::task::fdtable::UnusedFd;
+use crate::task::fdtable::fget;
+use crate::task::fdtable::{current_fd_table, get_nofile_limit};
 
 // truncate, ftruncate syscalls
 
@@ -198,8 +198,8 @@ pub fn vfs_fallocate(file: &File, mode: i32, offset: i64, len: i64) -> KernelRes
 /// unused file descriptor for the new descriptor.
 pub fn sys_dup(oldfd: Fd) -> KernelResult<Fd> {
     // Linux ksys_dup: fget_raw, then get_unused_fd_flags + fd_install
-    let file = super::io::fget_raw(oldfd)?;
-    super::io::fd_install(file, 0)
+    let file = crate::task::fdtable::fget_raw(oldfd)?;
+    crate::task::fdtable::fd_install(file, 0)
 }
 
 /// sys_dup2 - duplicate a file descriptor to a specific number
@@ -291,8 +291,8 @@ pub fn sys_pipe2(pipefd: UserPtr<[i32; 2]>, flags: u32) -> KernelResult<()> {
     } else {
         0
     };
-    let fdr = super::io::get_unused_fd_flags(fd_flags)?;
-    let fdw = super::io::get_unused_fd_flags(fd_flags)?;
+    let fdr = crate::task::fdtable::get_unused_fd_flags(fd_flags)?;
+    let fdw = crate::task::fdtable::get_unused_fd_flags(fd_flags)?;
     pipefd.write(&[fdr.fd().raw(), fdw.fd().raw()])?;
     fdr.install(read_file);
     fdw.install(write_file);

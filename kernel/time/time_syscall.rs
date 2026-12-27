@@ -429,7 +429,7 @@ pub fn sys_timerfd_create(clockid: i32, flags: i32) -> KernelResult<crate::task:
         return Err(KernelError::InvalidArgument);
     }
     let file = create_timerfd(clockid, flags)?;
-    crate::fs::io::fd_install(file, cloexec(flags & tfd_flags::TFD_CLOEXEC != 0))
+    crate::task::fdtable::fd_install(file, cloexec(flags & tfd_flags::TFD_CLOEXEC != 0))
 }
 
 /// timerfd_settime(fd, flags, new_value, old_value)
@@ -446,7 +446,7 @@ pub fn sys_timerfd_settime(
     let new_spec = ITimerSpec::read_user(new_value)?;
     // Linux itimerspec64_valid
     new_spec.validate()?;
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
     // An open file that is no timerfd (Linux do_timerfd_settime:
     // verify_file)
     let timerfd = get_timerfd(&file).ok_or(KernelError::InvalidArgument)?;
@@ -464,7 +464,7 @@ pub fn sys_timerfd_gettime(
 ) -> KernelResult<()> {
     // The descriptor first, the result written last (Linux
     // do_timerfd_gettime, then put_itimerspec64)
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
     let timerfd = get_timerfd(&file).ok_or(KernelError::InvalidArgument)?;
     Ok(curr_value.write(&timerfd.gettime())?)
 }

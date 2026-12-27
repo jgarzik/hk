@@ -147,7 +147,7 @@ pub fn open_pidfd(pid: Pid, file_flags: u32) -> Result<FileRef, KernelError> {
 pub fn pidfd_prepare(
     pid: Arc<crate::task::pid::Pid>,
 ) -> Result<(crate::task::fdtable::UnusedFd, FileRef), KernelError> {
-    let fd = crate::fs::io::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     Ok((fd, pidfd_file(pid, 0)?))
 }
 
@@ -240,7 +240,7 @@ pub fn sys_pidfd_open(pid: i32, flags: u32) -> crate::util::error::KernelResult<
         return Err(KernelError::InvalidArgument);
     }
     let pidfd_file = open_pidfd(pid as Pid, flags)?;
-    crate::fs::io::fd_install(pidfd_file, super::FD_CLOEXEC)
+    crate::task::fdtable::fd_install(pidfd_file, super::FD_CLOEXEC)
 }
 
 /// sys_pidfd_send_signal - send signal `sig` to the process a pidfd
@@ -280,7 +280,7 @@ pub fn sys_pidfd_send_signal(
             (p, false)
         }
         _ => {
-            let file = crate::fs::io::fget(pidfd)?;
+            let file = crate::task::fdtable::fget(pidfd)?;
             let (p, thread) = if let Some(pfd) = get_pidfd(&file) {
                 (pfd.pid_ref().clone(), pfd.thread())
             } else if let Some(p) = crate::fs::filesystems::proc::tgid_pidfd_to_pid(&file) {
@@ -394,11 +394,11 @@ pub fn sys_pidfd_getfd(
     if flags != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let pidfd_file = crate::fs::io::fget(pidfd)?;
+    let pidfd_file = crate::task::fdtable::fget(pidfd)?;
     let target_file = pidfd_fget(&pidfd_file, targetfd)?;
     // A new fd in the caller's table with FD_CLOEXEC, exec_update
     // dropped (Linux pidfd_getfd: receive_fd after __pidfd_fget)
-    crate::fs::io::fd_install(target_file, super::FD_CLOEXEC)
+    crate::task::fdtable::fd_install(target_file, super::FD_CLOEXEC)
 }
 
 /// File `targetfd` of the process `pidfd_file` refers to (Linux

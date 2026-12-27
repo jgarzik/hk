@@ -1,7 +1,7 @@
 //! Module management syscalls: `init_module(2)`, `finit_module(2)`, and
 //! `delete_module(2)` (Linux `kernel/module/main.c`).
 
-use crate::fs::io::fget;
+use crate::task::fdtable::fget;
 use crate::uaccess::{UserPtr, copy_from_user, strndup_user_bytes};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kmem::KVec;

@@ -7,9 +7,9 @@
 //! synchronous: a write that was asked for has completed on return.
 
 use crate::fs::inode::Inode;
-use crate::fs::io::fget;
 use crate::mm::PAGE_SIZE;
 use crate::mm::cache::filemap;
+use crate::task::fdtable::fget;
 use crate::util::error::{KernelError, KernelResult};
 
 /// sync(2) (Linux ksys_sync): every filesystem's dirty inodes, then

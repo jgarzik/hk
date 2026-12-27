@@ -453,7 +453,7 @@ fn waitid_resolve_target(idtype: i32, id: u64, mut nohang: bool) -> KernelResult
             if upid < 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            let file = crate::fs::io::fget(super::Fd::from_raw(upid))?;
+            let file = crate::task::fdtable::fget(super::Fd::from_raw(upid))?;
             let pid = crate::task::pidfd::get_pidfd_pid(&file).ok_or(KernelError::BadFd)?;
             nohang |= file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
             return Ok((pid as i64, nohang));

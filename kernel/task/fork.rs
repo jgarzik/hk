@@ -1444,7 +1444,7 @@ fn clone_pidfd(
 ) -> KernelResult<(crate::task::fdtable::UnusedFd, crate::fs::FileRef)> {
     use crate::task::pidfd::pidfd_flags::PIDFD_THREAD;
     let flags = if thread { PIDFD_THREAD } else { 0 };
-    let fd = crate::fs::io::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     let file = crate::task::pidfd::pidfd_file(pid, flags)?;
     crate::uaccess::put_user::<i32>(ptr, fd.fd().raw()).map_err(|_| KernelError::BadAddress)?;
     Ok((fd, file))

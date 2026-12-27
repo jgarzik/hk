@@ -1561,7 +1561,7 @@ pub fn sys_execveat(
     // close-on-exec fd, so a script's interpreter could not open it
     let via_fd = dirfd != AT_FDCWD && path.first() != Some(&b'/');
     let inaccessible = via_fd
-        && crate::fs::syscall::current_fd_table()
+        && crate::task::fdtable::current_fd_table()
             .lock()
             .get_fd_flags(super::Fd::from_raw(dirfd))
             & crate::fs::uapi::FD_CLOEXEC

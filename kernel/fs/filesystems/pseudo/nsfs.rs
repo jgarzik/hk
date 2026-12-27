@@ -136,7 +136,7 @@ fn mnt_ns_adjoined_fd(
     usize: usize,
 ) -> Result<i64, KernelError> {
     let next = mnt_ns_adjoined(m.id(), previous)?;
-    let fd = crate::fs::io::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     let file = ns_file(NsRef::Mnt(next.clone()))?;
     copy_ns_info(&next, to, usize)?;
     Ok(i64::from(fd.install(file)))
@@ -265,7 +265,7 @@ fn pidns_get_parent(ns: &crate::ns::PidNamespace) -> Result<NsRef, KernelError> 
 /// A new O_CLOEXEC descriptor of `ns`'s file, opened read-only (Linux
 /// open_related_ns)
 fn open_related_ns(ns: NsRef) -> Result<i64, KernelError> {
-    let fd = crate::fs::io::fd_install(ns_file(ns)?, crate::task::FD_CLOEXEC)?;
+    let fd = crate::task::fdtable::fd_install(ns_file(ns)?, crate::task::FD_CLOEXEC)?;
     Ok(i64::from(fd))
 }
 

@@ -49,7 +49,6 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, flags};
-use crate::fs::io::fget;
 use crate::fs::uapi::FD_CLOEXEC;
 use crate::io::poll::{
     POLLIN, POLLRDNORM, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollTable,
@@ -58,6 +57,7 @@ use crate::io::poll::{
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::Fd;
+use crate::task::fdtable::fget;
 use crate::time::Deadline;
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::KernelResult;
@@ -814,7 +814,7 @@ pub fn sys_epoll_create1(eflags: i32) -> KernelResult<Fd> {
     } else {
         0
     };
-    crate::fs::io::fd_install(file, fd_flags)
+    crate::task::fdtable::fd_install(file, fd_flags)
 }
 
 /// sys_epoll_ctl(epfd, op, fd, event) (Linux do_epoll_ctl)

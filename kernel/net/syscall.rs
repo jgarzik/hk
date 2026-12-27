@@ -10,7 +10,6 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::fs::file::File;
-use crate::fs::io::fget;
 use crate::fs::syscall::UIO_MAXIOV;
 use crate::net::core::sock::{
     SO_GET_FILTER, SOL_SOCKET, sock_get_filter, sock_getsockopt, sock_setsockopt,
@@ -23,6 +22,7 @@ use crate::net::socket::{
     NewSock, OptIn, ProtoOps, SOCK_CLOEXEC, SOCK_NONBLOCK, SOCK_TYPE_MASK, file_nb, put_opt,
     sock_alloc_file, sock_create, sock_of, sock_sendmsg,
 };
+use crate::task::fdtable::fget;
 use crate::time::ClockId;
 use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, copy_to_user};
@@ -46,7 +46,7 @@ fn fd_flags(cloexec: bool) -> u32 {
 
 /// Install `file` in a new descriptor, close-on-exec if `cloexec`
 pub fn fd_install(file: FileRef, cloexec: bool) -> KernelResult<crate::task::Fd> {
-    crate::fs::io::fd_install(file, fd_flags(cloexec))
+    crate::task::fdtable::fd_install(file, fd_flags(cloexec))
 }
 
 /// SOCK_NONBLOCK / SOCK_CLOEXEC of a type or accept4 flags argument
@@ -104,8 +104,8 @@ pub fn sys_socketpair(
     // installed; a failure releases the reservations (Linux
     // __sys_socketpair: get_unused_fd_flags, put_user, fd_install)
     let fl = fd_flags(cloexec);
-    let fd1 = crate::fs::io::get_unused_fd_flags(fl)?;
-    let fd2 = crate::fs::io::get_unused_fd_flags(fl)?;
+    let fd1 = crate::task::fdtable::get_unused_fd_flags(fl)?;
+    let fd2 = crate::task::fdtable::get_unused_fd_flags(fl)?;
     sv.write(&[fd1.fd().raw(), fd2.fd().raw()])?;
     fd1.install(fa);
     fd2.install(fb);
@@ -162,7 +162,7 @@ pub fn accept4_file(
     let (nb_new, cloexec) = type_flags(flags)?;
     let s = sock_from_file(file)?;
     let nb = file_nb(file, 0) & MSG_DONTWAIT != 0;
-    let newfd = crate::fs::io::get_unused_fd_flags(fd_flags(cloexec))?;
+    let newfd = crate::task::fdtable::get_unused_fd_flags(fd_flags(cloexec))?;
     let newsock = NewSock::alloc(nb_new)?;
     let child = s.accept(nb)?;
     let newfile = newsock.graft(child.clone());

@@ -8,7 +8,7 @@ use crate::util::error::KernelResult;
 use crate::util::pod::FromBytes;
 
 use super::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_NO_AUTOMOUNT, AT_SYMLINK_NOFOLLOW};
-use super::io::fget_raw;
+use crate::task::fdtable::fget_raw;
 
 // Stat structure and helpers
 

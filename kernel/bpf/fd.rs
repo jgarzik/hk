@@ -11,9 +11,9 @@ use super::map::BpfMap;
 use super::prog::BpfProg;
 use crate::fs::file::{File, FileOps, flags};
 use crate::fs::filesystems::anon_inodes::anon_inode_getfile;
-use crate::fs::io::fget;
 use crate::io::poll::{POLLERR, PollTable};
 use crate::task::Fd;
+use crate::task::fdtable::fget;
 use crate::util::error::KernelError;
 
 // BPF Map File Operations
@@ -100,7 +100,7 @@ impl FileOps for BpfProgFileOps {
 pub fn create_bpf_map_fd(map: Arc<BpfMap>) -> Result<Fd, KernelError> {
     let file = anon_inode_getfile("bpf-map", &BPF_MAP_FOPS, map, flags::O_RDWR)?;
 
-    crate::fs::io::fd_install(file, 0)
+    crate::task::fdtable::fd_install(file, 0)
 }
 
 /// Create a file descriptor for a BPF program
@@ -109,7 +109,7 @@ pub fn create_bpf_prog_fd(prog: Arc<BpfProg>, prog_type: u32) -> Result<Fd, Kern
 
     let file = anon_inode_getfile("bpf-prog", &BPF_PROG_FOPS, private, flags::O_RDWR)?;
 
-    crate::fs::io::fd_install(file, 0)
+    crate::task::fdtable::fd_install(file, 0)
 }
 
 // File Descriptor Extraction

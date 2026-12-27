@@ -241,7 +241,7 @@ pub fn sys_flock(fd: crate::task::Fd, operation: i32) -> KernelResult<()> {
     if lock_op != LOCK_SH && lock_op != LOCK_EX && lock_op != LOCK_UN {
         return Err(KernelError::InvalidArgument);
     }
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
 
     // flock locks belong to the open file description (Linux fl_file):
     // every descriptor of it, in any process, holds the same lock

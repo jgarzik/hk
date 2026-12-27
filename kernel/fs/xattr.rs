@@ -6,7 +6,7 @@ use crate::fs::{InodeRef, KernelError, LookupFlags, kern_path};
 use crate::uaccess::{UaccessError, UserPtr, access_ok, copy_to_user, strncpy_from_user};
 use crate::util::error::KernelResult;
 
-use super::io::fget;
+use crate::task::fdtable::fget;
 
 pub use crate::fs::uapi::{
     XATTR_CREATE, XATTR_LIST_MAX, XATTR_NAME_MAX, XATTR_REPLACE, XATTR_SIZE_MAX,

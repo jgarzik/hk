@@ -261,7 +261,7 @@ fn check_setns_flags(flags: u64) -> KernelResult<()> {
 /// EINVAL for any other file.
 pub fn sys_setns(fd: crate::task::Fd, flags: i32) -> KernelResult<()> {
     use crate::fs::filesystems::pseudo::nsfs;
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
     let flags = u64::from(flags as u32);
     if nsfs::proc_ns_file(&file) {
         let ns = file

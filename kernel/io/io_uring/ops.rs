@@ -159,7 +159,7 @@ fn prep_open_common(sqe: &IoUringSqe, is_openat2: bool) -> KernelResult<OpData> 
         name,
         how,
         slot,
-        nofile: crate::fs::syscall::get_nofile_limit(),
+        nofile: crate::task::fdtable::get_nofile_limit(),
     }))
 }
 

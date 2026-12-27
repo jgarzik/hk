@@ -16,8 +16,8 @@ use super::flags::{
     O_TRUNC, O_WRONLY, VALID_OPEN_FLAGS,
 };
 use super::mount::MNT_NODEV;
-use super::syscall::current_fd_table;
 use crate::task::FD_CLOEXEC;
+use crate::task::fdtable::current_fd_table;
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelResult;
 
@@ -392,7 +392,7 @@ pub fn open_install(
     } else {
         0
     };
-    let fd = super::io::get_unused_fd_nofile(fd_flags, nofile)?;
+    let fd = crate::task::fdtable::get_unused_fd_nofile(fd_flags, nofile)?;
     let file = filp_open(OpenAt::Fd(dirfd), name, &op)?;
     Ok(fd.install(file))
 }
@@ -407,7 +407,7 @@ fn do_sys_openat2(
     let op = build_open_flags(how)?;
     // O_EMPTYPATH: an empty name is dirfd itself (Linux LOOKUP_EMPTY)
     let path = getname(path_ptr, op.flags & O_EMPTYPATH != 0)?;
-    open_install(dirfd, &path, how, super::syscall::get_nofile_limit())
+    open_install(dirfd, &path, how, crate::task::fdtable::get_nofile_limit())
 }
 
 /// Open `root` itself with open(2) `flags` (Linux file_open_root with an
@@ -648,7 +648,7 @@ fn attach_stdio(path: &[u8]) -> KernelResult<()> {
     let file = filp_open(OpenAt::Fd(AT_FDCWD), path, &op)?;
     // Linux init_dup: descriptors 0, 1 and 2, the lowest free
     for _ in 0..3 {
-        let _ = super::io::fd_install(file.clone(), 0);
+        let _ = crate::task::fdtable::fd_install(file.clone(), 0);
     }
     Ok(())
 }

@@ -25,7 +25,6 @@ use super::{
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{EMPTY_FOPS, File, FileOps, RwFlags, flags as fflags};
 use crate::fs::filesystems::anon_inodes::anon_inode_getfile;
-use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::IovDest;
 use crate::fs::namei::{filename_lookup, getname, getname_maybe_null};
 use crate::fs::superblock::{
@@ -34,6 +33,7 @@ use crate::fs::superblock::{
 };
 use crate::fs::{KernelError, LookupFlags, Path};
 use crate::sync::Mutex;
+use crate::task::fdtable::{fd_install, fget};
 use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::{
     UaccessError, UserPtr, copy_from_user, copy_struct_from_user, copy_to_user, get_user, put_user,

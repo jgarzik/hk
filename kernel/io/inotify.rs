@@ -902,12 +902,12 @@ pub fn sys_inotify_init1(in_flags: i32) -> KernelResult<crate::task::Fd> {
     } else {
         0
     };
-    crate::fs::io::fd_install(file, fd_flags)
+    crate::task::fdtable::fd_install(file, fd_flags)
 }
 
 /// The inotify instance open at `fd`: EBADF, or EINVAL for another file
 fn inotify_of(fd: crate::task::Fd) -> KernelResult<Arc<Inotify>> {
-    let file = crate::fs::io::fget(fd)?;
+    let file = crate::task::fdtable::fget(fd)?;
     get_inotify(&file).ok_or(KernelError::InvalidArgument)
 }
 

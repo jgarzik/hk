@@ -1,7 +1,6 @@
 //! read/write family (Linux fs/read_write.c): read, write, lseek,
 //! pread64, pwrite64 and the shared core used by the vectored calls
 
-use crate::fs::FileRef;
 use crate::fs::{File, KernelError, RwFlags};
 use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::KernelResult;
@@ -9,48 +8,9 @@ use crate::util::error::KernelResult;
 use super::iov_iter::{IovDest, IovSource};
 
 use super::iov::IoVec;
-use super::syscall::{MAX_RW_COUNT, current_fd_table};
+use super::syscall::MAX_RW_COUNT;
 use crate::task::Fd;
-use crate::task::fdtable::UnusedFd;
-
-/// The current task's file at `fd`, or EBADF, a path-only (O_PATH)
-/// one included (Linux fget/fdget): the fd table lock is dropped before
-/// return
-pub fn fget(fd: Fd) -> Result<FileRef, KernelError> {
-    fget_raw(fd).and_then(|f| {
-        if f.is_path() {
-            Err(KernelError::BadFd)
-        } else {
-            Ok(f)
-        }
-    })
-}
-
-/// As `fget`, a path-only file too (Linux fget_raw/fdget_raw): for the
-/// calls that only need where the file is (fstat, fstatfs, fchdir)
-pub fn fget_raw(fd: Fd) -> Result<FileRef, KernelError> {
-    current_fd_table().lock().get(fd).ok_or(KernelError::BadFd)
-}
-
-/// Reserve the current task's lowest free descriptor, FD_CLOEXEC from
-/// `flags` (Linux get_unused_fd_flags): EMFILE at RLIMIT_NOFILE, ENOMEM
-/// if the table cannot grow
-pub fn get_unused_fd_flags(flags: u32) -> Result<UnusedFd, KernelError> {
-    get_unused_fd_nofile(flags, super::syscall::get_nofile_limit())
-}
-
-/// A free descriptor below `nofile`, reserved (Linux
-/// __get_unused_fd_flags): EMFILE, ENOMEM
-pub fn get_unused_fd_nofile(flags: u32, nofile: u64) -> Result<UnusedFd, KernelError> {
-    UnusedFd::alloc(current_fd_table(), 0, flags, nofile)
-}
-
-/// Install `file` at the current task's lowest free descriptor with fd
-/// flags `flags` (Linux get_unused_fd_flags + fd_install): EMFILE past
-/// RLIMIT_NOFILE, ENOMEM if the table cannot grow
-pub fn fd_install(file: FileRef, flags: u32) -> Result<Fd, KernelError> {
-    Ok(get_unused_fd_flags(flags)?.install(file))
-}
+use crate::task::fdtable::fget;
 
 /// Bytes the segments cover, capped at MAX_RW_COUNT
 pub fn seg_len(segs: &[IoVec]) -> usize {

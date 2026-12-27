@@ -261,7 +261,7 @@ impl Submit {
                 .and_then(Clone::clone)
                 .ok_or(KernelError::BadFd);
         }
-        crate::fs::io::fget(crate::task::Fd::from_raw(fd)).map_err(|_| KernelError::BadFd)
+        crate::task::fdtable::fget(crate::task::Fd::from_raw(fd)).map_err(|_| KernelError::BadFd)
     }
 
     /// Empty registered slot `idx` (Linux io_fixed_fd_remove): the file
@@ -1233,7 +1233,7 @@ pub fn sys_io_uring_setup(
         ring,
         flags::O_RDWR,
     )?;
-    crate::fs::io::fd_install(file, FD_CLOEXEC)
+    crate::task::fdtable::fd_install(file, FD_CLOEXEC)
 }
 
 /// io_uring_enter(fd, to_submit, min_complete, flags, argp, argsz)
@@ -1275,7 +1275,7 @@ pub fn sys_io_uring_enter(
 /// The io_uring open at `fd`: EBADF for no file, EOPNOTSUPP for another
 /// kind (Linux io_uring_ctx_get_file)
 fn ring_of(fd: u32) -> KernelResult<Arc<IoRing>> {
-    let file = crate::fs::io::fget(crate::task::Fd::from_raw(fd as i32))?;
+    let file = crate::task::fdtable::fget(crate::task::Fd::from_raw(fd as i32))?;
     get_io_uring(&file).ok_or(KernelError::OperationNotSupported)
 }
 

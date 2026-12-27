@@ -495,3 +495,66 @@ pub fn fork_task_fd(share: bool) -> Result<Arc<Files>, KernelError> {
 pub(crate) fn try_create_empty_fd_table() -> KernelResult<Arc<Files>> {
     try_arc(Files::empty()?)
 }
+
+/// Get the RLIMIT_NOFILE limit for the current task.
+///
+/// Returns the soft limit, or `u64::MAX` if the limit is `RLIM_INFINITY`.
+/// This value is passed to fd allocation functions which enforce the limit.
+///
+/// Following Linux pattern: `RLIMIT_NOFILE` is enforced inside fd allocation
+/// functions (`UnusedFd::alloc`, Linux `alloc_fd`), not as separate pre-checks.
+#[inline]
+pub fn get_nofile_limit() -> u64 {
+    let limit = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NOFILE);
+    if limit == crate::task::rlimit::RLIM_INFINITY {
+        u64::MAX
+    } else {
+        limit
+    }
+}
+
+/// Get the current task's FD table.
+///
+/// Panics if the current task doesn't have an FD table registered,
+/// which would indicate a kernel bug.
+pub fn current_fd_table() -> Arc<Files> {
+    current().files().expect("current task has no FD table")
+}
+
+/// The current task's file at `fd`, or `EBADF`, rejecting path-only (`O_PATH`)
+/// files (Linux `fget`/`fdget`): the fd table lock is dropped before return.
+pub fn fget(fd: Fd) -> Result<FileRef, KernelError> {
+    fget_raw(fd).and_then(|f| {
+        if f.is_path() {
+            Err(KernelError::BadFd)
+        } else {
+            Ok(f)
+        }
+    })
+}
+
+/// As [`fget`], including path-only (`O_PATH`) files (Linux `fget_raw`/`fdget_raw`):
+/// for calls that only need where the file is (`fstat`, `fstatfs`, `fchdir`).
+pub fn fget_raw(fd: Fd) -> Result<FileRef, KernelError> {
+    current_fd_table().lock().get(fd).ok_or(KernelError::BadFd)
+}
+
+/// Reserve the current task's lowest free descriptor, `FD_CLOEXEC` from
+/// `flags` (Linux `get_unused_fd_flags`): `EMFILE` at `RLIMIT_NOFILE`, `ENOMEM`
+/// if the table cannot grow.
+pub fn get_unused_fd_flags(flags: u32) -> Result<UnusedFd, KernelError> {
+    get_unused_fd_nofile(flags, get_nofile_limit())
+}
+
+/// A free descriptor below `nofile`, reserved (Linux `__get_unused_fd_flags`):
+/// `EMFILE`, `ENOMEM`.
+pub fn get_unused_fd_nofile(flags: u32, nofile: u64) -> Result<UnusedFd, KernelError> {
+    UnusedFd::alloc(current_fd_table(), 0, flags, nofile)
+}
+
+/// Install `file` at the current task's lowest free descriptor with fd
+/// flags `flags` (Linux `get_unused_fd_flags` + `fd_install`): `EMFILE` past
+/// `RLIMIT_NOFILE`, `ENOMEM` if the table cannot grow.
+pub fn fd_install(file: FileRef, flags: u32) -> Result<Fd, KernelError> {
+    Ok(get_unused_fd_flags(flags)?.install(file))
+}
