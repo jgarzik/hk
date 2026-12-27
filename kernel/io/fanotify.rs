@@ -46,31 +46,31 @@ use crate::util::pod::IntoBytes;
 // Fanotify Init Flags (Linux ABI)
 
 /// Close-on-exec for fanotify fd
-pub const FAN_CLOEXEC: u32 = 0x00000001;
+const FAN_CLOEXEC: u32 = 0x00000001;
 /// Non-blocking mode
-pub const FAN_NONBLOCK: u32 = 0x00000002;
+const FAN_NONBLOCK: u32 = 0x00000002;
 /// Notification class (default)
-pub const FAN_CLASS_NOTIF: u32 = 0x00000000;
+const FAN_CLASS_NOTIF: u32 = 0x00000000;
 /// Content class - for permission events (requires CAP_SYS_ADMIN)
-pub const FAN_CLASS_CONTENT: u32 = 0x00000004;
+const FAN_CLASS_CONTENT: u32 = 0x00000004;
 /// Pre-content class - for permission events before content (requires CAP_SYS_ADMIN)
-pub const FAN_CLASS_PRE_CONTENT: u32 = 0x00000008;
+const FAN_CLASS_PRE_CONTENT: u32 = 0x00000008;
 /// Unlimited queue (CAP_SYS_ADMIN)
-pub const FAN_UNLIMITED_QUEUE: u32 = 0x00000010;
+const FAN_UNLIMITED_QUEUE: u32 = 0x00000010;
 /// Unlimited marks (CAP_SYS_ADMIN)
-pub const FAN_UNLIMITED_MARKS: u32 = 0x00000020;
+const FAN_UNLIMITED_MARKS: u32 = 0x00000020;
 /// Report thread ID instead of process ID
-pub const FAN_REPORT_TID: u32 = 0x00000100;
+const FAN_REPORT_TID: u32 = 0x00000100;
 /// Report file ID (handle-based, not fd-based)
-pub const FAN_REPORT_FID: u32 = 0x00000200;
+const FAN_REPORT_FID: u32 = 0x00000200;
 /// Report directory file ID
-pub const FAN_REPORT_DIR_FID: u32 = 0x00000400;
+const FAN_REPORT_DIR_FID: u32 = 0x00000400;
 /// Report name with directory file ID
-pub const FAN_REPORT_NAME: u32 = 0x00000800;
+const FAN_REPORT_NAME: u32 = 0x00000800;
 /// Report target file ID (for FAN_RENAME)
-pub const FAN_REPORT_TARGET_FID: u32 = 0x00001000;
+const FAN_REPORT_TARGET_FID: u32 = 0x00001000;
 /// Report pidfd
-pub const FAN_REPORT_PIDFD: u32 = 0x00000080;
+const FAN_REPORT_PIDFD: u32 = 0x00000080;
 
 /// Class mask (bits 2-3)
 const FAN_CLASS_MASK: u32 = FAN_CLASS_CONTENT | FAN_CLASS_PRE_CONTENT;
@@ -96,39 +96,39 @@ const FAN_INIT_VALID: u32 = FAN_CLOEXEC
 // Fanotify Mark Flags (Linux ABI)
 
 /// Add mask to mark
-pub const FAN_MARK_ADD: u32 = 0x00000001;
+const FAN_MARK_ADD: u32 = 0x00000001;
 /// Remove mask from mark
-pub const FAN_MARK_REMOVE: u32 = 0x00000002;
+const FAN_MARK_REMOVE: u32 = 0x00000002;
 /// Don't follow symlinks
-pub const FAN_MARK_DONT_FOLLOW: u32 = 0x00000004;
+const FAN_MARK_DONT_FOLLOW: u32 = 0x00000004;
 /// Only create if path is directory
-pub const FAN_MARK_ONLYDIR: u32 = 0x00000008;
+const FAN_MARK_ONLYDIR: u32 = 0x00000008;
 /// Mark mount point
-pub const FAN_MARK_MOUNT: u32 = 0x00000010;
+const FAN_MARK_MOUNT: u32 = 0x00000010;
 /// Create ignore mask (suppress events)
-pub const FAN_MARK_IGNORED_MASK: u32 = 0x00000020;
+const FAN_MARK_IGNORED_MASK: u32 = 0x00000020;
 /// Ignore mask survives modify
-pub const FAN_MARK_IGNORED_SURV_MODIFY: u32 = 0x00000040;
+const FAN_MARK_IGNORED_SURV_MODIFY: u32 = 0x00000040;
 /// Flush all marks
-pub const FAN_MARK_FLUSH: u32 = 0x00000080;
+const FAN_MARK_FLUSH: u32 = 0x00000080;
 /// Mark filesystem (all files on this filesystem)
-pub const FAN_MARK_FILESYSTEM: u32 = 0x00000100;
+const FAN_MARK_FILESYSTEM: u32 = 0x00000100;
 /// Mark can be evicted under memory pressure
-pub const FAN_MARK_EVICTABLE: u32 = 0x00000200;
+const FAN_MARK_EVICTABLE: u32 = 0x00000200;
 /// Ignore mark (newer form)
-pub const FAN_MARK_IGNORE: u32 = 0x00000400;
+const FAN_MARK_IGNORE: u32 = 0x00000400;
 
 // Fanotify Event Masks (Linux ABI)
 
 /// Event queue overflowed
-pub const FAN_Q_OVERFLOW: u64 = 0x00004000;
+const FAN_Q_OVERFLOW: u64 = 0x00004000;
 
 // Fanotify Event Metadata (Linux ABI)
 
 /// fanotify_event_metadata - Linux ABI
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct FanotifyEventMetadata {
+struct FanotifyEventMetadata {
     /// Total size of this event (including info records if any)
     pub event_len: u32,
     /// Metadata version (FANOTIFY_METADATA_VERSION)
@@ -156,10 +156,10 @@ crate::pod!(FanotifyEventMetadata {
 });
 
 /// Metadata version
-pub const FANOTIFY_METADATA_VERSION: u8 = 3;
+const FANOTIFY_METADATA_VERSION: u8 = 3;
 
 /// Size of metadata structure
-pub const FANOTIFY_METADATA_SIZE: usize = core::mem::size_of::<FanotifyEventMetadata>();
+const FANOTIFY_METADATA_SIZE: usize = core::mem::size_of::<FanotifyEventMetadata>();
 
 // Maximum queued events
 
@@ -237,7 +237,7 @@ impl FanMarks {
 }
 
 /// Fanotify instance
-pub struct Fanotify {
+struct Fanotify {
     /// The marks (sleeping, Linux group->mark_mutex)
     mark_mutex: crate::sync::Mutex<FanMarks>,
     /// The event queue (Linux group->notification_list under
@@ -259,7 +259,7 @@ impl Fanotify {
     }
 
     /// Add or update a mark (Linux fanotify_add_mark, under mark_mutex)
-    pub fn add_mark(&self, mark_flags: u32, mask: u64, target_id: u64) {
+    fn add_mark(&self, mark_flags: u32, mask: u64, target_id: u64) {
         let mut all = self.mark_mutex.lock();
         let marks = all.of(mark_flags);
 
@@ -273,7 +273,7 @@ impl Fanotify {
     }
 
     /// Remove mask bits from a mark
-    pub fn remove_mark(&self, mark_flags: u32, mask: u64, target_id: u64) {
+    fn remove_mark(&self, mark_flags: u32, mask: u64, target_id: u64) {
         let mut all = self.mark_mutex.lock();
         let marks = all.of(mark_flags);
 
@@ -286,7 +286,7 @@ impl Fanotify {
     }
 
     /// Flush all marks of a given type
-    pub fn flush_marks(&self, mark_flags: u32) {
+    fn flush_marks(&self, mark_flags: u32) {
         // The marks are freed after the lock
         let gone = core::mem::take(self.mark_mutex.lock().of(mark_flags));
         drop(gone);
@@ -349,7 +349,7 @@ impl Fanotify {
     }
 
     /// Poll for readiness
-    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
+    fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(poll_table) = pt {
             poll_table.poll_wait(&self.wait_queue);
         }
@@ -362,7 +362,7 @@ impl Fanotify {
     }
 
     /// Get the total size of queued events
-    pub fn queued_size(&self) -> usize {
+    fn queued_size(&self) -> usize {
         self.inner.lock().len() * FANOTIFY_METADATA_SIZE
     }
 }
@@ -370,7 +370,7 @@ impl Fanotify {
 // File Operations
 
 /// File operations for fanotify
-pub struct FanotifyFileOps;
+struct FanotifyFileOps;
 
 static FANOTIFY_FOPS: FanotifyFileOps = FanotifyFileOps;
 
@@ -430,7 +430,7 @@ impl FileOps for FanotifyFileOps {
 // Syscall Interface
 
 /// Create a new fanotify instance
-pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
+fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
     let fanotify = Fanotify::new()?;
 
     // Create dummy dentry for fanotify
@@ -451,7 +451,7 @@ pub fn create_fanotify(init_flags: u32) -> Result<FileRef, KernelError> {
 }
 
 /// Get the Fanotify from a File
-pub fn get_fanotify(file: &File) -> Option<Arc<Fanotify>> {
+fn get_fanotify(file: &File) -> Option<Arc<Fanotify>> {
     file.private_arc::<Fanotify>()
 }
 

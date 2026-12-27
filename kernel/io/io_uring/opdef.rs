@@ -148,7 +148,7 @@ const fn build_op_defs() -> [Option<IoOpDef>; IORING_OP_LAST as usize] {
 }
 
 /// Global static opcode dispatch table indexed by `IORING_OP_*`.
-pub static OP_DEFS: [Option<IoOpDef>; IORING_OP_LAST as usize] = build_op_defs();
+static OP_DEFS: [Option<IoOpDef>; IORING_OP_LAST as usize] = build_op_defs();
 
 /// Look up the static definition for `opcode`.
 #[inline]

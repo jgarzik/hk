@@ -435,7 +435,7 @@ impl IoRing {
     /// Disarm all pending `PollArm`s and cancel/wait out all pending
     /// `TimeoutArm` `HrTimer`s (idempotent; called from `IoUringFileOps::release`
     /// and `IoRing::drop`).
-    pub(super) fn teardown(&self) {
+    fn teardown(&self) {
         self.closed.store(true, Ordering::Release);
         poll::teardown_polls(self);
         timeout::teardown_timeouts(self);
@@ -1073,7 +1073,7 @@ impl Drop for IoRing {
 // The io_uring file
 
 /// File operations of an io_uring fd (Linux io_uring_fops)
-pub struct IoUringFileOps;
+struct IoUringFileOps;
 
 static IO_URING_FOPS: IoUringFileOps = IoUringFileOps;
 

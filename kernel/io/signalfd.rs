@@ -49,7 +49,7 @@ pub mod sfd_flags {
 /// Must match the Linux layout exactly for compatibility.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-pub struct SignalfdSiginfo {
+struct SignalfdSiginfo {
     /// Signal number
     pub ssi_signo: u32,
     /// Error number (unused for most signals)
@@ -301,7 +301,7 @@ impl Signalfd {
 }
 
 /// File operations for signalfd
-pub struct SignalfdFileOps;
+struct SignalfdFileOps;
 
 static SIGNALFD_FOPS: SignalfdFileOps = SignalfdFileOps;
 

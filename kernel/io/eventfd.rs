@@ -35,7 +35,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 
 /// Eventfd flags
-pub mod efd_flags {
+mod efd_flags {
     /// Semaphore mode - read returns 1 and decrements by 1
     pub const EFD_SEMAPHORE: i32 = 1;
     /// Set close-on-exec flag
@@ -185,7 +185,7 @@ impl Eventfd {
 }
 
 /// File operations for eventfd
-pub struct EventfdFileOps;
+struct EventfdFileOps;
 
 static EVENTFD_FOPS: EventfdFileOps = EventfdFileOps;
 
@@ -256,7 +256,7 @@ impl FileOps for EventfdFileOps {
 }
 
 /// Create an eventfd file with counter `initval`; `efd_flags` are EFD_*
-pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelError> {
+fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelError> {
     let eventfd = Eventfd::new(initval, efd_flags)?;
 
     // Create dummy dentry for eventfd

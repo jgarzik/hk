@@ -332,7 +332,7 @@ fn issue_async_dio(mut req: IoReq, file: &FileRef) -> IssueResult {
 
 /// Read or write `rw` at its offset to completion (or nonblocking with
 /// `RwFlags::NOWAIT` in `flags`).
-pub fn run_blocking(file: &File, rw: &RwData, write: bool, flags: RwFlags) -> KernelResult<i32> {
+fn run_blocking(file: &File, rw: &RwData, write: bool, flags: RwFlags) -> KernelResult<i32> {
     match &rw.mem {
         RwMem::User(segs) => rw_one(file, segs, rw.off, write, flags),
         RwMem::Fixed(b) => {

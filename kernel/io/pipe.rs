@@ -70,7 +70,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
 
 /// Buffer slots of a new pipe (Linux PIPE_DEF_BUFFERS)
-pub const PIPE_DEF_BUFFERS: usize = 16;
+const PIPE_DEF_BUFFERS: usize = 16;
 
 /// fs.pipe-max-size: the largest size F_SETPIPE_SZ grants without
 /// CAP_SYS_RESOURCE (Linux pipe_max_size, 1 MiB)
@@ -278,7 +278,7 @@ impl PipeInner {
 
     /// Slots that may be in use (Linux max_usage), also those charged
     /// to the creator (nr_accounted): the ring's (no watch queues)
-    pub fn max_usage(&self) -> usize {
+    fn max_usage(&self) -> usize {
         self.bufs.len()
     }
 
@@ -310,7 +310,7 @@ impl PipeInner {
     }
 
     /// Number of used buffer slots
-    pub fn buffer_count(&self) -> usize {
+    fn buffer_count(&self) -> usize {
         self.head.wrapping_sub(self.tail)
     }
 
@@ -624,12 +624,12 @@ impl Pipe {
     }
 
     /// No buffered data, without the lock
-    pub fn ring_empty(&self) -> bool {
+    fn ring_empty(&self) -> bool {
         self.occupancy() == 0
     }
 
     /// Every slot used, without the lock
-    pub fn ring_full(&self) -> bool {
+    fn ring_full(&self) -> bool {
         self.occupancy() >= self.max_usage.load(Ordering::Relaxed)
     }
 

@@ -175,10 +175,7 @@ impl PollHash {
 
     /// Unlink every `PollArm` matching `pred` in a single O(N + B) pass
     /// (zero allocation).
-    pub(super) fn take_matching(
-        &mut self,
-        mut pred: impl FnMut(&PollArm) -> bool,
-    ) -> ArcList<PollAdapter> {
+    fn take_matching(&mut self, mut pred: impl FnMut(&PollArm) -> bool) -> ArcList<PollAdapter> {
         let mut out = ArcList::<PollAdapter>::new();
         for bucket in self.buckets.iter_mut() {
             bucket.move_if(&mut out, |arm| {

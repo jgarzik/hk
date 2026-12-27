@@ -34,7 +34,7 @@ use crate::util::error::{KernelError, KernelResult};
 use crate::util::list::Link;
 
 /// Valid SQE flags (Linux `SQE_VALID_FLAGS`).
-pub const SQE_VALID_FLAGS: u8 = IOSQE_FIXED_FILE
+const SQE_VALID_FLAGS: u8 = IOSQE_FIXED_FILE
     | IOSQE_IO_DRAIN
     | IOSQE_IO_LINK
     | IOSQE_IO_HARDLINK
@@ -464,7 +464,7 @@ impl IoReq {
 
     /// No longer counted against the submitter's `Tctx`: parked behind
     /// an armed poll or timeout, it needs no task until it is queued.
-    pub fn uncount_tctx(&self) {
+    fn uncount_tctx(&self) {
         if self.counted_tctx.swap(false, Ordering::AcqRel)
             && let Some(t) = &self.tctx
         {
@@ -480,7 +480,7 @@ impl IoReq {
     }
 
     /// Release the `IoRing.inflight` count taken by [`Self::count_ring`].
-    pub fn uncount_ring(&self) {
+    fn uncount_ring(&self) {
         if self.counted_ring.swap(false, Ordering::AcqRel) {
             self.ring.inflight_put();
         }

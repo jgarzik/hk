@@ -325,7 +325,7 @@ impl Kioctx {
     }
 
     /// Release the ended requests waiting for it (thread context)
-    pub fn reap_all(&self) {
+    fn reap_all(&self) {
         loop {
             let k = self.reap.lock().pop_front();
             match k {

@@ -88,11 +88,11 @@ pub const POLLRDHUP: u16 = 0x2000;
 pub const POLL_ALL: u32 = u32::MAX;
 
 /// What select's read set reports (Linux POLLIN_SET)
-pub const POLLIN_SET: u16 = POLLRDNORM | POLLRDBAND | POLLIN | POLLHUP | POLLERR | POLLNVAL;
+const POLLIN_SET: u16 = POLLRDNORM | POLLRDBAND | POLLIN | POLLHUP | POLLERR | POLLNVAL;
 /// What select's write set reports (Linux POLLOUT_SET)
-pub const POLLOUT_SET: u16 = POLLWRBAND | POLLWRNORM | POLLOUT | POLLERR | POLLNVAL;
+const POLLOUT_SET: u16 = POLLWRBAND | POLLWRNORM | POLLOUT | POLLERR | POLLNVAL;
 /// What select's exception set reports (Linux POLLEX_SET)
-pub const POLLEX_SET: u16 = POLLPRI | POLLNVAL;
+const POLLEX_SET: u16 = POLLPRI | POLLNVAL;
 
 // User-Space Structures (Linux ABI)
 
