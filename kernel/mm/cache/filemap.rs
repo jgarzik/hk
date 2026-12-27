@@ -27,7 +27,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use spin::Once;
 
 use super::shmem::{find_get_or_swapin, shmem_swapin, xa_is_swap, xa_to_swap};
-use super::truncate::truncate_final;
+pub(crate) use super::truncate::truncate_final;
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
@@ -364,12 +364,6 @@ impl AddressSpace {
     }
 }
 
-impl Drop for AddressSpace {
-    fn drop(&mut self) {
-        truncate_final(self);
-    }
-}
-
 use crate::mm::alloc::vmstat::{Item, add as vm_add, read as vm_read};
 
 /// `d` pages entered (or left) the cache of `m`
@@ -563,9 +557,9 @@ impl<'g> RcuMapping<'g> {
     /// # Safety
     /// The host inode's `destroy_inode` must not have begun dropping `i_data`
     /// (nor may it begin for the duration of `'g`), e.g. the caller holds a
-    /// locked page or locked buffer of this mapping (which `truncate_final`
-    /// waits on before `destroy_inode`), or a mounted/open block device whose
-    /// `bd_inode` stays live.
+    /// locked page or locked buffer of this mapping (which `evict`'s
+    /// `truncate_final` waits on before `destroy_inode`), or a mounted/open
+    /// block device whose `bd_inode` stays live.
     #[inline]
     pub unsafe fn assume_live(self) -> &'g AddressSpace {
         // SAFETY: caller contract.
@@ -573,8 +567,9 @@ impl<'g> RcuMapping<'g> {
     }
 }
 
-/// Compile-time check that every field projected by [`RcuMapping`] has no
-/// drop glue.
+/// Compile-time check that every field projected under RCU (`host` by
+/// [`RcuMapping`], `wb_err` by `mmb_set_error` in `fs/pageio/buffer.rs`)
+/// has no implicit drop glue.
 const _: () = {
     const fn no_drop<T>(_: *const T) -> bool {
         !core::mem::needs_drop::<T>()

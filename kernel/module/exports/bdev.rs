@@ -537,11 +537,12 @@ export_symbol!(hk_bh_write_io_error);
 /// Mark `bh` dirty (`mark_buffer_dirty`).
 ///
 /// # Safety
-/// `bh` must be valid.
+/// `bh` must be valid and its host inode (e.g. the mounted filesystem's
+/// block device `bd_inode`) must remain live across this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bh_mark_dirty(bh: *const HkBh) {
     // SAFETY: caller contract.
-    buffer::mark_buffer_dirty(unsafe { bh_ref(bh) });
+    unsafe { buffer::mark_buffer_dirty(bh_ref(bh)) };
 }
 export_symbol!(hk_bh_mark_dirty);
 

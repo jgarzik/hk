@@ -1474,8 +1474,15 @@ pub fn map_bh(bh: &MapBh, sb: &SuperBlock, block: u64) -> Result<(), KernelError
 // Dirtying (Linux mark_buffer_dirty, block_dirty_folio)
 
 /// Mark the uptodate buffer dirty, and its page and the page's inode
-/// (Linux mark_buffer_dirty): never sleeps
-pub fn mark_buffer_dirty(bh: &BufferHead) {
+/// (Linux mark_buffer_dirty): never sleeps.
+///
+/// # Safety
+/// The caller must guarantee that the host inode of `bh`'s page cannot enter
+/// `destroy_inode` while this runs (e.g. by holding the page lock
+/// [`FolioLock`] — prefer [`mark_buffer_dirty_locked`] — or by keeping the
+/// owning mounted `SuperBlock` / open `BlockDevice` alive for metadata
+/// buffers).
+pub unsafe fn mark_buffer_dirty(bh: &BufferHead) {
     debug_assert!(bh.uptodate(), "mark_buffer_dirty: buffer not uptodate");
     // The already-dirty case, its last check not before the caller's
     // change of the data
@@ -1497,10 +1504,9 @@ pub fn mark_buffer_dirty(bh: &BufferHead) {
         // SAFETY: a page's buffer, its page held by the ring's reference
         // (a map buffer has no page and is never passed here)
         if let Some(m) = unsafe { filemap::folio_mapping(phys, &g) } {
-            // SAFETY: `mark_buffer_dirty` runs either under the page lock
-            // (file pages, which blocks `truncate_final` before `destroy_inode`)
-            // or on an open/mounted block device's live `bd_inode` (metadata
-            // buffers), so `m`'s host inode has not entered `destroy_inode`.
+            // SAFETY: caller contract keeps the host inode live before
+            // `destroy_inode` (page lock blocks `evict`'s `truncate_final`,
+            // or mounted superblock/open bdev pins `bd_inode`).
             let m = unsafe { m.assume_live() };
             filemap::account_dirtied(m, phys);
             if let Some(inode) = filemap::host_inode(m) {
@@ -1508,6 +1514,15 @@ pub fn mark_buffer_dirty(bh: &BufferHead) {
             }
         }
     }
+}
+
+/// Safe wrapper around [`mark_buffer_dirty`] when the caller holds `page`'s
+/// [`FolioLock`], which blocks `evict`'s `truncate_final` before `destroy_inode`.
+fn mark_buffer_dirty_locked(bh: &BufferHead, page: &FolioLock<'_>) {
+    debug_assert_eq!(bh.folio(), page.phys_u64());
+    // SAFETY: holding `FolioLock` on `bh`'s page prevents `truncate_final`
+    // from completing and entering `destroy_inode`.
+    unsafe { mark_buffer_dirty(bh) };
 }
 
 /// Dirty a buffered page: every buffer it has, then the page (Linux
@@ -1931,7 +1946,7 @@ fn folio_zero_new_buffers(page: &FolioLock<'_>, from: usize, to: usize) {
                 bh.set_uptodate();
             }
             bh.clear(BH_NEW);
-            mark_buffer_dirty(bh);
+            mark_buffer_dirty_locked(bh, page);
         }
         block_start = block_end;
     }
@@ -1992,7 +2007,7 @@ pub fn block_write_begin_int(
                 if folio_up {
                     bh.clear(BH_NEW);
                     bh.set_uptodate();
-                    mark_buffer_dirty(bh);
+                    mark_buffer_dirty_locked(bh, page);
                     continue;
                 }
                 if be > to || bs < from {
@@ -2044,7 +2059,7 @@ fn block_commit_write(page: &FolioLock<'_>, from: usize, to: usize) {
             }
         } else {
             bh.set_uptodate();
-            mark_buffer_dirty(bh);
+            mark_buffer_dirty_locked(bh, page);
         }
         bh.clear(BH_NEW);
         block_start = block_end;
@@ -2225,7 +2240,7 @@ pub fn block_truncate_page(
             }
         }
         page.zero_range(offset, blocksize - length);
-        mark_buffer_dirty(bh);
+        mark_buffer_dirty_locked(bh, page.as_lock());
         Ok(())
     })();
     drop(page);
@@ -2505,12 +2520,16 @@ fn mmb_has_buffers(mmb: &MappingMetadataBhs) -> bool {
 /// mmb_mark_buffer_dirty); a buffer on another list stays there
 ///
 /// # Safety
-/// `mmb` stays at its address while buffers are on it, and its memory
-/// is freed only by its drop (which waits a grace period) or a grace
-/// period after an `mmb_invalidate` (Linux frees the inode holding it
-/// by RCU).
+/// - `mmb` stays at its address while buffers are on it, and its memory
+///   is freed only by its drop (which waits a grace period) or a grace
+///   period after an `mmb_invalidate` (Linux frees the inode holding it
+///   by RCU).
+/// - The host inode of `bh`'s page must stay live (e.g. a mounted
+///   superblock's block device) so `mark_buffer_dirty` cannot race
+///   `destroy_inode`.
 pub unsafe fn mmb_mark_buffer_dirty(bh: &BufferHead, mmb: &MappingMetadataBhs) {
-    mark_buffer_dirty(bh);
+    // SAFETY: caller contract keeps `bh`'s host inode live.
+    unsafe { mark_buffer_dirty(bh) };
     if !bh.b_mmb.load(Ordering::Acquire).is_null() {
         return;
     }

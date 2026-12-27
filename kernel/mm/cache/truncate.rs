@@ -121,7 +121,7 @@ fn truncate_pages(m: &AddressSpace, from: u64, last: u64) {
 /// unlocks. A page whose buffers stay busy (a reference held elsewhere)
 /// leaves with them. Nothing adds a page meanwhile (no reference is
 /// left): the tree is empty after, and its nodes go.
-pub(super) fn truncate_final(m: &AddressSpace) {
+pub(crate) fn truncate_final(m: &AddressSpace) {
     truncate_pages(m, 0, u64::MAX);
     debug_assert_eq!(m.nrpages(), 0, "filemap: a page added in teardown");
     debug_assert_eq!(m.swapped(), 0, "filemap: a swap entry left in teardown");

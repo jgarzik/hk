@@ -161,7 +161,7 @@ macro_rules! hk_syms_blk_fs {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/fs.rs` (76 symbols).
+/// Exported kernel symbols from `kernel/module/exports/fs.rs` (75 symbols).
 #[macro_export]
 macro_rules! hk_syms_fs {
     ($($mode:tt)+) => {
@@ -242,7 +242,6 @@ macro_rules! hk_syms_fs {
             unsafe fn hk_rcu_inode_gid(inode: *const $crate::fs::HkRcuInode) -> u32;
             unsafe fn hk_rcu_inode_iversion(inode: *const $crate::fs::HkRcuInode) -> u64;
             unsafe fn hk_rcu_inode_rdev(inode: *const $crate::fs::HkRcuInode) -> u64;
-            unsafe fn hk_rcu_inode_data(inode: *const $crate::fs::HkRcuInode) -> *mut core::ffi::c_void;
         }
     };
 }
@@ -720,7 +719,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 382);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 383);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 381);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 382);
     }
 }

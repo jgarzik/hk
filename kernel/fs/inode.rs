@@ -668,6 +668,13 @@ impl InodeRef {
         this.0.as_ptr()
     }
 
+    /// View this live inode as an [`RcuInode`] (preserving raw allocation
+    /// provenance from `self.0`).
+    #[inline]
+    pub fn as_rcu(&self) -> RcuInode<'_> {
+        RcuInode(self.0, core::marker::PhantomData)
+    }
+
     /// Its references (Linux icount_read): exact only where none can be
     /// taken or put meanwhile
     #[cfg(test)]
@@ -1166,13 +1173,6 @@ pub fn for_each_sb_inode(sb: &SuperBlock, f: &mut dyn FnMut(&InodeRef) -> bool) 
 }
 
 impl Inode {
-    /// View a live `&Inode` as an [`RcuInode`] (restricted to drop-glue-free
-    /// fields, safe for helpers shared with RCU walks).
-    #[inline]
-    pub fn as_rcu(&self) -> RcuInode<'_> {
-        RcuInode(NonNull::from(self), core::marker::PhantomData)
-    }
-
     /// A reference to an inode borrowed with none (under an RCU read
     /// guard: a dentry's `d_inode_rcu`; or under the lock of a list it
     /// is on: `InodeList`), unless its last one went and it is being
@@ -2317,6 +2317,11 @@ unsafe fn evict(p: NonNull<Inode>) {
             i.i_lock.lock(),
         ));
         super::icache::evict(i);
+        // Linux evict: truncate_inode_pages_final runs on shared `&AddressSpace`
+        // while `i` is still live, before `destroy_inode` drops `i_data`'s
+        // fields — so `AddressSpace` needs no `Drop` impl that would fabricate
+        // `&mut AddressSpace` over `host`/`wb_err` concurrently with RCU readers.
+        crate::mm::cache::filemap::truncate_final(i.i_mapping());
         if i.superblock().is_some_and(|sb| sb.shut_down()) {
             overlapped();
         }
@@ -2659,7 +2664,8 @@ fn atime_update_fields(
 }
 
 /// Compile-time check that every non-`i_callback` field projected by
-/// [`RcuInode`] has no drop glue (never touched by `destroy_inode`).
+/// [`RcuInode`] has no implicit drop glue (none of these fields are
+/// `ManuallyDrop` or dropped by `destroy_inode`).
 const _: () = {
     const fn no_drop<T>(_: *const T) -> bool {
         !core::mem::needs_drop::<T>()
@@ -2676,8 +2682,7 @@ const _: () = {
         };
     }
     check_rcu_fields!(
-        i_count, i_state, ino, mode, uid, gid, i_version, i_flags, rdev, atime, mtime, ctime, i_op,
-        i_lock,
+        i_count, i_state, ino, mode, uid, gid, i_version, rdev, atime, mtime, ctime, i_op, i_lock,
     );
 };
 

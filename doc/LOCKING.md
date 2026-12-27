@@ -3236,13 +3236,15 @@ buffer lock.)
   mapping's memory is (an inode's `i_data` drops at its teardown, but
   its memory, and a vfat inode's list with it, goes a grace period
   after the eviction emptied the list).
-- `mark_buffer_dirty` never sleeps: the page's mapping is reached under
-  an RCU read guard (`filemap::folio_mapping` returning an `RcuMapping`
-  view, upgraded via `assume_live` under the page lock or on an open
-  block device's live `bd_inode`) for its count and DIRTY mark
-  (`i_pages`); the inode is marked dirty on `BdiWriteback` without
-  acquiring or dropping an `InodeRef` (avoiding `iput` in atomic/RCU
-  context).
+- `mark_buffer_dirty` (`unsafe fn`: caller proves host inode liveness;
+  file-page callers use safe `mark_buffer_dirty_locked` holding
+  `FolioLock`) never sleeps: the page's mapping is reached under an RCU
+  read guard (`filemap::folio_mapping` returning an `RcuMapping` view,
+  upgraded via `assume_live` because `evict` runs `truncate_final` on
+  `&AddressSpace` before `destroy_inode` drops `i_data`'s fields) for
+  its count and DIRTY mark (`i_pages`); the inode is marked dirty on
+  `BdiWriteback` without acquiring or dropping an `InodeRef` (avoiding
+  `iput` in atomic/RCU context).
 
 ### 3.3 Virtual File System (VFS)
 

@@ -36,8 +36,8 @@ use super::super::fs_abi::{
     HK_ATTR_ATIME, HK_ATTR_ATIME_SET, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
     HK_ATTR_FORCE, HK_ATTR_GID, HK_ATTR_KILL_SGID, HK_ATTR_KILL_SUID, HK_ATTR_MODE, HK_ATTR_MTIME,
     HK_ATTR_MTIME_SET, HK_ATTR_OPEN, HK_ATTR_SIZE, HK_ATTR_TOUCH, HK_ATTR_UID, HK_TIME_ATIME,
-    HK_TIME_MTIME_CTIME, HkDentry, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr, HkInode,
-    HkInodeAttr, HkMapBh, HkRcuInode, HkSb, HkStatFs, HkTimespec,
+    HK_TIME_MTIME_CTIME, HkDentry, HkDentryOps, HkDirCtx, HkFile, HkFound, HkFsOps, HkIattr,
+    HkInode, HkInodeAttr, HkMapBh, HkRcuInode, HkSb, HkStatFs, HkTimespec,
 };
 use super::super::loader::Module;
 use super::super::{errno_to_err, errno_to_result};
@@ -296,6 +296,7 @@ fn fs_of_inode(inode: &Inode) -> Option<&ModuleFs> {
 pub(crate) struct ModuleFs {
     pub(crate) ops: HkFsOps,
     has_d_ops: bool,
+    has_d_revalidate: bool,
     has_d_revalidate_rcu: bool,
 }
 
@@ -310,7 +311,61 @@ unsafe impl Send for ModuleFs {}
 // SAFETY: see above.
 unsafe impl Sync for ModuleFs {}
 
-/// Shared static `DentryOps` dispatching through `dentry.superblock()` -> `ModuleFs`.
+/// Live module superblock `HkDentryOps` table keyed by `SuperBlock` address.
+///
+/// Allows RCU-context dentry ops (`mod_d_hash`, `mod_d_compare`,
+/// `mod_d_revalidate_rcu`) to look up copied function pointers without
+/// upgrading or dropping `Arc<SuperBlock>` inside an RCU read guard (dropping
+/// the last `Arc<SuperBlock>` can sleep via `BlockDevice::drop` -> `iput`).
+///
+/// Entries are removed and `synchronize_rcu()` is waited for in
+/// `mod_kill_block_super` before `SuperBlock` drops its `_owner: ModuleRef`,
+/// guaranteeing module `.text` remains mapped for every RCU reader.
+struct ModSbDopsEntry {
+    sb_addr: usize,
+    ops: HkDentryOps,
+}
+
+// SAFETY: `HkDentryOps` contains immutable static code pointers inside a pinned
+// module whose unload waits on `synchronize_rcu()` in `mod_kill_block_super`.
+unsafe impl Send for ModSbDopsEntry {}
+
+static MOD_SB_DOPS: crate::sync::Spinlock<Vec<ModSbDopsEntry>> =
+    crate::sync::Spinlock::new(Vec::new());
+
+fn register_sb_dops(sb: &SuperBlock, ops: HkDentryOps) -> Result<(), KernelError> {
+    let sb_addr = core::ptr::from_ref(sb).addr();
+    let mut entry = Some(ModSbDopsEntry { sb_addr, ops });
+    crate::util::kmem::grow_locked(
+        || MOD_SB_DOPS.lock(),
+        |g| &mut **g,
+        |mut list| {
+            if let Some(e) = entry.take() {
+                list.push(e);
+            }
+        },
+    )
+}
+
+fn unregister_sb_dops(sb: &SuperBlock) {
+    let sb_addr = core::ptr::from_ref(sb).addr();
+    MOD_SB_DOPS.lock().retain(|e| e.sb_addr != sb_addr);
+}
+
+#[inline]
+fn sb_dops_rcu(dentry: &Dentry) -> Option<HkDentryOps> {
+    let sb_addr = Weak::as_ptr(&dentry.sb).addr();
+    let list = MOD_SB_DOPS.lock();
+    list.iter().find(|e| e.sb_addr == sb_addr).map(|e| e.ops)
+}
+
+/// Shared static `DentryOps` tables for loadable filesystem modules.
+static MOD_DENTRY_OPS_NOREVAL: DentryOps = DentryOps {
+    d_hash: Some(mod_d_hash),
+    d_compare: Some(mod_d_compare),
+    ..DentryOps::NONE
+};
+
 static MOD_DENTRY_OPS: DentryOps = DentryOps {
     d_hash: Some(mod_d_hash),
     d_compare: Some(mod_d_compare),
@@ -327,9 +382,8 @@ static MOD_DENTRY_OPS_RCU: DentryOps = DentryOps {
 };
 
 fn mod_d_hash(parent: &Dentry, name: &[u8]) -> u64 {
-    if let Some(sb) = parent.superblock()
-        && let Some(fs) = fs_of_sb(&sb)
-        && let Some(f) = fs.ops.d_ops.d_hash
+    if let Some(d_ops) = sb_dops_rcu(parent)
+        && let Some(f) = d_ops.d_hash
     {
         return f(
             core::ptr::from_ref(parent).cast::<HkDentry>(),
@@ -341,9 +395,8 @@ fn mod_d_hash(parent: &Dentry, name: &[u8]) -> u64 {
 }
 
 fn mod_d_compare(dentry: &Dentry, stored: &[u8], name: &[u8]) -> bool {
-    if let Some(sb) = dentry.superblock()
-        && let Some(fs) = fs_of_sb(&sb)
-        && let Some(f) = fs.ops.d_ops.d_compare
+    if let Some(d_ops) = sb_dops_rcu(dentry)
+        && let Some(f) = d_ops.d_compare
     {
         return f(
             core::ptr::from_ref(dentry).cast::<HkDentry>(),
@@ -388,12 +441,8 @@ fn mod_d_revalidate_rcu(
     inode: Option<RcuInode<'_>>,
     flags: LookupBits,
 ) -> Result<bool, KernelError> {
-    // Reach the filesystem via `dentry.superblock()` (whose `Weak<SuperBlock>`
-    // outlives RCU readers until `Dentry::drop` after the grace period) rather
-    // than `dir.superblock()`, which `destroy_inode` drops immediately.
-    if let Some(sb) = dentry.superblock()
-        && let Some(fs) = fs_of_sb(&sb)
-        && let Some(f) = fs.ops.d_ops.d_revalidate_rcu
+    if let Some(d_ops) = sb_dops_rcu(dentry)
+        && let Some(f) = d_ops.d_revalidate_rcu
     {
         let i_ptr = inode.map_or(core::ptr::null(), |i| i.as_ptr().cast::<HkRcuInode>());
         let rc = f(
@@ -1382,26 +1431,42 @@ impl FileOps for ModFileOps {
 
 // Registration & mount trampoline
 
+fn mod_kill_block_super(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
+    kill_block_super(sb, g);
+    unregister_sb_dops(sb);
+    // Drain any RCU dentry-op reader that copied a module function pointer
+    // from `MOD_SB_DOPS` before `SuperBlock` releases `_owner: ModuleRef`.
+    crate::sync::rcu::synchronize();
+}
+
 fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     let fs = fc.fs_type.mod_fs.as_deref().ok_or(KernelError::NoDevice)?;
     let s_op = fs.s_ops();
     get_tree_bdev(fc, s_op, |sb| {
         if fs.has_d_revalidate_rcu {
             sb.set_d_op(&MOD_DENTRY_OPS_RCU);
-        } else if fs.has_d_ops {
+        } else if fs.has_d_revalidate {
             sb.set_d_op(&MOD_DENTRY_OPS);
+        } else if fs.has_d_ops {
+            sb.set_d_op(&MOD_DENTRY_OPS_NOREVAL);
         }
         let sb_data = try_arc(ModuleSbData {
             sb: Arc::downgrade(sb),
             data: spin::Once::new(),
         })?;
         sb.set_fs_info(FsInfo::new(sb_data)?);
+        if fs.has_d_ops {
+            register_sb_dops(sb, fs.ops.d_ops)?;
+        }
         let rc = (fs.ops.fill_super)(
             core::ptr::from_ref(&**sb).cast::<HkSb>(),
             fc.data.as_ptr(),
             fc.data.len(),
         );
         if rc != 0 {
+            if fs.has_d_ops {
+                unregister_sb_dops(sb);
+            }
             sb.kill_fs_info_rcu();
             return errno_to_result(rc);
         }
@@ -1427,22 +1492,24 @@ pub(super) fn register_mod_fs(
         .map_err(|_| KernelError::OutOfMemory)?;
     name_buf.push_str(name_str);
 
+    let has_d_revalidate = ops.d_ops.d_revalidate.is_some();
     let has_d_revalidate_rcu = ops.d_ops.d_revalidate_rcu.is_some();
     let has_d_ops = ops.d_ops.d_hash.is_some()
         || ops.d_ops.d_compare.is_some()
-        || ops.d_ops.d_revalidate.is_some()
+        || has_d_revalidate
         || has_d_revalidate_rcu;
 
     let mfs = try_box(ModuleFs {
         ops,
         has_d_ops,
+        has_d_revalidate,
         has_d_revalidate_rcu,
     })?;
     let fs_type = try_arc(FileSystemType {
         name: Cow::Owned(name_buf),
         fs_flags: ops.fs_flags,
         mount: mod_fs_mount,
-        kill_sb: kill_block_super,
+        kill_sb: mod_kill_block_super,
         owner,
         mod_fs: Some(mfs),
         fs_supers: FsSupers::new(ArcList::new()),

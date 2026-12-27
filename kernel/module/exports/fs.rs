@@ -480,20 +480,6 @@ pub unsafe extern "C" fn hk_rcu_inode_rdev(inode: *const HkRcuInode) -> u64 {
 }
 export_symbol!(hk_rcu_inode_rdev);
 
-/// Retrieve module's private data pointer attached to an RCU-borrowed inode.
-///
-/// # Safety
-/// `inode` must be a valid `*const HkRcuInode` borrowed during `d_revalidate_rcu`.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_rcu_inode_data(inode: *const HkRcuInode) -> *mut c_void {
-    // SAFETY: caller contract; `i_private` is dropped only in `i_callback`
-    // after the RCU grace period.
-    unsafe { rcu_inode_view(inode) }
-        .data::<ModuleInodeData>()
-        .map_or(core::ptr::null_mut(), ModuleInodeData::ptr)
-}
-export_symbol!(hk_rcu_inode_data);
-
 /// Return `inode`'s raw mode bits.
 ///
 /// # Safety
