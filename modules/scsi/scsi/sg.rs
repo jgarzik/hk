@@ -90,9 +90,9 @@ pub(crate) mod ko {
     }
 
     impl Sg {
-        pub(crate) fn new() -> ModResult<Self> {
+        pub(crate) fn new(owner: Option<&hk_mod::sync::ModuleOwner>) -> ModResult<Self> {
             Ok(Self {
-                class: Class::register("scsi_generic", SgClassOps)?,
+                class: Class::register("scsi_generic", owner, SgClassOps)?,
                 index: try_arc(Ida::try_new()?)?,
             })
         }

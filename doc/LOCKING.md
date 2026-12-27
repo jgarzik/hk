@@ -776,7 +776,9 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     sleeping `flush` `module_mem:1` across MODULES_VADDR TLB purge →
     spin-leaf `map` `module_mem:0`, bitmap only, no mapping or flush
     under it), KTABLES; LOADING (sleeping mutex, tid
-    to currently-initializing module, taken outside MODULE_MUTEX);
+    to currently-initializing module, taken outside MODULE_MUTEX;
+    consulted only by `hk_this_module_weak()` and `modparam_get()`
+    during `init()`);
     MOD_FS_LIST (spin leaf, registered module filesystems),
     ModuleSbData.data (spin::Once, lock-free after fill_super),
     PostWrite.{job, work} (IrqSpinlock, async O_DIRECT completion in

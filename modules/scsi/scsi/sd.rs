@@ -783,14 +783,17 @@ pub(crate) mod ko {
     const SD_TYPES: [u8; 3] = [device_type::DISK, device_type::MOD, device_type::RBC];
 
     /// Register the driver on `bus`, until the result drops.
-    pub(crate) fn register(bus: &Bus) -> ModResult<Driver> {
+    pub(crate) fn register(
+        bus: &Bus,
+        owner: Option<&hk_mod::sync::ModuleOwner>,
+    ) -> ModResult<Driver> {
         let major = SdMajor::register()?;
         let drv = SdDriver {
-            class: Class::register_simple("scsi_disk")?,
+            class: Class::register_simple("scsi_disk", owner)?,
             index: try_arc(Ida::try_new()?)?,
             _major: major,
         };
-        Driver::register("sd", bus, Some("scsi"), drv)
+        Driver::register("sd", bus, Some("scsi"), owner, drv)
     }
 }
 

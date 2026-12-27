@@ -166,7 +166,7 @@ macro_rules! hk_syms_fs {
     ($($mode:tt)+) => {
         $crate::__hk_syms_expand! {
             $($mode)+;
-            unsafe fn hk_register_fs(ops: *const $crate::fs::HkFsOps) -> *mut $crate::fs::HkFsHandle;
+            unsafe fn hk_register_fs(owner: *const $crate::drv::HkModWeak, ops: *const $crate::fs::HkFsOps) -> *mut $crate::fs::HkFsHandle;
             unsafe fn hk_unregister_fs(handle: *mut $crate::fs::HkFsHandle) -> i32;
             unsafe fn hk_sb_set_fs_info(sb: *const $crate::fs::HkSb, data: *mut core::ffi::c_void, drop_fn: Option<extern "C" fn(*mut core::ffi::c_void)>) -> i32;
             unsafe fn hk_sb_fs_info(sb: *const $crate::fs::HkSb) -> *mut core::ffi::c_void;
@@ -351,12 +351,12 @@ macro_rules! hk_syms_drv_dev {
         $crate::__hk_syms_expand! {
             $($mode)+;
             unsafe fn hk_uevent_add(env: *mut $crate::drv::HkUeventEnv, kv: *const u8, len: usize);
-            unsafe fn hk_bus_register(name: *const u8, name_len: usize, ops: *const $crate::drv::HkBusOps) -> *mut $crate::drv::HkBus;
+            unsafe fn hk_bus_register(name: *const u8, name_len: usize, owner: *const $crate::drv::HkModWeak, ops: *const $crate::drv::HkBusOps) -> *mut $crate::drv::HkBus;
             unsafe fn hk_bus_unregister(bus: *mut $crate::drv::HkBus);
             unsafe fn hk_bus_for_each_dev(bus: *const $crate::drv::HkBus, cb: unsafe extern "C" fn(*const $crate::drv::HkDevice, *mut core::ffi::c_void) -> bool, ctx: *mut core::ffi::c_void, );
-            unsafe fn hk_class_register(name: *const u8, name_len: usize, ops: *const $crate::drv::HkClassOps) -> *mut $crate::drv::HkClass;
+            unsafe fn hk_class_register(name: *const u8, name_len: usize, owner: *const $crate::drv::HkModWeak, ops: *const $crate::drv::HkClassOps) -> *mut $crate::drv::HkClass;
             unsafe fn hk_class_unregister(cls: *mut $crate::drv::HkClass);
-            unsafe fn hk_driver_register(name: *const u8, name_len: usize, bus: *const $crate::drv::HkBus, mod_name: *const u8, mod_name_len: usize, ops: *const $crate::drv::HkDriverOps) -> *mut $crate::drv::HkDriver;
+            unsafe fn hk_driver_register(name: *const u8, name_len: usize, bus: *const $crate::drv::HkBus, mod_name: *const u8, mod_name_len: usize, owner: *const $crate::drv::HkModWeak, ops: *const $crate::drv::HkDriverOps) -> *mut $crate::drv::HkDriver;
             unsafe fn hk_driver_unregister(drv: *mut $crate::drv::HkDriver);
             unsafe fn hk_driver_ctx(drv: *const $crate::drv::HkDriver) -> *mut core::ffi::c_void;
             unsafe fn hk_driver_name(drv: *const $crate::drv::HkDriver, buf: *mut u8, cap: usize) -> usize;
@@ -392,7 +392,7 @@ macro_rules! hk_syms_drv_pci {
     ($($mode:tt)+) => {
         $crate::__hk_syms_expand! {
             $($mode)+;
-            unsafe fn hk_pci_driver_register(name: *const u8, name_len: usize, mod_name: *const u8, mod_name_len: usize, ids: *const $crate::drv::HkPciId, id_count: usize, ops: *const $crate::drv::HkDriverOps) -> *mut $crate::drv::HkDriver;
+            unsafe fn hk_pci_driver_register(name: *const u8, name_len: usize, mod_name: *const u8, mod_name_len: usize, ids: *const $crate::drv::HkPciId, id_count: usize, owner: *const $crate::drv::HkModWeak, ops: *const $crate::drv::HkDriverOps) -> *mut $crate::drv::HkDriver;
             unsafe fn hk_pci_driver_unregister(drv: *mut $crate::drv::HkDriver);
             unsafe fn hk_pci_bar_addr(dev: *const $crate::drv::HkDevice, bar: u32, addr_out: *mut u64) -> bool;
             unsafe fn hk_pci_bar_size(dev: *const $crate::drv::HkDevice, bar: u32) -> u64;

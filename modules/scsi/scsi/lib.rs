@@ -110,13 +110,14 @@ mod runtime {
         /// The midlayer, then its drivers; if one fails, what is up goes
         /// in reverse order
         fn new() -> ModResult<Self> {
-            let bus = Bus::register("scsi", ScsiBus)?;
-            let host_class = Class::register_simple("scsi_host")?;
-            let device_class = Class::register_simple("scsi_device")?;
+            let owner = hk_mod::sync::ModuleOwner::capture();
+            let bus = Bus::register("scsi", Some(&owner), ScsiBus)?;
+            let host_class = Class::register_simple("scsi_host", Some(&owner))?;
+            let device_class = Class::register_simple("scsi_device", Some(&owner))?;
             let host_index = try_arc(Ida::try_new()?)?;
-            let sd = sd::register(&bus)?;
+            let sd = sd::register(&bus, Some(&owner))?;
             Ok(Self {
-                sg: Sg::new()?,
+                sg: Sg::new(Some(&owner))?,
                 _sd: sd,
                 host_index,
                 device_class,

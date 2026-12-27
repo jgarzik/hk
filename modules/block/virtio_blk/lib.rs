@@ -915,10 +915,12 @@ mod driver {
             device: id::BLOCK,
             vendor: VIRTIO_DEV_ANY_ID,
         }];
+        let owner = hk_mod::sync::ModuleOwner::capture();
         VirtioDriverReg::register(
             "virtio_blk",
             "virtio_blk",
             &IDS,
+            Some(&owner),
             VirtioBlkDriver { globals },
         )
     }

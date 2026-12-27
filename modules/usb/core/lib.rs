@@ -939,6 +939,7 @@ pub mod ko {
         name: &str,
         is_device_driver: bool,
         ids: &[UsbDeviceId],
+        owner: Option<&ModuleOwner>,
         kind: UsbDriverKind,
     ) -> ModResult<Driver> {
         let mut id_vec = Vec::new();
@@ -950,7 +951,7 @@ pub mod ko {
             ids: id_vec,
             kind,
         };
-        Driver::register(name, bus, None, bridge)
+        Driver::register(name, bus, None, owner, bridge)
     }
 
     // ========================================================================
@@ -1222,6 +1223,7 @@ pub mod ko {
         mod_name_len: usize,
         ids: *const UsbDeviceId,
         id_count: usize,
+        owner: *const hk_mod::drv_abi::HkModWeak,
         ops: *const HkUsbDriverOps,
     ) -> *mut HkUsbDrv {
         let drop_inner = |o: &HkUsbDriverOps| {
@@ -1277,7 +1279,9 @@ pub mod ko {
             ids: id_vec,
             kind: UsbDriverKind::External(inner),
         };
-        let Ok(drv) = Driver::register(n_str, &g.bus, m_str, bridge) else {
+        // SAFETY: caller passes null or a valid live `HkModWeak` for the driver module.
+        let Ok(drv) = (unsafe { Driver::register_raw_owner(n_str, &g.bus, m_str, owner, bridge) })
+        else {
             return core::ptr::null_mut();
         };
         match try_box(drv) {
@@ -1785,14 +1789,26 @@ pub mod ko {
         let kill_urb_wq = WaitQueue::try_new()?;
         let pending_hub_scans = SleepMutex::try_new(None, 2)?;
 
-        let bus = Bus::register("usb", UsbBus)?;
+        let bus = Bus::register("usb", Some(&owner), UsbBus)?;
 
         let generic_driver =
-            register_internal_driver(&bus, "usb", true, &[], UsbDriverKind::Generic)?;
-        let hub_driver =
-            register_internal_driver(&bus, "hub", false, &HUB_IDS, UsbDriverKind::Hub)?;
-        let usbfs_driver =
-            register_internal_driver(&bus, "usbfs", false, &[], UsbDriverKind::Usbfs)?;
+            register_internal_driver(&bus, "usb", true, &[], Some(&owner), UsbDriverKind::Generic)?;
+        let hub_driver = register_internal_driver(
+            &bus,
+            "hub",
+            false,
+            &HUB_IDS,
+            Some(&owner),
+            UsbDriverKind::Hub,
+        )?;
+        let usbfs_driver = register_internal_driver(
+            &bus,
+            "usbfs",
+            false,
+            &[],
+            Some(&owner),
+            UsbDriverKind::Usbfs,
+        )?;
 
         let g = try_box(UsbCoreGlobals {
             usbfs_driver,

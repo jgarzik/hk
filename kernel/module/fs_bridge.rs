@@ -40,7 +40,7 @@ use super::fs_abi::{
     HkInodeAttr, HkSb, HkStatFs, HkTimespec,
 };
 use super::fs_dio;
-use super::loader::{Module, ModuleRef, current_loading_module, try_module_get};
+use super::loader::{Module, ModuleRef, try_module_get};
 use super::{errno_to_err, errno_to_result};
 
 fn ts_to_hk(ts: Timespec) -> HkTimespec {
@@ -1354,7 +1354,10 @@ fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
 }
 
 /// Register a module filesystem and return an opaque handle for `unregister`.
-pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModFsReg, KernelError> {
+pub(crate) fn register_mod_fs(
+    ops: HkFsOps,
+    owner: Option<Arc<Module>>,
+) -> Result<*mut ModFsReg, KernelError> {
     if ops.name.is_null() {
         return Err(KernelError::InvalidArgument);
     }
@@ -1372,7 +1375,6 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModFsReg, KernelError
         || ops.d_ops.d_compare.is_some()
         || ops.d_ops.d_revalidate.is_some();
 
-    let owner = current_loading_module();
     let fs_type = try_arc(FileSystemType {
         name: Cow::Owned(name_buf),
         fs_flags: ops.fs_flags,

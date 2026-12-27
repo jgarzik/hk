@@ -819,7 +819,14 @@ mod driver {
     }];
 
     fn virtio_gpu_init() -> ModResult<VirtioDriverReg> {
-        VirtioDriverReg::register("virtio_gpu", "virtio_gpu", &IDS, VirtioGpuDriver)
+        let owner = hk_mod::sync::ModuleOwner::capture();
+        VirtioDriverReg::register(
+            "virtio_gpu",
+            "virtio_gpu",
+            &IDS,
+            Some(&owner),
+            VirtioGpuDriver,
+        )
     }
 
     hk_mod::define_module! {

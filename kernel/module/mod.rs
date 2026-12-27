@@ -36,8 +36,8 @@ pub use hk_abi::module::{KernelSymbol, MODULE_NAME_LEN, ModVersionInfo, ThisModu
 
 pub use kmod::request_module;
 pub use loader::{
-    Module, ModuleRef, current_loading_module, delete_module, init, load_module, modparam_get,
-    modules_disabled, set_modules_disabled, try_module_get,
+    Module, ModuleRef, delete_module, init, load_module, modparam_get, modules_disabled,
+    set_modules_disabled, try_module_get,
 };
 
 /// `finit_module(2)` flags (Linux `include/uapi/linux/module.h`).

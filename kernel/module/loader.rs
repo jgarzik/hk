@@ -9,8 +9,8 @@
 //! - `MODULES`: `sync::SpinRwLock<Vec<Arc<Module>>>`, leaf lock protecting
 //!   the live module list (no heap allocation while held).
 //! - `LOADING`: sleeping `sync::Mutex<Vec<(u64, Arc<Module>)>>`, maps currently
-//!   executing `init()` task tid -> `Arc<Module>` so subsystem registration
-//!   (`register_filesystem`) attaches the owning module.
+//!   executing `init()` task tid -> `Arc<Module>` for `hk_this_module_weak()`
+//!   and `modparam_get()`.
 
 use crate::fs::seq_file::SeqBuf;
 use alloc::string::String;
@@ -190,7 +190,7 @@ fn strong_try_module_get(m: &Arc<Module>) -> Option<ModuleRef> {
 }
 
 /// Return the module currently executing `init()` on the current task, if any.
-pub fn current_loading_module() -> Option<Arc<Module>> {
+pub(in crate::module) fn current_loading_module() -> Option<Arc<Module>> {
     let tid = crate::task::current::current_tid();
     LOADING
         .lock()

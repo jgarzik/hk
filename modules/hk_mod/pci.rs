@@ -20,6 +20,7 @@ use crate::drv_abi::{
 };
 use crate::err::{EINVAL, ENODEV, ENOMEM, ModResult};
 use crate::irq::{IrqRegistration, IrqReturn};
+use crate::sync::ModuleOwner;
 use crate::{try_arc, try_box};
 
 /// Flags for [`PciDev::alloc_irq_vectors`] (matching Linux `PCI_IRQ_*`).
@@ -72,6 +73,7 @@ impl PciDriver {
         name: &str,
         mod_name: Option<&str>,
         ids: &[PciId],
+        owner: Option<&ModuleOwner>,
         driver: D,
     ) -> ModResult<Self> {
         struct BoundWrap<D: PciDriverOps> {
@@ -171,8 +173,9 @@ impl PciDriver {
             Some(m) => (m.as_ptr(), m.len()),
             None => (core::ptr::null(), 0),
         };
-        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; kernel invokes
-        // `drop_ctx` unconditionally on error.
+        let owner_ptr = owner.map_or(core::ptr::null(), ModuleOwner::as_ptr);
+        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `owner_ptr` is
+        // null or live; kernel invokes `drop_ctx` unconditionally on error.
         let raw = unsafe {
             hk_pci_driver_register(
                 name.as_ptr(),
@@ -181,6 +184,7 @@ impl PciDriver {
                 mlen,
                 ids.as_ptr(),
                 ids.len(),
+                owner_ptr,
                 &raw const ops,
             )
         };

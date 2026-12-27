@@ -270,8 +270,18 @@ unsafe impl Send for FsHandle {}
 unsafe impl Sync for FsHandle {}
 
 impl FsHandle {
-    /// Register a filesystem implementing [`FileSystem`].
+    /// Register a filesystem implementing [`FileSystem`], capturing the
+    /// currently initializing module as owner.
     pub fn register<F: FileSystem>() -> ModResult<Self> {
+        let owner = crate::sync::ModuleOwner::capture();
+        Self::register_with_owner::<F>(Some(&owner))
+    }
+
+    /// Register a filesystem implementing [`FileSystem`] with an explicit
+    /// module `owner` handle.
+    pub fn register_with_owner<F: FileSystem>(
+        owner: Option<&crate::sync::ModuleOwner>,
+    ) -> ModResult<Self> {
         #[inline]
         fn slice_ro<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
             if len == 0 || ptr.is_null() {
@@ -993,9 +1003,11 @@ impl FsHandle {
             };
         }
 
+        let owner_ptr = owner.map_or(core::ptr::null(), crate::sync::ModuleOwner::as_ptr);
         // SAFETY: `ops.name` is `'static` CStr and all function pointers are static
-        // monomorphizations for `F`; `hk_register_fs` copies `ops` by value.
-        let h = unsafe { hk_register_fs(&raw const ops) };
+        // monomorphizations for `F`; `owner_ptr` is null or live; `hk_register_fs`
+        // copies `ops` by value.
+        let h = unsafe { hk_register_fs(owner_ptr, &raw const ops) };
         if h.is_null() {
             Err(ENOMEM)
         } else {

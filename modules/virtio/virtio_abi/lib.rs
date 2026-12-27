@@ -216,6 +216,7 @@ unsafe extern "C" {
         mod_name_len: usize,
         ids: *const HkVirtioId,
         id_count: usize,
+        owner: *const hk_mod::drv_abi::HkModWeak,
         ops: *const HkVirtioDriverOps,
         err_out: *mut i32,
     ) -> *mut HkVirtioDrv;
@@ -661,6 +662,7 @@ impl VirtioDriverReg {
         name: &str,
         mod_name: &str,
         ids: &[HkVirtioId],
+        owner: Option<&hk_mod::sync::ModuleOwner>,
         driver: D,
     ) -> ModResult<Self> {
         struct BoundWrap<D: VirtioDriverOps> {
@@ -762,9 +764,10 @@ impl VirtioDriverReg {
             drop_bound: Some(tramp_drop_bound::<D>),
             drop_ctx: Some(tramp_drop_ctx::<D>),
         };
+        let owner_ptr = owner.map_or(core::ptr::null(), hk_mod::sync::ModuleOwner::as_ptr);
         let mut err = ENOMEM;
-        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `virtio.ko`
-        // invokes `drop_ctx` unconditionally on error.
+        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `owner_ptr` is
+        // null or live; `virtio.ko` invokes `drop_ctx` unconditionally on error.
         let raw = unsafe {
             hk_virtio_register_driver(
                 name.as_ptr(),
@@ -773,6 +776,7 @@ impl VirtioDriverReg {
                 mod_name.len(),
                 ids.as_ptr(),
                 ids.len(),
+                owner_ptr,
                 &raw const ops,
                 &raw mut err,
             )

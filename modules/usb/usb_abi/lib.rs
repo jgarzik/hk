@@ -825,6 +825,7 @@ unsafe extern "C" {
         mod_name_len: usize,
         ids: *const UsbDeviceId,
         id_count: usize,
+        owner: *const hk_mod::drv_abi::HkModWeak,
         ops: *const HkUsbDriverOps,
     ) -> *mut HkUsbDrv;
     pub fn hk_usb_driver_unregister(drv: *mut HkUsbDrv);
@@ -924,6 +925,7 @@ impl UsbDriverReg {
         name: &str,
         mod_name: Option<&str>,
         ids: &[UsbDeviceId],
+        owner: Option<&hk_mod::sync::ModuleOwner>,
         driver: D,
     ) -> ModResult<Self> {
         struct BoundWrap<D: UsbDriverOps> {
@@ -1020,8 +1022,9 @@ impl UsbDriverReg {
             Some(m) => (m.as_ptr(), m.len()),
             None => (core::ptr::null(), 0),
         };
-        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `usbcore.ko`
-        // invokes `drop_ctx` unconditionally on error.
+        let owner_ptr = owner.map_or(core::ptr::null(), hk_mod::sync::ModuleOwner::as_ptr);
+        // SAFETY: `ops` callbacks match `D` and `BoundWrap<D>`; `owner_ptr` is
+        // null or live; `usbcore.ko` invokes `drop_ctx` unconditionally on error.
         let raw = unsafe {
             hk_usb_driver_register(
                 name.as_ptr(),
@@ -1030,6 +1033,7 @@ impl UsbDriverReg {
                 mlen,
                 ids.as_ptr(),
                 ids.len(),
+                owner_ptr,
                 &raw const ops,
             )
         };

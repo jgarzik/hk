@@ -241,10 +241,12 @@ impl Drop for AhciMod {
 static AHCI_IDS: [PciId; 1] = [PciId::class(PCI_CLASS_STORAGE_SATA_AHCI, 0xFF_FFFF)];
 
 fn ahci_init() -> ModResult<AhciMod> {
+    let owner = ModuleOwner::capture();
     let drv = PciDriver::register(
         "ahci",
         Some("ahci"),
         &AHCI_IDS,
+        Some(&owner),
         AhciDriver {
             owner: ModuleOwner::capture(),
         },

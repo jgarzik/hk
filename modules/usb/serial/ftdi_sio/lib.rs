@@ -760,6 +760,7 @@ mod ko {
             "ftdi_sio",
             Some("ftdi_sio"),
             &FTDI_IDS,
+            Some(&shared.core.owner),
             FtdiDriver {
                 shared: Arc::clone(&shared),
             },

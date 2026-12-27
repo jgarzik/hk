@@ -799,10 +799,12 @@ mod ko {
     }
 
     fn usb_storage_init() -> ModResult<UsbStorageMod> {
+        let owner = ModuleOwner::capture();
         let drv = UsbDriverReg::register(
             "usb-storage",
             Some("usb_storage"),
             &STORAGE_IDS,
+            Some(&owner),
             UsbStorageDriver {
                 owner: ModuleOwner::capture(),
             },

@@ -84,7 +84,14 @@ pub mod ko {
         TRACE_SYS.store(Box::into_raw(trace), Ordering::Release);
         let trace_guard = TraceGuard;
 
-        let drv = PciDriver::register("xhci_hcd", Some("xhci_hcd"), &XHCI_IDS, XhciDriver)?;
+        let owner = hk_mod::sync::ModuleOwner::capture();
+        let drv = PciDriver::register(
+            "xhci_hcd",
+            Some("xhci_hcd"),
+            &XHCI_IDS,
+            Some(&owner),
+            XhciDriver,
+        )?;
         Ok(XhciMod {
             drv: Some(drv),
             trace: Some(trace_guard),

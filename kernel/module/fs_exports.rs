@@ -31,16 +31,22 @@ use super::fs_bridge::{
 /// Register a loadable filesystem module (Linux `register_filesystem`).
 ///
 /// # Safety
-/// `ops` must point to a valid `HkFsOps` whose function pointers live in the
-/// calling module's static code/rodata sections.
+/// `owner` must be null or a valid `*const HkModWeak`; `ops` must point to a
+/// valid `HkFsOps` whose function pointers live in the calling module's static
+/// code/rodata sections.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn hk_register_fs(ops: *const HkFsOps) -> *mut HkFsHandle {
+pub unsafe extern "C" fn hk_register_fs(
+    owner: *const super::drv_abi::HkModWeak,
+    ops: *const HkFsOps,
+) -> *mut HkFsHandle {
     if ops.is_null() {
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
     let ops_val = unsafe { *ops };
-    match register_mod_fs(ops_val) {
+    // SAFETY: caller contract (`owner` is null or a live `HkModWeak`).
+    let owner = unsafe { super::drv_exports::owner_upgrade(owner) };
+    match register_mod_fs(ops_val, owner) {
         Ok(h) => h.cast::<HkFsHandle>(),
         Err(_) => core::ptr::null_mut(),
     }

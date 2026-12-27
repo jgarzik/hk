@@ -222,8 +222,9 @@ use crate::drv_abi::{
 };
 
 /// Weak handle to the owning `.ko` module, captured during `mod_init()` and
-/// passed to `chardev` / `gendisk` / `tty` registrations so `open()` pins the
-/// module without keeping `refcnt > 0` while idle.
+/// passed to bus / class / driver / PCI / filesystem / `chardev` / `gendisk` /
+/// `tty` registrations so subsystem references pin the module without keeping
+/// `refcnt > 0` while idle.
 pub struct ModuleOwner {
     raw: *mut HkModWeak,
 }

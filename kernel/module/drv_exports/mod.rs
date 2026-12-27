@@ -80,7 +80,7 @@ pub(super) unsafe fn device_arc_borrow(
 ///
 /// # Safety
 /// `owner` must be null or a valid pointer returned by `hk_this_module_weak`.
-pub(super) unsafe fn owner_upgrade(owner: *const HkModWeak) -> Option<Arc<Module>> {
+pub(in crate::module) unsafe fn owner_upgrade(owner: *const HkModWeak) -> Option<Arc<Module>> {
     if owner.is_null() {
         return None;
     }
@@ -122,11 +122,11 @@ impl Drop for DropCtx {
 // Module self-reference
 
 /// Capture a weak reference to the currently initializing module (call inside
-/// `mod_init()`, pass to `hk_register_chardev`/`hk_disk_add`/`hk_tty_create`,
-/// and free in `mod_exit()` via `hk_module_weak_free`).
+/// `mod_init()`, pass to registration calls, and free in `mod_exit()` via
+/// `hk_module_weak_free`).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_this_module_weak() -> *mut HkModWeak {
-    let Some(m) = module::current_loading_module() else {
+    let Some(m) = module::loader::current_loading_module() else {
         return core::ptr::null_mut();
     };
     match try_box(Arc::downgrade(&m)) {

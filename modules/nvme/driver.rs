@@ -1601,7 +1601,15 @@ fn nvme_init() -> ModResult<NvmeMod> {
         minor_ida,
         owner: ModuleOwner::capture(),
     })?;
-    let drv = PciDriver::register("nvme", Some("nvme"), &NVME_IDS, NvmeDriver { globals })?;
+    let drv = PciDriver::register(
+        "nvme",
+        Some("nvme"),
+        &NVME_IDS,
+        Some(&globals.owner),
+        NvmeDriver {
+            globals: Arc::clone(&globals),
+        },
+    )?;
     Ok(NvmeMod { drv: Some(drv) })
 }
 

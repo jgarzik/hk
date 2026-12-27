@@ -17,12 +17,14 @@ use crate::export_symbol;
 use crate::fs::chardev::DevId;
 use crate::fs::filesystems::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak};
 use crate::fs::seq_file::SeqBuf;
-use crate::module::{Module, current_loading_module};
+use crate::module::Module;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;
-use super::{DropCtx, copy_str_out, device_arc_borrow, errno_to_err, set_err, str_from_raw};
+use super::{
+    DropCtx, copy_str_out, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw,
+};
 
 // Device model & sysfs (`base/`, `fs/kernfs`)
 
@@ -141,11 +143,13 @@ export_symbol!(hk_uevent_add);
 /// Register a dynamic `BusType` under `/sys/bus/<name>`.
 ///
 /// # Safety
-/// `name` must be valid UTF-8 for `name_len` bytes; `ops` must be a valid `*const HkBusOps`.
+/// `name` must be valid UTF-8 for `name_len` bytes; `owner` must be null or a
+/// valid `*const HkModWeak`; `ops` must be a valid `*const HkBusOps`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bus_register(
     name: *const u8,
     name_len: usize,
+    owner: *const HkModWeak,
     ops: *const HkBusOps,
 ) -> *mut HkBus {
     if ops.is_null() {
@@ -165,7 +169,8 @@ pub unsafe extern "C" fn hk_bus_register(
     let Ok(bus_ops) = try_box(ModBusOps { ops: ops_val }) else {
         return core::ptr::null_mut();
     };
-    let owner = current_loading_module();
+    // SAFETY: caller contract (`owner` is null or a live `HkModWeak`).
+    let owner = unsafe { owner_upgrade(owner) };
     match BusType::register(n, bus_ops, owner) {
         Ok(reg) => reg.into_raw().cast::<HkBus>(),
         Err(_) => core::ptr::null_mut(),
@@ -280,11 +285,13 @@ impl ClassOps for ModClassOps {
 /// Register a dynamic `Class` under `/sys/class/<name>`.
 ///
 /// # Safety
-/// `name` must be valid UTF-8 for `name_len` bytes; `ops` may be null for defaults.
+/// `name` must be valid UTF-8 for `name_len` bytes; `owner` must be null or a
+/// valid `*const HkModWeak`; `ops` may be null for defaults.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_class_register(
     name: *const u8,
     name_len: usize,
+    owner: *const HkModWeak,
     ops: *const HkClassOps,
 ) -> *mut HkClass {
     let ops_val = if ops.is_null() {
@@ -313,7 +320,8 @@ pub unsafe extern "C" fn hk_class_register(
     let Ok(cls_ops) = try_box(ModClassOps { ops: ops_val }) else {
         return core::ptr::null_mut();
     };
-    let owner = current_loading_module();
+    // SAFETY: caller contract (`owner` is null or a live `HkModWeak`).
+    let owner = unsafe { owner_upgrade(owner) };
     match Class::register(n, cls_ops, is_block, owner) {
         Ok(reg) => reg.into_raw().cast::<HkClass>(),
         Err(_) => core::ptr::null_mut(),
@@ -436,7 +444,8 @@ impl DriverOps for ModDriverOps {
 /// Register a dynamic `Driver` on `bus`.
 ///
 /// # Safety
-/// `name` (and optional `mod_name`) must be valid UTF-8; `bus` and `ops` must be valid.
+/// `name` (and optional `mod_name`) must be valid UTF-8; `owner` must be null
+/// or a valid `*const HkModWeak`; `bus` and `ops` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_driver_register(
     name: *const u8,
@@ -444,6 +453,7 @@ pub unsafe extern "C" fn hk_driver_register(
     bus: *const HkBus,
     mod_name: *const u8,
     mod_name_len: usize,
+    owner: *const HkModWeak,
     ops: *const HkDriverOps,
 ) -> *mut HkDriver {
     if ops.is_null() {
@@ -471,7 +481,8 @@ pub unsafe extern "C" fn hk_driver_register(
             Err(_) => return core::ptr::null_mut(),
         }
     };
-    let owner = current_loading_module();
+    // SAFETY: caller contract (`owner` is null or a live `HkModWeak`).
+    let owner = unsafe { owner_upgrade(owner) };
     let Ok(ids) = try_arc(()) else {
         return core::ptr::null_mut();
     };

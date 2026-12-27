@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **module: owner capture differs per registration call** (C4). Bus,
-  class, driver, PCI-driver and filesystem registration find the owner
-  through `current_loading_module` and the `LOADING` tid map, which
-  answers only during module init; disk, chardev and tty registration
-  take an explicit `HkModWeak`. Linux passes THIS_MODULE: pass the
-  handle in every registration ABI call (update `doc/LOCKING.md`).
 - **module: module filesystems have a registry beside the VFS one**
   (C4). `MOD_FS_LIST` (`module/fs_bridge.rs`) is scanned at mount and
   `ModuleSbData` pins the module again, though `find_filesystem`

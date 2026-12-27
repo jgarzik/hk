@@ -13,20 +13,20 @@ use crate::export_symbol;
 use crate::hw::pci::driver::{PciDeviceId, PciIds, pci_dev, purge_dynids, try_pci_bus};
 use crate::hw::pci::msi::{PciIrqHandler, PciIrqMode, PciIrqVectors};
 use crate::irq::{IrqHandler, IrqRegistration, IrqReturn};
-use crate::module::current_loading_module;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;
 use super::dev::ModDriverOps;
-use super::{DropCtx, copy_str_out, set_err, str_from_raw};
+use super::{DropCtx, copy_str_out, owner_upgrade, set_err, str_from_raw};
 
 // PCI driver registration and device accessors
 
 /// Register a dynamic PCI driver on `PCI_BUS` with `ids[..id_count]`.
 ///
 /// # Safety
-/// `name`, optional `mod_name`, `ids[..id_count]`, and `ops` must be valid.
+/// `name`, optional `mod_name`, `ids[..id_count]`, optional `owner`, and `ops`
+/// must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_pci_driver_register(
     name: *const u8,
@@ -35,6 +35,7 @@ pub unsafe extern "C" fn hk_pci_driver_register(
     mod_name_len: usize,
     ids: *const HkPciId,
     id_count: usize,
+    owner: *const HkModWeak,
     ops: *const HkDriverOps,
 ) -> *mut HkDriver {
     if ops.is_null() {
@@ -86,7 +87,8 @@ pub unsafe extern "C" fn hk_pci_driver_register(
     let Ok(pci_ids) = try_arc(PciIds(Cow::Owned(id_vec))) else {
         return core::ptr::null_mut();
     };
-    let owner = current_loading_module();
+    // SAFETY: caller contract (`owner` is null or a live `HkModWeak`).
+    let owner = unsafe { owner_upgrade(owner) };
     ctx_guard.disarm();
     let Ok(drv_ops) = try_box(ModDriverOps {
         ops: ops_val,
