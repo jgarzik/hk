@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **module: loader duplicates privilege checks and busy-waits** (C4).
-  CAP_SYS_MODULE and modules_disabled are checked in `module/syscall.rs`
-  and again in `module/loader.rs`; module state is `u8` constants; a
-  failed init spins on `yield_now` until the refcount drops;
-  `proc_modules` returns empty on ENOMEM. Check once (Linux
-  may_init_module), use an enum, wait on a waitqueue, propagate ENOMEM.
 - **sysctl: an entry is a product type with dummy handlers** (C4). `Ctl`
   (`sysctl.rs`) and `NetCtl` (`net/sysctl.rs`) carry numeric show/store
   plus `text: Option<Text>`: numeric entries write `text: None`, string

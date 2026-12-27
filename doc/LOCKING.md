@@ -775,7 +775,9 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     Module.sysfs_dir (spin leaf), `module::mem::VMAP` (`LazyVmap`,
     sleeping `flush` `module_mem:1` across MODULES_VADDR TLB purge →
     spin-leaf `map` `module_mem:0`, bitmap only, no mapping or flush
-    under it), KTABLES; LOADING (sleeping mutex, tid
+    under it), KTABLES; Module.refcnt_wq (waitqueue leaf woken on
+    `refcnt` 1→0; waited on without MODULE_MUTEX during failed-init
+    rollback); LOADING (sleeping mutex, tid
     to currently-initializing module, taken outside MODULE_MUTEX;
     consulted only by `hk_this_module_weak()` and `modparam_get()`
     during `init()`);
