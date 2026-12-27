@@ -176,24 +176,6 @@ pub fn clear(map: &mut [u64], start: usize, len: usize) {
     fill(map, start, len, false);
 }
 
-/// The start of the first run of `nr` clear bits at or above `start`
-/// that ends at or below `size`; a value above `size - nr` when there
-/// is none (Linux bitmap_find_next_zero_area, no alignment)
-pub fn find_next_zero_area(map: &[u64], size: usize, mut start: usize, nr: usize) -> usize {
-    loop {
-        let index = find_next_zero_bit(map, size, start);
-        let end = index + nr;
-        if end > size {
-            return end;
-        }
-        let i = find_next_bit(map, end, index);
-        if i >= end {
-            return index;
-        }
-        start = i + 1;
-    }
-}
-
 /// Copy the first `count` bits of `src` into `dst` and clear the rest
 /// of `dst`'s `size` bits, to a whole word (Linux
 /// bitmap_copy_and_extend)
@@ -382,25 +364,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn zero_area() {
-        let mut m = [0u64; 2];
-        set(&mut m, 0, 3);
-        set(&mut m, 5, 1);
-        set(&mut m, 70, 1);
-        // 3..5 is too short for three; the next run starts at 6
-        assert_eq!(find_next_zero_area(&m, 128, 0, 2), 3);
-        assert_eq!(find_next_zero_area(&m, 128, 0, 3), 6);
-        assert_eq!(find_next_zero_area(&m, 128, 0, 64), 6);
-        assert_eq!(find_next_zero_area(&m, 128, 0, 65), 71 + 65);
-        assert_eq!(find_next_zero_area(&m, 128, 7, 57), 7);
-        assert_eq!(find_next_zero_area(&m, 128, 71, 57), 71);
-        // No run: past `size - nr`
-        assert!(find_next_zero_area(&m, 128, 72, 57) > 128 - 57);
-        assert!(find_next_zero_area(&m, 70, 6, 65) > 5);
-        assert_eq!(find_next_zero_area(&m, 128, 0, 0), 3);
     }
 
     #[test]

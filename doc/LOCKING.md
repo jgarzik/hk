@@ -732,11 +732,11 @@ Memory allocator locks (Linux: ... → slab → pcp → zone->lock):
     → Zone.lock; a type-stable cache's call_rcu after
     list_lock is dropped; 3.2 Heap Allocator, Frame Allocator
 
-Kernel mappings (3.2 Kernel Page Tables): vmalloc FLUSH (sleeping;
-    held across the allocation area's TLB flush) → vmalloc AREA (spin
-    leaf; no mapping or flush under it); vmstack FLUSH (sleeping,
-    thread context; held across the stack area's TLB flush) →
-    vmstack SLOTS (spin leaf); IOREMAP (spin leaf, separate); KTABLES
+Kernel mappings (3.2 Kernel Page Tables): `vmalloc::LazyVmap` instances
+    (`vmalloc`, `vmstack`, `module::mem`, each with distinct named lockdep
+    classes): sleeping `flush` mutex (held across the area's TLB flush)
+    → spin-leaf `map` bitmap lock (no mapping or flush under it);
+    `IOREMAP` (spin leaf over `vmalloc::Map`, separate); `KTABLES`
     (spin leaf, thread context; table frames allocated before it)
 
 AIO (3.11, io/aio/): Kioctx.ring_lock (sleeping) → mmap_lock (the
@@ -2887,10 +2887,11 @@ layout in `doc/MEMORY.md`
   table). Linux: `preallocate_vmalloc_pages`, swapper_pg_dir.
 - Direct-map and image entries are immutable after boot: read without a
   lock (page walks, `phys_to_virt`/`virt_to_phys` are pure arithmetic).
-- The vmalloc area (ioremap window, kernel stack area) has lower tables
-  shared by every address space. Its virtual ranges are handed out
-  under `IOREMAP` (ioremap) and `vmstack::SLOTS` (stacks), both
-  `Spinlock` leaves, thread context only; a mapping adds missing
+- The vmalloc area (ioremap window, kernel stack area, module window)
+  has lower tables shared by every address space. Its virtual ranges
+  are backed by `vmalloc::Map` under `IOREMAP` (ioremap) and
+  `vmalloc::LazyVmap` (`vmalloc`, `vmstack`, `module::mem`), each
+  using a `Spinlock` leaf, thread context only; a mapping adds missing
   tables under `KTABLES` (`Spinlock` leaf, thread context, in
   `mm/pgtable/ioremap.rs`; a table's frame is allocated before it and freed
   after it when another mapping added the table first, as Linux
@@ -2909,31 +2910,32 @@ layout in `doc/MEMORY.md`
   is freed; arm64 broadcasts, x86 sends IPIs.
 - Kernel stacks (`mm::vmstack`, Linux VMAP_STACK): 16KB of single
   pages at the start of a 64KB slot, the rest unmapped (the guard gap
-  the next stack's overflow faults in). Freeing (a `VmStack` dropped, from `DeadTask::drop`,
-  possibly with interrupts off) unmaps and frees the pages with a
-  local flush and marks the slot dirty under `SLOTS`; `alloc` (thread
-  context) flushes the whole area on every CPU once 64 slots are dirty,
-  with `SLOTS` not held, before any of them is reused (Linux lazy
-  vmap purge). Flushers are serialized by `FLUSH` (sleeping
-  `sync::Mutex`), so one cleaning a slot set from its snapshot (the
-  dirty set taken under `SLOTS` into `Slots.flushing`, which only
-  `FLUSH`'s holder writes) cannot clean a slot freed again after
-  another's flush. `SLOTS` is never
-  taken in an interrupt handler.
+  the next stack's overflow faults in). Freeing (a `VmStack` dropped,
+  from `DeadTask::drop`, possibly with interrupts off) unmaps and frees
+  the pages with a local flush and marks the slot dirty in
+  `vmstack::VMAP` (`LazyVmap`); `alloc` (thread context) flushes the
+  whole area on every CPU once 64 slots are dirty, with `VMAP.map` not
+  held, before any of them is reused (Linux lazy vmap purge). Flushers
+  are serialized by `VMAP.flush` (sleeping `sync::Mutex`, named class
+  `vmstack:1`), while frees during a flush go to the alternate dirty
+  bitmap half and wait for the next purge. `VMAP.map` (named class
+  `vmstack:0`) is never taken in an interrupt handler.
 - Large heap blocks (`mm::vmalloc`, Linux vmalloc/kvmalloc): page
   ranges of the 16 GiB vmalloc allocation area, each followed by an
-  unmapped guard page, handed out under `vmalloc::AREA` (`Spinlock`
-  leaf, thread context; bitmap updates only, no mapping, flush or
-  allocation under it). `alloc` needs a context that may sleep
-  (`in_atomic` false, else it fails); it maps single frames outside
-  `AREA`. `free` unmaps and frees the pages with a local flush and marks
-  them dirty under `AREA` (interrupts may be off); from an interrupt
-  handler it instead pushes the block on a lock-free list in its own
-  first bytes, freed by the next `alloc`. Dirty ranges are reused only
-  after a flush of the whole area on every CPU, done by `alloc` once
-  32 MiB wait or nothing clean fits, with `AREA` not held and purges
-  serialized by `vmalloc::FLUSH` (sleeping): frees during a flush go to
-  the second dirty bitmap and wait for the next purge.
+  unmapped guard page, handed out by `vmalloc::VMAP` (`LazyVmap`,
+  spin-leaf `map` named `vmalloc:0`, thread context; bitmap updates
+  only, no mapping, flush or allocation under it). `alloc` needs a
+  context that may sleep (`in_atomic` false, else it fails); it maps
+  single frames outside `VMAP.map`. `free` unmaps and frees the pages
+  with a local flush and marks them dirty in `VMAP` (interrupts may be
+  off); from an interrupt handler it instead pushes the block on a
+  lock-free list in its own first bytes, freed by the next `alloc`.
+  Dirty ranges are reused only after a flush of the whole area on every
+  CPU, done by `alloc` once 32 MiB wait or nothing clean fits, with
+  `VMAP.map` not held and purges serialized by `VMAP.flush` (sleeping,
+  named `vmalloc:1`): frees during a flush go to the second dirty
+  bitmap and wait for the next purge. Loadable module regions
+  (`module::mem::VMAP`) share the same `LazyVmap` (`module_mem:0`/`1`).
 - User half: per address space, changed by its tasks under the mm lock
   (the fault path, see Address Spaces);
   never contains a kernel mapping.

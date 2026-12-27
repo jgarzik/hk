@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **mm: several bitmap VA allocators, lazy purge duplicated** (C4).
-  `ioremap::Alloc`, `vmalloc::Map` and `vmstack::Slots` are separate
-  range allocators over kernel VA; vmalloc and vmstack each implement
-  the lazy purge with their own `FLUSH` mutex and an identical `unmap`.
-  Linux has one vmap-area allocator (alloc_vmap_area). Reuse
-  `vmalloc::Map` with a granularity parameter and one purge helper.
 - **mm: kernel stacks have no per-CPU cache** (C4). Every
   `vmstack::alloc` and free takes the global `SLOTS` spinlock and maps
   or unmaps the stack; the module doc does not justify the global. Linux

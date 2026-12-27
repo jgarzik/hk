@@ -18,11 +18,11 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::paging::{VMALLOC_START, phys_to_virt_table};
 use crate::arch::{CurrentArch, IoremapOps};
+use crate::mm::alloc::vmalloc::Map;
 use crate::mm::pgtable::swapper::{self, idx, swapper_phys};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
 use crate::mm::{PAGE_MASK, PAGE_SIZE, page_align_down};
 use crate::sync::Spinlock;
-use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::scope::ScopeGuard;
 
@@ -44,7 +44,7 @@ const IOREMAP_PAGES: usize = (IOREMAP_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = IOREMAP_PAGES.div_ceil(64);
 
 /// The window's pages
-static IOREMAP: Spinlock<Alloc<WORDS>> = Spinlock::new(Alloc::new());
+static IOREMAP: Spinlock<IoMap<WORDS>> = Spinlock::new(IoMap::new());
 
 /// Serializes adding lower tables to the vmalloc area (ioremap window
 /// and kernel stacks), shared by every address space (Linux
@@ -53,61 +53,35 @@ static IOREMAP: Spinlock<Alloc<WORDS>> = Spinlock::new(Alloc::new());
 /// allocated before it and freed after it if another mapping won.
 static KTABLES: Spinlock<()> = Spinlock::new(());
 
-/// First-fit page allocator over a `W`-word bitmap (1 = used),
-/// searching from a hint and wrapping once
-struct Alloc<const W: usize> {
-    bitmap: [u64; W],
-    /// Allocations fail until `init`
-    initialized: bool,
-    /// Where the next search starts
-    next_free: usize,
+/// First-fit page allocator over the shared `vmalloc::Map` bitmap,
+/// gated on `init()` and freeing ranges immediately after eager TLB flush.
+struct IoMap<const W: usize> {
+    ready: bool,
+    map: Map<W>,
 }
 
-impl<const W: usize> Alloc<W> {
-    const PAGES: usize = W * 64;
-
+impl<const W: usize> IoMap<W> {
     const fn new() -> Self {
         Self {
-            bitmap: [0; W],
-            initialized: false,
-            next_free: 0,
+            ready: false,
+            map: Map::new(),
         }
     }
 
     /// Every page free
     fn init(&mut self) {
-        self.bitmap = [0; W];
-        self.initialized = true;
-        self.next_free = 0;
+        self.map.reset();
+        self.ready = true;
     }
 
     /// `n` contiguous free pages, marked used: the first page's index
     fn alloc(&mut self, n: usize) -> Option<usize> {
-        if !self.initialized || n == 0 || n > Self::PAGES {
-            return None;
-        }
-        let hint = self.next_free;
-        let p = self
-            .find_free_range(hint, Self::PAGES, n)
-            .or_else(|| self.find_free_range(0, hint, n))?;
-        bitmap::set(&mut self.bitmap, p, n);
-        self.next_free = (p + n) % Self::PAGES;
-        Some(p)
+        self.ready.then(|| self.map.take(n)).flatten()
     }
 
-    /// A run of `count` free pages within [start, end)
-    fn find_free_range(&self, start: usize, end: usize, count: usize) -> Option<usize> {
-        let p = bitmap::find_next_zero_area(&self.bitmap, end, start, count);
-        (p + count <= end).then_some(p)
-    }
-
-    /// Free `n` pages at `p` (pages past the end are ignored)
+    /// Free `n` already-flushed pages at `p` (pages past the end are ignored)
     fn free(&mut self, p: usize, n: usize) {
-        if p >= Self::PAGES {
-            return;
-        }
-        bitmap::clear(&mut self.bitmap, p, n.min(Self::PAGES - p));
-        self.next_free = self.next_free.min(p);
+        self.map.put_clean(p, n);
     }
 }
 
@@ -448,21 +422,21 @@ fn alloc_table() -> Result<crate::mm::alloc::page::OwnedFrame, KernelError> {
 mod tests {
     use super::*;
 
-    fn ready<const W: usize>() -> Alloc<W> {
-        let mut a = Alloc::new();
+    fn ready<const W: usize>() -> IoMap<W> {
+        let mut a = IoMap::new();
         a.init();
         a
     }
 
     #[test]
     fn alloc_before_init_fails() {
-        let mut a: Alloc<1> = Alloc::new();
+        let mut a: IoMap<1> = IoMap::new();
         assert_eq!(a.alloc(1), None);
     }
 
     #[test]
     fn alloc_free_reuse() {
-        let mut a: Alloc<2> = ready();
+        let mut a: IoMap<2> = ready();
         assert_eq!(a.alloc(0), None);
         assert_eq!(a.alloc(3), Some(0));
         assert_eq!(a.alloc(5), Some(3));
@@ -474,7 +448,7 @@ mod tests {
 
     #[test]
     fn fragmented_run_skips_holes() {
-        let mut a: Alloc<1> = ready();
+        let mut a: IoMap<1> = ready();
         for i in 0..8 {
             assert_eq!(a.alloc(8), Some(i * 8));
         }
@@ -488,10 +462,10 @@ mod tests {
 
     #[test]
     fn search_wraps_to_start() {
-        let mut a: Alloc<1> = ready();
+        let mut a: IoMap<1> = ready();
         assert_eq!(a.alloc(60), Some(0));
         a.free(0, 10);
-        a.next_free = 60;
+        a.map.set_hint(60);
         // Only 4 pages after the hint: the search wraps
         assert_eq!(a.alloc(6), Some(0));
     }
@@ -499,7 +473,7 @@ mod tests {
     /// The window runs out: ioremap's OutOfMemory
     #[test]
     fn exhaustion() {
-        let mut a: Alloc<2> = ready();
+        let mut a: IoMap<2> = ready();
         assert_eq!(a.alloc(129), None);
         assert_eq!(a.alloc(128), Some(0));
         assert_eq!(a.alloc(1), None);
