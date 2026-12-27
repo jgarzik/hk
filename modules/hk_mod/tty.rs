@@ -18,7 +18,7 @@ pub use crate::drv_abi::{
 };
 
 /// Standard wakeup threshold for TTY write buffers (Linux `WAKEUP_CHARS`).
-pub const WAKEUP_CHARS: usize = 256;
+pub use crate::drv_abi::HK_TTY_WAKEUP_CHARS as WAKEUP_CHARS;
 
 /// Safe dynamic TTY and console callbacks implemented by `.ko` TTY drivers.
 pub trait TtyOps: Send + Sync + 'static {

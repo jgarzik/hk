@@ -25,6 +25,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
 
 use super::TtyPort;
+use super::core::{ASYNC_CLOSING_WAIT_NONE, SerialStruct, WAKEUP_CHARS};
 use super::termios::{
     B0, BRKINT, CBAUD, CLOCAL, CRTSCTS, HUPCL, IGNBRK, IGNPAR, INPCK, KTermios, PARMRK, TIOCM_DTR,
     TIOCM_RTS,
@@ -34,62 +35,6 @@ use crate::util::kfifo::Kfifo;
 
 /// The transmit buffer's size (Linux UART_XMIT_SIZE, PAGE_SIZE)
 pub const UART_XMIT_SIZE: usize = crate::mm::PAGE_SIZE as usize;
-/// Writers are woken when fewer bytes than this are queued (Linux
-/// WAKEUP_CHARS)
-pub const WAKEUP_CHARS: usize = 256;
-
-/// struct serial_struct (Linux uapi/linux/serial.h), TIOCGSERIAL and
-/// TIOCSSERIAL
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SerialStruct {
-    pub type_: i32,
-    pub line: i32,
-    pub port: u32,
-    pub irq: i32,
-    pub flags: i32,
-    pub xmit_fifo_size: i32,
-    pub custom_divisor: i32,
-    pub baud_base: i32,
-    /// Centiseconds
-    pub close_delay: u16,
-    pub io_type: u8,
-    pub reserved_char: u8,
-    pub hub6: i32,
-    /// Centiseconds; ASYNC_CLOSING_WAIT_INF or _NONE
-    pub closing_wait: u16,
-    pub closing_wait2: u16,
-    _pad0: u32,
-    pub iomem_base: u64,
-    pub iomem_reg_shift: u16,
-    _pad1: u16,
-    pub port_high: u32,
-    pub iomap_base: u64,
-}
-crate::pod!(SerialStruct {
-    type_,
-    line,
-    port,
-    irq,
-    flags,
-    xmit_fifo_size,
-    custom_divisor,
-    baud_base,
-    close_delay,
-    io_type,
-    reserved_char,
-    hub6,
-    closing_wait,
-    closing_wait2,
-    _pad0,
-    iomem_base,
-    iomem_reg_shift,
-    _pad1,
-    port_high,
-    iomap_base,
-});
-
-pub const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
 
 /// Port types (Linux uapi/linux/serial.h, serial_core.h)
 pub const PORT_UNKNOWN: i32 = 0;

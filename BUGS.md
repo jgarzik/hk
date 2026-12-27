@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **tty: tty core imports generic constants from serial_core** (C5).
-  `tty/core.rs` and `tty/driver.rs` take `WAKEUP_CHARS`,
-  `ASYNC_CLOSING_WAIT_NONE` and `SerialStruct` from `tty/serial_core.rs`
-  (Linux: tty.h, the serial uapi header), so the core depends on one
-  driver family; `modules/hk_mod/tty.rs` defines `WAKEUP_CHARS` again.
-  Move them into the tty core or hk-abi.
 - **gfx, block: near-empty and mis-split files** (C5). `gfx/dumb.rs`
   holds only `DumbBuffer`; `gfx/mod.rs` holds framebuffer types
   (`PixelFormat`, `FramebufferInfo`, `Color`) that belong in

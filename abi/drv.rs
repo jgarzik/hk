@@ -320,6 +320,9 @@ pub const HK_CON_BOOT: u16 = 1 << 1;
 pub const HK_CON_PRINTBUFFER: u16 = 1 << 2;
 pub const HK_CON_CONSDEV: u16 = 1 << 3;
 
+/// Standard wakeup threshold for TTY write buffers (Linux `WAKEUP_CHARS`).
+pub const HK_TTY_WAKEUP_CHARS: usize = 256;
+
 /// PCI wildcard ID (match `hw::pci::driver::PCI_ANY_ID`).
 pub const HK_PCI_ANY_ID: u32 = !0;
 

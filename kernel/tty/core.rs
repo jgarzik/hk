@@ -21,9 +21,67 @@ use crate::util::kalloc::try_arc;
 
 use super::driver::TtyDriver;
 use super::redirect::{Redirect, Via, tty_hung_up_p};
-use super::serial_core::{self, SerialStruct};
 use super::termios::{HUPCL, IXON, KTermios, TOSTOP, Termios, Winsize};
 use super::{flip, ioctl, jobctrl, n_tty, pty};
+
+/// Writers are woken when fewer bytes than this are queued (Linux
+/// `WAKEUP_CHARS`).
+pub use hk_abi::drv::HK_TTY_WAKEUP_CHARS as WAKEUP_CHARS;
+
+/// `closing_wait` sentinel meaning do not wait for output to drain on
+/// close (Linux `uapi/linux/serial.h`).
+pub const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
+
+/// `struct serial_struct` (Linux `uapi/linux/serial.h`), `TIOCGSERIAL` and
+/// `TIOCSSERIAL`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SerialStruct {
+    pub type_: i32,
+    pub line: i32,
+    pub port: u32,
+    pub irq: i32,
+    pub flags: i32,
+    pub xmit_fifo_size: i32,
+    pub custom_divisor: i32,
+    pub baud_base: i32,
+    /// Centiseconds
+    pub close_delay: u16,
+    pub io_type: u8,
+    pub reserved_char: u8,
+    pub hub6: i32,
+    /// Centiseconds; `ASYNC_CLOSING_WAIT_INF` or `ASYNC_CLOSING_WAIT_NONE`
+    pub closing_wait: u16,
+    pub closing_wait2: u16,
+    pub(super) _pad0: u32,
+    pub iomem_base: u64,
+    pub iomem_reg_shift: u16,
+    pub(super) _pad1: u16,
+    pub port_high: u32,
+    pub iomap_base: u64,
+}
+crate::pod!(SerialStruct {
+    type_,
+    line,
+    port,
+    irq,
+    flags,
+    xmit_fifo_size,
+    custom_divisor,
+    baud_base,
+    close_delay,
+    io_type,
+    reserved_char,
+    hub6,
+    closing_wait,
+    closing_wait2,
+    _pad0,
+    iomem_base,
+    iomem_reg_shift,
+    _pad1,
+    port_high,
+    iomap_base,
+});
 
 /// A port's state (Linux `struct tty_port`: `close_delay` and
 /// `closing_wait` in ticks, set by `TIOCSSERIAL`; the `initialized` flag).
@@ -215,7 +273,7 @@ impl Tty {
         end: Arc<pty::PtyEnd>,
     ) -> Result<Arc<Self>, KernelError> {
         let mut port = TtyPort::new();
-        port.closing_wait = u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE);
+        port.closing_wait = u32::from(ASYNC_CLOSING_WAIT_NONE);
         Self::try_new(
             Cow::Borrowed(name),
             dev,
@@ -849,7 +907,7 @@ impl Tty {
             self.flush_output();
         }
         let wait = self.port.lock().closing_wait;
-        if wait != u32::from(serial_core::ASYNC_CLOSING_WAIT_NONE) {
+        if wait != u32::from(ASYNC_CLOSING_WAIT_NONE) {
             self.wait_until_sent(u64::from(wait));
         }
         self.flush_input();
@@ -1088,7 +1146,7 @@ impl Tty {
         if self.other_closed() || tty_hung_up_p(file) {
             mask |= POLLHUP;
         }
-        if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
+        if self.chars_in_buffer() < WAKEUP_CHARS && self.write_room() > 0 {
             mask |= POLLOUT | POLLWRNORM;
         }
         mask

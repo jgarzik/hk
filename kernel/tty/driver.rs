@@ -3,8 +3,7 @@
 use crate::fs::File;
 use crate::util::error::KernelError;
 
-use super::core::{Tty, TtyPort};
-use super::serial_core::SerialStruct;
+use super::core::{SerialStruct, Tty, TtyPort};
 use super::termios::{KTermios, Termios, Winsize};
 
 /// TTY driver trait - hardware interface (Linux `tty_operations`).
