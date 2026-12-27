@@ -20,8 +20,8 @@ use alloc::vec::Vec;
 
 use crate::sync::Spinlock;
 
+use super::dtb::fdt::{DeviceTree, Node};
 use super::gic::{self, IrqSpec};
-use crate::dt::DeviceTree;
 use crate::hw::pci::intx::{IntxMapEntry as MapEntry, match_interrupt_map, qemu_virt_swizzle};
 
 /// Parsed routing: (mask phys.hi, mask pin, entries)
@@ -38,7 +38,7 @@ fn be32(data: &[u8], cell: usize) -> Option<u32> {
     crate::util::bytes::be32(data, cell.checked_mul(4)?)
 }
 
-fn prop_u32(node: &crate::dt::Node<'_>, name: &str) -> Option<u32> {
+fn prop_u32(node: &Node<'_>, name: &str) -> Option<u32> {
     node.property(name).and_then(|p| be32(p.data(), 0))
 }
 

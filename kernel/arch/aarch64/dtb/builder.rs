@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use super::{FDT_BEGIN_NODE, FDT_END, FDT_END_NODE, FDT_MAGIC, FDT_PROP};
+use super::fdt::{FDT_BEGIN_NODE, FDT_END, FDT_END_NODE, FDT_MAGIC, FDT_PROP};
 
 /// A tree under construction: nodes open with `begin` and close with
 /// `end`, properties before child nodes

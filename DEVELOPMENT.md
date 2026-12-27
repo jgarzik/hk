@@ -351,7 +351,7 @@ hk/
 │   ├── build.rs         # Assembles arch/*/*.S and links kernel.ld
 │   ├── arch/            # x86_64/ and aarch64/ boot, traps, paging, syscalls
 │   ├── module/          # .ko ELF loader and versioned driver C-ABI exports
-│   └── base/ block/ bpf/ cgroup/ dt/ fs/ gfx/ hw/ io/ ipc/ keys/ mm/
+│   └── base/ block/ bpf/ cgroup/ fs/ gfx/ hw/ io/ ipc/ keys/ mm/
 │       net/ ns/ seccomp/ signal/ sync/ task/ time/ tty/ util/ *.rs
 ├── modules/             # Unconditional loadable .ko workspace
 │   ├── Cargo.toml       # .cargo/config.toml -> ../target/modules-build

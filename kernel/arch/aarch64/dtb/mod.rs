@@ -7,9 +7,13 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+#[cfg(test)]
+pub mod builder;
+pub mod fdt;
+
+use self::fdt::{DeviceTree, Node};
 use super::cpu::MPIDR_HWID_BITMASK;
 use crate::arch::{HwCpuId, phys_to_virt};
-use crate::dt::{DeviceTree, Node};
 use crate::mm::PAGE_SHIFT;
 use crate::sync::BootOnce;
 use crate::util::cpumask::NR_CPUS;
@@ -217,8 +221,7 @@ pub fn for_each_memory(mut f: impl FnMut(u64, u64)) -> bool {
     };
     let cells = root.cells();
     let mut any = false;
-    let disabled =
-        |c: &crate::dt::Node<'_>| c.property("status").and_then(|p| p.as_str()) == Some("disabled");
+    let disabled = |c: &Node<'_>| c.property("status").and_then(|p| p.as_str()) == Some("disabled");
     for c in root.children() {
         if (c.name() == "memory" || c.name().starts_with("memory@")) && !disabled(&c) {
             for (base, size) in c.regs(cells).filter(|&(_, size)| size != 0) {
@@ -827,7 +830,7 @@ pub fn extract_gic_its() -> Option<ItsDtInfo> {
 mod tests {
     use super::*;
 
-    use crate::dt::builder::Fdt;
+    use super::builder::Fdt;
 
     /// An optional `arm,gic-v3-its` node and a `pci-host-ecam-generic`
     /// node with `msi-map`

@@ -42,11 +42,6 @@ mod trace;
 mod uaccess;
 
 // Device subsystems
-#[cfg_attr(
-    not(target_arch = "aarch64"),
-    expect(dead_code, reason = "device tree is aarch64-only")
-)]
-mod dt;
 mod gfx;
 mod hw;
 mod input;

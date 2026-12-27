@@ -7,18 +7,15 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
-#[cfg(test)]
-pub mod builder;
-
 /// FDT magic number
-const FDT_MAGIC: u32 = 0xd00dfeed;
+pub(super) const FDT_MAGIC: u32 = 0xd00dfeed;
 
 /// FDT structure block tokens
-const FDT_BEGIN_NODE: u32 = 0x00000001;
-const FDT_END_NODE: u32 = 0x00000002;
-const FDT_PROP: u32 = 0x00000003;
+pub(super) const FDT_BEGIN_NODE: u32 = 0x00000001;
+pub(super) const FDT_END_NODE: u32 = 0x00000002;
+pub(super) const FDT_PROP: u32 = 0x00000003;
 const FDT_NOP: u32 = 0x00000004;
-const FDT_END: u32 = 0x00000009;
+pub(super) const FDT_END: u32 = 0x00000009;
 
 /// Deepest node visited (Linux FDT_MAX_DEPTH): nodes at depth
 /// `FDT_MAX_DEPTH - 1` and below are skipped, as Linux
@@ -654,7 +651,7 @@ mod tests {
     /// bus above it; a bus with no mapping hides its children
     #[test]
     fn reg_is_translated() {
-        let blob = builder::Fdt::new()
+        let blob = super::super::builder::Fdt::new()
             .begin("")
             .cells("#address-cells", &[2])
             .cells("#size-cells", &[2])
@@ -702,7 +699,7 @@ mod tests {
 
     #[test]
     fn interrupts() {
-        let blob = builder::Fdt::new()
+        let blob = super::super::builder::Fdt::new()
             .begin("")
             .cells("interrupt-parent", &[1])
             .begin("a")
@@ -728,7 +725,7 @@ mod tests {
 
     #[test]
     fn status() {
-        let blob = builder::Fdt::new()
+        let blob = super::super::builder::Fdt::new()
             .begin("")
             .begin("a")
             .end()

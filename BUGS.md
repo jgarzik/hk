@@ -1544,13 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **arch: single-arch device code is split between `hw/`, `dt/` and
-  `arch/`** (C5). ACPI is split between `hw/acpi/` and
-  `arch/x86_64/acpi.rs`, device tree between a near-empty `dt/` and
-  `arch/aarch64/dtb.rs`, each compiled dead on the other arch under a
-  whole-module `expect(dead_code)`. Put each under its arch, splitting
-  `arch/x86_64/` (past the spill size) into `apic/` and `acpi/`; state
-  the rule in `DESIGN.md`.
 - **hw: generic DMA, swiotlb and MMIO layers live in `hw/`** (C5).
   `hw/dma.rs`, `hw/swiotlb.rs` and `hw/mmio.rs` (`IoMem`, `IoRemap`) are
   generic infrastructure (Linux kernel/dma/, include/linux/io.h), where

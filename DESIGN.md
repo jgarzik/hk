@@ -68,6 +68,11 @@ hk targets 64-bit `x86-64` and `aarch64` exclusively:
 Architecture-specific code lives in `kernel/arch/x86_64/` and
 `kernel/arch/aarch64/` behind traits defined in `kernel/arch/mod.rs`. Generic
 subsystems call arch traits rather than branching on architecture.
+Single-architecture firmware and platform device code belongs under its
+architecture directory—never under `kernel/hw/` or top-level `kernel/`:
+ACPI (`arch/x86_64/acpi/`), APIC (`arch/x86_64/apic/`), 8259 PIC, 8250 serial,
+and VGA live under `kernel/arch/x86_64/`; flattened device tree
+(`arch/aarch64/dtb/`), GIC/ITS, and PL011 live under `kernel/arch/aarch64/`.
 
 ## Kernel and driver separation
 
@@ -151,9 +156,9 @@ trampolines. All hardware and on-disk filesystem drivers—block (`brd`,
 `ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
 graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,
 `ext4`)—build and ship unconditionally as `.ko` modules under `modules/`.
-`kernel/hw/` retains only bus cores, DMA/MMIO primitives, ACPI, and early
-serial console support (firmware loading lives in `kernel/base/firmware.rs`
-and the RTC class lives in `kernel/time/rtc.rs`):
+`kernel/hw/` retains only generic bus cores (PCI) and DMA/MMIO primitives
+(firmware loading lives in `kernel/base/firmware.rs` and the RTC class lives
+in `kernel/time/rtc.rs`):
 
 - Hardware-touching bus cores and early boot consoles stay in `kernel/hw/`
   or `kernel/arch/`; generic protocol and policy layers stay out of
