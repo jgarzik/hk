@@ -361,18 +361,6 @@ pub fn irq_depth_exit() {
     this_cpu_add!(interrupt_depth, u32::MAX);
 }
 
-/// Entering an interrupt that came from user mode or not (Linux `set_irq_regs`)
-#[inline]
-pub fn irq_regs_enter(user: bool) -> bool {
-    current_cpu().common.irq_regs_enter(user)
-}
-
-/// Leaving the interrupt: restore the interrupted context's value
-#[inline]
-pub fn irq_regs_exit(old: bool) {
-    current_cpu().common.irq_regs_exit(old);
-}
-
 // PerCpuOps trait implementation
 
 impl PerCpuOps for X86_64Arch {
@@ -394,6 +382,16 @@ impl PerCpuOps for X86_64Arch {
     #[inline]
     fn preempt_enable() {
         preempt_enable();
+    }
+
+    #[inline]
+    fn irq_depth_enter() {
+        irq_depth_enter();
+    }
+
+    #[inline]
+    fn irq_depth_exit() {
+        irq_depth_exit();
     }
 
     #[inline(always)]

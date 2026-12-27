@@ -278,10 +278,11 @@ fn csd_wait(csd: &Csd, me: u32, cpu: u32) {
 fn poll(me: u32) {
     if !QUEUE.get(me).load(Ordering::Relaxed).is_null() {
         let _irq = local_irq_guard();
-        // Run callbacks under lockdep's IRQ context so a callback taking a
+        // Run callbacks under full IRQ context (interrupt_depth + lockdep)
+        // matching the call-function IPI handler so a callback taking a
         // non-IRQ spinlock cannot evade lockdep when serviced via `poll()`.
-        crate::sync::lockdep::irq_enter();
-        let _irq_ctx = crate::util::scope::ScopeGuard::new(|()| crate::sync::lockdep::irq_exit());
+        let old = crate::irq::irq_enter(false);
+        let _irq_ctx = crate::util::scope::ScopeGuard::new(|()| crate::irq::irq_exit(old));
         run_queue(me);
     }
 }

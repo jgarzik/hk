@@ -324,8 +324,9 @@ pub extern "C" fn idt_dispatch(regs: &UserFrame, vector: u64) {
         // Exceptions stay on the stack they hit
         0..=31 => handle_exception(regs, vector),
         v => {
-            // Where it came from, for the tick (Linux set_irq_regs)
-            let old = super::percpu::irq_regs_enter(user);
+            // Single irq_enter/irq_exit for every hardware interrupt and IPI
+            // (Linux irq_enter_rcu / set_irq_regs)
+            let old = crate::irq::irq_enter(user);
             // From user mode the task stack is empty: interrupts run
             // there (Linux run_irq_on_irqstack_cond,
             // run_sysvec_on_irqstack_cond)
@@ -334,7 +335,7 @@ pub extern "C" fn idt_dispatch(regs: &UserFrame, vector: u64) {
             } else {
                 crate::irq_stack::run(|| handle_interrupt(v));
             }
-            super::percpu::irq_regs_exit(old);
+            crate::irq::irq_exit(old);
         }
     }
     // Back to user mode: its pending work first (Linux
@@ -355,7 +356,7 @@ fn handle_interrupt(vector: u64) {
         v if v == u64::from(IRQ_WORK_VECTOR) => handle_irq_work(),
         v if v == u64::from(CALL_FUNCTION_VECTOR) => handle_call_function(),
         v if v == u64::from(RESCHEDULE_VECTOR) => handle_reschedule(),
-        v if v == u64::from(lapic::ERROR_APIC_VECTOR) => in_irq(handle_apic_error),
+        v if v == u64::from(lapic::ERROR_APIC_VECTOR) => handle_apic_error(),
         v if v >= u64::from(super::ioapic::FIRST_IOAPIC_VECTOR)
             && v < u64::from(super::irq::FIRST_DEV_VECTOR) =>
         {
@@ -364,7 +365,7 @@ fn handle_interrupt(vector: u64) {
         // Vectors are below 256: `as u8` keeps them
         v => match super::irq::vector_irq(v as u8) {
             Some(irq) => handle_msi(irq),
-            None => in_irq(|| handle_spurious(v as u8)),
+            None => handle_spurious(v as u8),
         },
     }
 }
@@ -373,21 +374,16 @@ fn handle_interrupt(vector: u64) {
 /// so level-triggered PCI INTx sources clear their interrupt line before LAPIC
 /// broadcasts EOI to the I/O APIC.
 fn handle_ioapic_irq(irq: u32) {
-    in_irq(|| {
-        crate::irq::handle_irq(irq);
-    });
+    crate::irq::handle_irq(irq);
     lapic::eoi();
 }
 
 /// An MSI line's interrupt (Linux common_interrupt, handle_edge_irq):
 /// edge-triggered, so acknowledged first; one raised while the handlers
-/// run comes again. Its handlers run as an interrupt (`in_irq`: the
-/// interrupt depth, which the heap's atomic choice and lockdep read)
+/// run comes again.
 fn handle_msi(irq: u32) {
     lapic::eoi();
-    in_irq(|| {
-        crate::irq::handle_irq(irq);
-    });
+    crate::irq::handle_irq(irq);
 }
 
 /// si_code for a user x87 (#MF) or SIMD (#XM) floating-point exception
@@ -787,34 +783,24 @@ pub const CALL_FUNCTION_VECTOR: u8 = 0xfc;
 /// Reschedule IPI vector (Linux RESCHEDULE_VECTOR)
 pub const RESCHEDULE_VECTOR: u8 = 0xfd;
 
-/// Run `f` as an interrupt handler: interrupt depth and lockdep's
-/// interrupt context account for it
-fn in_irq(f: impl FnOnce()) {
-    super::percpu::irq_depth_enter();
-    crate::sync::lockdep::irq_enter();
-    f();
-    crate::sync::lockdep::irq_exit();
-    super::percpu::irq_depth_exit();
-}
-
 /// Self-IPI for `irq_work` (Linux `sysvec_irq_work`): EOI first so work
 /// queued while this pass runs raises the vector again.
 fn handle_irq_work() {
     lapic::eoi();
-    in_irq(crate::irq_work::run);
+    crate::irq_work::run();
 }
 
 /// Call-function IPI (Linux sysvec_call_function): EOI first, so a call
 /// queued while this one runs raises the vector again
 fn handle_call_function() {
     lapic::eoi();
-    in_irq(crate::smp::call_function_interrupt);
+    crate::smp::call_function_interrupt();
 }
 
 /// Reschedule IPI (Linux sysvec_reschedule_ipi)
 fn handle_reschedule() {
     lapic::eoi();
-    in_irq(crate::smp::reschedule_interrupt);
+    crate::smp::reschedule_interrupt();
 }
 
 /// Spurious interrupts so far (Linux IRQ_COUNT_SPURIOUS)
@@ -885,12 +871,8 @@ fn handle_apic_error() {
 
 /// LAPIC timer interrupt
 fn handle_lapic_timer() {
-    let percpu = super::percpu::current_cpu();
-
-    super::percpu::irq_depth_enter();
-
     // Update global timekeeper (only on CPU 0 to avoid contention)
-    if percpu.id() == 0 {
+    if super::percpu::current_cpu().id() == 0 {
         crate::time::TIMEKEEPER.update();
     }
 
@@ -899,20 +881,12 @@ fn handle_lapic_timer() {
 
     // Send EOI to LAPIC (must be done before any potential context switch)
     lapic::eoi();
-
-    super::percpu::irq_depth_exit();
 }
 
 /// Legacy PIC interrupt `irq` (0-15)
 fn handle_irq(irq: u64) {
     let irq = irq as u8;
-
-    // Dispatch to registered handlers, in interrupt context (`in_irq`:
-    // the interrupt depth the heap and lockdep read; arm64's irq_body
-    // raises it for every interrupt)
-    in_irq(|| {
-        crate::irq::handle_irq(u32::from(irq));
-    });
+    crate::irq::handle_irq(u32::from(irq));
 
     // Send End of Interrupt
     pic::send_eoi(irq);

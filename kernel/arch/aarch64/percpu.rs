@@ -278,16 +278,24 @@ pub fn preempt_enable() {
     }
 }
 
-/// Entering an interrupt that came from user mode or not (Linux `set_irq_regs`)
+/// Enter interrupt context on this CPU (`interrupt_depth` + 1)
 #[inline]
-pub fn irq_regs_enter(user: bool) -> bool {
-    current_cpu().common.irq_regs_enter(user)
+pub fn irq_depth_enter() {
+    #[cfg(not(test))]
+    {
+        this_cpu_add(&current_cpu().common.interrupt_depth, 1);
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+    }
 }
 
-/// Leaving the interrupt: restore the interrupted context's value
+/// Leave interrupt context on this CPU (`interrupt_depth` - 1)
 #[inline]
-pub fn irq_regs_exit(old: bool) {
-    current_cpu().common.irq_regs_exit(old);
+pub fn irq_depth_exit() {
+    #[cfg(not(test))]
+    {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        this_cpu_add(&current_cpu().common.interrupt_depth, u32::MAX);
+    }
 }
 
 // PerCpuOps trait implementation
@@ -311,6 +319,16 @@ impl PerCpuOps for Aarch64Arch {
     #[inline]
     fn preempt_enable() {
         preempt_enable();
+    }
+
+    #[inline]
+    fn irq_depth_enter() {
+        irq_depth_enter();
+    }
+
+    #[inline]
+    fn irq_depth_exit() {
+        irq_depth_exit();
     }
 
     #[inline(always)]

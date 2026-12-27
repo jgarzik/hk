@@ -1575,12 +1575,6 @@ layout (file splits and moves), C6 redesign.
   `TimekeeperOps::ClockSource` only to read a frequency;
   `ExceptionOps::init_exceptions` is empty on x86. Collapse to arch
   `irq_init`, `timer_init`, `clock_freq` (Linux init_IRQ, time_init).
-- **arch: no single irq_enter/irq_exit** (C4). x86 raises interrupt
-  depth per handler through `in_irq` and again in `handle_lapic_timer`;
-  arm64 once in `irq_body`. `lockdep::irq_enter` is called from
-  `in_irq`, `irq::Line::run`, arm64 `handle_sgi`, `hrtimer::interrupt`
-  and `smp::poll`. Add generic `irq_enter`/`irq_exit` in `irq.rs` (Linux
-  irq_enter_rcu), called once from `idt_dispatch` and `irq_body`.
 - **arch: x86 AP boot stack bypasses vmstack** (C4). `allocate_ap_stack`
   (`arch/x86_64/smp.rs`) takes a fixed-size frame block through the
   direct map, with no guard page and its own `AP_STACK_SIZE`; arm64 uses

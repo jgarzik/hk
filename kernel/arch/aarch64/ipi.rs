@@ -26,8 +26,8 @@ pub fn send_irq_work_self() {
     super::gic::send_sgi_if_ready(mpidr(crate::cpu::this_id()), SGI_IRQ_WORK);
 }
 
-/// SGI `intid` taken (IRQ entry, interrupts off): run its handler as an
-/// interrupt (lockdep's interrupt context counts it)
+/// SGI `intid` taken (IRQ entry, interrupts off; `irq_body` already entered
+/// interrupt context).
 pub fn handle_sgi(intid: u32) {
     let f: fn() = match intid {
         SGI_RESCHEDULE => crate::smp::reschedule_interrupt,
@@ -35,7 +35,5 @@ pub fn handle_sgi(intid: u32) {
         SGI_IRQ_WORK => crate::irq_work::run,
         _ => return,
     };
-    crate::sync::lockdep::irq_enter();
     f();
-    crate::sync::lockdep::irq_exit();
 }

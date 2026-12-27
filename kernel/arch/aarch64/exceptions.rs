@@ -210,18 +210,13 @@ extern "C" fn handle_el1_irq(_frame: *mut Aarch64TrapFrame) {
 
 /// An interrupt, from EL0 (`user`) or EL1
 fn irq_body(user: bool) {
-    // Where it came from, for the tick (Linux set_irq_regs; arm64
-    // el0_interrupt vs el1_interrupt)
-    let old = super::percpu::irq_regs_enter(user);
-    // In an interrupt handler from here to the end (in_atomic(), the
-    // signal-context check)
-    let depth = &super::percpu::current_cpu().common.interrupt_depth;
-    super::percpu::this_cpu_add(depth, 1);
+    // Single irq_enter/irq_exit for every hardware interrupt and SGI
+    // (Linux irq_enter_rcu / set_irq_regs)
+    let old = crate::irq::irq_enter(user);
     // On this CPU's IRQ stack, from either level (Linux
     // do_interrupt_handler)
     crate::irq_stack::run(irq_dispatch);
-    super::percpu::this_cpu_add(depth, u32::MAX);
-    super::percpu::irq_regs_exit(old);
+    crate::irq::irq_exit(old);
 }
 
 /// Acknowledge, handle and end one interrupt

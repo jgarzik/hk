@@ -1023,6 +1023,12 @@ pub trait PerCpuOps {
         Self::current_common().preempt_count()
     }
 
+    /// Increment this CPU's hardware interrupt nesting depth (`irq::irq_enter`).
+    fn irq_depth_enter();
+
+    /// Decrement this CPU's hardware interrupt nesting depth (`irq::irq_exit`).
+    fn irq_depth_exit();
+
     /// Add `v` to the CPU-local word at `p`.
     ///
     /// # Safety

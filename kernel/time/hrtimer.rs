@@ -519,12 +519,10 @@ fn tick_fire(t: &HrTimer) {
 /// next event. Before the clock runs (early boot) it is a plain tick.
 pub fn interrupt() {
     let cpu = crate::cpu::this_id();
-    crate::sync::lockdep::irq_enter();
     crate::sync::rcu::clock_irq();
     if !crate::time::TIMEKEEPER.is_initialized() {
         crate::time::timer::update_process_times(CurrentArch::irq_from_user());
         crate::arch::clockevent_next(TICK_NS);
-        crate::sync::lockdep::irq_exit();
         return;
     }
     let tick = TICK.get(cpu);
@@ -543,7 +541,6 @@ pub fn interrupt() {
         crate::time::timer::wake_ktimers(cpu);
     }
     reprogram(cpu);
-    crate::sync::lockdep::irq_exit();
 }
 
 /// A SOFT timer of `cpu` is due (`ktimers/N`)
