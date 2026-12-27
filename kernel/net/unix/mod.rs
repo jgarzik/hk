@@ -1033,8 +1033,8 @@ fn find_other(net: &NetNamespace, a: &[u8], stype: i32) -> Result<Arc<UnixSock>,
             .ok_or(KernelError::ConnectionRefused);
     }
     let (path, _) = bsd_name(a)?;
-    let d = crate::fs::namei::lookup_path(&path)?;
-    let inode = d.get_inode().ok_or(KernelError::NotFound)?;
+    let p = crate::fs::namei::kern_path(&path, crate::fs::LookupFlags::open())?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     crate::task::with_current_cred(|c| {
         crate::fs::dac::permission_as(c, &inode, crate::fs::MAY_WRITE)
     })?;

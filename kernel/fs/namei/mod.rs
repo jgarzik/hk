@@ -164,43 +164,14 @@ impl LookupFlags {
     }
 }
 
-/// Look up an absolute path, or a path relative to the current directory
-pub fn lookup_path(path: &[u8]) -> Result<DentryRef, KernelError> {
-    lookup_path_flags(path, LookupFlags::open())
+/// Look up `path` from the current directory (or root during early boot) and
+/// return its `(mount, dentry)` [`Path`] (Linux `kern_path`).
+pub fn kern_path(path: &[u8], flags: LookupFlags) -> Result<Path, KernelError> {
+    path_lookup(Start::Cwd, path, flags)
 }
 
-/// Look up a path relative to the current directory with specific flags
-pub fn lookup_path_flags(path: &[u8], flags: LookupFlags) -> Result<DentryRef, KernelError> {
-    path_lookup(Start::Cwd, path, flags).map(|p| p.dentry.clone())
-}
-
-/// Look up a path relative to a starting path
-///
-/// The core of open() and the *at() syscalls: relative paths start at
-/// `start` (root when None), absolute paths at the namespace root.
-pub fn lookup_path_at(
-    start: Option<Path>,
-    path: &[u8],
-    flags: LookupFlags,
-) -> Result<DentryRef, KernelError> {
-    path_lookupat(start, path, flags).map(|p| p.dentry.clone())
-}
-
-/// As [`lookup_path_at`], the mount too (Linux filename_lookup's
-/// path_lookupat: in RCU mode, again in ref mode if that is ECHILD)
-pub fn path_lookupat(
-    start: Option<Path>,
-    path: &[u8],
-    flags: LookupFlags,
-) -> Result<Path, KernelError> {
-    match &start {
-        Some(p) => path_lookup(Start::path(p), path, flags),
-        None => path_lookup(Start::Root, path, flags),
-    }
-}
-
-/// [`path_lookupat`] from `start` (Linux filename_lookup's
-/// path_lookupat: in RCU mode, again in ref mode if that is ECHILD)
+/// Walk `path` from `start` (Linux `filename_lookup`'s `path_lookupat`: in
+/// RCU mode, again in ref mode if that is `ECHILD`).
 pub fn path_lookup(start: Start<'_>, path: &[u8], flags: LookupFlags) -> Result<Path, KernelError> {
     let links = Cell::new(0);
     let r = match Nd::new(start, flags, true, &links)?.lookup(start, path, flags) {

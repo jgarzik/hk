@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: dentry-only `lookup_path*` API beside `Path` lookups** (C4).
-  `lookup_path`, `lookup_path_flags` and `lookup_path_at`
-  (`fs/namei/mod.rs`) return a `DentryRef` without its mount; users:
-  `lookup_bdev`, xattr get and list, `io/fanotify.rs`, `main.rs`,
-  swapfile, `net/unix/mod.rs`, selftest. Convert them to the `Path`
-  lookups (Linux kern_path, user_path_at); delete the old entry points.
 - **fs: hand-rolled mount-option parsers beside `fs_parse`** (C4).
   `fs_parse` serves debugfs, devpts and tracefs only; procfs
   (`opts::parse`), ramfs (`root_mode`, `parse_octal`), autofs

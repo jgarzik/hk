@@ -87,10 +87,12 @@ pub(super) fn firmware() -> Result<(), (&'static str, u64)> {
 
     // Create /lib/firmware/hk_selftest.fw on ramfs rootfs if /lib is on ramfs.
     if let Some(root) = crate::ns::init_mnt_ns().root_path() {
-        let lib_dir =
-            crate::fs::lookup_path(b"/lib").or_else(|_| ramfs_create_dir(&root.dentry, b"lib"));
+        let lib_dir = crate::fs::kern_path(b"/lib", crate::fs::LookupFlags::open())
+            .map(|p| p.dentry.clone())
+            .or_else(|_| ramfs_create_dir(&root.dentry, b"lib"));
         if let Ok(lib) = lib_dir {
-            let fw_dir = crate::fs::lookup_path(b"/lib/firmware")
+            let fw_dir = crate::fs::kern_path(b"/lib/firmware", crate::fs::LookupFlags::open())
+                .map(|p| p.dentry.clone())
                 .or_else(|_| ramfs_create_dir(&lib, b"firmware"));
             if let Ok(fw_dir) = fw_dir {
                 const PAYLOAD: &[u8] = b"HKFW-SELFTEST-01";

@@ -564,12 +564,13 @@ pub fn sys_fanotify_mark(
 
     // No pathname: dirfd's own file (Linux fanotify_find_path: fdget,
     // so a path-only descriptor or AT_FDCWD is EBADF)
-    let dentry = if pathname.is_null() {
+    let path = if pathname.is_null() {
         let f = fget(crate::task::Fd::from_raw(dirfd))?;
-        f.f_path().ok_or(KernelError::BadFd)?.dentry.clone()
+        f.f_path().ok_or(KernelError::BadFd)?
     } else {
         mark_lookup(pathname, dirfd, mark_flags)?
     };
+    let dentry = &path.dentry;
     // Check ONLYDIR
     if (mark_flags & FAN_MARK_ONLYDIR) != 0
         && let Some(inode) = dentry.get_inode()
@@ -610,24 +611,12 @@ fn mark_lookup(
     pathname: UserPtr<u8>,
     dirfd: i32,
     mark_flags: u32,
-) -> KernelResult<crate::fs::DentryRef> {
-    use crate::fs::path_ref::Path;
-    use crate::fs::{LookupFlags, lookup_path_at};
-    let pathname_str = crate::fs::namei::getname(pathname, false)?;
-    let start: Option<Path> = if pathname_str.starts_with(b"/") {
-        None // Absolute path
-    } else if dirfd == -100 {
-        // AT_FDCWD
-        crate::task::current::current_cwd()
-    } else {
-        crate::fs::io::fget_raw(crate::task::Fd::from_raw(dirfd))?.f_path()
-    };
-    // Set up lookup flags
-    let mut lookup_flags = LookupFlags::open();
+) -> KernelResult<crate::fs::Path> {
+    let mut lookup_flags = crate::fs::LookupFlags::open();
     if (mark_flags & FAN_MARK_DONT_FOLLOW) != 0 {
         lookup_flags.follow = false;
     }
 
     // Any lookup error as is (Linux fanotify_find_path)
-    lookup_path_at(start, &pathname_str, lookup_flags)
+    crate::fs::namei::user_path_at(dirfd, pathname, lookup_flags, false)
 }

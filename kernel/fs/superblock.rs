@@ -1029,8 +1029,8 @@ pub fn get_tree_single(
 /// The block device at `path` (Linux lookup_bdev): ENOTBLK for
 /// anything else, ENODEV for a device number no disk has
 fn lookup_bdev(path: &[u8]) -> Result<Arc<BlockDevice>, KernelError> {
-    let d = super::namei::lookup_path(path)?;
-    let inode = d.get_inode().ok_or(KernelError::NotFound)?;
+    let p = super::namei::kern_path(path, super::LookupFlags::open())?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     if inode.mode().file_type() != Some(super::inode::FileType::BlockDev) {
         return Err(KernelError::NotBlockDevice);
     }

@@ -349,7 +349,7 @@ fn run_init() -> ! {
     }
     let args = cmdline::init_args(cmdline::saved());
     let rdinit = args.rdinit.as_deref().unwrap_or("/init");
-    if fs::lookup_path(rdinit.as_bytes()).is_ok() {
+    if fs::kern_path(rdinit.as_bytes(), fs::LookupFlags::open()).is_ok() {
         let e = try_init(rdinit, &args);
         printkln!("Failed to execute {} (error {})", rdinit, e.to_errno_neg());
     }
@@ -447,9 +447,9 @@ fn chr_dev_init() {
 
     // The rootfs's /dev/console, opened for init before anything mounts
     // devtmpfs (Linux default_rootfs)
-    if let Ok(dev) = fs::lookup_path(b"/dev") {
+    if let Ok(dev) = fs::kern_path(b"/dev", fs::LookupFlags::open()) {
         let console = DevId::new(crate::fs::chardev::major::TTYAUX, 1);
-        let _ = fs::ramfs_create_chrdev(&dev, b"console", console, 0o600);
+        let _ = fs::ramfs_create_chrdev(&dev.dentry, b"console", console, 0o600);
     }
 
     printkln!("VFS: ok");

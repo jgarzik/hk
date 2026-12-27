@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use crate::fs::{InodeRef, KernelError, LookupFlags, lookup_path_flags};
+use crate::fs::{InodeRef, KernelError, LookupFlags, kern_path};
 use crate::uaccess::{UaccessError, UserPtr, access_ok, copy_to_user, strncpy_from_user};
 use crate::util::error::KernelResult;
 
@@ -239,8 +239,8 @@ fn do_getxattr(
 ) -> KernelResult<usize> {
     let path = crate::fs::namei::getname(path_ptr, false)?;
     let name = xattr_name(name_ptr)?;
-    let dentry = lookup_path_flags(&path, xattr_lookup(follow))?;
-    let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let p = kern_path(&path, xattr_lookup(follow))?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     getxattr_inode(&inode, &name, value_ptr, size)
 }
 
@@ -302,8 +302,8 @@ fn do_listxattr(
     follow: bool,
 ) -> KernelResult<usize> {
     let path = crate::fs::namei::getname(path_ptr, false)?;
-    let dentry = lookup_path_flags(&path, xattr_lookup(follow))?;
-    let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
+    let p = kern_path(&path, xattr_lookup(follow))?;
+    let inode = p.dentry.get_inode().ok_or(KernelError::NotFound)?;
     listxattr_inode(&inode, list_ptr, size)
 }
 

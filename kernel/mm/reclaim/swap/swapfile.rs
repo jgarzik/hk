@@ -44,7 +44,7 @@ use super::swap_entry::{MAX_SWAPFILES, SwapEntry};
 use crate::block::BlockDevice;
 use crate::block::bdev::bdev_rw_frame;
 use crate::block::bio::BioOp;
-use crate::fs::{Inode, InodeRef, LookupFlags, lookup_path};
+use crate::fs::{Inode, InodeRef, LookupFlags, kern_path};
 use crate::mm::PAGE_SHIFT;
 use crate::mm::PAGE_SIZE;
 use crate::sync::IrqSpinlock;
@@ -1123,8 +1123,8 @@ pub fn sys_swapoff(path: UserPtr<u8>) -> KernelResult<()> {
     // A nonexistent file is ENOENT, an existing non-swap file EINVAL;
     // the area is found by its mapping, whatever path names it (Linux
     // swapoff: file_open_name, then f_mapping)
-    let dentry = lookup_path(&path)?;
-    let victim = mapping_host(dentry.get_inode().ok_or(KernelError::NotFound)?)?;
+    let p = kern_path(&path, LookupFlags::open())?;
+    let victim = mapping_host(p.dentry.get_inode().ok_or(KernelError::NotFound)?)?;
     // No new slots from it (an allocator past get_swap_page's filter
     // rechecks under `map`); only this swapoff takes it out of the table
     let si = swapoff_find(&victim).ok_or(KernelError::InvalidArgument)?;

@@ -61,9 +61,7 @@ pub use filesystems::ramfs::{ramfs_create_chrdev, ramfs_create_dir};
 pub use fsstruct::{FsStruct, exit_task_fs, get_task_fs, init_task_fs};
 pub use inode::{DevId, FileType, Inode, InodeMode, InodeRef};
 pub use ioctl::IoctlCmd;
-pub use namei::{
-    LookupFlags, lookup_excl, lookup_one, lookup_path, lookup_path_at, lookup_path_flags,
-};
+pub use namei::{LookupFlags, kern_path, lookup_excl, lookup_one};
 pub use path_ref::Path;
 pub use superblock::{LinuxStatFs, SuperBlock, init_fs_registry};
 
@@ -76,7 +74,7 @@ use alloc::sync::Arc;
 ///
 /// Returns a read-only file, or ENOENT, EACCES, ...
 pub fn kernel_open_exec(path: &[u8]) -> KernelResult<FileRef> {
-    let p = namei::path_lookup(crate::fs::namei::Start::Cwd, path, LookupFlags::open())?;
+    let p = namei::kern_path(path, LookupFlags::open())?;
     open_exec(p)
 }
 
