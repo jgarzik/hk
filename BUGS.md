@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **input: stack-avoidance debris** (C4). `input/mod.rs` has hand-rolled
-  hex printers (`push_hex4_upper`, `push_hex_u64`, ..), functions pinned
-  `inline(never)`, and `snapshot_caps` boxing a small struct to spare
-  the stack, while the same paths call `format!`. Use `write!` with hex
-  specifiers (Linux input_print_bitmap); fix a real stack limit where
-  the depth comes from.
 - **module: owner capture differs per registration call** (C4). Bus,
   class, driver, PCI-driver and filesystem registration find the owner
   through `current_loading_module` and the `LOADING` tid map, which
