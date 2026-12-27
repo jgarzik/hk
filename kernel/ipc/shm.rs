@@ -684,9 +684,22 @@ fn shm_swp(ns: &IpcNamespace) -> u64 {
     n
 }
 
+/// Register `/proc/sysvipc/shm` (Linux `ipc_init_proc_interface`).
+pub fn proc_init() {
+    use crate::fs::filesystems::proc::{proc_create_single, proc_mkdir};
+    match proc_mkdir("sysvipc", None) {
+        Ok(dir) => {
+            if let Err(e) = proc_create_single("shm", 0o444, Some(&dir), proc_sysvipc_shm) {
+                crate::printkln!("ERR: procfs: sysvipc/shm: {:?}", e);
+            }
+        }
+        Err(e) => crate::printkln!("ERR: procfs: sysvipc: {:?}", e),
+    }
+}
+
 /// /proc/sysvipc/shm of the reader's IPC namespace (Linux
 /// sysvipc_shm_proc_show): a header, then a line per segment
-pub fn proc_sysvipc_shm(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_sysvipc_shm(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     let ns = current_ipc_ns();
     let ids = ns.shm_ids();

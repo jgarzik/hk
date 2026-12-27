@@ -868,9 +868,18 @@ pub fn fits(old: usize, new: usize, align: usize) -> bool {
     }
 }
 
+/// Register `/proc/slabinfo` (Linux `slab_proc_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("slabinfo", 0o400, None, slabinfo)
+    {
+        crate::printkln!("ERR: procfs: slabinfo: {:?}", e);
+    }
+}
+
 /// /proc/slabinfo (Linux slabinfo 2.1 format; active objects include
 /// those cached in per-CPU arrays, as Linux SLAB counted them)
-pub fn slabinfo(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
+fn slabinfo(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use core::fmt::Write;
     const HEAD: &str = "slabinfo - version: 2.1\n# name            <active_objs> <num_objs> <objsize> \
          <objperslab> <pagesperslab> : tunables <limit> <batchcount> <sharedfactor> \

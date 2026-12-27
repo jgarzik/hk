@@ -1686,7 +1686,7 @@ pub fn find_filesystem(name: &str) -> Option<FsTypeRef> {
 }
 
 /// Format `/proc/filesystems` (Linux fs/filesystems.c filesystems_proc_show)
-pub fn proc_filesystems(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_filesystems(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     // Under the registry's lock, as Linux under file_systems_lock: a
     // SeqBuf write allocates nothing
@@ -1714,6 +1714,11 @@ pub fn init_fs_registry() {
         &crate::cgroup::cgroupfs::CGROUPFS_TYPE,
     ] {
         register_filesystem(t).expect("built-in fs type");
+    }
+    if let Err(e) =
+        super::filesystems::proc::proc_create_single("filesystems", 0o444, None, proc_filesystems)
+    {
+        crate::printkln!("ERR: procfs: filesystems: {:?}", e);
     }
 }
 

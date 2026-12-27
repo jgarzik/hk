@@ -267,6 +267,13 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     fs::mount::mnt_hash_init(pages);
     fs::mount::mntput::mnt_init();
     mnt_init();
+    mm::alloc::vmstat::proc_init();
+    mm::alloc::slab::proc_init();
+    mm::reclaim::swap::swapfile::proc_init();
+    task::sched::loadavg::proc_init();
+    irq::proc_init();
+    console::proc_init();
+    ipc::shm::proc_init();
     pseudo_init(&fs::filesystems::pseudo::BDEV);
     pseudo_init(&fs::filesystems::pseudo::NSFS);
     cgroup::cgroup_init();

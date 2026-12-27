@@ -82,6 +82,11 @@ pub fn genhd_init() {
         Class::register("block", box_nofail(BlockClassOps), true, None).expect("block class")
     });
     SYS_BLOCK.call_once(|| crate::fs::filesystems::kernfs::sysfs::top_dir(b"block"));
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("partitions", 0o444, None, proc_partitions)
+    {
+        crate::printkln!("ERR: procfs: partitions: {:?}", e);
+    }
 }
 
 fn bdev_of(dev: &Device) -> Option<&BlockDevice> {
@@ -441,7 +446,7 @@ pub fn del_gendisk(disk: &Arc<Disk>) {
 /// /proc/partitions (Linux show_partition): every block device with a
 /// non-zero size, in device number order; gathered one device at a
 /// time from the bdev superblock, formatted with no lock held
-pub fn proc_partitions(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_partitions(m: &mut SeqBuf) -> Result<(), KernelError> {
     let mut all: Vec<Arc<BlockDevice>> = Vec::new();
     for_each_bdev(|b| {
         if b.nr_sects() != 0 {

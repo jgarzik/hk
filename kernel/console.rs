@@ -820,8 +820,17 @@ pub fn init_null_console() {
     }
 }
 
+/// Register `/proc/consoles` (Linux `proc_consoles_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("consoles", 0o444, None, proc_consoles)
+    {
+        crate::printkln!("ERR: procfs: consoles: {:?}", e);
+    }
+}
+
 /// Format `/proc/consoles` (Linux fs/proc/consoles.c `show_console_dev`)
-pub fn proc_consoles(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
+fn proc_consoles(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use core::fmt::Write;
     let mut snap: [Option<(ConsoleRef, ConsoleFlags)>; MAX_CONSOLES] =
         [const { None }; MAX_CONSOLES];

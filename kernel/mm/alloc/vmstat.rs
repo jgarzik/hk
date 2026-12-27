@@ -106,8 +106,17 @@ fn events(e: Event) -> u64 {
         .sum()
 }
 
+/// Register `/proc/vmstat` (Linux `init_mm_internals`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("vmstat", 0o444, None, proc_vmstat)
+    {
+        crate::printkln!("ERR: procfs: vmstat: {:?}", e);
+    }
+}
+
 /// /proc/vmstat: Linux's names, those hk counts, in Linux's order
-pub fn proc_vmstat(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
+fn proc_vmstat(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use crate::mm::{
         alloc::slab,
         reclaim::{lru, swap},

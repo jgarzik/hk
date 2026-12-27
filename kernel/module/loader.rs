@@ -45,6 +45,11 @@ static LOADING: SleepMutex<Vec<(u64, Arc<Module>)>> = SleepMutex::new(Vec::new()
 /// Initialize `/sys/module` (called from `main.rs` after `ksysfs::init()`).
 pub fn init() {
     SYS_MODULE.call_once(|| crate::fs::filesystems::kernfs::sysfs::top_dir(b"module"));
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("modules", 0o444, None, proc_modules)
+    {
+        crate::printkln!("ERR: procfs: modules: {:?}", e);
+    }
 }
 
 pub fn modules_disabled() -> bool {
@@ -444,7 +449,7 @@ pub fn delete_module(name: &str, _flags: u32) -> Result<(), KernelError> {
 
 /// Generate `/proc/modules` content (Linux `kernel/module/procfs.c`):
 /// `<name> <size> <refcnt> <holders|-> <Live|Loading|Unloading> 0x<addr>\n`
-pub fn proc_modules(sf: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_modules(sf: &mut SeqBuf) -> Result<(), KernelError> {
     let _g = MODULE_MUTEX.lock();
     let count = MODULES.read().len();
     let mut snapshot = Vec::new();

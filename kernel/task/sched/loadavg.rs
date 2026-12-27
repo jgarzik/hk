@@ -65,9 +65,18 @@ fn last_pid() -> u32 {
         .unwrap_or_else(|| crate::ns::INIT_PID_NS.last_pid.load(Ordering::Relaxed))
 }
 
+/// Register `/proc/loadavg` (Linux `proc_loadavg_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("loadavg", 0o444, None, proc_loadavg)
+    {
+        crate::printkln!("ERR: procfs: loadavg: {:?}", e);
+    }
+}
+
 /// /proc/loadavg (Linux loadavg_proc_show): the three loads with two
 /// decimals, runnable/total tasks, the last pid handed out
-pub fn proc_loadavg(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
+fn proc_loadavg(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use core::fmt::Write;
     // Rounded to the nearest hundredth (Linux get_avenrun(.., FIXED_1/200, 0))
     let part = |a: u64| {

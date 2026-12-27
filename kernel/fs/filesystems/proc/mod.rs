@@ -588,64 +588,47 @@ fn register_sys() -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Register `/proc/sysvipc/shm`.
-fn register_sysvipc() -> Result<(), KernelError> {
-    let dir = proc_mkdir("sysvipc", None)?;
-    proc_create_single("shm", 0o444, Some(&dir), crate::ipc::shm::proc_sysvipc_shm)?;
-    Ok(())
-}
-
 static PROC_INIT: Once<()> = Once::new();
 
-/// Initialize the global `/proc` PDE tree and register all built-in kernel
-/// subsystem entries (idempotent; called at boot from `mnt_init()` and ensured
-/// before any procfs mount).
+fn report_err<T>(name: &str, r: Result<T, KernelError>) {
+    if let Err(e) = r {
+        crate::printkln!("ERR: procfs: {}: {:?}", name, e);
+    }
+}
+
+/// Initialize the global `/proc` PDE tree and register procfs's own entries
+/// (idempotent; called at boot from `mnt_init()` and ensured before any procfs
+/// mount). Other subsystems register their own `/proc` entries in their init
+/// paths (Linux `proc_create_single`).
 pub fn init() {
     PROC_INIT.call_once(|| {
         let _ = proc_root();
 
-        // Single-shot files (`proc_create_single`), hk's own and the
-        // other subsystems'
         let singles: &[(&str, u16, pde::SingleShow)] = &[
             ("version", 0o444, show_version),
             ("meminfo", 0o444, show_meminfo),
             ("uptime", 0o444, show_uptime),
             ("cmdline", 0o444, show_cmdline),
             ("cpuinfo", 0o444, show_cpuinfo),
-            ("vmstat", 0o444, crate::mm::alloc::vmstat::proc_vmstat),
-            ("loadavg", 0o444, crate::task::sched::loadavg::proc_loadavg),
-            ("slabinfo", 0o400, crate::mm::alloc::slab::slabinfo),
-            ("partitions", 0o444, crate::block::genhd::proc_partitions),
-            (
-                "filesystems",
-                0o444,
-                crate::fs::superblock::proc_filesystems,
-            ),
-            ("interrupts", 0o444, crate::irq::proc_interrupts),
-            ("consoles", 0o444, crate::console::proc_consoles),
-            ("modules", 0o444, crate::module::proc_modules),
-            (
-                "swaps",
-                0o444,
-                crate::mm::reclaim::swap::swapfile::proc_swaps,
-            ),
         ];
         for &(name, mode, show) in singles {
-            let _ = proc_create_single(name, mode, None, show);
+            report_err(name, proc_create_single(name, mode, None, show));
         }
 
         // Sequence-operations files (`proc_create_seq`).
-        let _ = proc_create_seq("stat", 0o444, &STAT_SEQ_OPS);
+        report_err("stat", proc_create_seq("stat", 0o444, &STAT_SEQ_OPS));
 
         // Custom-ops files (`proc_create_file`).
-        let _ = proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS);
+        report_err(
+            "ioports",
+            proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS),
+        );
 
         // Fixed symlinks (`proc_symlink`).
-        let _ = proc_symlink("mounts", b"self/mounts");
-        let _ = proc_symlink("net", b"self/net");
+        report_err("mounts", proc_symlink("mounts", b"self/mounts"));
+        report_err("net", proc_symlink("net", b"self/net"));
 
-        let _ = register_sys();
-        let _ = register_sysvipc();
+        report_err("sys", register_sys());
     });
 }
 

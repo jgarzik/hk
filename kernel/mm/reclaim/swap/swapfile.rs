@@ -583,8 +583,17 @@ impl SwapInfo {
 
 // Swap device lookup
 
+/// Register `/proc/swaps` (Linux `procswaps_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("swaps", 0o444, None, proc_swaps)
+    {
+        crate::printkln!("ERR: procfs: swaps: {:?}", e);
+    }
+}
+
 /// Format `/proc/swaps` (Linux mm/swapfile.c swap_show)
-pub fn proc_swaps(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_swaps(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     const KB_PER_PAGE: u64 = PAGE_SIZE / 1024;
     let root = crate::fs::namei::nd_root().ok();

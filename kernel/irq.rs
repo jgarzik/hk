@@ -95,9 +95,18 @@ pub struct ChipInfo {
     pub flow: &'static str,
 }
 
+/// Register `/proc/interrupts` (Linux `proc_interrupts_init`).
+pub fn proc_init() {
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_single("interrupts", 0o444, None, proc_interrupts)
+    {
+        crate::printkln!("ERR: procfs: interrupts: {:?}", e);
+    }
+}
+
 /// `/proc/interrupts` (Linux show_interrupts): the lines with a handler,
 /// their counts per CPU, controller and handlers
-pub fn proc_interrupts(m: &mut SeqBuf) -> Result<(), KernelError> {
+fn proc_interrupts(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     const PREC: usize = 3;
     let cpus = crate::cpu::num_online_cpus();

@@ -1558,11 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: procfs entries are registered centrally** (C4). `proc::init`
-  names the generators of other subsystems (vmstat, slab, swaps,
-  partitions, irq, console, modules, ipc shm, loadavg, filesystems) and
-  discards each result with `let _`. Linux subsystems register their own
-  (proc_create_single_data). Let each init register, and report failure.
 - **fs: ops-trait boilerplate for want of defaults** (C4).
   `InodeOps::lookup` has no default; procfs impls each forward `setattr`
   to `proc_setattr`; directory `FileOps` impls each write a `read_iter`
