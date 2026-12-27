@@ -325,27 +325,14 @@ impl AutofsSbInfo {
         if st == 0 {
             Ok(())
         } else {
-            Err(errno_to_kernel_error(st.saturating_neg()))
+            let err = st.saturating_neg();
+            // Reject kernel-internal ERESTART* codes (>= 512) from a daemon.
+            let ke = (err < 512)
+                .then(|| KernelError::from_errno(err))
+                .flatten()
+                .unwrap_or(KernelError::NotFound);
+            Err(ke)
         }
-    }
-}
-
-fn errno_to_kernel_error(err: i32) -> KernelError {
-    match err {
-        1 => KernelError::NotPermitted,
-        2 => KernelError::NotFound,
-        5 => KernelError::Io,
-        12 => KernelError::OutOfMemory,
-        13 => KernelError::PermissionDenied,
-        16 => KernelError::Busy,
-        17 => KernelError::AlreadyExists,
-        19 => KernelError::NoDevice,
-        20 => KernelError::NotDirectory,
-        21 => KernelError::IsDirectory,
-        22 => KernelError::InvalidArgument,
-        36 => KernelError::NameTooLong,
-        95 => KernelError::OperationNotSupported,
-        _ => KernelError::NotFound,
     }
 }
 

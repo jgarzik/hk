@@ -1692,11 +1692,6 @@ layout (file splits and moves), C6 redesign.
   `fill_super` and `kill_sb`; many filesystems hand-write the same
   `StatFs`. Add libfs helpers: a uid/gid/mode options type and
   `simple_statfs(magic)` (Linux simple_statfs).
-- **fs: autofs keeps a private errno table** (C4).
-  `errno_to_kernel_error` (`fs/filesystems/autofs/mod.rs`) maps the
-  daemon's status through its own short table, anything else to ENOENT;
-  Linux autofs_wait returns the status unchanged. Use
-  `KernelError::from_errno` with an ENOENT fallback.
 - **fs: paired copies in `fs/open.rs`** (C4). `console_on_rootfs` and
   `attach_dev_null` both open a /dev node and install it on the stdio
   fds; `sys_close` and `close_deferred` repeat the take-from-table and
