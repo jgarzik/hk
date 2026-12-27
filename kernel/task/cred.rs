@@ -182,10 +182,57 @@ pub struct Cred {
     /// reference, pointed at a new uid's by `set_cred_ucounts` before a
     /// uid change is committed
     pub ucounts: UcountsRef,
+    /// Owning user namespace (Linux `cred->user_ns`): `None` represents
+    /// `INIT_USER_NS` so static `INIT_CRED` and `const fn` constructors need
+    /// no runtime allocation; active reference while listed is kept in
+    /// `TaskInner.user_ns` and moved by `commit_creds`.
+    pub user_ns: UserNsRef,
     /// Its deferred release once a task stops publishing it (Linux
     /// `cred->rcu`, `put_cred_rcu`): `TaskCred`'s retired references
     /// go through `put_rcu`
     pub rcu: CredRcu,
+}
+
+/// A [`Cred`]'s user namespace reference (Linux `cred->user_ns`).
+///
+/// `None` denotes the initial user namespace (`INIT_USER_NS`), keeping
+/// `Cred::root()` a `const fn` without touching `LazyLock` singletons.
+#[derive(Clone)]
+pub struct UserNsRef(Option<Arc<crate::ns::UserNamespace>>);
+
+impl UserNsRef {
+    pub const INIT: Self = Self(None);
+
+    pub fn from_arc(ns: Arc<crate::ns::UserNamespace>) -> Self {
+        Self(Some(ns))
+    }
+
+    pub fn get(&self) -> Arc<crate::ns::UserNamespace> {
+        self.0
+            .clone()
+            .unwrap_or_else(|| crate::ns::INIT_USER_NS.clone())
+    }
+}
+
+impl PartialEq for UserNsRef {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, Some(b)) | (Some(b), None) => b.level == 0,
+        }
+    }
+}
+
+impl Eq for UserNsRef {}
+
+impl fmt::Debug for UserNsRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            None => f.write_str("UserNsRef(init)"),
+            Some(ns) => write!(f, "UserNsRef(level={})", ns.level),
+        }
+    }
 }
 
 /// A [`Cred`]'s `RcuPuts`: a copy gets a fresh one, and it takes no
@@ -277,8 +324,14 @@ impl Cred {
             securebits: 0,
             groups: GroupInfo::EMPTY,
             ucounts: UcountsRef::INIT,
+            user_ns: UserNsRef::INIT,
             rcu: CredRcu::new(),
         }
+    }
+
+    /// This credential set's owning user namespace (Linux `cred->user_ns`).
+    pub fn user_ns(&self) -> Arc<crate::ns::UserNamespace> {
+        self.user_ns.get()
     }
 
     /// Create credentials for a specific user/group
@@ -312,6 +365,7 @@ impl Cred {
             securebits: 0,
             groups: GroupInfo::EMPTY,
             ucounts: UcountsRef::INIT,
+            user_ns: UserNsRef::INIT,
             rcu: CredRcu::new(),
         }
     }
@@ -396,7 +450,7 @@ pub fn commit_creds(new: PreparedCred) {
     if me.tid() == 0 {
         return; // The boot task keeps its static root credentials
     }
-    let (old_ucounts, ids_changed) = {
+    let (old_ucounts, ids_changed, user_ns_changed) = {
         // Objective credentials, not an override in force (Linux commit_creds
         // replaces real_cred and cred together).
         let g = crate::sync::rcu::read_lock();
@@ -407,8 +461,10 @@ pub fn commit_creds(new: PreparedCred) {
             || old.fsuid != new.fsuid
             || old.fsgid != new.fsgid
             || gains_caps;
-        (old.ucounts.clone(), ids_changed)
+        let user_ns_changed = old.user_ns != new.user_ns;
+        (old.ucounts.clone(), ids_changed, user_ns_changed)
     };
+    let new_user_ns = user_ns_changed.then(|| new.user_ns());
 
     if old_ucounts.uid() != new.uid {
         flag_nproc_exceeded(&new);
@@ -435,6 +491,10 @@ pub fn commit_creds(new: PreparedCred) {
     // SAFETY: the task itself
     unsafe { me.set_cred(new) };
 
+    if let Some(ns) = new_user_ns {
+        switch_cred_namespaces(&me, &ns);
+    }
+
     if moved {
         old_ucounts.dec(Ucount::Nproc, 1);
     }
@@ -456,7 +516,7 @@ pub fn copy_creds(clone_flags: u64, parent_cred: &Arc<Cred>) -> Result<Arc<Cred>
 /// changes): the active reference its credentials hold moves, under
 /// `TASKLIST`, as `TaskInner.user_ns` is written; the old namespace is
 /// dropped after it.
-pub fn switch_cred_namespaces(t: &Task, new: &Arc<crate::ns::UserNamespace>) {
+fn switch_cred_namespaces(t: &Task, new: &Arc<crate::ns::UserNamespace>) {
     let old = {
         let mut table = TASKLIST.write();
         let Some(mut v) = table.view_mut(t) else {

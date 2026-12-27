@@ -43,7 +43,12 @@ pub fn sys_unshare(flags: u64) -> KernelResult<()> {
     } else {
         None
     };
-    let new_ns = crate::ns::unshare_nsproxy(flags, new_fs.as_deref())?;
+    let new_cred = unshare_userns(flags)?;
+    let user_ns = new_cred
+        .as_ref()
+        .map(|c| c.user_ns())
+        .unwrap_or_else(crate::ns::current_user_ns);
+    let new_ns = crate::ns::unshare_nsproxy(flags, &user_ns, new_fs.as_deref())?;
 
     let me = current();
     // A new ipc namespace also leaves the undo list: the old
@@ -56,6 +61,9 @@ pub fn sys_unshare(flags: u64) -> KernelResult<()> {
     if let Some(ns) = new_ns {
         crate::ns::switch_task_namespaces(&me, ns);
     }
+    if let Some(cred) = new_cred {
+        super::cred::commit_creds(cred);
+    }
     if let Some(fs) = new_fs {
         crate::fs::init_task_fs(&me, fs);
     }
@@ -63,6 +71,18 @@ pub fn sys_unshare(flags: u64) -> KernelResult<()> {
         super::fdtable::init_task_fd(&me, fd);
     }
     Ok(())
+}
+
+/// Prepare credentials with a newly cloned user namespace for `CLONE_NEWUSER`
+/// (Linux `unshare_userns`).
+fn unshare_userns(flags: u64) -> KernelResult<Option<super::cred::PreparedCred>> {
+    if flags & CLONE_NEWUSER == 0 {
+        return Ok(None);
+    }
+    let mut cred = super::cred::prepare_creds()?;
+    let new_user_ns = crate::ns::UserNamespace::clone_ns(&cred.user_ns())?;
+    cred.user_ns = super::cred::UserNsRef::from_arc(new_user_ns);
+    Ok(Some(cred))
 }
 
 /// `flags` with the flags they imply: a user namespace is not shared

@@ -86,8 +86,8 @@ pub const CLONE_NS_FLAGS: u64 = CLONE_NEWNS
 // NsProxy - Namespace Proxy
 
 /// Namespace proxy - holds active references to all non-user namespaces for a
-/// task (and a passive reference to its user namespace, whose active reference
-/// is held by the task's credentials in `TaskInner.user_ns`).
+/// task. A task's user namespace lives on its credentials (`Cred.user_ns`),
+/// matching Linux `struct nsproxy` and `struct cred`.
 ///
 /// Like Linux's `struct nsproxy`, this is shared between threads
 /// that share namespaces. When a CLONE_NEW* flag is used, a new
@@ -111,10 +111,6 @@ pub struct NsProxy {
     /// the task's own is `Task::pid_ns`)
     pub pid_ns: NsActive<PidNamespace>,
 
-    /// User namespace (UID/GID mapping); the task's credentials hold the
-    /// active reference (`TaskInner.user_ns`)
-    pub user_ns: Arc<UserNamespace>,
-
     /// IPC namespace (SysV IPC isolation)
     pub ipc_ns: NsActive<IpcNamespace>,
 
@@ -132,7 +128,6 @@ impl NsProxy {
             uts_ns: NsActive::new_initial(INIT_UTS_NS.clone()),
             mnt_ns: NsActive::new_initial(INIT_MNT_NS.clone()),
             pid_ns: NsActive::new_initial(INIT_PID_NS.clone()),
-            user_ns: INIT_USER_NS.clone(),
             ipc_ns: NsActive::new_initial(INIT_IPC_NS.clone()),
             net_ns: ActiveNetRef::new(INIT_NET_NS.clone()),
             cgroup_ns: NsActive::new_initial(INIT_CGROUP_NS.clone()),
@@ -146,37 +141,34 @@ impl NsProxy {
             uts_ns: self.uts_ns.clone(),
             mnt_ns: self.mnt_ns.clone(),
             pid_ns: self.pid_ns.clone(),
-            user_ns: self.user_ns.clone(),
             ipc_ns: self.ipc_ns.clone(),
             net_ns: self.net_ns.clone(),
             cgroup_ns: self.cgroup_ns.clone(),
         }
     }
 
-    /// Copy this nsproxy, optionally creating new namespaces
+    /// Copy this nsproxy, optionally creating new non-user namespaces owned by
+    /// `user_ns` (Linux `create_new_namespaces`).
     ///
-    /// For each CLONE_NEW* flag set, create a new namespace.
-    /// For flags not set, share the existing namespace. `fs` is the fs
-    /// context a new mount namespace moves to the copies of its root's
-    /// and cwd's mounts. `self` is the caller's: CLONE_NEWPID is EINVAL
+    /// For each non-user `CLONE_NEW*` flag set, create a new namespace owned
+    /// by `user_ns`. For flags not set, share the existing namespace. `fs` is
+    /// the fs context a new mount namespace moves to the copies of its root's
+    /// and cwd's mounts. `self` is the caller's: `CLONE_NEWPID` is `EINVAL`
     /// unless the caller is in the pid namespace its children get.
-    pub fn copy(&self, flags: u64, fs: Option<&crate::fs::FsStruct>) -> KernelResult<Arc<Self>> {
-        // First: every new namespace is owned by it (Linux
-        // create_new_namespaces' user_ns, the new creds')
-        let user_ns = if flags & CLONE_NEWUSER != 0 {
-            UserNamespace::clone_ns(&self.user_ns)?
-        } else {
-            self.user_ns.clone()
-        };
-
+    pub fn copy(
+        &self,
+        flags: u64,
+        user_ns: &Arc<UserNamespace>,
+        fs: Option<&crate::fs::FsStruct>,
+    ) -> KernelResult<Arc<Self>> {
         let uts_ns = if flags & CLONE_NEWUTS != 0 {
-            NsActive::new_initial(self.uts_ns.clone_ns(&user_ns)?)
+            NsActive::new_initial(self.uts_ns.clone_ns(user_ns)?)
         } else {
             self.uts_ns.clone()
         };
 
         let mnt_ns = if flags & CLONE_NEWNS != 0 {
-            NsActive::new_initial(self.mnt_ns.clone_ns(fs, &user_ns)?)
+            NsActive::new_initial(self.mnt_ns.clone_ns(fs, user_ns)?)
         } else {
             self.mnt_ns.clone()
         };
@@ -193,19 +185,19 @@ impl NsProxy {
             if !inside {
                 return Err(KernelError::InvalidArgument);
             }
-            NsActive::new_initial(PidNamespace::clone_ns(self.pid_ns.passive(), &user_ns)?)
+            NsActive::new_initial(PidNamespace::clone_ns(self.pid_ns.passive(), user_ns)?)
         } else {
             self.pid_ns.clone()
         };
 
         let ipc_ns = if flags & CLONE_NEWIPC != 0 {
-            NsActive::new_initial(self.ipc_ns.clone_ns(&user_ns)?)
+            NsActive::new_initial(self.ipc_ns.clone_ns(user_ns)?)
         } else {
             self.ipc_ns.clone()
         };
 
         let net_ns = if flags & CLONE_NEWNET != 0 {
-            ActiveNetRef::new(self.net_ns.clone_ns(&user_ns)?)
+            ActiveNetRef::new(self.net_ns.clone_ns(user_ns)?)
         } else {
             self.net_ns.clone()
         };
@@ -216,7 +208,7 @@ impl NsProxy {
             let cg = crate::task::current::current().cgroup.lock().clone();
             NsActive::new_initial(
                 self.cgroup_ns
-                    .clone_ns(cg.unwrap_or_else(|| self.cgroup_ns.root()), &user_ns)?,
+                    .clone_ns(cg.unwrap_or_else(|| self.cgroup_ns.root()), user_ns)?,
             )
         } else {
             self.cgroup_ns.clone()
@@ -226,7 +218,6 @@ impl NsProxy {
             uts_ns,
             mnt_ns,
             pid_ns,
-            user_ns,
             ipc_ns,
             net_ns,
             cgroup_ns,
@@ -283,16 +274,17 @@ fn may_create_namespaces(ns_flags: u64) -> bool {
 }
 
 /// The namespaces a child of the caller gets (Linux copy_namespaces,
-/// reading current->nsproxy lock-free): new ones for the CLONE_NEW*
-/// flags, else the caller's. `child_fs` is
-/// the child's fs context, moved to the copies of its root's and cwd's
-/// mounts in a new mount namespace. Built before the child is visible,
-/// so a failure leaves nothing behind.
+/// reading current->nsproxy lock-free): new ones for the non-user CLONE_NEW*
+/// flags (owned by `user_ns`, the child's credentials' user namespace), else
+/// the caller's. `child_fs` is the child's fs context, moved to the copies of
+/// its root's and cwd's mounts in a new mount namespace. Built before the
+/// child is visible, so a failure leaves nothing behind.
 pub fn fork_nsproxy(
     flags: u64,
+    user_ns: &Arc<UserNamespace>,
     child_fs: Option<&crate::fs::FsStruct>,
 ) -> KernelResult<Arc<NsProxy>> {
-    let ns_flags = flags & CLONE_NS_FLAGS;
+    let ns_flags = flags & (CLONE_NS_FLAGS & !CLONE_NEWUSER);
     // CLONE_NEWNS with a shared fs struct was refused before any work
     // (`fork::clone_flags_ok`, Linux copy_process); the child's own
     // copy follows its new mounts
@@ -310,7 +302,7 @@ pub fn fork_nsproxy(
     if ns_flags == 0 {
         return Ok(parent_ns);
     }
-    parent_ns.copy(ns_flags, child_fs)
+    parent_ns.copy(ns_flags, user_ns, child_fs)
 }
 
 // Accessor Functions (for syscall handlers)
@@ -348,21 +340,19 @@ pub fn current_cgroup_ns() -> Arc<CgroupNamespace> {
         .unwrap_or_else(|| INIT_CGROUP_NS.clone())
 }
 
-/// Get current task's user namespace
-///
-/// Returns the user namespace for the calling task, or the init
-/// namespace if no namespace context is set.
+/// Get current task's user namespace (from its credentials, Linux
+/// `current_user_ns`).
 pub fn current_user_ns() -> Arc<UserNamespace> {
-    current()
-        .nsproxy()
-        .map(|ns| ns.user_ns.clone())
-        .unwrap_or_else(|| INIT_USER_NS.clone())
+    crate::task::with_current_cred(crate::task::Cred::user_ns)
 }
 
 /// `ns` is one of the caller's own namespaces (Linux
 /// is_current_namespace): its nsproxy's, its credentials' user
 /// namespace, its own pid namespace (Linux task_active_pid_ns)
 pub fn is_current_namespace(ns: &NsRef) -> bool {
+    if let NsRef::User(n) = ns {
+        return Arc::ptr_eq(n, &current_user_ns());
+    }
     let np = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
     match ns {
         NsRef::Mnt(n) => Arc::ptr_eq(n, np.mnt_ns.passive()),
@@ -370,7 +360,7 @@ pub fn is_current_namespace(ns: &NsRef) -> bool {
         NsRef::Ipc(n) => Arc::ptr_eq(n, np.ipc_ns.passive()),
         NsRef::Net(n) => Arc::ptr_eq(n.passive(), np.net_ns.passive()),
         NsRef::Pid(n) => core::ptr::eq(Arc::as_ptr(n), crate::task::pid::current_pid_ns()),
-        NsRef::User(n) => Arc::ptr_eq(n, &np.user_ns),
+        NsRef::User(_) => unreachable!(),
         NsRef::Cgroup(n) => Arc::ptr_eq(n, np.cgroup_ns.passive()),
     }
 }
@@ -394,17 +384,18 @@ pub fn current_net_ns() -> NetRef {
         .unwrap_or_else(|| INIT_NET_NS.clone())
 }
 
-/// The namespaces unshare(2) moves the caller to for the CLONE_NEW*
-/// flags in `flags`, None for none (Linux unshare_userns and
-/// unshare_nsproxy_namespaces): not yet installed. `fs` is the fs
-/// context the caller will have, moved to the copies of its root's and
-/// cwd's mounts in a new mount namespace. EPERM without CAP_SYS_ADMIN
-/// for any but a user namespace; ENOMEM, ENOSPC.
+/// The non-user namespaces unshare(2) moves the caller to for the
+/// `CLONE_NEW*` flags in `flags` (owned by `user_ns`), `None` if no
+/// non-user namespace flag is set (Linux `unshare_nsproxy_namespaces`):
+/// not yet installed. `fs` is the fs context the caller will have, moved
+/// to the copies of its root's and cwd's mounts in a new mount namespace.
+/// `EPERM` without `CAP_SYS_ADMIN`; `ENOMEM`, `ENOSPC`.
 pub fn unshare_nsproxy(
     flags: u64,
+    user_ns: &Arc<UserNamespace>,
     fs: Option<&crate::fs::FsStruct>,
 ) -> KernelResult<Option<Arc<NsProxy>>> {
-    let ns_flags = flags & CLONE_NS_FLAGS;
+    let ns_flags = flags & (CLONE_NS_FLAGS & !CLONE_NEWUSER);
     if ns_flags == 0 {
         return Ok(None);
     }
@@ -412,16 +403,14 @@ pub fn unshare_nsproxy(
         return Err(KernelError::NotPermitted);
     }
     let cur = current().nsproxy().unwrap_or_else(|| INIT_NSPROXY.clone());
-    cur.copy(ns_flags, fs).map(Some)
+    cur.copy(ns_flags, user_ns, fs).map(Some)
 }
 
-/// Switch task `t`'s namespaces to a new nsproxy
+/// Switch task `t`'s non-user namespaces to a new nsproxy (Linux
+/// `switch_task_namespaces`).
 ///
-/// This atomically replaces the task's nsproxy. Used by both
-/// unshare() and setns(). A new user namespace is the task's
-/// credentials' too, which move their active reference to it (Linux
-/// commit_creds -> switch_cred_namespaces).
+/// Atomically replaces `Task.nsproxy`. Used by both `unshare()` and
+/// `setns()`. User namespace changes go through `cred::commit_creds`.
 pub fn switch_task_namespaces(t: &Task, new_ns: Arc<NsProxy>) {
-    crate::task::cred::switch_cred_namespaces(t, &new_ns.user_ns);
     init_task_ns(t, new_ns);
 }

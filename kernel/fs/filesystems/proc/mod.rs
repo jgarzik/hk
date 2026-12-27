@@ -150,6 +150,10 @@ impl NamespaceType {
     /// Task `t`'s namespace of this type (Linux `ops->get`).
     pub fn get(&self, t: &crate::task::Task) -> Option<crate::ns::NsRef> {
         use crate::ns::NsRef;
+        if matches!(self, Self::User) {
+            let g = crate::sync::rcu::read_lock();
+            return Some(NsRef::User(t.cred_rcu(&g).user_ns()));
+        }
         let ns = task_nsproxy(t)?;
         Some(match self {
             Self::Net => NsRef::Net(ns.net_ns.to_net_ref()),
@@ -162,7 +166,7 @@ impl NamespaceType {
                 }
                 NsRef::Pid(ns.pid_ns.passive().clone())
             }
-            Self::User => NsRef::User(ns.user_ns.clone()),
+            Self::User => unreachable!(),
             Self::Mnt => NsRef::Mnt(ns.mnt_ns.passive().clone()),
             Self::Cgroup => NsRef::Cgroup(ns.cgroup_ns.passive().clone()),
         })

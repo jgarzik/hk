@@ -1861,12 +1861,6 @@ layout (file splits and moves), C6 redesign.
   whatever the value size. Linux array_map_alloc uses one flat value
   area. One contiguous buffer with plain element copies, or a small
   striped lock set; update `doc/LOCKING.md`.
-- **ns: `NsProxy` carries a copy of the user namespace of the task**
-  (C4). `NsProxy.user_ns` (`ns/mod.rs`) duplicates the one the
-  credentials own; `switch_task_namespaces` updates both, and they can
-  disagree if a path changes one alone. Linux struct nsproxy has none.
-  Remove the field; pass the new user namespace explicitly and read it
-  from the credentials.
 - **seccomp: every filtered syscall takes the shared siglock** (C4).
   `secure_computing_in` (`seccomp/check.rs`) calls `lock_task_sighand`
   and clones the filter `Arc` per syscall, so all threads of a sandboxed

@@ -31,7 +31,7 @@ use crate::util::kalloc::try_arc;
 use super::pde::emit_dots;
 use super::{
     FD_INO, FDINFO_INO, NamespaceType, ProcPid, ProcfsInodeData, alive, array, mounts, opts,
-    pid_ino, proc_net, proc_setattr, set_data, task_files, task_mm, task_mmu, task_nsproxy,
+    pid_ino, proc_net, proc_setattr, set_data, task_files, task_mm, task_mmu,
 };
 
 // PidEntry Table Model (Linux `fs/proc/base.c`: `struct pid_entry`)
@@ -1827,9 +1827,8 @@ pub(super) fn pid_update_inode(inode: &Inode) {
 }
 
 fn task_user_ns(t: &TaskRef) -> Arc<crate::ns::UserNamespace> {
-    task_nsproxy(t)
-        .map(|ns| ns.user_ns.clone())
-        .unwrap_or_else(|| crate::ns::INIT_USER_NS.clone())
+    let g = crate::sync::rcu::read_lock();
+    t.cred_rcu(&g).user_ns()
 }
 
 // --- Writable `/proc/<pid>/*` read/write handlers ---

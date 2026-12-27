@@ -867,7 +867,13 @@ fn alloc_task_struct(spec: &CopySpec<'_>) -> KernelResult<UnpublishedTask> {
 fn fork_creds(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<NprocCharge> {
     use crate::task::clone_flags::*;
     let parent_cred = me.cred_arc();
-    let cred = crate::task::copy_creds(flags, &parent_cred)?;
+    let mut cred = crate::task::copy_creds(flags, &parent_cred)?;
+    if flags & CLONE_NEWUSER != 0 {
+        let user_ns = crate::ns::UserNamespace::clone_ns(&parent_cred.user_ns())?;
+        Arc::get_mut(&mut cred)
+            .expect("CLONE_NEWUSER excludes CLONE_THREAD")
+            .user_ns = crate::task::cred::UserNsRef::from_arc(user_ns);
+    }
     // Its keyrings, made before it is visible
     let parent_keys = me.keyrings.lock().clone();
     let keys = crate::keys::keyring::fork_keyrings(
@@ -1131,9 +1137,10 @@ pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
                 delay,
             });
             copy_mm(guard.task_mut(), &me, config.flags)?;
-            let child_ns = crate::ns::fork_nsproxy(config.flags, guard.fs_ref())?;
+            let child_user_ns = guard.task().cred_arc().user_ns();
+            let child_ns = crate::ns::fork_nsproxy(config.flags, &child_user_ns, guard.fs_ref())?;
             if let Some(inner) = guard.task_mut().inner.get_mut() {
-                inner.user_ns = Some(crate::ns::NsActive::new_initial(child_ns.user_ns.clone()));
+                inner.user_ns = Some(crate::ns::NsActive::new_initial(child_user_ns));
             }
             guard.set_nsproxy(child_ns);
             if let Some(io) = crate::block::ioprio::fork_io(config.flags & CLONE_IO != 0)? {
