@@ -302,7 +302,7 @@ pub fn create_session(caller_pid: Pid) -> KernelResult<Pid> {
     let old = table.change_pids(caller_pid, &pid, Some(&pid));
     let old_tty = table
         .get(caller_pid)
-        .and_then(|l| l.signal())
+        .and_then(|l| l.task.signal())
         .and_then(|s| crate::tty::jobctrl::proc_take_tty(s));
     drop(table);
     drop((old, old_tty));

@@ -803,7 +803,7 @@ pub struct Task {
     /// when the task gets it, in the TASKLIST section that lists it,
     /// and fixed for the task's life: the group's pending set, limits,
     /// timers and exit state are reached through it with no TASKLIST
-    cpu_group: spin::Once<Arc<crate::signal::SignalStruct>>,
+    signal: spin::Once<Arc<crate::signal::SignalStruct>>,
     /// Voluntary context switches (task yielded or slept)
     pub nvcsw: AtomicU64,
     /// Involuntary context switches (preempted by scheduler)
@@ -1642,7 +1642,7 @@ macro_rules! task_literal {
             stime: AtomicU64::new(0),
             prev_cputime: sched::cputime::PrevCputime::new(),
             cpu_next: [const { AtomicU64::new(crate::time::cpu_timer::NONE) }; 3],
-            cpu_group: spin::Once::new(),
+            signal: spin::Once::new(),
             nvcsw: AtomicU64::new(0),
             nivcsw: AtomicU64::new(0),
             min_flt: AtomicU64::new(0),
@@ -1838,7 +1838,7 @@ impl Task {
         ns: &crate::ns::PidNamespace,
         g: &crate::sync::rcu::RcuReadGuard,
     ) -> u32 {
-        match self.cpu_group() {
+        match self.signal() {
             Some(s) => s.leader_pid.read(g).map_or(0, |p| p.nr_ns(ns)),
             // A root number, a u32 (pid_max)
             None if ns.level == 0 => self.pid as u32,
@@ -1872,7 +1872,7 @@ impl Task {
     /// under `g`; none for a kernel thread and once its group is
     /// released
     pub fn pgrp_rcu<'g>(&'g self, g: &'g crate::sync::rcu::RcuReadGuard) -> Option<&'g pid::Pid> {
-        self.cpu_group()?.pgrp.read(g)
+        self.signal()?.pgrp.read(g)
     }
 
     /// Its session (Linux task_session: signal->pids[PIDTYPE_SID]),
@@ -1881,7 +1881,7 @@ impl Task {
         &'g self,
         g: &'g crate::sync::rcu::RcuReadGuard,
     ) -> Option<&'g pid::Pid> {
-        self.cpu_group()?.session.read(g)
+        self.signal()?.session.read(g)
     }
 
     /// Its pid namespace, a counted reference (Linux
@@ -2200,13 +2200,13 @@ impl Task {
     }
 
     /// Its thread group's SignalStruct (none for kernel threads)
-    pub fn cpu_group(&self) -> Option<&Arc<crate::signal::SignalStruct>> {
-        self.cpu_group.get()
+    pub fn signal(&self) -> Option<&Arc<crate::signal::SignalStruct>> {
+        self.signal.get()
     }
 
     /// Record the thread group's SignalStruct (once, when assigned)
-    pub fn set_cpu_group(&self, s: &Arc<crate::signal::SignalStruct>) {
-        self.cpu_group.call_once(|| s.clone());
+    pub fn set_signal(&self, s: &Arc<crate::signal::SignalStruct>) {
+        self.signal.call_once(|| s.clone());
     }
 
     /// Start time (monotonic ns)

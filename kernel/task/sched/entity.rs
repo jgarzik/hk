@@ -361,7 +361,7 @@ pub fn update_se(t: &crate::task::Task, e: &mut SeRq, now: u64) -> u64 {
     // Under the rq lock: a load and a store (Linux
     // se->sum_exec_runtime += delta)
     crate::sync::Sole::sole_add(&t.se.sum_exec_runtime, delta);
-    if let Some(g) = t.cpu_group() {
+    if let Some(g) = t.signal() {
         g.cputimer.account_exec_runtime(delta);
     }
     delta

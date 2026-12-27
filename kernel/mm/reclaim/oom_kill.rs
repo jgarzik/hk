@@ -200,7 +200,7 @@ pub fn oom_badness(t: &Task, totalpages: u64) -> Option<i64> {
     if oom_unkillable_task(t) {
         return None;
     }
-    let adj = t.cpu_group()?.oom_score_adj();
+    let adj = t.signal()?.oom_score_adj();
     if adj <= OOM_SCORE_ADJ_MIN {
         return None;
     }
@@ -284,7 +284,7 @@ fn oom_evaluate(t: &Task, totalpages: u64) -> Eval {
     // (`MMF_OOM_SKIP`), wait for it instead of killing a bystander
     // (Linux `tsk_is_oom_victim`). This holds even after SIGKILL is
     // dequeued and `exit_mm()` drops `mm_users` to 0.
-    if let Some(reaped) = t.cpu_group().and_then(|s| s.oom_victim_reaped()) {
+    if let Some(reaped) = t.signal().and_then(|s| s.oom_victim_reaped()) {
         return if reaped { Eval::Skip } else { Eval::Abort };
     }
     // A task that is dying of something else is a candidate like any
@@ -300,7 +300,7 @@ fn oom_evaluate(t: &Task, totalpages: u64) -> Eval {
 #[cfg(not(test))]
 pub fn current_is_victim() -> bool {
     crate::task::current::current()
-        .cpu_group()
+        .signal()
         .is_some_and(|s| s.oom_victim_reaped().is_some())
 }
 
@@ -318,7 +318,7 @@ pub fn current_is_victim() -> bool {
 /// is no dump under way to exclude (Linux sig->core_state).
 #[cfg(not(test))]
 fn task_exiting(t: &Task) -> bool {
-    let Some(sig) = t.cpu_group() else {
+    let Some(sig) = t.signal() else {
         return false;
     };
     if matches!(sig.group_exit(), crate::signal::GroupExit::Exit(_)) {
@@ -376,7 +376,7 @@ fn task_will_free_mem(t: &Task) -> Option<Arc<Mm>> {
 /// from the reserves.
 #[cfg(not(test))]
 fn mark_oom_victim(t: &Task, mm: Arc<Mm>) {
-    if let Some(sig) = t.cpu_group() {
+    if let Some(sig) = t.signal() {
         sig.set_oom_mm(mm);
     }
 }
@@ -572,7 +572,7 @@ fn oom_kill_process(victim: &Task, scope: &OomScope) -> bool {
         );
         return false;
     };
-    let adj = victim.cpu_group().map_or(0, |s| s.oom_score_adj());
+    let adj = victim.signal().map_or(0, |s| s.oom_score_adj());
     mark_oom_victim(victim, mm.clone());
     let comm_raw = victim.task_lock().comm();
     let comm = crate::fs::name::Escaped(until_nul(&comm_raw));

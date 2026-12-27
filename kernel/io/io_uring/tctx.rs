@@ -99,8 +99,10 @@ impl Scope {
 /// exit sets too before its requests are cancelled,
 /// `SignalStruct::sync_exit`)
 fn group_exiting() -> bool {
-    use crate::signal::{GroupExit, get_task_signal_struct};
-    get_task_signal_struct(&current()).is_none_or(|s| matches!(s.group_exit(), GroupExit::Exit(_)))
+    use crate::signal::GroupExit;
+    current()
+        .signal()
+        .is_none_or(|s| matches!(s.group_exit(), GroupExit::Exit(_)))
 }
 
 /// A task's io-wq and whether a cancel began (Linux tctx->io_wq,

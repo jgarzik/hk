@@ -1221,11 +1221,11 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
 fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
     use crate::task::sched::{SleepState, schedule, set_current_state};
 
-    let Some(sig) = crate::signal::get_task_signal_struct(me) else {
+    let Some(sig) = me.signal() else {
         return Ok(());
     };
     if exec_waits(me) {
-        if !crate::signal::start_exec_and_zap(me, &sig) {
+        if !crate::signal::start_exec_and_zap(me, sig) {
             return Err(KernelError::WouldBlock);
         }
         // Woken by each release of one of its threads and by its
@@ -1243,7 +1243,7 @@ fn de_thread(me: &crate::task::Task) -> KernelResult<()> {
             schedule();
         };
         set_current_state(SleepState::Running);
-        crate::signal::end_exec(me, &sig);
+        crate::signal::end_exec(me, sig);
         r?;
     }
     // Released after TASKLIST: the old leader and exited threads
@@ -1475,7 +1475,7 @@ fn begin_new_exec_state(
         return Err(e);
     }
     if secure
-        && let Some(sig) = crate::signal::get_task_signal_struct(&current())
+        && let Some(sig) = current().signal()
         && let Some(r) = sig.get_rlimit(crate::task::rlimit::RLIMIT_STACK)
         && r.rlim_cur > STK_LIM
     {

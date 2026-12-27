@@ -674,9 +674,7 @@ fn clone_flags_ok(config: &CloneConfig, me: &Cur) -> KernelResult<()> {
     }
     // A pid namespace's init cannot make a sibling (CLONE_PARENT with
     // SIGNAL_UNKILLABLE)
-    if flags & CLONE_PARENT != 0
-        && crate::signal::get_task_signal_struct(me).is_some_and(|s| s.unkillable())
-    {
+    if flags & CLONE_PARENT != 0 && me.signal().is_some_and(|s| s.unkillable()) {
         return Err(KernelError::InvalidArgument);
     }
     // A thread stays in its group's pid namespace: CLONE_THREAD with
@@ -1611,7 +1609,7 @@ mod tests {
             let table = TASKLIST.read();
             let view = table.get(tid).expect("task listed in TASKLIST");
             assert!(view.sighand().is_some());
-            assert!(view.signal().is_some());
+            assert!(view.task.signal().is_some());
         }
 
         // Clean up global state created by this test.

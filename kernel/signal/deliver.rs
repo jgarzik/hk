@@ -148,7 +148,7 @@ pub fn send_timer_sigqueue(
         };
         match ty {
             PidType::Pid => state.pending.queue(e),
-            PidType::Tgid | PidType::Pgid => match task.cpu_group() {
+            PidType::Tgid | PidType::Pgid => match task.signal() {
                 Some(s) => s.shared(&g).queue(e),
                 None => {
                     q = Some(e);
@@ -198,7 +198,7 @@ pub fn queue_timer_locked(
     let exiting = t.has_flag(crate::task::pf::EXITING);
     let ours = core::ptr::eq(t.sighand.as_ptr(), g.owner());
     let Some(group) = t
-        .cpu_group()
+        .signal()
         .filter(|_| ours && !(exiting && ty == PidType::Pid))
     else {
         return Err(q);
@@ -229,7 +229,7 @@ pub fn queue_timer_locked(
 pub fn cleanup_ignored(t: &crate::time::posix_timer::PosixTimer) {
     let me = crate::task::current::current();
     let rcu = crate::sync::rcu::read_lock();
-    if let (Some(g), Some(s)) = (lock_task_sighand(&me, &rcu), me.cpu_group())
+    if let (Some(g), Some(s)) = (lock_task_sighand(&me, &rcu), me.signal())
         && let Some(r) = s.ignored_timers(&g).remove(t)
     {
         crate::sync::rcu::put_rcu(r);

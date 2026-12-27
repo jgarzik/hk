@@ -17,7 +17,6 @@
 //! - Fork creates independent rlimit copies
 //! - prlimit64 can modify another process's rlimits
 
-use crate::signal::get_task_signal_struct;
 use crate::task::Task;
 use crate::task::current::{current, with_current_cred};
 use crate::uaccess::UserPtr;
@@ -154,7 +153,7 @@ pub fn init_rlimits() -> [RLimit; RLIM_NLIMITS] {
 /// Task `t`'s limit for `resource`: None for a kernel thread (it has
 /// no signal struct) or an unknown resource
 pub fn get_task_rlimit(t: &Task, resource: u32) -> Option<RLimit> {
-    let signal = get_task_signal_struct(t)?;
+    let signal = t.signal()?;
     signal.get_rlimit(resource)
 }
 
@@ -162,11 +161,11 @@ pub fn get_task_rlimit(t: &Task, resource: u32) -> Option<RLimit> {
 /// EPERM for an unprivileged raise of the hard limit; ESRCH for a
 /// kernel thread); the limit it replaced, read in the same hold as the store
 pub fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLimit> {
-    let signal = get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
+    let signal = t.signal().ok_or(KernelError::NoProcess)?;
     let old = signal.set_rlimit(resource, new)?;
     // A finite CPU limit is watched from now (Linux update_rlimit_cpu)
     if resource == RLIMIT_CPU {
-        crate::time::cpu_timer::rlimit_cpu_changed(&signal, t.pid);
+        crate::time::cpu_timer::rlimit_cpu_changed(signal, t.pid);
     }
     Ok(old)
 }

@@ -170,7 +170,7 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
         return Some((report, unhash_thread(table, tid, z)));
     }
     // The reaper's cutime/cstime
-    if let Some(s) = current().cpu_group().cloned() {
+    if let Some(s) = current().signal().cloned() {
         s.add_child_times(table, (report.2, report.3));
     }
     let gone = reap_locked(table, tid);
@@ -195,7 +195,7 @@ fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
         crate::task::sched::cputime::task_cputime_adjusted(z.task)
     };
     if z.leader
-        && let Some(s) = z.signal()
+        && let Some(s) = z.task.signal()
     {
         let (cu, cs) = s.child_times(table);
         utime = utime.saturating_add(cu);
@@ -209,7 +209,7 @@ fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
 /// The wait status a zombie leader reports (Linux wait_task_zombie):
 /// the group's exit status after a group exit, else its own
 fn group_status(t: &TaskView<'_>, own: i32) -> i32 {
-    match t.signal().map(|s| s.group_exit()) {
+    match t.task.signal().map(|s| s.group_exit()) {
         Some(crate::signal::GroupExit::Exit(code)) => code,
         _ => own,
     }
@@ -300,7 +300,7 @@ pub fn wait_jobctl(
         if t.is_zombie() && !group_pending(&table, t.task.pid, &[t.task.tid()]) {
             return None;
         }
-        let s = t.signal()?;
+        let s = t.task.signal()?;
         let uid = t.cred_arc().uid.raw();
         // Under its siglock (Linux wait_task_stopped/continued)
         let g = crate::signal::lock_sighand_in(t.task, &table)?;
@@ -480,7 +480,7 @@ fn find_reaper(table: &GlobalTaskTable, me: &TaskRef) -> Option<TaskRef> {
         if v.thread_pid_ref().map(|p| p.level) != level {
             break;
         }
-        if v.signal().is_some_and(|s| s.subreaper())
+        if v.task.signal().is_some_and(|s| s.subreaper())
             && let Some(r) = live_thread(table, t.pid)
         {
             return Some(r);
@@ -532,7 +532,7 @@ fn exit_notify(tid: Tid, status: i32, group_dead: bool) {
     // An exec in its group waits for it to leave or, as the leader, to
     // be a zombie (Linux exit_notify: notify_count < 0 ->
     // wake_up_process(group_exec_task))
-    if let Some(s) = current().cpu_group() {
+    if let Some(s) = current().signal() {
         wake_exec(s);
     }
 }
@@ -614,7 +614,7 @@ impl Unhashed {
     fn finish(self) {
         if let Some((t, pid)) = self.thread {
             crate::fs::filesystems::proc::proc_flush_pid(&t, pid);
-            if let Some(s) = t.cpu_group() {
+            if let Some(s) = t.signal() {
                 wake_exec(s);
             }
             drop(t);
@@ -836,7 +836,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // status the group's before anything else, so the steps below
         // see a group that is exiting (Linux do_exit:
         // synchronize_group_exit)
-        if let Some(s) = crate::signal::get_task_signal_struct(&current()) {
+        if let Some(s) = current().signal() {
             s.sync_exit(&current(), status);
         }
         // A tracer that asked sees the exit first, the exit code its
@@ -858,8 +858,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // Exactly one thread, the one taking the group's live count to
         // zero, does the group-level exit work (Linux do_exit:
         // group_dead = atomic_dec_and_test(&signal->live))
-        group_dead =
-            crate::signal::get_task_signal_struct(&current()).is_none_or(|s| s.thread_exiting());
+        group_dead = current().signal().is_none_or(|s| s.thread_exiting());
 
         // Nothing reaps orphans or keeps userspace going without the
         // global init: its death is fatal, and loud (Linux do_exit:
@@ -923,8 +922,8 @@ pub fn exit_current(status: Option<i32>) -> ! {
 
         // The group's last thread deletes its timers (Linux exit_itimers
         // when group_dead)
-        if group_dead && let Some(sig) = crate::signal::get_task_signal_struct(&current()) {
-            crate::time::posix_timer::exit_itimers(&sig);
+        if group_dead && let Some(sig) = current().signal() {
+            crate::time::posix_timer::exit_itimers(sig);
         }
 
         // Clean up robust futex list for exiting task

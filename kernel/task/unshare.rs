@@ -137,7 +137,7 @@ fn single_threaded(me: &Cur) -> bool {
     let Some(mm) = me.mm() else {
         return true;
     };
-    if crate::signal::get_task_signal_struct(me).is_some_and(|s| s.live() != 1) {
+    if me.signal().is_some_and(|s| s.live() != 1) {
         return false;
     }
     if mm.users() == 1 {

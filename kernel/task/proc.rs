@@ -197,7 +197,7 @@ pub fn sys_wait4(
     // Sleep on the group's wait_chldexit until a matching child is
     // reportable (Linux do_wait)
     let sig = super::current::current()
-        .cpu_group()
+        .signal()
         .cloned()
         .ok_or(KernelError::NoChild)?;
     let wq = &sig.wait_chldexit;
@@ -387,7 +387,7 @@ pub fn sys_waitid(
     let (wait_pid, nohang) = waitid_resolve_target(idtype, id, options & WNOHANG != 0)?;
 
     let sig = super::current::current()
-        .cpu_group()
+        .signal()
         .cloned()
         .ok_or(KernelError::NoChild)?;
     let wq = &sig.wait_chldexit;

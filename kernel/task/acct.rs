@@ -359,7 +359,7 @@ fn write_record(file: &File, ns: &PidNamespace, t: &Task, task_info: &TaskInfo, 
     // SIGXFSZ, no lost record): unlimited across the write (Linux
     // do_acct_process)
     use crate::task::rlimit::{RLIM_INFINITY, RLIMIT_FSIZE};
-    let sig = crate::signal::get_task_signal_struct(t);
+    let sig = t.signal();
     let old = sig
         .as_ref()
         .map(|s| s.swap_rlimit_cur(RLIMIT_FSIZE, RLIM_INFINITY));

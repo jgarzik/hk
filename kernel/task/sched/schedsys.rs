@@ -126,7 +126,7 @@ fn set_one_prio(
     // signal struct borrowed: the caller may hold TASKLIST, under
     // which nothing is released)
     let rlim = t
-        .cpu_group()
+        .signal()
         .and_then(|s| s.get_rlimit(crate::task::rlimit::RLIMIT_NICE))
         .map_or(crate::task::rlimit::RLIM_INFINITY, |r| r.rlim_cur);
     let lower = niceval < cur_nice;

@@ -274,7 +274,7 @@ pub fn tick(t: &crate::task::Task) {
     let armed = t.cpu_next.iter().any(|n| n.load(Ordering::Relaxed) != NONE);
     let mut due = armed && past(&crate::task::sched::cputime::task_cputime(t), &t.cpu_next);
     if !due {
-        due = t.cpu_group().is_some_and(|g| g.cputimer.due());
+        due = t.signal().is_some_and(|g| g.cputimer.due());
     }
     if due {
         t.set_tif(crate::task::tif::NOTIFY_RESUME);
@@ -291,7 +291,7 @@ pub fn run() {
     use crate::task::current;
     let me = current::current();
     let tid = me.tid();
-    let Some(sig) = me.cpu_group().cloned() else {
+    let Some(sig) = me.signal().cloned() else {
         return;
     };
     // Its samples as of the last charge (Linux check_thread_timers:

@@ -777,7 +777,8 @@ pub fn sig_unignore(
 /// ITIMER_REAL that is not running rearms a whole number of periods
 /// on (Linux posixtimer_rearm_itimer)
 pub fn rearm_itimer_real() {
-    let Some(sig) = crate::signal::get_task_signal_struct(&current()) else {
+    let me = current();
+    let Some(sig) = me.signal() else {
         return;
     };
     let t = &sig.itimers.real;
@@ -966,7 +967,7 @@ pub fn drop_timers(sig: &mut crate::signal::SignalStruct) {
 
 /// The timers of task `t`'s thread group (its SignalStruct's)
 fn with_timers<R>(t: &Task, f: impl FnOnce(&mut PosixTimerRegistry) -> R) -> Option<R> {
-    let sig = crate::signal::get_task_signal_struct(t)?;
+    let sig = t.signal()?;
     let r = f(&mut sig.posix_timers.lock());
     Some(r)
 }
@@ -1384,7 +1385,8 @@ fn it_real_fn(t: &HrTimer) {
 /// `f` on the current process's itimer `which` (a valid one); None for
 /// a task with no SignalStruct (never a syscall's caller)
 fn with_itimer<R>(which: i32, f: impl FnOnce(&PosixTimer) -> R) -> Option<R> {
-    let sig = crate::signal::get_task_signal_struct(&current())?;
+    let me = current();
+    let sig = me.signal()?;
     Some(f(sig.itimers.get(which)))
 }
 

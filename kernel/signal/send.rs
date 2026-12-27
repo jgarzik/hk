@@ -52,7 +52,7 @@ pub(super) fn sig_ignored(
 /// The current thread's group is a namespace init's, still
 /// SIGNAL_UNKILLABLE (Linux get_signal's check)
 pub(super) fn current_unkillable(me: &Task) -> bool {
-    get_task_signal_struct(me).is_some_and(|s| s.unkillable())
+    me.signal().is_some_and(|s| s.unkillable())
 }
 
 /// Linux sig_task_ignored for a protected init (`Send.init`): SIGKILL
@@ -250,7 +250,7 @@ impl Target {
 /// credentials under RCU, its ptrace flags racily (Linux sig_ignored
 /// reads t->ptrace under siglock)
 pub(super) fn target(t: &Task, g: &crate::sync::rcu::RcuReadGuard) -> Target {
-    let sig = t.cpu_group();
+    let sig = t.signal();
     let limit = sig.and_then(|s| s.get_rlimit(RLIMIT_SIGPENDING));
     Target {
         global: t.pid == 1,
@@ -501,7 +501,7 @@ fn send_locked(
     let mut group = None;
     let pending = match to.ty {
         PidType::Pid => &mut state.pending,
-        PidType::Tgid | PidType::Pgid => match t.cpu_group() {
+        PidType::Tgid | PidType::Pgid => match t.signal() {
             Some(s) => &mut group.insert(s.shared(g)).pending,
             None => return Sent::Dropped,
         },
@@ -538,9 +538,7 @@ fn drops(g: &SigGuard<'_>, t: &crate::task::Task, state: &TaskSignalState, to: &
     }
     match to.ty {
         PidType::Pid => state.pending.legacy(sig),
-        PidType::Tgid | PidType::Pgid => t
-            .cpu_group()
-            .is_none_or(|s| s.shared(g).pending.legacy(sig)),
+        PidType::Tgid | PidType::Pgid => t.signal().is_none_or(|s| s.shared(g).pending.legacy(sig)),
     }
 }
 
@@ -620,7 +618,7 @@ fn deliver(g: &SigGuard<'_>, p: &Task, sig: Signal, chosen: Option<Chosen>) {
 /// curr_target on, that wants `sig` (Linux complete_signal's loop over
 /// signal->thread_head): it becomes curr_target
 fn pick_thread(g: &SigGuard<'_>, p: &Task, sig: Signal) -> Option<TaskRef> {
-    let s = p.cpu_group()?;
+    let s = p.signal()?;
     s.threads(g).nth(1)?;
     let cur = s.shared(g).curr_target;
     let wants = |t: &&Task| wants_signal(g, t, sig);
@@ -940,7 +938,7 @@ fn fatal(g: &SigGuard<'_>, sig: Signal) -> bool {
 /// write), as the send's: it takes only the threads' Task.sig, so the
 /// whole kill completes in place (Linux under siglock).
 fn group_kill(g: &SigGuard<'_>, p: &Task, sig: Signal) {
-    let Some(s) = p.cpu_group() else {
+    let Some(s) = p.signal() else {
         return;
     };
     if !s.threads(g).any(|u| !u.has_flag(crate::task::pf::EXITING)) {
@@ -1044,7 +1042,9 @@ fn sigkill_task<'a>(
 /// Its signal state is set up (`install_fork_signal`), so a zap that ran
 /// before saw it or is seen here.
 pub fn zap_new_thread(parent: &Task, child: &Task) {
-    let dying = get_task_signal_struct(parent).is_some_and(|s| s.group_exit() != GroupExit::None);
+    let dying = parent
+        .signal()
+        .is_some_and(|s| s.group_exit() != GroupExit::None);
     let rcu = crate::sync::rcu::read_lock();
     if dying && let Some(g) = lock_task_sighand(child, &rcu) {
         drop(sigkill_task(&g, child));
@@ -1054,7 +1054,7 @@ pub fn zap_new_thread(parent: &Task, child: &Task) {
 /// The current thread's group is exiting, or another thread's exec is
 /// ending it (Linux signal_group_exit): it must die
 pub(super) fn group_dying(me: &Task) -> bool {
-    match get_task_signal_struct(me).map(|s| s.group_exit()) {
+    match me.signal().map(|s| s.group_exit()) {
         Some(GroupExit::Exit(_)) => true,
         Some(GroupExit::Exec(t)) => t != me.tid(),
         _ => false,
@@ -1076,7 +1076,7 @@ pub fn do_group_exit(status: i32) -> ! {
 /// zap_other_threads)
 fn group_exit_code(status: i32) -> i32 {
     let me = crate::task::current::current();
-    let Some(s) = me.cpu_group() else {
+    let Some(s) = me.signal() else {
         return status;
     };
     let rcu = crate::sync::rcu::read_lock();

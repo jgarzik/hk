@@ -627,10 +627,7 @@ fn ptrace_interrupt(target_pid: Pid) -> KernelResult<i64> {
         return Err(KernelError::NoProcess);
     }
     // Linux: !seized || !lock_task_sighand
-    let Some(sig_struct) = task
-        .cpu_group()
-        .filter(|_| v.task.ptrace() & PT_SEIZED != 0)
-    else {
+    let Some(sig_struct) = task.signal().filter(|_| v.task.ptrace() & PT_SEIZED != 0) else {
         return Err(KernelError::Io);
     };
     let sg = signal::lock_sighand_in(&task, &table).ok_or(KernelError::Io)?;
@@ -949,7 +946,7 @@ pub fn ptrace_stop_why(
         let Some(sg) = signal::lock_sighand_in(&me, &table) else {
             return (None, info);
         };
-        let sig_struct = me.cpu_group().cloned();
+        let sig_struct = me.signal().cloned();
         let mut g = sig_struct.as_ref().map(|s| s.jobctl(&sg));
         let mut s = signal::sig_of(&me, &sg);
         // Untraced, or killed: no stop (Linux: !current->ptrace ||
@@ -1368,7 +1365,7 @@ pub fn may_access_task(t: &Task, fscreds: bool) -> bool {
 /// the same signal_struct, which a task keeps until it is freed)
 pub(crate) fn same_thread_group(t: &Task) -> bool {
     let me = current::current();
-    match (t.cpu_group(), me.cpu_group()) {
+    match (t.signal(), me.signal()) {
         (Some(a), Some(b)) => alloc::sync::Arc::ptr_eq(a, b),
         _ => me.is(t),
     }

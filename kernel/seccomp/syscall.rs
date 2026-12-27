@@ -142,7 +142,7 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         }
 
         let nnp = cur.no_new_privs();
-        if tsync && let Some(group) = cur.cpu_group() {
+        if tsync && let Some(group) = cur.signal() {
             // Linux seccomp_can_sync_threads: every other live thread's
             // filter is ours or one ours stacks on; else that thread's tid.
             // Exiting threads have PF_EXITING set under this same siglock.
@@ -175,7 +175,7 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         cur.seccomp_mode
             .store(SECCOMP_MODE_FILTER, core::sync::atomic::Ordering::Release);
 
-        if tsync && let Some(group) = cur.cpu_group() {
+        if tsync && let Some(group) = cur.signal() {
             // Walk the group's thread list in place under siglock
             // (Linux seccomp_sync_threads: nothing allocated).
             for t in group.threads(&g) {

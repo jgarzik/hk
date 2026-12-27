@@ -188,7 +188,7 @@ fn cpu_clock_ns(pid: u64, thread: bool, which: u8, gettime: bool) -> Result<u64,
         let t = t
             .filter(|t| t.pid == pid)
             .ok_or(KernelError::InvalidArgument)?;
-        (pid, t.cpu_group().cloned())
+        (pid, t.signal().cloned())
     };
     // Linux cpu_clock_sample_group(start=false); a kernel thread (no
     // SignalStruct here; Linux gives it one) is its threads' sum

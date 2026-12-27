@@ -107,7 +107,7 @@ fn zap_pid_ns_processes(me: &TaskRef, ns: &PidNamespace) {
     // A reboot(2) inside sets what its parent sees
     let code = *ns.reboot.access(&TASKLIST.read());
     if code != 0
-        && let Some(s) = crate::signal::get_task_signal_struct(me)
+        && let Some(s) = me.signal()
     {
         s.set_exit_code(code);
     }
@@ -186,7 +186,7 @@ fn reap_ns(me: &TaskRef, ns: &PidNamespace, init_pids: u32) {
     use crate::task::exit::{has_children, reap_zombie_child_times};
     use crate::task::sched::{SleepState, schedule};
     use crate::task::wait_options::__WALL;
-    let Some(sig) = me.cpu_group().cloned() else {
+    let Some(sig) = me.signal().cloned() else {
         return;
     };
     let wq = &sig.wait_chldexit;

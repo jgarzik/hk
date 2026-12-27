@@ -617,7 +617,7 @@ impl AltStack {
 /// Per-task signal state (NOT shared via CLONE_SIGHAND)
 ///
 /// Each task has its own blocked mask and private pending signals; its
-/// thread group's are in its SignalStruct (`Task::cpu_group`, Linux
+/// thread group's are in its SignalStruct (`Task::signal`, Linux
 /// t->signal->shared_pending).
 pub struct TaskSignalState {
     /// Blocked signal mask
@@ -804,7 +804,7 @@ pub fn fork_signals_begin(me: &Task, thread: bool) -> KernelResult<ForkDelay> {
         return Ok(d);
     };
     let s = me.sig.borrow(&sg);
-    if !thread && let Some(g) = me.cpu_group() {
+    if !thread && let Some(g) = me.signal() {
         let mut gp = g.shared(&sg);
         // SAFETY: boxed (it never moves), and ForkDelay unlinks it
         // (`take`) before the box is freed
@@ -841,7 +841,7 @@ pub fn group_pending<'a>(
     g: &'a SigGuard<'_>,
     t: &'a Task,
 ) -> Option<crate::sync::InstanceRefMut<'a, GroupPending>> {
-    t.cpu_group().map(|s| s.shared(g))
+    t.signal().map(|s| s.shared(g))
 }
 
 /// Task `t`'s group's pending signals under `g` (empty with no group)
@@ -1009,7 +1009,7 @@ pub fn init_fresh_signal_locked(
         let [pg, ses] = pids;
         s.pgrp.replace(pg, table).defer_put();
         s.session.replace(ses, table).defer_put();
-        t.set_cpu_group(&s);
+        t.set_signal(&s);
         table.attach_pids(t);
     }
 }
@@ -1114,7 +1114,7 @@ where
 /// wake other threads that will, its group's thread list walked under
 /// its table's siglock `g` (Linux retarget_shared_pending)
 fn retarget(g: &SigGuard<'_>, t: &Task, which: SigSet) {
-    let Some(group) = t.cpu_group() else {
+    let Some(group) = t.signal() else {
         return;
     };
     let mut left = which;
@@ -1410,7 +1410,7 @@ pub fn install_fork_signal(
         if table.view(&me).is_some() {
             table.inherit_pids(&f.signal, &me);
         }
-        if let Some(ps) = table.view(&me).and_then(|p| p.signal().cloned()) {
+        if let Some(ps) = me.signal().cloned() {
             // One ctty lock at a time: it is a leaf
             let tty = ps.ctty.lock().tty();
             f.signal.ctty.lock().inherit(tty);
@@ -1418,7 +1418,7 @@ pub fn install_fork_signal(
         }
     }
     if table.view(child).is_some() {
-        child.set_cpu_group(&f.signal);
+        child.set_signal(&f.signal);
         // A new leader joins its group's and session's lists (Linux
         // copy_process: attach_pid PIDTYPE_PGID, PIDTYPE_SID)
         table.attach_pids(child);
@@ -1466,7 +1466,7 @@ pub fn exec_signals() -> Result<(), KernelError> {
             new.get(&mut table);
             // Its group's list (the caller alone, after de_thread) is
             // the new table's from now on
-            if let Some(s) = me.cpu_group() {
+            if let Some(s) = me.signal() {
                 s.set_owner(&mut table, &mut g, &new);
             }
             // Its own state follows its table (Linux: task fields under
@@ -1481,8 +1481,8 @@ pub fn exec_signals() -> Result<(), KernelError> {
     if let Some(h) = get_task_sighand(&me) {
         h.flush_handlers();
     }
-    if let Some(sig) = get_task_signal_struct(&me) {
-        crate::time::posix_timer::exec_timers(&sig);
+    if let Some(sig) = me.signal() {
+        crate::time::posix_timer::exec_timers(sig);
     }
     let _gone = with_task_sig_group(&me, |s, group| {
         // No stack, its flags kept (Linux begin_new_exec zeroes
@@ -1528,7 +1528,7 @@ pub fn do_sigaction(sig: Signal, new: SigAction) -> KernelResult<SigAction> {
     let mut g = lock_task_sighand(&me, &rcu).ok_or(KernelError::NoProcess)?;
     let ignores = new.ignores(sig);
     let old = core::mem::replace(&mut g[sig.idx()], new);
-    if let Some(s) = me.cpu_group() {
+    if let Some(s) = me.signal() {
         if ignores {
             flush_group_signal(&g, s, sig, &mut gone);
         } else if old.is_ignore() {

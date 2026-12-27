@@ -134,8 +134,8 @@ fn prctl_dumpable(option: i32, arg2: u64) -> KernelResult<i64> {
 }
 
 fn prctl_subreaper(option: i32, arg2: u64, int_ptr: UserPtr<i32>) -> KernelResult<i64> {
-    let sig = crate::signal::get_task_signal_struct(&crate::task::current::current())
-        .ok_or(KernelError::NoProcess)?;
+    let cur = crate::task::current::current();
+    let sig = cur.signal().ok_or(KernelError::NoProcess)?;
     if option == PR_SET_CHILD_SUBREAPER {
         sig.set_subreaper(arg2 != 0);
     } else {

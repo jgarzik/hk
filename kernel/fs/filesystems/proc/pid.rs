@@ -1892,7 +1892,7 @@ fn write_loginuid(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usi
 }
 
 fn read_oom_score_adj(t: &TaskRef) -> Vec<u8> {
-    let adj = crate::signal::get_task_signal_struct(t).map_or(0, |s| s.oom_score_adj());
+    let adj = t.signal().map_or(0, |s| s.oom_score_adj());
     alloc::format!("{adj}\n").into_bytes()
 }
 
@@ -1906,7 +1906,7 @@ fn write_oom_score_adj(
     let (buf, n, _) = copy_num_write::<12>(from)?;
     let val = kstrtoint(strim(until_nul(&buf[..n])), 0)?;
     let val = i16::try_from(val).map_err(|_| KernelError::InvalidArgument)?;
-    let sig = crate::signal::get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
+    let sig = t.signal().ok_or(KernelError::NoProcess)?;
     let priv_ok = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
     sig.set_oom_score_adj(val, priv_ok)?;
     Ok(n)

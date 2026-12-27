@@ -70,7 +70,7 @@ pub fn account_process_tick(p: &Task, user_tick: bool) {
 /// Linux account_user_time: the task's and its group's running totals
 fn account_user_time(p: &Task, cputime: u64) {
     p.utime.sole_add(cputime);
-    if let Some(g) = p.cpu_group() {
+    if let Some(g) = p.signal() {
         g.cputimer.account_user_time(cputime);
     }
 }
@@ -78,7 +78,7 @@ fn account_user_time(p: &Task, cputime: u64) {
 /// Linux account_system_index_time
 fn account_system_time(p: &Task, cputime: u64) {
     p.stime.sole_add(cputime);
-    if let Some(g) = p.cpu_group() {
+    if let Some(g) = p.signal() {
         g.cputimer.account_system_time(cputime);
     }
 }
@@ -103,7 +103,7 @@ fn group_cputime(table: &GlobalTaskTable, pid: Pid) -> (TaskCputime, Option<Arc<
     let mut sig = None;
     let mut sum = TaskCputime::default();
     for t in table.threads(pid) {
-        let Some(s) = t.signal() else {
+        let Some(s) = t.task.signal() else {
             continue;
         };
         sig.get_or_insert_with(|| s.clone());

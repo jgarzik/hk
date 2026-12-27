@@ -199,12 +199,6 @@ impl<'a> TaskView<'a> {
         self.task.thread_pid.protected(self.table)
     }
 
-    /// Its thread group's signal struct (Linux task->signal;
-    /// none for a kernel thread)
-    pub fn signal(&self) -> Option<&'a Arc<crate::signal::SignalStruct>> {
-        self.task.cpu_group()
-    }
-
     /// A reference to its signal handlers (none before fork
     /// attaches them or once it is released)
     pub fn sighand(&self) -> Option<Arc<crate::signal::SigHand>> {
@@ -226,12 +220,12 @@ impl<'a> TaskView<'a> {
 
     /// Its process group
     pub fn pgrp(&self) -> Option<&'a crate::task::pid::Pid> {
-        self.task.cpu_group()?.pgrp.protected(self.table)
+        self.task.signal()?.pgrp.protected(self.table)
     }
 
     /// Its session
     pub fn session(&self) -> Option<&'a crate::task::pid::Pid> {
-        self.task.cpu_group()?.session.protected(self.table)
+        self.task.signal()?.session.protected(self.table)
     }
 
     /// Its process group (root number), 0 for none (Linux
@@ -510,7 +504,7 @@ impl GlobalTaskTable {
         &self,
         pid: Pid,
     ) -> Option<&crate::util::list::OwnedList<crate::task::ThreadNode>> {
-        Some(self.get(pid)?.signal()?.threads.access_a(self))
+        Some(self.get(pid)?.task.signal()?.threads.access_a(self))
     }
 
     /// The threads of process `pid` (Linux for_each_thread under
@@ -546,7 +540,7 @@ impl GlobalTaskTable {
     /// and its table's siglock `g` (Linux __unhash_process:
     /// list_del_rcu(&p->thread_node))
     fn unlink_thread(&mut self, t: &Task, g: &mut crate::signal::SigGuard<'_>) {
-        if let Some(s) = t.cpu_group() {
+        if let Some(s) = t.signal() {
             drop(s.threads.access_mut(self, g).remove(t));
         }
     }
@@ -607,7 +601,7 @@ impl GlobalTaskTable {
         if let Some(h) = t.sighand.get_protected(self) {
             let mut g = crate::signal::SigGuard::lock(&h);
             self.unlink_thread(&t, &mut g);
-            if let Some(s) = t.cpu_group() {
+            if let Some(s) = t.signal() {
                 s.add_dead_times(self, crate::task::sched::cputime::task_cputime(&t));
             }
             h.leave(&t, None, self, &g);
@@ -654,7 +648,7 @@ impl GlobalTaskTable {
     /// and its group and session links clear, the references dropped a
     /// grace period later (an RCU reader may be on them)
     fn detach_group_pids(&mut self, t: &Task) {
-        if let Some(s) = t.cpu_group() {
+        if let Some(s) = t.signal() {
             s.leader_pid.replace(None, self).defer_put();
             s.pgrp.replace(None, self).defer_put();
             s.session.replace(None, self).defer_put();
@@ -671,7 +665,7 @@ impl GlobalTaskTable {
     /// back (Linux free_pid)
     pub(super) fn release_pids(&self, t: &Task) {
         if t.inner().access(self).is_some() {
-            let s = t.cpu_group();
+            let s = t.signal();
             let pids = [
                 t.thread_pid.protected(self),
                 s.and_then(|s| s.pgrp.protected(self)),
@@ -714,7 +708,7 @@ impl GlobalTaskTable {
     /// (Linux copy_process init_task_pid: under the write lock, so the
     /// creator's concurrent setpgid or setsid is not missed)
     pub fn inherit_pids(&mut self, s: &crate::signal::SignalStruct, parent: &Task) {
-        let Some(ps) = parent.cpu_group() else {
+        let Some(ps) = parent.signal() else {
             return;
         };
         let (pg, ses) = (ps.pgrp.get_protected(self), ps.session.get_protected(self));
@@ -731,7 +725,7 @@ impl GlobalTaskTable {
         Option<Arc<crate::task::pid::Pid>>,
         Option<Arc<crate::task::pid::Pid>>,
     ) {
-        t.cpu_group().map_or((None, None), |s| {
+        t.signal().map_or((None, None), |s| {
             (s.pgrp.get_protected(self), s.session.get_protected(self))
         })
     }
@@ -801,7 +795,7 @@ impl GlobalTaskTable {
         let Some(l) = self.task(pid) else {
             return [None, None];
         };
-        let Some(sig) = l.cpu_group().cloned() else {
+        let Some(sig) = l.signal().cloned() else {
             return [None, None];
         };
         let (before, before_s) = self.group_pids(&l);

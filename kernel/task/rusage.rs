@@ -44,7 +44,7 @@ pub fn children_times() -> (u64, u64) {
     let table = TASKLIST.read();
     table
         .view(&current())
-        .and_then(|t| t.signal().cloned())
+        .and_then(|t| t.task.signal().cloned())
         .map_or((0, 0), |s| s.child_times(&table))
 }
 

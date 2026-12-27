@@ -179,7 +179,7 @@ fn force_sigsys(me: &crate::task::Task, regs: &crate::arch::UserFrame, nr: u64, 
 /// reset so the process dies)
 fn kill(sig: crate::signal::Signal, thread: bool) -> ! {
     let me = crate::task::current::current();
-    let others = crate::signal::get_task_signal_struct(&me).is_some_and(|s| s.live() > 1);
+    let others = me.signal().is_some_and(|s| s.live() > 1);
     if thread && others {
         crate::task::proc::do_exit(sig.into())
     }

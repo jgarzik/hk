@@ -1716,12 +1716,6 @@ layout (file splits and moves), C6 redesign.
   `get_task_times` take the global lock, then read atomic or fixed
   fields. Read from `&Task`, with `Task::pid_alive` for liveness
   (`last_pid` needs an RCU guard); update `doc/LOCKING.md`.
-- **task: several accessors for task->signal, under the name
-  `cpu_group`** (C4). The `SignalStruct` of a thread group is reached
-  through `Task::cpu_group`, the cloning pass-through
-  `get_task_signal_struct` (`signal/group.rs`) and `TaskView::signal`.
-  Rename to `Task::signal`/`set_signal` (Linux task_struct.signal);
-  delete the pass-through.
 - **time: timer callback context is an integer word, not a typed owner** (C4).
   `TimerList::data` and `HrTimer::data` are `AtomicUsize`; callbacks in
   `time/`, `task/sched/core.rs`, `io/io_uring/timeout.rs` and
