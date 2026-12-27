@@ -11,6 +11,7 @@ pub mod map;
 pub mod memory;
 pub mod mempolicy;
 pub mod mincore;
+pub mod mlock;
 pub mod mprotect;
 pub mod mremap;
 pub mod remote;
