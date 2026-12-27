@@ -729,23 +729,24 @@ pub fn bind_check(
     }
 
     let bif = sk.bound_dev_if();
-    let scope_id = if sa.addr.needs_scope_id() {
+    let (scope_id, scope_dev) = if sa.addr.needs_scope_id() {
         if sa.scope_id == 0 {
             return Err(KernelError::InvalidArgument);
         }
-        if sk.net.dev_get_by_index(sa.scope_id).is_none() {
-            return Err(KernelError::NoDevice);
-        }
+        let dev = sk
+            .net
+            .dev_get_by_index(sa.scope_id)
+            .ok_or(KernelError::NoDevice)?;
         if bif != 0 && bif != sa.scope_id {
             return Err(KernelError::InvalidArgument);
         }
-        sa.scope_id
+        (sa.scope_id, Some(dev))
     } else {
-        0
+        (0, None)
     };
     if !sa.addr.is_unspecified() && !sa.addr.is_multicast() && !can_nonlocal_bind(&sk.net, inet) {
-        let dev = if scope_id != 0 {
-            sk.net.dev_get_by_index(scope_id)
+        let dev = if scope_dev.is_some() {
+            scope_dev
         } else if bif != 0 {
             Some(sk.net.dev_get_by_index(bif).ok_or(KernelError::NoDevice)?)
         } else {

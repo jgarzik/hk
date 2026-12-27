@@ -32,12 +32,16 @@ crate::percpu! {
 }
 /// tcp_mem in quanta; the boot value is the floor tcp_init_mem
 /// allows (128) until `init` sizes it
+// SAFETY: `FW_ALLOC` is private to this module and only mutated by its owning
+// CPU via `MEM.add`/`MEM.sub`/`MEM.drain`.
 #[cfg(not(test))]
-static MEM: ProtoMem = ProtoMem::new(&FW_ALLOC, [96, 128, 192]);
+static MEM: ProtoMem = unsafe { ProtoMem::new(&FW_ALLOC, [96, 128, 192]) };
 /// Host tests run in parallel against this one global count and never
 /// call `init`: limits no test reaches, so none sees another's memory
+// SAFETY: `FW_ALLOC` is private to this module and only mutated by its owning
+// CPU via `MEM.add`/`MEM.sub`/`MEM.drain`.
 #[cfg(test)]
-static MEM: ProtoMem = ProtoMem::new(&FW_ALLOC, [1 << 30, 1 << 30, 1 << 30]);
+static MEM: ProtoMem = unsafe { ProtoMem::new(&FW_ALLOC, [1 << 30, 1 << 30, 1 << 30]) };
 /// Linux tcp_memory_pressure: past tcp_mem[1], until back under [0];
 /// when it began (ms, never 0), 0 when off
 static PRESSURE: AtomicU64 = AtomicU64::new(0);

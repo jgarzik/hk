@@ -950,18 +950,23 @@ mod tests {
             net.passive().register_device(&r, d0);
             assert_eq!(net.dev_get_valid_name("veth%d").as_deref(), Ok("veth1"));
 
-            // Template whose expansion reaches IFNAMSIZ (16) fails with EINVAL.
-            // 14-byte prefix + 1 digit = 15 (< 16) fits for 0..=9; once 0..=9 are taken, 10 overflows.
-            for i in 0..10 {
+            // Template (< IFNAMSIZ = 16) whose expansion reaches IFNAMSIZ fails
+            // with EINVAL: 13-byte prefix + "%d" is 15 bytes (valid); 0..=99
+            // expand to 14..=15 bytes, and 100 expands to 16 bytes -> EINVAL.
+            assert_eq!(
+                net.dev_get_valid_name("abcdefghijkl_%d").as_deref(),
+                Ok("abcdefghijkl_0")
+            );
+            for i in 0..100u8 {
                 let d = crate::net::vdev::new_dummy(
-                    alloc::format!("abcdefghijklm_{i}"),
-                    [0x02, 0, 0, 0, 0, (i + 2) as u8],
+                    alloc::format!("abcdefghijkl_{i}"),
+                    [0x02, 0, 0, 0, 0, i.wrapping_add(2)],
                 )
                 .unwrap();
                 net.passive().register_device(&r, d);
             }
             assert_eq!(
-                net.dev_get_valid_name("abcdefghijklm_%d"),
+                net.dev_get_valid_name("abcdefghijkl_%d"),
                 Err(KernelError::InvalidArgument)
             );
         }

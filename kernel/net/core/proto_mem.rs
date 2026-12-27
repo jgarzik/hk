@@ -62,7 +62,13 @@ pub struct ProtoMem {
 impl ProtoMem {
     /// Construct a `ProtoMem` backed by a protocol's `percpu!` reserve and
     /// initial `[min, pressure, max]` limits (in quanta).
-    pub const fn new(fw_alloc: &'static PerCpu<AtomicIsize>, limits: [usize; 3]) -> Self {
+    ///
+    /// # Safety
+    ///
+    /// Each slot of `fw_alloc` must only ever be mutated by its owning CPU
+    /// (never remotely via `PerCpu::get` from another CPU), as required by
+    /// `PerCpu::this_add_return` in [`Self::add`] and [`Self::sub`].
+    pub const unsafe fn new(fw_alloc: &'static PerCpu<AtomicIsize>, limits: [usize; 3]) -> Self {
         Self {
             allocated: AtomicIsize::new(0),
             fw_alloc,
@@ -163,7 +169,9 @@ mod tests {
         crate::percpu! {
             static TEST_FW: AtomicIsize = AtomicIsize::new(0);
         }
-        let m = ProtoMem::new(&TEST_FW, [96, 128, 192]);
+        // SAFETY: `TEST_FW` is local to this test and only mutated on the
+        // current thread via `m.add`/`m.sub`.
+        let m = unsafe { ProtoMem::new(&TEST_FW, [96, 128, 192]) };
         assert_eq!(m.sysctl_show(), alloc::vec![96, 128, 192]);
         assert_eq!(
             m.sysctl_store(&[-1, 128, 192]),

@@ -1198,13 +1198,15 @@ fn set_features(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
     let wanted = old_wanted & !mask | val & mask;
     super::want_features(&rtnl, r.sk.net(), &dev, wanted, u64::MAX);
     let active = f.active();
-    drop(rtnl);
     if info.flags & ETHTOOL_FLAG_OMIT_REPLY != 0 {
+        drop(rtnl);
         return Ok(false);
     }
     let compact = info.flags & ETHTOOL_FLAG_COMPACT_BITSETS != 0;
     let unmet = (wanted ^ active) & mask;
     let changed = old_active ^ active;
+    // Build the reply under RTNL so `dev.name()` cannot change between
+    // `reply_hdr_size` and `put_reply_hdr`.
     let sz = msg_size(4)
         + reply_hdr_size(&dev)
         + features_size(wanted & unmet, Some(unmet), compact)
@@ -1235,6 +1237,7 @@ fn set_features(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
             compact,
         )
     })();
+    drop(rtnl);
     nb.msg_close(m, res)?;
     r.sk.unicast(kernel_skb(v, 0));
     Ok(false)

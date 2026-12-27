@@ -29,7 +29,9 @@ crate::percpu! {
 }
 /// udp_mem in pages; the boot value is udp_init's floor (128) until
 /// `init` sizes it
-static MEM: ProtoMem = ProtoMem::new(&FW_ALLOC, [96, 128, 192]);
+// SAFETY: `FW_ALLOC` is private to this module and only mutated by its owning
+// CPU via `MEM.add`/`MEM.sub`/`MEM.drain`.
+static MEM: ProtoMem = unsafe { ProtoMem::new(&FW_ALLOC, [96, 128, 192]) };
 
 /// Size udp_mem from free memory (Linux udp_init: 1/8 of the buffer
 /// pages, at least 128, as 3/4 : 1 : 3/2 of it)

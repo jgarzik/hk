@@ -906,10 +906,10 @@ fn ip6_finish_output2(
                 c.owner = 0;
                 crate::net::core::dev::netif_rx(c);
             }
-        }
-        if hop_limit == 0 {
-            net.mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
-            return Ok(());
+            if hop_limit == 0 {
+                net.mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                return Ok(());
+            }
         }
         net.mib.ip6.upd_po(
             IPSTATS_MIB_OUTMCASTPKTS,
