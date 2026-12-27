@@ -457,11 +457,16 @@ fn floor(name: &'static [u8]) -> bool {
         t.eq(b"send", h.advertise(1, 0, Some(&pio)), 0);
         t.eq(b"send", h.advertise(n, 600, None), 0);
         t.eq(b"dealt with", settle(&mut nl, 1, &|nl| via(nl, n, d)), 1);
-        let (f, p, v) = ifa_of(&mut nl, d, addr).unwrap_or((0, 0, 0));
+        let (_, p, v) = ifa_of(&mut nl, d, addr).unwrap_or((0, 0, 0));
         t.ok(b"what was left", v > 580 && v <= 600, v.into());
         t.ok(b"preferred", p <= valid, p.into());
         if valid == 0 {
-            t.ok(b"deprecated", f & IFA_F_DEPRECATED != 0, f.into());
+            // Linux's addrconf_prefix_rcv_add_addr schedules addrconf_verify()
+            // asynchronously on addrconf_wq to set IFA_F_DEPRECATED.
+            let dep = settle(&mut nl, 1, &|nl| {
+                ifa_of(nl, d, addr).map_or(0, |(f, _, _)| i64::from(f & IFA_F_DEPRECATED != 0))
+            });
+            t.eq(b"deprecated", dep, 1);
         }
     }
     close(h.tap);
