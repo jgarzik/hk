@@ -31,9 +31,7 @@ use crate::gfx::ioctl::{
 use crate::gfx::mode::{
     GfxConnector, GfxCrtc, GfxEncoder, GfxFramebuffer, GfxModeInfo, GfxModeResources, GfxModeSet,
 };
-use crate::gfx::{
-    FramebufferInfo, GfxDriver, GfxError, PixelFormat, register_gfx_device, unregister_gfx_device,
-};
+use crate::gfx::{FramebufferInfo, PixelFormat, register_gfx_device, unregister_gfx_device};
 use crate::mm::vma::shared::SharedRegion;
 use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Mutex;
@@ -67,7 +65,7 @@ pub trait ScanoutOps: Send + Sync + 'static {
         height: u32,
         format: PixelFormat,
         sg: &[SgRun],
-    ) -> Result<(), GfxError>;
+    ) -> Result<(), KernelError>;
 
     /// Destroy a backing 2D resource (`resource_id >= 1`).
     fn destroy_resource(&self, resource_id: u32);
@@ -81,10 +79,11 @@ pub trait ScanoutOps: Send + Sync + 'static {
         y: u32,
         w: u32,
         h: u32,
-    ) -> Result<(), GfxError>;
+    ) -> Result<(), KernelError>;
 
     /// Flush damaged rectangle `(x, y, w, h)` of `resource_id` to the display.
-    fn flush_2d(&self, resource_id: u32, x: u32, y: u32, w: u32, h: u32) -> Result<(), GfxError>;
+    fn flush_2d(&self, resource_id: u32, x: u32, y: u32, w: u32, h: u32)
+    -> Result<(), KernelError>;
 }
 
 /// Configuration for one display head (1 connector + 1 encoder + 1 CRTC).
@@ -189,19 +188,18 @@ enum DumbBacking {
 }
 
 impl DumbBacking {
-    fn alloc(size: usize) -> Result<(Self, Vec<SgRun>), GfxError> {
+    fn alloc(size: usize) -> Result<(Self, Vec<SgRun>), KernelError> {
         #[cfg(not(test))]
         {
-            let region = try_arc(SharedRegion::new_pg_vec(size).map_err(|_| GfxError::NoMemory)?)
-                .map_err(|_| GfxError::NoMemory)?;
-            let sg = region_to_sg(&region).map_err(|_| GfxError::NoMemory)?;
+            let region = try_arc(SharedRegion::new_pg_vec(size)?)?;
+            let sg = region_to_sg(&region)?;
             Ok((Self::Shared(region), sg))
         }
         #[cfg(test)]
         {
             let buf = alloc::vec![0u8; size].into_boxed_slice();
             let phys_addr = buf.as_ptr() as u64;
-            let len = u32::try_from(size).map_err(|_| GfxError::NoMemory)?;
+            let len = u32::try_from(size).map_err(|_| KernelError::OutOfMemory)?;
             Ok((Self::Host(buf), alloc::vec![SgRun { phys_addr, len }]))
         }
     }
@@ -297,9 +295,9 @@ impl DrmState {
         w: u32,
         h: u32,
         sg: &[SgRun],
-    ) -> Result<(), GfxError> {
+    ) -> Result<(), KernelError> {
         let Some(ops) = self.ops.as_ref() else {
-            return Err(GfxError::NotFound);
+            return Err(KernelError::NotFound);
         };
         ops.create_resource(res_id, w, h, self.format, sg)
     }
@@ -321,19 +319,26 @@ impl DrmState {
         y: u32,
         w: u32,
         h: u32,
-    ) -> Result<(), GfxError> {
+    ) -> Result<(), KernelError> {
         let Some(ops) = self.ops.as_ref() else {
-            return Err(GfxError::NotFound);
+            return Err(KernelError::NotFound);
         };
         ops.set_scanout(scanout_id, res_id, x, y, w, h)
     }
 
-    fn call_flush_2d(&self, res_id: u32, x: u32, y: u32, w: u32, h: u32) -> Result<(), GfxError> {
+    fn call_flush_2d(
+        &self,
+        res_id: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), KernelError> {
         if res_id == 0 || w == 0 || h == 0 {
             return Ok(());
         }
         let Some(ops) = self.ops.as_ref() else {
-            return Err(GfxError::NotFound);
+            return Err(KernelError::NotFound);
         };
         ops.flush_2d(res_id, x, y, w, h)
     }
@@ -397,12 +402,12 @@ impl DrmState {
         &self,
         connector_id: u32,
         crtc_idx: usize,
-    ) -> Result<(), GfxError> {
+    ) -> Result<(), KernelError> {
         let conn = self
             .connectors
             .iter()
             .find(|c| c.id == connector_id)
-            .ok_or(GfxError::NoSuchObject)?;
+            .ok_or(KernelError::NotFound)?;
         let crtc_bit = 1u32 << crtc_idx;
         let compatible = conn.connector.encoder_ids.iter().any(|&enc_id| {
             self.encoders
@@ -412,7 +417,7 @@ impl DrmState {
         if compatible {
             Ok(())
         } else {
-            Err(GfxError::InvalidArg)
+            Err(KernelError::InvalidArgument)
         }
     }
 }
@@ -615,24 +620,29 @@ impl FbFlushOps for DrmFbFlush {
     }
 }
 
-impl GfxDriver for DrmCore {
-    fn name(&self) -> &str {
+impl DrmCore {
+    /// Driver name (e.g., `"simpledrm"`, `"virtio_gpu"`).
+    pub fn name(&self) -> &str {
         &self.name
     }
 
-    fn desc(&self) -> &str {
+    /// Driver description.
+    pub fn desc(&self) -> &str {
         &self.desc
     }
 
-    fn version(&self) -> (u32, u32, u32) {
+    /// Driver version `(major, minor, patchlevel)`.
+    pub fn version(&self) -> (u32, u32, u32) {
         self.version
     }
 
-    fn date(&self) -> &str {
+    /// Driver date string (e.g., `"20260401"`).
+    pub fn date(&self) -> &str {
         &self.date
     }
 
-    fn get_cap(&self, cap: u64) -> Result<u64, GfxError> {
+    /// Query a DRM capability value.
+    pub fn get_cap(&self, cap: u64) -> Result<u64, KernelError> {
         match cap {
             GFX_CAP_DUMB_BUFFER | GFX_CAP_TIMESTAMP_MONOTONIC => Ok(1),
             GFX_CAP_PRIME => Ok(0),
@@ -640,7 +650,8 @@ impl GfxDriver for DrmCore {
         }
     }
 
-    fn get_resources(&self, file_id: u64) -> GfxModeResources {
+    /// Snapshot mode resources (connectors, CRTCs, encoders, and FBs owned by `file_id`).
+    pub fn get_resources(&self, file_id: u64) -> GfxModeResources {
         let st = self.state.lock();
         let mut res = st.resources.clone();
         res.fb_ids.clear();
@@ -659,34 +670,39 @@ impl GfxDriver for DrmCore {
         res
     }
 
-    fn get_connector(&self, id: u32) -> Result<GfxConnector, GfxError> {
+    /// Snapshot connector info by ID.
+    pub fn get_connector(&self, id: u32) -> Result<GfxConnector, KernelError> {
         let st = self.state.lock();
         st.connectors
             .iter()
             .find(|c| c.id == id)
             .map(|c| c.connector.clone())
-            .ok_or(GfxError::NoSuchObject)
+            .ok_or(KernelError::NotFound)
     }
 
-    fn get_encoder(&self, id: u32) -> Result<GfxEncoder, GfxError> {
+    /// Snapshot encoder info by ID.
+    pub fn get_encoder(&self, id: u32) -> Result<GfxEncoder, KernelError> {
         let st = self.state.lock();
         st.encoders
             .iter()
             .find(|e| e.id == id)
             .map(|e| e.encoder.clone())
-            .ok_or(GfxError::NoSuchObject)
+            .ok_or(KernelError::NotFound)
     }
 
-    fn get_crtc(&self, id: u32) -> Result<GfxCrtc, GfxError> {
+    /// Snapshot CRTC info by ID.
+    pub fn get_crtc(&self, id: u32) -> Result<GfxCrtc, KernelError> {
         let st = self.state.lock();
         st.crtcs
             .iter()
             .find(|c| c.id == id)
             .map(|c| c.crtc.clone())
-            .ok_or(GfxError::NoSuchObject)
+            .ok_or(KernelError::NotFound)
     }
 
-    fn set_crtc(&self, file_id: u64, set: &GfxModeSet<'_>) -> Result<(), GfxError> {
+    /// Set CRTC mode and framebuffer owned by `file_id`
+    /// (Linux `drm_mode_setcrtc` -> `drm_mode_set_config_internal`).
+    pub fn set_crtc(&self, file_id: u64, set: &GfxModeSet<'_>) -> Result<(), KernelError> {
         let GfxModeSet {
             crtc_id,
             fb_id,
@@ -697,13 +713,13 @@ impl GfxDriver for DrmCore {
         } = *set;
         let mut st = self.state.lock();
         if st.ops.is_none() {
-            return Err(GfxError::NotFound);
+            return Err(KernelError::NotFound);
         }
         let crtc_idx = st
             .crtcs
             .iter()
             .position(|c| c.id == crtc_id)
-            .ok_or(GfxError::NoSuchObject)?;
+            .ok_or(KernelError::NotFound)?;
         for &cid in connectors {
             st.validate_connector_for_crtc(cid, crtc_idx)?;
         }
@@ -726,9 +742,9 @@ impl GfxDriver for DrmCore {
             .iter()
             .find(|f| f.fb.id == fb_id && f.owner == file_id)
             .map(|f| (f.resource_id, f.fb.width, f.fb.height))
-            .ok_or(GfxError::NoSuchObject)?;
+            .ok_or(KernelError::NotFound)?;
         if x >= fb_w || y >= fb_h {
-            return Err(GfxError::InvalidArg);
+            return Err(KernelError::InvalidArgument);
         }
         let scan_w = fb_w.saturating_sub(x).min(st.crtcs[crtc_idx].width);
         let scan_h = fb_h.saturating_sub(y).min(st.crtcs[crtc_idx].height);
@@ -751,7 +767,9 @@ impl GfxDriver for DrmCore {
         Ok(())
     }
 
-    fn add_fb(&self, file_id: u64, cmd: &GfxModeFbCmd) -> Result<u32, GfxError> {
+    /// Add a framebuffer owned by `file_id` over the dumb buffer `cmd.handle`
+    /// (Linux `drm_mode_addfb`).
+    pub fn add_fb(&self, file_id: u64, cmd: &GfxModeFbCmd) -> Result<u32, KernelError> {
         let GfxModeFbCmd {
             width,
             height,
@@ -761,35 +779,35 @@ impl GfxDriver for DrmCore {
             ..
         } = *cmd;
         if width == 0 || height == 0 || bpp == 0 {
-            return Err(GfxError::InvalidArg);
+            return Err(KernelError::InvalidArgument);
         }
         let mut st = self.state.lock();
         if st.ops.is_none() {
-            return Err(GfxError::NotFound);
+            return Err(KernelError::NotFound);
         }
         if st.framebuffers.len() >= MAX_FRAMEBUFFERS {
-            return Err(GfxError::NoMemory);
+            return Err(KernelError::OutOfMemory);
         }
         let idx = st
             .dumb_buffers
             .iter()
             .position(|d| d.owner == file_id && d.handle == handle && !d.handle_closed)
-            .ok_or(GfxError::NoSuchObject)?;
+            .ok_or(KernelError::NotFound)?;
         let dumb = &st.dumb_buffers[idx];
         if width > dumb.width || height > dumb.height || pitch != dumb.pitch || bpp != dumb.bpp {
-            return Err(GfxError::InvalidArg);
+            return Err(KernelError::InvalidArgument);
         }
         let needed = u64::from(pitch)
             .checked_mul(u64::from(height))
-            .ok_or(GfxError::InvalidArg)?;
+            .ok_or(KernelError::InvalidArgument)?;
         if needed > dumb.size {
-            return Err(GfxError::InvalidArg);
+            return Err(KernelError::InvalidArgument);
         }
 
         let res_id = dumb.resource_id;
         st.framebuffers
             .try_reserve(1)
-            .map_err(|_| GfxError::NoMemory)?;
+            .map_err(|_| KernelError::OutOfMemory)?;
         st.dumb_buffers[idx].fb_refs = st.dumb_buffers[idx].fb_refs.saturating_add(1);
         let fb_id = st.next_fb_id;
         st.next_fb_id = st.next_fb_id.wrapping_add(1).max(1);
@@ -802,14 +820,15 @@ impl GfxDriver for DrmCore {
         Ok(fb_id)
     }
 
-    fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), GfxError> {
+    /// Remove a framebuffer owned by `file_id`.
+    pub fn rm_fb(&self, file_id: u64, fb_id: u32) -> Result<(), KernelError> {
         let restore = {
             let mut st = self.state.lock();
             let pos = st
                 .framebuffers
                 .iter()
                 .position(|f| f.owner == file_id && f.fb.id == fb_id)
-                .ok_or(GfxError::NoSuchObject)?;
+                .ok_or(KernelError::NotFound)?;
             let removed = st.framebuffers.remove(pos);
             let mut restore = false;
             for i in 0..st.crtcs.len() {
@@ -833,64 +852,65 @@ impl GfxDriver for DrmCore {
         Ok(())
     }
 
-    fn create_dumb(
+    /// Create a dumb buffer owned by `file_id`.
+    pub fn create_dumb(
         &self,
         file_id: u64,
         width: u32,
         height: u32,
         bpp: u32,
-    ) -> Result<DumbBuffer, GfxError> {
+    ) -> Result<DumbBuffer, KernelError> {
         if width == 0 || height == 0 || width > MAX_DUMB_DIM || height > MAX_DUMB_DIM {
-            return Err(GfxError::InvalidArg);
+            return Err(KernelError::InvalidArgument);
         }
         let expected_bpp = {
             let st = self.state.lock();
             if st.ops.is_none() {
-                return Err(GfxError::NotFound);
+                return Err(KernelError::NotFound);
             }
             if st.dumb_buffers.len() >= MAX_DUMB_BUFFERS {
-                return Err(GfxError::NoMemory);
+                return Err(KernelError::OutOfMemory);
             }
             st.format.bytes_per_pixel() * 8
         };
         if bpp != expected_bpp {
-            return Err(GfxError::InvalidArg);
+            return Err(KernelError::InvalidArgument);
         }
         let bytes_pp = bpp / 8;
         let pitch = width
             .checked_mul(bytes_pp)
             .and_then(|p| p.checked_add(3))
             .map(|p| p & !3)
-            .ok_or(GfxError::InvalidArg)?;
+            .ok_or(KernelError::InvalidArgument)?;
         let raw_size = u64::from(pitch)
             .checked_mul(u64::from(height))
-            .ok_or(GfxError::InvalidArg)?;
+            .ok_or(KernelError::InvalidArgument)?;
         let size = (raw_size
             .checked_add(PAGE_SIZE - 1)
-            .ok_or(GfxError::NoMemory)?)
+            .ok_or(KernelError::OutOfMemory)?)
             & PAGE_MASK;
-        let size_usize = usize::try_from(size).map_err(|_| GfxError::NoMemory)?;
+        let size_usize = usize::try_from(size).map_err(|_| KernelError::OutOfMemory)?;
 
         // Allocate backing pages outside `DrmCore.state`.
         let (backing, sg) = DumbBacking::alloc(size_usize)?;
 
         let mut st = self.state.lock();
         if st.ops.is_none() {
-            return Err(GfxError::NotFound);
+            return Err(KernelError::NotFound);
         }
         if st.dumb_buffers.len() >= MAX_DUMB_BUFFERS {
-            return Err(GfxError::NoMemory);
+            return Err(KernelError::OutOfMemory);
         }
         st.dumb_buffers
             .try_reserve(1)
-            .map_err(|_| GfxError::NoMemory)?;
+            .map_err(|_| KernelError::OutOfMemory)?;
 
         let mmap_offset = st.next_mmap_offset;
         let next_off = st
             .next_mmap_offset
             .checked_add(size)
             .and_then(|v| v.checked_add(PAGE_SIZE))
-            .ok_or(GfxError::NoMemory)?;
+            .ok_or(KernelError::OutOfMemory)?;
 
         let res_id = st.alloc_res_id();
         st.call_create_resource(res_id, width, height, &sg)?;
@@ -920,28 +940,31 @@ impl GfxDriver for DrmCore {
         })
     }
 
-    fn map_dumb(&self, file_id: u64, handle: u32) -> Result<u64, GfxError> {
+    /// Return the fake mmap offset for a dumb buffer owned by `file_id`.
+    pub fn map_dumb(&self, file_id: u64, handle: u32) -> Result<u64, KernelError> {
         let st = self.state.lock();
         st.dumb_buffers
             .iter()
             .find(|d| d.owner == file_id && d.handle == handle && !d.handle_closed)
             .map(|d| d.mmap_offset)
-            .ok_or(GfxError::NoSuchObject)
+            .ok_or(KernelError::NotFound)
     }
 
-    fn destroy_dumb(&self, file_id: u64, handle: u32) -> Result<(), GfxError> {
+    /// Destroy a dumb buffer handle owned by `file_id`.
+    pub fn destroy_dumb(&self, file_id: u64, handle: u32) -> Result<(), KernelError> {
         let mut st = self.state.lock();
         let entry = st
             .dumb_buffers
             .iter_mut()
             .find(|d| d.owner == file_id && d.handle == handle && !d.handle_closed)
-            .ok_or(GfxError::NoSuchObject)?;
+            .ok_or(KernelError::NotFound)?;
         entry.handle_closed = true;
         st.reap_dead_dumbs();
         Ok(())
     }
 
-    fn has_fb(&self, file_id: u64, fb_id: u32) -> bool {
+    /// True if framebuffer `fb_id` exists and is owned by `file_id`.
+    pub fn has_fb(&self, file_id: u64, fb_id: u32) -> bool {
         let st = self.state.lock();
         st.ops.is_some()
             && st
@@ -950,22 +973,23 @@ impl GfxDriver for DrmCore {
                 .any(|f| f.owner == file_id && f.fb.id == fb_id)
     }
 
-    fn dirty_fb(
+    /// Flush dirty framebuffer regions (`DRM_IOCTL_MODE_DIRTYFB`; empty `clips` = full FB).
+    pub fn dirty_fb(
         &self,
         file_id: u64,
         fb_id: u32,
         clips: &[(u32, u32, u32, u32)],
-    ) -> Result<(), GfxError> {
+    ) -> Result<(), KernelError> {
         let st = self.state.lock();
         if st.ops.is_none() {
-            return Err(GfxError::NotFound);
+            return Err(KernelError::NotFound);
         }
         let (res_id, fb_w, fb_h) = st
             .framebuffers
             .iter()
             .find(|f| f.owner == file_id && f.fb.id == fb_id)
             .map(|f| (f.resource_id, f.fb.width, f.fb.height))
-            .ok_or(GfxError::NoSuchObject)?;
+            .ok_or(KernelError::NotFound)?;
         if clips.is_empty() {
             return st.call_flush_2d(res_id, 0, 0, fb_w, fb_h);
         }
@@ -982,7 +1006,8 @@ impl GfxDriver for DrmCore {
         Ok(())
     }
 
-    fn mmap(
+    /// Validate an `mmap` request on `/dev/dri/cardN` by `file_id`.
+    pub fn mmap(
         &self,
         file_id: u64,
         req: &crate::fs::MmapReq,
@@ -1006,7 +1031,8 @@ impl GfxDriver for DrmCore {
         Ok(crate::fs::MmapSpec::driver_pages(region))
     }
 
-    fn file_close(&self, file_id: u64) {
+    /// Release all per-open resources (FBs, dumb buffers) owned by `file_id` on close.
+    pub fn file_close(&self, file_id: u64) {
         let restored = {
             let mut st = self.state.lock();
             let mut active_crtcs = 0u32;
@@ -1058,7 +1084,8 @@ impl GfxDriver for DrmCore {
         }
     }
 
-    fn lastclose(&self) {
+    /// Invoked on last open file close (`drm_lastclose` / fbcon restore hook).
+    pub fn lastclose(&self) {
         let restored = {
             let mut st = self.state.lock();
             for idx in 1..st.crtcs.len() {
@@ -1225,8 +1252,7 @@ pub fn register_drm_device(
     if attach_fbcon {
         guard.fbcon_token = attach_fbcon_scanout(&dev)?;
     }
-    let minor =
-        register_gfx_device(Arc::clone(&dev) as Arc<dyn GfxDriver>).map_err(KernelError::from)?;
+    let minor = register_gfx_device(Arc::clone(&dev))?;
     guard.minor = Some(minor);
     guard.armed = false;
     Ok(DrmRegistration {
@@ -1339,7 +1365,7 @@ mod tests {
             height: u32,
             format: PixelFormat,
             sg: &[SgRun],
-        ) -> Result<(), GfxError> {
+        ) -> Result<(), KernelError> {
             self.events.lock().push(OpEvent::Create {
                 res_id: resource_id,
                 w: width,
@@ -1364,7 +1390,7 @@ mod tests {
             y: u32,
             w: u32,
             h: u32,
-        ) -> Result<(), GfxError> {
+        ) -> Result<(), KernelError> {
             self.events.lock().push(OpEvent::SetScanout {
                 scanout_id,
                 res_id: resource_id,
@@ -1383,7 +1409,7 @@ mod tests {
             y: u32,
             w: u32,
             h: u32,
-        ) -> Result<(), GfxError> {
+        ) -> Result<(), KernelError> {
             self.events.lock().push(OpEvent::Flush {
                 res_id: resource_id,
                 x,
@@ -1480,7 +1506,7 @@ mod tests {
             ),
             (1280, 800, 75)
         );
-        assert_eq!(dev.get_connector(999).unwrap_err(), GfxError::NoSuchObject);
+        assert_eq!(dev.get_connector(999).unwrap_err(), KernelError::NotFound);
 
         // GETENCODER: verify `possible_crtcs` bitmasks (bit 0 vs bit 1)
         let enc0 = dev.get_encoder(enc0_id).unwrap();
@@ -1489,7 +1515,7 @@ mod tests {
         let enc1 = dev.get_encoder(enc1_id).unwrap();
         assert_eq!(enc1.crtc_id, crtc1_id);
         assert_eq!(enc1.possible_crtcs, 1 << 1);
-        assert_eq!(dev.get_encoder(999).unwrap_err(), GfxError::NoSuchObject);
+        assert_eq!(dev.get_encoder(999).unwrap_err(), KernelError::NotFound);
 
         // GETCRTC: verify both heads initialized
         let crtc0 = dev.get_crtc(crtc0_id).unwrap();
@@ -1498,12 +1524,12 @@ mod tests {
         let crtc1 = dev.get_crtc(crtc1_id).unwrap();
         assert_eq!(crtc1.fb_id, 0);
         assert!(crtc1.mode_valid);
-        assert_eq!(dev.get_crtc(999).unwrap_err(), GfxError::NoSuchObject);
+        assert_eq!(dev.get_crtc(999).unwrap_err(), KernelError::NotFound);
 
         // CREATE_DUMB + MAP_DUMB for two buffers on client file 1
         assert_eq!(
             dev.create_dumb(1, 64, 64, 16).unwrap_err(),
-            GfxError::InvalidArg
+            KernelError::InvalidArgument
         );
         let d0 = dev.create_dumb(1, 640, 480, 32).unwrap();
         let d1 = dev.create_dumb(1, 320, 200, 32).unwrap();
@@ -1513,7 +1539,7 @@ mod tests {
         let off1 = dev.map_dumb(1, d1.handle).unwrap();
         assert_ne!(off0, off1);
         // Client isolation: file 2 cannot map file 1's handle
-        assert_eq!(dev.map_dumb(2, d0.handle), Err(GfxError::NoSuchObject));
+        assert_eq!(dev.map_dumb(2, d0.handle), Err(KernelError::NotFound));
 
         // ADDFB for both buffers
         let fb0 = dev
@@ -1527,14 +1553,14 @@ mod tests {
         assert!(dev.has_fb(1, fb0));
         assert!(!dev.has_fb(2, fb0));
 
-        // Cross-wired connector/CRTC rejected with InvalidArg
+        // Cross-wired connector/CRTC rejected with InvalidArgument
         assert_eq!(
             dev.set_crtc(1, &mode_set(crtc1_id, fb1, (0, 0), &[conn0_id], None)),
-            Err(GfxError::InvalidArg)
+            Err(KernelError::InvalidArgument)
         );
         assert_eq!(
             dev.set_crtc(1, &mode_set(crtc0_id, fb0, (0, 0), &[conn1_id], None)),
-            Err(GfxError::InvalidArg)
+            Err(KernelError::InvalidArgument)
         );
 
         let _ = fake.take_events();
@@ -1650,11 +1676,11 @@ mod tests {
         // Subsequent operations after detach fail with NotFound
         assert_eq!(
             dev.create_dumb(1, 64, 64, 32).unwrap_err(),
-            GfxError::NotFound
+            KernelError::NotFound
         );
         assert_eq!(
             dev.set_crtc(1, &mode_set(crtc0_id, fb0, (0, 0), &[conn0_id], None)),
-            Err(GfxError::NotFound)
+            Err(KernelError::NotFound)
         );
         assert!(!dev.has_fb(1, fb0));
     }

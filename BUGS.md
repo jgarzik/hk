@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **gfx: `GfxDriver` and `GfxError` are an extra layer over `DrmCore`**
-  (C4). `GfxDriver` (`gfx/mod.rs`) has `DrmCore` as its only non-test
-  implementor (drivers plug in through `ScanoutOps`); `GfxError`
-  duplicates `KernelError` and loses information at conversions. Call
-  `DrmCore` directly, reduce the trait to the test seam or delete it,
-  use `KernelError`.
 - **input: stack-avoidance debris** (C4). `input/mod.rs` has hand-rolled
   hex printers (`push_hex4_upper`, `push_hex_u64`, ..), functions pinned
   `inline(never)`, and `snapshot_caps` boxing a small struct to spare

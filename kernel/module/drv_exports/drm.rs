@@ -9,9 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::export_symbol;
-use crate::gfx::{
-    DrmConfig, DrmRegistration, GfxError, PixelFormat, ScanoutOps, SgRun, register_drm_device,
-};
+use crate::gfx::{DrmConfig, DrmRegistration, PixelFormat, ScanoutOps, SgRun, register_drm_device};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -68,6 +66,14 @@ impl Drop for ModScanout {
     }
 }
 
+fn scanout_rc(rc: i32, fallback: KernelError) -> Result<(), KernelError> {
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(KernelError::from_errno(rc.saturating_neg()).unwrap_or(fallback))
+    }
+}
+
 impl ScanoutOps for ModScanout {
     fn create_resource(
         &self,
@@ -76,14 +82,14 @@ impl ScanoutOps for ModScanout {
         height: u32,
         format: PixelFormat,
         sg: &[SgRun],
-    ) -> Result<(), GfxError> {
+    ) -> Result<(), KernelError> {
         let Some(f) = self.ops.create_resource else {
             return Ok(());
         };
         let mut abi_sg = Vec::new();
         abi_sg
             .try_reserve_exact(sg.len())
-            .map_err(|_| GfxError::NoMemory)?;
+            .map_err(|_| KernelError::OutOfMemory)?;
         for run in sg {
             abi_sg.push(drv_abi::HkDrmSgEntry {
                 addr: run.phys_addr,
@@ -105,11 +111,7 @@ impl ScanoutOps for ModScanout {
                 abi_sg.len(),
             )
         };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(GfxError::NoMemory)
-        }
+        scanout_rc(rc, KernelError::OutOfMemory)
     }
 
     fn destroy_resource(&self, resource_id: u32) {
@@ -130,20 +132,23 @@ impl ScanoutOps for ModScanout {
         y: u32,
         w: u32,
         h: u32,
-    ) -> Result<(), GfxError> {
+    ) -> Result<(), KernelError> {
         let Some(f) = self.ops.set_scanout else {
             return Ok(());
         };
         // SAFETY: `self.ops` is live under `DrmCore.state`.
         let rc = unsafe { f(self.ops.ctx, scanout_id, resource_id, x, y, w, h) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(GfxError::InvalidArg)
-        }
+        scanout_rc(rc, KernelError::InvalidArgument)
     }
 
-    fn flush_2d(&self, resource_id: u32, x: u32, y: u32, w: u32, h: u32) -> Result<(), GfxError> {
+    fn flush_2d(
+        &self,
+        resource_id: u32,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), KernelError> {
         if resource_id == 0 || w == 0 || h == 0 {
             return Ok(());
         }
@@ -152,11 +157,7 @@ impl ScanoutOps for ModScanout {
         };
         // SAFETY: `self.ops` is live under `DrmCore.state`.
         let rc = unsafe { f(self.ops.ctx, resource_id, x, y, w, h) };
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(GfxError::InvalidArg)
-        }
+        scanout_rc(rc, KernelError::InvalidArgument)
     }
 }
 
