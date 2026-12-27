@@ -12,13 +12,14 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::pde::emit_dots;
-use super::{ProcPid, ProcfsInodeData, pid, pid_ino, proc_setattr, set_data, task_nsproxy};
+use super::{
+    PROC_FILE_IOPS, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, pid, pid_ino, set_data,
+    task_nsproxy,
+};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{
-    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, current_time,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqBuf, SeqFile, try_generate};
 use crate::net::{NetNamespace, NetRef};
@@ -75,7 +76,7 @@ struct NetOpen {
 /// Inode operations for `/proc/<pid>/net`.
 pub(super) struct NetDirIops;
 
-impl InodeOps for NetDirIops {
+impl ProcInodeOps for NetDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir_pid(dir).ok_or(KernelError::Io)?;
@@ -96,7 +97,7 @@ impl InodeOps for NetDirIops {
                 0,
                 current_time(),
                 Some(sb),
-                &NET_FILE_IOPS,
+                &PROC_FILE_IOPS,
             )
             .with_fop(&NET_FILE_FOPS),
         )?;
@@ -104,13 +105,9 @@ impl InodeOps for NetDirIops {
         pid::pid_update_inode(&inode);
         Ok(Found::positive(inode))
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-pub(super) static NET_DIR_IOPS: NetDirIops = NetDirIops;
+pub(super) static NET_DIR_IOPS: ProcIops<NetDirIops> = ProcIops(NetDirIops);
 
 /// File operations for `/proc/<pid>/net`.
 pub(super) struct NetDirFops;
@@ -151,21 +148,6 @@ impl FileOps for NetDirFops {
 }
 
 pub(super) static NET_DIR_FOPS: NetDirFops = NetDirFops;
-
-/// Inode operations for `/proc/<pid>/net/*` files.
-struct NetFileIops;
-
-impl InodeOps for NetFileIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
-}
-
-static NET_FILE_IOPS: NetFileIops = NetFileIops;
 
 /// File operations for `/proc/<pid>/net/*` files.
 struct NetFileFops;

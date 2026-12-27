@@ -16,9 +16,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{
-    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link, current_time,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeOps, InodeRef, Link, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqBuf, SeqFile, copy_slice_at};
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLIN, POLLPRI, POLLRDNORM, PollTable};
@@ -30,8 +28,8 @@ use crate::util::kalloc::try_arc;
 
 use super::pde::emit_dots;
 use super::{
-    FD_INO, FDINFO_INO, NamespaceType, ProcPid, ProcfsInodeData, alive, array, mounts, opts,
-    pid_ino, proc_net, proc_setattr, set_data, task_files, task_mm, task_mmu,
+    FD_INO, FDINFO_INO, NamespaceType, ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, alive,
+    array, mounts, opts, pid_ino, proc_net, set_data, task_files, task_mm, task_mmu,
 };
 
 // PidEntry Table Model (Linux `fs/proc/base.c`: `struct pid_entry`)
@@ -846,7 +844,7 @@ fn instantiate_pid_entry(
 /// Inode operations for `/proc/<pid>` and `/proc/<pid>/task/<tid>`.
 struct PidBaseIops;
 
-impl InodeOps for PidBaseIops {
+impl ProcInodeOps for PidBaseIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let Some(ProcfsInodeData::PidDir { pid, table, .. }) = dir.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
@@ -889,13 +887,9 @@ impl InodeOps for PidBaseIops {
         opts::with(inode, |o| o.pid_permission(&t)).unwrap_or(Ok(()))?;
         crate::fs::dac::generic_permission(cred, inode, mask)
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_BASE_IOPS: PidBaseIops = PidBaseIops;
+static PID_BASE_IOPS: ProcIops<PidBaseIops> = ProcIops(PidBaseIops);
 
 /// File operations for `/proc/<pid>` and `/proc/<pid>/task/<tid>`.
 struct PidBaseFops;
@@ -943,11 +937,7 @@ fn pid_file_entry(inode: &Inode) -> Result<(&ProcPid, &'static dyn PidFileOps), 
 
 struct PidFileIops;
 
-impl InodeOps for PidFileIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for PidFileIops {
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         if let Some(ProcfsInodeData::PidItem { pid, .. }) = inode.data::<ProcfsInodeData>() {
             if mask & crate::fs::dac::MAY_NOT_BLOCK != 0 {
@@ -966,13 +956,9 @@ impl InodeOps for PidFileIops {
         }
         crate::fs::dac::generic_permission(cred, inode, mask)
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_FILE_IOPS: PidFileIops = PidFileIops;
+static PID_FILE_IOPS: ProcIops<PidFileIops> = ProcIops(PidFileIops);
 
 struct PidFileFops;
 
@@ -1024,11 +1010,7 @@ static PID_FILE_FOPS: PidFileFops = PidFileFops;
 
 struct PidLinkIops;
 
-impl InodeOps for PidLinkIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for PidLinkIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
         let Some(ProcfsInodeData::PidItem { pid, entry }) = inode.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
@@ -1055,19 +1037,15 @@ impl InodeOps for PidLinkIops {
         let t = link_task(pid)?;
         Ok(Link::Jump(ops.target(&t)?))
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_LINK_IOPS: PidLinkIops = PidLinkIops;
+static PID_LINK_IOPS: ProcIops<PidLinkIops> = ProcIops(PidLinkIops);
 
 // `/proc/<pid>/ns` and `/proc/<pid>/ns/<type>`
 
 struct PidNsDirIops;
 
-impl InodeOps for PidNsDirIops {
+impl ProcInodeOps for PidNsDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
@@ -1098,13 +1076,9 @@ impl InodeOps for PidNsDirIops {
         )?;
         Ok(Found::positive(inode))
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_NS_DIR_IOPS: PidNsDirIops = PidNsDirIops;
+static PID_NS_DIR_IOPS: ProcIops<PidNsDirIops> = ProcIops(PidNsDirIops);
 
 struct PidNsDirFops;
 
@@ -1146,11 +1120,7 @@ static PID_NS_DIR_FOPS: PidNsDirFops = PidNsDirFops;
 
 struct PidNsLinkIops;
 
-impl InodeOps for PidNsLinkIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for PidNsLinkIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
         let Some(ProcfsInodeData::PidNs { pid, ns_type }) = inode.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
@@ -1172,13 +1142,9 @@ impl InodeOps for PidNsLinkIops {
             self.readlink(inode).map(Link::Text)
         }
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_NS_LINK_IOPS: PidNsLinkIops = PidNsLinkIops;
+static PID_NS_LINK_IOPS: ProcIops<PidNsLinkIops> = ProcIops(PidNsLinkIops);
 
 // `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>`
 
@@ -1206,7 +1172,7 @@ fn fd_of(name: &[u8]) -> Result<i32, KernelError> {
 
 struct PidFdDirIops;
 
-impl InodeOps for PidFdDirIops {
+impl ProcInodeOps for PidFdDirIops {
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         let p = inode
             .data::<ProcfsInodeData>()
@@ -1249,13 +1215,9 @@ impl InodeOps for PidFdDirIops {
         pid_update_inode(&inode);
         Ok(Found::positive(inode))
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_FD_DIR_IOPS: PidFdDirIops = PidFdDirIops;
+static PID_FD_DIR_IOPS: ProcIops<PidFdDirIops> = ProcIops(PidFdDirIops);
 
 struct PidFdDirFops;
 
@@ -1289,11 +1251,7 @@ static PID_FD_DIR_FOPS: PidFdDirFops = PidFdDirFops;
 
 struct PidFdLinkIops;
 
-impl InodeOps for PidFdLinkIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for PidFdLinkIops {
     fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
         let Some(ProcfsInodeData::PidFd { pid, fd }) = inode.data::<ProcfsInodeData>() else {
             return Err(KernelError::Io);
@@ -1310,13 +1268,9 @@ impl InodeOps for PidFdLinkIops {
         };
         Ok(Link::Jump(fd_jump(pid, *fd)?))
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_FD_LINK_IOPS: PidFdLinkIops = PidFdLinkIops;
+static PID_FD_LINK_IOPS: ProcIops<PidFdLinkIops> = ProcIops(PidFdLinkIops);
 
 // `/proc/<pid>/fdinfo` and `/proc/<pid>/fdinfo/<n>`
 
@@ -1345,7 +1299,7 @@ fn proc_fdinfo_permission(inode: &Inode, cred: &Cred, mask: u32) -> Result<(), K
 
 struct PidFdinfoDirIops;
 
-impl InodeOps for PidFdinfoDirIops {
+impl ProcInodeOps for PidFdinfoDirIops {
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         proc_fdinfo_permission(inode, cred, mask)
     }
@@ -1381,13 +1335,9 @@ impl InodeOps for PidFdinfoDirIops {
         set_data(&inode, ProcfsInodeData::PidFd { pid: p.clone(), fd })?;
         Ok(Found::positive(inode))
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_FDINFO_DIR_IOPS: PidFdinfoDirIops = PidFdinfoDirIops;
+static PID_FDINFO_DIR_IOPS: ProcIops<PidFdinfoDirIops> = ProcIops(PidFdinfoDirIops);
 
 struct PidFdinfoDirFops;
 
@@ -1421,21 +1371,13 @@ static PID_FDINFO_DIR_FOPS: PidFdinfoDirFops = PidFdinfoDirFops;
 
 struct PidFdinfoFileIops;
 
-impl InodeOps for PidFdinfoFileIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for PidFdinfoFileIops {
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         proc_fdinfo_permission(inode, cred, mask)
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_FDINFO_FILE_IOPS: PidFdinfoFileIops = PidFdinfoFileIops;
+static PID_FDINFO_FILE_IOPS: ProcIops<PidFdinfoFileIops> = ProcIops(PidFdinfoFileIops);
 
 struct PidFdinfoFileFops;
 
@@ -1527,7 +1469,7 @@ fn group_threads(
 
 struct PidTaskDirIops;
 
-impl InodeOps for PidTaskDirIops {
+impl ProcInodeOps for PidTaskDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let p = dir
             .data::<ProcfsInodeData>()
@@ -1546,13 +1488,9 @@ impl InodeOps for PidTaskDirIops {
         }
         Ok(Found::positive(create_tid_dir_inode(dir, tp, &thread)?))
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-static PID_TASK_DIR_IOPS: PidTaskDirIops = PidTaskDirIops;
+static PID_TASK_DIR_IOPS: ProcIops<PidTaskDirIops> = ProcIops(PidTaskDirIops);
 
 struct PidTaskDirFops;
 

@@ -15,13 +15,11 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use super::pde::emit_dots;
-use super::{ProcfsInodeData, proc_setattr, set_data};
+use super::{ProcInodeOps, ProcIops, ProcfsInodeData, set_data};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, LookupBits};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK};
-use crate::fs::inode::{
-    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, current_time,
-};
+use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeRef, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::copy_slice_at;
 use crate::net::sysctl::{CtlRef, DEV_DIRS, DevDir, NetCtlEntry, Sel, registered};
@@ -364,7 +362,7 @@ pub(super) fn compare(c: &Dentry, stored: &[u8], name: &[u8]) -> bool {
 /// Inode operations for `/proc/sys/net` directories.
 pub(super) struct SysctlDirIops;
 
-impl InodeOps for SysctlDirIops {
+impl ProcInodeOps for SysctlDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
         let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let Some(ProcfsInodeData::Sysctl(SysctlData::Dir {
@@ -387,13 +385,9 @@ impl InodeOps for SysctlDirIops {
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         sysctl_permission(inode, cred, mask)
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-pub(super) static SYSCTL_DIR_IOPS: SysctlDirIops = SysctlDirIops;
+pub(super) static SYSCTL_DIR_IOPS: ProcIops<SysctlDirIops> = ProcIops(SysctlDirIops);
 
 /// File operations for `/proc/sys/net` directories.
 pub(super) struct SysctlDirFops;
@@ -452,21 +446,13 @@ pub(super) static SYSCTL_DIR_FOPS: SysctlDirFops = SysctlDirFops;
 /// Inode operations for `/proc/sys` files (global and per-netns).
 pub(super) struct SysctlFileIops;
 
-impl InodeOps for SysctlFileIops {
-    fn lookup(&self, _dir: &Inode, _name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        Err(KernelError::NotDirectory)
-    }
-
+impl ProcInodeOps for SysctlFileIops {
     fn permission(&self, inode: &Inode, cred: &Cred, mask: u32) -> Result<(), KernelError> {
         sysctl_permission(inode, cred, mask)
     }
-
-    fn setattr(&self, inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> {
-        proc_setattr(inode, attr)
-    }
 }
 
-pub(super) static SYSCTL_FILE_IOPS: SysctlFileIops = SysctlFileIops;
+pub(super) static SYSCTL_FILE_IOPS: ProcIops<SysctlFileIops> = ProcIops(SysctlFileIops);
 
 /// File operations for `/proc/sys` files (global and per-netns).
 pub(super) struct SysctlFileFops;

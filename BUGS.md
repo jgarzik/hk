@@ -1558,12 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: ops-trait boilerplate for want of defaults** (C4).
-  `InodeOps::lookup` has no default; procfs impls each forward `setattr`
-  to `proc_setattr`; directory `FileOps` impls each write a `read_iter`
-  returning EISDIR (Linux generic_read_dir); every `FileOps` impl writes
-  `as_any` for a few downcasts. Add the defaults and a generic directory
-  `read_iter`; make `Any` a supertrait of `FileOps`.
 - **fs: dentry-only `lookup_path*` API beside `Path` lookups** (C4).
   `lookup_path`, `lookup_path_flags` and `lookup_path_at`
   (`fs/namei/mod.rs`) return a `DentryRef` without its mount; users:

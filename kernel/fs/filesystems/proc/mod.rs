@@ -252,10 +252,7 @@ impl ProcfsInodeData {
 /// Shared procfs `InodeOps::setattr`: `ftruncate`/`truncate` (and `O_TRUNC`)
 /// succeed on regular files without altering `i_size`, matching Linux
 /// `proc_setattr` / `proc_sys_setattr` (relied on by `pam_loginuid.so`).
-pub(super) fn proc_setattr(
-    inode: &InodeRef,
-    attr: &crate::fs::inode::Iattr,
-) -> Result<(), KernelError> {
+fn proc_setattr(inode: &InodeRef, attr: &crate::fs::inode::Iattr) -> Result<(), KernelError> {
     crate::fs::inode::setattr_prepare(inode, attr)?;
     if attr.size.is_some() && !inode.mode().is_file() {
         return Err(KernelError::InvalidArgument);
@@ -263,6 +260,86 @@ pub(super) fn proc_setattr(
     crate::fs::inode::setattr_copy(inode, attr);
     Ok(())
 }
+
+/// Procfs-specific subset of [`InodeOps`]: every procfs inode shares
+/// [`proc_setattr`] via [`ProcIops`], and non-directory inodes inherit the
+/// default `NotDirectory` `lookup`.
+pub(super) trait ProcInodeOps: Send + Sync {
+    fn lookup(
+        &self,
+        _dir: &Inode,
+        _name: &[u8],
+        _flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
+        Err(KernelError::NotDirectory)
+    }
+
+    fn permission(
+        &self,
+        inode: &Inode,
+        cred: &crate::task::Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
+        crate::fs::dac::generic_permission(cred, inode, mask)
+    }
+
+    fn readlink(&self, _inode: &Inode) -> Result<Vec<u8>, KernelError> {
+        Err(KernelError::InvalidArgument)
+    }
+
+    fn get_link(&self, _inode: &Inode, _rcu: bool) -> Result<crate::fs::inode::Link, KernelError> {
+        Err(KernelError::InvalidArgument)
+    }
+
+    fn getattr_ok(&self, _inode: &Inode) -> Result<(), KernelError> {
+        Ok(())
+    }
+}
+
+/// Zero-cost wrapper implementing [`InodeOps`] for any [`ProcInodeOps`] with
+/// `setattr` wired to [`proc_setattr`].
+pub(super) struct ProcIops<T>(pub(super) T);
+
+impl<T: ProcInodeOps> crate::fs::inode::InodeOps for ProcIops<T> {
+    fn lookup(
+        &self,
+        dir: &Inode,
+        name: &[u8],
+        flags: crate::fs::dentry::LookupBits,
+    ) -> Result<crate::fs::inode::Found, KernelError> {
+        self.0.lookup(dir, name, flags)
+    }
+
+    fn permission(
+        &self,
+        inode: &Inode,
+        cred: &crate::task::Cred,
+        mask: u32,
+    ) -> Result<(), KernelError> {
+        self.0.permission(inode, cred, mask)
+    }
+
+    fn readlink(&self, inode: &Inode) -> Result<Vec<u8>, KernelError> {
+        self.0.readlink(inode)
+    }
+
+    fn get_link(&self, inode: &Inode, rcu: bool) -> Result<crate::fs::inode::Link, KernelError> {
+        self.0.get_link(inode, rcu)
+    }
+
+    fn getattr_ok(&self, inode: &Inode) -> Result<(), KernelError> {
+        self.0.getattr_ok(inode)
+    }
+
+    fn setattr(&self, inode: &InodeRef, attr: &crate::fs::inode::Iattr) -> Result<(), KernelError> {
+        proc_setattr(inode, attr)
+    }
+}
+
+/// Default regular-file procfs `InodeOps` (only `proc_setattr`).
+pub(super) struct ProcFileIops;
+impl ProcInodeOps for ProcFileIops {}
+pub(super) static PROC_FILE_IOPS: ProcIops<ProcFileIops> = ProcIops(ProcFileIops);
 
 /// Attach a new procfs inode's data before the inode is visible, caching the
 /// mount's `ProcOpts` on variants that read it in RCU walks (`SelfLink`, `PidDir`).
