@@ -119,6 +119,7 @@ pub fn init() {
     unix::sysctl_init();
     register_builtin_notifiers();
     netlink::init();
+    netlink::rtnetlink::init();
     core::link_watch::init();
     core::netns::net_ns_init();
     netlink::genetlink::init();

@@ -1,13 +1,13 @@
 //! NETLINK_ROUTE (Linux `net/core/rtnetlink.c`).
 //!
-//! Requests are dispatched via the static [`RTNL_HANDLERS`] `(family, msg_type)`
-//! table modeled on Linux `rtnl_register`, with `AF_UNSPEC` fallback where
-//! Linux allows it. Mutating operations (`NEW`/`DEL`/`SET`) require
-//! `CAP_NET_ADMIN`.
+//! Requests are dispatched via the dynamically registered [`RTNL_HANDLERS`]
+//! `(family, msg_type)` table modeled on Linux `rtnl_register`, with
+//! `AF_UNSPEC` fallback where Linux allows it. Mutating operations
+//! (`NEW`/`DEL`/`SET`) require `CAP_NET_ADMIN`.
 //!
 //! Resumable dumps run through [`RtDump`], which drives a per-object
-//! [`DumpCursor`] (and [`ChainCursor`] for `AF_UNSPEC` dual-stack dumps)
-//! from the key where the previous part ended.
+//! [`DumpCursor`] (and [`MultiFamilyCursor`] for generic `AF_UNSPEC`
+//! multi-family dumps) from the key where the previous part ended.
 
 mod addr;
 mod link;
@@ -26,8 +26,12 @@ use super::attr::{Hdr, NLMSG_HDRLEN, NlBuf, nlmsg_new};
 use super::*;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::inet::netconf::RTM_GETNETCONF;
-use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC};
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
+use crate::net::uapi::{
+    AF_INET, AF_INET6, AF_UNSPEC, NETCONFA_IFINDEX_ALL, NETCONFA_IFINDEX_DEFAULT, RTM_GETNETCONF,
+};
+use crate::sync::SpinRwLock;
 use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
@@ -77,6 +81,7 @@ pub(crate) type RtnlDoFn = fn(&NlSock, &Hdr, &[u8], NlInfo, &ExtAck) -> Result<(
 pub(crate) type RtnlDumpStartFn = fn(&NlSock, &Hdr, u8, &[u8]) -> Result<DumpStart, KernelError>;
 
 /// One `(family, msg_type)` registration in [`RTNL_HANDLERS`].
+#[derive(Clone, Copy)]
 pub(crate) struct RtnlHandler {
     pub family: u16,
     pub msg_type: u16,
@@ -87,7 +92,8 @@ pub(crate) struct RtnlHandler {
     pub dumpit: Option<RtnlDumpStartFn>,
 }
 
-const fn handler(
+/// Construct an [`RtnlHandler`] table entry (modeled on Linux `rtnl_register`).
+pub(crate) const fn rtnl_handler(
     family: u16,
     msg_type: u16,
     cap_needed: Option<crate::task::Cap>,
@@ -105,288 +111,86 @@ const fn handler(
     }
 }
 
-/// Static `(family, msg_type)` dispatch table (modeled on Linux `rtnl_register`).
-pub(crate) static RTNL_HANDLERS: &[RtnlHandler] = &[
-    // Links (family-agnostic)
-    handler(
-        AF_UNSPEC,
-        RTM_NEWLINK,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(link::newlink),
-        None,
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_DELLINK,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(link::dellink),
-        None,
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_GETLINK,
-        None,
-        RTNL_FLAG_NONE,
-        Some(link::getlink),
-        Some(link::dump_start),
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_SETLINK,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(link::setlink),
-        None,
-    ),
-    // Addresses (AF_INET, AF_INET6, and AF_UNSPEC dump)
-    handler(
-        AF_INET,
-        RTM_NEWADDR,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(addr::newaddr),
-        None,
-    ),
-    handler(
-        AF_INET,
-        RTM_DELADDR,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(addr::deladdr),
-        None,
-    ),
-    handler(
-        AF_INET,
-        RTM_GETADDR,
-        None,
-        RTNL_FLAG_NONE,
-        None,
-        Some(addr::dump_start_v4),
-    ),
-    handler(
-        AF_INET6,
-        RTM_NEWADDR,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(addr::newaddr6),
-        None,
-    ),
-    handler(
-        AF_INET6,
-        RTM_DELADDR,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(addr::deladdr6),
-        None,
-    ),
-    handler(
-        AF_INET6,
-        RTM_GETADDR,
-        None,
-        RTNL_FLAG_NONE,
-        None,
-        Some(addr::dump_start_v6),
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_GETADDR,
-        None,
-        RTNL_FLAG_NONE,
-        None,
-        Some(addr::dump_start_unspec),
-    ),
-    // Routes (AF_INET, AF_INET6, and AF_UNSPEC dump)
-    handler(
-        AF_INET,
-        RTM_NEWROUTE,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(route::newroute),
-        None,
-    ),
-    handler(
-        AF_INET,
-        RTM_DELROUTE,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(route::delroute),
-        None,
-    ),
-    handler(
-        AF_INET,
-        RTM_GETROUTE,
-        None,
-        RTNL_FLAG_NONE,
-        Some(route::getroute),
-        Some(route::dump_start_v4),
-    ),
-    handler(
-        AF_INET6,
-        RTM_NEWROUTE,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(route::newroute6),
-        None,
-    ),
-    handler(
-        AF_INET6,
-        RTM_DELROUTE,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(route::delroute6),
-        None,
-    ),
-    handler(
-        AF_INET6,
-        RTM_GETROUTE,
-        None,
-        RTNL_FLAG_NONE,
-        Some(route::getroute6),
-        Some(route::dump_start_v6),
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_GETROUTE,
-        None,
-        RTNL_FLAG_NONE,
-        None,
-        Some(route::dump_start_unspec),
-    ),
-    // Neighbours (ARP + NDP)
-    handler(
-        AF_UNSPEC,
-        RTM_NEWNEIGH,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(neigh::newneigh),
-        None,
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_DELNEIGH,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(neigh::delneigh),
-        None,
-    ),
-    handler(
-        AF_INET,
-        RTM_GETNEIGH,
-        None,
-        RTNL_FLAG_NONE,
-        Some(neigh::getneigh),
-        Some(neigh::dump_start_v4),
-    ),
-    handler(
-        AF_INET6,
-        RTM_GETNEIGH,
-        None,
-        RTNL_FLAG_NONE,
-        Some(neigh::getneigh),
-        Some(neigh::dump_start_v6),
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_GETNEIGH,
-        None,
-        RTNL_FLAG_NONE,
-        Some(neigh::getneigh),
-        Some(neigh::dump_start_unspec),
-    ),
-    // FIB rules (IPv4 + IPv6)
-    handler(
-        AF_UNSPEC,
-        RTM_NEWRULE,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(rule::newrule),
-        None,
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_DELRULE,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(rule::delrule),
-        None,
-    ),
-    handler(
-        AF_INET,
-        RTM_GETRULE,
-        None,
-        RTNL_FLAG_NONE,
-        None,
-        Some(rule::dump_start_v4),
-    ),
-    handler(
-        AF_INET6,
-        RTM_GETRULE,
-        None,
-        RTNL_FLAG_NONE,
-        None,
-        Some(rule::dump_start_v6),
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_GETRULE,
-        None,
-        RTNL_FLAG_NONE,
-        None,
-        Some(rule::dump_start_unspec),
-    ),
-    // Netconf (AF_INET, AF_INET6, and exact AF_UNSPEC dump)
-    handler(
-        AF_INET,
-        RTM_GETNETCONF,
-        None,
-        RTNL_FLAG_NONE,
-        Some(netconf::getnetconf4),
-        Some(netconf::dump_start_v4),
-    ),
-    handler(
-        AF_INET6,
-        RTM_GETNETCONF,
-        None,
-        RTNL_FLAG_NONE,
-        Some(netconf::getnetconf6),
-        Some(netconf::dump_start_v6),
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_GETNETCONF,
-        None,
-        RTNL_FLAG_EXACT_FAMILY,
-        None,
-        Some(netconf::dump_start_unspec),
-    ),
-    // Nexthops (family-agnostic)
-    handler(
-        AF_UNSPEC,
-        RTM_NEWNEXTHOP,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(nexthop::newnexthop),
-        None,
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_DELNEXTHOP,
-        Some(CAP_NET_ADMIN),
-        RTNL_FLAG_NONE,
-        Some(nexthop::delnexthop),
-        None,
-    ),
-    handler(
-        AF_UNSPEC,
-        RTM_GETNEXTHOP,
-        None,
-        RTNL_FLAG_NONE,
-        Some(nexthop::getnexthop),
-        Some(nexthop::dump_start),
-    ),
-];
+const MAX_RTNL_HANDLERS: usize = 48;
+
+/// Dynamic `(family, msg_type)` dispatch table (modeled on Linux `rtnl_register`).
+static RTNL_HANDLERS: SpinRwLock<[Option<RtnlHandler>; MAX_RTNL_HANDLERS]> =
+    SpinRwLock::new([None; MAX_RTNL_HANDLERS]);
+
+/// Register one `(family, msg_type)` rtnetlink handler (idempotent on
+/// `(family, msg_type)` so boot init and host unit tests may safely re-invoke).
+pub(crate) fn rtnl_register(h: RtnlHandler) {
+    let mut table = RTNL_HANDLERS.write();
+    for slot in table.iter() {
+        if let Some(existing) = slot
+            && existing.family == h.family
+            && existing.msg_type == h.msg_type
+        {
+            return;
+        }
+    }
+    for slot in table.iter_mut() {
+        if slot.is_none() {
+            *slot = Some(h);
+            return;
+        }
+    }
+    panic!("RTNL_HANDLERS table full (max {MAX_RTNL_HANDLERS})");
+}
+
+/// Register a slice of rtnetlink handlers (modeled on Linux `rtnl_register_many`).
+pub(crate) fn rtnl_register_many(hs: &[RtnlHandler]) {
+    for &h in hs {
+        rtnl_register(h);
+    }
+}
+
+/// Validate `IFLA_AF_SPEC` attributes for one address family.
+pub(crate) type RtnlValidateLinkAfFn = fn(&[u8], &ExtAck) -> Result<(), KernelError>;
+
+/// Apply `IFLA_AF_SPEC` attributes for one address family (under `RTNL`).
+pub(crate) type RtnlSetLinkAfFn =
+    fn(&RtnlGuard, &NetNamespace, &NetDevice, &[u8], &ExtAck) -> Result<(), KernelError>;
+
+/// Per-address-family `IFLA_AF_SPEC` callbacks (Linux `struct rtnl_af_ops`).
+#[derive(Clone, Copy)]
+pub(crate) struct RtnlAfOps {
+    pub validate_link_af: RtnlValidateLinkAfFn,
+    pub set_link_af: RtnlSetLinkAfFn,
+}
+
+const MAX_RTNL_AF_OPS: usize = 8;
+
+static RTNL_AF_OPS: SpinRwLock<[Option<(u16, RtnlAfOps)>; MAX_RTNL_AF_OPS]> =
+    SpinRwLock::new([None; MAX_RTNL_AF_OPS]);
+
+/// Register `IFLA_AF_SPEC` callbacks for `family` (Linux `rtnl_af_register`).
+pub(crate) fn rtnl_af_register(family: u16, ops: RtnlAfOps) {
+    let mut table = RTNL_AF_OPS.write();
+    for slot in table.iter() {
+        if let Some((fam, _)) = slot
+            && *fam == family
+        {
+            return;
+        }
+    }
+    for slot in table.iter_mut() {
+        if slot.is_none() {
+            *slot = Some((family, ops));
+            return;
+        }
+    }
+    panic!("RTNL_AF_OPS table full (max {MAX_RTNL_AF_OPS})");
+}
+
+/// Look up `IFLA_AF_SPEC` callbacks for `family`.
+pub(crate) fn rtnl_af_lookup(family: u16) -> Option<RtnlAfOps> {
+    let table = RTNL_AF_OPS.read();
+    table
+        .iter()
+        .flatten()
+        .find_map(|&(fam, ops)| (fam == family).then_some(ops))
+}
 
 /// Look up a handler for `(family, msg_type)` matching `pick`, falling back
 /// to `AF_UNSPEC` unless marked [`RTNL_FLAG_EXACT_FAMILY`].
@@ -394,24 +198,384 @@ pub(crate) fn lookup_handler<F: Copy>(
     family: u16,
     msg_type: u16,
     pick: impl Fn(&RtnlHandler) -> Option<F>,
-) -> Option<(&'static RtnlHandler, F)> {
-    if let Some(found) = RTNL_HANDLERS.iter().find_map(|h| {
+) -> Option<(RtnlHandler, F)> {
+    let table = RTNL_HANDLERS.read();
+    if let Some(found) = table.iter().flatten().find_map(|h| {
         (h.family == family && h.msg_type == msg_type)
-            .then(|| pick(h).map(|f| (h, f)))
+            .then(|| pick(h).map(|f| (*h, f)))
             .flatten()
     }) {
         return Some(found);
     }
     if family != AF_UNSPEC {
-        return RTNL_HANDLERS.iter().find_map(|h| {
+        return table.iter().flatten().find_map(|h| {
             (h.family == AF_UNSPEC
                 && h.msg_type == msg_type
                 && (h.flags & RTNL_FLAG_EXACT_FAMILY == 0))
-                .then(|| pick(h).map(|f| (h, f)))
+                .then(|| pick(h).map(|f| (*h, f)))
                 .flatten()
         });
     }
     None
+}
+
+/// Generic `AF_UNSPEC` dump fan-out (Linux `rtnl_dump_all`): runs every
+/// registered per-family `dumpit` for `h.ty` in registration order and
+/// chains their cursors into a [`MultiFamilyCursor`].
+fn dump_all(sk: &NlSock, h: &Hdr, family: u8, p: &[u8]) -> Result<DumpStart, KernelError> {
+    if u16::from(family) != AF_UNSPEC {
+        return DumpStart::empty();
+    }
+    const MAX_FANOUT: usize = 8;
+    let mut dumpits: [Option<RtnlDumpStartFn>; MAX_FANOUT] = [None; MAX_FANOUT];
+    let mut count = 0;
+    {
+        let table = RTNL_HANDLERS.read();
+        for entry in table.iter().flatten() {
+            if entry.family != AF_UNSPEC
+                && entry.msg_type == h.ty
+                && let Some(dumpit) = entry.dumpit
+            {
+                assert!(
+                    count < MAX_FANOUT,
+                    "rtnl dump_all fan-out exceeded {MAX_FANOUT}"
+                );
+                dumpits[count] = Some(dumpit);
+                count += 1;
+            }
+        }
+    }
+    let mut cursors: Vec<Box<dyn DumpCursor>> = Vec::new();
+    let mut flags = NLM_F_MULTI;
+    for dumpit in dumpits[..count].iter().flatten() {
+        let start = dumpit(sk, h, family, p)?;
+        if start.is_err {
+            return Ok(start);
+        }
+        flags |= start.flags;
+        cursors
+            .try_reserve(1)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        cursors.push(start.cursor);
+    }
+    if cursors.is_empty() {
+        DumpStart::empty()
+    } else if cursors.len() == 1
+        && let Some(cursor) = cursors.pop()
+    {
+        Ok(DumpStart {
+            cursor,
+            flags,
+            is_err: false,
+        })
+    } else {
+        Ok(DumpStart {
+            cursor: try_box(MultiFamilyCursor { cursors, idx: 0 })?,
+            flags,
+            is_err: false,
+        })
+    }
+}
+
+/// Register core rtnetlink handlers (links, neighbours, FIB rules, and
+/// generic `AF_UNSPEC` dump fan-out entries).
+pub fn init() {
+    rtnl_register_many(&[
+        // Links (family-agnostic)
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_NEWLINK,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(link::newlink),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_DELLINK,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(link::dellink),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETLINK,
+            None,
+            RTNL_FLAG_NONE,
+            Some(link::getlink),
+            Some(link::dump_start),
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_SETLINK,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(link::setlink),
+            None,
+        ),
+        // Generic AF_UNSPEC dump fan-out for multi-family message types
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETADDR,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(dump_all),
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETROUTE,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(dump_all),
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETNETCONF,
+            None,
+            RTNL_FLAG_EXACT_FAMILY,
+            None,
+            Some(dump_all),
+        ),
+        // Neighbours (ARP + NDP)
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_NEWNEIGH,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(neigh::newneigh),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_DELNEIGH,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(neigh::delneigh),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETNEIGH,
+            None,
+            RTNL_FLAG_NONE,
+            Some(neigh::getneigh),
+            Some(neigh::dump_start_v4),
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETNEIGH,
+            None,
+            RTNL_FLAG_NONE,
+            Some(neigh::getneigh),
+            Some(neigh::dump_start_v6),
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETNEIGH,
+            None,
+            RTNL_FLAG_NONE,
+            Some(neigh::getneigh),
+            Some(dump_all),
+        ),
+        // FIB rules (IPv4 + IPv6)
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_NEWRULE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(rule::newrule),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_DELRULE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(rule::delrule),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETRULE,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(rule::dump_start_v4),
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETRULE,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(rule::dump_start_v6),
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETRULE,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(dump_all),
+        ),
+        // Per-family handlers (temporarily registered here until moved to inet/ and inet6/)
+        rtnl_handler(
+            AF_INET,
+            RTM_NEWADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(addr::newaddr),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_DELADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(addr::deladdr),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETADDR,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(addr::dump_start_v4),
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_NEWADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(addr::newaddr6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_DELADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(addr::deladdr6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETADDR,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(addr::dump_start_v6),
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_NEWROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(route::newroute),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_DELROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(route::delroute),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETROUTE,
+            None,
+            RTNL_FLAG_NONE,
+            Some(route::getroute),
+            Some(route::dump_start_v4),
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_NEWROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(route::newroute6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_DELROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(route::delroute6),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETROUTE,
+            None,
+            RTNL_FLAG_NONE,
+            Some(route::getroute6),
+            Some(route::dump_start_v6),
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETNETCONF,
+            None,
+            RTNL_FLAG_NONE,
+            Some(netconf::getnetconf4),
+            Some(netconf::dump_start_v4),
+        ),
+        rtnl_handler(
+            AF_INET6,
+            RTM_GETNETCONF,
+            None,
+            RTNL_FLAG_NONE,
+            Some(netconf::getnetconf6),
+            Some(netconf::dump_start_v6),
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_NEWNEXTHOP,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(nexthop::newnexthop),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_DELNEXTHOP,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(nexthop::delnexthop),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETNEXTHOP,
+            None,
+            RTNL_FLAG_NONE,
+            Some(nexthop::getnexthop),
+            Some(nexthop::dump_start),
+        ),
+    ]);
+
+    rtnl_af_register(
+        AF_INET,
+        RtnlAfOps {
+            validate_link_af: crate::net::inet::devconf::validate_link_af,
+            set_link_af: crate::net::inet::devconf::set_link_af,
+        },
+    );
+    rtnl_af_register(
+        AF_INET6,
+        RtnlAfOps {
+            validate_link_af: |b, _ext| crate::net::inet6::rtnetlink::validate_link_af6(b),
+            set_link_af: |_r, _net, dev, b, _ext| {
+                crate::net::inet6::rtnetlink::set_link_af6(dev, b)
+            },
+        },
+    );
 }
 
 /// Process a buffer of requests sent to the kernel (Linux
@@ -552,6 +716,7 @@ pub(crate) trait DumpCursor: Send {
 pub(crate) struct DumpStart {
     pub cursor: Box<dyn DumpCursor>,
     pub flags: u16,
+    pub is_err: bool,
 }
 
 impl DumpStart {
@@ -559,6 +724,7 @@ impl DumpStart {
         Ok(Self {
             cursor: try_box(cursor)?,
             flags: NLM_F_MULTI | extra_flags,
+            is_err: false,
         })
     }
 
@@ -567,7 +733,11 @@ impl DumpStart {
     }
 
     pub fn error(err: KernelError, msg: Option<&'static str>) -> Result<Self, KernelError> {
-        Self::new(ErrorCursor { err, msg }, 0)
+        Ok(Self {
+            cursor: try_box(ErrorCursor { err, msg })?,
+            flags: NLM_F_MULTI,
+            is_err: true,
+        })
     }
 
     pub fn bad(err: KernelError, msg: &'static str) -> Result<Self, KernelError> {
@@ -611,48 +781,56 @@ impl DumpCursor for ErrorCursor {
     }
 }
 
-/// Chains two cursors sequentially (used for `AF_UNSPEC` dumps that emit IPv4
-/// followed by IPv6 without duplicating cursor traversal code).
-pub(crate) struct ChainCursor<A, B> {
-    first: A,
-    second: B,
-    in_second: bool,
+/// Chains per-family cursors sequentially for generic `AF_UNSPEC` dumps.
+struct MultiFamilyCursor {
+    cursors: Vec<Box<dyn DumpCursor>>,
+    idx: usize,
 }
 
-impl<A: DumpCursor, B: DumpCursor> ChainCursor<A, B> {
-    pub fn new(first: A, second: B) -> Self {
-        Self {
-            first,
-            second,
-            in_second: false,
-        }
-    }
-}
-
-impl<A: DumpCursor, B: DumpCursor> DumpCursor for ChainCursor<A, B> {
+impl DumpCursor for MultiFamilyCursor {
     fn fill(
         &mut self,
         sk: &NlSock,
         nb: &mut NlBuf<'_>,
         ctx: &mut DumpCtx,
     ) -> Result<bool, KernelError> {
-        if !self.in_second {
-            if !self.first.fill(sk, nb, ctx)? {
+        while self.idx < self.cursors.len() {
+            if !self.cursors[self.idx].fill(sk, nb, ctx)? {
                 return Ok(false);
             }
-            self.in_second = true;
+            self.idx += 1;
             ctx.pos = DumpPos::default();
         }
-        self.second.fill(sk, nb, ctx)
+        Ok(true)
     }
 
     fn ext_msg(&self) -> Option<&'static str> {
-        if self.in_second {
-            self.second.ext_msg()
-        } else {
-            self.first.ext_msg()
-        }
+        self.cursors.get(self.idx).and_then(|c| c.ext_msg())
     }
+}
+
+/// Shared device + "all" + "default" netconf dump iteration for IPv4/IPv6.
+pub(crate) fn fill_netconf_dev<C>(
+    net: &NetNamespace,
+    nb: &mut NlBuf<'_>,
+    ctx: &mut DumpCtx,
+    dev_cnf: impl Fn(&NetDevice) -> &C,
+    all_cnf: &C,
+    dflt_cnf: &C,
+    emit: impl Fn(&mut NlBuf<'_>, i32, &C) -> Result<(), KernelError>,
+) -> Result<bool, KernelError> {
+    let g = crate::sync::rcu::read_lock();
+    let devs = net.devices_rcu(&g).map(|d| {
+        let i = d.ifindex();
+        ([i, 0, 0, 0], (i.cast_signed(), dev_cnf(d)))
+    });
+    let fixed = [
+        ([u32::MAX, 0, 0, 0], (NETCONFA_IFINDEX_ALL, all_cnf)),
+        ([u32::MAX, 1, 0, 0], (NETCONFA_IFINDEX_DEFAULT, dflt_cnf)),
+    ];
+    ctx.take(nb, devs.chain(fixed), |nb, (ifindex, c)| {
+        emit(nb, ifindex, c)
+    })
 }
 
 /// The [`DumpCb`] of every rtnetlink dump: it drives a boxed [`DumpCursor`].
@@ -685,7 +863,7 @@ impl DumpCb for RtDump {
 }
 
 /// Send a single unicast reply to `sk`.
-pub(super) fn reply(sk: &NlSock, data: Vec<u8>) {
+pub(crate) fn reply(sk: &NlSock, data: Vec<u8>) {
     sk.unicast(kernel_skb(data, 0));
 }
 
@@ -698,7 +876,7 @@ pub fn rtnl_notify(net: &NetNamespace, data: Vec<u8>, group: u32, nl: NlInfo) {
 }
 
 /// A message of at most `size` bytes that `fill` writes.
-pub(super) fn sized_msg(
+pub(crate) fn sized_msg(
     size: usize,
     fill: impl FnOnce(&mut NlBuf<'_>) -> Result<(), KernelError>,
 ) -> Result<Vec<u8>, KernelError> {
@@ -709,7 +887,7 @@ pub(super) fn sized_msg(
 
 /// `rtnl_notify` a message, or tell `group` that one is missing (Linux
 /// `rtnl_set_sk_err`).
-pub(super) fn rtnl_announce(
+pub(crate) fn rtnl_announce(
     net: &NetNamespace,
     m: Result<Vec<u8>, KernelError>,
     group: u32,
@@ -728,7 +906,12 @@ mod tests {
 
     #[test]
     fn rtnl_handlers_table_well_formed() {
-        for (i, a) in RTNL_HANDLERS.iter().enumerate() {
+        init();
+        let table = RTNL_HANDLERS.read();
+        let entries: Vec<RtnlHandler> = table.iter().flatten().copied().collect();
+        drop(table);
+        assert!(!entries.is_empty());
+        for (i, a) in entries.iter().enumerate() {
             assert!(
                 a.msg_type >= RTM_BASE && a.msg_type <= RTM_MAX,
                 "handler {i} has out-of-range msg_type {}",
@@ -757,7 +940,7 @@ mod tests {
                     a.msg_type
                 );
             }
-            for b in &RTNL_HANDLERS[i + 1..] {
+            for b in &entries[i + 1..] {
                 assert!(
                     !(a.family == b.family && a.msg_type == b.msg_type),
                     "duplicate RTNL_HANDLERS entry for (family={}, msg_type={})",
@@ -770,6 +953,7 @@ mod tests {
 
     #[test]
     fn rtnl_handlers_dispatch_v4_v6_and_fallback() {
+        init();
         let doit = |fam, ty| lookup_handler(fam, ty, |h| h.doit);
         let dumpit = |fam, ty| lookup_handler(fam, ty, |h| h.dumpit);
 
@@ -834,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn chain_cursor_resumes_across_parts() {
+    fn multi_family_cursor_resumes_across_parts() {
         struct SliceCursor(&'static [u32]);
 
         impl DumpCursor for SliceCursor {
@@ -856,7 +1040,13 @@ mod tests {
         crate::net::core::netns::net_ns_init();
         let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let sk = NlSock::test_subscribe(net, NETLINK_ROUTE, 0);
-        let mut cursor = ChainCursor::new(SliceCursor(&[10, 20, 30]), SliceCursor(&[1, 2]));
+        let mut cursor = MultiFamilyCursor {
+            cursors: alloc::vec![
+                Box::new(SliceCursor(&[10, 20, 30])),
+                Box::new(SliceCursor(&[1, 2])),
+            ],
+            idx: 0,
+        };
         let mut ctx = DumpCtx::new(NLM_F_MULTI, 7, 1);
         let one_msg = msg_size(4);
         let cap = one_msg * 2;

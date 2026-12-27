@@ -4,8 +4,7 @@
 
 use super::policy;
 use super::{
-    ChainCursor, DumpCtx, DumpCursor, DumpStart, RTM_NEWADDR, RTNLGRP_IPV4_IFADDR, rtnl_announce,
-    sized_msg,
+    DumpCtx, DumpCursor, DumpStart, RTM_NEWADDR, RTNLGRP_IPV4_IFADDR, rtnl_announce, sized_msg,
 };
 use crate::net::NetNamespace;
 use crate::net::core::device::NetDevice;
@@ -17,9 +16,9 @@ use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size};
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
 use crate::net::uapi::{
-    AF_INET, AF_UNSPEC, IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_FLAGS, IFA_LABEL, IFA_LOCAL,
-    IFA_MAX, IFA_PROTO, IFA_RT_PRIORITY, IFA_TARGET_NETNSID, IFNAMSIZ, INFINITY_LIFE_TIME,
-    NLM_F_EXCL, NLM_F_REPLACE,
+    AF_INET, IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_FLAGS, IFA_LABEL, IFA_LOCAL, IFA_MAX,
+    IFA_PROTO, IFA_RT_PRIORITY, IFA_TARGET_NETNSID, IFNAMSIZ, INFINITY_LIFE_TIME, NLM_F_EXCL,
+    NLM_F_REPLACE,
 };
 use crate::util::error::KernelError;
 
@@ -160,24 +159,6 @@ pub(super) fn dump_start_v6(
 ) -> Result<DumpStart, KernelError> {
     match parse_addr_dump(sk.net(), p, sk.has_flag(sflags::STRICT_CHK)) {
         Ok((only, extra)) => DumpStart::new(Addr6Cursor { only }, extra),
-        Err((e, m)) => DumpStart::error(e, m),
-    }
-}
-
-pub(super) fn dump_start_unspec(
-    sk: &NlSock,
-    _h: &Hdr,
-    family: u8,
-    p: &[u8],
-) -> Result<DumpStart, KernelError> {
-    if u16::from(family) != AF_UNSPEC {
-        return DumpStart::empty();
-    }
-    match parse_addr_dump(sk.net(), p, sk.has_flag(sflags::STRICT_CHK)) {
-        Ok((only, extra)) => DumpStart::new(
-            ChainCursor::new(Addr4Cursor { only }, Addr6Cursor { only }),
-            extra,
-        ),
         Err((e, m)) => DumpStart::error(e, m),
     }
 }

@@ -13,15 +13,12 @@ use crate::net::NetNamespace;
 use crate::net::NetRef;
 use crate::net::core::device::{NetDevice, addr_assign};
 use crate::net::core::rtnl::{self, RtnlGuard};
-use crate::net::inet::devconf;
 use crate::net::netlink::attr::{
     Attrs, Hdr, NLA_F_NESTED, NLA_HDRLEN, NlBuf, align, attr_size, header, msg_size, nlmsg_new,
 };
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
-use crate::net::uapi::{
-    AF_INET, AF_INET6, AF_UNSPEC, IFNAMSIZ, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
-};
+use crate::net::uapi::{AF_UNSPEC, IFNAMSIZ, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE};
 use crate::util::error::KernelError;
 
 // IFLA_*
@@ -851,13 +848,8 @@ fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), 
     }
     if let Some(b) = a.get(IFLA_AF_SPEC) {
         for (af, b) in nested(b)? {
-            if af == AF_INET {
-                devconf::validate_link_af(b, ext)?;
-            } else if af == AF_INET6 {
-                crate::net::inet6::rtnetlink::validate_link_af6(b)?;
-            } else {
-                return Err(KernelError::AddressFamilyNotSupported);
-            }
+            let ops = super::rtnl_af_lookup(af).ok_or(KernelError::AddressFamilyNotSupported)?;
+            (ops.validate_link_af)(b, ext)?;
         }
     }
     Ok(())
@@ -996,11 +988,8 @@ fn do_setlink(
         return Err(OperationNotSupported);
     }
     for (af, b) in nested(a.get(IFLA_AF_SPEC).unwrap_or_default())? {
-        if af == AF_INET6 {
-            crate::net::inet6::rtnetlink::set_link_af6(dev, b)?;
-        } else {
-            devconf::set_link_af(r, active_net, dev, b, ext)?;
-        }
+        let ops = super::rtnl_af_lookup(af).ok_or(KernelError::AddressFamilyNotSupported)?;
+        (ops.set_link_af)(r, active_net, dev, b, ext)?;
         notify = true;
     }
     if a.has(IFLA_PROTO_DOWN) || a.has(IFLA_PROTO_DOWN_REASON) {

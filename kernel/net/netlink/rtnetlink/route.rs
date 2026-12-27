@@ -6,8 +6,8 @@ use alloc::vec::Vec;
 
 use super::policy;
 use super::{
-    ChainCursor, DumpCtx, DumpCursor, DumpStart, RTM_NEWROUTE, RTNLGRP_IPV4_ROUTE, reply,
-    rtnl_announce, sized_msg,
+    DumpCtx, DumpCursor, DumpStart, RTM_NEWROUTE, RTNLGRP_IPV4_ROUTE, reply, rtnl_announce,
+    sized_msg,
 };
 use crate::net::NetNamespace;
 use crate::net::core::device::NetDevice;
@@ -22,10 +22,10 @@ use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, align, attr_size, msg_size, n
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
 use crate::net::uapi::{
-    AF_INET, AF_UNSPEC, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, RT_TABLE_MAIN, RTA_CACHEINFO,
-    RTA_DPORT, RTA_DST, RTA_GATEWAY, RTA_IIF, RTA_IP_PROTO, RTA_MARK, RTA_MAX, RTA_MULTIPATH,
-    RTA_NH_ID, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SPORT, RTA_SRC, RTA_TABLE, RTA_UID,
-    RTNH_F_DEAD, RouteType,
+    AF_INET, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, RT_TABLE_MAIN, RTA_CACHEINFO, RTA_DPORT,
+    RTA_DST, RTA_GATEWAY, RTA_IIF, RTA_IP_PROTO, RTA_MARK, RTA_MAX, RTA_MULTIPATH, RTA_NH_ID,
+    RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SPORT, RTA_SRC, RTA_TABLE, RTA_UID, RTNH_F_DEAD,
+    RouteType,
 };
 use crate::util::error::KernelError;
 
@@ -269,25 +269,6 @@ pub(super) fn dump_start_v6(
         ParsedRouteDump::Empty => DumpStart::empty(),
         ParsedRouteDump::Bad(e, m) => DumpStart::error(e, m),
         ParsedRouteDump::Filter(filter, extra) => DumpStart::new(Route6Cursor { filter }, extra),
-    }
-}
-
-pub(super) fn dump_start_unspec(
-    sk: &NlSock,
-    _h: &Hdr,
-    family: u8,
-    p: &[u8],
-) -> Result<DumpStart, KernelError> {
-    if u16::from(family) != AF_UNSPEC {
-        return DumpStart::empty();
-    }
-    match parse_route_dump(sk.net(), family, p, sk.has_flag(sflags::STRICT_CHK)) {
-        ParsedRouteDump::Empty => DumpStart::empty(),
-        ParsedRouteDump::Bad(e, m) => DumpStart::error(e, m),
-        ParsedRouteDump::Filter(filter, extra) => DumpStart::new(
-            ChainCursor::new(Route4Cursor { filter }, Route6Cursor { filter }),
-            extra,
-        ),
     }
 }
 

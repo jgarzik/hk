@@ -1,12 +1,12 @@
 //! Thin `RTM_{NEW,DEL,GET}NEIGH` wrappers and family-neutral neighbour dump
 //! cursor delegating to `net::core::neigh_nl`.
 
-use super::{ChainCursor, DumpCtx, DumpCursor, DumpStart, RTM_NEWNEIGH, reply};
+use super::{DumpCtx, DumpCursor, DumpStart, RTM_NEWNEIGH, reply};
 use crate::net::core::neigh_nl::{self, NeighFilter};
 use crate::net::core::rtnl;
 use crate::net::netlink::attr::{Hdr, NlBuf};
 use crate::net::netlink::{ExtAck, NlInfo, NlSock, sflags};
-use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC};
+use crate::net::uapi::{AF_INET, AF_INET6};
 use crate::util::error::KernelError;
 
 pub(super) fn newneigh(
@@ -117,33 +117,6 @@ pub(super) fn dump_start_v6(
                 family: AF_INET6 as u8,
                 filter,
             },
-            extra,
-        ),
-        Err((e, m)) => DumpStart::error(e, m),
-    }
-}
-
-pub(super) fn dump_start_unspec(
-    sk: &NlSock,
-    _h: &Hdr,
-    family: u8,
-    p: &[u8],
-) -> Result<DumpStart, KernelError> {
-    if u16::from(family) != AF_UNSPEC {
-        return DumpStart::empty();
-    }
-    match parse_neigh_dump(sk, p) {
-        Ok((filter, extra)) => DumpStart::new(
-            ChainCursor::new(
-                NeighCursor {
-                    family: AF_INET as u8,
-                    filter,
-                },
-                NeighCursor {
-                    family: AF_INET6 as u8,
-                    filter,
-                },
-            ),
             extra,
         ),
         Err((e, m)) => DumpStart::error(e, m),
