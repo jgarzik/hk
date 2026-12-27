@@ -26,16 +26,13 @@ use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
-use crate::net::uapi::RouteType;
+use crate::net::uapi::{
+    IPPROTO_ICMP, IPPROTO_IP, IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP, RouteType,
+};
 use crate::util::error::KernelError;
 
 pub use crate::net::dgram::RxInfo;
 
-pub const IPPROTO_IP: i32 = 0;
-pub const IPPROTO_ICMP: i32 = 1;
-pub const IPPROTO_TCP: i32 = 6;
-pub const IPPROTO_UDP: i32 = 17;
-const IPPROTO_RAW: u8 = 255;
 pub const SOL_IP: i32 = 0;
 
 /// IP-level options
@@ -63,14 +60,15 @@ pub const SIN_LEN: usize = 16;
 
 /// socket(AF_INET, type, protocol) (Linux inet_create over inetsw)
 pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
+    let proto = u8::try_from(protocol).ok();
     match stype {
-        SOCK_STREAM => match protocol {
-            IPPROTO_IP | IPPROTO_TCP => crate::net::tcp::create(),
+        SOCK_STREAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_TCP) => crate::net::tcp::create(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
-        SOCK_DGRAM => match protocol {
-            IPPROTO_IP | IPPROTO_UDP => crate::net::udp::create(),
-            IPPROTO_ICMP => crate::net::inet::ping::create(),
+        SOCK_DGRAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_UDP) => crate::net::udp::create(),
+            Some(IPPROTO_ICMP) => crate::net::inet::ping::create(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
         SOCK_RAW => crate::net::inet::raw::create(protocol),

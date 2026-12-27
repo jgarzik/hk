@@ -1085,7 +1085,6 @@ mod tests {
     use crate::net::core::dev;
     use crate::net::core::filter::{Filter, Insn};
     use crate::net::device::flags as dev_flags;
-    use crate::net::inet::af_inet::IPPROTO_TCP as PROTO_TCP;
     use crate::net::inet6::af_inet6::{
         IPV6_V6ONLY, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6,
     };
@@ -1095,6 +1094,7 @@ mod tests {
     use crate::net::socket::{AF_INET, AF_INET6, AF_UNSPEC, OptOut, ProtoOps, SOCK_STREAM};
     use crate::net::tcp::table::Ent;
     use crate::net::tcp::{TCP_CONGESTION, TCP_NODELAY};
+    use crate::net::uapi::SOL_TCP as PROTO_TCP;
 
     fn stmt(code: u16, k: u32) -> Insn {
         Insn {

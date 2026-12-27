@@ -58,7 +58,7 @@ const FLAG_ROLLOVER: u16 = 0x1000;
 const FLAG_UNIQUEID: u16 = 0x2000;
 const FLAG_IGNORE_OUTGOING: u16 = 0x4000;
 const FLAG_DEFRAG: u16 = 0x8000;
-const ETH_P_IP: u16 = 0x0800;
+use crate::net::uapi::ETH_P_IP;
 /// Linux PACKET_FANOUT_MAX
 const PACKET_FANOUT_MAX: u32 = 1 << 16;
 /// Members when the caller gives no max_num_members (legacy)

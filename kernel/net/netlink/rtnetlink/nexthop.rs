@@ -50,9 +50,9 @@ impl NhFilter {
             return false;
         }
         match kind.as_ref() {
-            NhKind::Group(_) => self.family == AF_UNSPEC && self.oif == 0,
+            NhKind::Group(_) => u16::from(self.family) == AF_UNSPEC && self.oif == 0,
             NhKind::Single(e) => {
-                if self.family != AF_UNSPEC && e.family != self.family {
+                if u16::from(self.family) != AF_UNSPEC && e.family != self.family {
                     return false;
                 }
                 if self.oif != 0 && e.dev.as_ref().is_none_or(|d| d.ifindex() != self.oif) {
@@ -168,7 +168,7 @@ pub(super) fn newnexthop(
     }
 
     let cfg = if let Some(grp_data) = a.get(NHA_GROUP) {
-        if nhm.family != AF_UNSPEC {
+        if u16::from(nhm.family) != AF_UNSPEC {
             ext.msg("Invalid family for group");
             return Err(KernelError::InvalidArgument);
         }
@@ -184,7 +184,7 @@ pub(super) fn newnexthop(
         let members = parse_nh_group(grp_data, ext)?;
         NhConfig {
             id,
-            family: AF_UNSPEC,
+            family: AF_UNSPEC as u8,
             protocol: nhm.protocol,
             flags: 0,
             nlflags: h.flags,
@@ -195,7 +195,7 @@ pub(super) fn newnexthop(
             nl,
         }
     } else if a.has(NHA_BLACKHOLE) {
-        match nhm.family {
+        match u16::from(nhm.family) {
             AF_INET => {}
             AF_INET6 => return Err(KernelError::AddressFamilyNotSupported),
             _ => {
@@ -220,7 +220,7 @@ pub(super) fn newnexthop(
             nl,
         }
     } else {
-        match nhm.family {
+        match u16::from(nhm.family) {
             AF_INET => {}
             AF_INET6 => return Err(KernelError::AddressFamilyNotSupported),
             _ => {
@@ -251,7 +251,7 @@ pub(super) fn newnexthop(
         }
         NhConfig {
             id,
-            family: AF_INET,
+            family: AF_INET as u8,
             protocol: nhm.protocol,
             flags: nhm.flags,
             nlflags: h.flags,
@@ -358,11 +358,12 @@ pub(super) fn dump_start(
     };
     match parse() {
         Ok(filter) => {
-            let extra = if filter.oif != 0 || filter.groups_only || filter.family != AF_UNSPEC {
-                NLM_F_DUMP_FILTERED
-            } else {
-                0
-            };
+            let extra =
+                if filter.oif != 0 || filter.groups_only || u16::from(filter.family) != AF_UNSPEC {
+                    NLM_F_DUMP_FILTERED
+                } else {
+                    0
+                };
             DumpStart::new(NexthopCursor { filter }, extra)
         }
         Err(e) => DumpStart::error(e, ext.get_msg()),
@@ -391,7 +392,7 @@ fn fill_nexthop(
 ) -> Result<(), KernelError> {
     let kind = nh.kind();
     let (family, scope) = match kind.as_ref() {
-        NhKind::Group(_) => (AF_UNSPEC, 0),
+        NhKind::Group(_) => (AF_UNSPEC as u8, 0),
         NhKind::Single(e) => (e.family, if e.blackhole { 0 } else { e.scope }),
     };
     let mut h = [0u8; NHMSG_LEN];

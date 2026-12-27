@@ -16,6 +16,7 @@ use super::req::{IoReq, IssueFlags, IssueResult, OpData, OpenArgs, done};
 use super::tctx::tctx_get;
 use super::{IoRing, Submit, poll, timeout};
 use crate::fs::FileRef;
+use crate::net::msg::MSG_DONTWAIT;
 use crate::net::socket::{SOCK_CLOEXEC, SOCK_NONBLOCK};
 use crate::net::syscall::KMsg;
 use crate::uaccess::UserPtr;
@@ -26,9 +27,6 @@ use crate::util::error::{KernelError, KernelResult};
 pub fn cqe_count(n: usize) -> i32 {
     n as i32
 }
-
-/// `MSG_DONTWAIT` flag added during nonblocking socket issue attempts.
-const MSG_DONTWAIT: u32 = 0x40;
 
 // NOP & LINK_TIMEOUT
 
@@ -415,7 +413,7 @@ pub fn issue_send(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit
         file,
         UserPtr::new(buf),
         len,
-        (flags | extra) as i32,
+        flags as i32 | extra,
         UserPtr::new(0),
         0,
     )
@@ -471,7 +469,7 @@ pub fn issue_recv(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit
         file,
         UserPtr::new(buf),
         len,
-        (flags | extra) as i32,
+        flags as i32 | extra,
         UserPtr::new(0),
         UserPtr::new(0),
     )
@@ -517,7 +515,7 @@ pub fn issue_sendmsg(
     } else {
         0
     };
-    let r = crate::net::syscall::sendmsg_file(file, k, (flags | extra) as i32).map(cqe_count);
+    let r = crate::net::syscall::sendmsg_file(file, k, *flags as i32 | extra).map(cqe_count);
     if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);
     }
@@ -575,7 +573,7 @@ pub fn issue_recvmsg(
         0
     };
     let umsg = UserPtr::new(*msg);
-    let r = crate::net::syscall::recvmsg_file(file, k, umsg, (flags | extra) as i32).map(cqe_count);
+    let r = crate::net::syscall::recvmsg_file(file, k, umsg, *flags as i32 | extra).map(cqe_count);
     if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);
     }

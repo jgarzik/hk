@@ -89,7 +89,7 @@ const MAX_ADDR_LEN: usize = 32;
 const ETH_ALEN: usize = 6;
 /// The ARP / NDP table key length for `family`.
 fn key_len_for(family: u8) -> usize {
-    if family == AF_INET6 { 16 } else { 4 }
+    if u16::from(family) == AF_INET6 { 16 } else { 4 }
 }
 
 /// An RTM_*NEIGH message (Linux neigh_nlmsg_size: DST, LLADDR,
@@ -105,7 +105,7 @@ const NEIGH_NLMSG_SIZE: usize = msg_size(
 
 /// Neighbour table for `family` (Linux `neigh_find_table`).
 fn tbl_for(family: u8) -> Result<&'static NeighTable, KernelError> {
-    match family {
+    match u16::from(family) {
         AF_INET => Ok(arp_tbl()),
         AF_INET6 => Ok(nd_tbl()),
         _ => Err(KernelError::AddressFamilyNotSupported),

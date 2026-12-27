@@ -50,7 +50,7 @@ use crate::net::dgram;
 use crate::net::errqueue::{EE_ORIGIN_LOCAL, ExtErr};
 use crate::net::gso::{Gso, GsoType};
 use crate::net::inet::af_inet::{
-    self, IP_PKTINFO, IP_TOS, IP_TTL, IPPROTO_UDP, Inet, RxInfo, SOL_IP, rt_tos2priority,
+    self, IP_PKTINFO, IP_TOS, IP_TTL, Inet, RxInfo, SOL_IP, rt_tos2priority,
 };
 use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt, pmtu};
 use crate::net::inet::port::Flow;
@@ -76,6 +76,7 @@ use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM,
     SOL_SOCKET, shut_bits,
 };
+use crate::net::uapi::IPPROTO_UDP;
 use crate::net::uapi::{Family, RouteType};
 use crate::net::{EtherType, IpAddr, NetNamespace, NetRef};
 use crate::sync::Spinlock;
@@ -297,7 +298,7 @@ fn create_in(net: NetRef, family: Family) -> Result<Arc<UdpSock>, KernelError> {
         Family::Inet | Family::Unspec => (AF_INET, None),
     };
     try_arc_cyclic(|me| UdpSock {
-        sk: Sock::new(net, af, SOCK_DGRAM, IPPROTO_UDP),
+        sk: Sock::new(net, af, SOCK_DGRAM, i32::from(IPPROTO_UDP)),
         family,
         inet: Inet::default(),
         inet6,
@@ -399,7 +400,7 @@ impl UdpSock {
                 .unwrap_or_else(|| Ipv4Addr(table::v6_fold(v6))),
         };
         let flow = Flow {
-            proto: IPPROTO_UDP as u8,
+            proto: IPPROTO_UDP,
             saddr: flow_saddr,
             ..Default::default()
         };
@@ -500,7 +501,7 @@ impl UdpSock {
         mark: u32,
     ) -> Result<route::Rtable, KernelError> {
         // Linux ip_route_connect / udp_sendmsg's flowi4_init_output
-        let mut k = self.sk.out_key(IPPROTO_UDP as u8, self.addr().sport, dport);
+        let mut k = self.sk.out_key(IPPROTO_UDP, self.addr().sport, dport);
         (k.tos, k.mark) = (tos & 0xfc, mark);
         k.anysrc = self.inet.anysrc();
         let rt = route::output_key(&self.sk.net, daddr, saddr, oif, &k)
@@ -1092,7 +1093,7 @@ impl UdpSock {
             h[6..8].fill(0);
         } else {
             let len = (UDP_HLEN + data.len()) as u16;
-            let init = ipv4::pseudo_header_checksum(saddr, rt.daddr, IPPROTO_UDP as u8, len);
+            let init = ipv4::pseudo_header_checksum(saddr, rt.daddr, IPPROTO_UDP, len);
             h[6..8].copy_from_slice(&pseudo(init).to_be_bytes());
             skb.csum_partial(6);
         }
@@ -1107,7 +1108,7 @@ impl UdpSock {
         (skb.mark, skb.priority) = (d.mark, d.priority);
         // Linux udp_send_skb: IP_RECVERR, whatever the socket's family
         let recverr = self.inet.flag(af_inet::ipf::RECVERR);
-        match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP as u8, p) {
+        match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP, p) {
             Ok(()) => Ok(true),
             Err(KernelError::MessageTooLong) => Err(KernelError::MessageTooLong),
             Err(e) => {
@@ -2413,7 +2414,7 @@ fn gso_segs(gso: u16, len: usize) -> u16 {
 
 /// What the checksum field adds to make `pkt` sum up with its IPv4 pseudo header
 fn csum(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> u16 {
-    let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP as u8, pkt.len() as u16);
+    let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP, pkt.len() as u16);
     finish(init, csum_view(pkt))
 }
 
@@ -2657,7 +2658,7 @@ mod tests {
         b[4..6].copy_from_slice(&(ulen as u16).to_be_bytes());
         b[6..8].fill(0);
         b[UDP_HLEN..].copy_from_slice(payload);
-        let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP as u8, ulen as u16);
+        let init = ipv4::pseudo_header_checksum(saddr, daddr, IPPROTO_UDP, ulen as u16);
         let ck = finish(init, raw_csum(b));
         let ck = if ck == 0 { 0xffff } else { ck };
         b[6..8].copy_from_slice(&ck.to_be_bytes());

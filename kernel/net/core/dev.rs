@@ -67,8 +67,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::kthread::KThread;
 use crate::task::sched::cpu_has_scheduler;
 
-const ETH_P_IP: u16 = 0x0800;
-const ETH_P_IPV6: u16 = 0x86DD;
+use crate::net::uapi::{ETH_P_IP, ETH_P_IPV6};
 
 /// Default NAPI weight (Linux NAPI_POLL_WEIGHT)
 pub const NAPI_POLL_WEIGHT: usize = 64;

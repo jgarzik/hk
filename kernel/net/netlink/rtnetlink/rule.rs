@@ -48,9 +48,9 @@ fn fill_rules<A>(
     })
 }
 
-struct RuleCursor<const FAMILY: u8>;
+struct RuleCursor<const FAMILY: u16>;
 
-impl<const FAMILY: u8> DumpCursor for RuleCursor<FAMILY> {
+impl<const FAMILY: u16> DumpCursor for RuleCursor<FAMILY> {
     fn fill(
         &mut self,
         sk: &NlSock,

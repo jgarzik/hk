@@ -22,9 +22,14 @@ use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size, nlmsg_ne
 use crate::net::netlink::rtnetlink::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE};
 use crate::net::netlink::{ExtAck, NETLINK_ROUTE, NlInfo, NlSock, kernel_skb, notify as nl_notify};
 use crate::net::rtnl;
-use crate::net::uapi::INFINITY_LIFE_TIME;
 use crate::net::uapi::{
-    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType,
+    IFA_ADDRESS, IFA_CACHEINFO, IFA_FLAGS, IFA_LOCAL, IFA_MAX, IFA_PROTO, IFA_RT_PRIORITY,
+    INFINITY_LIFE_TIME, NETCONFA_FORWARDING, NETCONFA_IFINDEX,
+    NETCONFA_IFINDEX_ALL as NETCONFA_ALL, NETCONFA_IFINDEX_DEFAULT as NETCONFA_DEFAULT,
+    NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN, NETCONFA_MC_FORWARDING, NETCONFA_PROXY_NEIGH,
+    NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTA_CACHEINFO, RTA_DST, RTA_GATEWAY,
+    RTA_IIF, RTA_MARK, RTA_MAX, RTA_METRICS, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SRC,
+    RTA_TABLE, RTM_DELNETCONF, RTM_NEWNETCONF, RTPROT_KERNEL, RouteType,
 };
 use crate::util::error::KernelError;
 
@@ -33,41 +38,9 @@ pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
 pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
 pub const RTNLGRP_IPV6_NETCONF: u32 = 25;
 
-// IFA_*
-const IFA_ADDRESS: u16 = 1;
-const IFA_LOCAL: u16 = 2;
-const IFA_CACHEINFO: u16 = 6;
-const IFA_FLAGS: u16 = 8;
-const IFA_RT_PRIORITY: u16 = 9;
-const IFA_PROTO: u16 = 11;
-const IFA_MAX: u16 = 12;
-
-// RTA_*
-const RTA_DST: u16 = 1;
-const RTA_SRC: u16 = 2;
-const RTA_IIF: u16 = 3;
-const RTA_OIF: u16 = 4;
-const RTA_GATEWAY: u16 = 5;
-const RTA_PRIORITY: u16 = 6;
-const RTA_PREFSRC: u16 = 7;
-const RTA_METRICS: u16 = 8;
-const RTA_CACHEINFO: u16 = 12;
-const RTA_TABLE: u16 = 15;
-const RTA_MARK: u16 = 16;
-const RTA_MAX: u16 = 30;
-
 // RTAX_*
 const RTAX_MTU: u16 = 2;
 const RTAX_HOPLIMIT: u16 = 10;
-
-// NETCONFA_*
-const NETCONFA_IFINDEX: u16 = 1;
-const NETCONFA_FORWARDING: u16 = 2;
-const NETCONFA_MC_FORWARDING: u16 = 4;
-const NETCONFA_PROXY_NEIGH: u16 = 5;
-const NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN: u16 = 6;
-const NETCONFA_ALL: i32 = -1;
-const NETCONFA_DEFAULT: i32 = -2;
 
 // IFLA_INET6_*
 const IFLA_INET6_FLAGS: u16 = 1;
@@ -86,7 +59,7 @@ pub fn fill_addr6(
 ) -> Result<(), KernelError> {
     let flags = ifa.flags();
     let mut h = [0u8; 8];
-    h[0] = AF_INET6;
+    h[0] = AF_INET6 as u8;
     h[1] = ifa.prefixlen;
     h[2] = (flags & 0xff) as u8;
     h[3] = ifa.scope;
@@ -276,7 +249,7 @@ pub fn fill_route6(
     pid: u32,
 ) -> Result<(), KernelError> {
     let mut h = [0u8; 12];
-    h[0] = AF_INET6;
+    h[0] = AF_INET6 as u8;
     h[1] = e.dst_len;
     h[2] = e.src_len;
     h[4] = if e.table < 256 { e.table as u8 } else { 0 };
@@ -512,8 +485,7 @@ pub fn fill_netconf6(
     seq: u32,
     pid: u32,
 ) -> Result<(), KernelError> {
-    const RTM_NEWNETCONF: u16 = 80;
-    let h = [AF_INET6, 0, 0, 0];
+    let h = [AF_INET6 as u8, 0, 0, 0];
     let m = nb.msg_put(RTM_NEWNETCONF, nlflags, seq, pid, &h)?;
     let r = (|| {
         nb.put_u32(NETCONFA_IFINDEX, ifindex as u32)?;
@@ -573,9 +545,9 @@ pub fn notify_netconf6_del(net: &NetNamespace, dev: &NetDevice) {
         return;
     };
     let mut nb = NlBuf::new(&mut buf, cap);
-    let h = [AF_INET6, 0, 0, 0];
+    let h = [AF_INET6 as u8, 0, 0, 0];
     let ok = nb
-        .msg_put(crate::net::inet::netconf::RTM_DELNETCONF, 0, 0, 0, &h)
+        .msg_put(RTM_DELNETCONF, 0, 0, 0, &h)
         .and_then(|m| {
             let r = nb.put_u32(NETCONFA_IFINDEX, dev.ifindex());
             nb.msg_close(m, r)

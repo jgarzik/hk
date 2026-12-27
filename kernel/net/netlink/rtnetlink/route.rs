@@ -21,27 +21,13 @@ use crate::net::netlink::attr::{Attrs, Hdr, Msg, NlBuf, align, attr_size, msg_si
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
 use crate::net::rtnl;
-use crate::net::uapi::{AF_INET, AF_UNSPEC, RT_TABLE_MAIN, RTNH_F_DEAD, RouteType};
+use crate::net::uapi::{
+    AF_INET, AF_UNSPEC, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, RT_TABLE_MAIN, RTA_CACHEINFO,
+    RTA_DPORT, RTA_DST, RTA_GATEWAY, RTA_IIF, RTA_IP_PROTO, RTA_MARK, RTA_MAX, RTA_MULTIPATH,
+    RTA_NH_ID, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SPORT, RTA_SRC, RTA_TABLE, RTA_UID,
+    RTNH_F_DEAD, RouteType,
+};
 use crate::util::error::KernelError;
-
-// RTA_*
-pub(super) const RTA_DST: u16 = 1;
-pub(super) const RTA_SRC: u16 = 2;
-pub(super) const RTA_IIF: u16 = 3;
-pub(super) const RTA_OIF: u16 = 4;
-pub(super) const RTA_GATEWAY: u16 = 5;
-pub(super) const RTA_PRIORITY: u16 = 6;
-pub(super) const RTA_PREFSRC: u16 = 7;
-pub(super) const RTA_MULTIPATH: u16 = 9;
-const RTA_CACHEINFO: u16 = 12;
-pub(super) const RTA_TABLE: u16 = 15;
-pub(super) const RTA_MARK: u16 = 16;
-pub(super) const RTA_UID: u16 = 25;
-pub(super) const RTA_IP_PROTO: u16 = 27;
-pub(super) const RTA_SPORT: u16 = 28;
-pub(super) const RTA_DPORT: u16 = 29;
-pub(super) const RTA_NH_ID: u16 = 30;
-pub(super) const RTA_MAX: u16 = 31;
 
 const RTM_F_CLONED: u32 = 0x200;
 const RTM_F_PREFIX: u32 = 0x800;
@@ -209,7 +195,7 @@ fn parse_route_dump(net: &NetNamespace, family: u8, p: &[u8], strict: bool) -> P
     if rtm_flags & RTM_F_PREFIX != 0 {
         return ParsedRouteDump::Empty;
     }
-    if rf.table != 0 && family == AF_INET && !net.fib.has_table(rf.table) {
+    if rf.table != 0 && u16::from(family) == AF_INET && !net.fib.has_table(rf.table) {
         return ParsedRouteDump::Bad(
             KernelError::NotFound,
             Some("ipv4: FIB table does not exist"),
@@ -292,7 +278,7 @@ pub(super) fn dump_start_unspec(
     family: u8,
     p: &[u8],
 ) -> Result<DumpStart, KernelError> {
-    if family != AF_UNSPEC {
+    if u16::from(family) != AF_UNSPEC {
         return DumpStart::empty();
     }
     match parse_route_dump(sk.net(), family, p, sk.has_flag(sflags::STRICT_CHK)) {
@@ -515,7 +501,7 @@ fn fill_route_tb(
     }
     let table8 = u8::try_from(tb).unwrap_or(RT_TABLE_COMPAT);
     let mut h = [0u8; RTMSG_LEN];
-    h[0] = AF_INET;
+    h[0] = AF_INET as u8;
     h[1] = e.dst_len;
     h[3] = e.tos;
     h[4] = table8;
@@ -654,9 +640,6 @@ fn getroute_key(
     iif: u32,
     ext: &ExtAck,
 ) -> Result<route::OutKey, KernelError> {
-    const IPPROTO_ICMP: u8 = 1;
-    const IPPROTO_TCP: u8 = 6;
-    const IPPROTO_UDP: u8 = 17;
     const INET_DSCP_MASK: u8 = 0xfc;
     let proto = a.u8(RTA_IP_PROTO)?.unwrap_or(IPPROTO_UDP);
     if !matches!(proto, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_ICMP) {
@@ -766,7 +749,7 @@ fn fill_rt(
     let tos = rt.fi.as_ref().map_or(0, |e| e.tos);
     let mut m = Msg::new(RTM_NEWROUTE, 0, seq, pid);
     let mut hd = [0u8; RTMSG_LEN];
-    hd[0] = AF_INET;
+    hd[0] = AF_INET as u8;
     hd[1] = 32;
     hd[2] = if src.is_unspecified() { 0 } else { 32 };
     hd[3] = tos;

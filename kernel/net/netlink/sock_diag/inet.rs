@@ -11,13 +11,9 @@ use crate::net::inet::af_inet::{Inet, ipf};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::sock::Sock;
-use crate::net::uapi::IpAddr;
+use crate::net::uapi::{IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP, IpAddr};
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
-
-pub(super) const IPPROTO_TCP: u32 = 6;
-const IPPROTO_UDP: u32 = 17;
-const IPPROTO_RAW: u32 = 255;
 
 // Request attributes
 const INET_DIAG_REQ_BYTECODE: u16 = 1;
@@ -137,7 +133,7 @@ fn encode_ip(addr: IpAddr) -> [[u8; 4]; 4] {
 
 /// Decode a `struct inet_diag_sockid` 4x4-byte address slot for `family`.
 fn decode_ip(family: u8, raw: &[[u8; 4]; 4]) -> Result<IpAddr, KernelError> {
-    match family {
+    match u16::from(family) {
         AF_INET => Ok(IpAddr::V4(Ipv4Addr::from_be_bytes(raw[0]))),
         AF_INET6 => {
             let mut b = [0u8; 16];
@@ -282,8 +278,8 @@ impl InetReq {
     pub fn compat(p: &[u8], dump: bool) -> Result<Self, KernelError> {
         let q = CompatReq::read_from(p).ok_or(KernelError::InvalidArgument)?;
         let v2 = ReqV2 {
-            family: if dump { AF_INET } else { q.family },
-            protocol: IPPROTO_TCP as u8,
+            family: if dump { AF_INET as u8 } else { q.family },
+            protocol: IPPROTO_TCP,
             ext: q.ext,
             raw_protocol: 0,
             states: q.states,
@@ -337,14 +333,14 @@ impl InetReq {
         pos: &mut Pos,
         emit: &mut dyn FnMut(&InetDiagEntry<'_>) -> bool,
     ) -> Result<(), KernelError> {
-        let walk: Walk = match (self.family, self.protocol) {
-            (AF_INET, IPPROTO_TCP) => crate::net::tcp::diag::walk,
-            (AF_INET, IPPROTO_UDP) => crate::net::udp::walk_diag,
-            (AF_INET, IPPROTO_RAW) => crate::net::inet::raw::walk_diag,
-            (AF_INET6, IPPROTO_TCP) => crate::net::tcp::diag::walk6,
-            (AF_INET6, IPPROTO_UDP) => crate::net::udp::walk_diag6,
-            (AF_INET6, IPPROTO_RAW) => crate::net::inet::raw::walk_diag6,
-            (_, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_RAW) => return Ok(()),
+        let walk: Walk = match (u16::from(self.family), u8::try_from(self.protocol).ok()) {
+            (AF_INET, Some(IPPROTO_TCP)) => crate::net::tcp::diag::walk,
+            (AF_INET, Some(IPPROTO_UDP)) => crate::net::udp::walk_diag,
+            (AF_INET, Some(IPPROTO_RAW)) => crate::net::inet::raw::walk_diag,
+            (AF_INET6, Some(IPPROTO_TCP)) => crate::net::tcp::diag::walk6,
+            (AF_INET6, Some(IPPROTO_UDP)) => crate::net::udp::walk_diag6,
+            (AF_INET6, Some(IPPROTO_RAW)) => crate::net::inet::raw::walk_diag6,
+            (_, Some(IPPROTO_TCP | IPPROTO_UDP | IPPROTO_RAW)) => return Ok(()),
             _ => return Err(KernelError::NotFound),
         };
         walk(net, pos, &self.want, emit);
@@ -359,7 +355,8 @@ impl InetReq {
         f: &mut dyn FnMut(&InetDiagEntry<'_>) -> Result<(), KernelError>,
     ) -> Result<(), KernelError> {
         let (sport, dport, dif) = (self.want.sport, self.want.dport, self.id.idiag_if);
-        let known = matches!(self.protocol, IPPROTO_TCP | IPPROTO_UDP | IPPROTO_RAW);
+        let proto = u8::try_from(self.protocol).ok();
+        let known = matches!(proto, Some(IPPROTO_TCP | IPPROTO_UDP | IPPROTO_RAW));
         if !known {
             return Err(KernelError::NotFound);
         }
@@ -376,7 +373,7 @@ impl InetReq {
         let dst = decode_ip(self.family, &self.id.dst)?;
         match (src, dst) {
             (IpAddr::V6(src6), IpAddr::V6(dst6)) => {
-                if self.protocol != IPPROTO_TCP {
+                if proto != Some(IPPROTO_TCP) {
                     return Err(KernelError::NotFound);
                 }
                 let ok = checked(KernelError::NotFound);
@@ -385,15 +382,15 @@ impl InetReq {
                     .unwrap_or(Err(KernelError::NotFound))
             }
             (IpAddr::V4(src4), IpAddr::V4(dst4)) => {
-                let r = match self.protocol {
-                    IPPROTO_TCP => {
+                let r = match proto {
+                    Some(IPPROTO_TCP) => {
                         let ok = checked(KernelError::NotFound);
                         let tuple = crate::net::tcp::output::Tuple::v4(src4, sport, dst4, dport);
                         crate::net::tcp::diag::one(net, &tuple, dif, &mut |e| {
                             ok(e).and_then(|()| f(e))
                         })
                     }
-                    IPPROTO_UDP => {
+                    Some(IPPROTO_UDP) => {
                         let ok = checked(KernelError::StaleHandle);
                         crate::net::udp::diag_one(
                             net,
@@ -509,7 +506,7 @@ mod tests {
         let enc4 = encode_ip(v4);
         assert_eq!(enc4[0], [192, 0, 2, 10]);
         assert_eq!(enc4[1..], [[0; 4]; 3]);
-        assert_eq!(decode_ip(AF_INET, &enc4), Ok(v4));
+        assert_eq!(decode_ip(AF_INET as u8, &enc4), Ok(v4));
 
         let v6_bytes = [
             0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -517,7 +514,7 @@ mod tests {
         ];
         let v6 = IpAddr::V6(Ipv6Addr::from_bytes(v6_bytes));
         let enc6 = encode_ip(v6);
-        assert_eq!(decode_ip(AF_INET6, &enc6), Ok(v6));
+        assert_eq!(decode_ip(AF_INET6 as u8, &enc6), Ok(v6));
         assert_eq!(decode_ip(99, &enc6), Err(KernelError::InvalidArgument));
     }
 
@@ -530,8 +527,8 @@ mod tests {
             pid: 7,
         };
         let req = InetReq {
-            family: AF_INET,
-            protocol: IPPROTO_TCP,
+            family: AF_INET as u8,
+            protocol: u32::from(IPPROTO_TCP),
             raw_protocol: 0,
             ext: 0,
             id: SockId::zeroed(),
@@ -568,12 +565,12 @@ mod tests {
         let h4 = Hdr::parse(&buf4).unwrap();
         assert_eq!(h4.seq, 42);
         let msg4 = Msg::read_from(&buf4[NLMSG_HDRLEN..]).unwrap();
-        assert_eq!(msg4.family, AF_INET);
+        assert_eq!(u16::from(msg4.family), AF_INET);
         assert_eq!(msg4.state, 1);
         assert_eq!(u16::from_be_bytes(msg4.id.sport), 443);
         assert_eq!(u16::from_be_bytes(msg4.id.dport), 51234);
-        assert_eq!(decode_ip(AF_INET, &msg4.id.src), Ok(IpAddr::V4(s4)));
-        assert_eq!(decode_ip(AF_INET, &msg4.id.dst), Ok(IpAddr::V4(d4)));
+        assert_eq!(decode_ip(AF_INET as u8, &msg4.id.src), Ok(IpAddr::V4(s4)));
+        assert_eq!(decode_ip(AF_INET as u8, &msg4.id.dst), Ok(IpAddr::V4(d4)));
         assert_eq!(msg4.id.idiag_if, 2);
         assert_eq!(msg4.id.cookie, cookie(e4.ino));
         assert_eq!(msg4.uid, 1000);
@@ -601,12 +598,12 @@ mod tests {
             req.fill(&mut nb, &reply, &e6, false).unwrap();
         }
         let msg6 = Msg::read_from(&buf6[NLMSG_HDRLEN..]).unwrap();
-        assert_eq!(msg6.family, AF_INET6);
+        assert_eq!(u16::from(msg6.family), AF_INET6);
         assert_eq!(msg6.state, 10);
         assert_eq!(u16::from_be_bytes(msg6.id.sport), 8080);
         assert_eq!(u16::from_be_bytes(msg6.id.dport), 0);
-        assert_eq!(decode_ip(AF_INET6, &msg6.id.src), Ok(IpAddr::V6(s6)));
-        assert_eq!(decode_ip(AF_INET6, &msg6.id.dst), Ok(IpAddr::V6(d6)));
+        assert_eq!(decode_ip(AF_INET6 as u8, &msg6.id.src), Ok(IpAddr::V6(s6)));
+        assert_eq!(decode_ip(AF_INET6 as u8, &msg6.id.dst), Ok(IpAddr::V6(d6)));
         assert_eq!(msg6.id.idiag_if, 5);
         assert_eq!(msg6.id.cookie, cookie(77));
         assert_eq!(msg6.inode, 77);

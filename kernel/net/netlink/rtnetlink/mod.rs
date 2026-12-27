@@ -78,7 +78,7 @@ pub(crate) type RtnlDumpStartFn = fn(&NlSock, &Hdr, u8, &[u8]) -> Result<DumpSta
 
 /// One `(family, msg_type)` registration in [`RTNL_HANDLERS`].
 pub(crate) struct RtnlHandler {
-    pub family: u8,
+    pub family: u16,
     pub msg_type: u16,
     /// Required capability (`Some(CAP_NET_ADMIN)` for NEW/DEL/SET, `None` for GET).
     pub cap_needed: Option<crate::task::Cap>,
@@ -88,7 +88,7 @@ pub(crate) struct RtnlHandler {
 }
 
 const fn handler(
-    family: u8,
+    family: u16,
     msg_type: u16,
     cap_needed: Option<crate::task::Cap>,
     flags: u32,
@@ -390,7 +390,7 @@ pub(crate) static RTNL_HANDLERS: &[RtnlHandler] = &[
 
 /// Look up a `doit` handler for `(family, msg_type)`, falling back to
 /// `AF_UNSPEC` unless marked [`RTNL_FLAG_EXACT_FAMILY`].
-pub(crate) fn lookup_doit(family: u8, msg_type: u16) -> Option<&'static RtnlHandler> {
+pub(crate) fn lookup_doit(family: u16, msg_type: u16) -> Option<&'static RtnlHandler> {
     if let Some(h) = RTNL_HANDLERS
         .iter()
         .find(|h| h.family == family && h.msg_type == msg_type && h.doit.is_some())
@@ -410,7 +410,7 @@ pub(crate) fn lookup_doit(family: u8, msg_type: u16) -> Option<&'static RtnlHand
 
 /// Look up a `dumpit` handler for `(family, msg_type)`, falling back to
 /// `AF_UNSPEC` unless marked [`RTNL_FLAG_EXACT_FAMILY`].
-pub(crate) fn lookup_dumpit(family: u8, msg_type: u16) -> Option<&'static RtnlHandler> {
+pub(crate) fn lookup_dumpit(family: u16, msg_type: u16) -> Option<&'static RtnlHandler> {
     if let Some(h) = RTNL_HANDLERS
         .iter()
         .find(|h| h.family == family && h.msg_type == msg_type && h.dumpit.is_some())
@@ -460,7 +460,7 @@ fn rcv_msg(
         return Err(KernelError::NotPermitted);
     }
     if kind == KIND_GET && h.flags & NLM_F_DUMP != 0 {
-        let Some(entry) = lookup_dumpit(family, h.ty) else {
+        let Some(entry) = lookup_dumpit(u16::from(family), h.ty) else {
             crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
             return Err(KernelError::OperationNotSupported);
         };
@@ -475,7 +475,7 @@ fn rcv_msg(
         sk.dump_start(try_box(cb)?, h.seq)?;
         return Ok(true);
     }
-    let Some(entry) = lookup_doit(family, h.ty) else {
+    let Some(entry) = lookup_doit(u16::from(family), h.ty) else {
         crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
         return Err(KernelError::OperationNotSupported);
     };

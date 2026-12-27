@@ -47,7 +47,7 @@ pub const SIOCGIFTXQLEN: u32 = 0x8942;
 pub const SIOCSIFTXQLEN: u32 = 0x8943;
 pub const SIOCETHTOOL: u32 = 0x8946;
 
-const AF_INET: u16 = 2;
+use crate::net::uapi::AF_INET;
 
 // rtentry.rt_flags
 const RTF_GATEWAY: u16 = 0x0002;

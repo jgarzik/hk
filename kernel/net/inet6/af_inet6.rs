@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::net::dgram::RxInfo;
 use crate::net::errqueue::{EE_ORIGIN_ICMP6, ExtErr, err_skb};
-use crate::net::inet::af_inet::{IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, Inet, ipf};
+use crate::net::inet::af_inet::{Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, Ipv6Addr};
@@ -16,13 +16,13 @@ use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
+use crate::net::uapi::{IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP};
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
 pub const SOL_IPV6: i32 = 41;
 pub const SOL_ICMPV6: i32 = 58;
-pub const IPPROTO_ICMPV6: i32 = 58;
 pub const SIN6_LEN: usize = 28;
 
 // SOL_IPV6 socket options (Linux include/uapi/linux/in6.h)
@@ -653,14 +653,15 @@ impl Inet6 {
 
 /// `socket(AF_INET6, type, protocol)` dispatcher (Linux `inet6_create`).
 pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
+    let proto = u8::try_from(protocol).ok();
     match stype {
-        SOCK_STREAM => match protocol {
-            IPPROTO_IP | IPPROTO_TCP => crate::net::tcp::create6(),
+        SOCK_STREAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_TCP) => crate::net::tcp::create6(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
-        SOCK_DGRAM => match protocol {
-            IPPROTO_IP | IPPROTO_UDP => crate::net::udp::create6(),
-            IPPROTO_ICMPV6 => crate::net::inet::ping::create6(),
+        SOCK_DGRAM => match proto {
+            Some(IPPROTO_IP | IPPROTO_UDP) => crate::net::udp::create6(),
+            Some(IPPROTO_ICMPV6) => crate::net::inet::ping::create6(),
             _ => Err(KernelError::ProtocolNotSupported),
         },
         SOCK_RAW => crate::net::inet::raw::create6(protocol),

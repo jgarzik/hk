@@ -13,7 +13,7 @@ use crate::io::poll::{
 use crate::net::IpAddr;
 use crate::net::core::dev;
 use crate::net::core::sock_reuseport;
-use crate::net::inet::af_inet::{self, IPPROTO_TCP as PROTO_TCP};
+use crate::net::inet::af_inet;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::af_inet6::{self, IPV6_ADDRFORM, IPV6_MTU, IPV6_V6ONLY};
 use crate::net::inet6::ipv6::Ipv6Addr;
@@ -27,7 +27,7 @@ use crate::net::socket::{
     SO_RCVLOWAT, SOL_SOCKET, shut_bits,
 };
 use crate::net::tcp::cb::Out;
-use crate::net::uapi::{Family, RouteType};
+use crate::net::uapi::{Family, RouteType, SOL_TCP as PROTO_TCP};
 use crate::sync::waitqueue::Relock;
 use crate::task::current::current;
 use crate::util::error::KernelError;

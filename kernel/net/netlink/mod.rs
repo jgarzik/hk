@@ -88,7 +88,7 @@ use crate::net::{NetNamespace, NetRef};
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::error::KernelError;
 
-pub const AF_NETLINK: i32 = 16;
+pub use crate::net::uapi::AF_NETLINK;
 pub const NETLINK_ROUTE: i32 = 0;
 pub const NETLINK_USERSOCK: i32 = 2;
 pub const NETLINK_SOCK_DIAG: i32 = 4;
@@ -519,7 +519,7 @@ impl NlSock {
     fn new(proto: &'static NlProto, protocol: i32, stype: i32) -> Result<Arc<Self>, KernelError> {
         let net = crate::net::current_net_ns();
         try_arc_cyclic(|me| Self {
-            sk: Sock::new(net, AF_NETLINK as u16, stype, protocol),
+            sk: Sock::new(net, AF_NETLINK, stype, protocol),
             proto,
             portid: AtomicU32::new(0),
             groups: AtomicU64::new(0),
@@ -1502,7 +1502,7 @@ impl NlSock {
         let s = try_arc_cyclic(|me| Self {
             sk: Sock::with_cred(
                 net,
-                AF_NETLINK as u16,
+                AF_NETLINK,
                 SOCK_RAW,
                 protocol,
                 alloc::sync::Arc::new(crate::task::Cred::root()),

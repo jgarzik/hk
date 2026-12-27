@@ -35,15 +35,8 @@ use crate::net::sock::{Sock, TIMEO_FOREVER, sf};
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, get_user};
 use crate::util::error::KernelError;
 
-/// Address families
-pub const AF_UNSPEC: u16 = 0;
-pub const AF_UNIX: u16 = 1;
-pub const AF_INET: u16 = 2;
-pub const AF_INET6: u16 = 10;
-pub const AF_NETLINK: u16 = 16;
-pub const AF_PACKET: u16 = 17;
-/// Linux AF_MAX / NPROTO
-pub const AF_MAX: i32 = 46;
+/// Address families (re-exported from `net::uapi`).
+pub use crate::net::uapi::{AF_INET, AF_INET6, AF_MAX, AF_NETLINK, AF_PACKET, AF_UNIX, AF_UNSPEC};
 
 /// Socket types
 pub const SOCK_STREAM: i32 = 1;
@@ -334,7 +327,7 @@ pub fn sock_create(
     stype: i32,
     protocol: i32,
 ) -> Result<Arc<dyn ProtoOps>, KernelError> {
-    if !(0..AF_MAX).contains(&family) {
+    if !(0..i32::from(AF_MAX)).contains(&family) {
         return Err(KernelError::AddressFamilyNotSupported);
     }
     if !(0..SOCK_MAX).contains(&stype) {
@@ -617,7 +610,7 @@ fn cap(c: crate::task::Cap) -> bool {
 fn sk_is_tcp(sk: &Sock) -> bool {
     matches!(sk.family, AF_INET | AF_INET6)
         && sk.stype == SOCK_STREAM
-        && sk.protocol == crate::net::inet::af_inet::IPPROTO_TCP
+        && sk.protocol == crate::net::uapi::SOL_TCP
 }
 
 /// SO_PRIORITY `val`: TC_PRIO_BESTEFFORT..=TC_PRIO_INTERACTIVE for

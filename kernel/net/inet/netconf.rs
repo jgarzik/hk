@@ -12,24 +12,18 @@ use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy
 use crate::net::netlink::{ExtAck, NlInfo, rtnetlink};
 use crate::util::error::KernelError;
 
-pub const RTM_NEWNETCONF: u16 = 80;
-pub const RTM_DELNETCONF: u16 = 81;
-pub const RTM_GETNETCONF: u16 = 82;
+use crate::net::uapi::{
+    AF_INET, NETCONFA_BC_FORWARDING as BC_FORWARDING, NETCONFA_FORWARDING as FORWARDING,
+    NETCONFA_IFINDEX as IFINDEX,
+    NETCONFA_IGNORE_ROUTES_WITH_LINKDOWN as IGNORE_ROUTES_WITH_LINKDOWN, NETCONFA_MAX as MAX,
+    NETCONFA_MC_FORWARDING as MC_FORWARDING, NETCONFA_PROXY_NEIGH as PROXY_NEIGH,
+    NETCONFA_RP_FILTER as RP_FILTER,
+};
+pub use crate::net::uapi::{
+    NETCONFA_IFINDEX_ALL as IFINDEX_ALL, NETCONFA_IFINDEX_DEFAULT as IFINDEX_DEFAULT,
+    RTM_DELNETCONF, RTM_GETNETCONF, RTM_NEWNETCONF,
+};
 pub const RTNLGRP_IPV4_NETCONF: u32 = 24;
-
-/// The ifindex standing for "all" and "default" (NETCONFA_IFINDEX_*)
-pub const IFINDEX_ALL: i32 = -1;
-pub const IFINDEX_DEFAULT: i32 = -2;
-
-// NETCONFA_*
-const IFINDEX: u16 = 1;
-const FORWARDING: u16 = 2;
-const RP_FILTER: u16 = 3;
-const MC_FORWARDING: u16 = 4;
-const PROXY_NEIGH: u16 = 5;
-const IGNORE_ROUTES_WITH_LINKDOWN: u16 = 6;
-const BC_FORWARDING: u16 = 8;
-const MAX: usize = 9;
 
 /// The attributes told, in Linux's order, and their settings
 const TOLD: [(u16, usize); 6] = [
@@ -45,7 +39,6 @@ const TOLD: [(u16, usize); 6] = [
 const HDRLEN: usize = 4;
 /// Header, ifindex and every attribute of `TOLD`
 const MSG_SIZE: usize = 16 + HDRLEN + 8 * (1 + TOLD.len());
-use crate::net::uapi::AF_INET;
 
 /// Linux devconf_ipv4_policy
 static POLICY: Policy = {
@@ -86,7 +79,7 @@ pub fn fill(
     seq: u32,
     pid: u32,
 ) -> Result<(), KernelError> {
-    let m = nb.msg_put(ty, flags, seq, pid, &[AF_INET])?;
+    let m = nb.msg_put(ty, flags, seq, pid, &[AF_INET as u8])?;
     let r = attrs(nb, c);
     nb.msg_close(m, r)
 }

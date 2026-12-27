@@ -1006,7 +1006,7 @@ fn rule_matches<A>(r: &FibRule<A>, nl: &FibRule<A>, user_pref: bool) -> bool {
 
 /// Whether `family` has a registered rule table (Linux lookup_rules_ops).
 fn family_supported(family: u8) -> bool {
-    matches!(family, AF_INET | AF_INET6)
+    matches!(u16::from(family), AF_INET | AF_INET6)
 }
 
 /// Parsed header and policy-validated attributes of a rule request.
@@ -1040,7 +1040,7 @@ pub fn newrule(
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
     let req = parse_rule_req(p, ext)?;
-    match req.h.family {
+    match u16::from(req.h.family) {
         AF_INET => net.fib.rules.newrule_req(r, net, nlflags, &req, nl, ext),
         AF_INET6 => net.fib6.rules.newrule_req(r, net, nlflags, &req, nl, ext),
         _ => {
@@ -1060,7 +1060,7 @@ pub fn delrule(
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
     let req = parse_rule_req(p, ext)?;
-    match req.h.family {
+    match u16::from(req.h.family) {
         AF_INET => net.fib.rules.delrule_req(net, &req, nl, ext),
         AF_INET6 => net.fib6.rules.delrule_req(net, &req, nl, ext),
         _ => {
@@ -1257,9 +1257,9 @@ pub fn dump_req(p: &[u8], strict: bool) -> Result<(), (KernelError, Option<&'sta
             ));
         }
     }
-    match p.first() {
-        Some(&AF_UNSPEC) | None => Ok(()),
-        Some(&f) if family_supported(f) => Ok(()),
+    match p.first().copied() {
+        None => Ok(()),
+        Some(f) if u16::from(f) == AF_UNSPEC || family_supported(f) => Ok(()),
         Some(_) => Err((KernelError::AddressFamilyNotSupported, None)),
     }
 }

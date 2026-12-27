@@ -74,13 +74,8 @@ use crate::util::error::KernelError;
 
 pub use rcv::{PacketTable, PktCb, proc_net_packet, tap};
 
-/// All protocols (ETH_P_ALL, host order)
-pub const ETH_P_ALL: u16 = 0x0003;
-/// 802.3 frame without 802.2 header / 802.2 frame (eth_type_trans)
-const ETH_P_802_3: u16 = 0x0001;
-const ETH_P_802_2: u16 = 0x0004;
-/// VLAN tag EtherTypes (a tagged frame may be 4 bytes over the MTU)
-const ETH_P_8021Q: u16 = 0x8100;
+pub use crate::net::uapi::ETH_P_ALL;
+use crate::net::uapi::{ETH_P_802_2, ETH_P_802_3, ETH_P_8021Q};
 const VLAN_HLEN: usize = 4;
 
 /// sizeof(struct sockaddr_ll) and offsetof(sll_addr)

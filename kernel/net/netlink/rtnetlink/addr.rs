@@ -17,21 +17,11 @@ use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
 use crate::net::rtnl;
 use crate::net::uapi::{
-    AF_INET, AF_UNSPEC, IFNAMSIZ, INFINITY_LIFE_TIME, NLM_F_EXCL, NLM_F_REPLACE,
+    AF_INET, AF_UNSPEC, IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_FLAGS, IFA_LABEL, IFA_LOCAL,
+    IFA_MAX, IFA_PROTO, IFA_RT_PRIORITY, IFA_TARGET_NETNSID, IFNAMSIZ, INFINITY_LIFE_TIME,
+    NLM_F_EXCL, NLM_F_REPLACE,
 };
 use crate::util::error::KernelError;
-
-// IFA_*
-pub(super) const IFA_ADDRESS: u16 = 1;
-pub(super) const IFA_LOCAL: u16 = 2;
-pub(super) const IFA_LABEL: u16 = 3;
-pub(super) const IFA_BROADCAST: u16 = 4;
-pub(super) const IFA_CACHEINFO: u16 = 6;
-pub(super) const IFA_FLAGS: u16 = 8;
-pub(super) const IFA_RT_PRIORITY: u16 = 9;
-pub(super) const IFA_TARGET_NETNSID: u16 = 10;
-pub(super) const IFA_PROTO: u16 = 11;
-pub(super) const IFA_MAX: u16 = 11;
 
 const IFADDRMSG_LEN: usize = 8;
 
@@ -180,7 +170,7 @@ pub(super) fn dump_start_unspec(
     family: u8,
     p: &[u8],
 ) -> Result<DumpStart, KernelError> {
-    if family != AF_UNSPEC {
+    if u16::from(family) != AF_UNSPEC {
         return DumpStart::empty();
     }
     match parse_addr_dump(sk.net(), p, sk.has_flag(sflags::STRICT_CHK)) {
@@ -216,7 +206,7 @@ fn fill_addr(
 ) -> Result<(), KernelError> {
     let ifa_flags = ifa.flags();
     let mut h = [0u8; IFADDRMSG_LEN];
-    h[0] = AF_INET;
+    h[0] = AF_INET as u8;
     h[1] = ifa.prefixlen;
     h[2] = ifa_flags as u8;
     h[3] = ifa.scope;

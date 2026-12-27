@@ -15,7 +15,7 @@ use crate::net::netlink::sock_diag::{BATCH, Batch, Pos, Reply, SkMemInfo, cookie
 use crate::util::error::KernelError;
 use crate::util::pod::IntoBytes;
 
-const AF_PACKET: u8 = 17;
+use crate::net::uapi::AF_PACKET;
 
 // `show` bits
 const SHOW_INFO: u32 = 0x01;
@@ -117,7 +117,7 @@ impl PacketSock {
     ) -> Result<(), KernelError> {
         let ino = self.sk.ino.load(Ordering::Acquire);
         let hdr = Msg {
-            family: AF_PACKET,
+            family: AF_PACKET as u8,
             stype: self.sk.stype as u8,
             num: self.bound().0,
             ino: ino as u32,

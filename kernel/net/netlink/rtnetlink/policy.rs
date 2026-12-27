@@ -1,13 +1,17 @@
 //! The attribute policies of NETLINK_ROUTE requests (Linux ifla_policy,
 //! ifa_ipv4_policy, rtm_ipv4_policy, rtm_nh_policy_*)
 
-use super::addr::*;
 use super::link::*;
 use super::nexthop::*;
-use super::route::*;
+use super::route::RTNH_LEN;
 use crate::net::device::TXQLEN_MAX;
 use crate::net::netlink::policy::{Attr, Kind, Policy, table, with};
-use crate::net::uapi::IFNAMSIZ;
+use crate::net::uapi::{
+    IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_FLAGS, IFA_LABEL, IFA_LOCAL, IFA_MAX, IFA_PROTO,
+    IFA_RT_PRIORITY, IFA_TARGET_NETNSID, IFNAMSIZ, RTA_DPORT, RTA_DST, RTA_ENCAP, RTA_ENCAP_TYPE,
+    RTA_FLOW, RTA_GATEWAY, RTA_IIF, RTA_IP_PROTO, RTA_MARK, RTA_MAX, RTA_METRICS, RTA_MULTIPATH,
+    RTA_NH_ID, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SPORT, RTA_SRC, RTA_TABLE, RTA_UID,
+};
 use Kind::{Be16, Binary, Flag, Nested, NulStr, Reject, S32, Str, U8, U16, U32, Unspec};
 
 /// Longest hardware address, switch or port id (Linux MAX_ADDR_LEN,
@@ -30,10 +34,6 @@ const IFLA_DPLL_PIN: u16 = 65;
 const IFLA_MAX_PACING_OFFLOAD_HORIZON: u16 = 66;
 const IFLA_PACING_OFFLOAD: u16 = 70;
 const IFLA_INFO_SLAVE_KIND: u16 = 4;
-const RTA_METRICS: u16 = 8;
-const RTA_FLOW: u16 = 11;
-const RTA_ENCAP_TYPE: u16 = 21;
-const RTA_ENCAP: u16 = 22;
 const NHA_ENCAP_TYPE: u16 = 7;
 const NHA_ENCAP: u16 = 8;
 const NHA_RES_GROUP: u16 = 12;

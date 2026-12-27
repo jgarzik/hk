@@ -44,9 +44,8 @@ use crate::net::inet::icmp::{self, IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    self, ICMPV6_FILTER, IPPROTO_ICMPV6, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6,
-    SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
-    parse_tx_cmsg6,
+    self, ICMPV6_FILTER, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6, SOL_IPV6,
+    can_nonlocal_bind, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ifaddr::ipv6_chk_addr;
@@ -63,7 +62,7 @@ use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, SOL_SOCKET,
     shut_bits,
 };
-use crate::net::uapi::{Family, RouteType};
+use crate::net::uapi::{Family, IPPROTO_ICMPV6, IPPROTO_MAX, IPPROTO_MH, IPPROTO_RAW, RouteType};
 use crate::net::{IpAddr, NetNamespace, udp};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
@@ -75,11 +74,6 @@ use crate::util::rcuhlist::{HNode, RcuHList};
 /// Socket level of raw options and `ICMP_FILTER`
 pub const SOL_RAW: i32 = 255;
 const ICMP_FILTER: i32 = 1;
-pub const IPPROTO_RAW: i32 = 255;
-/// Mobility header (RFC 6275)
-const IPPROTO_MH: i32 = 135;
-/// Linux `IPPROTO_MAX`
-const IPPROTO_MAX: i32 = 263;
 
 /// A packet under construction (Linux `inet->cork` and the
 /// `sk_write_queue` it fills): the first send's route and parameters, the
@@ -166,7 +160,7 @@ fn create_v4_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
     // INET_PROTOSW_REUSE
     sk.set_flag(sf::REUSEADDR, true);
     let inet = Inet::default();
-    if protocol == IPPROTO_RAW {
+    if protocol == i32::from(IPPROTO_RAW) {
         inet.set_hdrincl(true);
     }
     // The "port" is the protocol (Linux inet_sport = htons(inet_num))
@@ -202,14 +196,14 @@ pub fn create6(protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelError> {
 
 fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, KernelError> {
     let (inet, inet6) = (Inet::default(), Inet6::new(&net));
-    if protocol == IPPROTO_RAW {
+    if protocol == i32::from(IPPROTO_RAW) {
         // Linux inet6_create
         inet.set_hdrincl(true);
     }
     // Linux rawv6_init_sk
-    let csum = match protocol {
-        IPPROTO_ICMPV6 => Some(2),
-        IPPROTO_MH => Some(4),
+    let csum = match u8::try_from(protocol).ok() {
+        Some(IPPROTO_ICMPV6) => Some(2),
+        Some(IPPROTO_MH) => Some(4),
         _ => None,
     };
     let sk = Sock::new(net, AF_INET6, SOCK_RAW, protocol);
@@ -264,7 +258,7 @@ impl RawSock {
                     && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == l)
             }
             (Some(Raw6 { state, .. }), IpAddr::V6(r), IpAddr::V6(l)) => {
-                if self.num == IPPROTO_RAW as u16 {
+                if self.num == u16::from(IPPROTO_RAW) {
                     return false;
                 }
                 let connected = self.connected.load(Ordering::Acquire);
@@ -330,7 +324,7 @@ impl RawSock {
             IPV6_HDRINCL => self.inet.set_hdrincl(val != 0),
             // RFC 3542: not an ICMPv6 socket's to set among IPv6's
             // options; at the raw level it is (a Linux extension)
-            IPV6_CHECKSUM if level == SOL_IPV6 && i32::from(self.num) == IPPROTO_ICMPV6 => {
+            IPV6_CHECKSUM if level == SOL_IPV6 && self.num == u16::from(IPPROTO_ICMPV6) => {
                 return Err(KernelError::InvalidArgument);
             }
             IPV6_CHECKSUM if val > 0 && val & 1 != 0 => {

@@ -38,8 +38,8 @@ use crate::net::inet::icmp::{IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IPPROTO_ICMP, Ipv4Addr, ip_checksum};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    self, IPPROTO_ICMPV6, IPV6_MTU, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f,
-    parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
+    self, IPV6_MTU, Inet6, SOL_IPV6, can_nonlocal_bind, encode_sin6, ip6f, parse_sin6,
+    parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::{ICMPV6_HLEN, Icmp6Err, ty as icmp6_ty};
 use crate::net::inet6::ipv6::{self, Ipv6Addr, NEXTHDR_ICMP, pseudo_header_checksum};
@@ -50,7 +50,7 @@ use crate::net::sock::{SHUTDOWN_MASK, Sock, sf};
 use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOL_SOCKET, shut_bits,
 };
-use crate::net::uapi::{Family, RouteType};
+use crate::net::uapi::{Family, IPPROTO_ICMPV6, RouteType};
 use crate::net::{IpAddr, NetNamespace, udp};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
@@ -159,7 +159,7 @@ pub fn create6() -> Result<Arc<dyn ProtoOps>, KernelError> {
 
 fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
     let inet6 = Inet6::new(&net);
-    let sk = Sock::new(net, AF_INET6, SOCK_DGRAM, IPPROTO_ICMPV6);
+    let sk = Sock::new(net, AF_INET6, SOCK_DGRAM, i32::from(IPPROTO_ICMPV6));
     // INET_PROTOSW_REUSE
     sk.set_flag(sf::REUSEADDR, true);
     try_arc_cyclic(|me| PingSock {

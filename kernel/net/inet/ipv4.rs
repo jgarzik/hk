@@ -21,11 +21,7 @@ use crate::net::tcp;
 use crate::net::uapi::RouteType;
 use crate::net::udp;
 
-pub const IPPROTO_ICMP: u8 = 1;
-/// Wildcard protocol for send-only raw sockets.
-pub const IPPROTO_RAW: u8 = 255;
-pub const IPPROTO_TCP: u8 = 6;
-pub const IPPROTO_UDP: u8 = 17;
+pub use crate::net::uapi::{IPPROTO_ICMP, IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP};
 
 pub const IP_HLEN_MIN: usize = 20;
 pub const IP_DEFAULT_TTL: u8 = 64;

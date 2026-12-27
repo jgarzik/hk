@@ -1103,19 +1103,19 @@ mod tests {
         let r = lock();
         old_net.passive().register_device(&r, Arc::clone(&d));
         let reg_evs = netconf_events(&sk_old.test_drain());
-        assert!(reg_evs.contains(&(RTM_NEWNETCONF, AF_INET)));
-        assert!(reg_evs.contains(&(RTM_NEWNETCONF, AF_INET6)));
+        assert!(reg_evs.contains(&(RTM_NEWNETCONF, AF_INET as u8)));
+        assert!(reg_evs.contains(&(RTM_NEWNETCONF, AF_INET6 as u8)));
         assert!(sk_tgt.test_drain().is_empty());
 
         dev_change_net_namespace(&r, &d, target.passive(), None).unwrap();
 
         let old_evs = netconf_events(&sk_old.test_drain());
-        assert!(old_evs.contains(&(RTM_DELNETCONF, AF_INET)));
-        assert!(old_evs.contains(&(RTM_DELNETCONF, AF_INET6)));
+        assert!(old_evs.contains(&(RTM_DELNETCONF, AF_INET as u8)));
+        assert!(old_evs.contains(&(RTM_DELNETCONF, AF_INET6 as u8)));
 
         let tgt_evs = netconf_events(&sk_tgt.test_drain());
-        assert!(tgt_evs.contains(&(RTM_NEWNETCONF, AF_INET)));
-        assert!(tgt_evs.contains(&(RTM_NEWNETCONF, AF_INET6)));
+        assert!(tgt_evs.contains(&(RTM_NEWNETCONF, AF_INET as u8)));
+        assert!(tgt_evs.contains(&(RTM_NEWNETCONF, AF_INET6 as u8)));
 
         // Clean up test sockets and device.
         target.unlist_device(&r, &d);

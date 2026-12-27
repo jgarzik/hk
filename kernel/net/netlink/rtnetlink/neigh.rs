@@ -96,7 +96,7 @@ pub(super) fn dump_start_v4(
     match parse_neigh_dump(sk, p) {
         Ok((filter, extra)) => DumpStart::new(
             NeighCursor {
-                family: AF_INET,
+                family: AF_INET as u8,
                 filter,
             },
             extra,
@@ -114,7 +114,7 @@ pub(super) fn dump_start_v6(
     match parse_neigh_dump(sk, p) {
         Ok((filter, extra)) => DumpStart::new(
             NeighCursor {
-                family: AF_INET6,
+                family: AF_INET6 as u8,
                 filter,
             },
             extra,
@@ -129,18 +129,18 @@ pub(super) fn dump_start_unspec(
     family: u8,
     p: &[u8],
 ) -> Result<DumpStart, KernelError> {
-    if family != AF_UNSPEC {
+    if u16::from(family) != AF_UNSPEC {
         return DumpStart::empty();
     }
     match parse_neigh_dump(sk, p) {
         Ok((filter, extra)) => DumpStart::new(
             ChainCursor::new(
                 NeighCursor {
-                    family: AF_INET,
+                    family: AF_INET as u8,
                     filter,
                 },
                 NeighCursor {
-                    family: AF_INET6,
+                    family: AF_INET6 as u8,
                     filter,
                 },
             ),

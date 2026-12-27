@@ -32,12 +32,7 @@ const TCPDIAG_GETSOCK: u16 = 18;
 const SOCK_DIAG_BY_FAMILY: u16 = 20;
 const SOCK_DESTROY: u16 = 21;
 
-use crate::net::uapi::{AF_INET, AF_INET6};
-
-const AF_UNIX: u8 = 1;
-const AF_NETLINK: u8 = 16;
-const AF_PACKET: u8 = 17;
-const AF_MAX: u8 = 46;
+use crate::net::uapi::{AF_INET, AF_INET6, AF_MAX, AF_NETLINK, AF_PACKET, AF_UNIX};
 
 /// struct unix_diag_req
 #[repr(C)]
@@ -278,7 +273,7 @@ fn unix_one(sk: &Arc<NlSock>, r: &Reply, q: &UnixDiagReq) -> Result<(), KernelEr
 
 /// SOCK_DESTROY: no protocol has a destroy (Linux: TCP, UDP and raw do,
 /// with CONFIG_INET_DIAG_DESTROY)
-fn destroy(sk: &NlSock, family: u8, explicit: bool) -> KernelError {
+fn destroy(sk: &NlSock, family: u16, explicit: bool) -> KernelError {
     match family {
         AF_INET | AF_INET6 if !sk.net_capable(CAP_NET_ADMIN, explicit) => KernelError::NotPermitted,
         AF_INET | AF_INET6 | AF_UNIX | AF_PACKET | AF_NETLINK => KernelError::OperationNotSupported,
@@ -326,6 +321,7 @@ fn dispatch(sk: &Arc<NlSock>, h: &Hdr, p: &[u8], explicit: bool) -> Result<bool,
     let &[family, protocol, ..] = p else {
         return Err(E);
     };
+    let family = u16::from(family);
     if family >= AF_MAX {
         return Err(E);
     }

@@ -18,7 +18,7 @@ fn nladdr(a: &[u8]) -> Result<(u32, u32), KernelError> {
     if a.len() < SOCKADDR_NL_LEN {
         return Err(KernelError::InvalidArgument);
     }
-    if u16::from_ne_bytes([a[0], a[1]]) != AF_NETLINK as u16 {
+    if u16::from_ne_bytes([a[0], a[1]]) != AF_NETLINK {
         return Err(KernelError::InvalidArgument);
     }
     let w = |o: usize| u32::from_ne_bytes([a[o], a[o + 1], a[o + 2], a[o + 3]]);
@@ -27,7 +27,7 @@ fn nladdr(a: &[u8]) -> Result<(u32, u32), KernelError> {
 
 fn nladdr_bytes(pid: u32, groups: u32) -> Vec<u8> {
     let mut b = alloc::vec![0u8; SOCKADDR_NL_LEN];
-    b[..2].copy_from_slice(&(AF_NETLINK as u16).to_ne_bytes());
+    b[..2].copy_from_slice(&AF_NETLINK.to_ne_bytes());
     b[4..8].copy_from_slice(&pid.to_ne_bytes());
     b[8..12].copy_from_slice(&groups.to_ne_bytes());
     b

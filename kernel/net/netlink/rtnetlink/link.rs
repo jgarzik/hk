@@ -880,9 +880,9 @@ fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), 
     }
     if let Some(b) = a.get(IFLA_AF_SPEC) {
         for (af, b) in nested(b)? {
-            if af == u16::from(AF_INET) {
+            if af == AF_INET {
                 devconf::validate_link_af(b, ext)?;
-            } else if af == u16::from(AF_INET6) {
+            } else if af == AF_INET6 {
                 crate::net::inet6::rtnetlink::validate_link_af6(b)?;
             } else {
                 return Err(KernelError::AddressFamilyNotSupported);
@@ -1025,7 +1025,7 @@ fn do_setlink(
         return Err(OperationNotSupported);
     }
     for (af, b) in nested(a.get(IFLA_AF_SPEC).unwrap_or_default())? {
-        if af == u16::from(AF_INET6) {
+        if af == AF_INET6 {
             crate::net::inet6::rtnetlink::set_link_af6(dev, b)?;
         } else {
             devconf::set_link_af(r, active_net, dev, b, ext)?;
@@ -1106,7 +1106,7 @@ fn fill_link(dev: &NetDevice, ty: u16, flags: u16, seq: u32, pid: u32, change: u
     use crate::net::device::gso;
     let mut m = Msg::new(ty, flags, seq, pid);
     let mut h = [0u8; IFINFOMSG_LEN];
-    h[0] = AF_UNSPEC;
+    h[0] = AF_UNSPEC as u8;
     h[2..4].copy_from_slice(&dev.link().dev_type.to_ne_bytes());
     h[4..8].copy_from_slice(&dev.ifindex().to_ne_bytes());
     h[8..12].copy_from_slice(&dev.get_flags().to_ne_bytes());

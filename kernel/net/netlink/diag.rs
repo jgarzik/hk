@@ -11,7 +11,7 @@ use crate::net::NetNamespace;
 use crate::util::error::KernelError;
 use crate::util::pod::IntoBytes;
 
-const AF_NETLINK: u8 = 16;
+use crate::net::uapi::AF_NETLINK;
 /// `protocol` of a request for all
 const NDIAG_PROTO_ALL: u8 = 0xff;
 
@@ -75,7 +75,7 @@ impl NlSock {
         let (dst_portid, dst_group) = dst.unwrap_or_default();
         let ino = self.sk.ino.load(Ordering::Relaxed);
         let hdr = Msg {
-            family: AF_NETLINK,
+            family: AF_NETLINK as u8,
             stype: self.sk.stype as u8,
             protocol: self.sk.protocol as u8,
             state: u8::from(dst.is_some()),

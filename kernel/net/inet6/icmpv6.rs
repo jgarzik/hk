@@ -370,7 +370,7 @@ fn quoted(quote: &[u8]) -> Option<(&Ipv6Hdr, usize, u8)> {
     let ih = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(quote.get(..IPV6_HLEN)?)?;
     let (l4_off, proto) = ipv6::skip_exthdr(quote, IPV6_HLEN, ih.nexthdr)?;
     quote.get(l4_off..)?.first_chunk::<8>()?;
-    (i32::from(proto) != raw::IPPROTO_RAW).then_some((ih, l4_off, proto))
+    (proto != crate::net::uapi::IPPROTO_RAW).then_some((ih, l4_off, proto))
 }
 
 /// An ICMPv6 error about an ICMPv6 message of ours (Linux icmpv6_err):

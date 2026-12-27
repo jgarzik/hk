@@ -50,7 +50,7 @@ pub type Rule = FibRule<Fib6Rule>;
 
 /// The IPv6 rules' operations (Linux `fib6_rules_ops_template`).
 pub static FIB6_RULES_OPS: RulesOps<Fib6Rule> = RulesOps {
-    family: AF_INET6,
+    family: AF_INET6 as u8,
     addr_size: 16,
     nlgroup: RTNLGRP_IPV6_RULE,
     configure: fib6_rule_configure,
@@ -338,7 +338,7 @@ mod tests {
 
     fn hdr6(action: u8) -> RuleHdr {
         RuleHdr {
-            family: AF_INET6,
+            family: AF_INET6 as u8,
             action,
             ..Default::default()
         }

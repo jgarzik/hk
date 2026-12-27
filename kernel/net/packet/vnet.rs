@@ -21,7 +21,7 @@ use crate::util::error::KernelError;
 pub const VNET_HDR_LEN: usize = 10;
 pub const VNET_HDR_MRG_LEN: usize = 12;
 
-const ETH_P_IP: u16 = 0x0800;
+use crate::net::uapi::ETH_P_IP;
 const F_NEEDS_CSUM: u8 = 1;
 const GSO_NONE: u8 = 0;
 const GSO_TCPV4: u8 = 1;
