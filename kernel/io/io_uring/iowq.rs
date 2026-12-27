@@ -43,11 +43,10 @@
 
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use super::IoRing;
-use super::req::{IoReq, run_chain};
+use super::req::{self, IoReq, run_chain};
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::current::current;
@@ -66,10 +65,9 @@ pub enum WorkKind {
     /// An asynchronous O_DIRECT request whose nonblocking issue would
     /// wait: issued again, blocking (its end comes through its bios)
     Dio(Arc<IoReq>),
-    /// An operation run to its end
-    Req(IoReq),
-    /// A link chain, its members in order (Linux IOSQE_IO_LINK)
-    Chain(Vec<IoReq>),
+    /// An operation (or intrusive link chain head when `req.in_chain`) run to
+    /// its end
+    Req(Arc<IoReq>),
 }
 
 /// A queued work item (Linux io_wq_work on its acct's work_list)
@@ -108,9 +106,7 @@ impl Work {
     /// (Linux queues a chain's head; its links hang off that)
     fn head(&self) -> Option<&IoReq> {
         match &self.kind {
-            WorkKind::Dio(r) => Some(r),
-            WorkKind::Req(o) => Some(o),
-            WorkKind::Chain(c) => c.first(),
+            WorkKind::Dio(r) | WorkKind::Req(r) => Some(r),
         }
     }
 
@@ -118,8 +114,7 @@ impl Work {
     fn unbound(&self) -> bool {
         match &self.kind {
             WorkKind::Dio(_) => false,
-            WorkKind::Req(o) => o.unbound(),
-            WorkKind::Chain(c) => c.iter().any(IoReq::unbound),
+            WorkKind::Req(o) => req::chain_unbound(o),
         }
     }
 
@@ -136,6 +131,7 @@ impl Work {
                     r.dio_issue_blocking();
                 }
             }
+            WorkKind::Req(o) if o.in_chain => run_chain(o, w),
             WorkKind::Req(o) => {
                 if w.canceled() {
                     o.cancel();
@@ -143,7 +139,6 @@ impl Work {
                     o.run(w);
                 }
             }
-            WorkKind::Chain(c) => run_chain(c, w),
         }
     }
 
@@ -155,8 +150,8 @@ impl Work {
     /// Its requests hold their task again: a chain that was parked
     /// behind an armed poll or timeout is queued
     pub(super) fn count_tctx(&self) {
-        if let WorkKind::Chain(c) = &self.kind {
-            for r in c {
+        if let WorkKind::Req(head) = &self.kind {
+            for r in req::iter_chain(head) {
                 r.count_tctx();
             }
         }
@@ -166,12 +161,7 @@ impl Work {
     pub(super) fn cancel(self) {
         match self.kind {
             WorkKind::Dio(r) => r.dio_cancel(),
-            WorkKind::Req(o) => o.cancel(),
-            WorkKind::Chain(c) => {
-                for o in c {
-                    o.cancel();
-                }
-            }
+            WorkKind::Req(o) => IoReq::cancel_chain(o),
         }
     }
 }
@@ -491,12 +481,18 @@ impl IoWq {
         while let Some(mut w) = gone.pop_front() {
             found.ended += 1;
             match &mut w.kind {
-                WorkKind::Chain(c)
-                    if c.len() > 1 && c[0].sqe_flags & super::abi::IOSQE_IO_HARDLINK != 0 =>
+                WorkKind::Req(head)
+                    if head.in_chain
+                        && head.sqe_flags & super::abi::IOSQE_IO_HARDLINK != 0
+                        && head.has_next() =>
                 {
-                    let head = c.remove(0);
-                    head.cancel();
-                    requeue.push_back(w);
+                    if let Some(next) = IoReq::take_next(head) {
+                        let old_head = core::mem::replace(head, next);
+                        old_head.cancel();
+                        requeue.push_back(w);
+                    } else {
+                        (*w).cancel();
+                    }
                 }
                 _ => (*w).cancel(),
             }

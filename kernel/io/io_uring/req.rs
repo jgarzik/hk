@@ -31,6 +31,7 @@ use crate::task::tasklist::{TaskRef, task_ref};
 use crate::task::{Cred, override_creds};
 use crate::time::hrtimer::HrClock;
 use crate::util::error::{KernelError, KernelResult};
+use crate::util::kalloc::try_arc;
 use crate::util::list::Link;
 
 /// Valid SQE flags (Linux `SQE_VALID_FLAGS`).
@@ -68,42 +69,41 @@ pub(super) struct ArmedTail {
 }
 
 impl ArmedTail {
-    /// Prepare `remaining` (in execution order) for asynchronous continuation
-    /// after an armed `POLL_ADD` or `TIMEOUT`. On error, returns the untouched
-    /// requests alongside the error so the caller can restore them and fail
-    /// the chain cleanly.
-    pub(super) fn prepare(mut remaining: Vec<IoReq>) -> Result<Self, (KernelError, Vec<IoReq>)> {
+    /// Prepare `head` (an intrusive `IoReq.next` chain in execution order) for
+    /// asynchronous continuation after an armed `POLL_ADD` or `TIMEOUT`. On
+    /// error, returns the untouched chain alongside the error so the caller
+    /// can restore it and fail the chain cleanly.
+    pub(super) fn prepare(mut head: Arc<IoReq>) -> Result<Self, (KernelError, Arc<IoReq>)> {
         let mut unbound = false;
         let mut wq_slot = None;
-        for req in remaining.iter_mut() {
-            let t = match req.prepare_async() {
-                Ok(t) => t,
-                Err(e) => return Err((e, remaining)),
-            };
+        let res = for_each_chain_mut(&mut head, |req| {
+            req.in_chain = true;
+            let t = req.prepare_async()?;
             if wq_slot.is_none() {
-                match t.io_wq() {
-                    Ok(wq) => wq_slot = Some(wq),
-                    Err(e) => return Err((e, remaining)),
-                }
+                wq_slot = Some(t.io_wq()?);
             }
             unbound |= req.unbound();
+            Ok(())
+        });
+        if let Err(e) = res {
+            return Err((e, head));
         }
         let Some(wq) = wq_slot else {
-            return Err((KernelError::InvalidArgument, remaining));
+            return Err((KernelError::InvalidArgument, head));
         };
         let slot = match iowq::Work::slot() {
             Ok(s) => s,
-            Err(e) => return Err((e, remaining)),
+            Err(e) => return Err((e, head)),
         };
         // Parked, they hold the ring (a drain waits for them) but not
         // their task: its exit does not wait for an event that may
         // never come (Linux counts them, and waits only for the
         // requests that hold an io_uring file)
-        for req in remaining.iter() {
+        for req in iter_chain(&head) {
             req.count_ring();
             req.uncount_tctx();
         }
-        let work = slot.put(iowq::WorkKind::Chain(remaining));
+        let work = slot.put(iowq::WorkKind::Req(head));
         Ok(Self { work, wq, unbound })
     }
 
@@ -121,30 +121,66 @@ impl ArmedTail {
         }
     }
 
-    /// Hand back the untouched tail into `tail_rev` when arming fails after
+    /// Hand back the untouched tail into `tail` when arming fails after
     /// `prepare()`, restoring prior inflight accounting so `run_linked` posts
     /// the head CQE before the tail is cancelled or (for `HARDLINK`) run.
-    pub(super) fn restore(self, tail_rev: &mut Vec<IoReq>, restore_tctx: bool) {
-        if let iowq::WorkKind::Chain(mut reqs) = (*self.work).into_kind() {
-            for req in &reqs {
+    pub(super) fn restore(self, tail: &mut Option<Arc<IoReq>>, restore_tctx: bool) {
+        if let iowq::WorkKind::Req(head) = (*self.work).into_kind() {
+            for req in iter_chain(&head) {
                 if restore_tctx {
                     req.count_tctx();
                 } else {
                     req.uncount_ring();
                 }
             }
-            reqs.reverse();
-            *tail_rev = reqs;
+            *tail = Some(head);
         }
     }
 }
 
-/// Whether a member of the chain `c` holds an io_uring file (Linux
+/// Iterate over every member of a linked chain starting at `head`.
+pub(super) fn iter_chain(head: &IoReq) -> impl Iterator<Item = &IoReq> {
+    core::iter::successors(Some(head), |r| r.next.as_deref())
+}
+
+/// Visit every member of a uniquely-owned linked chain mutably.
+pub(super) fn for_each_chain_mut<E>(
+    head: &mut Arc<IoReq>,
+    mut f: impl FnMut(&mut IoReq) -> Result<(), E>,
+) -> Result<(), E> {
+    let mut cur: Option<&mut Arc<IoReq>> = Some(head);
+    while let Some(node) = cur {
+        let r = Arc::get_mut(node).expect("io_uring chain node uniquely owned");
+        f(r)?;
+        cur = r.next.as_mut();
+    }
+    Ok(())
+}
+
+/// Link `reqs` (in execution order) into an intrusive `IoReq.next` chain,
+/// marking every member `in_chain = true` and returning the head.
+pub(super) fn link_chain(mut reqs: Vec<Arc<IoReq>>) -> Option<Arc<IoReq>> {
+    let mut next: Option<Arc<IoReq>> = None;
+    while let Some(mut req) = reqs.pop() {
+        let r = Arc::get_mut(&mut req).expect("io_uring chain node uniquely owned");
+        r.next = next;
+        r.in_chain = true;
+        next = Some(req);
+    }
+    next
+}
+
+/// Whether any member of the chain rooted at `head` needs the unbound `io-wq` pool.
+pub(super) fn chain_unbound(head: &IoReq) -> bool {
+    iter_chain(head).any(IoReq::unbound)
+}
+
+/// Whether a member of the optional chain `head` holds an io_uring file (Linux
 /// io_match_linked). The members have their files from the submit
 /// here, so the chain parked behind an armed poll or timeout counts
 /// for it.
-pub(super) fn chain_holds_ring(c: &[IoReq]) -> bool {
-    c.iter().any(IoReq::holds_ring)
+pub(super) fn chain_holds_ring(head: Option<&IoReq>) -> bool {
+    head.is_some_and(|h| iter_chain(h).any(IoReq::holds_ring))
 }
 
 /// Outcome of running one member of a link chain (`IoReq::run_linked`).
@@ -160,10 +196,6 @@ pub(super) enum LinkedOutcome {
 }
 
 /// Result of issuing an [`IoReq`] via [`super::opdef::IoOpDef::issue`].
-#[expect(
-    clippy::large_enum_variant,
-    reason = "inline fast path returns Done/Queued on stack without boxing IoReq"
-)]
 pub enum IssueResult {
     /// Request completed synchronously with CQE `res` (negative errno on error).
     Done(i32),
@@ -172,7 +204,7 @@ pub enum IssueResult {
     Queued,
     /// Nonblocking issue could not complete immediately (or `IOSQE_ASYNC` was
     /// requested); caller should punt the request to `io-wq`.
-    NeedAsync(IoReq),
+    NeedAsync(Arc<IoReq>),
 }
 
 /// Convert a synchronous [`KernelResult<i32>`] into [`IssueResult::Done`],
@@ -291,10 +323,19 @@ pub enum OpData {
     Failed(KernelError),
 }
 
-/// An `io_uring` request (Linux `struct io_kiocb`).
+/// An `io_uring` request (Linux `struct io_kiocb`), heap-allocated once as
+/// `Arc<IoReq>` at submission prep time.
 pub struct IoReq {
     /// Intrusive link on `Tctx.reqs` for async `O_DIRECT` completion
     link: Link,
+    /// Next member in an `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` chain (Linux
+    /// `req->link`), detached and dropped iteratively so deep chains never
+    /// overflow the 16 KiB kernel stack.
+    next: Option<Arc<IoReq>>,
+    /// True when this request belongs to a link chain (dispatched through
+    /// `run_chain` on `io-wq` so `IOSQE_IO_HARDLINK` and `IssueFlags::CHAIN`
+    /// semantics apply even for the final remaining member).
+    pub(super) in_chain: bool,
     pub ring: Arc<IoRing>,
     tctx: Option<Arc<Tctx>>,
     /// Submitter task ref (held by async `O_DIRECT` requests so `Tctx::push`
@@ -322,7 +363,7 @@ impl IoReq {
     /// Validate `raw`, uniformly resolve `raw.fd` (normal or `IOSQE_FIXED_FILE`)
     /// when `def.flags` contains [`OpFlags::NEEDS_FILE`], and invoke `def.prep`
     /// (Linux `io_init_req` + `io_file_get` + `def->prep`).
-    pub fn prep(ring: &Arc<IoRing>, s: &Submit, raw: &IoUringSqe) -> KernelResult<Self> {
+    pub fn prep(ring: &Arc<IoRing>, s: &Submit, raw: &IoUringSqe) -> KernelResult<Arc<Self>> {
         let def = opdef::op_def(raw.opcode).ok_or(KernelError::InvalidArgument)?;
         if raw.flags & !SQE_VALID_FLAGS != 0 || raw.personality != 0 {
             return Err(KernelError::InvalidArgument);
@@ -343,8 +384,10 @@ impl IoReq {
             None
         };
         let data = (def.prep)(ring, s, raw, file.as_ref())?;
-        Ok(Self {
+        try_arc(Self {
             link: Link::new(),
+            next: None,
+            in_chain: false,
             ring: ring.clone(),
             tctx: None,
             task: None,
@@ -362,9 +405,15 @@ impl IoReq {
 
     /// Construct a failed placeholder request (used when a member of a link
     /// chain fails `prep`).
-    pub fn failed(ring: &Arc<IoRing>, raw: &IoUringSqe, err: KernelError) -> Self {
-        Self {
+    pub fn failed(
+        ring: &Arc<IoRing>,
+        raw: &IoUringSqe,
+        err: KernelError,
+    ) -> KernelResult<Arc<Self>> {
+        try_arc(Self {
             link: Link::new(),
+            next: None,
+            in_chain: true,
             ring: ring.clone(),
             tctx: None,
             task: None,
@@ -377,7 +426,7 @@ impl IoReq {
             res: AtomicI32::new(0),
             counted_ring: AtomicBool::new(false),
             counted_tctx: AtomicBool::new(false),
-        }
+        })
     }
 
     /// Construct a request with pre-populated `OpData` directly (host tests).
@@ -389,9 +438,11 @@ impl IoReq {
         sqe_flags: u8,
         file: Option<FileRef>,
         data: OpData,
-    ) -> Self {
-        Self {
+    ) -> Arc<Self> {
+        try_arc(Self {
             link: Link::new(),
+            next: None,
+            in_chain: false,
             ring: ring.clone(),
             tctx: None,
             task: None,
@@ -404,6 +455,28 @@ impl IoReq {
             res: AtomicI32::new(0),
             counted_ring: AtomicBool::new(false),
             counted_tctx: AtomicBool::new(false),
+        })
+        .expect("alloc test IoReq")
+    }
+
+    /// True if another request is linked after this one.
+    #[inline]
+    pub(super) fn has_next(&self) -> bool {
+        self.next.is_some()
+    }
+
+    /// Detach and return the next linked request from a uniquely-owned `Arc<IoReq>`.
+    #[inline]
+    pub(super) fn take_next(req: &mut Arc<Self>) -> Option<Arc<Self>> {
+        Arc::get_mut(req).and_then(|r| r.next.take())
+    }
+
+    /// Cancel this request and every linked follower iteratively with `-ECANCELED`.
+    pub fn cancel_chain(head: Arc<Self>) {
+        let mut cur = Some(head);
+        while let Some(mut req) = cur {
+            cur = Self::take_next(&mut req);
+            req.cancel();
         }
     }
 
@@ -566,7 +639,7 @@ impl IoReq {
 
     /// Run this request to completion inside an `io-wq` worker thread and post
     /// its CQE, the ring counted in flight until then.
-    pub fn run(self, w: &iowq::Running<'_>) {
+    pub fn run(self: Arc<Self>, w: &iowq::Running<'_>) {
         let ring = self.ring.clone();
         let _hold = ring.inflight_hold();
         let ud = self.user_data;
@@ -590,26 +663,26 @@ impl IoReq {
     }
 
     /// Complete this request unrun with `-ECANCELED`.
-    pub fn cancel(self) {
+    pub fn cancel(self: Arc<Self>) {
         self.fail(KernelError::Canceled);
     }
 
     /// Complete this request unrun with `e`: its CQE first, then its
     /// count in flight goes with it
-    pub fn fail(self, e: KernelError) {
+    pub fn fail(self: Arc<Self>, e: KernelError) {
         self.ring.post_cqe(self.user_data, e.to_errno_neg(), 0);
     }
 
     /// Run this request as a link-chain member, posting its CQE, and return
     /// whether the chain continues, failed (Linux `req_set_fail`: error or
     /// short read/write unless `IOSQE_IO_HARDLINK` is set), or armed
-    /// asynchronously (taking ownership of `tail_rev`, which holds the
-    /// remaining chain members in reverse execution order).
+    /// asynchronously (taking ownership of `tail`, which holds the
+    /// remaining chain members in execution order).
     pub(super) fn run_linked(
-        self,
+        self: Arc<Self>,
         held: Option<&mut Submit>,
         w: Option<&iowq::Running<'_>>,
-        tail_rev: &mut Vec<IoReq>,
+        tail: &mut Option<Arc<Self>>,
     ) -> LinkedOutcome {
         let hard = self.sqe_flags & IOSQE_IO_HARDLINK != 0;
         let want = self.want();
@@ -627,12 +700,8 @@ impl IoReq {
             IssueFlags::CHAIN | IssueFlags::WORKER
         };
         let res = match self.opcode {
-            IORING_OP_POLL_ADD => {
-                super::poll::issue_poll_add_with_tail(self, flags, held, tail_rev)
-            }
-            IORING_OP_TIMEOUT => {
-                super::timeout::issue_timeout_with_tail(self, flags, held, tail_rev)
-            }
+            IORING_OP_POLL_ADD => super::poll::issue_poll_add_with_tail(self, flags, held, tail),
+            IORING_OP_TIMEOUT => super::timeout::issue_timeout_with_tail(self, flags, held, tail),
             op => match opdef::op_def(op) {
                 Some(def) => (def.issue)(self, flags, held),
                 None => IssueResult::Done(KernelError::InvalidArgument.to_errno_neg()),
@@ -776,6 +845,13 @@ unsafe impl AsyncIo for IoReq {
 
 impl Drop for IoReq {
     fn drop(&mut self) {
+        // Detach linked followers iteratively so dropping a deep chain (up to
+        // 32,768 SQEs) never recurses across the 16 KiB kernel stack.
+        let mut cur = self.next.take();
+        while let Some(mut node) = cur {
+            cur = Arc::get_mut(&mut node).and_then(|r| r.next.take());
+            drop(node);
+        }
         if *self.counted_tctx.get_mut()
             && let Some(t) = &self.tctx
         {
@@ -787,46 +863,49 @@ impl Drop for IoReq {
     }
 }
 
-/// Run a link chain of [`IoReq`]s in order inside an `io-wq` worker; a failed
-/// member (or short read/write) cancels the remainder with `-ECANCELED` unless
-/// `IOSQE_IO_HARDLINK` is set. If a member arms asynchronously (`POLL_ADD` or
-/// `TIMEOUT`), it takes ownership of the remaining tail and this function
-/// returns immediately.
-/// Shared reversed-stack linked-chain driver used by both inline submission
+/// Shared intrusive linked-chain driver used by both inline submission
 /// (`IoRing::chain_inline`) and async worker execution (`run_chain`).
 pub(super) fn drive_chain(
-    mut stack: Vec<IoReq>,
+    head: Arc<IoReq>,
     mut before: impl FnMut(&IoReq),
-    mut run: impl FnMut(IoReq, &mut Vec<IoReq>) -> LinkedOutcome,
+    mut run: impl FnMut(Arc<IoReq>, &mut Option<Arc<IoReq>>) -> LinkedOutcome,
 ) {
-    stack.reverse();
+    let mut cur = Some(head);
     let mut failed = false;
-    while let Some(req) = stack.pop() {
+    while let Some(mut req) = cur {
+        let mut next = IoReq::take_next(&mut req);
         before(&req);
         if failed {
             req.cancel();
+            cur = next;
             continue;
         }
-        match run(req, &mut stack) {
-            LinkedOutcome::Continue => {}
-            LinkedOutcome::Failed => failed = true,
-            LinkedOutcome::Armed => break,
+        match run(req, &mut next) {
+            LinkedOutcome::Continue => cur = next,
+            LinkedOutcome::Failed => {
+                failed = true;
+                cur = next;
+            }
+            LinkedOutcome::Armed => {
+                debug_assert!(next.is_none(), "armed member must consume chain tail");
+                break;
+            }
         }
     }
 }
 
 /// Run a linked chain on an `io-wq` worker thread (Linux `io_wq_submit_work`).
-pub fn run_chain(c: Vec<IoReq>, w: &iowq::Running<'_>) {
+pub fn run_chain(head: Arc<IoReq>, w: &iowq::Running<'_>) {
     let mut first = true;
     drive_chain(
-        c,
+        head,
         |req| {
             // The first is the worker's since it took the chain
             if !core::mem::take(&mut first) {
                 w.begin(req);
             }
         },
-        |req, stack| {
+        |req, tail| {
             if w.canceled() {
                 let hard = req.sqe_flags & IOSQE_IO_HARDLINK != 0;
                 req.cancel();
@@ -836,7 +915,7 @@ pub fn run_chain(c: Vec<IoReq>, w: &iowq::Running<'_>) {
                     LinkedOutcome::Failed
                 };
             }
-            req.run_linked(None, Some(w), stack)
+            req.run_linked(None, Some(w), tail)
         },
     );
 }

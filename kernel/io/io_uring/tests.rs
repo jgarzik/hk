@@ -996,7 +996,7 @@ fn exit_ends_parked_chain_that_holds_a_ring() {
         };
         {
             let _exiting = crate::task::current::set_test_current(make_test_task());
-            let mut tail = alloc::vec![poll(0xD002, ring_file.clone())];
+            let mut tail = Some(poll(0xD002, ring_file.clone()));
             let res = if timeout {
                 let head = IoReq::from_data_for_test(
                     &ring,
@@ -1017,7 +1017,7 @@ fn exit_ends_parked_chain_that_holds_a_ring() {
                 poll::issue_poll_add_with_tail(head, IssueFlags::NONBLOCK, None, &mut tail)
             };
             assert!(matches!(res, IssueResult::Queued));
-            assert!(tail.is_empty(), "the link is parked");
+            assert!(tail.is_none(), "the link is parked");
             task_cancel(false);
         }
         let mut cqes = alloc::vec![];
@@ -1466,21 +1466,21 @@ fn post_teardown_chain_does_not_arm_or_leak_ring() {
             multishot: false,
         },
     );
-    let mut tail_poll = alloc::vec![IoReq::from_data_for_test(
+    let mut tail_poll = Some(IoReq::from_data_for_test(
         &ring,
         0xF002,
         IORING_OP_NOP,
         0,
         None,
         req::OpData::Nop,
-    )];
+    ));
     let res = poll::issue_poll_add_with_tail(poll_req, IssueFlags::NONBLOCK, None, &mut tail_poll);
     assert!(matches!(
         res,
         IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
     ));
     assert!(ring.polls.lock().is_empty());
-    assert_eq!(tail_poll.len(), 1);
+    assert!(tail_poll.is_some());
     assert!(ring.rings.test_pop_cqe().is_none());
 
     let tmo_req = IoReq::from_data_for_test(
@@ -1496,21 +1496,21 @@ fn post_teardown_chain_does_not_arm_or_leak_ring() {
             etime_success: false,
         }),
     );
-    let mut tail_tmo = alloc::vec![IoReq::from_data_for_test(
+    let mut tail_tmo = Some(IoReq::from_data_for_test(
         &ring,
         0xF004,
         IORING_OP_NOP,
         0,
         None,
         req::OpData::Nop,
-    )];
+    ));
     let res = timeout::issue_timeout_with_tail(tmo_req, IssueFlags::NONBLOCK, None, &mut tail_tmo);
     assert!(matches!(
         res,
         IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
     ));
     assert!(ring.cq.lock().timeouts.is_empty());
-    assert_eq!(tail_tmo.len(), 1);
+    assert!(tail_tmo.is_some());
     assert!(ring.rings.test_pop_cqe().is_none());
 
     drop((tail_poll, tail_tmo));

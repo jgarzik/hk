@@ -28,7 +28,6 @@
 //!   `cancel_sync()` from its own callback.
 
 use alloc::sync::{Arc, Weak};
-use alloc::vec::Vec;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -277,19 +276,19 @@ pub fn prep_timeout(
 
 /// `IORING_OP_TIMEOUT` issue: arm a real [`HrTimer`] (or complete immediately
 /// if the deadline has already passed).
-pub fn issue_timeout(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
-    let mut empty = Vec::new();
+pub fn issue_timeout(req: Arc<IoReq>, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
+    let mut empty = None;
     issue_timeout_with_tail(req, flags, held, &mut empty)
 }
 
-/// `IORING_OP_TIMEOUT` issue with an optional reversed linked-chain tail
-/// (`tail_rev`). If the timer arms asynchronously, `tail_rev` is transferred
-/// onto the [`TimeoutArm`] and dispatched in thread context on expiry/count/cancel.
+/// `IORING_OP_TIMEOUT` issue with an optional linked-chain tail (`tail`). If
+/// the timer arms asynchronously, `tail` is transferred onto the
+/// [`TimeoutArm`] and dispatched in thread context on expiry/count/cancel.
 pub(super) fn issue_timeout_with_tail(
-    req: IoReq,
+    req: Arc<IoReq>,
     flags: IssueFlags,
     held: Option<&mut Submit>,
-    tail_rev: &mut Vec<IoReq>,
+    tail: &mut Option<Arc<IoReq>>,
 ) -> IssueResult {
     let OpData::Timeout(prep) = req.data else {
         return done(Err(KernelError::InvalidArgument));
@@ -315,7 +314,7 @@ pub(super) fn issue_timeout_with_tail(
         return done(Err(e));
     }
 
-    let has_tail = !tail_rev.is_empty();
+    let has_tail = tail.is_some();
     if has_tail && let Err(e) = req.ring.ensure_timeout_tail_work() {
         return done(Err(e));
     }
@@ -327,20 +326,17 @@ pub(super) fn issue_timeout_with_tail(
         prep,
         req.sqe_flags,
         has_tail,
-        chain_holds_ring(tail_rev),
+        chain_holds_ring(tail.as_deref()),
     ) {
         Ok(a) => a,
         Err(e) => return done(Err(e)),
     };
 
-    if has_tail {
-        let mut remaining = core::mem::take(tail_rev);
-        remaining.reverse();
+    if let Some(remaining) = tail.take() {
         match ArmedTail::prepare(remaining) {
             Ok(t) => *arm.tail.lock() = Some(t),
-            Err((e, mut back)) => {
-                back.reverse();
-                *tail_rev = back;
+            Err((e, back)) => {
+                *tail = Some(back);
                 return done(Err(e));
             }
         }
@@ -383,8 +379,8 @@ pub(super) fn issue_timeout_with_tail(
         }
     };
     if closed {
-        if let Some(tail) = arm.tail.lock().take() {
-            tail.restore(tail_rev, flags.contains(IssueFlags::WORKER));
+        if let Some(t) = arm.tail.lock().take() {
+            t.restore(tail, flags.contains(IssueFlags::WORKER));
         }
         return done(Err(KernelError::Canceled));
     }
@@ -411,7 +407,7 @@ pub fn prep_timeout_remove(
 /// matching `target_user_data`, posting `-ECANCELED` for it and returning `0`
 /// (or `-ENOENT` if none matched).
 pub fn issue_timeout_remove(
-    req: IoReq,
+    req: Arc<IoReq>,
     _flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {

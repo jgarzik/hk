@@ -29,7 +29,6 @@ use crate::mm::vma::gup::{PageSeg, PinnedPages, PinnedSlice};
 use crate::task::current::current;
 use crate::task::task_work::task_work_run;
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
 use crate::util::smallvec::SmallVec;
 
@@ -197,7 +196,11 @@ pub fn prep_write_fixed(
 }
 
 /// Issue any prepared read/write [`IoReq`].
-pub fn issue_rw(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_rw(
+    req: Arc<IoReq>,
+    issue_flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let Some(file) = req.file.clone() else {
         return done(Err(KernelError::BadFd));
     };
@@ -241,17 +244,20 @@ pub fn issue_rw(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>)
     done(run_blocking(&file, rw, write, rw_flags))
 }
 
-/// Upgrade an [`IoReq`] to `Arc<IoReq>` and submit asynchronous `O_DIRECT` I/O.
-fn issue_async_dio(mut req: IoReq, file: &FileRef) -> IssueResult {
+/// Submit asynchronous `O_DIRECT` I/O on the already-allocated `Arc<IoReq>`.
+fn issue_async_dio(mut req: Arc<IoReq>, file: &FileRef) -> IssueResult {
     if req.ring.iopoll
         && let Err(e) = req.ring.poll_add(file)
     {
         return done(Err(e));
     }
 
-    // Prepare pinned pages / fixed buffer segments and resolve offset.
-    {
-        let OpData::Rw(rw) = &mut req.data else {
+    let (force_async, rwf_nowait) = {
+        let Some(r) = Arc::get_mut(&mut req) else {
+            return done(Err(KernelError::InvalidArgument));
+        };
+        // Prepare pinned pages / fixed buffer segments and resolve offset.
+        let OpData::Rw(rw) = &mut r.data else {
             return done(Err(KernelError::InvalidArgument));
         };
         let (pos, cur_pos) = match rw.off {
@@ -281,26 +287,19 @@ fn issue_async_dio(mut req: IoReq, file: &FileRef) -> IssueResult {
         rw.pos = pos;
         rw.cur_pos = cur_pos;
         rw.flags = file.resolve_rw_flags(rw.flags);
-    }
+        let rwf_nowait = rw.rwf_nowait;
 
-    let tctx = match req.prepare_dio() {
-        Ok(t) => t,
-        Err(e) => return done(Err(e)),
-    };
-    if req.ring.iopoll
-        && let Err(e) = tctx.note_ring(&req.ring)
-    {
-        return done(Err(e));
-    }
-    req.count();
-    let force_async = req.sqe_flags & IOSQE_ASYNC != 0;
-    let rwf_nowait = match &req.data {
-        OpData::Rw(rw) => rw.rwf_nowait,
-        _ => false,
-    };
-    let req = match try_arc(req) {
-        Ok(r) => r,
-        Err(e) => return done(Err(e)),
+        let tctx = match r.prepare_dio() {
+            Ok(t) => t,
+            Err(e) => return done(Err(e)),
+        };
+        if r.ring.iopoll
+            && let Err(e) = tctx.note_ring(&r.ring)
+        {
+            return done(Err(e));
+        }
+        r.count();
+        (r.sqe_flags & IOSQE_ASYNC != 0, rwf_nowait)
     };
 
     if force_async {

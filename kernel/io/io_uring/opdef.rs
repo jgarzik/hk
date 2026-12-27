@@ -47,7 +47,7 @@ bitflags::bitflags! {
 pub type PrepFn = fn(&Arc<IoRing>, &Submit, &IoUringSqe, Option<&FileRef>) -> KernelResult<OpData>;
 
 /// Function pointer for per-opcode execution (`def->issue`).
-pub type IssueFn = fn(IoReq, IssueFlags, Option<&mut Submit>) -> IssueResult;
+pub type IssueFn = fn(Arc<IoReq>, IssueFlags, Option<&mut Submit>) -> IssueResult;
 
 /// Static definition of one `io_uring` opcode.
 #[derive(Clone, Copy)]

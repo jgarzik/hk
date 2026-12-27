@@ -176,7 +176,7 @@ struct Link {
     /// Inside a chain
     on: bool,
     /// Its prepared members so far
-    reqs: KVec<IoReq>,
+    reqs: KVec<Arc<IoReq>>,
     /// A member failed its checks (Linux REQ_F_FAIL on the head): the
     /// chain is still gathered, then failed whole
     failed: bool,
@@ -205,7 +205,7 @@ impl Drop for InflightHold<'_> {
 /// list_add_tail on the defer list)
 struct Deferred {
     link: crate::util::list::Link,
-    req: IoReq,
+    req: Arc<IoReq>,
     /// Snapshot of the submitter's io-wq at submission time (never
     /// re-fetched post-exec)
     wq: Arc<iowq::IoWq>,
@@ -496,26 +496,28 @@ impl IoRing {
     ) -> bool {
         let linked = raw.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK) != 0;
         let prepped = IoReq::prep(self, sg.get(), raw);
-        let (req, err) = match prepped {
-            Ok(req) => (req, None),
-            Err(e) => (IoReq::failed(self, raw, e), Some(e)),
-        };
+        let err = prepped.as_ref().err().copied();
 
         // Linux io_submit_fail_init: a failure outside a chain ends the batch;
         // inside a chain it fails the chain while still gathering all links.
-        if let Some(e) = err
-            && !link.on
-            && !linked
-        {
-            self.post_cqe(raw.user_data, e.to_errno_neg(), 0);
-            return false;
-        }
         if link.on || linked {
             link.failed |= err.is_some();
-            let ud = req.user_data;
-            if let Err(e) = link.reqs.try_push(req) {
-                self.post_cqe(ud, e.to_errno_neg(), 0);
-                link.failed = true;
+            let req = match prepped {
+                Ok(req) => Ok(req),
+                Err(e) => IoReq::failed(self, raw, e),
+            };
+            match req {
+                Ok(req) => {
+                    let ud = req.user_data;
+                    if let Err(e) = link.reqs.try_push(req) {
+                        self.post_cqe(ud, e.to_errno_neg(), 0);
+                        link.failed = true;
+                    }
+                }
+                Err(e) => {
+                    self.post_cqe(raw.user_data, err.unwrap_or(e).to_errno_neg(), 0);
+                    link.failed = true;
+                }
             }
             link.on = linked;
             if !linked {
@@ -529,6 +531,14 @@ impl IoRing {
             }
             return true;
         }
+
+        let req = match prepped {
+            Ok(req) => req,
+            Err(e) => {
+                self.post_cqe(raw.user_data, e.to_errno_neg(), 0);
+                return false;
+            }
+        };
 
         let drain = req.sqe_flags & IOSQE_IO_DRAIN != 0;
         if drain || !self.defer.lock().is_empty() {
@@ -547,7 +557,7 @@ impl IoRing {
     /// Issue a prepared [`IoReq`] via [`opdef::OP_DEFS`]: punt directly if
     /// `NEEDS_ASYNC_WQ`, else invoke `def.issue` with `IssueFlags::NONBLOCK`
     /// and handle `Done` / `Queued` / `NeedAsync`.
-    fn issue_req(&self, s: &mut Submit, req: IoReq) {
+    fn issue_req(&self, s: &mut Submit, req: Arc<IoReq>) {
         let ud = req.user_data;
         let sqe_flags = req.sqe_flags;
         let etime_success = req.etime_success();
@@ -577,9 +587,13 @@ impl IoRing {
     }
 
     /// Queue `req` onto the submitter's `io-wq` for blocking execution.
-    fn punt_req(&self, mut req: IoReq) {
+    fn punt_req(&self, mut req: Arc<IoReq>) {
         let ud = req.user_data;
-        match req.prepare_async().and_then(|t| t.io_wq()) {
+        let wq = Arc::get_mut(&mut req)
+            .ok_or(KernelError::InvalidArgument)
+            .and_then(IoReq::prepare_async)
+            .and_then(|t| t.io_wq());
+        match wq {
             Ok(wq) => self.queue_iowq(req, &wq),
             Err(e) => self.post_cqe(ud, e.to_errno_neg(), 0),
         }
@@ -590,7 +604,7 @@ impl IoRing {
     /// in the request): without memory the request ends with ENOMEM,
     /// never without a completion, and still counted when that is
     /// posted.
-    fn queue_iowq(&self, req: IoReq, wq: &iowq::IoWq) {
+    fn queue_iowq(&self, req: Arc<IoReq>, wq: &iowq::IoWq) {
         let unbound = req.unbound();
         req.count();
         match iowq::Work::slot() {
@@ -602,14 +616,17 @@ impl IoRing {
     /// Run a link chain (Linux `IOSQE_IO_LINK`): members run in order in an
     /// `io-wq` worker unless a member declares [`OpFlags::INLINE_CHAIN`], in
     /// which case the chain runs inline in `io_uring_enter`.
-    fn chain(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, mut reqs: KVec<IoReq>) {
-        if reqs.iter().any(IoReq::inline_chain) {
+    fn chain(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, mut reqs: KVec<Arc<IoReq>>) {
+        if reqs.iter().any(|r| r.inline_chain()) {
             return self.chain_inline(sg, reqs);
         }
         let mut unbound = false;
         let mut wq_slot = None;
         for req in reqs.iter_mut() {
-            match req.prepare_async() {
+            let prepared = Arc::get_mut(req)
+                .ok_or(KernelError::InvalidArgument)
+                .and_then(IoReq::prepare_async);
+            match prepared {
                 Ok(t) => {
                     if wq_slot.is_none() {
                         match t.io_wq() {
@@ -627,7 +644,11 @@ impl IoRing {
             return;
         };
         match iowq::Work::slot() {
-            Ok(s) => wq.queue(s.put(iowq::WorkKind::Chain(reqs.into_vec())), unbound),
+            Ok(s) => {
+                if let Some(head) = req::link_chain(reqs.into_vec()) {
+                    wq.queue(s.put(iowq::WorkKind::Req(head)), unbound);
+                }
+            }
             // Counted until their CQEs are posted
             Err(e) => self.fail_all(&reqs, e),
         }
@@ -638,19 +659,22 @@ impl IoRing {
     /// `io-wq` workers cannot deadlock on `submit`. If a member arms
     /// asynchronously (`POLL_ADD` or `TIMEOUT`), it takes ownership of the
     /// remaining tail and this function returns immediately.
-    fn chain_inline(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, reqs: KVec<IoReq>) {
+    fn chain_inline(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, reqs: KVec<Arc<IoReq>>) {
+        let Some(head) = req::link_chain(reqs.into_vec()) else {
+            return;
+        };
         req::drive_chain(
-            reqs.into_vec(),
+            head,
             |_| crate::task::sched::cond_resched(),
-            |req, stack| {
+            |req, tail| {
                 let blocking = opdef::op_def(req.opcode).is_some_and(|d| {
                     d.flags
                         .intersects(OpFlags::NEEDS_ASYNC_WQ | OpFlags::SUPPORTS_NOWAIT)
                 });
                 if blocking {
-                    sg.unlocked(|| req.run_linked(None, None, stack))
+                    sg.unlocked(|| req.run_linked(None, None, tail))
                 } else {
-                    req.run_linked(Some(sg.get()), None, stack)
+                    req.run_linked(Some(sg.get()), None, tail)
                 }
             },
         );
@@ -658,7 +682,7 @@ impl IoRing {
 
     /// A chain one of whose members failed `prep` (Linux `io_fail_links`):
     /// failing members report their errors, the rest receive `-ECANCELED`.
-    fn fail_chain(&self, reqs: &[IoReq]) {
+    fn fail_chain(&self, reqs: &[Arc<IoReq>]) {
         for r in reqs {
             let e = r.prep_err().unwrap_or(KernelError::Canceled);
             self.post_cqe(r.user_data, e.to_errno_neg(), 0);
@@ -666,7 +690,7 @@ impl IoRing {
     }
 
     /// Fail every request in `reqs` with `e`.
-    fn fail_all(&self, reqs: &[IoReq], e: KernelError) {
+    fn fail_all(&self, reqs: &[Arc<IoReq>], e: KernelError) {
         for r in reqs {
             self.post_cqe(r.user_data, e.to_errno_neg(), 0);
         }
@@ -675,7 +699,7 @@ impl IoRing {
     /// Hold `req` back on the defer list (Linux `io_drain_req`): returns
     /// `Some(req)` if nothing is in flight or deferred and it may run now, or
     /// `None` if it was deferred (or failed with a CQE posted).
-    fn try_defer_req(self: &Arc<Self>, mut req: IoReq, drain: bool) -> Option<IoReq> {
+    fn try_defer_req(self: &Arc<Self>, mut req: Arc<IoReq>, drain: bool) -> Option<Arc<IoReq>> {
         {
             let d = self.defer.lock();
             if d.is_empty() && self.inflight.load(Ordering::Acquire) == 0 {
@@ -683,7 +707,10 @@ impl IoRing {
             }
         }
         let user_data = req.user_data;
-        let tctx = match req.prepare_async() {
+        let tctx = match Arc::get_mut(&mut req)
+            .ok_or(KernelError::InvalidArgument)
+            .and_then(IoReq::prepare_async)
+        {
             Ok(t) => t,
             Err(e) => {
                 self.post_cqe(user_data, e.to_errno_neg(), 0);
@@ -792,7 +819,7 @@ impl IoRing {
     /// fallback work: -EFAULT). The ring stays counted in flight across
     /// its end, so its count's drop does not flush the defer list from
     /// inside `flush_defer`, whose loop goes on.
-    fn fail_deferred(&self, req: IoReq) {
+    fn fail_deferred(&self, req: Arc<IoReq>) {
         self.inflight_get();
         req.fail(KernelError::BadAddress);
         if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {

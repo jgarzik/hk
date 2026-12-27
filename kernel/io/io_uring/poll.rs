@@ -564,14 +564,18 @@ pub fn prep_poll_add(
 /// `IORING_OP_POLL_ADD` issue: check immediate readiness while registering on
 /// the file's wait queues via [`PollReg`]. Ready single-shot polls complete
 /// immediately; otherwise the [`PollArm`] stays armed on `IoRing.polls`.
-pub fn issue_poll_add(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
-    let mut empty = Vec::new();
+pub fn issue_poll_add(
+    req: Arc<IoReq>,
+    flags: IssueFlags,
+    held: Option<&mut Submit>,
+) -> IssueResult {
+    let mut empty = None;
     issue_poll_add_with_tail(req, flags, held, &mut empty)
 }
 
 fn build_poll_arm(
     req: &IoReq,
-    tail_rev: &[IoReq],
+    tail: Option<&IoReq>,
     events: u32,
     multishot: bool,
 ) -> KernelResult<(Arc<PollArm>, Option<Arc<IoRing>>)> {
@@ -586,7 +590,7 @@ fn build_poll_arm(
     // `FileRef` on `PollArm` or `PollReg`) to prevent self-poll / mutual-poll
     // reference cycles.
     let target_ring = super::get_io_uring(&file);
-    let tracked = target_ring.is_some() || chain_holds_ring(tail_rev);
+    let tracked = target_ring.is_some() || chain_holds_ring(tail);
     let target = match &target_ring {
         Some(tr) => PollTarget::Ring {
             target: Arc::downgrade(tr),
@@ -651,19 +655,16 @@ fn arm_poll_on_ring(
     arm: &Arc<PollArm>,
     regs_guard: crate::sync::MutexGuard<'_, Vec<PollReg>>,
     flags: IssueFlags,
-    tail_rev: &mut Vec<IoReq>,
+    tail: &mut Option<Arc<IoReq>>,
 ) -> KernelResult<()> {
     // Transfer any remaining linked chain onto this armed `PollArm` BEFORE
     // making `arm` visible on `ring.polls`.
     let mut prepared_tail = None;
-    if !tail_rev.is_empty() {
-        let mut remaining = core::mem::take(tail_rev);
-        remaining.reverse();
+    if let Some(remaining) = tail.take() {
         match ArmedTail::prepare(remaining) {
             Ok(t) => prepared_tail = Some(t),
-            Err((e, mut back)) => {
-                back.reverse();
-                *tail_rev = back;
+            Err((e, back)) => {
+                *tail = Some(back);
                 let _ = arm.disarm_with_guard(regs_guard, false);
                 return Err(e);
             }
@@ -690,8 +691,8 @@ fn arm_poll_on_ring(
     };
     if let Err(e) = push_res {
         let _ = arm.disarm_with_guard(regs_guard, false);
-        if let Some(tail) = arm.tail.lock().take() {
-            tail.restore(tail_rev, flags.contains(IssueFlags::WORKER));
+        if let Some(t) = arm.tail.lock().take() {
+            t.restore(tail, flags.contains(IssueFlags::WORKER));
         }
         return Err(e);
     }
@@ -700,20 +701,20 @@ fn arm_poll_on_ring(
     Ok(())
 }
 
-/// `IORING_OP_POLL_ADD` issue with an optional reversed linked-chain tail
-/// (`tail_rev`). If the poll arms asynchronously, `tail_rev` is consumed and
-/// attached to the [`PollArm`] so the remaining linked SQEs wait for the
-/// poll's final completion instead of running immediately.
+/// `IORING_OP_POLL_ADD` issue with an optional linked-chain tail (`tail`). If
+/// the poll arms asynchronously, `tail` is consumed and attached to the
+/// [`PollArm`] so the remaining linked SQEs wait for the poll's final
+/// completion instead of running immediately.
 pub(super) fn issue_poll_add_with_tail(
-    req: IoReq,
+    req: Arc<IoReq>,
     flags: IssueFlags,
     _held: Option<&mut Submit>,
-    tail_rev: &mut Vec<IoReq>,
+    tail: &mut Option<Arc<IoReq>>,
 ) -> IssueResult {
     let OpData::PollAdd { events, multishot } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
-    let (arm, target_ring) = match build_poll_arm(&req, tail_rev, events, multishot) {
+    let (arm, target_ring) = match build_poll_arm(&req, tail.as_deref(), events, multishot) {
         Ok(pair) => pair,
         Err(e) => return done(Err(e)),
     };
@@ -739,7 +740,7 @@ pub(super) fn issue_poll_add_with_tail(
         return IssueResult::Done(ready as i32);
     }
 
-    if let Err(e) = arm_poll_on_ring(&req, &arm, regs_guard, flags, tail_rev) {
+    if let Err(e) = arm_poll_on_ring(&req, &arm, regs_guard, flags, tail) {
         return done(Err(e));
     }
 
@@ -769,7 +770,7 @@ pub fn prep_poll_remove(
 /// `target_user_data`, posting `-ECANCELED` for it and returning `0` (or
 /// `-ENOENT` if none matched).
 pub fn issue_poll_remove(
-    req: IoReq,
+    req: Arc<IoReq>,
     _flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {

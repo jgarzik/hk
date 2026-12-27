@@ -39,7 +39,7 @@ pub fn prep_nop(
     Ok(OpData::Nop)
 }
 
-pub fn issue_nop(_req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_nop(_req: Arc<IoReq>, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
     IssueResult::Done(0)
 }
 
@@ -53,7 +53,7 @@ pub fn prep_link_timeout(
 }
 
 pub fn issue_link_timeout(
-    _req: IoReq,
+    _req: Arc<IoReq>,
     flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
@@ -93,7 +93,7 @@ pub fn prep_fsync(
     })
 }
 
-pub fn issue_fsync(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_fsync(req: Arc<IoReq>, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
     let OpData::Fsync { off, end, datasync } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -123,7 +123,11 @@ pub fn prep_ftruncate(
     })
 }
 
-pub fn issue_ftruncate(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_ftruncate(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Ftruncate { length } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -181,7 +185,7 @@ pub fn prep_openat2(
     prep_open_common(sqe, true)
 }
 
-pub fn issue_open(req: IoReq, _flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_open(req: Arc<IoReq>, _flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
     use crate::fs::open::{open_file, open_install};
     let OpData::Open(a) = &req.data else {
         return done(Err(KernelError::InvalidArgument));
@@ -234,7 +238,7 @@ fn close_fixed(ring: &IoRing, held: Option<&mut Submit>, idx: usize) -> KernelRe
     old.map(|_| 0)
 }
 
-pub fn issue_close(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_close(req: Arc<IoReq>, flags: IssueFlags, held: Option<&mut Submit>) -> IssueResult {
     let OpData::Close { fd, slot } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -272,7 +276,7 @@ pub fn prep_statx(
     })
 }
 
-pub fn issue_statx(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_statx(req: Arc<IoReq>, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
     let OpData::Statx {
         dfd,
         name,
@@ -313,7 +317,11 @@ pub fn prep_accept(
     })
 }
 
-pub fn issue_accept(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_accept(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Accept {
         addr,
         addrlen_ptr,
@@ -346,7 +354,11 @@ pub fn prep_connect(
     Ok(OpData::Connect { addr })
 }
 
-pub fn issue_connect(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_connect(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Connect { addr } = &req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -399,7 +411,7 @@ pub fn prep_send(
 /// `IssueFlags::NONBLOCK` (`MSG_DONTWAIT` + `WouldBlock` → `NeedAsync`), and
 /// formats the byte count into a CQE result.
 fn issue_net_sr(
-    req: IoReq,
+    req: Arc<IoReq>,
     issue_flags: IssueFlags,
     check_buf_select: bool,
     op: impl FnOnce(&FileRef, &OpData, i32) -> KernelResult<usize>,
@@ -428,7 +440,11 @@ fn issue_net_sr(
     done(r)
 }
 
-pub fn issue_send(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_send(
+    req: Arc<IoReq>,
+    issue_flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     issue_net_sr(req, issue_flags, false, |file, data, extra| {
         let &OpData::Send { buf, len, flags } = data else {
             return Err(KernelError::InvalidArgument);
@@ -461,7 +477,11 @@ pub fn prep_recv(
     })
 }
 
-pub fn issue_recv(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_recv(
+    req: Arc<IoReq>,
+    issue_flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     issue_net_sr(req, issue_flags, true, |file, data, extra| {
         let &OpData::Recv { buf, len, flags } = data else {
             return Err(KernelError::InvalidArgument);
@@ -494,7 +514,7 @@ pub fn prep_sendmsg(
 }
 
 pub fn issue_sendmsg(
-    req: IoReq,
+    req: Arc<IoReq>,
     issue_flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
@@ -529,7 +549,7 @@ pub fn prep_recvmsg(
 }
 
 pub fn issue_recvmsg(
-    req: IoReq,
+    req: Arc<IoReq>,
     issue_flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
@@ -552,7 +572,11 @@ pub fn prep_shutdown(
     })
 }
 
-pub fn issue_shutdown(req: IoReq, _flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+pub fn issue_shutdown(
+    req: Arc<IoReq>,
+    _flags: IssueFlags,
+    _held: Option<&mut Submit>,
+) -> IssueResult {
     let OpData::Shutdown { how } = req.data else {
         return done(Err(KernelError::InvalidArgument));
     };
@@ -592,7 +616,7 @@ pub fn prep_async_cancel(
 }
 
 pub fn issue_async_cancel(
-    req: IoReq,
+    req: Arc<IoReq>,
     _flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
