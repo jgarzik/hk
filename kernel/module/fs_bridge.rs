@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
 
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, LookupBits, d_find_alias_by};
-use crate::fs::exportfs::{Encoded, ExportOps};
+use crate::fs::fhandle::{Encoded, ExportOps};
 use crate::fs::file::{DirContext, File, FileOps, RwFlags};
 use crate::fs::inode::{
     DevId, Found, Iattr, Inode, InodeAttr, InodeMode, InodeOps, InodeRef, TimeUpdate, Timespec,

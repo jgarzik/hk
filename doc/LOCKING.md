@@ -4650,12 +4650,12 @@ vfs_rmdir / vfs_rename):** inside the parent's lock, link takes the
 source inode's `i_rwsem` exclusive around its `i_nlink == 0` check
 (ENOENT) and the file system's `link`; unlink and rmdir take the
 victim's around `unlink`/`rmdir`; rename takes its children's
-(`fs::lock_rename_children`, Linux vfs_rename "Lock children") around
+(`fs::namei::lock_rename_children`, Linux vfs_rename "Lock children") around
 the file system's `rename`: first a directory that changes parent, so
 its ".." is rewritten under its own `i_rwsem` like every other change
 to it (the source of a cross-directory rename; the target too on a
 cross-directory exchange) and a directory that is replaced, then the
-non-directories (two of them by `fs::lock_two_nondirs`: lower address
+non-directories (two of them by `fs::namei::lock_two_nondirs`: lower address
 first, one lock if they are the same inode). Two directories that are
 not parent and child are locked only on a cross-directory rename,
 under `s_vfs_rename_mutex`, source before target; neither is an
@@ -4683,7 +4683,7 @@ but these become simple acquisitions without ordering concerns.
 
 #### Rename Locking (Linux lock_rename Pattern)
 
-**Location:** `fs/mod.rs`, `fs/dentry.rs`
+**Location:** `fs/namei/mod.rs`, `fs/dentry.rs`
 
 The rename operation requires special locking to prevent deadlocks and directory
 cycles. The implementation follows Linux's `lock_rename()` pattern from `fs/namei.c`.
@@ -4755,7 +4755,7 @@ BTreeMap).
 
 #### Cross-Directory Rename Serialization (Linux s_vfs_rename_mutex)
 
-**Location:** `fs/superblock.rs`, `fs/mod.rs`
+**Location:** `fs/superblock.rs`, `fs/namei/mod.rs`
 
 Cross-directory renames require additional serialization beyond per-dentry locks
 to prevent races during ancestor relationship checks. This follows Linux's

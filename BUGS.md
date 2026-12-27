@@ -672,7 +672,7 @@ Safe today only because a user namespace grants no capabilities. First:
 
 ## File handle gaps
 
-**Location**: `fs/exportfs/mod.rs`, `fs/fhandle.rs`, `modules/fs/vfat/`,
+**Location**: `fs/fhandle.rs`, `modules/fs/vfat/`,
 `cgroup/cgroupfs.rs`, `fs/filesystems/pseudo/nsfs.rs`
 
 Only tmpfs decodes handles; elsewhere name_to_handle_at encodes a file
@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **fs: fd helpers, rename locking and `open_exec` are misplaced** (C5).
-  `fget`, `fd_install` and `get_unused_fd_flags` sit in `fs/io.rs`;
-  `current_fd_table` and `get_nofile_limit` in `fs/syscall.rs`;
-  `lock_rename` and `open_exec` in `fs/mod.rs`. Linux: fs/file.c,
-  namei.c, exec.c. Move them to the fd table, namei and exec code; fold
-  the one-file `fs/exportfs/` into `fs/fhandle.rs`.
 - **fs: procfs and autofs files each merge several Linux files** (C5).
   `fs/filesystems/proc/mod.rs` mixes procfs core with the version,
   cpuinfo, meminfo, stat and ioports generators; `pid.rs` is Linux

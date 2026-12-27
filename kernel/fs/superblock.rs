@@ -82,7 +82,7 @@ pub trait SuperOps: Send + Sync {
 
     /// Its file handle operations (Linux s_export_op); None: handles
     /// are file ids only (AT_HANDLE_FID). Default None.
-    fn export_op(&self) -> Option<&'static dyn super::exportfs::ExportOps> {
+    fn export_op(&self) -> Option<&'static dyn super::fhandle::ExportOps> {
         None
     }
 

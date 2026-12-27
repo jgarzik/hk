@@ -6,11 +6,10 @@
 use crate::fs::dentry::{Dentry, LookupBits, d_exchange, d_move};
 use crate::fs::namei::{
     Last, Parent, create_entry, delete_entry, filename_create, filename_lookup, filename_parentat,
-    getname,
+    getname, lock_rename, lock_rename_children,
 };
 use crate::fs::{
-    InodeRef, KernelError, LookupFlags, MAY_WRITE, Path, dac, is_subdir, lock_rename,
-    lock_rename_children, lookup_excl, lookup_one,
+    InodeRef, KernelError, LookupFlags, MAY_WRITE, Path, dac, is_subdir, lookup_excl, lookup_one,
 };
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::KernelResult;

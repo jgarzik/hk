@@ -18,7 +18,7 @@ use super::current::{self, current};
 use super::sched;
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{CurrentArch, UserModeOps};
-use crate::fs::{File, kernel_open_exec};
+use crate::fs::{File, LookupFlags, MAY_EXEC, Path, dac, flags as fflags, mount, namei};
 use crate::mm::PAGE_SIZE;
 use crate::mm::{ELF_ET_DYN_BASE, MmLayout, STACK_TOP};
 use crate::task::Task;
@@ -1566,9 +1566,41 @@ pub fn sys_execveat(
             .get_fd_flags(super::Fd::from_raw(dirfd))
             & crate::fs::uapi::FD_CLOEXEC
             != 0;
-    let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
+    let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(open_exec);
     let nr = current::current_pt_regs().syscall_nr();
     match exec_file(name, &mut open, inaccessible, argv, envp, nr)? {}
+}
+
+/// Open a file for execve (Linux `do_open_execat`): the walk's search
+/// checks, then `may_open` for `MAY_EXEC` (`x` permission; `CAP_DAC_OVERRIDE`
+/// only if some `x` bit is set; directories and devices `EACCES`) and a
+/// regular file. Kernel-internal callers (init) have root credentials.
+///
+/// Returns a read-only file, or `ENOENT`, `EACCES`, ...
+fn kernel_open_exec(path: &[u8]) -> KernelResult<FileRef> {
+    let p = namei::kern_path(path, LookupFlags::open())?;
+    open_exec(p)
+}
+
+/// The checks and open of [`kernel_open_exec`] on a dentry already looked up
+/// (`execveat`: relative to a dirfd, the dirfd's own file, or a final
+/// symlink not followed, which is `ELOOP` like Linux's `may_open`).
+fn open_exec(path: Path) -> KernelResult<FileRef> {
+    let dentry = path.dentry.clone();
+    let inode = dentry.get_inode().ok_or(KernelError::NotFound)?;
+    if inode.mode().is_symlink() {
+        return Err(KernelError::TooManySymlinks);
+    }
+    // may_open: no exec from a noexec mount (path_noexec)
+    if inode.mode().is_file() && path.mnt.flags() & mount::MNT_NOEXEC != 0 {
+        return Err(KernelError::PermissionDenied);
+    }
+    crate::task::with_current_cred(|c| dac::may_open(c, &inode, MAY_EXEC, fflags::O_RDONLY))?;
+    if !inode.mode().is_file() {
+        return Err(KernelError::PermissionDenied);
+    }
+    let f_op = inode.i_fop();
+    File::try_alloc(dentry, Some(path.mnt.clone()), fflags::O_RDONLY, f_op)
 }
 
 /// bprm->filename for execveat: the path itself when absolute or from

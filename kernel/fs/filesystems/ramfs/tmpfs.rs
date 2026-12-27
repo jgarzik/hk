@@ -20,7 +20,7 @@
 //! the stat lock, all or nothing, holding s_umount. Nothing sleeps.
 
 use crate::fs::dentry::{DentryRef, d_find_alias, d_find_any_alias};
-use crate::fs::exportfs::{Encoded, ExportOps, FILEID_INO32_GEN};
+use crate::fs::fhandle::{Encoded, ExportOps, FILEID_INO32_GEN};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
