@@ -649,11 +649,6 @@ pub struct TaskSignalState {
     /// reads and PTRACE_SETSIGINFO replaces (Linux last_siginfo); none
     /// outside a ptrace stop
     pub last_siginfo: Option<SigInfo>,
-    /// Seccomp filter chain head (Linux `task->seccomp.filter`, under
-    /// `sighand->siglock` beside `Task.seccomp_mode`): stacked filters
-    /// are immutable and reference-counted; TSYNC validates and updates
-    /// every live thread of the group under one `siglock` hold.
-    pub seccomp_filter: Option<Arc<crate::seccomp::SeccompFilter>>,
 }
 
 /// [`TaskSignalState::jobctl`] bits (Linux JOBCTL_*, same positions)
@@ -910,7 +905,6 @@ impl TaskSignalState {
             jobctl: 0,
             ptrace_code: 0,
             last_siginfo: None,
-            seccomp_filter: None,
         }
     }
 
@@ -1193,10 +1187,12 @@ impl ForkSeccomp {
         }
     }
 
-    fn snapshot(parent: &Task, s: &TaskSignalState) -> Self {
+    fn snapshot(parent: &Task, g: &SigGuard<'_>) -> Self {
+        // SAFETY: caller holds `parent`'s `siglock` (`g`).
+        let filter = unsafe { parent.seccomp_filter.clone_locked(g) };
         Self {
             mode: parent.seccomp_mode(),
-            filter: s.seccomp_filter.clone(),
+            filter,
             no_new_privs: parent.no_new_privs(),
         }
     }
@@ -1260,7 +1256,7 @@ pub fn fork_signal(
                 let seccomp = if share_pending {
                     ForkSeccomp::disabled()
                 } else {
-                    ForkSeccomp::snapshot(p.task, &s)
+                    ForkSeccomp::snapshot(p.task, &g)
                 };
                 Some((s.blocked, s.trap, s.altstack, seccomp))
             }),
@@ -1293,8 +1289,8 @@ pub fn fork_signal(
     let (signal, joined) = fork_signal_struct(parent, share_pending)?;
 
     // Clone per-task signal state and apply seccomp state onto `child`.
-    let (child_state, seccomp) = match parent_state {
-        Some((blocked, trap, altstack, mut seccomp)) => (
+    let (child_state, mut seccomp) = match parent_state {
+        Some((blocked, trap, altstack, seccomp)) => (
             TaskSignalState {
                 blocked, // Inherit blocked mask
                 saved_sigmask: SigSet::EMPTY,
@@ -1308,13 +1304,13 @@ pub fn fork_signal(
                 jobctl: 0,
                 ptrace_code: 0,
                 last_siginfo: None,
-                seccomp_filter: seccomp.filter.take(),
             },
             seccomp,
         ),
         None => (TaskSignalState::new(), ForkSeccomp::disabled()),
     };
     *child.sig.get_mut() = child_state;
+    child.seccomp_filter.set_mut(seccomp.filter.take());
     seccomp.apply_task_flags(child);
     let fork = ForkSignal {
         sighand: child_sighand,
@@ -1391,9 +1387,14 @@ pub fn install_fork_signal(
         // serializing with any concurrent TSYNC (Linux copy_seccomp).
         if f.share_signal {
             let me = crate::task::current::current();
-            let mut sc = ForkSeccomp::snapshot(&me, &sig_of(&me, &g));
-            debug_assert!(sig_of(child, &g).seccomp_filter.is_none());
-            sig_of(child, &g).seccomp_filter = sc.filter.take();
+            let mut sc = ForkSeccomp::snapshot(&me, &g);
+            debug_assert!(child.seccomp_filter.is_none());
+            if let Some(filter) = sc.filter.take() {
+                // SAFETY: `g` is the shared `SigHand`'s `siglock` (just set
+                // as `child.sig`'s owner above) and `child` is not yet runnable.
+                let old = unsafe { child.seccomp_filter.replace_locked(filter, &g) };
+                debug_assert!(old.is_none());
+            }
             sc.apply_task_flags(child);
         }
         drop(g);

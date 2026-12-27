@@ -18,7 +18,11 @@
 //! `arch` known. Those syscalls skip the filters at entry.
 //!
 //! No locks on the filter itself: a filter is immutable and shared by
-//! `Arc` (each task's chain head lives in `Task.sig` under `siglock`).
+//! `Arc`. Each task stores its chain head in `Task.seccomp_filter`
+//! ([`SeccompFilterSlot`]): writes are serialized by `sighand->siglock`,
+//! while syscall entry borrows the current task's head lock-free.
+
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::util::kalloc::try_arc;
 use alloc::sync::Arc;
@@ -143,18 +147,18 @@ fn action_rank(ret: u32) -> i32 {
 }
 
 impl SeccompFilter {
-    /// `self` is `filter` or one of the filters it stacks on (Linux
+    /// `this` is `filter` or one of the filters it stacks on (Linux
     /// is_ancestor; no filter is everyone's ancestor)
-    pub fn is_ancestor_of(this: Option<&Arc<Self>>, filter: Option<&Arc<Self>>) -> bool {
+    pub fn is_ancestor_of(this: Option<&Self>, filter: Option<&Self>) -> bool {
         let Some(this) = this else {
             return true;
         };
         let mut f = filter;
         while let Some(cur) = f {
-            if Arc::ptr_eq(cur, this) {
+            if core::ptr::eq(cur, this) {
                 return true;
             }
-            f = cur.prev.as_ref();
+            f = cur.prev.as_deref();
         }
         false
     }
@@ -216,6 +220,210 @@ impl Drop for SeccompFilter {
                 Some(mut f) => f.prev.take(),
                 None => None,
             };
+        }
+    }
+}
+
+/// Per-task seccomp filter chain head (Linux `task->seccomp.filter`).
+///
+/// Written only under the owning task's `sighand->siglock` (or via
+/// `&mut self` before the task is published at fork), and read lock-free
+/// by the task itself at syscall entry (`borrow_current`) without taking
+/// `siglock` or touching an `Arc` refcount.
+///
+/// # Invariants
+///
+/// - The inner `AtomicPtr<SeccompFilter>` is either null or owns one strong
+///   `Arc<SeccompFilter>` reference produced by `Arc::into_raw`.
+/// - Every concurrent mutation is serialized by the owning task's
+///   `sighand->siglock`; `set_mut` and `Drop` require `&mut self`.
+/// - While the owning task is alive (before `exit_seccomp`), any non-null
+///   replacement (`replace_locked`) installs a descendant that stacks on the
+///   previous head (`prev` chain), keeping every previously published filter
+///   strongly referenced until the task itself clears the slot in
+///   `exit_seccomp` (after `PF_EXITING`, when it never calls
+///   `borrow_current` again).
+#[derive(Debug)]
+pub struct SeccompFilterSlot(AtomicPtr<SeccompFilter>);
+
+// SAFETY: `SeccompFilterSlot` owns an `Option<Arc<SeccompFilter>>`;
+// `SeccompFilter` is `Send + Sync` (immutable fields and `Arc` links), and
+// concurrent mutations are serialized by the owning task's `siglock` while
+// lock-free reads borrow immutable filter chains retained per the type
+// invariants.
+unsafe impl Send for SeccompFilterSlot {}
+// SAFETY: See `Send` impl above.
+unsafe impl Sync for SeccompFilterSlot {}
+
+impl SeccompFilterSlot {
+    /// An empty filter slot (no filter installed).
+    #[inline]
+    pub const fn none() -> Self {
+        // INVARIANT: null represents `None`.
+        Self(AtomicPtr::new(core::ptr::null_mut()))
+    }
+
+    /// True if no filter is installed.
+    #[inline]
+    pub fn is_none(&self) -> bool {
+        self.0.load(Ordering::Acquire).is_null()
+    }
+
+    /// Raw pointer to the current filter head for identity comparisons only
+    /// (null if none).
+    #[inline]
+    pub fn as_ptr(&self) -> *const SeccompFilter {
+        self.0.load(Ordering::Acquire).cast_const()
+    }
+
+    /// Set the filter exclusively before the task is shared (fork).
+    #[inline]
+    pub fn set_mut(&mut self, filter: Option<Arc<SeccompFilter>>) {
+        let new = filter.map_or(core::ptr::null_mut(), |f| Arc::into_raw(f).cast_mut());
+        // INVARIANT: `new` is null or owns one `Arc::into_raw` reference;
+        // `&mut self` guarantees exclusive access.
+        let old = core::mem::replace(self.0.get_mut(), new);
+        if !old.is_null() {
+            // SAFETY: non-null slot owns one `Arc::into_raw` reference
+            // (type invariant), and `&mut self` guarantees exclusive access.
+            drop(unsafe { Arc::from_raw(old) });
+        }
+    }
+
+    /// Borrow the installed filter while holding the owning task's `siglock`.
+    ///
+    /// # Safety
+    ///
+    /// - `_g` must be the `SigGuard` for the `SigHand` that currently owns
+    ///   the task containing `self`.
+    #[inline]
+    pub unsafe fn borrow_locked<'a>(
+        &'a self,
+        _g: &'a crate::signal::SigGuard<'_>,
+    ) -> Option<&'a SeccompFilter> {
+        let ptr = self.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: non-null slot owns a valid `Arc<SeccompFilter>` (type
+            // invariant), and holding this task's `siglock` for `'a` prevents
+            // any concurrent `replace_locked` or `take_locked`.
+            Some(unsafe { &*ptr })
+        }
+    }
+
+    /// Clone an `Arc` reference to the installed filter while holding the
+    /// owning task's `siglock`.
+    ///
+    /// # Safety
+    ///
+    /// - `_g` must be the `SigGuard` for the `SigHand` that currently owns
+    ///   the task containing `self`.
+    #[inline]
+    pub unsafe fn clone_locked(
+        &self,
+        _g: &crate::signal::SigGuard<'_>,
+    ) -> Option<Arc<SeccompFilter>> {
+        let ptr = self.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            return None;
+        }
+        // SAFETY: non-null slot owns one `Arc::into_raw` reference (type
+        // invariant), and holding this task's `siglock` prevents concurrent
+        // release.
+        unsafe { Arc::increment_strong_count(ptr) };
+        // SAFETY: we just incremented the strong count of this valid `Arc`
+        // raw pointer, transferring that reference into the returned `Arc`.
+        Some(unsafe { Arc::from_raw(ptr) })
+    }
+
+    /// Install `filter` under the owning task's `siglock`, returning any
+    /// previous filter head.
+    ///
+    /// # Safety
+    ///
+    /// - `_g` must be the `SigGuard` for the `SigHand` that currently owns
+    ///   the task containing `self`.
+    /// - If the slot is non-null and the owning task may concurrently call
+    ///   `borrow_current`, `filter` must stack on the replaced filter so its
+    ///   `prev` chain keeps the replaced filter strongly referenced even
+    ///   after the returned `Arc` is dropped.
+    #[inline]
+    pub unsafe fn replace_locked(
+        &self,
+        filter: Arc<SeccompFilter>,
+        _g: &crate::signal::SigGuard<'_>,
+    ) -> Option<Arc<SeccompFilter>> {
+        let new = Arc::into_raw(filter).cast_mut();
+        // INVARIANT: `new` owns one `Arc::into_raw` reference; caller holds
+        // this task's `siglock` and preserves ancestor retention.
+        let old = self.0.swap(new, Ordering::AcqRel);
+        if old.is_null() {
+            None
+        } else {
+            // SAFETY: `old` was produced by `Arc::into_raw` (type invariant)
+            // and this swap transfers that ownership out of the slot.
+            Some(unsafe { Arc::from_raw(old) })
+        }
+    }
+
+    /// Clear the slot and return any installed filter under the owning task's
+    /// `siglock` (exit cleanup).
+    ///
+    /// # Safety
+    ///
+    /// - `_g` must be the `SigGuard` for the `SigHand` that currently owns
+    ///   the task containing `self`.
+    /// - The owning task must not be concurrently inside `borrow_current`
+    ///   and must not call `borrow_current` after this returns.
+    #[inline]
+    pub unsafe fn take_locked(
+        &self,
+        _g: &crate::signal::SigGuard<'_>,
+    ) -> Option<Arc<SeccompFilter>> {
+        // INVARIANT: null is a valid empty slot; caller holds this task's
+        // `siglock` and guarantees no concurrent or future `borrow_current`.
+        let old = self.0.swap(core::ptr::null_mut(), Ordering::AcqRel);
+        if old.is_null() {
+            None
+        } else {
+            // SAFETY: `old` was produced by `Arc::into_raw` (type invariant)
+            // and this swap transfers that ownership out of the slot.
+            Some(unsafe { Arc::from_raw(old) })
+        }
+    }
+
+    /// Lock-free borrow of the current task's filter head at syscall entry
+    /// (Linux `READ_ONCE(current->seccomp.filter)`).
+    ///
+    /// # Safety
+    ///
+    /// - Must be called only by the task that owns `self` (`current()`),
+    ///   before `exit_seccomp`, and the returned reference must not remain
+    ///   live across `take_locked` / `exit_seccomp`.
+    #[inline]
+    pub unsafe fn borrow_current(&self) -> Option<&SeccompFilter> {
+        let ptr = self.0.load(Ordering::Acquire);
+        if ptr.is_null() {
+            None
+        } else {
+            // SAFETY: non-null slot owns an `Arc<SeccompFilter>` (type
+            // invariant). Any concurrent sibling TSYNC (`replace_locked`)
+            // only installs a descendant whose `prev` chain retains `*ptr`,
+            // and the owning task itself will not call `take_locked` while
+            // this borrow is live.
+            Some(unsafe { &*ptr })
+        }
+    }
+}
+
+impl Drop for SeccompFilterSlot {
+    fn drop(&mut self) {
+        let ptr = *self.0.get_mut();
+        if !ptr.is_null() {
+            // SAFETY: non-null slot owns one `Arc::into_raw` reference
+            // (type invariant), and `&mut self` in `Drop` is exclusive.
+            drop(unsafe { Arc::from_raw(ptr) });
         }
     }
 }

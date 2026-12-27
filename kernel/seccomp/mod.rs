@@ -22,7 +22,7 @@ pub mod check;
 mod filter;
 mod syscall;
 
-pub use filter::SeccompFilter;
+pub use filter::{SeccompFilter, SeccompFilterSlot};
 pub use syscall::{prctl_get_seccomp, prctl_set_seccomp, sys_seccomp};
 
 // Seccomp Modes (matches Linux uapi/linux/seccomp.h)
@@ -137,19 +137,31 @@ pub const MAX_ERRNO: u32 = 4095;
 
 // Task Exit Cleanup
 
-/// Clean up task `t`'s seccomp state when it exits
+/// Clean up the exiting current task's seccomp state
 ///
 /// Releases the seccomp filter reference early under `sighand->siglock`
 /// (rather than waiting for the Task to be reaped), dropping the filter
 /// after releasing the lock.
-pub fn exit_seccomp(t: &crate::task::Task) {
+pub fn exit_seccomp(t: &crate::task::current::Cur) {
+    debug_assert!(
+        t.has_flag(crate::task::pf::EXITING),
+        "exit_seccomp called before PF_EXITING"
+    );
+    // Fast path: tasks without seccomp avoid locking sighand on exit
+    // (PF_EXITING is already set under siglock by exit_signals, so no
+    // concurrent TSYNC can install a filter on `t`).
+    if t.seccomp_mode() == SECCOMP_MODE_DISABLED && t.seccomp_filter.is_none() {
+        return;
+    }
     // The filter is released after siglock
     let _old = {
         let rcu = crate::sync::rcu::read_lock();
         crate::signal::lock_task_sighand(t, &rcu).and_then(|g| {
             t.seccomp_mode
                 .store(SECCOMP_MODE_DISABLED, core::sync::atomic::Ordering::Release);
-            crate::signal::sig_of(t, &g).seccomp_filter.take()
+            // SAFETY: `g` is `t`'s `siglock`; `t` is the exiting current task
+            // after `PF_EXITING`, so it will never call `borrow_current` again.
+            unsafe { t.seccomp_filter.take_locked(&g) }
         })
     };
 }

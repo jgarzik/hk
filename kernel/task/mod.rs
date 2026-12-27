@@ -568,8 +568,10 @@ pub mod tif {
 ///   the task itself without a lock (all but `io_context`) and by others
 ///   under its `alloc_lock` ([`Task::task_lock`]), changed under it by
 ///   the task (or its creator before it runs; `io_context` by anyone);
-/// - the `siglock` fields (`sig`: blocked/pending/altstack/ptrace stop
-///   and `seccomp_filter`), owned by the `siglock` of `sighand`;
+/// - the `siglock` fields (`sig`: blocked/pending/altstack/ptrace stop),
+///   owned by the `siglock` of `sighand`, and `seccomp_filter` (written
+///   under `sighand->siglock`, borrowed lock-free by the task at syscall
+///   entry);
 /// - the relations RCU readers follow (`real_parent`, `ptracer`,
 ///   `pgrp`, `session`; Linux real_parent, parent,
 ///   signal->pids[PIDTYPE_PGID, PIDTYPE_SID]): written under
@@ -674,9 +676,12 @@ pub struct Task {
     pub thread: crate::arch::ThreadStruct,
     /// Seccomp mode (0 = DISABLED, 1 = STRICT, 2 = FILTER), written under
     /// `sighand->siglock` (by the task itself or a sibling's TSYNC); read
-    /// lock-free at every syscall entry and `/proc/<pid>/status`. The
-    /// filter chain head lives beside it in `Task.sig` under `siglock`.
+    /// lock-free at every syscall entry and `/proc/<pid>/status`.
     pub seccomp_mode: AtomicU8,
+    /// Seccomp filter chain head (Linux `task->seccomp.filter`): written
+    /// under `sighand->siglock`, borrowed lock-free by the owning task at
+    /// syscall entry.
+    pub seccomp_filter: crate::seccomp::SeccompFilterSlot,
     /// Robust futex list head user address (`set_robust_list` /
     /// `get_robust_list` / `exit_robust_list`): written by the task
     /// itself, readable lock-free.
@@ -1607,6 +1612,7 @@ macro_rules! task_literal {
             gsbase: AtomicU64::new(0),
             thread: crate::arch::ThreadStruct::new(),
             seccomp_mode: AtomicU8::new(crate::seccomp::SECCOMP_MODE_DISABLED),
+            seccomp_filter: crate::seccomp::SeccompFilterSlot::none(),
             robust_list: AtomicU64::new(0),
             personality: AtomicU32::new(0),
             no_new_privs: AtomicBool::new(false),

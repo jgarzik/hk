@@ -1815,12 +1815,6 @@ layout (file splits and moves), C6 redesign.
   failed init spins on `yield_now` until the refcount drops;
   `proc_modules` returns empty on ENOMEM. Check once (Linux
   may_init_module), use an enum, wait on a waitqueue, propagate ENOMEM.
-- **seccomp: every filtered syscall takes the shared siglock** (C4).
-  `secure_computing_in` (`seccomp/check.rs`) calls `lock_task_sighand`
-  and clones the filter `Arc` per syscall, so all threads of a sandboxed
-  process contend on one lock and refcount. Linux seccomp_run_filters
-  reads current->seccomp.filter lock-free. Keep the filter pointer per
-  task (written under siglock for TSYNC); `doc/LOCKING.md`.
 - **sysctl: an entry is a product type with dummy handlers** (C4). `Ctl`
   (`sysctl.rs`) and `NetCtl` (`net/sysctl.rs`) carry numeric show/store
   plus `text: Option<Text>`: numeric entries write `text: None`, string

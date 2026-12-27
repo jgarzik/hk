@@ -1781,9 +1781,9 @@ mod tests {
         {
             let rcu = crate::sync::rcu::read_lock();
             let g = crate::signal::lock_task_sighand(&parent, &rcu).expect("lock_task_sighand");
-            crate::signal::sig_of(&parent, &g)
-                .seccomp_filter
-                .replace(filter);
+            // SAFETY: `g` is `parent`'s `siglock` in this test.
+            let old = unsafe { parent.seccomp_filter.replace_locked(filter, &g) };
+            assert!(old.is_none());
             parent.set_no_new_privs();
             parent
                 .seccomp_mode
@@ -1798,7 +1798,7 @@ mod tests {
             .expect("fork_signal");
 
         assert_eq!(child.seccomp_mode(), SECCOMP_MODE_FILTER);
-        assert!(child.sig.get_mut().seccomp_filter.is_some());
+        assert!(!child.seccomp_filter.is_none());
         assert!(
             child.no_new_privs(),
             "child inherited seccomp filter without no_new_privs"

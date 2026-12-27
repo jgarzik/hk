@@ -279,7 +279,7 @@ fn action_cache() {
     let h = filter(&r);
     assert!(!h.cache_allows(7) && !h.cache_allows(263) && h.cache_allows(8));
     // A cached syscall skips the filters; others still run them
-    let v = |f: &Arc<SeccompFilter>, nr, a0| {
+    let v = |f: &SeccompFilter, nr, a0| {
         check_syscall(SECCOMP_MODE_FILTER, Some(f), nr, 0, [a0, 0, 0, 0, 0, 0])
     };
     assert_eq!(v(&g, 39, 1), Verdict::KillProcess);
@@ -287,45 +287,60 @@ fn action_cache() {
     assert_eq!(v(&g, 2, 0), Verdict::Allow);
 }
 
-/// Seccomp filter chains live in `TaskSignalState` under `SigHand.siglock`,
-/// supporting stacked install, ancestor checks (TSYNC), and clean detach.
+/// `SeccompFilterSlot` supports stacked install under `SigHand.siglock`,
+/// ancestor checks (TSYNC), lock-free `borrow_current` across descendant
+/// replacement, and clean detach on exit.
 #[test]
-fn seccomp_filter_under_siglock() {
-    use crate::signal::{SigGuard, SigHand, TaskSignalState};
-    use crate::sync::InstanceCell;
+fn seccomp_filter_slot_under_siglock() {
+    use crate::signal::{SigGuard, SigHand};
 
     let sighand = SigHand::new();
-    let cell: InstanceCell<TaskSignalState, SigHand> = InstanceCell::new(TaskSignalState::new());
+    let slot = SeccompFilterSlot::none();
 
     let f1 = filter(&[stmt(RET | K, SECCOMP_RET_ALLOW)]);
     let f2 = SeccompFilter::new(vec![stmt(RET | K, SECCOMP_RET_ALLOW)], Some(f1.clone())).unwrap();
 
+    assert!(slot.is_none());
     {
-        let mut g = SigGuard::lock(&sighand);
-        cell.set_owner(&mut g, &sighand);
-        assert!(cell.borrow(&g).seccomp_filter.is_none());
-        cell.borrow_mut(&g).seccomp_filter = Some(f1.clone());
+        let g = SigGuard::lock(&sighand);
+        // SAFETY: `g` is the owning `SigHand`'s `siglock` in this test.
+        let prev = unsafe { slot.replace_locked(f1.clone(), &g) };
+        assert!(prev.is_none());
     }
 
     {
         let g = SigGuard::lock(&sighand);
-        let cur = cell.borrow(&g).seccomp_filter.clone();
-        assert!(SeccompFilter::is_ancestor_of(cur.as_ref(), Some(&f2)));
-        assert!(!SeccompFilter::is_ancestor_of(Some(&f2), cur.as_ref()));
+        // SAFETY: `g` is the owning `SigHand`'s `siglock` in this test.
+        let cur = unsafe { slot.borrow_locked(&g) };
+        assert!(SeccompFilter::is_ancestor_of(cur, Some(&f2)));
+        assert!(!SeccompFilter::is_ancestor_of(Some(&f2), cur));
     }
 
-    // Install stacked filter and detach on exit, dropping outside siglock.
+    // Lock-free borrow stays valid across descendant replacement (simulating
+    // a concurrent sibling TSYNC while this thread runs `check_syscall`).
+    // SAFETY: test simulates the owning thread before `take_locked`; `f2`
+    // stacks on `f1` so `f1` remains strongly referenced.
+    let borrowed = unsafe { slot.borrow_current() }.expect("f1 installed");
     let old = {
         let g = SigGuard::lock(&sighand);
-        cell.borrow_mut(&g).seccomp_filter.replace(f2.clone())
+        // SAFETY: `g` is the owning `SigHand`'s `siglock`, and `f2` stacks on `f1`.
+        unsafe { slot.replace_locked(f2.clone(), &g) }
     };
     assert!(old.as_ref().is_some_and(|f| Arc::ptr_eq(f, &f1)));
+    assert!(Arc::strong_count(&f1) >= 2);
     drop(old);
+    assert_eq!(
+        check_syscall(SECCOMP_MODE_FILTER, Some(borrowed), 0, 0, [0; 6]),
+        Verdict::Allow
+    );
 
     let detached = {
         let g = SigGuard::lock(&sighand);
-        cell.borrow_mut(&g).seccomp_filter.take()
+        // SAFETY: `g` is the owning `SigHand`'s `siglock` and no
+        // `borrow_current` remains live.
+        unsafe { slot.take_locked(&g) }
     };
+    assert!(slot.is_none());
     assert!(detached.as_ref().is_some_and(|f| Arc::ptr_eq(f, &f2)));
     assert!(SigGuard::lock(&sighand).len() == crate::signal::NSIG as usize);
     drop(detached);
