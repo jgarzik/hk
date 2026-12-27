@@ -562,7 +562,6 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
         daddr,
         hop_limit: hdr.hop_limit,
         tclass: hdr.tclass(),
-        orig_nexthdr: hdr.nexthdr,
     });
 
     match ip6_route_input(&net, &dev, saddr, daddr, hdr.tclass(), hdr.flow_label()) {
@@ -572,37 +571,6 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
             net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
         }
     }
-}
-
-/// Forward an IPv6 packet to `rt` (RFC 8200 / RFC 4443; Linux `ip6_forward`).
-/// Tell the sender of the packet `skb`, received on `in_dev`, why it
-/// is not forwarded
-fn fwd_error(
-    net: &NetNamespace,
-    in_dev: &Arc<NetDevice>,
-    hdr: &Ipv6Hdr,
-    skb: &SkBuff,
-    err: (u8, u8, u32),
-) {
-    let Ok(mut orig) = crate::util::kmem::try_vec(skb.len(), 0u8) else {
-        return;
-    };
-    if !skb.view().copy_bits(0, &mut orig) {
-        return;
-    }
-    icmpv6::icmpv6_send(
-        net,
-        in_dev,
-        &icmpv6::Icmp6Send {
-            orig_saddr: hdr.src(),
-            orig_daddr: hdr.dst(),
-            orig_nexthdr: hdr.nexthdr,
-            orig_pkt: &orig,
-            err_type: err.0,
-            err_code: err.1,
-            info: err.2,
-        },
-    );
 }
 
 /// May a packet from `hdr`'s source leave by another device than it
@@ -616,13 +584,20 @@ fn fwd_saddr_ok(net: &NetNamespace, in_dev: &Arc<NetDevice>, hdr: &Ipv6Hdr, skb:
         return false;
     }
     if saddr.is_link_local() {
-        let err = (icmpv6::ty::DEST_UNREACH, icmpv6::code::NOT_NEIGHBOUR, 0);
-        fwd_error(net, in_dev, hdr, skb, err);
+        icmpv6::icmpv6_send(
+            net,
+            in_dev,
+            skb,
+            icmpv6::ty::DEST_UNREACH,
+            icmpv6::code::NOT_NEIGHBOUR,
+            0,
+        );
         return false;
     }
     true
 }
 
+/// Forward an IPv6 packet to `rt` (RFC 8200 / RFC 4443; Linux `ip6_forward`).
 fn ip6_forward(
     net: &NetNamespace,
     in_dev: &Arc<NetDevice>,
@@ -631,8 +606,14 @@ fn ip6_forward(
     mut skb: Box<SkBuff>,
 ) {
     if hdr.hop_limit <= 1 {
-        let err = (icmpv6::ty::TIME_EXCEED, icmpv6::code::EXC_HOPLIMIT, 0);
-        fwd_error(net, in_dev, &hdr, &skb, err);
+        icmpv6::icmpv6_send(
+            net,
+            in_dev,
+            &skb,
+            icmpv6::ty::TIME_EXCEED,
+            icmpv6::code::EXC_HOPLIMIT,
+            0,
+        );
         net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
         return;
     }
@@ -643,7 +624,7 @@ fn ip6_forward(
     }
 
     if skb.len() > rt.mtu as usize {
-        fwd_error(net, in_dev, &hdr, &skb, (icmpv6::ty::PKT_TOOBIG, 0, rt.mtu));
+        icmpv6::icmpv6_send(net, in_dev, &skb, icmpv6::ty::PKT_TOOBIG, 0, rt.mtu);
         net.mib.ip6.inc(IPSTATS_MIB_FRAGFAILS);
         return;
     }
@@ -686,7 +667,6 @@ fn ip6_local_deliver(
                     net,
                     dev,
                     &skb,
-                    &hdr,
                     icmpv6::code::UNK_NEXTHDR,
                     nexthdr_off as u32,
                 );
@@ -710,7 +690,7 @@ fn ip6_local_deliver(
                     daddr.is_multicast(),
                 ) {
                     if let Some(ptr) = param_ptr {
-                        send_param_prob(net, dev, &skb, &hdr, icmpv6::code::UNK_OPTION, ptr);
+                        send_param_prob(net, dev, &skb, icmpv6::code::UNK_OPTION, ptr);
                     }
                     net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
                     return;
@@ -733,14 +713,7 @@ fn ip6_local_deliver(
                 }
                 // RFC 5095: Routing Header Type 0 with segments_left > 0 is deprecated and rejected.
                 if seg_left != 0 {
-                    send_param_prob(
-                        net,
-                        dev,
-                        &skb,
-                        &hdr,
-                        icmpv6::code::HDR_FIELD,
-                        (off + 2) as u32,
-                    );
+                    send_param_prob(net, dev, &skb, icmpv6::code::HDR_FIELD, (off + 2) as u32);
                     net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
                     return;
                 }
@@ -765,7 +738,7 @@ fn ip6_local_deliver(
                 match net.frags6.add(net, skb, off, nexthdr_off, fh) {
                     Reasm6::Pending | Reasm6::Invalid => return,
                     Reasm6::ParamProblem { skb: bad, ptr } => {
-                        send_param_prob(net, dev, &bad, &hdr, icmpv6::code::HDR_FIELD, ptr);
+                        send_param_prob(net, dev, &bad, icmpv6::code::HDR_FIELD, ptr);
                         return;
                     }
                     Reasm6::Complete {
@@ -790,7 +763,6 @@ fn ip6_local_deliver(
                             daddr: hdr.dst(),
                             hop_limit: hdr.hop_limit,
                             tclass: hdr.tclass(),
-                            orig_nexthdr: hdr.nexthdr,
                         });
                         skb = packet;
                         nexthdr = nh;
@@ -830,16 +802,13 @@ fn ip6_local_deliver(
         _ => {
             if !raw_delivered {
                 net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);
-                if skb.unpull(off).is_some() {
-                    send_param_prob(
-                        net,
-                        dev,
-                        &skb,
-                        &hdr,
-                        icmpv6::code::UNK_NEXTHDR,
-                        nexthdr_off as u32,
-                    );
-                }
+                send_param_prob(
+                    net,
+                    dev,
+                    &skb,
+                    icmpv6::code::UNK_NEXTHDR,
+                    nexthdr_off as u32,
+                );
             }
         }
     }
@@ -881,37 +850,10 @@ fn parse_tlv_options(opts: &[u8], base_off: usize, dst_multicast: bool) -> Resul
     Ok(())
 }
 
-/// ICMPv6 Parameter Problem `code` for the packet `skb` with header
-/// `hdr`, pointing at byte `ptr` (Linux `icmpv6_param_prob`)
-fn send_param_prob(
-    net: &NetNamespace,
-    dev: &Arc<NetDevice>,
-    skb: &SkBuff,
-    hdr: &Ipv6Hdr,
-    code: u8,
-    ptr: u32,
-) {
-    let len = skb.len().min(IPV6_MIN_MTU as usize);
-    if let Ok(mut orig) =
-        crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
-            crate::util::kmem::try_vec(len, 0u8)
-        })
-        && skb.view().copy_bits(0, &mut orig)
-    {
-        icmpv6::icmpv6_send(
-            net,
-            dev,
-            &icmpv6::Icmp6Send {
-                orig_saddr: hdr.src(),
-                orig_daddr: hdr.dst(),
-                orig_nexthdr: hdr.nexthdr,
-                orig_pkt: &orig,
-                err_type: icmpv6::ty::PARAMPROB,
-                err_code: code,
-                info: ptr,
-            },
-        );
-    }
+/// ICMPv6 Parameter Problem `code` for the packet `skb`, pointing at byte `ptr`
+/// (Linux `icmpv6_param_prob`)
+fn send_param_prob(net: &NetNamespace, dev: &Arc<NetDevice>, skb: &SkBuff, code: u8, ptr: u32) {
+    icmpv6::icmpv6_send(net, dev, skb, icmpv6::ty::PARAMPROB, code, ptr);
 }
 
 /// Wrap upper-layer payload `skb` with a 40-byte `Ipv6Hdr`, fragmenting if
@@ -952,7 +894,6 @@ pub fn ip6_output(
             daddr: rt.daddr,
             hop_limit,
             tclass,
-            orig_nexthdr: nexthdr,
         });
         if crate::net::gso::validate_network_len(&mut skb, 0, mtu) {
             net.mib
@@ -1009,7 +950,6 @@ pub fn ip6_output(
                 daddr: rt.daddr,
                 hop_limit,
                 tclass,
-                orig_nexthdr: NEXTHDR_FRAGMENT,
             });
             net.mib
                 .ip6
@@ -1039,7 +979,6 @@ pub fn ip6_output(
         daddr: rt.daddr,
         hop_limit,
         tclass,
-        orig_nexthdr: nexthdr,
     });
     net.mib
         .ip6
@@ -1059,37 +998,19 @@ pub fn ip6_finish_output(mut skb: Box<SkBuff>, dst_mac: Lladdr) -> Result<(), Ke
 /// Neighbour resolution failure callback: send ICMPv6 Address Unreachable back
 /// to the local sender if possible (Linux `ndisc_error_report`).
 pub fn ip6_link_failure(skb: Box<SkBuff>) {
-    let Some(dev) = skb.dev.clone() else {
+    let Some(dev) = skb.dev.as_ref() else {
         return;
     };
     let Some(net) = dev.net() else {
         return;
     };
-    let len = skb.len();
-    if len < IPV6_HLEN {
-        return;
-    }
-    let Ok(mut orig) = crate::util::kmem::try_vec(len, 0u8) else {
-        return;
-    };
-    if !skb.view().copy_bits(0, &mut orig) {
-        return;
-    }
-    let Some(hdr) = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(&orig[..IPV6_HLEN]) else {
-        return;
-    };
     icmpv6::icmpv6_send(
         &net,
-        &dev,
-        &icmpv6::Icmp6Send {
-            orig_saddr: hdr.src(),
-            orig_daddr: hdr.dst(),
-            orig_nexthdr: hdr.nexthdr,
-            orig_pkt: &orig,
-            err_type: icmpv6::ty::DEST_UNREACH,
-            err_code: icmpv6::code::ADDR_UNREACH,
-            info: 0,
-        },
+        dev,
+        &skb,
+        icmpv6::ty::DEST_UNREACH,
+        icmpv6::code::ADDR_UNREACH,
+        0,
     );
 }
 

@@ -725,7 +725,6 @@ impl RawSock {
                 daddr: hdr.dst(),
                 hop_limit: hdr.hop_limit,
                 tclass: hdr.tclass(),
-                orig_nexthdr: hdr.nexthdr,
             });
             crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)?;
             return Ok(len);
@@ -1612,7 +1611,6 @@ mod tests {
             daddr,
             hop_limit: 55,
             tclass: 0x28,
-            orig_nexthdr: proto,
         });
         skb
     }

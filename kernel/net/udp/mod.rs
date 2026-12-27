@@ -839,7 +839,6 @@ impl UdpSock {
                         daddr: rt.daddr,
                         hop_limit: hops,
                         tclass,
-                        orig_nexthdr: NEXTHDR_UDP,
                     });
                     udp6_rcv(copy);
                 }
@@ -2170,8 +2169,7 @@ fn udp6_rcv_in(net: &NetNamespace, mut skb: Box<SkBuff>) {
     let Some(v6) = skb.v6().copied() else {
         return;
     };
-    let (saddr, daddr, orig_nexthdr) = (v6.saddr, v6.daddr, v6.orig_nexthdr);
-    let hdr_off = skb.network_offset().unwrap_or(0);
+    let (saddr, daddr) = (v6.saddr, v6.daddr);
     let udp6 = &net.mib.udp6;
     if !skb.may_pull(UDP_HLEN) {
         udp6.inc(UDP_MIB_INERRORS);
@@ -2231,30 +2229,7 @@ fn udp6_rcv_in(net: &NetNamespace, mut skb: Box<SkBuff>) {
         }
         None => {
             udp6.inc(UDP_MIB_NOPORTS);
-            if hdr_off > 0
-                && let Some(dev) = skb.dev.clone()
-                && skb.unpull(UDP_HLEN + hdr_off).is_some()
-            {
-                let orig_len = skb.len().min(IPV6_MIN_MTU as usize);
-                if let Ok(mut orig) = crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
-                    crate::util::kmem::try_vec(orig_len, 0u8)
-                }) && skb.view().copy_bits(0, &mut orig)
-                {
-                    crate::net::inet6::icmpv6::icmpv6_send(
-                        net,
-                        &dev,
-                        &crate::net::inet6::icmpv6::Icmp6Send {
-                            orig_saddr: saddr,
-                            orig_daddr: daddr,
-                            orig_nexthdr,
-                            orig_pkt: &orig,
-                            err_type: crate::net::inet6::icmpv6::ty::DEST_UNREACH,
-                            err_code: crate::net::inet6::icmpv6::code::PORT_UNREACH,
-                            info: 0,
-                        },
-                    );
-                }
-            }
+            crate::net::inet6::icmpv6::port_unreach6(net, &skb);
         }
     }
 }
@@ -2691,7 +2666,6 @@ mod tests {
             daddr,
             hop_limit: 55,
             tclass: 0x28,
-            orig_nexthdr: NEXTHDR_UDP,
         });
         skb
     }

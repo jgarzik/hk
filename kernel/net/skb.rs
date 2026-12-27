@@ -74,8 +74,6 @@ pub struct Ip6Meta {
     pub hop_limit: u8,
     /// Received/transmitted IPv6 Traffic Class (for IPV6_RECVTCLASS)
     pub tclass: u8,
-    /// First Next Header of the fixed IPv6 header (for ICMPv6 error quoting)
-    pub orig_nexthdr: u8,
 }
 
 /// Family-tagged network-layer metadata carried on an [`SkBuff`].

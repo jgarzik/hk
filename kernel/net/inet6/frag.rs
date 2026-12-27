@@ -107,8 +107,6 @@ pub struct Ip6QueueMeta {
     nexthdr_off: usize,
     /// Upper-layer `nexthdr` carried inside fragment 0's `Frag6Hdr`.
     upper_nexthdr: u8,
-    /// First `nexthdr` of fragment 0's fixed IPv6 header (for ICMPv6 quoting).
-    orig_nexthdr: u8,
 }
 
 /// One IPv6 datagram being reassembled (Linux `struct frag_queue`).
@@ -227,7 +225,6 @@ impl Frag6Table {
         let saddr = hdr.src();
         let daddr = hdr.dst();
         let tclass = hdr.tclass();
-        let orig_nexthdr = hdr.nexthdr;
 
         let frag_off = frag.offset();
         let more = frag.more();
@@ -319,7 +316,6 @@ impl Frag6Table {
                 st.meta.unfrag_len = unfrag_len;
                 st.meta.nexthdr_off = nexthdr_off;
                 st.meta.upper_nexthdr = frag.nexthdr;
-                st.meta.orig_nexthdr = orig_nexthdr;
             }
         }
         match r {
@@ -465,30 +461,13 @@ fn ip6_expire(q: Arc<Frag6Queue>) {
     let Some(dev) = net.dev_get_by_index(dead.iif) else {
         return;
     };
-    let len = first.len().min(IPV6_MIN_MTU as usize);
-    if len < IPV6_HLEN {
-        return;
-    }
-    let Ok(mut orig) =
-        crate::util::kalloc::with_gfp(Gfp::ATOMIC, || crate::util::kmem::try_vec(len, 0u8))
-    else {
-        return;
-    };
-    if !first.view().copy_bits(0, &mut orig) {
-        return;
-    }
     icmpv6::icmpv6_send(
         &net,
         &dev,
-        &icmpv6::Icmp6Send {
-            orig_saddr: q.key.saddr,
-            orig_daddr: q.key.daddr,
-            orig_nexthdr: dead.meta.orig_nexthdr,
-            orig_pkt: &orig,
-            err_type: icmpv6::ty::TIME_EXCEED,
-            err_code: icmpv6::code::EXC_FRAGTIME,
-            info: 0,
-        },
+        first,
+        icmpv6::ty::TIME_EXCEED,
+        icmpv6::code::EXC_FRAGTIME,
+        0,
     );
 }
 

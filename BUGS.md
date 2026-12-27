@@ -1573,12 +1573,6 @@ layout (file splits and moves), C6 redesign.
   per-peer limits of IPv4 (`icmp::Global`; `net/inet/peer.rs`, keyed by
   `Ipv4Addr`). Linux: icmpv6_global_allow, icmpv6_xrlim_allow. Key
   `peer.rs` by `IpAddr`, call the shared limiters, delete `Icmpv6Rate`.
-- **net: `icmpv6_send` makes each caller heap-copy the offending
-  packet** (C4). It takes `orig_pkt: &[u8]`, so `ip6_forward`,
-  `send_param_prob`, `ip6_link_failure`, `ip6_expire` and `udp6_rcv_in`
-  copy the whole skb into a `Vec` though only a prefix is quoted. IPv4's
-  `icmp_send` and Linux icmp6_send take the skb. Do the same; add a
-  `port_unreach6` helper.
 - **net: IPv6 bind validation is copied into each protocol** (C4). IPv4
   shares `af_inet::bind_check`; the IPv6 scope-id, device,
   `ipv6_chk_addr` and privileged-port checks are written out in the

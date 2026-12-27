@@ -383,28 +383,28 @@ fn icmpv6_err(net: &NetNamespace, e: &Icmp6Err<'_>) {
     crate::net::inet::ping::ping6_err(net, e);
 }
 
-/// Arguments for [`icmpv6_send`].
-pub struct Icmp6Send<'a> {
-    pub orig_saddr: Ipv6Addr,
-    pub orig_daddr: Ipv6Addr,
-    pub orig_nexthdr: u8,
-    pub orig_pkt: &'a [u8],
-    pub err_type: u8,
-    pub err_code: u8,
-    pub info: u32,
-}
-
-/// Send an ICMPv6 error message in response to `req.orig_pkt` (starting at
-/// the offending IPv6 header), adhering to RFC 4443 section 2.4 rate-limiting
-/// and anti-amplification rules.
-pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<'_>) {
-    let orig_saddr = req.orig_saddr;
-    let orig_daddr = req.orig_daddr;
-    let orig_nexthdr = req.orig_nexthdr;
-    let orig_pkt = req.orig_pkt;
-    let err_type = req.err_type;
-    let err_code = req.err_code;
-    let info = req.info;
+/// Send an ICMPv6 error message in response to `skb` (Linux `icmp6_send`),
+/// adhering to RFC 4443 section 2.4 rate-limiting and anti-amplification rules.
+/// Reads the offending packet starting at its IPv6 network header directly
+/// from `skb` without intermediate heap copies.
+pub fn icmpv6_send(
+    net: &NetNamespace,
+    in_dev: &Arc<NetDevice>,
+    skb: &SkBuff,
+    err_type: u8,
+    err_code: u8,
+    info: u32,
+) {
+    let pkt = skb.network_view().unwrap_or_else(|| skb.view());
+    let Some(hdr_bytes) = pkt.bytes::<IPV6_HLEN>(0) else {
+        return;
+    };
+    let Some(hdr) = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(&hdr_bytes) else {
+        return;
+    };
+    let orig_saddr = hdr.src();
+    let orig_daddr = hdr.dst();
+    let orig_nexthdr = hdr.nexthdr;
     // RFC 4443 2.4(e): never reply to unspecified/multicast source, or to an
     // ICMPv6 error message, or to multicast dst (except Packet Too Big / ParamProb code 2).
     if orig_saddr.is_unspecified() || orig_saddr.is_multicast() {
@@ -417,8 +417,8 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
         return;
     }
     if orig_nexthdr == NEXTHDR_ICMP
-        && orig_pkt.len() > IPV6_HLEN
-        && orig_pkt[IPV6_HLEN] <= ty::ERRMSG_MAX
+        && let Some([inner_type]) = pkt.bytes::<1>(IPV6_HLEN)
+        && inner_type <= ty::ERRMSG_MAX
     {
         return;
     }
@@ -428,7 +428,7 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
     }
 
     let max_quote = (IPV6_MIN_MTU as usize).saturating_sub(IPV6_HLEN + ICMPV6_HLEN);
-    let quote_len = orig_pkt.len().min(max_quote);
+    let quote_len = pkt.len().min(max_quote);
     let total = ICMPV6_HLEN + quote_len;
 
     let oif = if orig_saddr.needs_scope_id() {
@@ -457,10 +457,10 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
     if rt.saddr.is_unspecified() {
         return;
     }
-    let Some(mut skb) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
+    let Some(mut out) = SkBuff::alloc_tx(total, Gfp::ATOMIC) else {
         return;
     };
-    let Some(buf) = skb.put(total) else {
+    let Some(buf) = out.put(total) else {
         return;
     };
     buf[0] = err_type;
@@ -468,14 +468,26 @@ pub fn icmpv6_send(net: &NetNamespace, in_dev: &Arc<NetDevice>, req: &Icmp6Send<
     buf[2] = 0;
     buf[3] = 0;
     buf[4..8].copy_from_slice(&info.to_be_bytes());
-    buf[8..].copy_from_slice(&orig_pkt[..quote_len]);
+    if !pkt.copy_bits(0, &mut buf[ICMPV6_HLEN..]) {
+        return;
+    }
 
     let init = pseudo_header_checksum(rt.saddr, orig_saddr, NEXTHDR_ICMP, total as u32);
     let ck = finish(init, csum(buf));
     buf[2..4].copy_from_slice(&ck.to_be_bytes());
 
     net.mib.icmp6_out_count(err_type);
-    let _ = ipv6::ip6_output(net, &rt, skb, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+    let _ = ipv6::ip6_output(net, &rt, out, NEXTHDR_ICMP, rt.hoplimit, 0, 0);
+}
+
+/// Send an ICMPv6 Destination Unreachable / Port Unreachable error about `skb`
+/// (Linux `icmp6_send(skb, ICMPV6_DEST_UNREACH, ICMPV6_PORT_UNREACH, 0)`).
+pub fn port_unreach6(net: &NetNamespace, skb: &SkBuff) {
+    if let Some(dev) = skb.dev.as_ref()
+        && skb.network_view().is_some()
+    {
+        icmpv6_send(net, dev, skb, ty::DEST_UNREACH, code::PORT_UNREACH, 0);
+    }
 }
 
 #[cfg(test)]

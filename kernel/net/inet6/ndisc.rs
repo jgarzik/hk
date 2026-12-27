@@ -300,7 +300,6 @@ fn ndisc_send_na(
         daddr,
         hop_limit: 255,
         tclass: 0,
-        orig_nexthdr: NEXTHDR_ICMP,
     });
     skb.dev = Some(Arc::clone(dev));
     net.mib.icmp6_out_count(icmp6_ty::NEIGHBOR_ADVERTISEMENT);

@@ -1183,7 +1183,6 @@ mod tests {
             daddr,
             hop_limit: 42,
             tclass: 0x10,
-            orig_nexthdr: NEXTHDR_ICMP,
         });
         skb
     }
