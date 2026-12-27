@@ -526,7 +526,7 @@ define_syscalls! {
     MqTimedreceive       => (243, 183, crate::ipc::sys_mq_timedreceive),
     MqTimedsend          => (242, 182, crate::ipc::sys_mq_timedsend),
     MqUnlink             => (241, 181, crate::ipc::sys_mq_unlink),
-    Mremap               => ( 25, 216, crate::mm::vma::syscall::sys_mremap),
+    Mremap               => ( 25, 216, crate::mm::vma::mremap::sys_mremap),
     Msgctl               => ( 71, 187, crate::ipc::sys_msgctl),
     Msgget               => ( 68, 186, crate::ipc::sys_msgget),
     Msgrcv               => ( 70, 188, crate::ipc::sys_msgrcv),

@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **mm: `mm/vma/syscall.rs` bundles many syscall families** (C5). It
-  implements mmap, munmap, brk, mlock*, mprotect, msync and mremap,
-  while `mm/vma/mprotect.rs` and `mm/vma/mremap.rs` hold only the
-  page-table halves. Linux has a file per family. Move each family
-  beside its PTE code (`mprotect.rs`, `mremap.rs`, a new `mlock.rs`); a
-  pure-move commit per family.
 - **mm: `mm/cache/filemap.rs` fronts for shmem and truncate, holds
   reclaim glue** (C5). It re-exports functions of `mm/cache/shmem.rs`
   and `mm/cache/truncate.rs`, which outside callers reach as
