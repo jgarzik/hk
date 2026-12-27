@@ -3,8 +3,10 @@
 //! NUL-terminated, back to back in one fallibly grown buffer, so the
 //! kernel memory they take is their own bytes, not an allocation each
 
+use crate::util::string::cstr;
 use alloc::vec::Vec;
 
+use crate::mm::{PAGE_SIZE, offset_in_page};
 use crate::uaccess::{UaccessError, copy_from_user};
 use crate::util::error::KernelError;
 
@@ -26,11 +28,6 @@ impl ArgStrings {
     /// How many strings
     pub const fn len(&self) -> usize {
         self.n
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub const fn is_empty(&self) -> bool {
-        self.n == 0
     }
 
     /// Every string with its NUL, back to back (the block the new stack
@@ -55,10 +52,10 @@ impl ArgStrings {
     /// Append every string of `other` but its first (Linux
     /// remove_arg_zero, for a script's interpreter)
     pub fn push_tail(&mut self, other: &ArgStrings) -> Result<(), KernelError> {
-        let Some(z) = other.buf.iter().position(|&b| b == 0) else {
+        let Some(first) = cstr(&other.buf) else {
             return Ok(());
         };
-        self.grow(&other.buf[z + 1..])?;
+        self.grow(&other.buf[first.len() + 1..])?;
         self.n += other.n - 1;
         Ok(())
     }
@@ -73,7 +70,6 @@ impl ArgStrings {
         max: usize,
         budget: &mut usize,
     ) -> Result<(), KernelError> {
-        const PAGE: u64 = 4096;
         let mut at = ptr;
         let mut got = 0usize;
         let mut chunk = [0u8; 256];
@@ -81,13 +77,13 @@ impl ArgStrings {
             if got >= max {
                 return Err(KernelError::ArgListTooLong);
             }
-            let to_page_end = (PAGE - at % PAGE) as usize;
+            let to_page_end = PAGE_SIZE as usize - offset_in_page(at);
             let n = chunk.len().min(to_page_end).min(max - got);
             copy_from_user(&mut chunk[..n], at, n).map_err(|e| match e {
                 UaccessError::TooLong => KernelError::ArgListTooLong,
                 _ => KernelError::BadAddress,
             })?;
-            let end = chunk[..n].iter().position(|&b| b == 0);
+            let end = cstr(&chunk[..n]).map(<[u8]>::len);
             let take = end.map_or(n, |z| z + 1);
             *budget = budget
                 .checked_sub(take)

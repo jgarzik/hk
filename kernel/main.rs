@@ -20,7 +20,6 @@
 
 extern crate alloc;
 
-// Core modules (formerly in core/ subdir)
 mod base;
 mod block;
 mod console;
@@ -110,7 +109,7 @@ fn init_numa_topology() {
     if CurrentArch::numa_init() {
         return;
     }
-    let total_pages = mm::alloc::memblock::MEMBLOCK.lock().memory.total() / 4096;
+    let total_pages = mm::alloc::memblock::MEMBLOCK.lock().memory.total() / mm::PAGE_SIZE;
     mm::alloc::numa::init_single_node_fallback(total_pages);
 }
 
@@ -161,7 +160,7 @@ pub(crate) fn kmain() -> ! {
     run_init()
 }
 
-/// Phase 1: firmware memory map, vmemmap, frame allocator, slab, DMA, ioremap,
+/// Boot memory: firmware memory map, vmemmap, frame allocator, slab, DMA, ioremap,
 /// and early framebuffer.
 fn boot_memory() {
     CurrentArch::memblock_init();
@@ -185,7 +184,7 @@ fn boot_memory() {
     unsafe { gfx::earlyfb::init() };
 }
 
-/// Phase 3: ACPI/DT platform discovery, per-CPU areas, local interrupt
+/// Platform and SMP: ACPI/DT platform discovery, per-CPU areas, local interrupt
 /// controller, SMP bring-up, local timer, timekeeper, and CRNG.
 fn boot_platform_smp() {
     let Some(platform) = CurrentArch::platform_info() else {
@@ -199,16 +198,14 @@ fn boot_platform_smp() {
         CurrentArch::power_init(power_info);
     }
 
+    // An invariant of the boot, as the platform tables above are:
+    // without its interrupt controller the kernel has no timer, clock
+    // or other CPU
     // SAFETY: the interrupt controller's registers from ACPI/DTB
-    let ic_virt = match unsafe {
-        crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, 4096)
-    } {
-        Ok(v) => v,
-        Err(e) => {
-            printkln!("SMP: Failed to ioremap interrupt controller: {:?}", e);
-            return;
-        }
-    };
+    let ic_virt = unsafe {
+        crate::mm::pgtable::ioremap::ioremap(platform.interrupt_controller_base, mm::PAGE_SIZE)
+    }
+    .unwrap_or_else(|e| panic!("cannot map the interrupt controller: {e:?}"));
     // SAFETY: the controller just mapped, on the BSP, once
     unsafe { CurrentArch::init_local_interrupt_controller(ic_virt as u64) };
 
@@ -231,7 +228,7 @@ fn boot_platform_smp() {
     smp::set_active(crate::cpu::this_id());
 }
 
-/// Phase 4: create PID 1, start core kernel threads (RCU, timers, workqueue,
+/// Scheduler: create PID 1, start core kernel threads (RCU, timers, workqueue,
 /// softnet), enable interrupts, and enter `SystemState::Scheduling`.
 fn boot_scheduler() -> task::tasklist::TaskRef {
     let Some(mut user_pt) = ArchPageTable::new_user() else {
@@ -266,10 +263,10 @@ fn boot_scheduler() -> task::tasklist::TaskRef {
     init
 }
 
-/// Phase 5: VFS caches, mount tree, pseudo-filesystems, sysfs/module/chrdev
+/// VFS and drivers: VFS caches, mount tree, pseudo-filesystems, sysfs/module/chrdev
 /// core initcalls, bus probes, shrinkers/kswapd, and PID 1's root fs.
 fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
-    let pages = FRAME_ALLOCATOR.stats().total_bytes / 4096;
+    let pages = FRAME_ALLOCATOR.stats().total_bytes / mm::PAGE_SIZE;
     fs::dentry::dcache_init(pages);
     fs::file::files_init();
     fs::mount::mnt_hash_init(pages);
@@ -309,6 +306,7 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
 
     mm::reclaim::shrinker::init();
     mm::reclaim::vmscan::start_kswapd();
+    mm::reclaim::oom_kill::start_oom_reaper();
     mm::alloc::fault_inject::init_debugfs();
 
     if let Some(fs) = crate::fs::FsStruct::new_root() {
@@ -316,7 +314,7 @@ fn boot_vfs_and_drivers(init: &task::tasklist::TaskRef) {
     }
 }
 
-/// Phase 6: unpack initramfs into rootfs and release the boot archive.
+/// Initramfs: unpack initramfs into rootfs and release the boot archive.
 fn boot_initramfs() {
     let initrd = CurrentArch::get_initramfs();
     let root_dentry = crate::ns::init_mnt_ns()
@@ -426,7 +424,6 @@ fn mnt_init() {
             return;
         }
     };
-    fs::DCACHE.set_root(root_mount.root.clone());
     let _ = ramfs_create_dir(&root_mount.root, b"dev");
 }
 

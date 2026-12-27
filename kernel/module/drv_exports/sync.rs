@@ -22,10 +22,9 @@ use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;
 use super::{DropCtx, str_from_raw};
+use crate::module::out_bytes;
 
-// ============================================================================
-// 2. Sync, wait queues, completions, workqueues, timers, time, creds, alloc, IDA
-// ============================================================================
+// Sync, wait queues, completions, workqueues, timers, time, creds, alloc, IDA
 
 /// Allocate a sleeping kernel mutex (`sync::Mutex<()>`).
 /// `class_key` is a per-site lockdep class key hashed by the calling module.
@@ -127,10 +126,10 @@ pub unsafe extern "C" fn hk_spin_lock_free(l: *mut HkSpinLock) {
 }
 export_symbol!(hk_spin_lock_free);
 
-/// Current wall-clock time (`TIMEKEEPER.current_time`).
+/// The time an inode timestamp is set to now (`fs::inode::current_time`).
 #[unsafe(no_mangle)]
 pub extern "C" fn hk_current_time() -> HkTimespec {
-    let ts = crate::time::TIMEKEEPER.current_time();
+    let ts = crate::fs::inode::current_time();
     HkTimespec {
         sec: ts.sec,
         nsec: i64::from(ts.nsec),
@@ -391,7 +390,8 @@ export_symbol!(hk_wq_wait_event_timeout_ms);
 ///
 /// # Safety
 /// `pt` may be null (no-op); when non-null must be a live `*mut HkPollTable`
-/// from the current `poll` callback, and `wq` must be a live `HkWaitQueue`.
+/// from the current `poll` callback, and `wq` must be a live `HkWaitQueue`
+/// that stays alive as long as the file being polled does.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_poll_wait(pt: *mut HkPollTable, wq: *const HkWaitQueue) {
     if pt.is_null() || wq.is_null() {
@@ -401,7 +401,8 @@ pub unsafe extern "C" fn hk_poll_wait(pt: *mut HkPollTable, wq: *const HkWaitQue
     let table = unsafe { &mut *pt.cast::<PollTable<'_>>() };
     // SAFETY: caller contract.
     let q = unsafe { &*wq.cast::<WaitQueue>() };
-    table.poll_wait(q);
+    // SAFETY: caller contract: the queue lives while the file does
+    unsafe { table.poll_wait_raw(q) };
 }
 export_symbol!(hk_poll_wait);
 
@@ -656,10 +657,12 @@ pub unsafe extern "C" fn hk_delayed_work_new(
         ptr: ctx,
         drop_fn: drop_ctx,
     };
-    let dw = DelayedWork::new(move || {
+    let Ok(dw) = DelayedWork::try_new(move || {
         // SAFETY: caller contract.
         unsafe { func(owned.as_ptr()) };
-    });
+    }) else {
+        return core::ptr::null_mut();
+    };
     match try_arc(IrqSpinlock::new(dw)) {
         Ok(a) => Arc::into_raw(a).cast_mut().cast::<HkDelayedWork>(),
         Err(_) => core::ptr::null_mut(),
@@ -774,7 +777,7 @@ struct ModTimer {
 }
 
 fn mod_timer_trampoline(t: &TimerList) {
-    let p = t.data() as *const ModTimer;
+    let p = crate::util::addr::word::<ModTimer>(t.data() as u64).cast_const();
     if !p.is_null() {
         // SAFETY: `p` is the pinned `ModTimer` whose `TimerList` is `t`.
         let mt = unsafe { &*p };
@@ -986,8 +989,9 @@ pub unsafe extern "C" fn hk_copy_from_user(dst: *mut u8, user_src: u64, len: usi
     if dst.is_null() {
         return KernelError::InvalidArgument.to_errno_neg();
     }
-    // SAFETY: caller contract.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    // SAFETY: writable for `len` bytes and the caller's alone (its
+    // contract)
+    let out = unsafe { out_bytes(dst, len) };
     match crate::uaccess::copy_from_user(out, user_src, len) {
         Ok(_) => 0,
         Err(e) => KernelError::from(e).to_errno_neg(),

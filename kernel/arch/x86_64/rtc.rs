@@ -6,16 +6,19 @@
 //!
 //! The RTC is accessed via CMOS ports 0x70 (address) and 0x71 (data).
 
-use super::io;
+use super::io::PortRange;
 use crate::sync::IrqSpinlock;
 
 /// Serializes CMOS index/data port (`0x70`/`0x71`) pairs across CPUs
 /// (Linux `rtc_lock`). Leaf lock.
 static RTC_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
 
-/// CMOS port addresses
-const CMOS_ADDR: u16 = 0x70;
-const CMOS_DATA: u16 = 0x71;
+/// CMOS ports: the index register, then the data register
+// SAFETY: the CMOS/RTC index and data ports, driven by this file alone
+// (under `RTC_LOCK`)
+const CMOS: PortRange = unsafe { PortRange::new(0x70, 2) };
+const CMOS_ADDR: u16 = 0;
+const CMOS_DATA: u16 = 1;
 
 /// RTC register addresses
 const RTC_SECONDS: u8 = 0x00;
@@ -30,8 +33,8 @@ const RTC_STATUS_B: u8 = 0x0B;
 /// Read a CMOS register
 fn cmos_read(reg: u8) -> u8 {
     // Disable NMI by setting bit 7, then select register
-    io::outb(CMOS_ADDR, reg | 0x80);
-    io::inb(CMOS_DATA)
+    CMOS.outb(CMOS_ADDR, reg | 0x80);
+    CMOS.inb(CMOS_DATA)
 }
 
 /// Check if RTC update is in progress

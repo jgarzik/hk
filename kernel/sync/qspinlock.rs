@@ -29,6 +29,8 @@
 
 use core::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
+use crate::arch::qspin::PENDING_LOOPS;
+
 const LOCKED_OFFSET: u32 = 0;
 const LOCKED_VAL: u32 = 1 << LOCKED_OFFSET;
 const LOCKED_MASK: u32 = 0xff;
@@ -43,13 +45,6 @@ const TAIL_MASK: u32 = !LOCKED_PENDING_MASK;
 
 /// Nodes per CPU (Linux _Q_MAX_NODES): task, softirq, hardirq, NMI
 const MAX_NODES: usize = 4;
-
-/// Spins of a lone pending holder before queueing (Linux
-/// _Q_PENDING_LOOPS: 1 generically, 512 on x86)
-#[cfg(target_arch = "x86_64")]
-const PENDING_LOOPS: u32 = 512;
-#[cfg(not(target_arch = "x86_64"))]
-const PENDING_LOOPS: u32 = 1;
 
 /// The lock word (Linux struct qspinlock)
 #[repr(C, align(4))]
@@ -140,7 +135,7 @@ fn node_of(cpu: u32, idx: u32) -> &'static QNode {
     debug_assert!(p != 0);
     // SAFETY: a leaked thread's nodes, published with Release before `cpu`
     // can appear in any lock tail, and never freed.
-    unsafe { &(*(p as *const [QNode; MAX_NODES]))[idx as usize] }
+    unsafe { &(*core::ptr::with_exposed_provenance::<[QNode; MAX_NODES]>(p))[idx as usize] }
 }
 
 /// Yield while spinning. In the kernel this is a plain CPU pause; in host

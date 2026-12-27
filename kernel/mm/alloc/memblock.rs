@@ -18,14 +18,13 @@
 //! Locking: `MEMBLOCK` is a `Spinlock` leaf, taken only on the boot
 //! CPU before SMP (thread context, never in IRQ context).
 
+use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Spinlock;
 
 /// Ranges per set: four times Linux INIT_MEMBLOCK_REGIONS (hk does not
 /// grow the arrays later, Linux memblock_double_array); the largest
 /// firmware maps have a few hundred entries
 pub const MAX_REGIONS: usize = 512;
-
-const PAGE: u64 = 4096;
 
 /// A physical range [base, end)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -160,8 +159,8 @@ pub const PHYS_LIMIT: u64 = 1 << 52;
 /// [base, base + size) shrunk to whole pages, clipped to PHYS_LIMIT
 /// (empty when nothing is left)
 fn inner(base: u64, size: u64) -> (u64, u64) {
-    let end = base.saturating_add(size).min(PHYS_LIMIT) & !(PAGE - 1);
-    let base = base.min(PHYS_LIMIT).next_multiple_of(PAGE);
+    let end = base.saturating_add(size).min(PHYS_LIMIT) & PAGE_MASK;
+    let base = base.min(PHYS_LIMIT).next_multiple_of(PAGE_SIZE);
     (base, end.max(base))
 }
 
@@ -170,8 +169,8 @@ fn outer(base: u64, size: u64) -> (u64, u64) {
     let end = base
         .saturating_add(size)
         .min(PHYS_LIMIT)
-        .next_multiple_of(PAGE);
-    (base.min(PHYS_LIMIT) & !(PAGE - 1), end)
+        .next_multiple_of(PAGE_SIZE);
+    (base.min(PHYS_LIMIT) & PAGE_MASK, end)
 }
 
 /// [base, base + size) clipped to PHYS_LIMIT

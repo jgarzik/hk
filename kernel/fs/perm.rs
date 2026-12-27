@@ -17,9 +17,7 @@ use super::file::flags::{AT_EACCESS, AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLO
 use super::io::fget;
 use super::namei::user_path_at;
 
-// =============================================================================
 // access, faccessat, faccessat2 syscalls
-// =============================================================================
 
 // access() mode flags - what permissions to check
 /// Check if file exists
@@ -94,9 +92,7 @@ pub fn sys_faccessat2(
     do_faccessat(dirfd, path_ptr, mode, flags)
 }
 
-// =============================================================================
 // chmod, fchmod, fchmodat, fchmodat2 syscalls
-// =============================================================================
 
 /// Internal helper for fchmodat/fchmodat2
 fn do_fchmodat(dirfd: i32, pathname: UserPtr<u8>, mode: u32, flags: i32) -> KernelResult<()> {
@@ -134,9 +130,7 @@ pub fn sys_fchmod(fd: crate::task::Fd, mode: u32) -> KernelResult<()> {
     dac::chmod(&fd_path(fd)?, (mode & 0o7777) as u16)
 }
 
-// =============================================================================
 // chown, lchown, fchown, fchownat syscalls
-// =============================================================================
 
 /// -1 leaves an id unchanged
 fn id(v: u32) -> Option<u32> {
@@ -176,9 +170,7 @@ pub fn sys_fchown(fd: crate::task::Fd, owner: u32, group: u32) -> KernelResult<(
     dac::chown(&fd_path(fd)?, id(owner), id(group))
 }
 
-// =============================================================================
 // umask syscall
-// =============================================================================
 
 /// sys_umask - set file creation mask; the old one
 pub fn sys_umask(mask: u32) -> KernelResult<u32> {
@@ -191,9 +183,7 @@ pub fn sys_umask(mask: u32) -> KernelResult<u32> {
     }
 }
 
-// =============================================================================
 // Timestamp modification syscalls
-// =============================================================================
 
 /// Special nsec value: set time to current time
 const UTIME_NOW: i64 = 0x3fffffff;
@@ -209,39 +199,54 @@ pub struct Utimbuf {
 }
 crate::pod!(Utimbuf { actime, modtime });
 
-/// Get current time from timekeeper
-fn current_time() -> crate::time::Timespec {
-    use crate::time::TIMEKEEPER;
-    TIMEKEEPER.current_time()
-}
-
-/// Linux vfs_utimes: `times` None (or both UTIME_NOW) is a "touch" that
-/// needs ownership or write permission; anything else is an explicit
-/// update that needs ownership or CAP_FOWNER. A NULL `pathname` means
-/// dirfd.
+/// Linux do_utimes: no pathname and a descriptor is that descriptor's
+/// file (futimens); anything else is a path, read from `pathname` even
+/// when it is NULL (EFAULT)
 fn do_utimes(
     dirfd: i32,
     pathname: UserPtr<u8>,
     times: Option<[LinuxTimespec; 2]>,
     flags: i32,
 ) -> KernelResult<()> {
+    if pathname.is_null() && dirfd != AT_FDCWD {
+        return do_utimes_fd(dirfd, times, flags);
+    }
+    do_utimes_path(dirfd, pathname, times, flags)
+}
+
+/// Linux do_utimes_fd: no flag applies to a descriptor (EINVAL, before
+/// it is looked up); a path-only one is EBADF
+fn do_utimes_fd(fd: i32, times: Option<[LinuxTimespec; 2]>, flags: i32) -> KernelResult<()> {
+    if flags != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    vfs_utimes(&fd_path(crate::task::Fd::from_raw(fd))?, times)
+}
+
+/// Linux do_utimes_path
+fn do_utimes_path(
+    dirfd: i32,
+    pathname: UserPtr<u8>,
+    times: Option<[LinuxTimespec; 2]>,
+    flags: i32,
+) -> KernelResult<()> {
+    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    vfs_utimes(&resolve(dirfd, pathname, flags, true)?, times)
+}
+
+/// Linux vfs_utimes: `times` None (or both UTIME_NOW) is a "touch" that
+/// needs ownership or write permission; anything else is an explicit
+/// update that needs ownership or CAP_FOWNER. The nanoseconds are
+/// checked here, after the file was found.
+fn vfs_utimes(path: &Path, times: Option<[LinuxTimespec; 2]>) -> KernelResult<()> {
     let valid = |n: i64| (0..1_000_000_000).contains(&n) || n == UTIME_NOW || n == UTIME_OMIT;
     if let Some(t) = times
         && !(valid(t[0].tv_nsec) && valid(t[1].tv_nsec))
     {
         return Err(KernelError::InvalidArgument);
     }
-    if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let path = if pathname.is_null() {
-        if dirfd == AT_FDCWD {
-            return Err(KernelError::InvalidArgument);
-        }
-        fd_path(crate::task::Fd::from_raw(dirfd))?
-    } else {
-        resolve(dirfd, pathname, flags, true)?
-    };
     let inode = inode_of(&path.dentry)?;
     let times = times.filter(|t| !(t[0].tv_nsec == UTIME_NOW && t[1].tv_nsec == UTIME_NOW));
     // vfs_utimes: write access first (EROFS), held across the update
@@ -252,7 +257,7 @@ fn do_utimes(
     let lock = inode.lock();
     // The time is taken in the hold, so ctime never goes backwards
     // between racing updates (Linux notify_change under inode_lock)
-    let now = current_time();
+    let now = super::inode::current_time();
     let (atime, mtime, atime_set, mtime_set, touch) = match &times {
         None => (Some(now), Some(now), false, false, true),
         Some(t) => {
@@ -311,6 +316,26 @@ pub fn sys_utimensat(
 
 /// sys_utimes - change file timestamps (microsecond precision)
 pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[LinuxTimeval; 2]>) -> KernelResult<()> {
+    do_futimesat(AT_FDCWD, pathname, times)
+}
+
+/// sys_futimesat - utimes relative to a directory descriptor, or (no
+/// pathname) of the descriptor's own file
+pub fn sys_futimesat(
+    dirfd: i32,
+    pathname: UserPtr<u8>,
+    times: UserPtr<[LinuxTimeval; 2]>,
+) -> KernelResult<()> {
+    do_futimesat(dirfd, pathname, times)
+}
+
+/// Linux do_futimesat: the microseconds are checked before the file is
+/// looked for
+fn do_futimesat(
+    dirfd: i32,
+    pathname: UserPtr<u8>,
+    times: UserPtr<[LinuxTimeval; 2]>,
+) -> KernelResult<()> {
     let ts = match read_opt(times)? {
         None => None,
         Some(tv) => {
@@ -323,7 +348,7 @@ pub fn sys_utimes(pathname: UserPtr<u8>, times: UserPtr<[LinuxTimeval; 2]>) -> K
             }))
         }
     };
-    do_utimes(AT_FDCWD, pathname, ts, 0)
+    do_utimes(dirfd, pathname, ts, 0)
 }
 
 /// sys_utime - change file timestamps (second precision)

@@ -6,6 +6,10 @@
 //! aligned accesses single-copy atomic) is what Linux relies on, so
 //! these are instructions.
 
+/// Spins of a lone pending holder before it queues (Linux
+/// _Q_PENDING_LOOPS, arch/x86/include/asm/qspinlock.h: 1 << 9)
+pub const PENDING_LOOPS: u32 = 512;
+
 /// Store `v` to the byte at `p` with release ordering (Linux
 /// smp_store_release on a u8: a plain store under TSO, a compiler
 /// barrier before it)

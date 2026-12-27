@@ -225,6 +225,7 @@ pub const SYS_RT_SIGTIMEDWAIT: u64 = 128;
 pub const SYS_RT_SIGQUEUEINFO: u64 = 129;
 pub const SYS_RT_SIGSUSPEND: u64 = 130;
 pub const SYS_SIGALTSTACK: u64 = 131;
+pub const SYS_UTIME: u64 = 132;
 pub const SYS_MKNOD: u64 = 133;
 pub const SYS_PERSONALITY: u64 = 135;
 pub const SYS_STATFS: u64 = 137;
@@ -306,6 +307,7 @@ pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_EPOLL_WAIT: u64 = 232;
 pub const SYS_EPOLL_CTL: u64 = 233;
 pub const SYS_TGKILL: u64 = 234;
+pub const SYS_UTIMES: u64 = 235;
 pub const SYS_MBIND: u64 = 237;
 pub const SYS_SET_MEMPOLICY: u64 = 238;
 pub const SYS_GET_MEMPOLICY: u64 = 239;
@@ -329,6 +331,7 @@ pub const SYS_OPENAT: u64 = 257;
 pub const SYS_MKDIRAT: u64 = 258;
 pub const SYS_MKNODAT: u64 = 259;
 pub const SYS_FCHOWNAT: u64 = 260;
+pub const SYS_FUTIMESAT: u64 = 261;
 pub const SYS_NEWFSTATAT: u64 = 262;
 pub const SYS_UNLINKAT: u64 = 263;
 pub const SYS_RENAMEAT: u64 = 264;
@@ -552,6 +555,30 @@ pub fn sys_rmdir(pathname: &CStr) -> i64 {
 pub fn sys_mknod(pathname: &CStr, mode: u32, dev: u64) -> i64 {
     // SAFETY: a live string, which the kernel only reads
     unsafe { syscall!(SYS_MKNOD, pathname, mode, dev) }
+}
+
+/// utimes(pathname, times): access and modification time, NULL for
+/// `None`
+#[inline(always)]
+pub fn sys_utimes(pathname: Option<&CStr>, times: Option<&[Timeval; 2]>) -> i64 {
+    // SAFETY: live references, which the kernel only reads
+    unsafe { syscall!(SYS_UTIMES, pathname, times) }
+}
+
+/// futimesat(dirfd, pathname, times): utimes relative to `dirfd`, NULL
+/// for `None`
+#[inline(always)]
+pub fn sys_futimesat(dirfd: i32, pathname: Option<&CStr>, times: Option<&[Timeval; 2]>) -> i64 {
+    // SAFETY: live references, which the kernel only reads
+    unsafe { syscall!(SYS_FUTIMESAT, dirfd, pathname, times) }
+}
+
+/// utime(pathname, times): `times` is struct utimbuf (actime, modtime),
+/// NULL for `None`
+#[inline(always)]
+pub fn sys_utime(pathname: Option<&CStr>, times: Option<&[i64; 2]>) -> i64 {
+    // SAFETY: live references, which the kernel only reads
+    unsafe { syscall!(SYS_UTIME, pathname, times) }
 }
 
 #[inline(always)]

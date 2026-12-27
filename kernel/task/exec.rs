@@ -6,30 +6,29 @@ use crate::arch::ArchPageTable;
 use crate::fs::FileRef;
 use crate::fs::file::DenyWrite;
 use crate::fs::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_SYMLINK_NOFOLLOW};
+use crate::util::string::strscpy_pad;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::arch::phys_to_virt;
 use crate::mm::pgtable::PgTables;
-use crate::mm::{Mm, Prot};
+use crate::mm::{Mm, PAGE_MASK, Prot, offset_in_page, page_align_down};
 
 use super::current::{self, current};
 use super::sched;
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{CurrentArch, UserModeOps};
 use crate::fs::{File, kernel_open_exec};
+use crate::mm::PAGE_SIZE;
 use crate::mm::{ELF_ET_DYN_BASE, MmLayout, STACK_TOP};
 use crate::task::Task;
+use crate::task::binfmt_elf::ElfExecutable;
 use crate::uaccess::UserPtr;
-use crate::util::elf::ElfExecutable;
 use crate::util::error::{KernelError, KernelResult};
 use core::convert::Infallible;
 use core::sync::atomic::Ordering;
 
 pub use super::argstr::ArgStrings;
-
-/// Page size constant
-const PAGE_SIZE: u64 = 4096;
 
 /// Room for argument and environment strings whatever RLIMIT_STACK
 /// (Linux ARG_MAX: 32 pages)
@@ -171,7 +170,7 @@ impl StackWriter<'_> {
         let mut done = 0;
         while done < data.len() {
             let at = va + done as u64;
-            let n = ((PAGE_SIZE - at % PAGE_SIZE) as usize).min(data.len() - done);
+            let n = (PAGE_SIZE as usize - offset_in_page(at)).min(data.len() - done);
             let phys = self.tables.translate(at).ok_or(KernelError::BadAddress)?;
             // SAFETY: `phys` is a stack frame of the new address space,
             // mapped above, and `n` bytes stay within its page
@@ -411,10 +410,10 @@ fn setup_user_stack(
 
     // The kernel wrote through the linear map (arm64: clean the data
     // cache for the user mapping)
-    let mut va = sp & !(PAGE_SIZE - 1);
+    let mut va = page_align_down(sp);
     while va < STACK_TOP {
         if let Some(phys) = tables.translate(va) {
-            crate::arch::paging::sync_page(phys & !(PAGE_SIZE - 1), false);
+            crate::arch::paging::sync_page(page_align_down(phys), false);
         }
         va += PAGE_SIZE;
     }
@@ -502,7 +501,7 @@ fn check_segments(elf: &ElfExecutable, base: u64, stack_bottom: u64) -> KernelRe
         if end > crate::mm::TASK_SIZE {
             return Err(KernelError::InvalidArgument);
         }
-        let start = va & !(PAGE_SIZE - 1);
+        let start = page_align_down(va);
         crate::mm::check_fixed(start, end - start)?;
         if seg.mem_size > 0 && end > stack_bottom {
             return Err(KernelError::AlreadyExists);
@@ -599,12 +598,12 @@ struct Span {
 
 /// The page-aligned [start, end) of segment `seg` loaded `base` higher;
 /// None past u64 (check_segments rules that out for a loaded image)
-fn seg_pages(seg: &crate::util::elf::ElfSegment, base: u64) -> Option<(u64, u64)> {
+fn seg_pages(seg: &crate::task::binfmt_elf::ElfSegment, base: u64) -> Option<(u64, u64)> {
     let start = seg.vaddr.checked_add(base)?;
     let end = start
         .checked_add(seg.mem_size as u64)?
         .checked_next_multiple_of(PAGE_SIZE)?;
-    Some((start & !(PAGE_SIZE - 1), end))
+    Some((page_align_down(start), end))
 }
 
 /// The pages of `elf` loaded at `base`, sorted and disjoint, each owned
@@ -660,7 +659,7 @@ fn span_file(elf: &ElfExecutable, base: u64, sp: &Span) -> Option<(u64, u64, u64
 }
 
 /// mmap protection of a segment
-fn seg_prot(f: &crate::util::elf::SegmentFlags) -> crate::mm::Prot {
+fn seg_prot(f: &crate::task::binfmt_elf::SegmentFlags) -> crate::mm::Prot {
     use crate::mm::Prot;
     let mut prot = Prot::NONE;
     if f.read {
@@ -704,7 +703,7 @@ fn segment_vmas(elf: &ElfExecutable, base: u64, file: Option<&FileRef>) -> Vec<c
 /// load bias); None for an image without one or a span past u64
 fn image_span(elf: &ElfExecutable) -> Option<(u64, u64)> {
     let segs = elf.segments.iter().filter(|s| s.mem_size > 0);
-    let lo = segs.clone().map(|s| s.vaddr).min()? & !(PAGE_SIZE - 1);
+    let lo = segs.clone().map(|s| s.vaddr).min()? & PAGE_MASK;
     let hi = segs
         .map(|s| s.vaddr.checked_add(s.mem_size as u64))
         .try_fold(0u64, |m, e| e.map(|e| m.max(e)))?
@@ -878,7 +877,7 @@ fn resolve_scripts(
         let head = {
             let image = FileImage::new(&file)?;
             let n = (image.size as usize).min(BINPRM_BUF_SIZE);
-            crate::util::elf::ElfSource::read_at(&image, 0, n).ok_or(KernelError::Io)?
+            crate::task::binfmt_elf::ElfSource::read_at(&image, 0, n).ok_or(KernelError::Io)?
         };
         let (interp, arg) = match parse(&head) {
             None => break,
@@ -930,17 +929,22 @@ impl FileImage<'_> {
     }
 }
 
-impl crate::util::elf::ElfSource for FileImage<'_> {
+impl crate::task::binfmt_elf::ElfSource for FileImage<'_> {
     fn read_at(&self, off: u64, len: usize) -> Option<Vec<u8>> {
         let mut v = alloc::vec![0u8; len];
         (self.read_into(&mut v, off).ok()? == len).then_some(v)
     }
 }
 
-/// A frame for the new image's user memory: stops at the kernel's
-/// reserve like any user page (`mm::vma::fault::alloc_user`), ENOMEM then
+/// A frame for the new image's user memory (its segments, stack and
+/// sigpage): stops at the kernel's reserve and is charged to the
+/// caller's memory cgroup like any user page
+/// (`mm::vma::fault::alloc_user_charged`; Linux brings these pages in
+/// by faults on the new mm, whose owner is the caller), ENOMEM if
+/// either fails
 fn user_frame() -> KernelResult<crate::mm::alloc::page::OwnedFrame> {
-    crate::mm::vma::fault::alloc_user().ok_or(KernelError::OutOfMemory)
+    crate::mm::vma::fault::alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon)
+        .ok_or(KernelError::OutOfMemory)
 }
 
 /// Personality flags cleared on set-id or capability-gaining exec
@@ -1186,8 +1190,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
     use super::dumpable::{SUID_DUMP_DISABLE, SUID_DUMP_USER};
     let base = path.rsplit(|&b| b == b'/').next().unwrap_or(path);
     let mut name = [0u8; 16];
-    let n = base.len().min(15);
-    name[..n].copy_from_slice(&base[..n]);
+    strscpy_pad(&mut name, base);
     let readable = file
         .get_inode()
         .is_some_and(|i| crate::fs::dac::permission(&i, crate::fs::MAY_READ).is_ok());
@@ -1303,9 +1306,8 @@ fn exec_file(
 
     let loaded = load_exec_image(&file, pathname, &argv, &envp, unsafe_share)?;
 
-    // Point of no return (Linux begin_new_exec): failures below kill the
-    // process instead of returning to the old image.
-    let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
+    // The new address space's VMAs, while a failure (ENOMEM) still
+    // returns to the old image: nothing of it is touched
     install_exec_vmas(
         &loaded.mm,
         exe_file,
@@ -1313,7 +1315,11 @@ fn exec_file(
         loaded.code,
         loaded.args,
         loaded.vmas,
-    );
+    )?;
+
+    // Point of no return (Linux begin_new_exec): failures below kill the
+    // process instead of returning to the old image.
+    let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
 
     // exec_replace_image never returns: free everything owned here first.
     let LoadedExec {
@@ -1391,7 +1397,7 @@ fn load_exec_image(
         return Err(KernelError::OutOfMemory);
     };
     new_page_table.copy_kernel_mappings();
-    let mm = crate::mm::mm_alloc(new_page_table.root_table_phys());
+    let mm = crate::mm::mm_alloc(new_page_table.root_table_phys())?;
 
     let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
     let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
@@ -1490,7 +1496,8 @@ fn begin_new_exec_state(
     Ok(exec_event)
 }
 
-/// Record the new executable's brk, exe file, code/arg layout, and VMAs on `mm`.
+/// Record the new executable's brk, exe file, code/arg layout, and VMAs
+/// on `mm`, the address space being built; ENOMEM
 fn install_exec_vmas(
     mm: &crate::mm::Mm,
     exe_file: DenyWrite,
@@ -1498,7 +1505,7 @@ fn install_exec_vmas(
     code: MmLayout,
     args: MmLayout,
     vmas: Vec<crate::mm::Vma>,
-) {
+) -> KernelResult<()> {
     let mut m = mm.mmap_write();
     m.set_brk(start_brk);
     m.set_exe(exe_file);
@@ -1513,20 +1520,16 @@ fn install_exec_vmas(
         if vma.flags().contains(crate::mm::VmFlags::SIGPAGE) {
             mm.set_sigpage(vma.start());
         }
-        m.add_total_vm(vma.size() / crate::mm::PAGE_SIZE);
-        m.insert_vma(vma);
+        let pages = vma.size() / crate::mm::PAGE_SIZE;
+        m.insert_vma(vma)?;
+        m.add_total_vm(pages);
     }
+    Ok(())
 }
 
-/// sys_execve - execute a program
-///
-/// # Arguments
-/// * `pathname` - Path to the executable
-/// * `argv` - Pointer to null-terminated array of argument strings
-/// * `envp` - Pointer to null-terminated array of environment strings
-///
-/// # Returns
-/// On success, does not return (new program is executing).
+/// sys_execve - execute the program at `pathname` with the
+/// NULL-terminated argument and environment arrays `argv` and `envp`.
+/// Does not return on success: the new program runs.
 pub fn sys_execve(
     pathname: UserPtr<u8>,
     argv: UserPtr<u64>,
@@ -1545,10 +1548,8 @@ pub fn sys_execve(
 /// directory); an empty one with AT_EMPTY_PATH executes dirfd's own file
 /// (fexecve); AT_SYMLINK_NOFOLLOW makes a final symlink ELOOP. Other
 /// flags are EINVAL. The program's name (AT_EXECFN, comm) is the path,
-/// or "/dev/fd/N" / "/dev/fd/N/path" when it came through dirfd.
-///
-/// # Returns
-/// On success, does not return (new program is executing).
+/// or "/dev/fd/N" / "/dev/fd/N/path" when it came through dirfd. Does
+/// not return on success: the new program runs.
 pub fn sys_execveat(
     dirfd: i32,
     pathname: UserPtr<u8>,
@@ -1631,7 +1632,7 @@ mod tests {
     }
 
     fn elf(segs: &[(u64, usize)]) -> ElfExecutable {
-        use crate::util::elf::{ElfSegment, SegmentFlags};
+        use crate::task::binfmt_elf::{ElfSegment, SegmentFlags};
         ElfExecutable {
             entry: 0,
             segments: segs
@@ -1651,7 +1652,6 @@ mod tests {
             phnum: segs.len() as u64,
             align: P,
             interp: None,
-            end: 0,
         }
     }
 
@@ -1837,12 +1837,9 @@ pub fn take_leadership(caller: &Task) -> Vec<TaskRef> {
 /// nothing else uses it -- a vfork parent or other CLONE_VM threads keep
 /// it alive. The function never returns.
 ///
-/// # Arguments
-/// * `mm` - The new address space (its top-level table is loaded)
-/// * `entry_point` - The entry point address in the new program
-/// * `user_sp` - The initial user stack pointer
-/// * `syscall_nr` - The exec syscall's number, kept in the new frame
-///   (Linux start_thread), u64::MAX for an exec from the kernel
+/// `mm`'s top-level table is loaded here. `syscall_nr` is the exec
+/// syscall's number, kept in the new frame (Linux start_thread),
+/// u64::MAX for an exec from the kernel.
 pub fn exec_replace_image(
     mm: crate::mm::MmRef,
     entry_point: u64,

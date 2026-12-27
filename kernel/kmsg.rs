@@ -547,15 +547,17 @@ fn snapshot(
     (snap, c)
 }
 
-/// syslog-format the records of `buf` from `start` on: the bytes, and
-/// the cursor after the last record that fit in `len`; with `newest`,
-/// the oldest records are the ones left out
+/// syslog-format the newest records of `buf` from `start` on that fit
+/// in `len` bytes together, oldest first, handing each to `put` (Linux
+/// syslog_print_all): the bytes handed over, and the cursor of the
+/// first record not handed over. A `put` that fails ends it with its
+/// error, the cursor at the record it refused.
 fn format_from(
     buf: &LogBuf,
     start: (u64, usize),
     len: usize,
-    newest: bool,
-) -> (Vec<u8>, (u64, usize)) {
+    mut put: impl FnMut(&[u8]) -> Result<(), KernelError>,
+) -> (Result<usize, KernelError>, (u64, usize)) {
     let mut sizes = Vec::new();
     let (mut seq, mut idx) = start;
     while let Some((r, next)) = buf.read(seq, idx) {
@@ -564,41 +566,37 @@ fn format_from(
         idx = next;
     }
     let mut skip = 0;
-    if newest {
-        let mut total: usize = sizes.iter().sum();
-        while total > len && skip < sizes.len() {
-            total -= sizes[skip];
-            skip += 1;
-        }
+    let mut total: usize = sizes.iter().sum();
+    while total > len && skip < sizes.len() {
+        total -= sizes[skip];
+        skip += 1;
     }
     let mut out = Vec::new();
     let (mut seq, mut idx) = start;
     let mut i = 0;
+    let mut done = 0;
     while let Some((r, next)) = buf.read(seq, idx) {
         if i >= skip {
-            if !newest && out.len() + sizes[i] > len {
-                break;
-            }
+            out.clear();
             format_syslog(&r, &mut out);
+            if let Err(e) = put(&out) {
+                return (Err(e), (seq, idx));
+            }
+            done += out.len();
         }
         i += 1;
         seq += 1;
         idx = next;
     }
-    (out, (seq, idx))
+    (Ok(done), (seq, idx))
 }
 
 /// syslog(2) SIZE_UNREAD: bytes READ would return, counted under LOG
 /// from record headers (no copy, no formatting)
 pub fn syslog_size_unread() -> usize {
     let log = LOG.lock();
-    let (mut seq, mut idx) = valid(&log.buf, log.syslog);
     // Linux: minus what a partial READ already returned
-    let part = if seq == log.syslog.0 {
-        log.syslog_partial
-    } else {
-        0
-    };
+    let ((mut seq, mut idx), part) = log.syslog_pos();
     let mut all = 0;
     while let Some((r, next)) = log.buf.read(seq, idx) {
         all += syslog_len(&r);
@@ -615,10 +613,18 @@ pub fn syslog_clear() {
 }
 
 /// syslog(2) READ_ALL (and READ_CLEAR with `clear`): the newest records
-/// since the last CLEAR that fit in `len` bytes, oldest first
-pub fn syslog_read_all(len: usize, clear: bool) -> Vec<u8> {
+/// since the last CLEAR that fit in `len` bytes, oldest first, each
+/// handed to `put` (the copy to the caller): the bytes handed over.
+/// READ_CLEAR clears what `put` took and no more (Linux
+/// syslog_print_all: clear_seq is the record the copy stopped at), so
+/// a copy that faults loses nothing.
+pub fn syslog_read_all(
+    len: usize,
+    clear: bool,
+    put: impl FnMut(&[u8]) -> Result<(), KernelError>,
+) -> Result<usize, KernelError> {
     let (snap, start) = snapshot(|l| l.clear);
-    let (out, end) = format_from(&snap, start, len, true);
+    let (res, end) = format_from(&snap, start, len, put);
     if clear {
         let mut log = LOG.lock();
         // Records added since the snapshot stay after the clear point
@@ -626,84 +632,115 @@ pub fn syslog_read_all(len: usize, clear: bool) -> Vec<u8> {
             log.clear = end;
         }
     }
-    out
+    res
 }
 
-/// Serializes concurrent `syslog(2)` `SYSLOG_ACTION_READ` callers (Linux
-/// `syslog_lock`) so readers cannot duplicate records or regress
-/// `syslog_partial`.
-static SYSLOG_READ_LOCK: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
+impl Log {
+    /// READ's cursor, and the bytes of the record at it that READ
+    /// already returned; a record overwritten meanwhile starts its
+    /// successor from the top
+    fn syslog_pos(&self) -> ((u64, usize), usize) {
+        let c = valid(&self.buf, self.syslog);
+        let part = if c.0 == self.syslog.0 {
+            self.syslog_partial
+        } else {
+            0
+        };
+        (c, part)
+    }
+}
+
+/// What READ takes of a record `flen` bytes long when formatted, `skip`
+/// of them returned before, with `room` bytes left in the reader's
+/// buffer (Linux syslog_print): the bytes, and whether they finish the
+/// record. The rest of it if that fits; the `first` record of a READ is
+/// cut to the room when it does not; a later one waits for the next
+/// READ.
+fn syslog_piece(
+    flen: usize,
+    skip: usize,
+    room: usize,
+    first: bool,
+) -> Option<(core::ops::Range<usize>, bool)> {
+    let skip = skip.min(flen);
+    if flen - skip <= room {
+        Some((skip..flen, true))
+    } else if first {
+        Some((skip..skip + room, false))
+    } else {
+        None
+    }
+}
 
 /// syslog(2) READ: records not yet read this way, as many whole ones as
-/// fit; when not even the first does, as much of it as fits, the rest
-/// on the next READ (Linux syslog_print, syslog_partial). Waits for a
-/// record if there are none.
-pub fn syslog_read(len: usize) -> Result<Vec<u8>, KernelError> {
+/// fit in `len` bytes; when not even the first does, as much of it as
+/// fits, the rest on the next READ (Linux syslog_print, syslog_partial).
+/// Each piece is handed to `put` (the copy to the caller); the bytes
+/// handed over. Waits for a record if there are none.
+///
+/// The cursor moves past a piece under `LOG` before `put` sees it, as
+/// Linux moves syslog_seq before its copy_to_user: no reader gets it
+/// twice, and one whose copy faults has consumed that piece and no
+/// later one (EFAULT only if it was the first).
+pub fn syslog_read(
+    len: usize,
+    mut put: impl FnMut(&[u8]) -> Result<(), KernelError>,
+) -> Result<usize, KernelError> {
     loop {
         WAITERS.wait_event_interruptible(|| {
             let log = LOG.lock();
-            valid(&log.buf, log.syslog).0 < log.buf.next_seq()
+            log.syslog_pos().0.0 < log.buf.next_seq()
         })?;
-        let _guard = SYSLOG_READ_LOCK.lock();
-        let (seq, part, has_data) = {
-            let l = LOG.lock();
-            (
-                l.syslog.0,
-                l.syslog_partial,
-                valid(&l.buf, l.syslog).0 < l.buf.next_seq(),
-            )
-        };
-        if !has_data {
-            continue;
+        let (snap, _) = snapshot(|l| l.syslog);
+        let n = syslog_copy(&snap, len, &mut put)?;
+        // Nothing: another reader took the records first
+        if n != 0 || len == 0 {
+            return Ok(n);
         }
-        let (snap, start) = snapshot(|l| l.syslog);
-        // A record overwritten meanwhile starts its successor from the top
-        let skip = if start.0 == seq { part } else { 0 };
-        let (out, end, part) = syslog_take(&snap, start, skip, len);
-        let mut log = LOG.lock();
-        if log.syslog.0 <= end.0 {
-            log.syslog = end;
-            log.syslog_partial = part;
-        }
-        return Ok(out);
     }
 }
 
-/// READ's records from `start`, the first `skip` bytes of the first
-/// already returned: the bytes, the new cursor, and how much of the
-/// record at it is returned now
-fn syslog_take(
-    buf: &LogBuf,
-    start: (u64, usize),
-    mut skip: usize,
+/// [`syslog_read`]'s records, out of the copy `snap` of the ring
+fn syslog_copy(
+    snap: &LogBuf,
     len: usize,
-) -> (Vec<u8>, (u64, usize), usize) {
-    let mut out = Vec::new();
-    let mut tmp = Vec::new();
-    let (mut seq, mut idx) = start;
-    while let Some((r, next)) = buf.read(seq, idx) {
-        tmp.clear();
-        format_syslog(&r, &mut tmp);
-        let text = &tmp[skip.min(tmp.len())..];
-        if out.len() + text.len() <= len {
-            out.extend_from_slice(text);
-            seq += 1;
-            idx = next;
-            skip = 0;
-            continue;
+    put: &mut impl FnMut(&[u8]) -> Result<(), KernelError>,
+) -> Result<usize, KernelError> {
+    let mut text = Vec::new();
+    let mut total = 0;
+    while total < len {
+        // Where the cursor is now: another reader may have moved it
+        // during the last copy
+        let (cur, skip) = LOG.lock().syslog_pos();
+        let Some((r, next)) = snap.read(cur.0, cur.1) else {
+            break;
+        };
+        text.clear();
+        format_syslog(&r, &mut text);
+        let Some((piece, whole)) = syslog_piece(text.len(), skip, len - total, total == 0) else {
+            break;
+        };
+        {
+            let mut log = LOG.lock();
+            if log.syslog_pos() != (cur, skip) {
+                continue;
+            }
+            (log.syslog, log.syslog_partial) = if whole {
+                ((cur.0 + 1, next), 0)
+            } else {
+                (cur, piece.end)
+            };
         }
-        if out.is_empty() {
-            out.extend_from_slice(&text[..len]);
-            skip += len;
+        let n = piece.len();
+        if let Err(e) = put(&text[piece]) {
+            return if total == 0 { Err(e) } else { Ok(total) };
         }
-        break;
+        total += n;
     }
-    (out, (seq, idx), skip)
+    Ok(total)
 }
 
-// ============================================================================
 // /dev/kmsg
-// ============================================================================
 
 /// One open of /dev/kmsg
 struct KmsgUser {
@@ -719,16 +756,13 @@ fn user(file: &crate::fs::File) -> Result<&KmsgUser, KernelError> {
         .ok_or(KernelError::BadFd)
 }
 
-/// The record of a /dev/kmsg write: an optional "<N>" prefix gives the
-/// facility and level; one trailing newline goes
-fn devkmsg_emit(buf: &[u8]) {
+/// The facility, the level and the text of a /dev/kmsg write: a "<N>"
+/// prefix gives the first two (Linux devkmsg_write: simple_strtoul,
+/// base 10, then '>'; no digit reads as 0)
+fn devkmsg_prefix(buf: &[u8]) -> (u16, u16, &[u8]) {
     let (mut fac, mut level, mut text) = (u16::from(LOG_USER), u16::from(DEFAULT_LEVEL), buf);
     if let [b'<', rest @ ..] = buf
-        && let Some(end) = rest.iter().position(|&c| c == b'>')
-        && end > 0
-        && let Some(n) = core::str::from_utf8(&rest[..end])
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
+        && let (n, [b'>', after @ ..]) = crate::util::kstrtox::simple_strtoull(rest, 10)
     {
         // Linux LOG_LEVEL / LOG_FACILITY (LOG_FACMASK 0x3f8): the
         // facility is 0..127, and 0 (the kernel) becomes LOG_USER
@@ -737,8 +771,14 @@ fn devkmsg_emit(buf: &[u8]) {
         if fac == 0 {
             fac = u16::from(LOG_USER);
         }
-        text = &rest[end + 1..];
+        text = after;
     }
+    (fac, level, text)
+}
+
+/// The record of a /dev/kmsg write; one trailing newline goes
+fn devkmsg_emit(buf: &[u8]) {
+    let (fac, level, text) = devkmsg_prefix(buf);
     let text = text.strip_suffix(b"\n").unwrap_or(text);
     emit(fac << 3 | level, text);
 }
@@ -914,10 +954,6 @@ impl crate::fs::FileOps for KmsgFileOps {
 pub struct KmsgCharDevice;
 
 impl crate::fs::chardev::CharDevice for KmsgCharDevice {
-    fn name(&self) -> &str {
-        "kmsg"
-    }
-
     /// Not reached: the file uses `KMSG_FILE_OPS`
     fn read(&self, _file: &crate::fs::File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::OperationNotSupported)
@@ -936,9 +972,7 @@ impl crate::fs::chardev::CharDevice for KmsgCharDevice {
     }
 }
 
-// =============================================================================
 // syslog syscall - Kernel logging operations
-// =============================================================================
 
 /// Syslog action codes (from Linux include/linux/syslog.h)
 pub mod syslog_action {
@@ -966,21 +1000,10 @@ pub mod syslog_action {
     pub const SYSLOG_ACTION_SIZE_BUFFER: i32 = 10;
 }
 
-/// sys_syslog - read and/or clear kernel message ring buffer
-///
-/// Provides access to the kernel's message buffer (dmesg).
-///
-/// # Arguments
-/// * `type_` - Operation to perform (SYSLOG_ACTION_*)
-/// * `buf` - User buffer for read operations
-/// * `len` - Length of buffer
-///
-/// # Returns
-/// * >= 0 on success (depends on operation)
-/// * < 0 on error
-///
-/// # Permissions
-/// Most operations require CAP_SYSLOG or CAP_SYS_ADMIN.
+/// syslog(2): read or clear the kernel log, or query it (Linux
+/// do_syslog). Every action needs CAP_SYSLOG, checked first (Linux
+/// check_syslog_permissions with dmesg_restrict = 1); `len` counts only
+/// in the read actions and as the level of CONSOLE_LEVEL.
 pub fn sys_syslog(
     type_: i32,
     buf: crate::uaccess::UserPtr<u8>,
@@ -988,38 +1011,30 @@ pub fn sys_syslog(
 ) -> crate::util::error::KernelResult<i64> {
     use syslog_action::*;
 
-    // Basic validation
-    if len < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Linux check_syslog_permissions with dmesg_restrict = 1
-    // (syslog_action_restricted is then true for every action): all of
-    // them need CAP_SYSLOG
     if !syslog_read_allowed() {
         return Err(KernelError::NotPermitted);
     }
 
     match type_ {
-        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => {
-            // No-op, just return success
-            Ok(0)
-        }
+        SYSLOG_ACTION_CLOSE | SYSLOG_ACTION_OPEN => Ok(0),
 
         SYSLOG_ACTION_READ | SYSLOG_ACTION_READ_ALL | SYSLOG_ACTION_READ_CLEAR => {
-            // Read from kernel log buffer
-            if buf.is_null() || len == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if !crate::uaccess::access_ok(buf.addr(), len as usize) {
-                return Err(KernelError::BadAddress);
-            }
-            let data = match type_ {
-                SYSLOG_ACTION_READ => syslog_read(len as usize)?,
-                _ => syslog_read_all(len as usize, type_ == SYSLOG_ACTION_READ_CLEAR),
+            let Some(len) = syslog_read_len(buf, len)? else {
+                return Ok(0);
             };
-            crate::uaccess::copy_to_user(buf.addr(), &data)?;
-            Ok(data.len() as i64)
+            // Record by record, as Linux: what a faulting copy did
+            // not take is neither consumed nor cleared
+            let mut at = buf.addr();
+            let put = |b: &[u8]| {
+                crate::uaccess::copy_to_user(at, b)?;
+                at += b.len() as u64;
+                Ok(())
+            };
+            let n = match type_ {
+                SYSLOG_ACTION_READ => syslog_read(len, put)?,
+                _ => syslog_read_all(len, type_ == SYSLOG_ACTION_READ_CLEAR, put)?,
+            };
+            Ok(n as i64)
         }
 
         SYSLOG_ACTION_CLEAR => {
@@ -1027,23 +1042,14 @@ pub fn sys_syslog(
             Ok(0)
         }
 
-        SYSLOG_ACTION_CONSOLE_OFF => {
-            // Disable console logging - no-op for now
-            Ok(0)
-        }
-
-        SYSLOG_ACTION_CONSOLE_ON => {
-            // Enable console logging - no-op for now
-            Ok(0)
-        }
+        // hk has one console and no console log level: accepted, no
+        // effect
+        SYSLOG_ACTION_CONSOLE_OFF | SYSLOG_ACTION_CONSOLE_ON => Ok(0),
 
         SYSLOG_ACTION_CONSOLE_LEVEL => {
-            // Set console log level
-            // len parameter is the log level (1-8 typically)
             if !(1..=8).contains(&len) {
                 return Err(KernelError::InvalidArgument);
             }
-            // No-op for now
             Ok(0)
         }
 
@@ -1055,10 +1061,46 @@ pub fn sys_syslog(
     }
 }
 
+/// The length a syslog read action may copy to `buf`, in Linux
+/// do_syslog's order: EINVAL for a NULL buffer or a negative length,
+/// None for a zero length (nothing to read: the action returns 0), then
+/// EFAULT for a range outside user space
+fn syslog_read_len(
+    buf: crate::uaccess::UserPtr<u8>,
+    len: i32,
+) -> crate::util::error::KernelResult<Option<usize>> {
+    let len = usize::try_from(len).map_err(|_| KernelError::InvalidArgument)?;
+    if buf.is_null() {
+        return Err(KernelError::InvalidArgument);
+    }
+    if len == 0 {
+        return Ok(None);
+    }
+    if !crate::uaccess::access_ok(buf.addr(), len) {
+        return Err(KernelError::BadAddress);
+    }
+    Ok(Some(len))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::boxed::Box;
+
+    /// A /dev/kmsg prefix as Linux's simple_strtoul reads it
+    #[test]
+    fn devkmsg_prefixes() {
+        let (user, dfl) = (u16::from(LOG_USER), u16::from(DEFAULT_LEVEL));
+        assert_eq!(devkmsg_prefix(b"hi"), (user, dfl, &b"hi"[..]));
+        assert_eq!(devkmsg_prefix(b"<3>hi"), (user, 3, &b"hi"[..]));
+        assert_eq!(devkmsg_prefix(b"<30>hi"), (3, 6, &b"hi"[..]));
+        // No digit is 0: the kernel facility becomes LOG_USER, level 0
+        assert_eq!(devkmsg_prefix(b"<>hi"), (user, 0, &b"hi"[..]));
+        // A sign, a space or anything else before '>' is no prefix
+        for s in [&b"<+3>hi"[..], b"<3 >hi", b"<3", b"<x>hi", b"< 3>hi"] {
+            assert_eq!(devkmsg_prefix(s), (user, dfl, s));
+        }
+    }
 
     fn texts(b: &LogBuf) -> Vec<Vec<u8>> {
         let (mut s, mut i) = (b.first_seq(), b.first_idx());
@@ -1069,6 +1111,71 @@ mod tests {
             i = n;
         }
         v
+    }
+
+    /// READ_ALL hands records over one at a time; one the copy refuses
+    /// is where READ_CLEAR's clear point stops
+    #[test]
+    fn read_all_stops_at_the_record_its_copy_refused() {
+        let mut b = Box::new(LogBuf::new());
+        b.push(6, 10, b"one");
+        b.push(6, 20, b"two");
+        b.push(6, 30, b"three");
+        let start = (b.first_seq(), b.first_idx());
+        let mut got = Vec::new();
+        let mut calls = 0;
+        let (res, end) = format_from(&b, start, usize::MAX, |t| {
+            calls += 1;
+            if calls == 2 {
+                return Err(KernelError::BadAddress);
+            }
+            got.extend_from_slice(t);
+            Ok(())
+        });
+        assert_eq!(res, Err(KernelError::BadAddress));
+        assert!(got.ends_with(b"one\n") && !got.ends_with(b"two\n"));
+        // "two" and "three" are still there to read from the cursor
+        assert_eq!(end.0, start.0 + 1);
+        let mut rest = Vec::new();
+        let (res, _) = format_from(&b, end, usize::MAX, |t| {
+            rest.extend_from_slice(t);
+            Ok(())
+        });
+        assert_eq!(res, Ok(rest.len()));
+        assert!(rest.windows(4).any(|w| w == b"two\n") && rest.ends_with(b"three\n"));
+    }
+
+    /// READ_ALL leaves out the oldest records when not all fit
+    #[test]
+    fn read_all_keeps_the_newest_that_fit() {
+        let mut b = Box::new(LogBuf::new());
+        b.push(6, 10, b"one");
+        b.push(6, 20, b"two");
+        let start = (b.first_seq(), b.first_idx());
+        let (r, _) = b
+            .read(start.0 + 1, b.read(start.0, start.1).unwrap().1)
+            .unwrap();
+        let mut got = Vec::new();
+        let (res, end) = format_from(&b, start, syslog_len(&r), |t| {
+            got.extend_from_slice(t);
+            Ok(())
+        });
+        assert_eq!(res, Ok(got.len()));
+        assert!(got.ends_with(b"two\n") && !got.windows(4).any(|w| w == b"one\n"));
+        assert_eq!(end.0, start.0 + 2);
+    }
+
+    /// READ takes the rest of a record if it fits, cuts the first one
+    /// of a call to the room, and leaves a later one for the next call
+    #[test]
+    fn read_takes_whole_records_or_a_cut_first_one() {
+        assert_eq!(syslog_piece(30, 0, 30, true), Some((0..30, true)));
+        assert_eq!(syslog_piece(30, 10, 20, false), Some((10..30, true)));
+        assert_eq!(syslog_piece(30, 0, 12, true), Some((0..12, false)));
+        assert_eq!(syslog_piece(30, 12, 12, true), Some((12..24, false)));
+        assert_eq!(syslog_piece(30, 0, 12, false), None);
+        // All of it was returned before: nothing more, and done
+        assert_eq!(syslog_piece(30, 30, 5, false), Some((30..30, true)));
     }
 
     #[test]

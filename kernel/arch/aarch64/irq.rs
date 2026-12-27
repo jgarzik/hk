@@ -38,14 +38,6 @@ impl IrqChipOps for Aarch64Arch {
         super::pci_irq::intx_to_intid(bus, device, function, pin)
     }
 
-    /// Allocate one GICv3 ITS LPI aimed at `cpu` (default DeviceID 0); `None`
-    /// when no ITS node is present in the DTB.
-    fn msi_alloc(cpu: u32) -> Option<(u32, crate::irq::MsiMsg)> {
-        let mut irq = [0u32; 1];
-        let msg = gic_its::alloc_msi(0, cpu, 1, &mut irq)?;
-        Some((irq[0], msg))
-    }
-
     /// Allocate `count` contiguous GICv3 ITS LPIs for PCI Requester ID `dev_id`
     /// aimed at `cpu`; `None` when no ITS is active (graceful INTx fallback).
     fn msi_alloc_dev(

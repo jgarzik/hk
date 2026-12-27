@@ -1,5 +1,6 @@
 //! `SIOCETHTOOL` ioctl dispatch (Linux net/ethtool/ioctl.c)
 
+use crate::util::string::strscpy_pad;
 use alloc::sync::Arc;
 use core::mem::size_of;
 
@@ -311,12 +312,6 @@ fn is_unprivileged_cmd(cmd: u32) -> bool {
     )
 }
 
-fn copy_cstr(dst: &mut [u8], s: &str) {
-    dst.fill(0);
-    let n = s.len().min(dst.len().saturating_sub(1));
-    dst[..n].copy_from_slice(&s.as_bytes()[..n]);
-}
-
 /// Entry point for `SIOCETHTOOL` (Linux `dev_ethtool`)
 pub fn dev_ethtool(net: &NetNamespace, dev_name: &str, useraddr: u64) -> Result<i64, KernelError> {
     let ethcmd = UserPtr::<u32>::new(useraddr).read()?;
@@ -382,10 +377,10 @@ fn build_drvinfo(dev: &NetDevice) -> Result<EthtoolDrvInfo, KernelError> {
     let driver = info.driver.ok_or(KernelError::OperationNotSupported)?;
     let mut out = EthtoolDrvInfo::zeroed();
     out.cmd = ETHTOOL_GDRVINFO;
-    copy_cstr(&mut out.driver, driver.as_str());
-    copy_cstr(&mut out.version, crate::ns::uts::UTS_RELEASE);
+    strscpy_pad(&mut out.driver, driver.as_str().as_bytes());
+    strscpy_pad(&mut out.version, crate::ns::uts::UTS_RELEASE.as_bytes());
     if let Some(p) = dev.parent.get() {
-        copy_cstr(&mut out.bus_info, &p.name());
+        strscpy_pad(&mut out.bus_info, p.name().as_bytes());
     }
     out.n_stats = stats_count(dev) as u32;
     Ok(out)
@@ -699,7 +694,7 @@ fn get_strings(dev: &NetDevice, ptr: UserPtr<EthtoolGstrings>) -> Result<i64, Ke
     let tail = ptr.tail::<[u8; ETH_GSTRING_LEN]>()?;
     for (i, name) in names.iter().enumerate() {
         let mut slot = [0u8; ETH_GSTRING_LEN];
-        copy_cstr(&mut slot, name);
+        strscpy_pad(&mut slot, name.as_bytes());
         tail.offset(i)
             .ok_or(KernelError::BadAddress)?
             .write(&slot)?;

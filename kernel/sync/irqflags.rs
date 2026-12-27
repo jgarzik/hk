@@ -2,6 +2,7 @@
 //! arch primitives (`arch::IrqFlagsOps`)
 
 use core::marker::PhantomData;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::IrqFlagsOps;
 
@@ -121,6 +122,42 @@ impl Drop for IrqSaveGuard {
         if let Some(f) = self.0.take() {
             local_irq_restore(f);
         }
+    }
+}
+
+impl IrqSaveGuard {
+    /// Leave interrupts off and keep the state to go back to in `slot`,
+    /// a word of this CPU's: for a section whose end is in another
+    /// function than its start ([`ParkedIrq::restore`] ends it)
+    #[inline]
+    pub fn park(mut self, slot: &ParkedIrq) {
+        if let Some(f) = self.0.take() {
+            slot.0.store(raw_to_u64(f.0), Ordering::Relaxed);
+        }
+    }
+}
+
+/// The interrupt state an [`IrqSaveGuard`] left behind
+/// ([`IrqSaveGuard::park`]): one CPU's, read and written by that CPU
+/// with interrupts off
+pub struct ParkedIrq(AtomicU64);
+
+impl ParkedIrq {
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// End the section a guard parked here: interrupts as they were
+    /// before it
+    ///
+    /// # Safety
+    /// A guard was parked in this word on the calling CPU, interrupts
+    /// have been off ever since, and it is restored once.
+    #[inline]
+    #[cfg_attr(feature = "lockdep", track_caller)]
+    pub unsafe fn restore(&self) {
+        let raw = raw_from_u64(self.0.load(Ordering::Relaxed));
+        local_irq_restore(IrqFlags(raw, PhantomData));
     }
 }
 

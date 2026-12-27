@@ -227,7 +227,8 @@ pub mod imp {
     use core::mem::offset_of;
     use core::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, Ordering, fence};
 
-    use hk_mod::dma::{DmaAddr, DmaBox, DmaRing, FRAME_SIZE, IoMem, IoRemap};
+    use hk_mod::abi::PAGE_SIZE;
+    use hk_mod::dma::{DmaAddr, DmaBox, DmaRing, IoMem, IoRemap};
     use hk_mod::err::{EIO, ENODEV, ENOMEM, ModResult};
     use hk_mod::pci::{PCI_IRQ_LEGACY, PCI_IRQ_MSI, PCI_IRQ_MSIX, PciDev, PciDriverOps, PciIrq};
     use hk_mod::sync::{Completion, IrqSpinlock, SleepMutex, SpinLock, poll_timeout, udelay};
@@ -1845,7 +1846,7 @@ pub mod imp {
         bufs.try_reserve_exact(n as usize)
             .map_err(|_| UsbError::NoResources)?;
         for i in 0..n as usize {
-            let buf = DmaBox::alloc(dma_mask, FRAME_SIZE, false).ok_or(UsbError::NoResources)?;
+            let buf = DmaBox::alloc(dma_mask, PAGE_SIZE, false).ok_or(UsbError::NoResources)?;
             array.write(i, buf.dma_addr().raw());
             bufs.push(buf);
         }

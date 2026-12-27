@@ -14,6 +14,10 @@ impl Link for Full {
         Err(TxErr::Dropped)
     }
 
+    fn publish(&self, _e: crate::net::tcp::cb::Edges) {}
+
+    fn rx_flush(&self) {}
+
     fn queued(&self) -> usize {
         0
     }

@@ -28,8 +28,6 @@ pub const IPPROTO_TCP: u8 = 6;
 pub const IPPROTO_UDP: u8 = 17;
 
 pub const IP_HLEN_MIN: usize = 20;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IP_HLEN_MAX: usize = 60;
 pub const IP_DEFAULT_TTL: u8 = 64;
 
 /// IPv4 address stored in host byte order.
@@ -118,7 +116,7 @@ static IP_TSTAMPS: [AtomicU32; IDENTS] = [const { AtomicU32::new(0) }; IDENTS];
 /// not leak traffic counts (Linux ip_idents_reserve)
 fn idents_reserve(hash: u32, segs: u32) -> u32 {
     let b = hash as usize & (IDENTS - 1);
-    let now = crate::time::current_ticks() as u32;
+    let now = crate::time::monotonic_ms() as u32;
     let old = IP_TSTAMPS[b].load(Ordering::Relaxed);
     let mut delta = 0;
     if old != now
@@ -890,7 +888,10 @@ pub fn fragment(skb: &SkBuff, mtu: usize) -> Result<Vec<Box<SkBuff>>, KernelErro
         ..Default::default()
     };
     crate::net::inet::options::fragment(&mut later[..ihl], &mut m);
+    // The list is made whole before the first fragment: a push that
+    // grew it would be an allocation with no error path
     let mut out = Vec::new();
+    crate::util::kmem::try_reserve(&mut out, payload.len().div_ceil(room))?;
     let mut off = 0;
     while off < payload.len() {
         let len = room.min(payload.len() - off);

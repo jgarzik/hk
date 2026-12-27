@@ -11,6 +11,7 @@
 
 use crate::arch::paging::{MODULES_SIZE, MODULES_VADDR};
 use crate::arch::{CurrentArch, IoremapOps};
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page::OwnedFrame;
 use crate::mm::alloc::vmalloc::Map;
 use crate::mm::pgtable::ioremap::{vmap_page, vmap_set_prot, vunmap_page};
@@ -19,7 +20,6 @@ use crate::sync::Mutex as SleepMutex;
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
-const PAGE_SIZE: u64 = 4096;
 const PAGES: usize = (MODULES_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;
 const AREA_END: u64 = MODULES_VADDR + MODULES_SIZE;
@@ -114,6 +114,18 @@ impl ModRegion {
         let ptr = core::ptr::with_exposed_provenance_mut::<u8>(self.base as usize);
         // SAFETY: `[base, base + size)` is mapped RW and owned exclusively by `self`.
         unsafe { core::slice::from_raw_parts_mut(ptr, self.size()) }
+    }
+
+    /// The region's bytes.
+    ///
+    /// # Safety
+    /// Nothing writes the region while the slice lives: the module's code
+    /// does not run yet, or the region is sealed.
+    pub unsafe fn as_slice(&self) -> &[u8] {
+        let ptr = core::ptr::with_exposed_provenance::<u8>(self.base as usize);
+        // SAFETY: `[base, base + size)` is mapped and owned by `self`, and
+        // not written during the borrow (the caller's contract)
+        unsafe { core::slice::from_raw_parts(ptr, self.size()) }
     }
 
     /// Seal this region read-only and non-executable (`MOD_RODATA`).

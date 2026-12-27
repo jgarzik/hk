@@ -6,6 +6,8 @@
 
 use crate::mm::pgtable::Pmd;
 use crate::mm::pgtable::ptl::PtLock;
+use crate::mm::{PAGE_SHIFT, PAGE_SIZE};
+use crate::util::error::KernelError;
 
 /// 2MB huge page size
 pub const HUGE_PAGE_SIZE: u64 = 2 * 1024 * 1024;
@@ -15,9 +17,6 @@ pub const HUGE_PAGE_MASK: u64 = HUGE_PAGE_SIZE - 1;
 
 /// Number of 4KB pages in a 2MB huge page
 pub const PAGES_PER_HUGE_PAGE: usize = 512;
-
-/// 4KB page size
-pub const PAGE_SIZE: u64 = 4096;
 
 /// Round down to 2MB boundary
 #[inline]
@@ -79,7 +78,7 @@ pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
         .expect("page table outside RAM")
         .as_pgtable();
     ptp.set_deposit_next(head.deposit_head());
-    head.set_deposit_head((pt >> 12) + 1);
+    head.set_deposit_head((pt >> PAGE_SHIFT) + 1);
 }
 
 /// Take back a table deposited for a 2MB entry of the PMD table holding
@@ -92,7 +91,7 @@ pub fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
     if v == 0 {
         return None;
     }
-    let pt = (v - 1) << 12;
+    let pt = (v - 1) << PAGE_SHIFT;
     let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
@@ -108,7 +107,7 @@ pub fn free_deposits(table: u64) {
     };
     let mut v = tp.as_pgtable().take_deposit_head();
     while v != 0 {
-        let pt = (v - 1) << 12;
+        let pt = (v - 1) << PAGE_SHIFT;
         let ptp = crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(pt))
             .expect("page table outside RAM")
             .as_pgtable();
@@ -130,12 +129,14 @@ pub fn free_deposits(table: u64) {
 /// D8.16, Intel SDM 4.10.2.3); accessed/dirty bits set until then are
 /// kept. Each 4KB frame gets the head's reference count.
 ///
-/// Returns the physical base of the split page; None if `pmd` maps no
-/// 2MB page.
-pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
+/// Ok once `pmd` maps no 2MB page: split here, or split or unmapped by
+/// another (Linux __split_huge_pmd returns nothing). ENOMEM only when
+/// the page had no deposit and no table could be allocated; a caller
+/// never has to look at the entry again to tell the two apart.
+pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Result<(), KernelError> {
     assert_eq!(mm.pgd(), pmd.pgd(), "2MB entry of another mm");
     if !pmd.huge() {
-        return None;
+        return Ok(());
     }
     // The table deposited when the 2MB page was mapped: a split never
     // fails for memory (Linux __split_huge_pmd). Without one, one is
@@ -145,7 +146,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
         let l = crate::mm::pgtable::ptl::pt_lock(mm);
         if !pmd.huge() {
             drop(l);
-            return None;
+            return Ok(());
         }
         if let Some(pt) = withdraw(&pmd, &l).or_else(|| {
             spare
@@ -155,12 +156,13 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
             break (l, pt);
         }
         drop(l);
-        spare = Some(crate::FRAME_ALLOCATOR.alloc_frame()?);
+        let frame = crate::FRAME_ALLOCATOR.alloc_frame();
+        spare = Some(frame.ok_or(KernelError::OutOfMemory)?);
     };
     let Some(old) = clear_huge(&pmd, &l, PMD_SPLITTING) else {
         deposit(&pmd, &l, pt);
         drop(l);
-        return None;
+        return Ok(());
     };
     // All levels (Linux flush_pmd_tlb_range): a table replaces the block
     flush_huge(mm, pmd.addr());
@@ -184,7 +186,7 @@ pub fn split_huge_pmd(mm: &crate::mm::Mm, pmd: Pmd<'_>) -> Option<u64> {
             crate::mm::reclaim::lru::lru_add(base + i * PAGE_SIZE);
         }
     }
-    Some(base)
+    Ok(())
 }
 
 /// The 512 pages of a split anonymous 2MB page each take the head's
@@ -203,7 +205,9 @@ fn split_rmap_locked(base: u64) -> bool {
             pg.set_mapcount(maps);
         }
     }
-    let Some(av) = head.get_anon_vma() else {
+    // SAFETY: the 2MB page is mapped by the entry being split, under
+    // the page-table lock the caller holds: not freed meanwhile
+    let Some(av) = (unsafe { head.get_anon_vma() }) else {
         return false;
     };
     let index = head.index();

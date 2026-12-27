@@ -136,7 +136,7 @@ mod ko {
         MSC_SCAN,
     };
     use hk_mod::input::{InputDev, InputDevBuilder, InputDevOps};
-    use hk_mod::ioport::{inb, outb};
+    use hk_mod::ioport::PortRange;
     use hk_mod::irq::{IrqRegistration, IrqReturn};
     use hk_mod::sync::{IrqSpinlock, OnceSlot, udelay};
     use hk_mod::work::Work;
@@ -144,9 +144,14 @@ mod ko {
 
     use super::{ATKBD_KEYMAP_SIZE, ScancodeDecoder, TRANSLATED_KEYMAP};
 
-    const I8042_DATA: u16 = 0x60;
-    const I8042_STATUS: u16 = 0x64;
-    const I8042_CMD: u16 = 0x64;
+    /// The i8042's data port
+    // SAFETY: the keyboard controller's data port, which this driver
+    // alone drives
+    const I8042_DATA: PortRange = unsafe { PortRange::new(0x60, 1) };
+    /// The i8042's status (read) and command (write) port
+    // SAFETY: the keyboard controller's status and command port, which
+    // this driver alone drives
+    const I8042_CTL: PortRange = unsafe { PortRange::new(0x64, 1) };
 
     const I8042_STR_OBF: u8 = 0x01;
     const I8042_STR_IBF: u8 = 0x02;
@@ -194,7 +199,7 @@ mod ko {
 
     fn wait_write() -> bool {
         for _ in 0..10_000 {
-            if inb(I8042_STATUS) & I8042_STR_IBF == 0 {
+            if I8042_CTL.inb(0) & I8042_STR_IBF == 0 {
                 return true;
             }
             udelay(10);
@@ -204,7 +209,7 @@ mod ko {
 
     fn wait_read() -> bool {
         for _ in 0..10_000 {
-            if inb(I8042_STATUS) & I8042_STR_OBF != 0 {
+            if I8042_CTL.inb(0) & I8042_STR_OBF != 0 {
                 return true;
             }
             udelay(10);
@@ -214,40 +219,40 @@ mod ko {
 
     fn i8042_flush() {
         for _ in 0..64 {
-            if inb(I8042_STATUS) & I8042_STR_OBF == 0 {
+            if I8042_CTL.inb(0) & I8042_STR_OBF == 0 {
                 break;
             }
-            let _ = inb(I8042_DATA);
+            let _ = I8042_DATA.inb(0);
             udelay(10);
         }
     }
 
     fn i8042_init_port1() -> bool {
         // Probe for controller presence (floating bus reads 0xff).
-        if inb(I8042_STATUS) == 0xff {
+        if I8042_CTL.inb(0) == 0xff {
             return false;
         }
         i8042_flush();
         if !wait_write() {
             return false;
         }
-        outb(I8042_CMD, I8042_CMD_CTL_RCTR);
-        let ctr = if wait_read() { inb(I8042_DATA) } else { 0 };
+        I8042_CTL.outb(0, I8042_CMD_CTL_RCTR);
+        let ctr = if wait_read() { I8042_DATA.inb(0) } else { 0 };
         // Enable keyboard IRQ + Set-1 translation, enable KBD port, and disable
         // AUX port + AUX IRQ so stray PS/2 mouse bytes cannot wedge the output buffer.
         let new_ctr = (ctr | I8042_CTR_KBDINT | I8042_CTR_XLATE | I8042_CTR_AUXDIS)
             & !(I8042_CTR_KBDDIS | I8042_CTR_AUXINT);
         if wait_write() {
-            outb(I8042_CMD, I8042_CMD_CTL_WCTR);
+            I8042_CTL.outb(0, I8042_CMD_CTL_WCTR);
             if wait_write() {
-                outb(I8042_DATA, new_ctr);
+                I8042_DATA.outb(0, new_ctr);
             }
         }
         // Enable keyboard scanning; ignore timeout on headless emulators.
         if wait_write() {
-            outb(I8042_DATA, ATKBD_CMD_ENABLE);
+            I8042_DATA.outb(0, ATKBD_CMD_ENABLE);
             if wait_read() {
-                let _ = inb(I8042_DATA);
+                let _ = I8042_DATA.inb(0);
             }
         }
         true
@@ -255,7 +260,7 @@ mod ko {
 
     fn wait_write_short() -> bool {
         for _ in 0..200 {
-            if inb(I8042_STATUS) & I8042_STR_IBF == 0 {
+            if I8042_CTL.inb(0) & I8042_STR_IBF == 0 {
                 return true;
             }
             udelay(10);
@@ -274,18 +279,18 @@ mod ko {
         }
         {
             let _g = shared.hw.lock();
-            if inb(I8042_STATUS) & I8042_STR_IBF != 0 {
+            if I8042_CTL.inb(0) & I8042_STR_IBF != 0 {
                 return;
             }
-            outb(I8042_DATA, ATKBD_CMD_SETLEDS);
+            I8042_DATA.outb(0, ATKBD_CMD_SETLEDS);
         }
         if !wait_write_short() {
             return;
         }
         {
             let _g = shared.hw.lock();
-            if inb(I8042_STATUS) & I8042_STR_IBF == 0 {
-                outb(I8042_DATA, bits);
+            if I8042_CTL.inb(0) & I8042_STR_IBF == 0 {
+                I8042_DATA.outb(0, bits);
             }
         }
     }
@@ -415,11 +420,11 @@ mod ko {
                 let mut spins = 0usize;
                 while count < raw_bytes.len() && spins < 32 {
                     spins += 1;
-                    let status = inb(I8042_STATUS);
+                    let status = I8042_CTL.inb(0);
                     if status & I8042_STR_OBF == 0 {
                         break;
                     }
-                    let data = inb(I8042_DATA);
+                    let data = I8042_DATA.inb(0);
                     if status & I8042_STR_AUXDATA != 0 {
                         // Drain and discard any stray AUX byte so OBF cannot stay wedged.
                         continue;

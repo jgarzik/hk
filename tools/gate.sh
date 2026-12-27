@@ -1,9 +1,9 @@
 #!/bin/bash
 #
 # The full gate (CLAUDE.md), boots in parallel:
-#   1. fmt-check, clippy, clippy-arm and clippy with lockdep (-D
-#      warnings), test and test-arm (host unit tests, x86-64 and
-#      arm64): fail fast
+#   1. fmt-check, unsafe-check (doc/UNSAFE.md audit), clippy and
+#      clippy-arm, each also with lockdep (-D warnings), test and
+#      test-arm (host unit tests, x86-64 and arm64): fail fast
 #   2. build everything the boots need, serially (shared target dirs)
 #   3. check, check-uefi (x86 hosts), check-arm, check-linux, check-linux-arm and the -ci pair
 #      (CI's reference Linux) plus both Debian workloads concurrently
@@ -42,10 +42,13 @@ serial() {
 }
 
 serial fmt-check fmt-check
+serial unsafe-check unsafe-check
 serial clippy clippy "CLIPPY_FLAGS=-D warnings"
 serial clippy-arm clippy-arm "CLIPPY_FLAGS=-D warnings"
-# The LOCKDEP build's code (lockdep, mmcheck, their selftests)
+# The LOCKDEP build's code (lockdep, mmcheck, their selftests), each
+# arch's own
 serial clippy-lockdep clippy "CLIPPY_FLAGS=-D warnings" "CLIPPY_FEATURES=--features lockdep"
+serial clippy-arm-lockdep clippy-arm "CLIPPY_FLAGS=-D warnings" "CLIPPY_FEATURES=--features lockdep"
 serial test test
 serial test-arm test-arm
 serial test-debian test-debian

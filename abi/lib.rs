@@ -8,6 +8,7 @@
 //! - `pod`: plain-old-data (`FromBytes`, `IntoBytes`, `Pod`, `pod!`)
 //! - `module`: ELF module loader descriptors (`KernelSymbol`, `ModVersionInfo`,
 //!   `ThisModule`, `MODULE_NAME_LEN`)
+//! - `hash`: the lockdep class-key string hash (`fnv1a_64`)
 //! - `fs`: `#[repr(C)]` filesystem & buffer-head ABI types and constants
 //! - `drv`: `#[repr(C)]` generic driver ABI types and constants
 //! - `syms`: single-source declarative macros for all exported `hk_*` symbol
@@ -18,6 +19,7 @@
 
 pub mod drv;
 pub mod fs;
+pub mod hash;
 pub mod module;
 pub mod pod;
 pub mod syms;

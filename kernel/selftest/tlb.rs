@@ -1,13 +1,14 @@
 use super::*;
 
 /// TLB canary: the page the reader reads, its progress, what it saw
-static CANARY_VA: AtomicU64 = AtomicU64::new(0);
+static CANARY_VA: core::sync::atomic::AtomicPtr<u64> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
 static CANARY_PHASE: AtomicU64 = AtomicU64::new(0);
 static CANARY_SEEN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn canary_read() -> u64 {
     // SAFETY: the canary's mapped page
-    unsafe { core::ptr::read_volatile(CANARY_VA.load(Ordering::Acquire) as *const u64) }
+    unsafe { core::ptr::read_volatile(CANARY_VA.load(Ordering::Acquire)) }
 }
 
 /// Canary reader (another CPU): read the page often enough that its
@@ -72,8 +73,10 @@ fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u
     use crate::mm::pgtable::ioremap::{ioremap, iounmap, retarget};
     // SAFETY: a frame this test owns and does not touch through the
     // direct map while the uncached alias exists (lockdep self-test)
-    let va = unsafe { ioremap(f1, 4096) }.map_err(|_| ("tlb_canary_ioremap", 0))? as u64;
-    CANARY_VA.store(va, Ordering::Release);
+    let page =
+        unsafe { ioremap(f1, crate::mm::PAGE_SIZE) }.map_err(|_| ("tlb_canary_ioremap", 0))?;
+    let va = page.addr() as u64;
+    CANARY_VA.store(page.cast(), Ordering::Release);
     CANARY_PHASE.store(0, Ordering::Release);
     let r = (|| {
         kthread_run("tlb-canary", Some(cpu), canary_reader)
@@ -95,6 +98,6 @@ fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u
     })();
     // SAFETY: this test's mapping, no longer used (the remote reader
     // is done or gave up)
-    unsafe { iounmap(va as *mut u8, 4096) };
+    unsafe { iounmap(page, crate::mm::PAGE_SIZE) };
     r
 }

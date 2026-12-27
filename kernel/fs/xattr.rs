@@ -107,14 +107,8 @@ fn xattr_flags_ok(flags: i32) -> KernelResult<()> {
     Ok(())
 }
 
-/// sys_setxattr - set an extended attribute value
-///
-/// # Arguments
-/// * `path_ptr` - User pointer to path string
-/// * `name_ptr` - User pointer to attribute name string
-/// * `value_ptr` - User pointer to attribute value
-/// * `size` - Size of the value
-/// * `flags` - XATTR_CREATE or XATTR_REPLACE
+/// sys_setxattr - set an extended attribute value (`flags`:
+/// XATTR_CREATE or XATTR_REPLACE)
 pub fn sys_setxattr(
     path_ptr: UserPtr<u8>,
     name_ptr: UserPtr<u8>,
@@ -223,14 +217,7 @@ fn copy_out(ptr: UserPtr<u8>, buf: &[u8]) -> KernelResult<usize> {
 
 /// sys_getxattr - get an extended attribute value
 ///
-/// # Arguments
-/// * `path_ptr` - User pointer to path string
-/// * `name_ptr` - User pointer to attribute name string
-/// * `value_ptr` - User pointer to buffer for attribute value
-/// * `size` - Size of the buffer (0 to query size needed)
-///
-/// # Returns
-/// Size of attribute value
+/// Returns the size of the value; a `size` of 0 asks for it alone.
 pub fn sys_getxattr(
     path_ptr: UserPtr<u8>,
     name_ptr: UserPtr<u8>,
@@ -295,15 +282,9 @@ fn listxattr_inode(inode: &InodeRef, list_ptr: UserPtr<u8>, size: u64) -> Kernel
     copy_out(list_ptr, &list[..n])
 }
 
-/// sys_listxattr - list extended attribute names
+/// sys_listxattr - list extended attribute names, each NUL-terminated
 ///
-/// # Arguments
-/// * `path_ptr` - User pointer to path string
-/// * `list_ptr` - User pointer to buffer for null-separated attribute names
-/// * `size` - Size of the buffer (0 to query size needed)
-///
-/// # Returns
-/// Total size of attribute names
+/// Returns the size of all the names; a `size` of 0 asks for it alone.
 pub fn sys_listxattr(
     path_ptr: UserPtr<u8>,
     list_ptr: UserPtr<u8>,
@@ -353,10 +334,6 @@ fn removexattr_inode(inode: &InodeRef, name: &[u8]) -> KernelResult<()> {
 }
 
 /// sys_removexattr - remove an extended attribute
-///
-/// # Arguments
-/// * `path_ptr` - User pointer to path string
-/// * `name_ptr` - User pointer to attribute name string
 pub fn sys_removexattr(path_ptr: UserPtr<u8>, name_ptr: UserPtr<u8>) -> KernelResult<()> {
     do_removexattr(path_ptr, name_ptr, true)
 }

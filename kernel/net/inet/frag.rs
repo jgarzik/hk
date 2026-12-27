@@ -23,8 +23,8 @@ use core::sync::atomic::Ordering;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::frag::{
-    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, OverlapPolicy,
-    ecn_bit, frag_cb, reasm_ecn,
+    FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
+    reasm_ecn,
 };
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::peer::InetPeer;
@@ -93,7 +93,7 @@ fn assemble(f: &FragState<Ip4Meta>, last: &Meta) -> Option<Box<SkBuff>> {
         return None;
     }
     let ecn = reasm_ecn(f.ecn)?;
-    let first = f.tree.first()?;
+    let first = f.first()?;
     // The first fragment's link-layer header stays with the datagram.
     let mac = first.mac_header().unwrap_or_default();
     let len = mac.len() + ihl + f.len;
@@ -102,7 +102,7 @@ fn assemble(f: &FragState<Ip4Meta>, last: &Meta) -> Option<Box<SkBuff>> {
     s.put_slice(mac)?;
     s.pull(mac.len())?;
     s.put_slice(&first.head()[..ihl])?;
-    for frag in f.tree.iter() {
+    for frag in f.frags() {
         let c = frag_cb(frag);
         let from = c.hlen as usize;
         let to = s.put((c.end - c.off) as usize)?;
@@ -230,7 +230,6 @@ impl FragTable {
                 first_overhead: ihl,
                 min_first_overhead: crate::net::inet::ipv4::IP_HLEN_MIN,
                 ecn: ecn_bit(tos),
-                overlap: OverlapPolicy::SubsetDup,
             },
         );
         self.dir.add_mem(st.mem - before);
@@ -271,7 +270,7 @@ fn too_far(net: &NetNamespace, st: &mut FragState<Ip4Meta>) -> bool {
     let start = st.meta.rid;
     let end = peer.rid.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     st.meta.rid = end;
-    let far = !st.tree.is_empty() && end.wrapping_sub(start) > max as u32;
+    let far = !st.is_empty() && end.wrapping_sub(start) > max as u32;
     if far {
         net.mib.ip.inc(IPSTATS_MIB_REASMFAILS);
     }
@@ -297,7 +296,7 @@ fn ip_expire(q: Arc<FragQueue>) {
         return;
     }
     let ihl = dead.first_hlen;
-    let Some(first) = dead.tree.first() else {
+    let Some(first) = dead.first() else {
         return;
     };
     // The head has no route: look it up again on the input device, the full
@@ -367,7 +366,6 @@ mod tests {
                 first_overhead: ihl,
                 min_first_overhead: crate::net::inet::ipv4::IP_HLEN_MIN,
                 ecn: ecn_bit(tos),
-                overlap: OverlapPolicy::SubsetDup,
             },
         )
     }

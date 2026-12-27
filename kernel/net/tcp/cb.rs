@@ -1,4 +1,4 @@
-//! The TCP control block (RFC 9293 TCB): an I/O-free state machine
+//! The TCP control block (RFC 9293 TCB): the protocol state machine
 //!
 //! `TcpCb` holds the whole protocol state of one connection: the 11
 //! RFC 9293 states, the send and receive sequence spaces, the queues as
@@ -6,16 +6,19 @@
 //! the write queue of unsent data, the retransmit queue of sent and
 //! unacknowledged segments, the receive queue and the out-of-order
 //! queue), RTT/RTO estimation, congestion state and the timer
-//! deadlines. It never transmits, sleeps or locks: user calls
-//! (`connect`, `send`, `recv`, `close`, ...), segments (`input`, which
-//! takes the received skb) and timer expiry (`on_timer`) only change
-//! state and append what must happen to an [`Out`]: segments to send
-//! (skbs, their TCP header on, but for ports and checksum), wakeups,
-//! errors, shutdown bits, "done" (leave the tables) and timer changes
-//! (`next_timer`). The socket glue (`tcp/mod.rs`) transmits them under
-//! the socket lock and wakes after it; host unit tests (`tcp/tests.rs`)
-//! drive two control blocks over a simulated lossy network with a
-//! virtual clock.
+//! deadlines. It never sleeps or takes a lock: user calls (`connect`,
+//! `send`, `recv`, `close`, ...), segments (`input`, which takes the
+//! received skb) and timer expiry (`on_timer`) change state, send
+//! segments through the caller's [`Out`] (`Out::xmit`: skbs, their TCP
+//! header on, but for ports and checksum, each handed to the `Link` as
+//! it is made, Linux icsk_af_ops->queue_xmit, so the block learns its
+//! fate at once; with no link they collect in `Out::segs`), and leave in
+//! the `Out` what else must happen: wakeups, errors, shutdown bits,
+//! "done" (leave the tables). Its timer deadlines are read after each
+//! step (`deadlines`). The socket glue (`tcp/mod.rs`) runs every step
+//! under the socket lock and applies its `Out` before the step ends;
+//! host unit tests (`tcp/tests.rs`) drive two control blocks over a
+//! simulated lossy network with a virtual clock.
 //!
 //! Time is in milliseconds on any monotonic clock chosen by the caller.
 //! Sequence numbers compare modulo 2^32 (`before`/`after`).
@@ -471,6 +474,14 @@ pub struct Out {
     /// What sends the segments, each as it is made, so that the control
     /// block learns its fate at once (Linux icsk_af_ops->queue_xmit)
     pub link: Option<Arc<dyn Link>>,
+    /// The socket's owner sends: a segment for this host is received
+    /// before the next is made (Linux: process context, where the
+    /// local_bh_enable that ends __dev_queue_xmit runs the receive
+    /// softirq), so none of the connection's waits in a CPU's receive
+    /// queue when the owner lets go and another CPU may send. Not under
+    /// `slock` (Linux: BH off), where it waits for that CPU's receive
+    /// pass
+    pub owner: bool,
     /// Without a `link`, the segments in order, for the caller to send
     /// later (a SYN-ACK before its connection can be found): skbs
     /// holding the TCP header and payload with headroom for the rest,
@@ -507,6 +518,15 @@ pub trait Link: Send + Sync {
     /// confirmation `confirm`, which is cleared once it is routed
     /// (Linux ip_queue_xmit; sock_confirm_neigh)
     fn queue_xmit(&self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr>;
+    /// The owner is about to send a segment: `e` is what an error
+    /// about it is checked against, which may come back before the
+    /// owner's step ends ([`Link::rx_flush`]). Linux tcp_v4_err and
+    /// tcp_v6_err read the socket's fields as its owner has them
+    fn publish(&self, e: Edges);
+    /// Receive what `queue_xmit` sent to this host itself, for a caller
+    /// that holds no spin lock (Linux local_bh_enable in
+    /// __dev_queue_xmit)
+    fn rx_flush(&self);
     /// Bytes of its segments that are still on this host (Linux
     /// sk_wmem_alloc)
     fn queued(&self) -> usize;
@@ -518,6 +538,17 @@ pub trait Link: Send + Sync {
     fn throttle(&self) -> bool;
 }
 
+/// What an ICMP error about a segment is checked against (Linux
+/// tcp_v4_err, tcp_v6_err: sk_state, snd_una and snd_nxt, and a connect
+/// that TCP_FASTOPEN_CONNECT deferred)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edges {
+    pub state: TcpState,
+    pub snd_una: Seq,
+    pub snd_max: Seq,
+    pub defer: bool,
+}
+
 /// Why a segment did not go out
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TxErr {
@@ -527,6 +558,22 @@ pub enum TxErr {
     /// Anything else: no memory, no route, the device down (Linux's
     /// negative ones)
     Failed,
+}
+
+/// One pass of a read (Linux tcp_recvmsg_locked's flags, len, copied and
+/// the peek offset)
+#[derive(Clone, Copy, Debug)]
+pub struct Read {
+    /// Readable bytes to pass over first (MSG_PEEK)
+    pub skip: usize,
+    /// The most bytes to hand over
+    pub max: usize,
+    /// Consume them (not MSG_PEEK)
+    pub take: bool,
+    /// SO_OOBINLINE
+    pub oobinline: bool,
+    /// Bytes this recvmsg copied before
+    pub copied: usize,
 }
 
 /// What tcp_rcv_fastopen_synack teaches the cookie cache
@@ -553,6 +600,7 @@ impl Default for Out {
     fn default() -> Self {
         Self {
             link: None,
+            owner: false,
             segs: SkbHead::new(),
             gfp: Gfp::ATOMIC,
             err: None,
@@ -568,10 +616,25 @@ impl Default for Out {
 }
 
 impl Out {
+    /// The owner sends a segment next: publish `e` for the error that
+    /// may come back for it at once (`Link::publish`). Under `slock`
+    /// an error waits for the lock, and the step's end publishes
+    pub(super) fn sending(&self, e: Edges) {
+        if let (true, Some(l)) = (self.owner, &self.link) {
+            l.publish(e);
+        }
+    }
+
     /// Send `skb`
     pub fn xmit(&mut self, skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
         match &self.link {
-            Some(l) => l.queue_xmit(skb, confirm),
+            Some(l) => {
+                let r = l.queue_xmit(skb, confirm);
+                if self.owner {
+                    l.rx_flush();
+                }
+                r
+            }
             None => {
                 self.segs.push_back(skb);
                 Ok(())
@@ -815,23 +878,6 @@ impl HandshakeState {
             OpenRole::Active(ActiveHandshake {
                 fastopen: ActiveFastOpen::Sent {
                     data: SynData::Sent | SynData::Acked,
-                    ..
-                },
-                ..
-            })
-        )
-    }
-
-    /// True if the peer's SYN-ACK acknowledged our SYN payload
-    /// (Linux `syn_data_acked`).
-    #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "Active Fast Open state query"))]
-    pub const fn syn_data_acked(&self) -> bool {
-        matches!(
-            self.role,
-            OpenRole::Active(ActiveHandshake {
-                fastopen: ActiveFastOpen::Sent {
-                    data: SynData::Acked,
                     ..
                 },
                 ..
@@ -2465,17 +2511,19 @@ impl TcpCb {
 
     /// Like `recv_with`, honoring TCP urgent marks and `SO_OOBINLINE`
     /// (Linux tcp_recvmsg_locked). Returns `(bytes_copied, stopped_at_urg, skipped_oob)`.
-    #[allow(clippy::too_many_arguments)]
     pub fn recv_with_urg(
         &mut self,
-        mut skip: usize,
-        max: usize,
-        take: bool,
-        oobinline: bool,
-        already_copied: usize,
+        r: Read,
         sink: impl FnMut(&[u8]) -> Result<usize, KernelError>,
         out: &mut Out,
     ) -> Result<(usize, bool, usize), KernelError> {
+        let Read {
+            mut skip,
+            max,
+            take,
+            oobinline,
+            copied: already_copied,
+        } = r;
         if max == 0 {
             return Ok((0, false, 0));
         }
@@ -3193,6 +3241,23 @@ impl TcpCb {
 #[cfg(test)]
 mod handshake_tests {
     use super::*;
+
+    impl HandshakeState {
+        /// True if the peer's SYN-ACK acknowledged our SYN payload
+        /// (Linux `syn_data_acked`)
+        pub(crate) const fn syn_data_acked(&self) -> bool {
+            matches!(
+                self.role,
+                OpenRole::Active(ActiveHandshake {
+                    fastopen: ActiveFastOpen::Sent {
+                        data: SynData::Acked,
+                        ..
+                    },
+                    ..
+                })
+            )
+        }
+    }
 
     #[test]
     fn handshake_state_compact_size() {

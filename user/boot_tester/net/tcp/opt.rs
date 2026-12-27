@@ -189,6 +189,8 @@ fn test_opts() {
     );
     t.eq(b"maxseg default", get(TCP_MAXSEG), 536);
     t.eq(b"maxseg small", setint(fd, TCP_MAXSEG, 87), EINVAL);
+    t.eq(b"maxseg large", setint(fd, TCP_MAXSEG, 32768), EINVAL);
+    t.eq(b"maxseg largest", setint(fd, TCP_MAXSEG, 32767), 0);
     setint(fd, TCP_MAXSEG, 1000);
     t.eq(b"maxseg", get(TCP_MAXSEG), 1000);
     setint(fd, TCP_SYNCNT, 3);

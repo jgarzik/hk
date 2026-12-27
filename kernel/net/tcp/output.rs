@@ -248,9 +248,20 @@ impl TcpCb {
         (!(tail && self.fin_queued)).then_some(false)
     }
 
+    /// What an error about a segment sent now is checked against
+    pub fn edges(&self) -> super::cb::Edges {
+        super::cb::Edges {
+            state: self.state,
+            snd_una: self.snd_una,
+            snd_max: self.snd_max,
+            defer: self.handshake.is_deferred(),
+        }
+    }
+
     /// Send `skb`; the congestion window is reduced if the device's queue
     /// drops it (Linux __tcp_transmit_skb)
     fn tx(&mut self, skb: Box<SkBuff>, out: &mut Out) -> Result<(), TxErr> {
+        out.sending(self.edges());
         let r = out.xmit(skb, &mut self.dst_pending_confirm);
         if r == Err(TxErr::Dropped) {
             self.enter_cwr();

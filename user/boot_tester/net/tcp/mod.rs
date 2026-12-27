@@ -6,6 +6,8 @@ mod buf;
 mod close;
 mod comp;
 mod conn;
+mod err6;
+mod errown;
 mod listen;
 mod mem;
 mod mtu;
@@ -36,4 +38,6 @@ pub(super) fn run_tests() {
     tsq::run_tests();
     mtu::run_tests();
     comp::run_tests();
+    err6::run_tests();
+    errown::run_tests();
 }

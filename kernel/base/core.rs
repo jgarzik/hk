@@ -35,10 +35,12 @@ use super::driver::{Bound, Driver};
 use crate::fs::KernelError;
 use crate::fs::chardev::DevId;
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::filesystems::kernfs::{self, Attr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::{self, Attr, KNode};
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::Mutex;
 use crate::sync::{SpinRwLock, Spinlock};
-use crate::util::kalloc::{try_arc, try_arc_cyclic};
+use crate::util::kalloc::try_arc;
+use hk_abi::hash::{FNV1A_64_INIT, fnv1a_64};
 
 static DEVICES: Once<Arc<KNode>> = Once::new();
 static DEV_CHAR: Once<Arc<KNode>> = Once::new();
@@ -100,7 +102,7 @@ struct Added {
 pub type DevData = Arc<dyn Any + Send + Sync>;
 
 /// Dynamic devnode callback for loadable `.ko` drivers.
-pub type DevnodeDynFn = Box<dyn Fn(&Device) -> Option<DevNode> + Send + Sync>;
+pub type DevnodeDynFn = Box<dyn Fn(&Arc<Device>) -> Option<DevNode> + Send + Sync>;
 
 /// Dynamic attribute creation callback for loadable `.ko` drivers.
 pub type AttrsDynFn = Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>;
@@ -193,7 +195,6 @@ pub struct Device {
     pub(super) knode_bus: crate::util::klist::KlistNode,
     /// On `DEVICES_LIST` (Linux kobj.entry in devices_kset)
     kset_link: crate::util::list::Link,
-    me: Weak<Device>,
 }
 
 crate::klist_adapter!(pub DevBus, Device, knode_bus);
@@ -204,11 +205,11 @@ crate::adapter!(DevKset, Device, kset_link);
 struct UeventAttr(Weak<Device>);
 
 impl Attr for UeventAttr {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         if let Some(d) = self.0.upgrade() {
             for kv in d.uevent_env() {
-                out.bytes(&kv);
-                out.bytes(b"\n");
+                let _ = out.write_bytes(&kv);
+                let _ = out.write_bytes(b"\n");
             }
         }
         Ok(())
@@ -292,7 +293,7 @@ impl Device {
     }
 
     /// devtmpfs name and mode (Linux device_get_devnode)
-    pub fn devnode(&self) -> DevNode {
+    pub fn devnode(self: &Arc<Self>) -> DevNode {
         if let Some(f) = self.devnode_fn
             && let Some(n) = f(self)
         {
@@ -362,7 +363,7 @@ impl Device {
     }
 
     /// Environment of the device's uevents (Linux dev_uevent)
-    pub fn uevent_env(&self) -> Vec<Vec<u8>> {
+    pub fn uevent_env(self: &Arc<Self>) -> Vec<Vec<u8>> {
         let mut env = Vec::new();
         let mut kv = |args: core::fmt::Arguments<'_>| {
             let mut s = String::new();
@@ -370,8 +371,8 @@ impl Device {
             env.push(s.into_bytes());
         };
         if let Some(dt) = self.devt {
-            kv(format_args!("MAJOR={}", dt.major));
-            kv(format_args!("MINOR={}", dt.minor));
+            kv(format_args!("MAJOR={}", dt.major()));
+            kv(format_args!("MINOR={}", dt.minor()));
             let n = self.devnode();
             kv(format_args!("DEVNAME={}", n.name));
             if n.mode != 0 {
@@ -426,7 +427,7 @@ impl Device {
 
     /// Linux device_add: each step it completes is recorded, so a
     /// failure undoes exactly those (Linux's error unwinding)
-    fn add(&self, attrs_dyn: Option<AttrsDynFn>) -> Result<(), KernelError> {
+    fn add(self: &Arc<Self>, attrs_dyn: Option<AttrsDynFn>) -> Result<(), KernelError> {
         let name = self.name();
         let ns = self.ns();
         let dir = {
@@ -438,8 +439,7 @@ impl Device {
         };
         self.kobj.call_once(|| dir.clone());
         self.added.lock().dir = true;
-        dir.create_file(b"uevent", 0o644, try_arc(UeventAttr(self.me.clone()))?)?;
-        let me = self.me.upgrade().expect("device alive");
+        dir.create_file(b"uevent", 0o644, try_arc(UeventAttr(Arc::downgrade(self)))?)?;
         if let Some(ref c) = self.class {
             let cdir = c.try_dir().ok_or(KernelError::NoDevice)?;
             dir.create_link(b"subsystem", &cdir)?;
@@ -454,10 +454,10 @@ impl Device {
                 b"dev",
                 0o444,
                 kernfs::show(move |o| {
-                    let _ = writeln!(o, "{}:{}", dt.major, dt.minor);
+                    let _ = writeln!(o, "{}:{}", dt.major(), dt.minor());
                 }),
             )?;
-            let mm = alloc::format!("{}:{}", dt.major, dt.minor);
+            let mm = alloc::format!("{}:{}", dt.major(), dt.minor());
             self.sys_dev_dir().create_link(mm.as_bytes(), &dir)?;
             self.added.lock().sys_dev = true;
             let n = self.devnode();
@@ -466,21 +466,21 @@ impl Device {
             self.added.lock().devnode = true;
         }
         if let Some(f) = self.attrs {
-            f(&me)?;
+            f(self)?;
         }
         if let Some(f) = attrs_dyn {
-            f(&me)?;
+            f(self)?;
         }
         if let Some(ref b) = self.bus {
-            b.add_device(&me)?;
+            b.add_device(self)?;
             self.added.lock().bus = true;
         }
-        DEVICES_LIST.lock().push_back(me.clone());
+        DEVICES_LIST.lock().push_back(self.clone());
         self.added.lock().listed = true;
         super::uevent::uevent(self, super::uevent::Action::Add);
         self.added.lock().announced = true;
         if self.bus.as_deref().is_some_and(|b| b.autoprobe()) {
-            super::dd::device_attach(&me);
+            super::dd::device_attach(self);
         }
         Ok(())
     }
@@ -531,7 +531,7 @@ impl Device {
                 crate::fs::filesystems::ramfs::devtmpfs::device_del(&self.devnode().name);
             }
             if a.sys_dev {
-                let mm = alloc::format!("{}:{}", dt.major, dt.minor);
+                let mm = alloc::format!("{}:{}", dt.major(), dt.minor());
                 self.sys_dev_dir().remove_child(mm.as_bytes());
             }
         }
@@ -558,33 +558,27 @@ impl Device {
     }
 }
 
-/// Create and register a device (Linux device_create)
-pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
+/// Allocate the `Device` object in its own stack frame so the temporary
+/// `Device` struct is popped before `Device::add` runs (which can probe
+/// drivers and create child devices recursively, e.g. USB root hub ->
+/// interface -> ports).
+#[inline(never)]
+fn alloc_device(info: DeviceInfo<'_>) -> Result<(Arc<Device>, Option<AttrsDynFn>), KernelError> {
     let attrs_dyn = info.attrs_dyn;
     let depth = info.parent.map_or(0, |p| p.depth.saturating_add(1));
+    // The device lock's class: one per (depth, bus, class, type), the
+    // names separated by bytes no name holds
     let lock_key = {
-        let mut h = 0xcbf2_9ce4_8422_2325u64 ^ u64::from(depth);
-        if let Some(ref b) = info.bus {
-            for &byte in b.name.as_bytes() {
-                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
+        let bus = info.bus.as_ref().map_or("", |b| &b.name);
+        let class = info.class.as_ref().map_or("", |c| &c.name);
+        let dt = info.devtype.or(info.devtype_owned.as_deref()).unwrap_or("");
+        let mut h = FNV1A_64_INIT ^ u64::from(depth);
+        for part in [bus.as_bytes(), &[0xff], class.as_bytes(), &[0xfe]] {
+            h = fnv1a_64(h, part);
         }
-        h = (h ^ 0xff).wrapping_mul(0x100_0000_01b3);
-        if let Some(ref c) = info.class {
-            for &byte in c.name.as_bytes() {
-                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        h = (h ^ 0xfe).wrapping_mul(0x100_0000_01b3);
-        let dt = info.devtype.or(info.devtype_owned.as_deref());
-        if let Some(dt) = dt {
-            for &byte in dt.as_bytes() {
-                h = (h ^ u64::from(byte)).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        h
+        fnv1a_64(h, dt.as_bytes())
     };
-    let d = try_arc_cyclic(|me| Device {
+    let d = try_arc(Device {
         name: SpinRwLock::new(Arc::from(info.name.as_str())),
         parent: info.parent.cloned(),
         depth,
@@ -609,8 +603,13 @@ pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
         bound: Spinlock::new(None),
         knode_bus: crate::util::klist::KlistNode::new(),
         kset_link: crate::util::list::Link::new(),
-        me: me.clone(),
     })?;
+    Ok((d, attrs_dyn))
+}
+
+/// Create and register a device (Linux device_create)
+pub fn device_create(info: DeviceInfo<'_>) -> Result<Arc<Device>, KernelError> {
+    let (d, attrs_dyn) = alloc_device(info)?;
     if let Err(e) = d.add(attrs_dyn) {
         d.undo();
         return Err(e);

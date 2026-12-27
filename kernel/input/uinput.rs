@@ -7,6 +7,7 @@
 //! `write()`, discover the created sysfs name via `UI_GET_SYSNAME`, and read
 //! back device-directed `EV_LED`/`EV_SND` events via `read()`/`poll()`.
 
+use crate::util::string::until_nul;
 use alloc::string::String;
 use alloc::sync::Arc;
 use core::mem::size_of;
@@ -24,6 +25,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::uaccess::{copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
+use crate::util::kfifo::Kfifo;
 use crate::util::pod::{FromBytes, IntoBytes};
 
 use super::codes::{
@@ -36,7 +38,7 @@ use super::{
 };
 
 /// Linux `UINPUT_MINOR` (include/linux/miscdevice.h).
-const UINPUT_MINOR: u16 = 223;
+const UINPUT_MINOR: u32 = 223;
 /// Linux `UINPUT_VERSION` (include/uapi/linux/uinput.h).
 const UINPUT_VERSION: u32 = 5;
 const UINPUT_MAX_NAME_SIZE: usize = 80;
@@ -79,60 +81,11 @@ crate::pod!(
     UinputUserDev { name, id, ff_effects_max, absmax, absmin, absfuzz, absflat };
 );
 
-fn cstr_from_buf(buf: &[u8]) -> String {
-    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    String::from_utf8_lossy(&buf[..len]).into_owned()
-}
-
-struct FeedbackRing {
-    buf: alloc::boxed::Box<[InputEvent; FEEDBACK_RING_CAP]>,
-    head: usize,
-    tail: usize,
-}
-
-impl FeedbackRing {
-    fn try_new() -> Result<Self, KernelError> {
-        let buf = crate::util::kalloc::try_box_array(|| InputEvent {
-            tv_sec: 0,
-            tv_usec: 0,
-            type_: 0,
-            code: 0,
-            value: 0,
-        })?;
-        Ok(Self {
-            buf,
-            head: 0,
-            tail: 0,
-        })
-    }
-
-    fn is_empty(&self) -> bool {
-        self.head == self.tail
-    }
-
-    fn push(&mut self, ev: InputEvent) {
-        let mask = FEEDBACK_RING_CAP - 1;
-        let next = (self.head + 1) & mask;
-        if next == self.tail {
-            self.tail = (self.tail + 1) & mask;
-        }
-        self.buf[self.head] = ev;
-        self.head = next;
-    }
-
-    fn pop(&mut self) -> Option<InputEvent> {
-        if self.head == self.tail {
-            return None;
-        }
-        let ev = self.buf[self.tail];
-        self.tail = (self.tail + 1) & (FEEDBACK_RING_CAP - 1);
-        Some(ev)
-    }
-}
-
 /// Shared feedback channel from `InputDevOps::event` back to the uinput fd reader.
 struct UinputFeedback {
-    ring: IrqSpinlock<FeedbackRing>,
+    /// Events for the fd's reader; a new one pushes the oldest out of
+    /// a full ring
+    ring: IrqSpinlock<Kfifo<InputEvent, FEEDBACK_RING_CAP>>,
     wq: WaitQueue,
     created: AtomicBool,
 }
@@ -147,7 +100,12 @@ impl InputDevOps for UinputFeedback {
             code,
             value,
         };
-        self.ring.lock().push(ev);
+        let mut ring = self.ring.lock();
+        if ring.is_full() {
+            ring.skip();
+        }
+        ring.put(ev);
+        drop(ring);
         self.wq.wake_all();
         Ok(())
     }
@@ -207,11 +165,7 @@ impl UinputFile {
             input_unregister_device(&dev);
         }
         st.reset_in_place();
-        {
-            let mut ring = feedback.ring.lock();
-            ring.head = 0;
-            ring.tail = 0;
-        }
+        feedback.ring.lock().reset();
         feedback.wq.wake_all();
     }
 }
@@ -219,18 +173,13 @@ impl UinputFile {
 struct UinputCharDevice;
 
 impl CharDevice for UinputCharDevice {
-    fn name(&self) -> &str {
-        "uinput"
-    }
-
     fn can_poll(&self) -> bool {
         true
     }
 
     fn open(&self, file: &File) -> Result<(), KernelError> {
-        let ring = FeedbackRing::try_new()?;
         let feedback = try_arc(UinputFeedback {
-            ring: IrqSpinlock::new(ring),
+            ring: IrqSpinlock::new(Kfifo::new(InputEvent::default())),
             wq: WaitQueue::new(),
             created: AtomicBool::new(false),
         })?;
@@ -265,7 +214,7 @@ impl CharDevice for UinputCharDevice {
                 return Err(KernelError::NoDevice);
             }
             while to.len() >= ev_sz {
-                let ev = uf.feedback.ring.lock().pop();
+                let ev = uf.feedback.ring.lock().get();
                 let Some(ev) = ev else {
                     break;
                 };
@@ -330,7 +279,7 @@ impl CharDevice for UinputCharDevice {
         if n != legacy_sz {
             return Err(KernelError::BadAddress);
         }
-        let name = cstr_from_buf(&buf[..UINPUT_MAX_NAME_SIZE]);
+        let name = String::from_utf8_lossy(until_nul(&buf[..UINPUT_MAX_NAME_SIZE])).into_owned();
         if name.is_empty() {
             return Err(KernelError::InvalidArgument);
         }
@@ -361,8 +310,8 @@ impl CharDevice for UinputCharDevice {
         Ok(legacy_sz)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        let Some(uf) = file.private_arc::<UinputFile>() else {
+    fn poll<'f>(&self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        let Some(uf) = file.private_ref::<UinputFile>() else {
             return 0;
         };
         if let Some(pt) = pt {
@@ -397,7 +346,7 @@ impl CharDevice for UinputCharDevice {
             // UI_DEV_SETUP
             (3, IocDir::Write) => {
                 let setup: UinputSetup = get_user(arg)?;
-                let name = cstr_from_buf(&setup.name);
+                let name = String::from_utf8_lossy(until_nul(&setup.name)).into_owned();
                 if name.is_empty() {
                     return Err(KernelError::InvalidArgument);
                 }

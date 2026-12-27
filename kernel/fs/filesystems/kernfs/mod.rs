@@ -47,17 +47,19 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::RwSem;
 use crate::sync::SpinRwLock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::error::KernelError;
+use crate::util::hash::hash_64;
 use crate::util::kalloc::{arc_nofail, try_arc};
 
 /// Serializes changes to the tree's shape
 static KERNFS_RWSEM: RwSem<()> = RwSem::new(());
 
 /// Largest show() output and store() input (Linux PAGE_SIZE)
-pub const ATTR_MAX: usize = 4096;
+pub const ATTR_MAX: usize = crate::mm::PAGE_SIZE as usize;
 
 /// Active count bias of a deactivated node (Linux KN_DEACTIVATED_BIAS)
 const DEACTIVATED: i32 = i32::MIN / 2;
@@ -65,13 +67,12 @@ const DEACTIVATED: i32 = i32::MIN / 2;
 /// Next inode number (Linux kernfs IDR; 1 is the root)
 static NEXT_INO: AtomicU64 = AtomicU64::new(1);
 
-/// Output of a show() (Linux sysfs_emit buffer)
-pub use crate::util::textbuf::TextBuf as SysBuf;
-
 /// A text attribute (Linux sysfs_ops show/store)
 pub trait Attr: Send + Sync {
-    /// Produce the whole value (at most `ATTR_MAX - 1` bytes are kept)
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError>;
+    /// Produce the whole value (at most [`Attr::max_show_len`] bytes are kept,
+    /// unbounded when `None`); run again with a larger buffer if a write did
+    /// not fit
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError>;
 
     /// Consume one write: bytes accepted
     fn store(&self, data: &[u8]) -> Result<usize, KernelError> {
@@ -85,6 +86,20 @@ pub trait Attr: Send + Sync {
     /// [`Attr::store`].
     fn store_node(&self, _kn: &KNode, data: &[u8]) -> Result<usize, KernelError> {
         self.store(data)
+    }
+
+    /// The longest write the file takes, whole or not at all (Linux
+    /// kernfs_ops.atomic_write_len: E2BIG past it); 0 for a file whose
+    /// longer writes are cut to `ATTR_MAX` and reported short (sysfs)
+    fn atomic_write_len(&self) -> usize {
+        0
+    }
+
+    /// Largest `show()` output kept (Linux `sysfs_kf_seq_show` caps sysfs
+    /// attributes at `ATTR_MAX - 1`; `None` for unbounded seq_files such as
+    /// cgroup control files, Linux `cgroup_seqfile_show`).
+    fn max_show_len(&self) -> Option<usize> {
+        Some(ATTR_MAX - 1)
     }
 }
 
@@ -180,15 +195,15 @@ pub trait BinAttr: Send + Sync {
 /// Read-only attribute from a closure
 pub struct ShowFn<F>(pub F);
 
-impl<F: Fn(&mut SysBuf) + Send + Sync> Attr for ShowFn<F> {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+impl<F: Fn(&mut SeqBuf) + Send + Sync> Attr for ShowFn<F> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         (self.0)(out);
         Ok(())
     }
 }
 
 /// Read-only attribute showing `f()`
-pub fn show(f: impl Fn(&mut SysBuf) + Send + Sync + 'static) -> Arc<dyn Attr> {
+pub fn show(f: impl Fn(&mut SeqBuf) + Send + Sync + 'static) -> Arc<dyn Attr> {
     arc_nofail(ShowFn(f))
 }
 
@@ -241,7 +256,7 @@ pub enum Kind {
 }
 
 /// Attributes set on a node by chmod, chown or utimes (Linux struct
-/// kernfs_iattrs), unified onto VFS [`crate::fs::inode::Iattr`]: every
+/// kernfs_iattrs), as the VFS's [`crate::fs::inode::Iattr`]: every
 /// inode made for the node starts from them.
 pub use crate::fs::inode::Iattr;
 
@@ -279,13 +294,15 @@ pub struct KNode {
     priv_data: Option<Arc<dyn core::any::Any + Send + Sync>>,
 }
 
-/// Linux kernfs_name_hash: positions 0, 1 and i32::MAX are reserved
-fn name_hash(name: &[u8]) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for &b in name {
-        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
-    }
-    let h = h & 0x7fff_ffff;
+/// Linux kernfs_name_hash (init_name_hash of the namespace,
+/// partial_name_hash per byte, end_name_hash): positions 0, 1 and
+/// i32::MAX are reserved
+fn name_hash(name: &[u8], ns: u64) -> u32 {
+    let h = name.iter().fold(ns, |h, &b| {
+        let c = u64::from(b);
+        h.wrapping_add(c << 4).wrapping_add(c >> 4).wrapping_mul(11)
+    });
+    let h = hash_64(h, 32) & 0x7fff_ffff;
     if h < 2 {
         h + 2
     } else if h >= i32::MAX as u32 {
@@ -296,7 +313,7 @@ fn name_hash(name: &[u8]) -> u32 {
 }
 
 fn key(name: &[u8], ns: u64) -> Key {
-    (name_hash(name), ns, name.to_vec())
+    (name_hash(name, ns), ns, name.to_vec())
 }
 
 /// An active reference: the node is not removed while it is held
@@ -899,9 +916,6 @@ mod tests {
     /// Linux kernfs_drain, then the ops are gone: a removed binary
     /// attribute no longer holds its object, though the node lives on
     #[test]
-    // The kernfs locks reach aarch64 per-CPU and IRQ-state registers,
-    // which a host (EL0) test cannot read
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn removed_bin_drops_ops() {
         let root = KNode::new_root();
         let ops: Arc<dyn BinAttr> = Arc::new(Probe);
@@ -918,7 +932,6 @@ mod tests {
     /// A break that went through a pointer lets a remover by, then counts
     /// again, and keeps no reference to the node
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn break_as_a_pointer() {
         let root = KNode::new_root();
         let kn = root.create_bin(b"delete", 0o200, Arc::new(Probe)).unwrap();

@@ -7,9 +7,11 @@
 //!
 //! ## Key Concepts
 //!
-//! - **UID/GID mapping**: Maps IDs from this namespace to parent namespace IDs
-//! - **Capability set**: A process has all capabilities within its user namespace
-//! - **Owner**: The user who created the namespace (in the parent namespace)
+//! - **UID/GID mapping**: maps IDs of this namespace to kernel IDs (the
+//!   initial namespace's), as Linux kuid_t/kgid_t
+//! - **Capabilities**: a user namespace grants none; every check is
+//!   against the caller's one capability set (BUGS.md)
+//! - **Owner**: the kernel uid of the task that created the namespace
 //!
 //! ## Linux Compatibility
 //!
@@ -17,16 +19,17 @@
 //! - A new user namespace starts with an unmapped state
 //! - UID/GID maps are set via `/proc/<pid>/uid_map` and `/proc/<pid>/gid_map`
 //! - Mappings can only be set once
-//! - A process is root (UID 0) in its own user namespace
 //!
 //! ## Locking
 //!
-//! - `UserNamespace.uid_map.extents`: SpinRwLock
-//! - `UserNamespace.gid_map.extents`: SpinRwLock
+//! - `UserNamespace.uid_map.inner`: SpinRwLock (the extents)
+//! - `UserNamespace.gid_map.inner`: SpinRwLock (the extents and
+//!   `setgroups_denied`)
 
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kstrtox::kstrtouint;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use spin::LazyLock;
@@ -43,12 +46,14 @@ pub const MAX_USER_NS_LEVEL: u32 = 32;
 
 /// UID/GID mapping extent
 ///
-/// Maps a range of IDs from this namespace to the parent namespace.
+/// Maps a range of IDs of this namespace to kernel IDs.
 #[derive(Debug, Clone, Copy)]
 pub struct UidGidExtent {
     /// First ID in this namespace
     pub first: u32,
-    /// First ID in the parent namespace
+    /// First kernel ID: `write_id_map` translates the parent-namespace
+    /// ID written to the map file through the parent's map (Linux
+    /// map_write)
     pub lower_first: u32,
     /// Number of consecutive IDs in the range
     pub count: u32,
@@ -67,7 +72,7 @@ struct UidGidMapInner {
 /// UID/GID map
 ///
 /// Contains a set of extents that define the mapping between
-/// IDs in this namespace and IDs in the parent namespace.
+/// IDs in this namespace and kernel IDs.
 #[derive(Default)]
 pub struct UidGidMap {
     inner: SpinRwLock<UidGidMapInner>,
@@ -107,7 +112,7 @@ impl UidGidMap {
         None
     }
 
-    /// Map an ID from this namespace to the parent namespace
+    /// Map an ID of this namespace to its kernel ID (Linux map_id_down)
     ///
     /// Returns None if the ID is not mapped.
     pub fn map_id_down(&self, id: u32) -> Option<u32> {
@@ -120,7 +125,7 @@ impl UidGidMap {
         None
     }
 
-    /// Map an ID from the parent namespace to this namespace
+    /// Map a kernel ID to this namespace's ID (Linux map_id_up)
     ///
     /// Returns None if the ID is not mapped.
     pub fn map_id_up(&self, id: u32) -> Option<u32> {
@@ -133,14 +138,7 @@ impl UidGidMap {
         None
     }
 
-    /// Set the mapping (can only be done once)
-    ///
-    /// # Arguments
-    /// * `new_extents` - Vector of mapping extents
-    ///
-    /// # Returns
-    /// * `Ok(())` - Mapping set successfully
-    /// * `Err(errno)` - If mapping already set or invalid
+    /// Set the mapping (can only be done once: EPERM if already set)
     pub fn set_mapping(&self, new_extents: Vec<UidGidExtent>) -> Result<(), KernelError> {
         let mut inner = self.inner.write();
         if !inner.extents.is_empty() {
@@ -205,28 +203,30 @@ impl UidGidMap {
 const UID_GID_MAP_MAX_EXTENTS: usize = 340;
 
 /// Parse `/proc/<pid>/{uid,gid}_map` lines (`<first> <lower_first> <count>`)
+///
+/// Matches Linux `map_write` (`kernel/user_namespace.c`): splits on `\n`
+/// and rejects empty or blank lines; only a single trailing `\n` at the
+/// end of the write is stripped.
 fn parse_id_map(text: &str) -> Result<Vec<UidGidExtent>, KernelError> {
     let mut extents: Vec<UidGidExtent> = Vec::new();
-    for line in text.lines() {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    for line in body.split('\n') {
         let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
         if extents.len() >= UID_GID_MAP_MAX_EXTENTS {
             return Err(KernelError::InvalidArgument);
         }
         let mut parts = line.split_ascii_whitespace();
         let first: u32 = parts
             .next()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| kstrtouint(s.as_bytes(), 10).ok())
             .ok_or(KernelError::InvalidArgument)?;
         let lower_first: u32 = parts
             .next()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| kstrtouint(s.as_bytes(), 10).ok())
             .ok_or(KernelError::InvalidArgument)?;
         let count: u32 = parts
             .next()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| kstrtouint(s.as_bytes(), 10).ok())
             .ok_or(KernelError::InvalidArgument)?;
         if parts.next().is_some() || count == 0 {
             return Err(KernelError::InvalidArgument);
@@ -277,7 +277,7 @@ pub struct UserNamespace {
     /// Parent namespace (None for init_user_ns)
     pub parent: Option<Arc<UserNamespace>>,
 
-    /// Creator's UID in the parent namespace
+    /// Creator's kernel uid (Linux user_namespace.owner)
     pub owner: u32,
 
     /// Its inode number and nsfs dentry (Linux ns)
@@ -307,15 +307,8 @@ impl UserNamespace {
     /// Clone this namespace (create a child namespace)
     ///
     /// Called when a process unshares or clones with CLONE_NEWUSER.
-    /// The child namespace starts with no UID/GID mappings.
-    ///
-    /// # Arguments
-    /// * `parent` - The parent namespace (self as Arc)
-    ///
-    /// # Returns
-    /// * `Ok(Arc<UserNamespace>)` - New child namespace
-    /// * `Err(ENOSPC)` - If max nesting level exceeded (Linux
-    ///   create_user_ns)
+    /// The child namespace starts with no UID/GID mappings. ENOSPC past
+    /// the maximum nesting level (Linux create_user_ns).
     pub fn clone_ns(parent: &Arc<UserNamespace>) -> Result<Arc<Self>, KernelError> {
         if !may_nest(parent.level) {
             return Err(KernelError::NoSpace);
@@ -339,10 +332,8 @@ impl UserNamespace {
         Ok(ns)
     }
 
-    /// Get the effective UID in the init namespace
-    ///
-    /// Maps the given UID through all ancestor namespaces to get
-    /// the kernel-visible UID.
+    /// The uid `kuid` has in this namespace, None if it has none (Linux
+    /// from_kuid)
     #[expect(
         clippy::wrong_self_convention,
         reason = "matches Linux from_kuid(ns, kuid)"
@@ -351,9 +342,8 @@ impl UserNamespace {
         self.uid_map.map_id_up(kuid)
     }
 
-    /// Get the kernel UID from a namespace UID
-    ///
-    /// Maps a UID from this namespace through to the init namespace.
+    /// The kernel uid of this namespace's `uid`, None if it is not
+    /// mapped (Linux make_kuid)
     pub fn to_kuid(&self, uid: u32) -> Option<u32> {
         self.uid_map.map_id_down(uid)
     }
@@ -368,7 +358,8 @@ impl UserNamespace {
         self.from_kuid(kuid).unwrap_or(OVERFLOWUID)
     }
 
-    /// Get the effective GID in the init namespace
+    /// The gid `kgid` has in this namespace, None if it has none (Linux
+    /// from_kgid)
     #[expect(
         clippy::wrong_self_convention,
         reason = "matches Linux from_kgid(ns, kgid)"
@@ -487,7 +478,8 @@ impl UserNamespace {
         })
     }
 
-    /// Get the kernel GID from a namespace GID
+    /// The kernel gid of this namespace's `gid`, None if it is not
+    /// mapped (Linux make_kgid)
     pub fn to_kgid(&self, gid: u32) -> Option<u32> {
         self.gid_map.map_id_down(gid)
     }
@@ -530,5 +522,23 @@ mod tests {
         assert_eq!(p.map_id_range_down(2, 5), Some(1002));
         assert_eq!(p.map_id_range_down(9, 2), None);
         assert_eq!(p.map_id_range_down(50, 1), None);
+    }
+
+    #[test]
+    fn parse_id_map_rejects_blank_lines() {
+        let inval = KernelError::InvalidArgument;
+        for bad in [
+            "",
+            "\n",
+            "\n0 0 1\n",
+            "0 0 1\n\n",
+            "0 0 1\n\n1 1 1\n",
+            "   \n0 0 1\n",
+        ] {
+            assert_eq!(parse_id_map(bad).err(), Some(inval), "{bad:?}");
+        }
+        assert_eq!(parse_id_map("0 0 1").unwrap().len(), 1);
+        assert_eq!(parse_id_map("0 0 1\n").unwrap().len(), 1);
+        assert_eq!(parse_id_map("0 0 1\n1 1 1\n").unwrap().len(), 2);
     }
 }

@@ -93,10 +93,14 @@ pub trait CgroupSubsysOps: Send + Sync {
 
     /// Commit a task's move into a cgroup (Linux ss->attach, void):
     /// cannot fail, since the threads before it have already moved;
-    /// refusing belongs in `can_attach`
+    /// refusing belongs in `can_attach`. Called under a spin lock (the
+    /// task's `Task.cgroup` in a migration, the cgroup's `tasks` when
+    /// subtree_control enables the controller): it neither sleeps nor
+    /// allocates.
     fn attach(&self, _css: &CgroupSubsysState, _pid: Pid) {}
 
-    /// Called when a task is detached from a cgroup
+    /// A task leaves a cgroup, or the controller is disabled for the
+    /// cgroup it is in; called as `attach` is
     fn detach(&self, _css: &CgroupSubsysState, _pid: Pid) {}
 
     /// Admit a new task into this cgroup before it exists (Linux

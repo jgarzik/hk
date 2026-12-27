@@ -455,21 +455,28 @@ pub fn exec_task_fd() -> KernelResult<()> {
     Ok(())
 }
 
-/// Give the calling task a private copy of its table (Linux
-/// unshare_fd): the new table is installed and returned, while tasks
-/// still sharing the old one through CLONE_FILES keep it. EBADF if it
-/// has none, ENOMEM.
-pub fn unshare_task_fd() -> Result<Arc<Files>, KernelError> {
+/// A private copy of the caller's table if it is shared through
+/// CLONE_FILES (Linux unshare_fd: count > 1), not yet installed: tasks
+/// sharing the old one keep it. None for a table that is the caller's
+/// alone (it keeps its lock-owner identity) or a caller without one;
+/// ENOMEM, EMFILE.
+pub fn unshare_fd() -> KernelResult<Option<Arc<Files>>> {
+    match current().files() {
+        Some(old) if old.shared() => try_arc(old.dup_fd()?).map(Some),
+        _ => Ok(None),
+    }
+}
+
+/// The caller's table made private (close_range's
+/// CLOSE_RANGE_UNSHARE): [`unshare_fd`]'s copy installed, or the table
+/// it has alone. EBADF if it has none, ENOMEM, EMFILE.
+pub fn unshare_task_fd() -> KernelResult<Arc<Files>> {
     let me = current();
     let old = me.files().ok_or(KernelError::BadFd)?;
-    // Only a shared table is copied (Linux unshare_fd: count > 1), so a
-    // private one keeps its lock-owner identity
-    if !old.shared() {
+    let Some(new) = unshare_fd()? else {
         return Ok(old);
-    }
-    let new = try_arc(old.dup_fd()?)?;
+    };
     init_task_fd(&me, new.clone());
-    drop(old);
     Ok(new)
 }
 

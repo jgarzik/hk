@@ -28,8 +28,9 @@ use crate::fs::pageio::buffer::{
     self, BufferHead, GetBlock, folio_buffers, folio_end_read, folio_end_writeback,
     folio_start_writeback, folio_wait_writeback, guard_bio_eod_folio, ring,
 };
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page::FolioLock;
-use crate::mm::cache::filemap::{self, PAGE_SIZE};
+use crate::mm::cache::filemap;
 use crate::util::error::KernelError;
 
 /// The disk run a page's first blocks map to: its first block, how many
@@ -93,7 +94,7 @@ impl crate::block::bio::BioU64Cb for MpageReadEndIo {
 /// read by get_block, a hole before a block, blocks not contiguous)
 fn map_read(inode: &Inode, phys: u64, get_block: GetBlock) -> Option<(Option<Run>, usize)> {
     let blkbits = inode.blkbits();
-    let blocks_per_folio = PAGE_SIZE >> blkbits;
+    let blocks_per_folio = PAGE_SIZE as usize >> blkbits;
     let mut block_in_file = filemap::folio_pos(phys) >> blkbits;
     let last_block =
         (block_in_file + blocks_per_folio as u64).min(inode.get_size().div_ceil(1 << blkbits));
@@ -154,8 +155,11 @@ pub fn mpage_read_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock)
         return buffer::block_read_full_folio(inode, page, get_block);
     };
     let blkbits = inode.blkbits();
-    if first_hole != PAGE_SIZE >> blkbits {
-        page.zero_range(first_hole << blkbits, PAGE_SIZE - (first_hole << blkbits));
+    if first_hole != PAGE_SIZE as usize >> blkbits {
+        page.zero_range(
+            first_hole << blkbits,
+            PAGE_SIZE as usize - (first_hole << blkbits),
+        );
     }
     match run {
         Some(r) => {
@@ -175,9 +179,7 @@ pub fn mpage_read_folio(inode: &Inode, page: FolioLock<'_>, get_block: GetBlock)
     }
 }
 
-// ============================================================================
 // Writing (Linux mpage_write_folio)
-// ============================================================================
 
 /// A page's write in flight: its page, and whether the bio failed, set
 /// by the completion before it ends the writeback that its writer
@@ -211,7 +213,7 @@ impl crate::block::bio::BioRefCb<WriteIo> for MpageWriteEndIo {
 /// # Safety
 /// The caller holds the page lock.
 unsafe fn buffers_run(phys: u64, head: &BufferHead) -> Option<Run> {
-    let blocks_per_folio = PAGE_SIZE / head.size();
+    let blocks_per_folio = PAGE_SIZE as usize / head.size();
     let mut first_unmapped = blocks_per_folio;
     let mut run: Option<Run> = None;
     let mut page_block = 0;
@@ -248,7 +250,7 @@ unsafe fn buffers_run(phys: u64, head: &BufferHead) -> Option<Run> {
 /// no buffers): their run; None if confused
 fn map_write(inode: &Inode, phys: u64, get_block: GetBlock) -> Option<Run> {
     let blkbits = inode.blkbits();
-    let blocks_per_folio = PAGE_SIZE >> blkbits;
+    let blocks_per_folio = PAGE_SIZE as usize >> blkbits;
     let i_size = inode.get_size();
     let first = filemap::folio_pos(phys) >> blkbits;
     let last_block = i_size.checked_sub(1)? >> blkbits;
@@ -315,11 +317,11 @@ pub fn mpage_write_folio(
         // confused
         return buffer::block_write_full_folio(inode, page, get_block);
     };
-    if pos + PAGE_SIZE as u64 > i_size {
+    if pos + PAGE_SIZE > i_size {
         // The page straddles i_size: zeroed past it on each and every
         // write, as it may be mmapped
         let length = (i_size - pos) as usize;
-        page.zero_range(length, PAGE_SIZE - length);
+        page.zero_range(length, PAGE_SIZE as usize - length);
     }
     let w = WriteIo {
         phys,

@@ -103,7 +103,7 @@ impl TcpSock {
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
-                g.cb.tsq_write(super::timer::now_ms(), &mut out);
+                g.cb.tsq_write(crate::time::monotonic_ms(), &mut out);
                 self.finish(g, &mut out);
             }
             None => b.defer(deferred::TSQ),

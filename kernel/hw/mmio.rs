@@ -70,27 +70,24 @@ impl IoMem {
         Some(unsafe { Self::new(NonNull::new(p)?, len) })
     }
 
+    /// The `len` bytes at offset `off` of this window as one of their
+    /// own; None unless they lie inside it
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
+    pub fn sub(&self, off: usize, len: usize) -> Option<Self> {
+        if off.checked_add(len)? > self.len {
+            return None;
+        }
+        // SAFETY: inside this window's mapping (checked above)
+        let base = unsafe { self.base.add(off) };
+        // INVARIANT: a part of a window that is mapped device registers
+        // for as long as any copy exists (this one's invariant)
+        Some(Self { base, len })
+    }
+
     /// Bytes in the window
     #[inline]
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    /// The window is empty
-    #[inline]
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    /// The window's address (for messages and DMA-free identity checks)
-    #[inline]
-    #[cfg_attr(
-        all(not(test), not(target_arch = "aarch64")),
-        expect(dead_code, reason = "used by aarch64 GICv3 redistributor")
-    )]
-    pub fn addr(&self) -> usize {
-        self.base.as_ptr() as usize
     }
 
     /// The register of type `T` at `off`; panics past the window or if
@@ -494,13 +491,6 @@ impl IoRemap {
     #[inline]
     pub fn len(&self) -> usize {
         self.io.len()
-    }
-
-    /// Whether the mapped window is empty
-    #[inline]
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.io.is_empty()
     }
 
     /// Ordered volatile read of the 32-bit register at `off` (panics outside)

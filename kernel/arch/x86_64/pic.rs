@@ -6,7 +6,7 @@
 //! By default, the PIC maps IRQs to vectors 8-15 and 0x70-0x77, which
 //! conflicts with CPU exceptions. We remap them to vectors 32-47.
 
-use super::io::{inb, io_wait, outb};
+use super::io::{PortRange, io_wait};
 use crate::sync::IrqSpinlock;
 
 /// The mask registers' read-modify-writes (Linux i8259A_lock): lines
@@ -15,12 +15,16 @@ use crate::sync::IrqSpinlock;
 static I8259A_LOCK: IrqSpinlock<()> = IrqSpinlock::new(());
 
 /// Master PIC I/O ports
-const PIC1_COMMAND: u16 = 0x20;
-const PIC1_DATA: u16 = 0x21;
+// SAFETY: the master 8259's two ports, driven by this file alone
+const PIC1: PortRange = unsafe { PortRange::new(0x20, 2) };
 
 /// Slave PIC I/O ports
-const PIC2_COMMAND: u16 = 0xA0;
-const PIC2_DATA: u16 = 0xA1;
+// SAFETY: the slave 8259's two ports, driven by this file alone
+const PIC2: PortRange = unsafe { PortRange::new(0xA0, 2) };
+
+/// A PIC's command register, and its data (mask) register
+const CMD: u16 = 0;
+const DATA: u16 = 1;
 
 /// PIC commands
 const ICW1_INIT: u8 = 0x10;
@@ -40,38 +44,38 @@ const PIC2_OFFSET: u8 = 40;
 /// Masks all interrupts initially.
 pub fn init() {
     // Save current masks
-    let mask1 = inb(PIC1_DATA);
-    let mask2 = inb(PIC2_DATA);
+    let mask1 = PIC1.inb(DATA);
+    let mask2 = PIC2.inb(DATA);
 
     // ICW1: Initialize + expect ICW4
-    outb(PIC1_COMMAND, ICW1_INIT | ICW1_ICW4);
+    PIC1.outb(CMD, ICW1_INIT | ICW1_ICW4);
     io_wait();
-    outb(PIC2_COMMAND, ICW1_INIT | ICW1_ICW4);
+    PIC2.outb(CMD, ICW1_INIT | ICW1_ICW4);
     io_wait();
 
     // ICW2: Interrupt vector offsets
-    outb(PIC1_DATA, PIC1_OFFSET);
+    PIC1.outb(DATA, PIC1_OFFSET);
     io_wait();
-    outb(PIC2_DATA, PIC2_OFFSET);
+    PIC2.outb(DATA, PIC2_OFFSET);
     io_wait();
 
     // ICW3: Master/slave wiring
     // Master: slave PIC at IRQ2 (bit 2)
-    outb(PIC1_DATA, 0x04);
+    PIC1.outb(DATA, 0x04);
     io_wait();
     // Slave: cascade identity (IRQ2)
-    outb(PIC2_DATA, 0x02);
+    PIC2.outb(DATA, 0x02);
     io_wait();
 
     // ICW4: 8086 mode
-    outb(PIC1_DATA, ICW4_8086);
+    PIC1.outb(DATA, ICW4_8086);
     io_wait();
-    outb(PIC2_DATA, ICW4_8086);
+    PIC2.outb(DATA, ICW4_8086);
     io_wait();
 
     // Mask all interrupts initially
-    outb(PIC1_DATA, 0xFF);
-    outb(PIC2_DATA, 0xFF);
+    PIC1.outb(DATA, 0xFF);
+    PIC2.outb(DATA, 0xFF);
 
     // Restore masks (or keep all masked)
     let _ = mask1;
@@ -83,17 +87,17 @@ pub fn enable_irq(irq: u8) {
     let _imr = I8259A_LOCK.lock();
     if irq < 8 {
         // Master PIC
-        let mask = inb(PIC1_DATA);
-        outb(PIC1_DATA, mask & !(1 << irq));
+        let mask = PIC1.inb(DATA);
+        PIC1.outb(DATA, mask & !(1 << irq));
     } else {
         // Slave PIC - also enable cascade (IRQ2) on master
         let irq = irq - 8;
-        let mask = inb(PIC2_DATA);
-        outb(PIC2_DATA, mask & !(1 << irq));
+        let mask = PIC2.inb(DATA);
+        PIC2.outb(DATA, mask & !(1 << irq));
 
         // Enable cascade on master
-        let mask = inb(PIC1_DATA);
-        outb(PIC1_DATA, mask & !(1 << 2));
+        let mask = PIC1.inb(DATA);
+        PIC1.outb(DATA, mask & !(1 << 2));
     }
 }
 
@@ -101,26 +105,26 @@ pub fn enable_irq(irq: u8) {
 pub fn disable_irq(irq: u8) {
     let _imr = I8259A_LOCK.lock();
     if irq < 8 {
-        let mask = inb(PIC1_DATA);
-        outb(PIC1_DATA, mask | (1 << irq));
+        let mask = PIC1.inb(DATA);
+        PIC1.outb(DATA, mask | (1 << irq));
     } else if irq < 16 {
-        let mask = inb(PIC2_DATA);
-        outb(PIC2_DATA, mask | (1 << (irq - 8)));
+        let mask = PIC2.inb(DATA);
+        PIC2.outb(DATA, mask | (1 << (irq - 8)));
     }
 }
 
 /// Mask all legacy 8259 PIC IRQs (used when switching to I/O APIC mode)
 pub fn disable_all() {
     let _imr = I8259A_LOCK.lock();
-    outb(PIC1_DATA, 0xFF);
-    outb(PIC2_DATA, 0xFF);
+    PIC1.outb(DATA, 0xFF);
+    PIC2.outb(DATA, 0xFF);
 }
 
 /// Send End of Interrupt (EOI) signal
 pub fn send_eoi(irq: u8) {
     if irq >= 8 {
         // Slave PIC needs EOI too
-        outb(PIC2_COMMAND, PIC_EOI);
+        PIC2.outb(CMD, PIC_EOI);
     }
-    outb(PIC1_COMMAND, PIC_EOI);
+    PIC1.outb(CMD, PIC_EOI);
 }

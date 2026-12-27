@@ -123,25 +123,6 @@ impl NsCommon {
         prev == 0
     }
 
-    /// Increment the active count only if it is currently non-zero
-    /// (Linux `refcount_inc_not_zero`).
-    #[cfg(test)]
-    fn active_try_inc(&self) -> bool {
-        let mut n = self.active.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return false;
-            }
-            match self
-                .active
-                .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return true,
-                Err(cur) => n = cur,
-            }
-        }
-    }
-
     /// One active reference fewer; true if it was the last (Linux
     /// atomic_dec_and_test)
     fn active_dec(&self) -> bool {
@@ -149,12 +130,6 @@ impl NsCommon {
         // Linux VFS_WARN_ON_ONCE(__ns_ref_active_read(ns) < 0)
         debug_assert!(prev != 0, "ns: active count underflow, id {}", self.ns_id);
         prev == 1
-    }
-
-    /// Current active reference count (for diagnostics/tests).
-    #[cfg(test)]
-    pub fn active_count(&self) -> u32 {
-        self.active.load(Ordering::Acquire)
     }
 }
 
@@ -228,15 +203,6 @@ impl<T: Namespace> NsActive<T> {
     pub fn new_initial(ns: Arc<T>) -> Self {
         active_get(&*ns);
         Self(Some(ns))
-    }
-
-    /// Acquire an active reference only if `ns` is currently active
-    /// (`active > 0` or an initial namespace), returning `None` once its
-    /// active count has reached 0 (Linux `refcount_inc_not_zero`).
-    #[cfg(test)]
-    pub fn try_new(ns: Arc<T>) -> Option<Self> {
-        let c = ns.ns_common();
-        (c.is_init() || c.active_try_inc()).then(|| Self(Some(ns)))
     }
 
     /// Borrow the underlying passive `Arc<T>` reference.
@@ -402,12 +368,6 @@ impl NsRef {
             Self::Cgroup(n) => NsWeak::Cgroup(Arc::downgrade(n)),
         }
     }
-
-    /// The same namespace
-    #[cfg(test)]
-    pub fn ptr_eq(&self, other: &Self) -> bool {
-        core::ptr::eq(self.common(), other.common())
-    }
 }
 
 /// Type-erased active namespace guard, pairing each namespace variant with
@@ -478,6 +438,10 @@ mod tests {
         }
     }
 
+    fn count(c: &NsCommon) -> u32 {
+        c.active.load(Ordering::Acquire)
+    }
+
     fn make_child_user_ns() -> Arc<UserNamespace> {
         try_arc(UserNamespace {
             uid_map: UidGidMap::default(),
@@ -491,7 +455,7 @@ mod tests {
     }
 
     #[test]
-    fn ns_active_tracks_refcount_owner_and_try_new() {
+    fn ns_active_tracks_refcount_and_owner() {
         let owner = make_child_user_ns();
         let raw = try_arc(DummyNs {
             ns: NsCommon::new(Inum::alloc().unwrap()),
@@ -500,60 +464,54 @@ mod tests {
         })
         .unwrap();
 
-        // Starts inactive: try_new returns None
+        // Starts inactive
         assert!(!raw.ns.is_active());
-        assert_eq!(raw.ns.active_count(), 0);
-        assert_eq!(owner.ns.active_count(), 0);
-        assert!(NsActive::try_new(raw.clone()).is_none());
+        assert_eq!(count(&raw.ns), 0);
+        assert_eq!(count(&owner.ns), 0);
 
         // First active ref via new_initial activates both ns and its owner
         let a1 = NsActive::new_initial(raw.clone());
         assert!(a1.ns.is_active());
-        assert_eq!(raw.ns.active_count(), 1);
-        assert_eq!(owner.ns.active_count(), 1);
+        assert_eq!(count(&raw.ns), 1);
+        assert_eq!(count(&owner.ns), 1);
         assert!(Arc::ptr_eq(a1.passive(), &raw));
 
         // Clone increments active count without double-counting owner
         let a2 = a1.clone();
-        assert_eq!(raw.ns.active_count(), 2);
-        assert_eq!(owner.ns.active_count(), 1);
+        assert_eq!(count(&raw.ns), 2);
+        assert_eq!(count(&owner.ns), 1);
 
-        // try_new succeeds while active
-        let a3 = NsActive::try_new(raw.clone()).expect("live ns should succeed");
-        assert_eq!(raw.ns.active_count(), 3);
-        assert_eq!(owner.ns.active_count(), 1);
+        let a3 = a2.clone();
+        assert_eq!(count(&raw.ns), 3);
+        assert_eq!(count(&owner.ns), 1);
 
         // Dropping non-last refs decrements count exactly once each, no on_last_active
         drop(a3);
-        assert_eq!(raw.ns.active_count(), 2);
+        assert_eq!(count(&raw.ns), 2);
         assert_eq!(raw.last_active_hits.load(Ordering::Acquire), 0);
         assert!(owner.ns.is_active());
 
         drop(a2);
-        assert_eq!(raw.ns.active_count(), 1);
+        assert_eq!(count(&raw.ns), 1);
         assert_eq!(raw.last_active_hits.load(Ordering::Acquire), 0);
         assert!(owner.ns.is_active());
 
         // Dropping last ref deactivates ns and owner and runs on_last_active once
         drop(a1);
-        assert_eq!(raw.ns.active_count(), 0);
+        assert_eq!(count(&raw.ns), 0);
         assert!(!raw.ns.is_active());
-        assert_eq!(owner.ns.active_count(), 0);
+        assert_eq!(count(&owner.ns), 0);
         assert!(!owner.ns.is_active());
         assert_eq!(raw.last_active_hits.load(Ordering::Acquire), 1);
-
-        // Once active count hits 0, try_new returns None
-        assert!(NsActive::try_new(raw.clone()).is_none());
     }
 
     #[test]
     fn ns_active_initial_namespace_always_active() {
         let a1 = NsActive::new_initial(INIT_UTS_NS.clone());
-        let a2 = NsActive::try_new(INIT_UTS_NS.clone()).expect("init ns always active");
-        let a3 = a1.clone();
-        assert_eq!(INIT_UTS_NS.ns.active_count(), 1);
-        drop((a1, a2, a3));
+        let a2 = a1.clone();
+        assert_eq!(count(&INIT_UTS_NS.ns), 1);
+        drop((a1, a2));
         assert!(INIT_UTS_NS.ns.is_active());
-        assert_eq!(INIT_UTS_NS.ns.active_count(), 1);
+        assert_eq!(count(&INIT_UTS_NS.ns), 1);
     }
 }

@@ -5,6 +5,8 @@
 //! `prt::parse_prt`, `pnp::parse_pnp`) share the safe bounds-checked
 //! decoding primitives in this module.
 
+use crate::util::string::cstr;
+
 /// The SLP_TYP values for one sleep state (PM1a and PM1b control).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SleepType {
@@ -162,9 +164,8 @@ pub fn integer(b: &mut &[u8]) -> Option<u64> {
 /// advancing `b` past the terminating NUL.
 pub fn string<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
     let rest = b.strip_prefix(&[STRING_PREFIX])?;
-    let nul = rest.iter().position(|&c| c == 0)?;
-    let s = &rest[..nul];
-    *b = &rest[nul + 1..];
+    let s = cstr(rest)?;
+    *b = &rest[s.len() + 1..];
     Some(s)
 }
 

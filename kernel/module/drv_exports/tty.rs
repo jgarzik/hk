@@ -16,9 +16,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw};
 
-// ============================================================================
-// 8. TTY and Console (`tty/`, `console.rs`)
-// ============================================================================
+// TTY and Console (`tty/`, `console.rs`)
 
 struct ModTtyDriver {
     ops: HkTtyOps,
@@ -177,6 +175,7 @@ struct ModTtyHandle {
 ///
 /// # Safety
 /// `name[..name_len]` and `ops` must be valid; `parent` and `owner` may be null.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_tty_create(
     name: *const u8,
@@ -190,7 +189,8 @@ pub unsafe extern "C" fn hk_tty_create(
     err_out: *mut i32,
 ) -> *mut HkTtyHandle {
     if ops.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -203,7 +203,8 @@ pub unsafe extern "C" fn hk_tty_create(
     let tname = match unsafe { str_from_raw(name, name_len) } {
         Ok(s) => String::from(s),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -216,27 +217,35 @@ pub unsafe extern "C" fn hk_tty_create(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
-    let devt = DevId::new(major, minor);
+    let Some(devt) = DevId::try_new(major, u32::from(minor)) else {
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
+        return core::ptr::null_mut();
+    };
     let tty = match Tty::alloc_dyn(tname, devt, drv, owner_arc) {
         Ok(t) => t,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
     let cdev = match try_arc(tty_chardev(tty.clone())) {
         Ok(c) => c,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
     if let Err(e) = chardev::register_chardev(devt, cdev) {
-        set_err(err_out, e);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, e) };
         return core::ptr::null_mut();
     }
     let cls_dev = if parent.is_null() {
@@ -254,7 +263,8 @@ pub unsafe extern "C" fn hk_tty_create(
                 d.del();
             }
             chardev::unregister_chardev(devt);
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -287,7 +297,7 @@ pub unsafe extern "C" fn hk_tty_write_wakeup(tty: *const HkTtyHandle) {
 }
 export_symbol!(hk_tty_write_wakeup);
 
-/// Flush any pending flip work on `tty`.
+/// Flush any pending hangup and flip work on `tty`.
 ///
 /// # Safety
 /// `tty` must be a valid `*const HkTtyHandle`.
@@ -295,13 +305,13 @@ export_symbol!(hk_tty_write_wakeup);
 pub unsafe extern "C" fn hk_tty_flush_flip(tty: *const HkTtyHandle) {
     if !tty.is_null() {
         // SAFETY: caller contract.
-        tty::flip::flush_work(&unsafe { &*tty.cast::<ModTtyHandle>() }.tty);
+        tty::flip::flush_works(&unsafe { &*tty.cast::<ModTtyHandle>() }.tty);
     }
 }
 export_symbol!(hk_tty_flush_flip);
 
 /// Remove `tty`'s class device, hang up opens, unregister its chardev, flush
-/// flip work, and release the handle.
+/// hangup and flip work, and release the handle.
 ///
 /// # Safety
 /// `tty` must be null or an owned pointer returned by `hk_tty_create`.
@@ -317,7 +327,7 @@ pub unsafe extern "C" fn hk_tty_destroy(tty: *mut HkTtyHandle) {
     }
     h.tty.hangup(false);
     chardev::unregister_chardev(h.devt);
-    tty::flip::flush_work(&h.tty);
+    tty::flip::flush_works(&h.tty);
 }
 export_symbol!(hk_tty_destroy);
 

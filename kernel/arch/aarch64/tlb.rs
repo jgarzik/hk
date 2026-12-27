@@ -18,6 +18,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::asid::AsidAlloc;
+use crate::mm::{PAGE_SHIFT, PAGE_SIZE, page_align_down};
 
 /// The machine's ASIDs (8-bit until `init_cpu` finds 16)
 static ASIDS: AsidAlloc = AsidAlloc::new(8);
@@ -175,7 +176,7 @@ fn flush_mm(ctx: &ArchCtx) {
 /// Broadcast-invalidate the kernel translations of [start, end) on every
 /// CPU (Linux flush_tlb_kernel_range: all ASIDs). Always handled (true).
 pub fn flush_kernel_range(start: u64, end: u64) -> bool {
-    if end.saturating_sub(start) >> 12 > FLUSH_CEILING {
+    if end.saturating_sub(start) >> PAGE_SHIFT > FLUSH_CEILING {
         // SAFETY: TLB maintenance only
         unsafe {
             asm!(
@@ -190,11 +191,11 @@ pub fn flush_kernel_range(start: u64, end: u64) -> bool {
     }
     // SAFETY: TLB maintenance only
     unsafe { asm!("dsb ishst", options(nostack)) };
-    let mut va = start & !0xfff;
+    let mut va = page_align_down(start);
     while va < end {
         // SAFETY: as above
         unsafe { asm!("tlbi vaae1is, {}", in(reg) tlbi_va(va), options(nostack)) };
-        va += 0x1000;
+        va += PAGE_SIZE;
     }
     // SAFETY: barriers only
     unsafe { asm!("dsb ish", "isb", options(nostack)) };

@@ -128,6 +128,9 @@ pub fn do_readv(
     vectored: bool,
 ) -> KernelResult<usize> {
     let file = fget(fd)?;
+    if at.is_some() && !file.f_mode().contains(crate::fs::FMode::PREAD) {
+        return Err(KernelError::IllegalSeek);
+    }
     if vectored && seg_len(segs) == 0 {
         return if file.is_readable() {
             Ok(0)
@@ -156,6 +159,9 @@ pub fn do_writev(
     vectored: bool,
 ) -> KernelResult<usize> {
     let file = fget(fd)?;
+    if at.is_some() && !file.f_mode().contains(crate::fs::FMode::PWRITE) {
+        return Err(KernelError::IllegalSeek);
+    }
     if vectored && seg_len(segs) == 0 {
         return if file.is_writable() {
             Ok(0)
@@ -228,6 +234,9 @@ pub fn sys_pwrite64(fd: Fd, buf: UserPtr<u8>, count: u64, offset: i64) -> Kernel
 /// sys_lseek - reposition the file offset (under f_pos_lock)
 pub fn sys_lseek(fd: Fd, offset: i64, whence: i32) -> KernelResult<u64> {
     let file = fget(fd)?;
+    if !file.f_mode().contains(crate::fs::FMode::LSEEK) {
+        return Err(KernelError::IllegalSeek);
+    }
     let _pos = file.pos_lock();
     file.lseek(offset, whence).map_err(|e| match e {
         KernelError::OperationNotSupported => KernelError::IllegalSeek,

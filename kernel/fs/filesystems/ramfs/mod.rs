@@ -7,9 +7,9 @@
 //! ## Locking Model
 //!
 //! Directory operations (create, mkdir, unlink, rmdir, symlink, link, rename)
-//! are serialized by the VFS layer via `inode_lock()`/`inode_unlock()` on the
-//! parent directory's inode. For rename operations involving two directories,
-//! VFS uses `lock_rename()`/`unlock_rename()` with proper ancestor-first ordering.
+//! are serialized by the VFS layer under the parent directory's i_rwsem
+//! (`Inode::lock`). For a rename between two directories the VFS takes
+//! both with `lock_rename()`, the ancestor first.
 //!
 //! `RamfsInodeData.children` is a sleeping `RwSem` (Linux ramfs keeps a
 //! directory's entries in the dcache under the directory's i_rwsem,
@@ -18,8 +18,9 @@
 //! Complex lock ordering is unnecessary since VFS guarantees no
 //! concurrent directory modifications.
 //!
-//! File data (`RamfsInodeData.data`) uses SpinRwLock independently for concurrent
-//! read access and exclusive write access during file I/O.
+//! File data is in the page cache (`RamfsAops`), under the page
+//! cache's own locks. tmpfs's extended attributes
+//! (`RamfsInodeData.xattrs`) are under a `SpinRwLock` leaf.
 
 pub mod cpio;
 pub mod devtmpfs;
@@ -40,13 +41,14 @@ use crate::mm::cache::filemap::{self, Aops};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, DentryRef};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec};
+use crate::fs::inode::{
+    DevId, FileType, Inode, InodeMode, InodeOps, InodeRef, Timespec, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::superblock::{FileSystemType, RAMFS_MAGIC, StatFs, SuperBlock, SuperOps};
+use crate::util::kstrtox::kstrtouint;
 
-// ============================================================================
 // Ramfs Address Space Operations
-// ============================================================================
 
 /// Ramfs page I/O: there is no backing store, so a page not in the
 /// cache is a hole and reads as zeros (Linux ramfs simple_read_folio)
@@ -140,9 +142,9 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
     // tmpfs charges its pages (Linux shmem_inode_acct_blocks)
     if let Some((a, noswap)) = tmpfs::with(sb, |t| (t.page_acct(), t.is_noswap())) {
         if noswap {
-            inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+            inode.i_mapping().set_flags(filemap::AsFlags::UNEVICTABLE);
         } else {
-            inode.i_mapping().set_flags(filemap::AS_SHMEM);
+            inode.i_mapping().set_flags(filemap::AsFlags::SHMEM);
         }
         inode.i_mapping().set_aops(&TMPFS_AOPS, Some(inode));
         inode.i_mapping().set_acct(a);
@@ -153,16 +155,9 @@ fn file_mapping(sb: &SuperBlock, inode: &InodeRef) {
             .seals
             .store(crate::mm::cache::memfd::F_SEAL_SEAL, Ordering::Relaxed);
     } else {
-        inode.i_mapping().set_flags(filemap::AS_UNEVICTABLE);
+        inode.i_mapping().set_flags(filemap::AsFlags::UNEVICTABLE);
         inode.i_mapping().set_aops(&RAMFS_AOPS, None);
     }
-}
-
-/// Get current timestamp for new inodes
-/// Returns current wall-clock time from TIMEKEEPER if available, otherwise zero
-fn current_time() -> Timespec {
-    use crate::time::TIMEKEEPER;
-    TIMEKEEPER.current_time()
 }
 
 /// Ramfs inode private data
@@ -480,7 +475,7 @@ fn drop_link(inode: &Inode) {
 /// system's block limit `max` (0: none): the pages of [start, end),
 /// ENOSPC at once if more than the whole limit
 fn shmem_falloc(inode: &Inode, start: u64, end: u64, max: u64) -> Result<(), KernelError> {
-    let ps = filemap::PAGE_SIZE as u64;
+    let ps = crate::mm::PAGE_SIZE;
     let aligned = end.checked_add(ps - 1).ok_or(KernelError::FileTooLarge)?;
     if max != 0 && aligned / ps - start / ps > max {
         return Err(KernelError::NoSpace);
@@ -621,12 +616,53 @@ impl RamfsInodeOps {
             children.remove(name).ok_or(KernelError::NotFound)?
         };
 
-        // Linux simple_rmdir -> simple_unlink: the times, the link
+        // Linux shmem_rmdir, simple_rmdir: the directory's "." and its
+        // ".." in the parent, then simple_unlink's times and link
+        removed_inode.dec_nlink();
+        dir.dec_nlink();
         crate::fs::libfs::simple_link_times(dir, &removed_inode);
         removed_inode.dec_nlink();
 
         Ok(())
     }
+
+    /// The link counts a rename of `src` moves (Linux shmem_rename2,
+    /// simple_rename, simple_rename_exchange), the entries renamed:
+    /// a directory counts in its parent and a replaced directory loses
+    /// its own two links, the first with its entry (`drop_link`)
+    fn rename_nlink(
+        old_dir: &Inode,
+        new_dir: &Inode,
+        src: &Inode,
+        tgt: Option<&Inode>,
+        exchange: bool,
+    ) {
+        let dir = src.mode().is_dir();
+        match tgt {
+            Some(t) if exchange => {
+                if core::ptr::eq(old_dir, new_dir) || dir == t.mode().is_dir() {
+                    return;
+                }
+                let (from, to) = if dir {
+                    (old_dir, new_dir)
+                } else {
+                    (new_dir, old_dir)
+                };
+                from.dec_nlink();
+                to.inc_nlink();
+            }
+            Some(t) if dir => {
+                t.dec_nlink();
+                old_dir.dec_nlink();
+            }
+            None if dir && !core::ptr::eq(old_dir, new_dir) => {
+                old_dir.dec_nlink();
+                new_dir.inc_nlink();
+            }
+            _ => {}
+        }
+    }
+
     /// Helper for cross-directory rename operations
     fn do_cross_dir_rename(
         old_children: &mut Children,
@@ -897,7 +933,7 @@ impl InodeOps for RamfsInodeOps {
 
         // Linux simple_unlink: the times, then the link
         crate::fs::libfs::simple_link_times(dir, &removed_inode);
-        // The inode goes with its last reference (Arc drop)
+        // The inode goes with its last reference
         drop_link(&removed_inode);
 
         Ok(())
@@ -928,6 +964,7 @@ impl InodeOps for RamfsInodeOps {
         let tgt = child(new_dir, new_name);
         self.rename_entries(old_dir, old_name, new_dir, new_name, flags)?;
         if let Some(s) = &src {
+            Self::rename_nlink(old_dir, new_dir, s, tgt.as_deref(), exchange);
             crate::fs::libfs::simple_rename_timestamp(old_dir, new_dir, s, tgt.as_deref());
         }
         Ok(())
@@ -937,9 +974,7 @@ impl InodeOps for RamfsInodeOps {
         self.rmdir_entry(dir, name, d)
     }
 
-    // =========================================================================
     // Extended attribute operations
-    // =========================================================================
 
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
         if !has_xattrs(inode) || !tmpfs_xattr_ok(inode, name) {
@@ -1174,7 +1209,7 @@ impl SuperOps for RamfsSuperOps {
         Ok({
             StatFs {
                 f_type: RAMFS_MAGIC,
-                f_bsize: 4096,
+                f_bsize: crate::mm::PAGE_SIZE,
                 f_namelen: 255,
                 ..StatFs::default()
             }
@@ -1291,7 +1326,12 @@ fn new_inode(
             inode.set_data(RamfsInodeData::new_file())?;
             file_mapping(sb, &inode);
         }
-        Kind::Dir => inode.set_data(RamfsInodeData::new_dir())?,
+        Kind::Dir => {
+            inode.set_data(RamfsInodeData::new_dir())?;
+            // Two links, the second its "." (Linux ramfs_get_inode,
+            // shmem_get_inode)
+            inode.inc_nlink();
+        }
         Kind::Symlink(t) => {
             // Before the inode is visible (Linux inode_set_cached_link)
             inode.set_link(t.into_vec().into_boxed_slice());
@@ -1329,11 +1369,16 @@ fn add_new(
     if dir_data.children.read().contains_key(name) {
         return Err(KernelError::AlreadyExists);
     }
+    let is_dir = matches!(kind, Kind::Dir);
     let inode = new_inode(sb, kind, mode, uid, gid, time)?;
     dir_data
         .children
         .write()
         .insert(FileName::from(name), inode.clone());
+    if is_dir {
+        // Its ".." (Linux ramfs_mkdir, shmem_mkdir)
+        dir.inc_nlink();
+    }
     Ok(inode)
 }
 
@@ -1353,27 +1398,18 @@ fn add_dentry(
 }
 
 /// The root's mode from ramfs options (Linux ramfs_parse_param):
-/// `mode=` in octal (default 0755, EINVAL if not octal); other options
+/// `mode=` in octal (fsparam_u32oct: kstrtouint, base 8; EINVAL if it
+/// is not that), its permission bits kept; default 0755. Other options
 /// are ignored, as Linux ramfs does
 fn root_mode(opts: &[u8]) -> Result<u16, KernelError> {
     let mut mode = 0o755;
     for o in opts.split(|&c| c == b',') {
         if let Some(v) = o.strip_prefix(b"mode=") {
-            mode = parse_octal(v).ok_or(KernelError::InvalidArgument)? & 0o7777;
+            let m = kstrtouint(v, 8).map_err(|_| KernelError::InvalidArgument)?;
+            mode = (m & 0o7777) as u16;
         }
     }
     Ok(mode)
-}
-
-/// An octal number (mount option values)
-pub(crate) fn parse_octal(v: &[u8]) -> Option<u16> {
-    if v.is_empty() {
-        return None;
-    }
-    v.iter().try_fold(0u16, |n, &c| match c {
-        b'0'..=b'7' => n.checked_mul(8)?.checked_add(u16::from(c - b'0')),
-        _ => None,
-    })
 }
 
 /// Create a directory in ramfs with default ownership (root:root, mode 0755)
@@ -1514,4 +1550,28 @@ pub fn ramfs_create_chrdev(
 ) -> Result<DentryRef, KernelError> {
     let mode = InodeMode::chardev(mode);
     add_dentry(parent, name, Kind::Dev(rdev), mode, 0, 0, current_time())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::root_mode;
+    use crate::fs::KernelError;
+
+    /// `mode=` as Linux fsparam_u32oct and ramfs_parse_param:
+    /// kstrtouint base 8, then the permission bits kept
+    #[test]
+    fn root_mode_is_octal() {
+        assert_eq!(root_mode(b""), Ok(0o755));
+        assert_eq!(root_mode(b"size=1m,mode=1777"), Ok(0o1777));
+        assert_eq!(root_mode(b"mode=0700"), Ok(0o700));
+        assert_eq!(root_mode(b"mode=+700"), Ok(0o700));
+        assert_eq!(root_mode(b"mode=200755"), Ok(0o755));
+        for bad in [&b"mode="[..], b"mode=8", b"mode=0x1ff", b"mode=-1"] {
+            assert_eq!(root_mode(bad), Err(KernelError::InvalidArgument));
+        }
+        assert_eq!(
+            root_mode(b"mode=40000000000"),
+            Err(KernelError::InvalidArgument)
+        );
+    }
 }

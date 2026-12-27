@@ -45,11 +45,7 @@ jobs:
         run: make clippy-arm CLIPPY_FEATURES="--features lockdep" CLIPPY_FLAGS="-D warnings"
 
       - name: Unsafe safety coverage
-        run: |
-          out=$(./tools/unsafe-stats.sh)
-          echo "$out"
-          echo "$out" | grep -Eq '^TOTAL[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]+100%$'
-          echo "$out" | grep -Eq '^static mut: 0$'
+        run: make unsafe-check
 
       - name: Unit tests (host x86-64)
         run: make test

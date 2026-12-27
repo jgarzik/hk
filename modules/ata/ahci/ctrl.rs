@@ -16,8 +16,9 @@ use hk_ata_abi::{
     HkAtaCmd, HkAtaCmdResult, HkAtaHost, HkAtaHostOps, HkAtaPortProbe, hk_ata_host_register,
     hk_ata_host_unregister,
 };
+use hk_mod::abi::PAGE_SIZE;
 use hk_mod::dev::DeviceRef;
-use hk_mod::dma::{DmaBox, FRAME_SIZE, IoMem, IoRemap};
+use hk_mod::dma::{DmaBox, IoMem, IoRemap};
 use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ModResult};
 use hk_mod::sync::{IrqSpinlock, ModuleOwner, WaitQueue, mdelay, poll_timeout};
 use hk_mod::try_arc;
@@ -256,8 +257,8 @@ impl AhciController {
             port_io.write32(port_reg::IE, 0);
             clear_port_pending(&port_io);
 
-            let cl_fis = DmaBox::alloc(dma_mask, FRAME_SIZE, false).ok_or(ENOMEM)?;
-            let cmd_tbl = DmaBox::alloc(dma_mask, FRAME_SIZE, false).ok_or(ENOMEM)?;
+            let cl_fis = DmaBox::alloc(dma_mask, PAGE_SIZE, false).ok_or(ENOMEM)?;
+            let cmd_tbl = DmaBox::alloc(dma_mask, PAGE_SIZE, false).ok_or(ENOMEM)?;
             let port = AhciPort {
                 port_no: p as u8,
                 io: port_io,

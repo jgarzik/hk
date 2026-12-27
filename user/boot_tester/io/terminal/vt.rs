@@ -875,35 +875,40 @@ fn test_vt_switch() -> R {
         // Note: on Linux, VT_WAITACTIVE(3) can observe fg_console==2 slightly
         // before complete_change_console() posts the 1->3 VT_EVENT_SWITCH;
         // consume that trailing event if it arrives first.
+        // The child waits and this process switches: Linux ends the
+        // wait with EINTR for task work too, and a ring this process
+        // closed in an earlier test finishes its teardown through its
+        // task (io_ring_exit_work: task_work_add TWA_SIGNAL); a fresh
+        // child has no ring. Its exit status is old << 4 | new.
         let pid = sys_fork();
         check(b"sw_fork_ev", pid >= 0, pid)?;
         if pid == 0 {
-            sleep_ms(120);
-            let _ = sys_ioctl(fd0 as i32, VT_ACTIVATE, 4);
-            sys_exit(0);
-        }
-        let mut ev = VtEvent::default();
-        let mut r = 0i64;
-        for _ in 0..2 {
-            ev = VtEvent {
-                event: VT_EVENT_SWITCH,
-                ..VtEvent::default()
-            };
-            r = sys_ioctl(fd0 as i32, VT_WAITEVENT, &mut ev);
-            if r != 0 || ev.newev == 4 {
-                break;
+            let mut code = 0x7f;
+            for _ in 0..2 {
+                let mut ev = VtEvent {
+                    event: VT_EVENT_SWITCH,
+                    ..VtEvent::default()
+                };
+                let r = sys_ioctl(fd0 as i32, VT_WAITEVENT, &mut ev);
+                if r != 0 || ev.event != VT_EVENT_SWITCH {
+                    break;
+                }
+                code = (ev.oldev << 4 | ev.newev) & 0x7f;
+                if ev.newev == 4 {
+                    break;
+                }
             }
+            sys_exit(u64::from(code));
         }
+        sleep_ms(120);
+        let r = sys_ioctl(fd0 as i32, VT_ACTIVATE, 4);
+        check(b"sw_act4", r == 0, r)?;
         let mut wst: i32 = 0;
         let _ = sys_wait4(pid, Some(&mut wst), 0, None);
         check(
             b"sw_waitevent",
-            r == 0 && ev.event == VT_EVENT_SWITCH && ev.oldev == 3 && ev.newev == 4,
-            if r != 0 {
-                r
-            } else {
-                i64::from(ev.oldev << 8 | ev.newev)
-            },
+            wst & 0x7f == 0 && (wst >> 8) & 0xff == (3 << 4 | 4),
+            i64::from(wst),
         )?;
 
         // 4. VT_LOCKSWITCH blocks VT_ACTIVATE; VT_UNLOCKSWITCH re-enables it
@@ -2287,7 +2292,12 @@ pub fn run_tests() {
     report_r(b"VT_NODES", test_vt_nodes());
     report_r(b"VT_IOCTLS", test_vt_ioctls_p1());
     report_r(b"VT_ESC", test_vt_esc());
-    report_r(b"VT_SWITCH", test_vt_switch());
+    // Run in an isolated child with no io_uring state: Linux ends
+    // VT_WAITACTIVE and VT_WAITEVENT with EINTR (not ERESTARTSYS) when
+    // task work fires on the waiting task.
+    crate::harness::isolated(b"VT_SWITCH", || {
+        report_r(b"VT_SWITCH", test_vt_switch());
+    });
     report_r(b"VT_P8", test_vt_p8());
     report_r(b"SIMPLEDRM", test_simpledrm());
     report_r(b"VIRTIO_GPU", test_virtio_gpu());

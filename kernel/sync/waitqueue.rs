@@ -45,10 +45,23 @@
 //! An entry is linked only while pinned; it records the queue it is on,
 //! and dropping it unlinks it (under that queue's lock), so no exit path
 //! (a signal, an error, a panic unwinding) leaves a stale entry behind.
-//! The queue must outlive its entries (they live on a waiter's stack, or
-//! in a poll table that holds the file owning the queue). A waker that
-//! removes an entry clears its queue pointer last (Release): once a
-//! waiter sees it clear (Acquire) the waker no longer touches the entry.
+//! A waker that removes an entry clears its queue pointer last
+//! (Release): once a waiter sees it clear (Acquire) the waker no longer
+//! touches the entry.
+//!
+//! The queue outlives its entries' time on it, in one of two ways:
+//! - A waiter's entry, `WaitEntry<'q>`, borrows the queue it is linked
+//!   on for `'q` (`prepare_to_wait`): the queue cannot be dropped or
+//!   moved while the entry exists (Linux DEFINE_WAIT and finish_wait
+//!   in one scope).
+//! - An entry that lives in an object (`WaitEntry<'static>`: a poll
+//!   registration, AF_UNIX `peer_wake`) is linked by the `unsafe`
+//!   `add_wait_queue_unbound`/`add_wait_queue_once_unbound`, whose
+//!   caller holds what keeps the queue alive until the entry is off it
+//!   (Linux __pollwait: get_file).
+//!
+//! The task an entry wakes is held by reference, so an entry that is
+//! moved or leaked never names a freed task.
 //!
 //! ## Lock Ordering
 //!
@@ -66,18 +79,18 @@ pub trait Relock {
     fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R;
 }
 
-use core::marker::PhantomPinned;
+use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::sync::IrqSpinlock;
-use crate::task::Task;
-use crate::task::current::current;
 use crate::task::sched::{
     MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, schedule_timeout, set_current_state, try_to_wake_up,
 };
+use crate::task::tasklist::Wakee;
 use crate::time::hrtimer::HrClock;
 use crate::util::error::KernelError;
+use crate::util::hash::{hash_64, hash_long};
 use crate::util::list::{Link, List};
 
 /// Woken one at a time (Linux WQ_FLAG_EXCLUSIVE): appended, and a
@@ -85,9 +98,10 @@ use crate::util::list::{Link, List};
 pub const WQ_EXCLUSIVE: u8 = 1;
 /// Unlinked by the waker that woke it (Linux autoremove_wake_function)
 pub const WQ_AUTOREMOVE: u8 = 2;
-/// Unlinked before invoking the wake callback (for one-shot relay callbacks
-/// such as AF_UNIX `peer_wake_relay` so `is_queued()` is already false
-/// when the callback clears its state and wakes pollers)
+/// Unlinked by the wakeup that calls it, whatever its function returns
+/// (a one-shot relay such as AF_UNIX `peer_wake_relay`, which Linux
+/// has remove itself). The function runs first: the entry stays
+/// claimed until it has returned, so its owner cannot go meanwhile
 pub const WQ_ONCE: u8 = 4;
 
 /// Outcome of a wait-queue entry's wake callback.
@@ -114,26 +128,33 @@ impl WakeOutcome {
 
 /// An entry's wake function (Linux wait_queue_func_t): called under the
 /// queue lock with the wake mode and key.
-pub type WakeFn = fn(&WaitEntry, WakeMode, usize) -> WakeOutcome;
+pub type WakeFn = fn(&WaitEntry<'_>, WakeMode, usize) -> WakeOutcome;
 
 /// Typed wakeup handler borrowing `&Self` from a [`WaitEntry`] created with
 /// [`WaitEntry::for_handler`].
 pub trait WaitHandler: Sync + Sized + 'static {
-    fn wake(&self, e: &WaitEntry, mode: WakeMode, key: usize) -> bool;
+    fn wake(&self, e: &WaitEntry<'_>, mode: WakeMode, key: usize) -> bool;
 }
 
-/// A task's registration on one wait queue (Linux `wait_queue_entry`)
+/// A registration on one wait queue (Linux `wait_queue_entry`)
 ///
 /// Pin it (on the stack: `pin!(WaitEntry::new())`) before linking it.
+/// `'q` is the borrow of the queue it may be linked on: `'static` for
+/// an entry that lives in an object and is linked by the `unsafe`
+/// `*_unbound` functions.
 ///
 /// # Invariants
 /// `wq` is the queue the entry is linked on, or null when unlinked; it
-/// and `link` change only under that queue's lock, and a waker clears
-/// `wq` last (Release). `task` outlives the entry's time on a queue.
-pub struct WaitEntry {
+/// and `link` change only under that queue's lock: a linker claims the
+/// entry by setting `wq` first (null to its queue, one winner), and
+/// whoever unlinks it clears `wq` last (Release). A queue in `wq` is
+/// alive: it is borrowed for `'q`, which outlives the entry, or the
+/// caller of an `*_unbound` function keeps it.
+pub struct WaitEntry<'q> {
     link: Link,
-    /// The waiting task (the entry is unlinked before it can go away)
-    task: *const Task,
+    /// The task a wakeup wakes (`default_wake`, [`Self::wake_task`]);
+    /// none for an entry whose function wakes by other means
+    task: Option<Wakee>,
     /// WQ_EXCLUSIVE | WQ_AUTOREMOVE | WQ_ONCE; accessed solely under the
     /// owning queue's lock (`Cell`, Rule 1).
     flags: core::cell::Cell<u8>,
@@ -144,33 +165,53 @@ pub struct WaitEntry {
     data: usize,
     /// The queue it is on (null: none); written under that queue's lock
     wq: AtomicPtr<WaitQueue>,
+    /// Invariant in `'q`: an entry made for a long borrow must not pass
+    /// for one of a shorter-lived queue
+    _q: PhantomData<fn(&'q WaitQueue) -> &'q WaitQueue>,
     _pin: PhantomPinned,
 }
 
-// SAFETY: the links and `task` are only followed under the owning
-// queue's lock (type invariant)
-unsafe impl Sync for WaitEntry {}
-// SAFETY: an unlinked `WaitEntry` holds only raw pointers never
-// dereferenced until linked under a queue lock; once linked it is pinned.
-unsafe impl Send for WaitEntry {}
+// SAFETY: the links and `flags` are only touched under the owning
+// queue's lock (type invariant); the rest is `Sync`
+unsafe impl Sync for WaitEntry<'_> {}
+// SAFETY: an unlinked entry's link pointers are null, and a linked one
+// is pinned; the task is held by reference
+unsafe impl Send for WaitEntry<'_> {}
 
-crate::adapter!(EntryAdapter, WaitEntry, link);
+/// An entry as a queue's list keeps it: the list holds no borrow, so
+/// the entry's `'q` is not part of what it stores
+type Queued = WaitEntry<'static>;
 
-impl WaitEntry {
-    /// An entry for the current task (unlinked)
+crate::adapter!(EntryAdapter, Queued, link);
+
+impl<'q> WaitEntry<'q> {
+    /// An entry that wakes the current task (unlinked)
     pub fn new() -> Self {
-        Self::with_func(None, 0)
+        Self::build(Some(Wakee::current()), None, 0)
     }
 
-    /// An entry whose wakeups call `func` with plain numeric `data`
-    pub fn with_func(func: Option<WakeFn>, data: usize) -> Self {
+    /// An entry of the current task whose wakeups call `func` with
+    /// plain numeric `data`; `func` wakes the task with
+    /// [`Self::wake_task`]
+    pub fn with_wake(func: WakeFn, data: usize) -> Self {
+        Self::build(Some(Wakee::current()), Some(func), data)
+    }
+
+    /// An entry of no task, whose wakeups call `func` with plain
+    /// numeric `data`
+    pub fn with_func(func: WakeFn, data: usize) -> Self {
+        Self::build(None, Some(func), data)
+    }
+
+    fn build(task: Option<Wakee>, func: Option<WakeFn>, data: usize) -> Self {
         Self {
             link: Link::new(),
-            task: &raw const *current(),
+            task,
             flags: core::cell::Cell::new(0),
             func,
             data,
             wq: AtomicPtr::new(core::ptr::null_mut()),
+            _q: PhantomData,
             _pin: PhantomPinned,
         }
     }
@@ -179,15 +220,22 @@ impl WaitEntry {
     ///
     /// # Safety
     /// `owner` must remain valid and immutable for `&T` for as long as this
-    /// `WaitEntry` can be linked on any `WaitQueue`.
+    /// `WaitEntry` is on a `WaitQueue` (`is_queued`, which holds through
+    /// a wakeup's call of it: an owner that drops the entry before the
+    /// rest of itself meets this).
     pub unsafe fn for_handler<T: WaitHandler>(owner: *const T) -> Self {
-        fn trampoline<T: WaitHandler>(e: &WaitEntry, mode: WakeMode, key: usize) -> WakeOutcome {
+        fn trampoline<T: WaitHandler>(
+            e: &WaitEntry<'_>,
+            mode: WakeMode,
+            key: usize,
+        ) -> WakeOutcome {
             // SAFETY: caller of `for_handler` guarantees `e.data` was exposed
-            // from a live `*const T` while this entry is linked on a `WaitQueue`.
+            // from a live `*const T` while this entry is on a `WaitQueue`,
+            // which it is until its wake function has returned.
             let owner = unsafe { &*core::ptr::with_exposed_provenance::<T>(e.data) };
             WakeOutcome::from_woke(owner.wake(e, mode, key))
         }
-        Self::with_func(Some(trampoline::<T>), owner.expose_provenance())
+        Self::with_func(trampoline::<T>, owner.expose_provenance())
     }
 
     /// Plain numeric data passed to [`WaitEntry::with_func`].
@@ -196,14 +244,13 @@ impl WaitEntry {
         self.data
     }
 
-    /// The waiting task
-    ///
-    /// # Safety
-    /// The waiting task that created `self` must still be alive (e.g.
-    /// `self` is stack-pinned in that task and unlinked before returning).
-    pub unsafe fn task(&self) -> &Task {
-        // SAFETY: the task outlives its entries (caller's contract)
-        unsafe { &*self.task }
+    /// Wake the entry's task (Linux default_wake_function, for a wake
+    /// function that filters first): true if it was woken, false also
+    /// for an entry of no task
+    pub fn wake_task(&self, mode: WakeMode) -> bool {
+        self.task
+            .as_ref()
+            .is_some_and(|t| try_to_wake_up(t.task(), mode))
     }
 
     /// Linked on a queue (Linux !list_empty_careful)
@@ -217,31 +264,30 @@ impl WaitEntry {
     }
 
     /// Unlink this entry from whatever wait queue it is currently on, if any.
-    ///
-    /// # Safety
-    /// If this entry is currently linked on a [`WaitQueue`], that queue must
-    /// still be alive.
-    pub unsafe fn unlink(self: Pin<&Self>) {
+    pub fn unlink(self: Pin<&Self>) {
         let wq = self.wq.load(Ordering::Acquire);
-        // SAFETY: caller guarantees the queue outlives this entry while linked
+        // SAFETY: a queue the entry is on is alive (type invariant)
         if let Some(wq) = unsafe { wq.as_ref() } {
             wq.remove_wait_queue(self);
         }
     }
+
+    /// The entry as the queue's list keeps it
+    fn as_item(&self) -> *const Queued {
+        core::ptr::from_ref(self).cast()
+    }
 }
 
-impl Drop for WaitEntry {
+impl Drop for WaitEntry<'_> {
     fn drop(&mut self) {
-        // SAFETY: pinned until now, and the queue outlives its entries (module docs)
-        unsafe { Pin::new_unchecked(&*self).unlink() };
+        // SAFETY: pinned until now
+        unsafe { Pin::new_unchecked(&*self) }.unlink();
     }
 }
 
 /// Wake `e`'s task (Linux default_wake_function)
-fn default_wake(e: &WaitEntry, mode: WakeMode, _key: usize) -> WakeOutcome {
-    // SAFETY: `default_wake` is only invoked for entries with `func == None`
-    // while linked under `self.head`, so the waiting task is live.
-    WakeOutcome::from_woke(try_to_wake_up(unsafe { e.task() }, mode))
+fn default_wake(e: &WaitEntry<'_>, mode: WakeMode, _key: usize) -> WakeOutcome {
+    WakeOutcome::from_woke(e.wake_task(mode))
 }
 
 /// A wait queue for blocking synchronization
@@ -296,14 +342,29 @@ impl WaitQueue {
         }
     }
 
-    /// Link `w` unless it is linked (head lock held)
-    fn link(&self, list: &mut List<EntryAdapter>, w: Pin<&WaitEntry>, flags: u8) {
-        if w.is_queued() {
+    /// Link `w` unless it is linked, here or on another queue (head
+    /// lock held). The entry is claimed first, by its queue pointer
+    /// going from null to this queue: an entry is `Sync`, so another
+    /// queue may be linking it under its own lock, and only the claim's
+    /// winner touches `flags` and the link
+    fn link(&self, list: &mut List<EntryAdapter>, w: Pin<&WaitEntry<'_>>, flags: u8) {
+        let me = core::ptr::from_ref::<Self>(self).cast_mut();
+        if w.wq
+            .compare_exchange(
+                core::ptr::null_mut(),
+                me,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
             return;
         }
         w.flags.set(flags);
-        let p = &raw const *w;
-        // SAFETY: pinned, on no list, unlinked before it goes (Drop)
+        let p = w.as_item();
+        // SAFETY: pinned, on no list (claimed above: its queue pointer
+        // was null, and is cleared only after the unlink), unlinked
+        // before it goes (Drop)
         unsafe {
             if flags & WQ_EXCLUSIVE != 0 {
                 list.push_back(p);
@@ -311,17 +372,13 @@ impl WaitQueue {
                 list.push_front(p);
             }
         }
-        w.wq.store(
-            core::ptr::from_ref::<Self>(self).cast_mut(),
-            Ordering::Release,
-        );
     }
 
     /// Register `w` (if not registered) and set the current task's state
     ///
     /// Linux `prepare_to_wait`: call at the top of every wait-loop
     /// iteration, then re-check the condition, then `schedule()`.
-    pub fn prepare_to_wait(&self, w: Pin<&WaitEntry>, state: SleepState) {
+    pub fn prepare_to_wait<'q>(&'q self, w: Pin<&WaitEntry<'q>>, state: SleepState) {
         let mut list = self.head.lock();
         self.link(&mut list, w, WQ_AUTOREMOVE);
         set_current_state(state);
@@ -329,45 +386,64 @@ impl WaitQueue {
 
     /// `prepare_to_wait` for an exclusive waiter (Linux
     /// prepare_to_wait_exclusive)
-    pub fn prepare_to_wait_exclusive(&self, w: Pin<&WaitEntry>, state: SleepState) {
+    pub fn prepare_to_wait_exclusive<'q>(&'q self, w: Pin<&WaitEntry<'q>>, state: SleepState) {
         let mut list = self.head.lock();
         self.link(&mut list, w, WQ_AUTOREMOVE | WQ_EXCLUSIVE);
         set_current_state(state);
     }
 
-    /// Register `w` until `remove_wait_queue` (Linux add_wait_queue: poll
-    /// and epoll; every wakeup calls its function)
-    pub fn add_wait_queue(&self, w: Pin<&WaitEntry>) {
+    /// Register `w` until `remove_wait_queue` (Linux add_wait_queue:
+    /// every wakeup calls its function). The kernel's entries of this
+    /// kind live in objects and use [`Self::add_wait_queue_unbound`];
+    /// the host tests link stack entries
+    #[cfg(test)]
+    pub fn add_wait_queue<'q>(&'q self, w: Pin<&WaitEntry<'q>>) {
         let mut list = self.head.lock();
         self.link(&mut list, w, 0);
     }
 
-    /// Register `w` until a wakeup its function accepts: the waker then
-    /// unlinks it (Linux: a wake function that removes its own entry,
-    /// unix_dgram_peer_wake_relay)
-    pub fn add_wait_queue_once(&self, w: Pin<&WaitEntry>) {
+    /// Register `w` until `remove_wait_queue` (Linux add_wait_queue: poll
+    /// and epoll; every wakeup calls its function), for an entry that
+    /// lives in an object, not in a frame that borrows the queue
+    ///
+    /// # Safety
+    /// The queue outlives the entry's time on it: the caller holds
+    /// what keeps the queue alive until the entry is unlinked
+    /// (`remove_wait_queue`, a wakeup that removes it, or its drop).
+    pub unsafe fn add_wait_queue_unbound(&self, w: Pin<&WaitEntry<'static>>) {
+        let mut list = self.head.lock();
+        self.link(&mut list, w, 0);
+    }
+
+    /// Register `w` until the next wakeup: the waker calls its function
+    /// and unlinks it, whatever that returns (Linux: a wake function
+    /// that removes its own entry, unix_dgram_peer_wake_relay)
+    ///
+    /// # Safety
+    /// As [`Self::add_wait_queue_unbound`].
+    pub unsafe fn add_wait_queue_once_unbound(&self, w: Pin<&WaitEntry<'static>>) {
         let mut list = self.head.lock();
         self.link(&mut list, w, WQ_ONCE);
     }
 
     /// Unlink `w` if it is on this queue (Linux remove_wait_queue)
-    pub fn remove_wait_queue(&self, w: Pin<&WaitEntry>) {
+    pub fn remove_wait_queue(&self, w: Pin<&WaitEntry<'_>>) {
         let mut list = self.head.lock();
         if core::ptr::eq(w.wq.load(Ordering::Relaxed), self) {
             // SAFETY: on this list (its queue pointer says so)
-            unsafe { list.remove(&raw const *w) };
+            unsafe { list.remove(w.as_item()) };
             w.wq.store(core::ptr::null_mut(), Ordering::Release);
         }
     }
 
     /// End a wait: back to Running and unregister (Linux `finish_wait`)
-    pub fn finish_wait(&self, w: Pin<&WaitEntry>) {
+    pub fn finish_wait(&self, w: Pin<&WaitEntry<'_>>) {
         let _ = self.finish_wait_checked(w);
     }
 
     /// End a wait, returning whether `w` was still queued when removed
     /// (false if a waker already picked and autoremoved it).
-    fn finish_wait_checked(&self, w: Pin<&WaitEntry>) -> bool {
+    fn finish_wait_checked(&self, w: Pin<&WaitEntry<'_>>) -> bool {
         set_current_state(SleepState::Running);
         if !w.is_queued() {
             return false;
@@ -375,7 +451,7 @@ impl WaitQueue {
         let mut list = self.head.lock();
         if core::ptr::eq(w.wq.load(Ordering::Relaxed), self) {
             // SAFETY: on this list (its queue pointer says so)
-            unsafe { list.remove(&raw const *w) };
+            unsafe { list.remove(w.as_item()) };
             w.wq.store(core::ptr::null_mut(), Ordering::Release);
             true
         } else {
@@ -419,6 +495,18 @@ impl WaitQueue {
     /// a fatal signal; other signals do not end the wait.
     pub fn wait_event_killable<F: FnMut() -> bool>(&self, cond: F) -> Result<(), KernelError> {
         self.wait_common(cond, MAX_SCHEDULE_TIMEOUT, SleepState::Killable, false)
+            .map(|_| ())
+    }
+
+    /// [`Self::wait_event_killable`] as an exclusive waiter (Linux
+    /// wait_event_killable_exclusive): one `wake_one` wakes one such
+    /// waiter; one that SIGKILL takes after it was picked passes the
+    /// wakeup on
+    pub fn wait_event_killable_exclusive<F: FnMut() -> bool>(
+        &self,
+        cond: F,
+    ) -> Result<(), KernelError> {
+        self.wait_common(cond, MAX_SCHEDULE_TIMEOUT, SleepState::Killable, true)
             .map(|_| ())
     }
 
@@ -574,7 +662,7 @@ impl WaitQueue {
             return Ok(0);
         }
         let w = core::pin::pin!(WaitEntry::new());
-        let prepare = |w: Pin<&WaitEntry>| {
+        let prepare = |w| {
             if exclusive {
                 self.prepare_to_wait_exclusive(w, state)
             } else {
@@ -631,35 +719,24 @@ impl WaitQueue {
         let mut cur = list.cursor_front_mut();
         while let Some(e) = cur.current() {
             let flags = e.flags.get();
-            if flags & WQ_ONCE != 0 {
-                // Unlink before invoking the callback so concurrent relinks see
-                // `is_queued() == false`.
+            let once = flags & WQ_ONCE != 0;
+            let outcome = e.func.unwrap_or(default_wake)(e, mode, key);
+            if once || outcome == WakeOutcome::Remove || {
+                outcome != WakeOutcome::Ignore && flags & WQ_AUTOREMOVE != 0
+            } {
                 let Some(p) = cur.remove_current() else {
                     break;
                 };
-                // SAFETY: `p` is live until `e.wq` clears below; `WQ_ONCE`
-                // entries stay alive across the callback under `self.head`.
-                let e = unsafe { &*p };
-                e.wq.store(core::ptr::null_mut(), Ordering::Release);
-                if e.func.unwrap_or(default_wake)(e, mode, key) == WakeOutcome::Ignore {
-                    continue;
-                }
+                // SAFETY: last touch of `p`: its owner may let it go
+                // once it sees `wq == null`. Until then, and so through
+                // the callback above, the owner's unlink (its drop)
+                // waits for this lock.
+                unsafe { (*p).wq.store(core::ptr::null_mut(), Ordering::Release) };
             } else {
-                let outcome = e.func.unwrap_or(default_wake)(e, mode, key);
-                if outcome == WakeOutcome::Ignore {
-                    cur.move_next();
-                    continue;
-                }
-                if outcome == WakeOutcome::Remove || flags & WQ_AUTOREMOVE != 0 {
-                    let Some(p) = cur.remove_current() else {
-                        break;
-                    };
-                    // SAFETY: last touch of `p`; the waiter may return once it
-                    // sees `wq == null`.
-                    unsafe { (*p).wq.store(core::ptr::null_mut(), Ordering::Release) };
-                } else {
-                    cur.move_next();
-                }
+                cur.move_next();
+            }
+            if outcome == WakeOutcome::Ignore {
+                continue;
             }
             woken += 1;
             if flags & WQ_EXCLUSIVE != 0 {
@@ -698,20 +775,25 @@ impl WaitQueue {
 }
 
 impl Drop for WaitQueue {
+    /// No entry in use is linked here: a waiter's entry borrows the
+    /// queue, and an unbound one's linker took it off first. What is
+    /// left was leaked while linked (it is never dropped, so it never
+    /// looks for its queue again); it is let go of.
     fn drop(&mut self) {
-        debug_assert!(
-            self.head.lock().is_empty(),
-            "WaitQueue dropped with entries still linked"
-        );
+        let list = self.head.get_mut();
+        while let Some(p) = list.pop_front() {
+            // SAFETY: an entry on the list is live and pinned (a leaked
+            // one's memory is never freed)
+            unsafe { (*p).wq.store(core::ptr::null_mut(), Ordering::Release) };
+        }
     }
 }
 
-// ============================================================================
 // Page Wait Table (Linux folio_wait_table pattern)
-// ============================================================================
 
 /// Number of buckets in the page wait hash table
-const PAGE_WAIT_TABLE_SIZE: usize = 256;
+const PAGE_WAIT_TABLE_BITS: u32 = 8;
+const PAGE_WAIT_TABLE_SIZE: usize = 1 << PAGE_WAIT_TABLE_BITS;
 
 /// Global page wait hash table
 ///
@@ -723,11 +805,10 @@ static PAGE_WAIT_TABLE: [WaitQueue; PAGE_WAIT_TABLE_SIZE] =
 
 /// Get the wait queue for a page address
 ///
-/// Uses a simple hash of the page address to select a bucket.
+/// The bucket is the address's hash (Linux folio_waitqueue: hash_ptr of
+/// the folio).
 pub fn page_wait_queue(page_addr: u64) -> &'static WaitQueue {
-    let hash = (page_addr >> 12) as usize; // Shift by page size bits
-    let index = hash % PAGE_WAIT_TABLE_SIZE;
-    &PAGE_WAIT_TABLE[index]
+    &PAGE_WAIT_TABLE[hash_64(page_addr, PAGE_WAIT_TABLE_BITS) as usize]
 }
 
 /// Shared wait queues for waiting on a variable's value (Linux
@@ -738,19 +819,17 @@ pub fn page_wait_queue(page_addr: u64) -> &'static WaitQueue {
 static VAR_WAIT_TABLE: [WaitQueue; VAR_WAIT_TABLE_SIZE] =
     [const { WaitQueue::new() }; VAR_WAIT_TABLE_SIZE];
 
-const VAR_WAIT_TABLE_SIZE: usize = 256;
+const VAR_WAIT_TABLE_BITS: u32 = 8;
+const VAR_WAIT_TABLE_SIZE: usize = 1 << VAR_WAIT_TABLE_BITS;
 
 /// The wait queue of the variable at address `addr` (Linux
 /// __var_waitqueue)
 pub fn var_waitqueue(addr: usize) -> &'static WaitQueue {
-    // Mix the bits above the alignment (Linux hash_ptr)
-    let h = (addr as u64 >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56;
-    &VAR_WAIT_TABLE[h as usize % VAR_WAIT_TABLE_SIZE]
+    // Linux hash_ptr
+    &VAR_WAIT_TABLE[hash_long(addr, VAR_WAIT_TABLE_BITS) as usize]
 }
 
-// ============================================================================
 // Locking Self-Tests
-// ============================================================================
 
 /// Run all locking infrastructure self-tests
 ///
@@ -944,5 +1023,118 @@ mod relock_tests {
         assert_eq!(g.unlocked(|| 7), 7);
         assert!(l.try_lock().is_none());
         drop(g);
+    }
+}
+
+#[cfg(test)]
+mod link_tests {
+    extern crate std;
+    use super::{WaitEntry, WaitQueue, WakeOutcome};
+    use crate::task::sched::WakeMode;
+    use core::pin::pin;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Counts the wakeups that reach it
+    fn count(e: &WaitEntry<'_>, _: WakeMode, _: usize) -> WakeOutcome {
+        // SAFETY: `data` is the test's counter, which outlives the entry
+        let n = unsafe { &*core::ptr::with_exposed_provenance::<AtomicUsize>(e.data()) };
+        n.fetch_add(1, Ordering::Relaxed);
+        WakeOutcome::Keep
+    }
+
+    /// An entry linked on one queue is left alone by another
+    #[test]
+    fn linked_entry_is_not_linked_again() {
+        let (q1, q2) = (WaitQueue::new(), WaitQueue::new());
+        let n = AtomicUsize::new(0);
+        let w = pin!(WaitEntry::with_func(
+            count,
+            (&raw const n).expose_provenance()
+        ));
+        q1.add_wait_queue(w.as_ref());
+        q2.add_wait_queue(w.as_ref());
+        assert!(w.is_on(&q1));
+        assert_eq!(q2.wake_all(), 0);
+        assert_eq!(q1.wake_all(), 1);
+        q1.remove_wait_queue(w.as_ref());
+        assert!(!w.is_queued());
+    }
+
+    /// An entry leaked while linked (safe code can: `mem::forget` of
+    /// its box) is taken off by its queue's drop, and stays valid
+    #[test]
+    fn queue_drop_lets_go_of_a_leaked_entry() {
+        let n: &'static AtomicUsize =
+            std::boxed::Box::leak(std::boxed::Box::new(AtomicUsize::new(0)));
+        let q = WaitQueue::new();
+        let w = std::boxed::Box::pin(WaitEntry::with_func(
+            count,
+            core::ptr::from_ref(n).expose_provenance(),
+        ));
+        q.add_wait_queue(w.as_ref());
+        let p: *const WaitEntry<'static> = core::ptr::from_ref(&*w).cast();
+        core::mem::forget(w);
+        assert_eq!(q.wake_all(), 1);
+        drop(q);
+        // SAFETY: the leaked box's memory is never freed
+        assert!(!unsafe { &*p }.is_queued());
+        assert_eq!(n.load(Ordering::Relaxed), 1);
+    }
+
+    /// Records whether the entry is claimed while its callback runs
+    fn seen(e: &WaitEntry<'_>, _: WakeMode, _: usize) -> WakeOutcome {
+        // SAFETY: `data` is the test's cell, which outlives the entry
+        let n = unsafe { &*core::ptr::with_exposed_provenance::<AtomicUsize>(e.data()) };
+        n.store(1 + usize::from(e.is_queued()), Ordering::Relaxed);
+        WakeOutcome::Keep
+    }
+
+    /// A one-shot entry is taken off by the wakeup that calls it, and
+    /// stays claimed (its queue pointer set) until its callback has
+    /// returned: its owner's drop, which looks at that pointer, then
+    /// waits for the callback under the queue's lock
+    #[test]
+    fn once_entry_is_claimed_through_its_callback() {
+        let q = WaitQueue::new();
+        let n = AtomicUsize::new(0);
+        let w = pin!(WaitEntry::with_func(
+            seen,
+            (&raw const n).expose_provenance()
+        ));
+        // SAFETY: `q` is dropped after `w`
+        unsafe { q.add_wait_queue_once_unbound(w.as_ref()) };
+        assert_eq!(q.wake_all(), 1);
+        assert_eq!(n.load(Ordering::Relaxed), 2, "unclaimed in its callback");
+        assert!(!w.is_queued());
+        assert!(q.is_empty());
+        // Gone: a second wakeup finds nothing
+        assert_eq!(q.wake_all(), 0);
+    }
+
+    /// The entry is `Sync`: two queues that link it at the same time do
+    /// not both take it (each list stays whole, and every wakeup that
+    /// finds the entry finds it on the queue it says it is on)
+    #[test]
+    fn two_queues_racing_link_one_entry_once() {
+        let (q1, q2) = (WaitQueue::new(), WaitQueue::new());
+        let n = AtomicUsize::new(0);
+        let w = pin!(WaitEntry::with_func(
+            count,
+            (&raw const n).expose_provenance()
+        ));
+        let w = w.as_ref();
+        std::thread::scope(|s| {
+            for q in [&q1, &q2] {
+                s.spawn(move || {
+                    for _ in 0..200_000 {
+                        q.add_wait_queue(w);
+                        q.remove_wait_queue(w);
+                    }
+                });
+            }
+        });
+        assert!(!w.is_queued());
+        assert_eq!(q1.wake_all() + q2.wake_all(), 0);
+        assert_eq!(n.load(Ordering::Relaxed), 0);
     }
 }

@@ -81,27 +81,12 @@ pub fn proc_net_ipv6_route(net: &NetNamespace) -> Vec<u8> {
                     e.metric,
                     1u32,
                     0u32,
-                    e.flags,
+                    e.flags(),
                     dev_name.as_deref().unwrap_or("")
                 );
             }
         }
     })
-}
-
-/// `/proc/net/tcp6` (Linux `tcp6_seq_show`).
-pub fn proc_net_tcp6(net: &NetNamespace) -> Vec<u8> {
-    crate::net::tcp::info::proc_net_tcp6(net)
-}
-
-/// `/proc/net/udp6` (Linux `udp6_seq_show`).
-pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
-    crate::net::udp::proc_net_udp6(net)
-}
-
-/// `/proc/net/raw6` (Linux `raw6_seq_show`).
-pub fn proc_net_raw6(net: &NetNamespace) -> Vec<u8> {
-    crate::net::inet::raw::proc_net_raw6(net)
 }
 
 /// `/proc/net/snmp6` (Linux `snmp6_seq_show`).

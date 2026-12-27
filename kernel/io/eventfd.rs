@@ -157,7 +157,7 @@ impl Eventfd {
     }
 
     /// Poll for readiness
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(poll_table) = pt {
             poll_table.poll_wait(&self.wait_queue);
         }
@@ -192,6 +192,22 @@ static EVENTFD_FOPS: EventfdFileOps = EventfdFileOps;
 impl FileOps for EventfdFileOps {
     fn as_any(&self) -> &dyn core::any::Any {
         self
+    }
+
+    fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
+        crate::fs::file::noop_llseek(file, offset, whence)
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
     }
 
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
@@ -235,7 +251,7 @@ impl FileOps for EventfdFileOps {
         eventfd.write(u64::from_le_bytes(v), nb)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(eventfd) = file.private_ref::<Eventfd>() else {
             return POLLERR;
         };
@@ -243,14 +259,7 @@ impl FileOps for EventfdFileOps {
     }
 }
 
-/// Create an eventfd file
-///
-/// # Arguments
-/// * `initval` - Initial counter value
-/// * `flags` - EFD_CLOEXEC | EFD_NONBLOCK | EFD_SEMAPHORE
-///
-/// # Returns
-/// FileRef for the new eventfd
+/// Create an eventfd file with counter `initval`; `efd_flags` are EFD_*
 pub fn create_eventfd(initval: u64, efd_flags: i32) -> Result<FileRef, KernelError> {
     let eventfd = Eventfd::new(initval, efd_flags)?;
 

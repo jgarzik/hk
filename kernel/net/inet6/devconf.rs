@@ -16,10 +16,6 @@ use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU};
 pub mod addr_gen {
     pub const EUI64: i32 = 0;
     pub const NONE: i32 = 1;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const STABLE_PRIVACY: i32 = 2;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const RANDOM: i32 = 3;
 }
 
 /// Attribute indices matching Linux `DEVCONF_*` (`include/uapi/linux/ipv6.h`).
@@ -40,32 +36,22 @@ pub mod ci {
     pub const REGEN_MAX_RETRY: usize = 13;
     pub const MAX_DESYNC_FACTOR: usize = 14;
     pub const MAX_ADDRESSES: usize = 15;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const FORCE_MLD_VERSION: usize = 16;
     pub const ACCEPT_RA_DEFRTR: usize = 17;
     pub const ACCEPT_RA_PINFO: usize = 18;
     pub const ACCEPT_RA_RTR_PREF: usize = 19;
     pub const RTR_PROBE_INTERVAL: usize = 20;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ACCEPT_RA_RT_INFO_MAX_PLEN: usize = 21;
     pub const PROXY_NDP: usize = 22;
     pub const OPTIMISTIC_DAD: usize = 23;
     pub const ACCEPT_SOURCE_ROUTE: usize = 24;
     pub const MC_FORWARDING: usize = 25;
     pub const DISABLE_IPV6: usize = 26;
     pub const ACCEPT_DAD: usize = 27;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const FORCE_TLLAO: usize = 28;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const NDISC_NOTIFY: usize = 29;
     pub const MLDV1_UNSOLICITED_REPORT_INTERVAL: usize = 30;
     pub const MLDV2_UNSOLICITED_REPORT_INTERVAL: usize = 31;
     pub const SUPPRESS_FRAG_NDISC: usize = 32;
     pub const ACCEPT_RA_FROM_LOCAL: usize = 33;
     pub const USE_OPTIMISTIC: usize = 34;
     pub const ACCEPT_RA_MTU: usize = 35;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const STABLE_SECRET: usize = 36;
     pub const USE_OIF_ADDRS_ONLY: usize = 37;
     pub const ACCEPT_RA_MIN_HOP_LIMIT: usize = 38;
     pub const IGNORE_ROUTES_WITH_LINKDOWN: usize = 39;
@@ -73,33 +59,11 @@ pub mod ci {
     pub const DROP_UNSOLICITED_NA: usize = 41;
     pub const KEEP_ADDR_ON_DOWN: usize = 42;
     pub const RTR_SOLICIT_MAX_INTERVAL: usize = 43;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SEG6_ENABLED: usize = 44;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SEG6_REQUIRE_HMAC: usize = 45;
     pub const ENHANCED_DAD: usize = 46;
     pub const ADDR_GEN_MODE: usize = 47;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const DISABLE_POLICY: usize = 48;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ACCEPT_RA_RT_INFO_MIN_PLEN: usize = 49;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const NDISC_TCLASS: usize = 50;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const RPL_SEG_ENABLED: usize = 51;
     pub const RA_DEFRTR_METRIC: usize = 52;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IOAM6_ENABLED: usize = 53;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IOAM6_ID: usize = 54;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IOAM6_ID_WIDE: usize = 55;
     pub const NDISC_EVICT_NOCARRIER: usize = 56;
     pub const ACCEPT_UNTRACKED_NA: usize = 57;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ACCEPT_RA_MIN_LFT: usize = 58;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const FORCE_FORWARDING: usize = 59;
     pub const MAX: usize = 60;
 }
 

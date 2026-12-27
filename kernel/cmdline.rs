@@ -17,6 +17,7 @@
 //!   console registers
 
 use crate::sync::Spinlock;
+use crate::util::kstrtox::kstrtouint;
 use core::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum number of console specifications (Linux MAX_CMDLINECONSOLES)
@@ -169,10 +170,10 @@ impl ConsoleCmdline {
             if let Some(rest) = name.strip_prefix("tty")
                 && !rest.is_empty()
                 && rest.bytes().all(|b| b.is_ascii_digit())
-                && let Ok(n) = rest.parse::<usize>()
+                && let Ok(n) = kstrtouint(rest.as_bytes(), 10)
                 && n <= 63
             {
-                matched = Some(n);
+                matched = Some(n as usize);
             }
         }
         matched
@@ -307,7 +308,7 @@ pub fn parse_cmdline(cmdline: &str) {
         } else if let Some(arg) = option.strip_prefix("swiotlb=") {
             crate::hw::swiotlb::setup(arg);
         } else if let Some(s) = option.strip_prefix("watchdog_thresh=")
-            && let Ok(s) = s.parse()
+            && let Ok(s) = kstrtouint(s.as_bytes(), 0)
         {
             crate::time::watchdog::set_thresh(s);
         }
@@ -336,7 +337,10 @@ pub fn add_preferred_console(name: &str, options: Option<&str>, user_specified: 
 }
 
 /// True if at least one `console=` parameter was given on the kernel command line
-#[allow(dead_code)]
+#[cfg_attr(
+    target_arch = "x86_64",
+    expect(dead_code, reason = "used by the aarch64 DT stdout-path default")
+)]
 pub fn has_user_console() -> bool {
     CMDLINE_CONSOLE.lock().has_user_specified()
 }
@@ -357,7 +361,10 @@ pub fn earlycon_requested() -> bool {
 }
 
 /// True if `earlyprintk=vga` or `earlycon=vga` was requested on the command line
-#[allow(dead_code)]
+#[cfg_attr(
+    target_arch = "aarch64",
+    expect(dead_code, reason = "used by the x86-64 vgacon boot console")
+)]
 pub fn earlyprintk_vga() -> bool {
     EARLYPRINTK_VGA.load(Ordering::Acquire)
 }

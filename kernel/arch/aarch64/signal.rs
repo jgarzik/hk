@@ -32,9 +32,7 @@ use crate::util::pod::{FromBytes, IntoBytes, Pod};
 
 use super::fpsimd::UserFpsimdState;
 
-// =============================================================================
 // Signal Context (sigcontext)
-// =============================================================================
 
 /// aarch64 signal context without `__reserved` (Linux struct sigcontext;
 /// the 4096-byte `__reserved` area follows at [`RESERVED_OFFSET`])
@@ -67,9 +65,7 @@ crate::pod!(SigContext {
 /// Size of `sigcontext.__reserved`
 pub const RESERVED_SIZE: usize = 4096;
 
-// =============================================================================
 // User Context (ucontext_t)
-// =============================================================================
 
 /// aarch64 ucontext structure (matches Linux struct ucontext up to
 /// `uc_mcontext.__reserved`)
@@ -100,9 +96,7 @@ crate::pod!(UContext {
     uc_mcontext
 });
 
-// =============================================================================
 // RT Signal Frame
-// =============================================================================
 
 /// aarch64 RT signal frame up to `__reserved` (pushed on user stack)
 ///
@@ -181,9 +175,7 @@ pub const ESR_MAGIC: u32 = 0x4553_5201;
 const FPSIMD_SIZE: usize = core::mem::size_of::<FpsimdContext>();
 const _: () = assert!(FPSIMD_SIZE == 528);
 
-// =============================================================================
 // Constants
-// =============================================================================
 
 /// Signal frame alignment (Linux: 16)
 pub const SIGNAL_FRAME_ALIGN: u64 = 16;
@@ -193,9 +185,7 @@ pub const fn signal_frame_size() -> usize {
     RESERVED_OFFSET + RESERVED_SIZE
 }
 
-// =============================================================================
 // Signal Frame Setup
-// =============================================================================
 
 /// The code of the page every process gets at exec with the signal
 /// return trampoline (Linux: the vDSO's __kernel_rt_sigreturn,

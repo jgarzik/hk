@@ -251,7 +251,7 @@ macro_rules! hk_syms_drv_core {
             unsafe fn hk_module_try_get(w: *const $crate::drv::HkModWeak) -> *mut $crate::drv::HkModRef;
             unsafe fn hk_module_put(r: *mut $crate::drv::HkModRef);
             unsafe fn hk_modparam_get(modname: *const u8, modname_len: usize, param: *const u8, param_len: usize, buf: *mut u8, cap: usize, found_out: *mut bool) -> usize;
-            safe fn hk_nr_cpu_ids() -> u32;
+            safe fn hk_num_online_cpus() -> u32;
             safe fn hk_group_cpus_first_cpu(group: u32, nr_cpus: u32, nr_groups: u32) -> u32;
             safe fn hk_dma_rmb();
             safe fn hk_dma_wmb();
@@ -438,15 +438,15 @@ macro_rules! hk_syms_drv_dma {
             unsafe fn hk_dma_free_frame(phys: u64);
             safe fn hk_phys_to_virt(phys: u64) -> *mut u8;
             safe fn hk_virt_to_phys(virt: *const u8) -> u64;
-            safe fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32);
-            safe fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32);
+            unsafe fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32);
+            unsafe fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32);
             unsafe fn hk_request_irq(irq_num: u32, handler: unsafe extern "C" fn(u32, *mut core::ffi::c_void) -> i32, ctx: *mut core::ffi::c_void, drop_ctx: Option<unsafe extern "C" fn(*mut core::ffi::c_void)>, err_out: *mut i32, ) -> *mut $crate::drv::HkIrqHandle;
             unsafe fn hk_free_irq(handle: *mut $crate::drv::HkIrqHandle);
             unsafe fn hk_dma_map_single(dma_mask: u64, cpu_addr: *const u8, size: usize, dir: u32) -> u64;
-            safe fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
+            unsafe fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32);
             safe fn hk_dma_max_mapping_size(dma_mask: u64) -> usize;
-            safe fn hk_ioport_inb(port: u16) -> u8;
-            safe fn hk_ioport_outb(port: u16, val: u8);
+            unsafe fn hk_ioport_inb(port: u16) -> u8;
+            unsafe fn hk_ioport_outb(port: u16, val: u8);
         }
     };
 }

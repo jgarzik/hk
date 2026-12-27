@@ -5,6 +5,9 @@
 //!   the first send without it; appends ignore their address.
 //! - UDP_CORK: data corked while UDP_CORK is set goes out as one
 //!   datagram when it is cleared; close drops a corked datagram.
+//! - UDP_CORK_NOW: uncorking transmits within setsockopt: over lo the
+//!   datagram is at the peer when it returns, for IPv4 and IPv6 (Linux
+//!   runs the receive softirq as the transmit enables bottom halves).
 //! - UDP_CORK_EMSGSIZE: an append past the largest datagram fails and
 //!   drops everything corked.
 //! - UDP_CORK_EFAULT: an append from a bad buffer fails and drops
@@ -22,8 +25,9 @@ use crate::harness::T;
 use crate::net::sk::*;
 use hk_syscall::Span;
 use hk_syscall::{
-    SO_NO_CHECK, SOL_UDP, UDP_CORK, UDP_ENCAP, UDP_GRO, UDP_NO_CHECK6_RX, UDP_NO_CHECK6_TX,
-    UDP_SEGMENT,
+    AF_INET6, SO_NO_CHECK, SOCK_DGRAM, SOL_UDP, SockAddrIn6, UDP_CORK, UDP_ENCAP, UDP_GRO,
+    UDP_NO_CHECK6_RX, UDP_NO_CHECK6_TX, UDP_SEGMENT, sys_bind, sys_getsockname, sys_sendto,
+    sys_socket,
 };
 
 const MSG_MORE: i32 = 0x8000;
@@ -32,6 +36,7 @@ pub fn run_tests() {
     crate::helpers::println(b"=== UDP cork Tests ===");
     test_msg_more();
     test_cork();
+    test_cork_now();
     test_cork_emsgsize();
     test_cork_efault();
     test_cork_disconnect();
@@ -96,6 +101,36 @@ fn test_cork() {
     send_to(x, b"lost", LO, pb, 0);
     close(x);
     t.ok(b"close drops", quiet(b), 0);
+    close(a);
+    close(b);
+    t.done();
+}
+
+fn test_cork_now() {
+    let mut t = T::new(b"UDP_CORK_NOW");
+    let mut buf = [0u8; 16];
+    let (a, _) = udp_lo();
+    let (b, pb) = udp_lo();
+    setint(a, UDP_CORK, 1);
+    t.eq(b"v4 send", send_to(a, b"12", LO, pb, 0), 2);
+    t.eq(b"v4 held", recv(b, &mut buf, MSG_DONTWAIT), EAGAIN);
+    t.eq(b"v4 uncork", setint(a, UDP_CORK, 0), 0);
+    t.eq(b"v4 there", recv(b, &mut buf, MSG_DONTWAIT), 2);
+    close(a);
+    close(b);
+    let lo6 = |port| SockAddrIn6::new([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], port, 0);
+    let a = sys_socket(AF_INET6, SOCK_DGRAM, 0) as i32;
+    let b = sys_socket(AF_INET6, SOCK_DGRAM, 0) as i32;
+    t.eq(b"v6 bind", sys_bind(b, &lo6(0)), 0);
+    let mut name = lo6(0);
+    let mut len = size_of::<SockAddrIn6>() as u32;
+    sys_getsockname(b, &mut name, &mut len);
+    let pb = u16::from_be(name.sin6_port);
+    setint(a, UDP_CORK, 1);
+    t.eq(b"v6 send", sys_sendto(a, b"345", 0, &lo6(pb)), 3);
+    t.eq(b"v6 held", recv(b, &mut buf, MSG_DONTWAIT), EAGAIN);
+    t.eq(b"v6 uncork", setint(a, UDP_CORK, 0), 0);
+    t.eq(b"v6 there", recv(b, &mut buf, MSG_DONTWAIT), 3);
     close(a);
     close(b);
     t.done();

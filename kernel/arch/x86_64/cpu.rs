@@ -9,6 +9,7 @@
 //! interrupt from user mode switches to) and its IST stacks, and a
 //! TSS is marked busy by `ltr` in the GDT that names it.
 
+use crate::mm::PAGE_SIZE;
 use ::core::cell::UnsafeCell;
 use ::core::mem::size_of;
 use ::core::sync::atomic::Ordering;
@@ -257,8 +258,8 @@ fn set_ist(cpu: u32, tops: [u64; IST_COUNT]) {
 /// cpu_entry_area exception stacks); false if out of memory, with
 /// nothing kept
 pub fn alloc_ist(cpu: u32) -> bool {
-    const IST_STACK_ORDER: u32 = (IST_STACK_SIZE / 4096).trailing_zeros();
-    const { assert!(IST_STACK_SIZE == 4096 << IST_STACK_ORDER) };
+    const IST_STACK_ORDER: u32 = (IST_STACK_SIZE / PAGE_SIZE as usize).trailing_zeros();
+    const { assert!(IST_STACK_SIZE == (PAGE_SIZE as usize) << IST_STACK_ORDER) };
     let mut stacks: [Option<crate::mm::alloc::page::OwnedFrame>; IST_COUNT] =
         [const { None }; IST_COUNT];
     for slot in &mut stacks {
@@ -331,8 +332,13 @@ pub fn init_gdt() {
 /// top_of_stack (`syscall_entry`); called from switch_to.S at every
 /// context switch. A kernel thread (`stack_top == 0`) never runs in
 /// user mode and leaves both alone.
+///
+/// # Safety
+/// `stack_top` is 0 or the top of the kernel stack of the task this
+/// CPU runs (or switches to): the CPU and `syscall_entry` build the
+/// next entry frame below it.
 #[unsafe(no_mangle)]
-pub extern "C" fn set_kernel_stack(stack_top: u64) {
+pub unsafe extern "C" fn set_kernel_stack(stack_top: u64) {
     if stack_top == 0 {
         return;
     }
@@ -379,7 +385,8 @@ unsafe fn load_gdt_raw(limit: u16, base: u64) {
             "mov ss, {ds:x}",
             cs = in(reg) u64::from(KERNEL_CODE_SELECTOR),
             ds = in(reg) u32::from(KERNEL_DATA_SELECTOR),
-            tmp = lateout(reg) _,
+            // Written before `ds` is read: a register of its own
+            tmp = out(reg) _,
             options(preserves_flags)
         );
     }

@@ -7,8 +7,9 @@
 //! `ProtoOps::release` (last close) unregisters it from every table.
 //!
 //! Families register a create function (`FAMILIES`, Linux
-//! net_families[]); AF_INET dispatches on (type, protocol) itself (Linux
-//! inetsw), so AF_INET6 can reuse the TCP/UDP cores later.
+//! net_families[]); AF_INET and AF_INET6 each dispatch on (type,
+//! protocol) themselves (Linux inetsw, inetsw6) to the TCP, UDP, raw and
+//! ping sockets the two families share.
 //!
 //! Blocking follows the file's O_NONBLOCK at every call (fcntl/FIONBIO
 //! take effect immediately) plus MSG_DONTWAIT; timeouts and signal
@@ -16,6 +17,7 @@
 
 use crate::fs::FileRef;
 use crate::util::kalloc::try_arc;
+use crate::util::string::until_nul;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
@@ -75,6 +77,16 @@ impl OptIn {
         get_user::<i32>(self.ptr).map_err(|_| KernelError::BadAddress)
     }
 
+    /// The int a value of an int's size or more starts with; nothing
+    /// is read of a shorter one or of none, which are zero (Linux
+    /// do_ipv6_setsockopt's `val`)
+    pub fn int_or_zero(&self) -> Result<i32, KernelError> {
+        if self.ptr == 0 || self.len < size_of::<i32>() {
+            return Ok(0);
+        }
+        get_user::<i32>(self.ptr).map_err(|_| KernelError::BadAddress)
+    }
+
     /// int or (shorter) single byte option (Linux do_ip_setsockopt)
     pub fn int_or_byte(&self) -> Result<i32, KernelError> {
         match self.len {
@@ -89,7 +101,7 @@ impl OptIn {
     /// The first `max` bytes
     pub fn bytes(&self, max: usize) -> Result<Vec<u8>, KernelError> {
         let n = self.len.min(max);
-        let mut v = alloc::vec![0u8; n];
+        let mut v = crate::util::kmem::try_vec(n, 0u8)?;
         if n > 0 {
             copy_from_user(&mut v, self.ptr, n).map_err(|_| KernelError::BadAddress)?;
         }
@@ -273,7 +285,7 @@ impl NewSock {
             fsuid,
             fsgid,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(&crate::fs::filesystems::pseudo::SOCKFS.sb()?),
             &SockInodeOps,
         ))?;
@@ -423,6 +435,14 @@ impl FileOps for SockFile {
         Err(KernelError::IllegalSeek)
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
     }
@@ -432,7 +452,11 @@ impl FileOps for SockFile {
             return crate::io::poll::POLLNVAL;
         };
         if let Some(pt) = pt {
-            pt.poll_wait(&s.sk().wq);
+            // SAFETY: the socket leaves its inode only when the inode
+            // is evicted (`evict_inode`), which is after the file that
+            // holds the inode is gone: its queue lives while the file
+            // does
+            unsafe { pt.poll_wait_raw(&s.sk().wq) };
         }
         s.poll()
     }
@@ -532,8 +556,6 @@ pub const SO_BINDTODEVICE: i32 = 25;
 pub const SO_ATTACH_FILTER: i32 = 26;
 pub const SO_GET_FILTER: i32 = SO_ATTACH_FILTER;
 pub const SO_DETACH_FILTER: i32 = 27;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const SO_DETACH_BPF: i32 = SO_DETACH_FILTER;
 pub const SO_INCOMING_CPU: i32 = 49;
 pub const SO_ATTACH_BPF: i32 = 50;
 pub const SO_TIMESTAMP_OLD: i32 = 29;
@@ -788,8 +810,7 @@ fn timeval_bytes(ns: u64) -> Vec<u8> {
 /// binding needs CAP_NET_RAW (Linux sock_bindtoindex_locked)
 fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
     let b = v.bytes(crate::net::uapi::IFNAMSIZ - 1)?;
-    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    let name = core::str::from_utf8(&b[..n]).map_err(|_| KernelError::NoDevice)?;
+    let name = core::str::from_utf8(until_nul(&b)).map_err(|_| KernelError::NoDevice)?;
     let idx = if name.is_empty() {
         0
     } else {

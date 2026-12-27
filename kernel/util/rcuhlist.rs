@@ -105,10 +105,19 @@ impl Default for HNode {
 /// Maps a chain's entries to their [`HNode`] and back
 ///
 /// # Safety
-/// `node` and `item` must be inverse: `item(node(x)) == x`.
+/// `node`, `node_ptr`, and `item` name the same field:
+/// `item(node_ptr(x)) == x`, and `node_ptr` and `item` only offset the
+/// pointer they are given (no reference is formed), so each result reaches
+/// what its argument reached.
 pub unsafe trait HAdapter {
     type Item;
     fn node(item: &Self::Item) -> &HNode;
+    /// The node of the item at `item`: what a chain stores, so the pointer
+    /// [`HAdapter::item`] steps back to is the one it was given
+    ///
+    /// # Safety
+    /// `item` points to a live `Item`.
+    unsafe fn node_ptr(item: *const Self::Item) -> *const HNode;
     /// # Safety
     /// `node` is the node of a live `Item`.
     unsafe fn item(node: *const HNode) -> *const Self::Item;
@@ -124,6 +133,10 @@ macro_rules! hadapter {
             type Item = $t;
             fn node(item: &$t) -> &$crate::util::rcuhlist::HNode {
                 &item.$field
+            }
+            unsafe fn node_ptr(item: *const $t) -> *const $crate::util::rcuhlist::HNode {
+                // SAFETY: the caller passes a live item; a place projection, no reference
+                unsafe { &raw const (*item).$field }
             }
             unsafe fn item(node: *const $crate::util::rcuhlist::HNode) -> *const $t {
                 // SAFETY: the caller passes a node inside a live item
@@ -186,8 +199,11 @@ impl<A: HAdapter, O: UniqueOwner> RcuHList<A, O> {
         id
     }
 
-    fn np(item: &A::Item) -> *mut HNode {
-        core::ptr::from_ref(A::node(item)).cast_mut()
+    /// # Safety
+    /// `item` points to a live `A::Item`.
+    unsafe fn np(item: *const A::Item) -> *mut HNode {
+        // SAFETY: caller guarantees `item` points to a live `A::Item`
+        unsafe { A::node_ptr(item) }.cast_mut()
     }
 
     /// The entries, first to last, valid while `g` is held (Linux
@@ -218,32 +234,41 @@ impl<A: HAdapter, O: UniqueOwner> RcuHList<A, O> {
     /// Link `item` first (Linux hlist_add_head_rcu); panics if it is on
     /// a chain, or being linked into one
     pub fn add_head(&self, item: Arc<A::Item>, o: &mut O) {
-        self.link(&item, o);
-        // INVARIANT: linked first, holding the into_raw reference
-        let _ = Arc::into_raw(item);
+        assert!(A::node(&item).claim(), "RcuHList: item already hashed");
+        // INVARIANT: claimed above; linked first holding the into_raw reference
+        let raw = Arc::into_raw(item);
+        // SAFETY: `raw` came from `Arc::into_raw` and its node was just claimed
+        unsafe { self.link_claimed(raw, o) };
     }
 
-    /// Link `item`'s node first; panics if it is on a chain or being
-    /// linked into one. The caller says what keeps the item allocated.
-    fn link(&self, item: &A::Item, o: &mut O) {
-        let n = A::node(item);
-        assert!(n.claim(), "RcuHList: item already hashed");
+    /// Link `item`'s already-claimed node first. The caller says what keeps
+    /// the item allocated and must pass a pointer with the provenance `unlink`
+    /// should return.
+    ///
+    /// # Safety
+    /// `item` points to a live `A::Item` whose node was just claimed for this
+    /// insert and remains allocated while linked and for a grace period after.
+    unsafe fn link_claimed(&self, item: *const A::Item, o: &mut O) {
         let id = self.id(o);
         let first = self.first.load(Relaxed);
-        let np = Self::np(item);
-        // A reader standing on `n` (it was on a chain) sees `first`
-        // initialized
-        n.next.store(first, Release);
-        // INVARIANT: claimed above; first once published
-        n.pprev.store(HEAD, Relaxed);
-        n.chain.store(id, Relaxed);
-        // Published after its fields (rcu_assign_pointer)
-        self.first.store(np, Release);
-        // SAFETY: `first` is a node of this chain (type invariant), its
-        // fields changed only under `O`'s lock (`_o`)
-        if let Some(f) = unsafe { first.as_ref() } {
-            f.pprev
-                .store(core::ptr::from_ref(&n.next).cast_mut(), Relaxed);
+        // SAFETY: `item` is live (caller); place projection preserves provenance
+        let np = unsafe { Self::np(item) };
+        // SAFETY: `np` was just claimed for this insert and belongs exclusively
+        // to this writer under `O`'s lock
+        unsafe {
+            // A reader standing on `np` (it was on a chain) sees `first`
+            // initialized
+            (*np).next.store(first, Release);
+            // INVARIANT: claimed above; first once published
+            (*np).pprev.store(HEAD, Relaxed);
+            (*np).chain.store(id, Relaxed);
+            // Published after its fields (rcu_assign_pointer)
+            self.first.store(np, Release);
+            // SAFETY: `first` is a node of this chain (type invariant), its
+            // fields changed only under `O`'s lock (`_o`)
+            if let Some(f) = first.as_ref() {
+                f.pprev.store((&raw const (*np).next).cast_mut(), Relaxed);
+            }
         }
     }
 
@@ -253,33 +278,42 @@ impl<A: HAdapter, O: UniqueOwner> RcuHList<A, O> {
     /// None if it is not on this chain.
     #[must_use]
     pub fn del_init(&self, item: &A::Item, o: &mut O) -> Option<RcuHRef<A>> {
-        if !self.unlink(item, o) {
-            return None;
-        }
-        // SAFETY: the reference the chain took with into_raw
-        let arc = unsafe { Arc::from_raw(core::ptr::from_ref(item)) };
+        let raw = self.unlink(item, o)?;
+        // SAFETY: `raw` was stepped back from the chain's stored `np`, which
+        // came from `Arc::into_raw` in `add_head`
+        let arc = unsafe { Arc::from_raw(raw) };
         Some(RcuHRef(Some(arc), PhantomData))
     }
 
-    /// Unlink `item`'s node, keeping `next` for readers on it; false if
-    /// it is not on this chain
-    fn unlink(&self, item: &A::Item, _o: &mut O) -> bool {
+    /// Unlink `item`'s node, keeping `next` for readers on it; returns the
+    /// stored item pointer (with the provenance passed to `link_claimed`), or
+    /// `None` if it is not on this chain
+    fn unlink(&self, item: &A::Item, _o: &mut O) -> Option<*const A::Item> {
         let n = A::node(item);
         let id = self.id.load(Relaxed);
         // `chain` is set and cleared under the lock of the chain it
         // names: held for this one, so it cannot become `id` meanwhile
         if id == 0 || n.chain.load(Relaxed) != id {
-            return false;
+            return None;
         }
         let next = n.next.load(Relaxed);
         let pprev = n.pprev.load(Relaxed);
-        if pprev == HEAD {
+        // Recover the stored `*mut HNode` before overwriting `first`/`*pprev`
+        // so the returned item pointer keeps the original `Arc::into_raw`
+        // provenance.
+        let cur = if pprev == HEAD {
+            let cur = self.first.load(Relaxed);
             self.first.store(next, Release);
+            cur
         } else {
             // SAFETY: on this chain (its id says so, under `O`'s lock)
             // and not first: `pprev` is a live node's `next`
-            unsafe { (*pprev).store(next, Release) };
-        }
+            unsafe {
+                let cur = (*pprev).load(Relaxed);
+                (*pprev).store(next, Release);
+                cur
+            }
+        };
         // SAFETY: `next` is a live node of this chain or null
         if let Some(nx) = unsafe { next.as_ref() } {
             nx.pprev.store(pprev, Relaxed);
@@ -288,7 +322,8 @@ impl<A: HAdapter, O: UniqueOwner> RcuHList<A, O> {
         // Release pairs with the next insert's claim
         n.chain.store(0, Relaxed);
         n.pprev.store(null_mut(), Release);
-        true
+        // SAFETY: `cur` is the stored node of `item` on this chain
+        Some(unsafe { A::item(cur) })
     }
 
     /// Unlink the first entry `f` accepts (a walk, then
@@ -401,14 +436,17 @@ impl<A: HAdapter, O: UniqueOwner> RcuHListBare<A, O> {
     /// a task, unlinked under TASKLIST at release and freed a grace
     /// period after it leaves the task list, as `RcuPtr`'s targets).
     pub unsafe fn add_head(&self, item: &A::Item, o: &mut O) {
-        // INVARIANT: the caller keeps it allocated as required
-        self.c.link(item, o);
+        assert!(A::node(item).claim(), "RcuHList: item already hashed");
+        // INVARIANT: the caller keeps it allocated as required; `RcuHListBare`
+        // never passes the pointer back to `Arc::from_raw`.
+        // SAFETY: `item` is live and its node was just claimed
+        unsafe { self.c.link_claimed(core::ptr::from_ref(item), o) };
     }
 
     /// Unlink `item` (Linux hlist_del_init_rcu): readers on it go on;
     /// false if it is not on this chain
     pub fn del_init(&self, item: &A::Item, o: &mut O) -> bool {
-        self.c.unlink(item, o)
+        self.c.unlink(item, o).is_some()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -445,16 +483,25 @@ pub struct RcuHIter<'a, A: HAdapter> {
     _l: PhantomData<&'a A::Item>,
 }
 
-impl<'a, A: HAdapter> Iterator for RcuHIter<'a, A> {
-    type Item = &'a A::Item;
-    fn next(&mut self) -> Option<&'a A::Item> {
+impl<A: HAdapter> RcuHIter<'_, A> {
+    /// Advance and return the raw item pointer stepped directly from the
+    /// chain's stored `HNode` without forming `&A::Item`.
+    fn next_ptr(&mut self) -> Option<*const A::Item> {
         // SAFETY: a node reached from a chain under the guard: its item
         // stays allocated until a grace period after it left any chain
         let n = unsafe { self.cur.as_ref() }?;
         // SAFETY: as above
-        let item = unsafe { &*A::item(self.cur) };
+        let ptr = unsafe { A::item(self.cur) };
         self.cur = n.next.load(Acquire);
-        Some(item)
+        Some(ptr)
+    }
+}
+
+impl<'a, A: HAdapter> Iterator for RcuHIter<'a, A> {
+    type Item = &'a A::Item;
+    fn next(&mut self) -> Option<&'a A::Item> {
+        // SAFETY: item stays allocated for `'a` (guard or writers' lock)
+        self.next_ptr().map(|p| unsafe { &*p })
     }
 }
 
@@ -465,9 +512,8 @@ impl<'a, A: HAdapter> Iterator for RcuHRefIter<'a, A> {
     type Item = RcuRef<'a, A::Item>;
     fn next(&mut self) -> Option<Self::Item> {
         // SAFETY: an entry of a chain reached under its guard (or its
-        // writers' lock): the chain's `Arc::into_raw` reference, or its
-        // deferred one (`RcuHRef`), lasts the walk
-        self.0.next().map(|i| unsafe { RcuRef::new(i) })
+        // writers' lock), stepped directly from the stored `Arc::into_raw` node
+        self.0.next_ptr().map(|p| unsafe { RcuRef::new(p) })
     }
 }
 

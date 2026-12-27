@@ -195,14 +195,13 @@ impl TcpCb {
             try_exp,
         });
         if let Some(head) = data {
-            let seqs: alloc::vec::Vec<Seq> = self
-                .rtx
-                .iter()
-                .map(|x| x.tcp().seq)
-                .filter(|&q| q.after_eq(head))
-                .collect();
-            for q in seqs {
-                self.mark_skb_lost(q);
+            // Linux skb_rbtree_walk_from(data)
+            let mut cur = self.rtx_head();
+            while let Some(q) = cur {
+                if q.after_eq(head) {
+                    self.mark_skb_lost(q);
+                }
+                cur = self.rtx_next(q);
             }
             self.non_congestion_loss_retransmit(out);
             self.net_stat(LINUX_MIB_TCPFASTOPENACTIVEFAIL);

@@ -1,9 +1,13 @@
 //! CPU controller - CPU bandwidth limits and weights
 //!
-//! The CPU controller provides:
-//! - Bandwidth limiting via cpu.max (quota/period)
-//! - Weighted fair scheduling via cpu.weight
-//! - Usage statistics via cpu.stat
+//! The CPU controller keeps:
+//! - The bandwidth limit of cpu.max (quota/period)
+//! - The weight of cpu.weight
+//! - The statistics file cpu.stat
+//!
+//! The values are stored and read back; the scheduler does not apply
+//! them and cpu.stat reports zeros (BUGS.md, "cgroup controller
+//! application gaps").
 //!
 //! # Control Files
 //!
@@ -18,6 +22,8 @@ use alloc::vec::Vec;
 use core::any::Any;
 
 use crate::util::error::KernelError;
+use crate::util::kstrtox::{kstrtoull, sscanf_uint};
+use crate::util::string::{isspace, skip_spaces, until_nul};
 
 use super::CgroupSubsysState;
 use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
@@ -171,29 +177,37 @@ fn cpu_max_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
     }
 }
 
+/// The quota and, if given, the period of a cpu.max write (Linux
+/// cpu_period_quota_parse: sscanf("%20s %llu"), then the first word
+/// through sscanf("%llu") or "max"). A number ends at its last digit:
+/// what follows it is not looked at
+fn cpu_max_parse(data: &[u8]) -> Result<(u64, Option<u64>), KernelError> {
+    let s = skip_spaces(until_nul(data));
+    let n = s.iter().position(|&c| isspace(c)).unwrap_or(s.len());
+    let (tok, rest) = s.split_at(n.min(20));
+    let quota = match sscanf_uint(tok, 10) {
+        Some((v, _)) => v,
+        None if tok == b"max" => CPU_QUOTA_UNLIMITED,
+        None => return Err(KernelError::InvalidArgument),
+    };
+    Ok((quota, sscanf_uint(rest, 10).map(|(v, _)| v)))
+}
+
+/// The weight of a cpu.weight write (Linux cgroup_file_write for a
+/// write_u64 file: kstrtoull, base 0); ERANGE out of the weight's
+/// range (cpu_weight_write_u64)
+fn cpu_weight_parse(data: &[u8]) -> Result<u64, KernelError> {
+    let weight = kstrtoull(until_nul(data), 0)?;
+    if !(CPU_WEIGHT_MIN..=CPU_WEIGHT_MAX).contains(&weight) {
+        return Err(KernelError::Range);
+    }
+    Ok(weight)
+}
+
 /// Write cpu.max
 fn cpu_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError> {
     if let Some(state) = css.private_as::<CpuState>() {
-        let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
-        let trimmed = s.trim();
-
-        let mut parts = trimmed.split_whitespace();
-        let quota_str = parts.next().ok_or(KernelError::InvalidArgument)?;
-        let period_str = parts.next();
-
-        let quota = if quota_str == "max" {
-            CPU_QUOTA_UNLIMITED
-        } else {
-            quota_str
-                .parse()
-                .map_err(|_| KernelError::InvalidArgument)?
-        };
-
-        let period = match period_str {
-            Some(p) => Some(p.parse().map_err(|_| KernelError::InvalidArgument)?),
-            None => None,
-        };
-
+        let (quota, period) = cpu_max_parse(data)?;
         state.set_max(quota, period)
     } else {
         Err(KernelError::Io)
@@ -213,14 +227,7 @@ fn cpu_weight_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
 /// Write cpu.weight
 fn cpu_weight_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError> {
     if let Some(state) = css.private_as::<CpuState>() {
-        let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
-        let weight: u64 = s.trim().parse().map_err(|_| KernelError::InvalidArgument)?;
-
-        if !(CPU_WEIGHT_MIN..=CPU_WEIGHT_MAX).contains(&weight) {
-            return Err(KernelError::InvalidArgument);
-        }
-
-        state.set_weight(weight);
+        state.set_weight(cpu_weight_parse(data)?);
         Ok(())
     } else {
         Err(KernelError::Io)
@@ -240,4 +247,68 @@ fn cpu_stat_read(css: &CgroupSubsysState) -> Result<Vec<u8>, KernelError> {
          nr_throttled 0\n\
          throttled_usec 0\n"
         .to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// cpu.max as Linux's two sscanf calls read it
+    #[test]
+    fn max_as_sscanf() {
+        let inval = Err(KernelError::InvalidArgument);
+        assert_eq!(cpu_max_parse(b"50000 100000\n"), Ok((50000, Some(100_000))));
+        assert_eq!(cpu_max_parse(b"max\n"), Ok((CPU_QUOTA_UNLIMITED, None)));
+        assert_eq!(
+            cpu_max_parse(b"  max\t20000"),
+            Ok((CPU_QUOTA_UNLIMITED, Some(20000)))
+        );
+        assert_eq!(cpu_max_parse(b"50000"), Ok((50000, None)));
+        // A number ends at its last digit; a period that is no number
+        // is no period
+        assert_eq!(
+            cpu_max_parse(b"50000us 100000us"),
+            Ok((50000, Some(100_000)))
+        );
+        assert_eq!(cpu_max_parse(b"max soon"), Ok((CPU_QUOTA_UNLIMITED, None)));
+        assert_eq!(cpu_max_parse(b"0x10 5"), Ok((0, Some(5))));
+        // No sign, no other word
+        assert_eq!(cpu_max_parse(b"+50000"), inval);
+        assert_eq!(cpu_max_parse(b"-1"), inval);
+        assert_eq!(cpu_max_parse(b"maximum"), inval);
+        assert_eq!(cpu_max_parse(b""), inval);
+        assert_eq!(cpu_max_parse(b"\n"), inval);
+        // The first word is cut at 20 bytes and the scan goes on
+        assert_eq!(
+            cpu_max_parse(b"000000000000000000011234"),
+            Ok((1, Some(1234)))
+        );
+    }
+
+    /// cpu.weight as kstrtoull, base 0: a prefix, one newline, nothing
+    /// else around the number
+    #[test]
+    fn weight_as_kstrtoull() {
+        assert_eq!(cpu_weight_parse(b"100\n"), Ok(100));
+        assert_eq!(cpu_weight_parse(b"0x64"), Ok(100));
+        assert_eq!(cpu_weight_parse(b"0144"), Ok(100));
+        assert_eq!(cpu_weight_parse(b"+100"), Ok(100));
+        for bad in [&b" 100"[..], b"100 ", b"100\n\n", b"", b"-1", b"1e2"] {
+            assert_eq!(cpu_weight_parse(bad), Err(KernelError::InvalidArgument));
+        }
+        assert_eq!(
+            cpu_weight_parse(b"18446744073709551616"),
+            Err(KernelError::Range)
+        );
+    }
+
+    /// A weight out of 1..=10000 is ERANGE (Linux
+    /// cpu_weight_write_u64)
+    #[test]
+    fn weight_out_of_range() {
+        assert_eq!(cpu_weight_parse(b"1"), Ok(CPU_WEIGHT_MIN));
+        assert_eq!(cpu_weight_parse(b"10000"), Ok(CPU_WEIGHT_MAX));
+        assert_eq!(cpu_weight_parse(b"0"), Err(KernelError::Range));
+        assert_eq!(cpu_weight_parse(b"10001"), Err(KernelError::Range));
+    }
 }

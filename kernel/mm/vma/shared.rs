@@ -15,10 +15,9 @@
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use crate::FRAME_ALLOCATOR;
+use crate::mm::PAGE_SIZE;
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
-
-use super::PAGE_SIZE;
 
 /// Zeroed frames shared with user space: physically contiguous, or
 /// (a ring block too large for that, `new_pg_vec`) virtually
@@ -85,12 +84,6 @@ impl SharedRegion {
     /// Its size in bytes
     pub fn len(&self) -> usize {
         self.pages * PAGE_SIZE as usize
-    }
-
-    /// True if zero bytes (always false for constructed regions)
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.pages == 0
     }
 
     /// Base kernel virtual address of the contiguous mapping
@@ -275,12 +268,6 @@ impl PgVec {
     /// Number of blocks (Linux pg_vec_len)
     pub fn len(&self) -> usize {
         self.blocks.len()
-    }
-
-    /// No blocks
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.blocks.is_empty()
     }
 
     /// Size in pages, all blocks

@@ -49,9 +49,7 @@ __trampoline_start:
     /* Far jump to 32-bit protected mode code (selector 0x08 = code segment) */
     ljmpl $0x08, $(ap_pm32 - __trampoline_start + 0x8000)
 
-/* ---------------------------------------------------------------------- */
-/* 32-bit protected mode                                                  */
-/* ---------------------------------------------------------------------- */
+/* 32-bit protected mode */
 .align 16
 .code32
 ap_pm32:
@@ -86,9 +84,7 @@ ap_pm32:
     /* Far jump to 64-bit long mode code (selector 0x18 = 64-bit code segment) */
     ljmpl $0x18, $(ap_lm64 - __trampoline_start + 0x8000)
 
-/* ---------------------------------------------------------------------- */
-/* 64-bit long mode                                                       */
-/* ---------------------------------------------------------------------- */
+/* 64-bit long mode */
 .align 16
 .code64
 ap_lm64:
@@ -109,9 +105,7 @@ ap_halt:
     hlt
     jmp ap_halt
 
-/* ---------------------------------------------------------------------- */
-/* GDT (must live in low memory with trampoline)                          */
-/* ---------------------------------------------------------------------- */
+/* GDT (must live in low memory with trampoline) */
 .align 16
 ap_gdt:
     .quad 0x0000000000000000        /* 0x00: Null descriptor */
@@ -144,9 +138,7 @@ ap_gdt_desc:
     .word ap_gdt_end - ap_gdt - 1   /* Limit */
     .long ap_gdt - __trampoline_start + 0x8000  /* Base (runtime address) */
 
-/* ---------------------------------------------------------------------- */
-/* Data area - BSP patches these before sending SIPI                      */
-/* ---------------------------------------------------------------------- */
+/* Data area - BSP patches these before sending SIPI */
 .align 8
 __ap_data_pml4:
     .quad 0                         /* Page table root (physical address) */

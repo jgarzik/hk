@@ -314,7 +314,7 @@ Run host unit tests for `abi/`, `kernel/`, and `modules/`:
 
 ```bash
 make test           # Host unit tests (abi/ + kernel/ + modules/)
-make test-arm       # aarch64 abi/ and kernel/ host unit tests via qemu-user
+make test-arm       # aarch64 abi/, kernel/ and modules/ host unit tests via qemu-user
 make test-debian    # Host tooling and Debian harness unit tests
 ```
 
@@ -328,7 +328,8 @@ make clippy-arm     # Run clippy for aarch64 (abi/, kernel/, modules/, user/)
 # Formatting and audits
 make fmt            # Format abi/, kernel/, modules/, and user/
 make fmt-check      # Check formatting across abi/, kernel/, modules/, and user/
-make unsafe-stats   # unsafe count and // SAFETY: coverage per directory
+make unsafe-stats   # unsafe count and // SAFETY: coverage per directory (tools/unsafe-stats.py)
+make unsafe-check   # the same as a pass/fail step (gate and CI)
 make check-dup      # Cross-file Rust duplication report
 ```
 

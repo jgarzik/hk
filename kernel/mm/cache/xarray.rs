@@ -16,11 +16,13 @@
 //! search skips unmarked subtrees.
 //!
 //! Locking: the tree has no lock of its own: its owner keeps it under
-//! one (Linux xa_lock), e.g. a mapping's `i_pages`, the swap cache. Nodes come from the closure a store is given: under a
-//! spinlock that is a [`Preload`] filled before taking the lock (Linux
-//! xas_nomem), so the allocation can sleep and reclaim.
+//! one (Linux xa_lock), e.g. a mapping's `i_pages`, the swap cache.
+//! A store allocates nothing: the nodes it needs come from the
+//! [`Preload`] it is given, filled before taking the lock (Linux
+//! xas_nomem), so the allocation can sleep and reclaim. Only this
+//! file makes a node or hands one to a tree.
 
-use alloc::alloc::{Layout, alloc_zeroed, dealloc};
+use alloc::boxed::Box;
 use core::ptr::NonNull;
 
 /// Index bits per level
@@ -32,11 +34,10 @@ const SLOTS: usize = 1 << SHIFT;
 /// Marks an entry can carry
 pub const MARKS: usize = 3;
 
-/// Page cache marks (Linux PAGECACHE_TAG_*)
+/// Page cache marks (Linux PAGECACHE_TAG_DIRTY, PAGECACHE_TAG_WRITEBACK;
+/// nothing here uses the third, TOWRITE)
 pub const MARK_DIRTY: usize = 0;
 pub const MARK_WRITEBACK: usize = 1;
-#[expect(dead_code, reason = "Linux PAGECACHE_TAG_TOWRITE constant")]
-pub const MARK_TOWRITE: usize = 2;
 
 /// Most levels a 64-bit index needs
 const MAX_LEVELS: usize = 64usize.div_ceil(SHIFT as usize);
@@ -55,26 +56,41 @@ pub struct Node {
     marks: [u64; MARKS],
 }
 
-/// A new zeroed node from the heap, None when out of memory (no panic:
-/// the allocation is fallible, unlike `Box::new`)
-pub fn node_alloc() -> Option<NonNull<Node>> {
+/// A new empty node from the heap, None when out of memory: an
+/// allocation that can fail and that failslab reaches, as every
+/// `util::kalloc` `try_*` one (Linux xas_nomem: kmem_cache_alloc_lru
+/// with the caller's GFP)
+fn node_alloc() -> Option<NonNull<Node>> {
+    let n = crate::util::kalloc::try_box_with(|| Node {
+        parent: core::ptr::null_mut(),
+        offset: 0,
+        count: 0,
+        slots: [0; SLOTS],
+        marks: [0; MARKS],
+    })
+    .ok()?;
     #[cfg(test)]
     tests::LIVE.with(|l| l.set(l.get() + 1));
-    // SAFETY: Node is not zero-sized; all-zero is a valid empty node
-    NonNull::new(unsafe { alloc_zeroed(Layout::new::<Node>()) }.cast::<Node>())
+    Some(NonNull::from(Box::leak(n)))
 }
 
 fn node_free(n: NonNull<Node>) {
     #[cfg(test)]
     tests::LIVE.with(|l| l.set(l.get() - 1));
-    // SAFETY: allocated by `node_alloc` with this layout
-    unsafe { dealloc(n.as_ptr().cast::<u8>(), Layout::new::<Node>()) }
+    // SAFETY: the box `node_alloc` leaked, given up by the tree or
+    // preload that held the node
+    drop(unsafe { Box::from_raw(n.as_ptr()) });
 }
+
+/// The most nodes one store links: a tree that is a lone entry at
+/// index 0 (no node) grows by MAX_LEVELS levels, then gets a node at
+/// each level below the top on the way down to the new index
+const PRELOAD_NODES: usize = 2 * MAX_LEVELS - 1;
 
 /// Nodes allocated before taking the tree's lock (Linux xas_nomem /
 /// radix_tree_preload); the ones not used are freed on drop
 pub struct Preload {
-    nodes: [Option<NonNull<Node>>; MAX_LEVELS + 1],
+    nodes: [Option<NonNull<Node>>; PRELOAD_NODES],
 }
 
 impl Preload {
@@ -82,7 +98,7 @@ impl Preload {
     /// of memory
     pub fn new() -> Option<Self> {
         let mut p = Self {
-            nodes: [None; MAX_LEVELS + 1],
+            nodes: [None; PRELOAD_NODES],
         };
         for n in p.nodes.iter_mut() {
             *n = Some(node_alloc()?);
@@ -90,10 +106,17 @@ impl Preload {
         Some(p)
     }
 
-    /// The allocator a store takes nodes from
-    pub fn take(&mut self) -> Option<NonNull<Node>> {
+    /// One of its nodes, for the store it was given to: the tree owns
+    /// the node from here
+    fn take(&mut self) -> Option<NonNull<Node>> {
         self.nodes.iter_mut().find_map(|n| n.take())
     }
+}
+
+/// A node for a store from its preload, None without one or when it
+/// has run out
+fn node_from(pre: &mut Option<&mut Preload>) -> Option<NonNull<Node>> {
+    pre.as_mut()?.take()
 }
 
 impl Drop for Preload {
@@ -143,11 +166,7 @@ where
     loop {
         let mut t = lock();
         check(&t)?;
-        let stored = match pre.as_mut() {
-            Some(p) => t.store(idx, val, &mut || p.take()),
-            None => t.store(idx, val, &mut || None),
-        };
-        if let Some(old) = stored {
+        if let Some(old) = t.store(idx, val, pre.as_mut()) {
             return Ok((old, t));
         }
         drop(t);
@@ -176,7 +195,7 @@ pub struct XArray {
 /// `&mut` to it exists meanwhile.
 unsafe fn node<'a>(p: u64) -> &'a Node {
     // SAFETY: per the caller
-    unsafe { &*(p as *const Node) }
+    unsafe { &*crate::util::addr::word::<Node>(p).cast_const() }
 }
 
 /// Node `p`, exclusive (the `&mut self` paths)
@@ -186,7 +205,7 @@ unsafe fn node<'a>(p: u64) -> &'a Node {
 /// no other reference to that node is used meanwhile.
 unsafe fn node_mut<'a>(p: u64) -> &'a mut Node {
     // SAFETY: per the caller
-    unsafe { &mut *(p as *mut Node) }
+    unsafe { &mut *crate::util::addr::word::<Node>(p) }
 }
 
 /// Indexes a tree of `height` levels holds
@@ -266,16 +285,12 @@ impl XArray {
         self.head_marks = 0;
     }
 
-    /// Store `val` (nonzero) at `idx` (Linux xa_store), taking nodes
-    /// from `alloc`: the old entry, or None if a node could not be
-    /// allocated (nothing changed: nodes made for the store are freed
+    /// Store `val` (nonzero) at `idx` (Linux xa_store), taking the
+    /// nodes it needs from `pre` (None: the store succeeds only if the
+    /// tree already has them): the old entry, or None if a node was
+    /// missing (nothing changed: nodes linked for the store are freed
     /// again). The entry keeps its marks.
-    pub fn store(
-        &mut self,
-        idx: u64,
-        val: u64,
-        alloc: &mut dyn FnMut() -> Option<NonNull<Node>>,
-    ) -> Option<u64> {
+    pub fn store(&mut self, idx: u64, val: u64, mut pre: Option<&mut Preload>) -> Option<u64> {
         debug_assert_ne!(val, 0);
         if self.height == 0 && idx == 0 {
             return Some(core::mem::replace(&mut self.head, val));
@@ -285,11 +300,11 @@ impl XArray {
             while u128::from(idx) >= span(h) {
                 h += 1;
             }
-            self.head = alloc()?.as_ptr() as u64;
+            self.head = node_from(&mut pre)?.as_ptr() as u64;
             self.height = h;
         }
         while u128::from(idx) >= span(self.height) {
-            match alloc() {
+            match node_from(&mut pre) {
                 Some(t) => self.grow(t),
                 None => {
                     self.shrink();
@@ -302,13 +317,13 @@ impl XArray {
             let s = slot_of(idx, level);
             // SAFETY: a live node of this tree, borrowed as the method's self
             if unsafe { node_mut(n) }.slots[s] == 0 {
-                let Some(c) = alloc() else {
+                let Some(c) = node_from(&mut pre) else {
                     self.prune(n);
                     return None;
                 };
                 // SAFETY: a live node of this tree, borrowed as the method's self
                 let cn = unsafe { node_mut(c.as_ptr() as u64) };
-                cn.parent = n as *mut Node;
+                cn.parent = crate::util::addr::word(n);
                 cn.offset = s as u8;
                 // SAFETY: a live node of this tree, borrowed as the method's self
                 unsafe { node_mut(n) }.slots[s] = c.as_ptr() as u64;
@@ -630,7 +645,7 @@ fn destroy(n: u64, level: u8, f: &mut dyn FnMut(u64)) {
         }
     }
     // SAFETY: a node of the destroyed tree
-    node_free(unsafe { NonNull::new_unchecked(n as *mut Node) });
+    node_free(unsafe { NonNull::new_unchecked(crate::util::addr::word(n)) });
 }
 
 #[cfg(test)]
@@ -646,6 +661,28 @@ mod tests {
 
     fn live() -> isize {
         LIVE.with(|l| l.get())
+    }
+
+    /// Store with a fresh preload: the store has every node it needs
+    fn put(xa: &mut XArray, idx: u64, val: u64) -> Option<u64> {
+        let mut p = Preload::new().unwrap();
+        xa.store(idx, val, Some(&mut p))
+    }
+
+    /// A node is a heap allocation that can fail (Linux xas_nomem's
+    /// kmem_cache_alloc_lru, failslab included): the preload fails with
+    /// it and keeps none of the nodes it had
+    #[test]
+    fn preload_fails_with_its_node() {
+        use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+        for nth in [1, PRELOAD_NODES as u32] {
+            set_fail_nth(nth);
+            assert!(Preload::new().is_none(), "node {nth} did not fail");
+            assert_eq!(fail_nth(), 0);
+            assert_eq!(live(), 0);
+        }
+        drop(Preload::new().unwrap());
+        assert_eq!(live(), 0);
     }
 
     #[test]
@@ -671,7 +708,7 @@ mod tests {
             match (r >> 40) % 6 {
                 0 | 1 => {
                     let v = step + 1;
-                    let old = xa.store(idx, v, &mut node_alloc).unwrap();
+                    let old = put(&mut xa, idx, v).unwrap();
                     let m = model.insert(idx, (v, 0));
                     assert_eq!(old, m.map_or(0, |x| x.0));
                     if let Some((_, marks)) = m {
@@ -698,7 +735,7 @@ mod tests {
                 _ => {
                     // A failing store changes nothing
                     let before = live();
-                    if xa.store(idx, 1, &mut || None).is_none() {
+                    if xa.store(idx, 1, None).is_none() {
                         assert_eq!(live(), before);
                         assert_eq!(xa.load(idx), model.get(&idx).map_or(0, |x| x.0));
                     } else {
@@ -744,12 +781,12 @@ mod tests {
         assert_eq!(xa.load(5), 0);
         let idxs = [0, 1, 63, 64, 511, 512, 1 << 20, 1 << 40, u64::MAX];
         for idx in idxs {
-            assert_eq!(xa.store(idx, idx | 1 << 63 | 1, &mut node_alloc), Some(0));
+            assert_eq!(put(&mut xa, idx, idx | 1 << 63 | 1), Some(0));
         }
         for idx in idxs {
             assert_eq!(xa.load(idx), idx | 1 << 63 | 1);
         }
-        assert_eq!(xa.store(1, 99, &mut node_alloc), Some(1 << 63 | 1));
+        assert_eq!(put(&mut xa, 1, 99), Some(1 << 63 | 1));
         assert_eq!(xa.load(2), 0);
         assert_eq!(xa.erase(512), 512 | 1 << 63 | 1);
         assert_eq!(xa.erase(512), 0);
@@ -762,12 +799,12 @@ mod tests {
     #[test]
     fn lone_index_zero_needs_no_node() {
         let mut xa = XArray::new();
-        assert_eq!(xa.store(0, 7, &mut || None), Some(0));
+        assert_eq!(xa.store(0, 7, None), Some(0));
         assert_eq!(xa.load(0), 7);
         xa.set_mark(0, MARK_DIRTY);
         assert!(xa.get_mark(0, MARK_DIRTY));
         // Growing keeps index 0 and its mark
-        xa.store(100, 8, &mut node_alloc);
+        put(&mut xa, 100, 8);
         assert_eq!(xa.load(0), 7);
         assert!(xa.get_mark(0, MARK_DIRTY));
         assert!(!xa.get_mark(100, MARK_DIRTY));
@@ -782,19 +819,20 @@ mod tests {
     #[test]
     fn failed_node_allocation_changes_nothing() {
         let mut xa = XArray::new();
-        assert_eq!(xa.store(3, 1, &mut || None), None);
+        assert_eq!(xa.store(3, 1, None), None);
         assert!(xa.is_empty());
-        xa.store(3, 1, &mut node_alloc);
-        assert_eq!(xa.store(1 << 30, 2, &mut || None), None);
+        put(&mut xa, 3, 1);
+        assert_eq!(xa.store(1 << 30, 2, None), None);
         assert_eq!(xa.load(3), 1);
         assert_eq!(xa.height, 1);
-        // One node short also changes nothing
-        let mut left = 2;
-        let mut few = || {
-            left -= 1;
-            if left > 0 { node_alloc() } else { None }
-        };
-        assert_eq!(xa.store(1 << 30, 2, &mut few), None);
+        // A preload a node short also changes nothing
+        let mut few = Preload::new().unwrap();
+        for n in few.nodes.iter_mut().skip(1) {
+            node_free(n.take().unwrap());
+        }
+        let before = live();
+        assert_eq!(xa.store(1 << 30, 2, Some(&mut few)), None);
+        assert_eq!(live(), before - 1);
         assert_eq!(xa.height, 1);
         xa.destroy(&mut |_| {});
     }
@@ -803,7 +841,7 @@ mod tests {
     fn marks_propagate_and_find() {
         let mut xa = XArray::new();
         for idx in [10, 600, 1 << 18, 5 << 18] {
-            xa.store(idx, idx, &mut node_alloc);
+            put(&mut xa, idx, idx);
         }
         assert!(!xa.marked(MARK_DIRTY));
         xa.set_mark(600, MARK_DIRTY);
@@ -826,7 +864,7 @@ mod tests {
     fn for_each_and_erase_range() {
         let mut xa = XArray::new();
         for idx in [10, 600, 1 << 18, 5 << 18] {
-            xa.store(idx, idx, &mut node_alloc);
+            put(&mut xa, idx, idx);
         }
         let mut seen = Vec::new();
         xa.for_each(11, 5 << 18, &mut |i, _| seen.push(i));
@@ -845,9 +883,21 @@ mod tests {
     fn preload_covers_any_store() {
         let mut xa = XArray::new();
         let mut p = Preload::new().unwrap();
-        assert_eq!(xa.store(u64::MAX, 1, &mut || p.take()), Some(0));
+        assert_eq!(xa.store(u64::MAX, 1, Some(&mut p)), Some(0));
         drop(p);
         xa.erase(u64::MAX);
+        assert!(xa.is_empty());
+        // The most a store needs: a lone entry at index 0 has no node,
+        // so the tree grows to full height and then gets a node at
+        // every level below the top on the way to the last index
+        assert_eq!(xa.store(0, 7, None), Some(0));
+        let mut p = Preload::new().unwrap();
+        assert_eq!(xa.store(u64::MAX, 1, Some(&mut p)), Some(0));
+        assert!(p.take().is_none());
+        drop(p);
+        assert_eq!((xa.load(0), xa.load(u64::MAX)), (7, 1));
+        xa.erase(u64::MAX);
+        xa.erase(0);
         assert!(xa.is_empty());
     }
 }

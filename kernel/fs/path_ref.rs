@@ -4,9 +4,10 @@
 //! and Path owns references to both. This is the fundamental type for
 //! representing filesystem locations in the kernel.
 //!
-//! Reference counting is handled automatically via Arc:
-//! - `path.clone()` is equivalent to Linux's `path_get()`
-//! - `drop(path)` is equivalent to Linux's `path_put()`
+//! A `Path` holds one reference of its mount (`MountRef`, Linux mntget)
+//! and one of its dentry (`DentryRef`, dget):
+//! - `path.clone()` is Linux's `path_get()`
+//! - `drop(path)` is Linux's `path_put()`
 
 use super::dentry::DentryRef;
 use super::mount::MountRef;
@@ -38,7 +39,7 @@ pub struct Path {
 }
 
 impl Path {
-    /// Create a new Path, taking ownership of the provided Arc references
+    /// A Path of the caller's references to `mnt` and `dentry`
     pub fn new(mnt: MountRef, dentry: DentryRef) -> Self {
         Self { mnt, dentry }
     }

@@ -1,12 +1,8 @@
-//! hk-arch-x86_64: x86-64 architecture support
-//!
-//! This crate provides x86-64 specific implementations including:
-//! - CPU initialization (GDT, TSS, IDT)
-//! - Paging (4-level page tables)
-//! - Syscall entry/exit (syscall/sysret)
-//! - Interrupt handling (PIC, PIT)
-//! - SMP support (ACPI, LAPIC, per-CPU data)
-//! - Platform drivers (PIC, PIT, Serial)
+//! x86-64 architecture support: CPU setup (GDT, TSS, IDT), paging,
+//! syscall and interrupt entry, interrupt controllers (LAPIC, I/O APIC,
+//! 8259 PIC), ACPI tables, SMP bring-up, per-CPU data, and the PC
+//! platform devices the kernel itself needs (PIT, RTC, 8250 serial,
+//! VGA text console)
 
 pub mod acpi;
 pub mod barrier;
@@ -38,6 +34,8 @@ pub mod process;
 pub mod ptrace;
 pub mod qspin;
 pub mod rtc;
+/// The PC's 8250/16550 UARTs: port I/O, so compiled on x86-64 only
+pub mod serial;
 pub mod signal;
 pub mod smp;
 pub mod syscall;
@@ -53,9 +51,7 @@ use crate::arch::{Arch, CpuOps, SchedArch, UserModeOps};
 #[derive(Debug, Clone, Copy, Default)]
 pub struct X86_64Arch;
 
-// ============================================================================
 // CpuOps trait implementation
-// ============================================================================
 
 impl CpuOps for X86_64Arch {
     #[inline]
@@ -158,14 +154,16 @@ impl crate::arch::UserRegs for PtRegs {
 
     fn forget_syscall(&mut self) {}
 
-    /// RIP back over the 2-byte `syscall`, the number back in RAX (Linux
-    /// regs->ax = regs->orig_ax; regs->ip -= 2). A RIP the 2 bytes do not
-    /// fit below (only a debugger could have put one there) is left alone
-    /// and the syscall fails with EINTR: the result stays a user address.
+    /// RAX as at entry: the syscall number (Linux syscall_rollback:
+    /// regs->ax = regs->orig_ax)
     fn syscall_rollback(&mut self) {
         self.rax = self.orig_rax;
     }
 
+    /// RIP back over the 2-byte `syscall`, the number back in RAX (Linux
+    /// regs->ax = regs->orig_ax; regs->ip -= 2). A RIP the 2 bytes do not
+    /// fit below (only a debugger could have put one there) is left alone
+    /// and the syscall fails with EINTR: the result stays a user address.
     fn restart_syscall(&mut self) {
         match self.rip.checked_sub(2) {
             Some(ip) if ip < paging::TASK_SIZE => {
@@ -187,9 +185,7 @@ impl Arch for X86_64Arch {
     type TrapFrame = PtRegs;
 }
 
-// ============================================================================
 // UserModeOps trait implementation
-// ============================================================================
 
 impl UserModeOps for X86_64Arch {
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> ! {
@@ -198,9 +194,7 @@ impl UserModeOps for X86_64Arch {
     }
 }
 
-// ============================================================================
 // SchedArch trait implementation
-// ============================================================================
 
 impl SchedArch for X86_64Arch {
     type SchedPageTable = paging::X86_64PageTable;
@@ -211,9 +205,7 @@ impl SchedArch for X86_64Arch {
     }
 }
 
-// ============================================================================
 // Kernel Initialization Trait Implementations
-// ============================================================================
 
 use crate::arch::{
     ArchBusOps, EarlyConOps, ExceptionOps, HaltOps, HwCpuId, InitramfsOps, LocalTimerOps,
@@ -269,9 +261,9 @@ impl EarlyConOps for X86_64Arch {
     fn early_write(bytes: &[u8]) {
         for &b in bytes {
             if b == b'\n' {
-                crate::hw::serial::write_byte_com1(b'\r');
+                serial::write_byte_com1(b'\r');
             }
-            crate::hw::serial::write_byte_com1(b);
+            serial::write_byte_com1(b);
         }
     }
 }
@@ -318,9 +310,10 @@ impl LocalTimerOps for X86_64Arch {
     const TIMER_VECTOR: u8 = interrupts::LAPIC_TIMER_VECTOR;
 
     unsafe fn init_local_interrupt_controller(base_virt: u64) {
-        // SAFETY: caller guarantees `base_virt` is the mapped LAPIC MMIO page.
+        // SAFETY: caller guarantees `base_virt` is the mapped LAPIC MMIO
+        // page, on the boot CPU before the others start
         unsafe {
-            lapic::LocalApic::new(base_virt);
+            lapic::LocalApic::init(base_virt);
         }
     }
 
@@ -401,7 +394,7 @@ impl ArchBusOps for X86_64Arch {
             base: Some(0x70),
             irq: Some(8),
         });
-        crate::hw::serial::register_serial8250_driver();
+        serial::register_serial8250_driver();
         rtc::register_rtc_cmos_driver();
     }
 
@@ -419,9 +412,7 @@ impl ArchBusOps for X86_64Arch {
     }
 }
 
-// ============================================================================
 // Kernel Init Unification Trait Implementations
-// ============================================================================
 
 impl MemoryLayoutOps for X86_64Arch {
     fn memblock_init() {
@@ -485,7 +476,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     crate::cmdline::parse_cmdline(cmdline);
 
     // Initialize COM1 hardware so earlycon (if requested) and panic fallback work.
-    crate::hw::serial::init_serial_hardware();
+    serial::init_serial_hardware();
     crate::console::init_earlycon();
     vgacon::init_early_vgacon();
 
@@ -499,7 +490,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     }
 
     // Register serial console (VT console with vgacon/fbcon attaches in kmain)
-    crate::hw::serial::init_serial_console();
+    serial::init_serial_console();
 
     // Initialize architecture-specific code (GDT, IDT, PIC, PIT)
     early_init();
@@ -535,14 +526,12 @@ pub fn early_init() {
     // Initialize syscall MSRs (STAR, LSTAR, SFMASK)
     syscall::init();
 
-    // Initialize and remap PIC
+    // Initialize and remap PIC: every line masked
     pic::init();
 
-    // Initialize PIT for timer interrupts
-    pit::init(100); // 100Hz timer
-
-    // Enable timer interrupt
-    pic::enable_irq(0);
+    // The LAPIC timer is the tick: the PIT's channel 0 is stopped and
+    // its IRQ 0 stays masked
+    pit::stop();
 }
 
 /// The interrupt a device configured for `irq` uses: IRQ 2 is the PIC cascade: a device asking for it gets 9 (Linux
@@ -552,15 +541,23 @@ pub fn irq_canonicalize(irq: i32) -> i32 {
 }
 
 /// Read one byte from an x86 I/O port.
+///
+/// # Safety
+/// As [`io::inb`].
 #[inline]
-pub fn ioport_inb(port: u16) -> u8 {
-    io::inb(port)
+pub unsafe fn ioport_inb(port: u16) -> u8 {
+    // SAFETY: the caller's contract
+    unsafe { io::inb(port) }
 }
 
 /// Write one byte to an x86 I/O port.
+///
+/// # Safety
+/// As [`io::outb`].
 #[inline]
-pub fn ioport_outb(port: u16, val: u8) {
-    io::outb(port, val);
+pub unsafe fn ioport_outb(port: u16, val: u8) {
+    // SAFETY: the caller's contract
+    unsafe { io::outb(port, val) };
 }
 
 #[rustfmt::skip]

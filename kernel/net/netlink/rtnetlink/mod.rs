@@ -671,7 +671,7 @@ impl<A: DumpCursor, B: DumpCursor> DumpCursor for ChainCursor<A, B> {
     }
 }
 
-/// Unified [`DumpCb`] driver wrapping a boxed [`DumpCursor`].
+/// The [`DumpCb`] of every rtnetlink dump: it drives a boxed [`DumpCursor`].
 struct RtDump {
     cursor: Box<dyn DumpCursor>,
     ctx: DumpCtx,

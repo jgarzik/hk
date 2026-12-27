@@ -219,7 +219,6 @@ const fn build_table<const N: usize>(entries: &[(Option<u64>, Sys)]) -> [Option<
 
 /// Look up `nr` in a dense syscall table using Spectre v1 `array_index_nospec` clamping.
 #[inline]
-#[allow(dead_code, reason = "called by per-arch lookup helpers and host tests")]
 fn lookup<const N: usize>(table: &[Option<Sys>; N], nr: u64) -> Option<Sys> {
     let idx = usize::try_from(nr).ok()?;
     if idx >= N {
@@ -249,7 +248,10 @@ macro_rules! define_syscalls {
 
         impl Sys {
             /// Linux x86-64 syscall number for this call, if defined on x86-64.
-            #[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+            #[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(dead_code, reason = "x86-64 syscall numbers; host tests check both tables")
+)]
             pub const fn x86_nr(self) -> Option<u64> {
                 match self {
                     $( Self::$variant => opt_nr!($x86), )*
@@ -257,7 +259,10 @@ macro_rules! define_syscalls {
             }
 
             /// Linux aarch64 syscall number for this call, if defined on aarch64.
-            #[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+            #[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(dead_code, reason = "arm64 syscall numbers; host tests check both tables")
+)]
             pub const fn arm64_nr(self) -> Option<u64> {
                 match self {
                     $( Self::$variant => opt_nr!($arm64), )*
@@ -274,12 +279,18 @@ macro_rules! define_syscalls {
         ];
 
         /// Dense x86-64 syscall lookup table (compile-time uniqueness checked).
-        #[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+        #[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(dead_code, reason = "x86-64 syscall numbers; host tests check both tables")
+)]
         pub const X86_64_SYS_TABLE: [Option<Sys>; table_len(X86_64_ENTRIES)] =
             build_table(X86_64_ENTRIES);
 
         /// Dense aarch64 syscall lookup table (compile-time uniqueness checked).
-        #[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+        #[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(dead_code, reason = "arm64 syscall numbers; host tests check both tables")
+)]
         pub const AARCH64_SYS_TABLE: [Option<Sys>; table_len(AARCH64_ENTRIES)] =
             build_table(AARCH64_ENTRIES);
 
@@ -293,7 +304,13 @@ macro_rules! define_syscalls {
 }
 
 /// Const helper to extract a required x86-64 syscall number from [`Sys`].
-#[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(
+        dead_code,
+        reason = "x86-64 syscall numbers; host tests check both tables"
+    )
+)]
 pub const fn x86_nr_of(sys: Sys) -> u64 {
     match sys.x86_nr() {
         Some(nr) => nr,
@@ -302,7 +319,13 @@ pub const fn x86_nr_of(sys: Sys) -> u64 {
 }
 
 /// Const helper to extract a required aarch64 syscall number from [`Sys`].
-#[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(
+        dead_code,
+        reason = "arm64 syscall numbers; host tests check both tables"
+    )
+)]
 pub const fn arm64_nr_of(sys: Sys) -> u64 {
     match sys.arm64_nr() {
         Some(nr) => nr,
@@ -312,7 +335,13 @@ pub const fn arm64_nr_of(sys: Sys) -> u64 {
 
 /// Look up the architecture-independent syscall for x86-64 syscall number `nr`,
 /// clamped against Spectre v1 speculative out-of-bounds indexing.
-#[allow(dead_code, reason = "used by x86-64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(
+        dead_code,
+        reason = "x86-64 syscall numbers; host tests check both tables"
+    )
+)]
 #[inline]
 pub fn sys_of_x86_64(nr: u64) -> Option<Sys> {
     lookup(&X86_64_SYS_TABLE, nr)
@@ -320,7 +349,13 @@ pub fn sys_of_x86_64(nr: u64) -> Option<Sys> {
 
 /// Look up the architecture-independent syscall for aarch64 syscall number `nr`,
 /// clamped against Spectre v1 speculative out-of-bounds indexing.
-#[allow(dead_code, reason = "used by aarch64 arch code and host tests")]
+#[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(
+        dead_code,
+        reason = "arm64 syscall numbers; host tests check both tables"
+    )
+)]
 #[inline]
 pub fn sys_of_aarch64(nr: u64) -> Option<Sys> {
     lookup(&AARCH64_SYS_TABLE, nr)
@@ -401,6 +436,7 @@ define_syscalls! {
     Fsync                => ( 74,  82, crate::fs::syscall::sys_fsync),
     Ftruncate            => ( 77,  46, crate::fs::syscall::sys_ftruncate),
     Futex                => (202,  98, crate::task::futex::sys_futex),
+    Futimesat            => (261,   -, crate::fs::syscall::sys_futimesat),
     FutexWaitv           => (449, 449, crate::task::futex::sys_futex_waitv),
     GetMempolicy         => (239, 236, crate::mm::vma::mempolicy::sys_get_mempolicy),
     GetRobustList        => (274, 100, crate::task::futex::sys_get_robust_list),
@@ -470,7 +506,7 @@ define_syscalls! {
     Membarrier           => (324, 283, crate::task::sched::membarrier::sys_membarrier),
     MemfdCreate          => (319, 279, crate::mm::cache::memfd::sys_memfd_create),
     MigratePages         => (256, 238, crate::mm::vma::mempolicy::sys_migrate_pages),
-    Mincore              => ( 27, 232, crate::mm::vma::syscall::sys_mincore),
+    Mincore              => ( 27, 232, crate::mm::vma::mincore::sys_mincore),
     Mkdir                => ( 83,   -, crate::fs::syscall::sys_mkdir),
     Mkdirat              => (258,  34, crate::fs::syscall::sys_mkdirat),
     Mknod                => (133,   -, crate::fs::syscall::sys_mknod),
@@ -640,7 +676,7 @@ define_syscalls! {
     Uname                => ( 63, 160, crate::ns::uts::sys_uname),
     Unlink               => ( 87,   -, crate::fs::syscall::sys_unlink),
     Unlinkat             => (263,  35, crate::fs::syscall::sys_unlinkat),
-    Unshare              => (272,  97, crate::ns::sys_unshare),
+    Unshare              => (272,  97, crate::task::unshare::sys_unshare),
     Utime                => (132,   -, crate::fs::syscall::sys_utime),
     Utimensat            => (280,  88, crate::fs::syscall::sys_utimensat),
     Utimes               => (235,   -, crate::fs::syscall::sys_utimes),
@@ -660,7 +696,7 @@ mod tests {
     #[test]
     fn x86_64_table_parity() {
         let count = X86_64_SYS_TABLE.iter().filter(|e| e.is_some()).count();
-        assert_eq!(count, 323);
+        assert_eq!(count, 324);
         assert_eq!(X86_64_SYS_TABLE.len(), 471);
 
         // Arch-trap-frame/hardware syscalls stay in arch/x86_64/syscall.rs

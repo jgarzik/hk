@@ -25,21 +25,7 @@ use crate::util::kalloc::try_arc;
 use super::bdev::{BdevOpen, BlockDevice, Medium};
 use super::queue::RequestQueue;
 
-/// Fixed block major numbers (Linux include/uapi/linux/major.h)
-pub mod major {
-    use super::DevMajor;
-
-    /// RAM disks
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const RAMDISK: DevMajor = 1;
-    /// SCSI disks sda..sdp (16 minors each)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SCSI_DISK: DevMajor = 8;
-}
-
-// ============================================================================
 // Major numbers (Linux register_blkdev)
-// ============================================================================
 
 /// Highest major handed out dynamically (Linux searches 254 down to 1)
 const DYN_MAJOR_MAX: DevMajor = 254;
@@ -78,9 +64,7 @@ pub fn unregister_blkdev(major: DevMajor, name: &str) {
     }
 }
 
-// ============================================================================
 // Disks
-// ============================================================================
 
 /// What a disk's `open_mutex` guards beyond serializing opens,
 /// releases and rescans
@@ -214,7 +198,14 @@ impl Disk {
         queue: RequestQueue,
         ro: bool,
     ) -> Result<Arc<Self>, KernelError> {
-        let dev = DevId::new(major, first_minor);
+        // Linux __add_disk: each of the disk's minors is one of a dev_t
+        // (EINVAL), so its partitions' numbers are too
+        let last = u32::from(minors.max(1)) - 1;
+        let dev = DevId::try_new(major, first_minor).ok_or(KernelError::InvalidArgument)?;
+        first_minor
+            .checked_add(last)
+            .and_then(|m| DevId::try_new(major, m))
+            .ok_or(KernelError::InvalidArgument)?;
         let slots = usize::from(minors.max(1));
         let part_tbl = crate::util::kmem::try_vec(slots, None)?;
         let part_openers = crate::util::kmem::try_vec(slots, 0u32)?;

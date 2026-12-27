@@ -186,63 +186,59 @@ fn drop_releases_entries() {
     assert_eq!(Arc::strong_count(&a), 1);
 }
 
-struct WNode {
-    v: u32,
-    link: Link,
-    list: *const crate::sync::Spinlock<WeakList<WNodeA>>,
-}
-crate::adapter!(WNodeA, WNode, link);
-// SAFETY: the tests use the list pointer only under its lock
-unsafe impl Send for WNode {}
-// SAFETY: as above
-unsafe impl Sync for WNode {}
-
-impl Drop for WNode {
-    /// The owner's side of the contract: unlink first, under the lock
-    fn drop(&mut self) {
-        // SAFETY: the list outlives its nodes in the test
-        let mut l = unsafe { &*self.list }.lock();
-        if self.link.is_linked() {
-            // SAFETY: linked only on this list
-            drop(unsafe { l.remove(self) });
-        }
-    }
-}
-
+/// A walk under the list's lock takes a reference to the first entry
+/// it accepts, from the front or after an entry the caller holds
 #[test]
-fn weak_list_entries_leave_in_teardown() {
-    let l = crate::sync::Spinlock::new(WeakList::<WNodeA>::new());
-    let mk = |v| {
-        Arc::new(WNode {
-            v,
-            link: Link::new(),
-            list: &raw const l,
-        })
-    };
-    let (a, b, c) = (mk(1), mk(2), mk(3));
+fn find_arc_after_continues_a_walk() {
+    let mut l: ArcList<NodeA> = ArcList::new();
+    let (a, b, c) = (node(1), node(2), node(3));
     for n in [&a, &b, &c] {
-        l.lock().push_back(n);
+        l.push_back(n.clone());
     }
-    // The list holds no strong reference
-    assert_eq!((Arc::strong_count(&a), Arc::weak_count(&a)), (1, 1));
-    let vals = |l: &WeakList<WNodeA>| l.iter().map(|e| e.get().v).collect::<Vec<_>>();
-    assert_eq!(vals(&l.lock()), [1, 2, 3]);
-    // A walk continues after an entry it holds
-    let after: Vec<u32> = {
-        let g = l.lock();
-        // SAFETY: `a` is linked on `l` under guard `g`.
-        unsafe { g.iter_after(&a) }
-            .filter_map(|e| e.upgrade())
-            .map(|n| n.v)
-            .collect()
-    };
-    assert_eq!(after, [2, 3]);
-    drop(b);
-    assert_eq!(vals(&l.lock()), [1, 3]);
-    assert!(l.lock().iter().all(|e| e.is_live()));
-    drop(a);
-    drop(c);
-    assert!(l.lock().is_empty());
+    let first = l.find_arc(|n| n.v > 1).unwrap();
+    assert!(Arc::ptr_eq(&first, &b));
+    assert_eq!(Arc::strong_count(&b), 3);
+    // SAFETY: `a`, `b` and `c` are on `l`
+    unsafe {
+        assert!(Arc::ptr_eq(
+            &l.find_arc_after(Some(&a), |_| true).unwrap(),
+            &b
+        ));
+        assert!(Arc::ptr_eq(
+            &l.find_arc_after(Some(&b), |_| true).unwrap(),
+            &c
+        ));
+        assert!(l.find_arc_after(Some(&c), |_| true).is_none());
+        assert!(l.find_arc_after(Some(&a), |n| n.v > 3).is_none());
+    }
+    assert!(l.find_arc(|n| n.v > 3).is_none());
+}
+
+/// An adapter's raw projection names the field `link` does and steps
+/// back to the item, and an unlink hands back the pointer the entry
+/// was listed with (the one an owning pointer is made from again)
+#[test]
+fn list_hands_back_the_listed_pointer() {
+    let a = node(1);
+    let p = Arc::as_ptr(&a);
+    // SAFETY: `p` points to the live node `a` holds
+    let l = unsafe { NodeA::link_ptr(p) };
+    assert!(core::ptr::eq(l, NodeA::link(&a)));
+    // SAFETY: the link of the live node
+    assert!(core::ptr::eq(unsafe { NodeA::item(l) }, p));
+    let mut list: List<NodeA> = List::new();
+    let b = node(2);
+    // SAFETY: live while listed (held here), unlinked below
+    unsafe {
+        list.push_back(p);
+        list.push_back(Arc::as_ptr(&b));
+        assert!(core::ptr::eq(
+            list.remove(core::ptr::from_ref(&*b)),
+            Arc::as_ptr(&b)
+        ));
+        assert!(core::ptr::eq(list.remove(core::ptr::from_ref(&*a)), p));
+    }
+    assert!(list.is_empty());
 }
 
 #[test]

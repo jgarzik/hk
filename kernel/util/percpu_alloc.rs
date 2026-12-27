@@ -22,7 +22,7 @@ use crate::util::error::KernelError;
 use crate::util::ida::Ida;
 
 /// Slots per chunk: one page of words per CPU
-const SLOTS: usize = 4096 / core::mem::size_of::<AtomicIsize>();
+const SLOTS: usize = crate::mm::PAGE_SIZE as usize / core::mem::size_of::<AtomicIsize>();
 /// Chunks per CPU, so at most `SLOTS * CHUNKS` slots
 const CHUNKS: usize = 1024;
 
@@ -54,7 +54,7 @@ static GROW: crate::sync::Mutex<()> = crate::sync::Mutex::new(());
 
 fn areas() -> &'static [CpuArea] {
     AREAS.call_once(|| {
-        let n = crate::cpu::nr_possible() as usize;
+        let n = crate::cpu::nr_cpu_ids() as usize;
         (0..n).map(|_| CpuArea::new()).collect()
     })
 }

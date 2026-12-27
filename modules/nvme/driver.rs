@@ -27,7 +27,7 @@ use hk_mod::pci::{
     PCI_IRQ_ALL_TYPES, PciDev, PciDriver, PciDriverOps, PciId, PciIrqHandler, PciIrqVectors,
 };
 use hk_mod::sync::{Completion, Ida, IrqSpinlock, ModuleOwner, SleepMutex, poll_timeout};
-use hk_mod::{nr_cpu_ids, printkln, try_arc, try_to_vec, try_vec};
+use hk_mod::{num_online_cpus, printkln, try_arc, try_to_vec, try_vec};
 
 use crate::PCI_CLASS_STORAGE_NVME;
 use crate::proto::{
@@ -1330,7 +1330,7 @@ fn nvme_probe_inner(g: &Arc<NvmeGlobals>, pci_dev: &PciDev) -> ModResult<BoundNv
     bound.admin = Some(Arc::clone(&admin));
 
     // 3. Allocate PCI interrupt vectors (MSI-X -> MSI -> INTx fallback).
-    let want_io = nr_cpu_ids().clamp(1, MAX_IO_QUEUES);
+    let want_io = num_online_cpus().clamp(1, MAX_IO_QUEUES);
     let irq_vecs = pci_dev.alloc_irq_vectors(1, want_io + 1, PCI_IRQ_ALL_TYPES)?;
     let irq_mode = irq_vecs.mode();
     let nr_vecs = irq_vecs.len();

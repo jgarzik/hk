@@ -188,7 +188,7 @@ pub fn sendmsg(s: &UnixSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, K
         match try_send(s, &other, &mut skb)? {
             Tx::Sent => return Ok(len),
             Tx::Dead => {
-                other = peer_died(s, &other, m.addr.as_deref())?;
+                other = peer_died(s, &other, m.addr)?;
                 // Re-run the replacement receiver's socket filter & cred check
                 // (Linux unix_dgram_sendmsg restart_locked -> sk_filter).
                 if let Some(raw) = skb.as_mut().and_then(Arc::get_mut) {
@@ -475,7 +475,7 @@ impl crate::sync::waitqueue::WaitHandler for UnixSock {
     /// A wakeup on the peer's `peer_wait` reached our `peer_wake` entry
     /// (Linux unix_dgram_peer_wake_relay): under that queue's lock, which
     /// unlinks the entry (it returns true); wake our pollers
-    fn wake(&self, _e: &WaitEntry, _mode: WakeMode, key: usize) -> bool {
+    fn wake(&self, _e: &WaitEntry<'_>, _mode: WakeMode, key: usize) -> bool {
         self.peer_wake_to.store(0, Ordering::Release);
         self.sk.wq.wake_poll(key as u32);
         true
@@ -492,21 +492,28 @@ fn peer_wake_connect(s: &UnixSock, other: &UnixSock) -> bool {
     }
     s.peer_wake_to.store(other.id(), Ordering::Release);
     // INVARIANT: linked on our peer's queue
-    other.peer_wait.add_wait_queue_once(s.peer_wake());
+    // SAFETY: `other` is our peer (the caller holds our `st`), and we
+    // hold it until the entry is off its queue: every path that gives
+    // the peer up calls `peer_wake_disconnect` first, which returns
+    // with the entry off and no wakeup still calling it
+    unsafe { other.peer_wait.add_wait_queue_once_unbound(s.peer_wake()) };
     true
 }
 
 /// Linux unix_dgram_peer_wake_disconnect: off `other`'s `peer_wait`
-/// (called before our reference to the old peer goes)
+/// (called before our reference to the old peer goes). The entry is
+/// taken off whatever `peer_wake_to` says, as Linux takes
+/// peer_wait.lock whatever it finds: a wakeup there that is calling
+/// our entry has cleared `peer_wake_to` and keeps the entry claimed
+/// until it is done, so this waits for it under the queue's lock, and
+/// the entry is free for a new peer's queue on return
 pub fn peer_wake_disconnect(s: &UnixSock, other: &UnixSock) {
     let _r = other.relay.lock();
-    if s.peer_wake_to.load(Ordering::Acquire) == other.id() {
-        other.peer_wait.remove_wait_queue(s.peer_wake());
-        // CAS ensures a concurrent relink onto a new peer is never clobbered
-        let _ = s
-            .peer_wake_to
-            .compare_exchange(other.id(), 0, Ordering::AcqRel, Ordering::Relaxed);
-    }
+    other.peer_wait.remove_wait_queue(s.peer_wake());
+    // CAS ensures a concurrent relink onto a new peer is never clobbered
+    let _ = s
+        .peer_wake_to
+        .compare_exchange(other.id(), 0, Ordering::AcqRel, Ordering::Relaxed);
 }
 
 /// Linux unix_dgram_peer_wake_me: true (stay unwritable, registered)

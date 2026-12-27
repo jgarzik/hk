@@ -20,9 +20,11 @@
 
 extern crate alloc;
 
+use crate::util::string::cstr;
 use core::mem::MaybeUninit;
 use core::sync::atomic::Ordering;
 
+use crate::mm::{PAGE_SIZE, offset_in_page, page_align_down};
 use crate::util::error::KernelError;
 use crate::util::pod::{FromBytes, IntoBytes};
 
@@ -162,16 +164,16 @@ pub fn access_ok(addr: u64, size: usize) -> bool {
     Arch::access_ok(addr, size)
 }
 
-/// Copy data from kernel space to user space
-///
-/// # Arguments
-/// * `to` - User space destination address
-/// * `from` - Kernel space source slice
-///
-/// # Returns
-/// * `Ok(0)` on success (all bytes copied)
-/// * `Err(UaccessError::BadAddress)` if user address is invalid
-/// * `Err(UaccessError::Overflow)` if address range overflows
+/// A pointer to the user address `addr`, for the arch's copy routines
+/// (doc/UNSAFE.md rule 7: where a user address becomes a pointer); they
+/// open user access and handle the fault
+fn user_ptr<T>(addr: u64) -> *mut T {
+    core::ptr::with_exposed_provenance_mut(addr as usize)
+}
+
+/// Copy the kernel slice `from` to user address `to`: `Ok(0)` when
+/// every byte was copied, `BadAddress` for a range outside user space,
+/// `Fault` if a page could not be written
 #[track_caller]
 pub fn copy_to_user(to: u64, from: &[u8]) -> UaccessResult<usize> {
     might_fault();
@@ -188,7 +190,7 @@ pub fn copy_to_user(to: u64, from: &[u8]) -> UaccessResult<usize> {
     // bytes; begin/end paired
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to as *mut u8, from.as_ptr(), len);
+        let left = Arch::copy_user_raw(user_ptr::<u8>(to), from.as_ptr(), len);
         Arch::user_access_end();
         left
     };
@@ -199,17 +201,10 @@ pub fn copy_to_user(to: u64, from: &[u8]) -> UaccessResult<usize> {
     Ok(0)
 }
 
-/// Copy data from user space to kernel space
-///
-/// # Arguments
-/// * `to` - Kernel space destination slice (must have sufficient capacity)
-/// * `from` - User space source address
-/// * `len` - Number of bytes to copy
-///
-/// # Returns
-/// * `Ok(0)` on success (all bytes copied)
-/// * `Err(UaccessError::BadAddress)` if user address is invalid
-/// * `Err(UaccessError::Overflow)` if address range overflows
+/// Copy `len` bytes from user address `from` into `to`: `Ok(0)` when
+/// every byte was copied, `BadAddress` for a range outside user space,
+/// `Overflow` if `to` is shorter than `len`, `Fault` if a page could not
+/// be read
 #[track_caller]
 pub fn copy_from_user(to: &mut [u8], from: u64, len: usize) -> UaccessResult<usize> {
     might_fault();
@@ -229,7 +224,7 @@ pub fn copy_from_user(to: &mut [u8], from: u64, len: usize) -> UaccessResult<usi
     // `len` bytes (checked above); begin/end paired
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to.as_mut_ptr(), from as *const u8, len);
+        let left = Arch::copy_user_raw(to.as_mut_ptr(), user_ptr::<u8>(from), len);
         Arch::user_access_end();
         left
     };
@@ -254,7 +249,7 @@ pub fn copy_to_user_some(to: u64, from: &[u8]) -> usize {
     // the fixup and counted); `from` is a kernel slice; begin/end paired
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to as *mut u8, from.as_ptr(), from.len());
+        let left = Arch::copy_user_raw(user_ptr::<u8>(to), from.as_ptr(), from.len());
         Arch::user_access_end();
         left
     };
@@ -272,7 +267,7 @@ pub fn copy_from_user_some(to: &mut [u8], from: u64) -> usize {
     // SAFETY: as in copy_to_user_some, the other way
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to.as_mut_ptr(), from as *const u8, to.len());
+        let left = Arch::copy_user_raw(to.as_mut_ptr(), user_ptr::<u8>(from), to.len());
         Arch::user_access_end();
         left
     };
@@ -310,7 +305,7 @@ pub fn fault_in_readable(addr: u64, len: usize) -> usize {
         if get_user::<u8>(a).is_err() {
             return (end - a) as usize;
         }
-        a = (a & !0xfff) + 0x1000;
+        a = page_align_down(a) + PAGE_SIZE;
     }
     0
 }
@@ -331,7 +326,7 @@ pub fn fault_in_writeable(addr: u64, len: usize) -> usize {
         if put_user::<u8>(a, 0).is_err() {
             return (end - a) as usize;
         }
-        a = (a & !0xfff) + 0x1000;
+        a = page_align_down(a) + PAGE_SIZE;
     }
     0
 }
@@ -339,15 +334,8 @@ pub fn fault_in_writeable(addr: u64, len: usize) -> usize {
 /// Write a single value to user space
 ///
 /// This is equivalent to Linux's `put_user()` macro: any alignment, as
-/// on x86-64 and arm64.
-///
-/// # Arguments
-/// * `to` - User space destination address
-/// * `value` - Value to write
-///
-/// # Returns
-/// * `Ok(())` on success
-/// * `Err(UaccessError::BadAddress)` if user address is invalid
+/// on x86-64 and arm64. `BadAddress` for an address outside user space,
+/// `Fault` if the page could not be written.
 #[track_caller]
 pub fn put_user<T: IntoBytes>(to: u64, value: T) -> UaccessResult<()> {
     might_fault();
@@ -364,7 +352,7 @@ pub fn put_user<T: IntoBytes>(to: u64, value: T) -> UaccessResult<()> {
     // and counted); `src` is the value's `size` initialized bytes
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(to as *mut u8, src.as_ptr(), size);
+        let left = Arch::copy_user_raw(user_ptr::<u8>(to), src.as_ptr(), size);
         Arch::user_access_end();
         left
     };
@@ -378,14 +366,8 @@ pub fn put_user<T: IntoBytes>(to: u64, value: T) -> UaccessResult<()> {
 /// Read a single value from user space
 ///
 /// This is equivalent to Linux's `get_user()` macro: any alignment, as
-/// on x86-64 and arm64.
-///
-/// # Arguments
-/// * `from` - User space source address
-///
-/// # Returns
-/// * `Ok(value)` on success
-/// * `Err(UaccessError::BadAddress)` if user address is invalid
+/// on x86-64 and arm64. `BadAddress` for an address outside user space,
+/// `Fault` if the page could not be read.
 #[track_caller]
 pub fn get_user<T: FromBytes>(from: u64) -> UaccessResult<T> {
     might_fault();
@@ -402,7 +384,7 @@ pub fn get_user<T: FromBytes>(from: u64) -> UaccessResult<T> {
     // and counted); the destination is `value`'s `size` bytes
     let left = unsafe {
         Arch::user_access_begin();
-        let left = Arch::copy_user_raw(value.as_mut_ptr().cast::<u8>(), from as *const u8, size);
+        let left = Arch::copy_user_raw(value.as_mut_ptr().cast::<u8>(), user_ptr::<u8>(from), size);
         Arch::user_access_end();
         left
     };
@@ -431,7 +413,7 @@ pub fn cmpxchg_user_u32(uaddr: u64, old: u32, new: u32) -> UaccessResult<u32> {
     // fault is caught by the fixup); `cur` is a local; begin/end paired
     let r = unsafe {
         Arch::user_access_begin();
-        let r = Arch::cmpxchg_user_raw(uaddr as *mut u32, old, new, &raw mut cur);
+        let r = Arch::cmpxchg_user_raw(user_ptr::<u32>(uaddr), old, new, &raw mut cur);
         Arch::user_access_end();
         r
     };
@@ -454,18 +436,10 @@ pub fn copy_val_from_user<T: FromBytes>(from: u64) -> UaccessResult<T> {
     Ok(unsafe { value.assume_init() })
 }
 
-/// Read a null-terminated string from user space
-///
-/// Reads up to `max_len` bytes from user space, stopping at the first null byte.
-///
-/// # Arguments
-/// * `from` - User space source address
-/// * `max_len` - Maximum number of bytes to read (including null terminator)
-///
-/// # Returns
-/// * `Ok(bytes)` without the terminator
-/// * `Err(UaccessError::BadAddress)` if user address is invalid
-/// * `Err(UaccessError::TooLong)` if no NUL is found within `max_len` bytes
+/// Read a NUL-terminated string from user space: its bytes without the
+/// terminator. At most `max_len` bytes are read, the terminator
+/// included: `TooLong` if none is found in them; `BadAddress` or `Fault`
+/// for an invalid or unmapped address.
 #[track_caller]
 pub fn strncpy_from_user(from: u64, max_len: usize) -> UaccessResult<alloc::vec::Vec<u8>> {
     might_fault();
@@ -483,26 +457,23 @@ pub fn strncpy_from_user_str(from: u64, max_len: usize) -> UaccessResult<alloc::
 }
 
 /// Copy a NUL-terminated byte string from user space (Linux
-/// `strndup_user` without the UTF-8 assumption of [`strncpy_from_user`]).
+/// `strndup_user` without the UTF-8 assumption of
+/// [`strncpy_from_user_str`]): its bytes without the terminator.
 ///
 /// Copies in chunks that never cross a page boundary, so a string that
 /// ends just before an unmapped page is read without faulting.
-///
-/// # Returns
-/// * `Ok(bytes)` without the terminator
-/// * `Err(BadAddress)` / `Err(Fault)` for an invalid or unmapped address
-/// * `Err(TooLong)` if no NUL is found within `max_len` bytes
+/// `BadAddress` or `Fault` for an invalid or unmapped address, `TooLong`
+/// if no NUL is found within `max_len` bytes.
 pub fn strndup_user_bytes(from: u64, max_len: usize) -> UaccessResult<alloc::vec::Vec<u8>> {
-    const PAGE: u64 = 4096;
     let mut out = alloc::vec::Vec::new();
     let mut ptr = from;
     let mut chunk = [0u8; 256];
     while out.len() < max_len {
-        let to_page_end = (PAGE - (ptr % PAGE)) as usize;
+        let to_page_end = PAGE_SIZE as usize - offset_in_page(ptr);
         let n = chunk.len().min(to_page_end).min(max_len - out.len());
         copy_from_user(&mut chunk[..n], ptr, n)?;
-        if let Some(z) = chunk[..n].iter().position(|&b| b == 0) {
-            out.extend_from_slice(&chunk[..z]);
+        if let Some(s) = cstr(&chunk[..n]) {
+            out.extend_from_slice(s);
             return Ok(out);
         }
         out.extend_from_slice(&chunk[..n]);

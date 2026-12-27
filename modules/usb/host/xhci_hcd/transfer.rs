@@ -3,11 +3,11 @@
 use alloc::vec::Vec;
 use core::mem::offset_of;
 
+use hk_mod::abi::PAGE_SIZE;
 #[cfg(not(test))]
 use hk_mod::dma::DmaRing;
 #[cfg(test)]
 use hk_mod::dma::DmaRingView;
-use hk_mod::dma::FRAME_SIZE;
 #[cfg(not(test))]
 use hk_mod::sync::with_gfp_atomic;
 
@@ -325,7 +325,7 @@ pub struct TransferRing {
 }
 
 impl TransferRing {
-    pub const SEG_TRBS: usize = FRAME_SIZE / 16 - 1;
+    pub const SEG_TRBS: usize = PAGE_SIZE / 16 - 1;
     #[cfg(not(test))]
     const INIT_SEGS: usize = 2;
 

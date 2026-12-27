@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::sync::Spinlock;
 use ::core::mem::ManuallyDrop;
-use ::core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use ::core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::sync;
 
@@ -24,6 +24,7 @@ use crate::sync::IrqSpinlock;
 use crate::task::task_work::{CallbackHead, CbAdapter, Twa, task_work_add};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::list::List;
+use crate::util::refcount;
 
 /// Largest kernel buffer a pseudo-file write (sysctl, cgroup attribute)
 /// copies in for one store
@@ -255,12 +256,6 @@ pub struct MmapReq {
     pub len: u64,
     /// `true` for `MAP_SHARED` / `MAP_SHARED_VALIDATE`, `false` for `MAP_PRIVATE`
     pub shared: bool,
-    /// Requested page protections
-    #[expect(
-        dead_code,
-        reason = "part of MmapReq for FileOps::mmap implementations"
-    )]
-    pub prot: crate::mm::vma::Prot,
 }
 
 /// Source of driver-owned RAM frames inserted into a VMA at `mmap` time
@@ -333,16 +328,6 @@ impl MmapSpec {
         self.hold = Some(hold);
         self
     }
-
-    /// Add extra `VmFlags` to this spec.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "builder for FileOps::mmap VMA flag overrides")
-    )]
-    pub fn with_flags(mut self, flags: crate::mm::vma::VmFlags) -> Self {
-        self.vm_flags |= flags;
-        self
-    }
 }
 
 /// Directory entry for getdents
@@ -399,6 +384,11 @@ impl<'a> DirContext<'a> {
         self.next += 1;
         self.emit_at(at, e)
     }
+}
+
+/// Linux `noop_llseek`: return the current file position unchanged.
+pub fn noop_llseek(file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
+    Ok(file.get_pos())
 }
 
 /// Seek in a file of `size` bytes (Linux generic_file_llseek_size with
@@ -519,6 +509,33 @@ pub trait FileOps: Send + Sync {
         generic_llseek(file, inode.get_size(), offset, whence)
     }
 
+    /// The open file has a position to seek: [`FMode::LSEEK`] (Linux
+    /// FMODE_LSEEK, which a file without f_op->llseek, nonseekable_open
+    /// and stream_open lose). No for one whose `llseek` is ESPIPE.
+    fn seekable(&self, _file: &File) -> bool {
+        true
+    }
+
+    /// The open file reads and writes at a position given with the
+    /// call: [`FMode::PREAD`] and [`FMode::PWRITE`] (Linux FMODE_PREAD,
+    /// FMODE_PWRITE, which stream_open and nonseekable_open take). No
+    /// for a stream.
+    fn positional(&self, _file: &File) -> bool {
+        true
+    }
+
+    /// The open file supports splicing out (`sendfile`/`splice` input,
+    /// Linux `f_op->splice_read`). False for `anon_inode`, `mqueue`, `nsfs`.
+    fn can_splice_read(&self, _file: &File) -> bool {
+        true
+    }
+
+    /// The open file supports splicing in (`splice` output, Linux
+    /// `f_op->splice_write`). False for `anon_inode`, `mqueue`, `nsfs`.
+    fn can_splice_write(&self, _file: &File) -> bool {
+        true
+    }
+
     /// Read directory entries from `ctx.pos` on (Linux iterate_shared)
     fn readdir(&self, file: &File, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         let _ = (file, ctx);
@@ -590,8 +607,14 @@ pub trait FileOps: Send + Sync {
     /// 1. Call pt.poll_wait() to register on wait queues
     /// 2. Return current ready events mask
     ///
+    /// `'f` is the borrow of the file: `poll_wait` takes a queue
+    /// borrowed for it, which is one that lives while the file does (a
+    /// queue elsewhere goes through `poll_wait_owned`). An
+    /// implementation that registers names `'f` as here; one that does
+    /// not may leave every lifetime out.
+    ///
     /// Default: regular files are always readable and writable.
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         // Default for regular files - always ready
         DEFAULT_POLLMASK
     }
@@ -787,7 +810,7 @@ impl File {
             mod_ref: None,
         };
         if !base_mode.contains(FMode::PATH) {
-            f.f_mode |= f_op.f_mode(&f);
+            f.f_mode |= f.ops_mode();
         }
         f.sampled()
     }
@@ -997,8 +1020,18 @@ impl File {
         self.f_mode = if base.contains(FMode::PATH) {
             base
         } else {
-            base | self.f_op.f_mode(self)
+            base | self.ops_mode()
         };
+    }
+
+    /// What its operations add to the mode: their capabilities,
+    /// [`FMode::LSEEK`] if they seek, [`FMode::PREAD`] and
+    /// [`FMode::PWRITE`] unless they are a stream's
+    fn ops_mode(&self) -> FMode {
+        let mut m = self.f_op.f_mode(self);
+        m.set(FMode::LSEEK, self.f_op.seekable(self));
+        m.set(FMode::PREAD | FMode::PWRITE, self.f_op.positional(self));
+        m
     }
 
     /// Clear specific `FMode` capability bits before the file is shared
@@ -1166,23 +1199,28 @@ impl File {
         self.f_op.llseek(self, offset, whence)
     }
 
-    /// Read directory entries
+    /// Read directory entries; the caller holds the directory's i_rwsem
     pub fn readdir(&self, ctx: &mut DirContext<'_>) -> Result<(), KernelError> {
         if !self.is_dir() {
             return Err(KernelError::NotDirectory);
         }
-        let r = self.f_op.readdir(self, ctx);
-        // Linux iterate_dir: a directory not yet removed
-        if let Some(i) = self.get_inode().filter(|i| !i.is_dead()) {
-            self.accessed(&i);
+        // Linux iterate_dir, under the directory's lock: a removed
+        // directory is ENOENT and its file system is not asked
+        let inode = self.get_inode().ok_or(KernelError::NotFound)?;
+        if inode.is_dead() {
+            return Err(KernelError::NotFound);
         }
+        let r = self.f_op.readdir(self, ctx);
+        self.accessed(&inode);
         r
     }
 
     /// Poll for events
     ///
-    /// Returns mask of ready events (POLLIN, POLLOUT, etc.)
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    /// Returns mask of ready events (POLLIN, POLLOUT, etc.). A consumer
+    /// that registers polls through `io::poll::PollCaller`, which makes
+    /// the table; `None` reads the events alone
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         self.f_op.poll(self, pt)
     }
 }
@@ -1282,11 +1320,13 @@ impl File {
         // SAFETY: `slot` is now initialized and exclusively owned.
         let f_mut = unsafe { &mut *slot };
         if !base_mode.contains(FMode::PATH) {
-            f_mut.f_mode |= f_op.f_mode(f_mut);
+            f_mut.f_mode |= f_mut.ops_mode();
         }
         f_mut.sample_wb_err();
         if let Err(e) = init(f_mut) {
-            // SAFETY: drop initialized `File` before returning the slab slot.
+            // SAFETY: `slot` is the initialized `File` in `obj`, an
+            // object of `FILP_CACHE` this function allocated and has
+            // not published: dropped, then freed, once
             unsafe {
                 core::ptr::drop_in_place(slot);
                 crate::mm::alloc::slab::FILP_CACHE.free(obj.cast());
@@ -1440,23 +1480,8 @@ impl FileRef {
         let c = unsafe { f_count(p) };
         // INVARIANT: a count taken from a nonzero one: a file lives there
         // SAFETY: a file's address, not null
-        Self::inc_not_zero(c)
+        refcount::inc_not_zero(c)
             .then(|| FileRef(unsafe { core::ptr::NonNull::new_unchecked(p.cast_mut()) }))
-    }
-
-    /// One more count on `f`, unless it is 0: the last reference went,
-    /// or no file is there (Linux file_ref_get)
-    fn inc_not_zero(f: &AtomicUsize) -> bool {
-        let mut n = f.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return false;
-            }
-            match f.compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed) {
-                Ok(_) => return true,
-                Err(v) => n = v,
-            }
-        }
     }
 
     /// Its count
@@ -1480,11 +1505,10 @@ impl FileRef {
     /// it was the last
     fn put(self) -> Option<Last> {
         let me = ManuallyDrop::new(self);
-        if me.count().fetch_sub(1, Ordering::Release) != 1 {
+        // Every other holder's use comes before the release
+        if !refcount::dec_and_test(me.count()) {
             return None;
         }
-        // Every other holder's use comes before the release
-        fence(Ordering::Acquire);
         // INVARIANT: the last count went: no reference is left, and a
         // reader's `try_get` fails from now on
         Some(Last(me.0))
@@ -1548,7 +1572,7 @@ unsafe impl crate::util::rcuslots::RcuRef for FileRef {
 impl Clone for FileRef {
     /// Another reference (Linux get_file)
     fn clone(&self) -> Self {
-        self.count().fetch_add(1, Ordering::Relaxed);
+        refcount::inc(self.count());
         // INVARIANT: one more count of a live file
         FileRef(self.0)
     }
@@ -1648,15 +1672,23 @@ fn release(f: Last) {
     // readers that may still hold its address touch only its count,
     // outside the file; dropped once, as `f` is consumed
     unsafe { core::ptr::drop_in_place(p) };
-    file_free(p);
+    // SAFETY: a file from `FILP_CACHE` (every `File` is), dropped just
+    // above and owned by no one else
+    unsafe { file_free(p) };
 }
 
 /// Give a released file's memory back to the file cache (Linux
 /// file_free: kmem_cache_free(filp_cache)), to be reused at once: its
 /// count stays 0 there (type-stable), so an RCU reader that loaded its
 /// address finds no file to count until a new one is put there
-fn file_free(p: *mut File) {
-    crate::mm::alloc::slab::FILP_CACHE.free(p.cast());
+///
+/// # Safety
+/// `p` came from `FILP_CACHE`, its `File` has been dropped, and it is
+/// freed once.
+unsafe fn file_free(p: *mut File) {
+    // SAFETY: an object of `FILP_CACHE`, freed once (the caller's
+    // contract)
+    unsafe { crate::mm::alloc::slab::FILP_CACHE.free(p.cast()) };
 }
 
 /// Queue the release of `f` (Linux __fput_deferred)
@@ -1852,9 +1884,7 @@ pub fn generic_file_write_iter(
     generic_write_sync(file, pos, n, flags)
 }
 
-// ============================================================================
 // Character Device File Operations
-// ============================================================================
 
 use crate::fs::chardev::{CharDevice, get_chardev};
 
@@ -1928,6 +1958,14 @@ impl FileOps for CharDevFileOps {
         Self::dev(file)?.llseek(file, offset, whence)
     }
 
+    fn seekable(&self, file: &File) -> bool {
+        Self::dev(file).is_ok_and(|d| d.seekable())
+    }
+
+    fn positional(&self, file: &File) -> bool {
+        Self::dev(file).is_ok_and(|d| d.positional())
+    }
+
     fn ioctl(&self, file: &File, cmd: super::IoctlCmd, arg: u64) -> Result<i64, KernelError> {
         Self::dev(file)?.ioctl(file, cmd, arg)
     }
@@ -1939,7 +1977,7 @@ impl FileOps for CharDevFileOps {
         }
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         match Self::dev(file) {
             Ok(d) => d.poll(file, pt),
             Err(_) => POLLHUP | POLLERR,
@@ -1958,9 +1996,7 @@ impl FileOps for CharDevFileOps {
 /// Static character device file ops
 pub static CHAR_FILE_OPS: CharDevFileOps = CharDevFileOps;
 
-// ============================================================================
 // Generic Page-Cache File Operations
-// ============================================================================
 
 /// A descriptor of `file` in the table whose lock-owner identity is
 /// `owner` was closed (Linux filp_flush): that owner's POSIX locks on
@@ -2011,8 +2047,6 @@ mod tests {
     /// Default `FileOps` does not opt into `FMode::CAN_POLL` (Linux
     /// `file_can_poll`), while an explicit `f_mode` opt-in sets it on `File`.
     #[test]
-    // `File::new` calls `current_cred()`, which reads an EL1 per-CPU register on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn default_fops_cannot_poll_and_opt_in_sets_can_poll() {
         let inode = test_inode(1, InodeMode::regular(0o644), Some(&DEFAULT_FOPS));
         let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
@@ -2057,7 +2091,6 @@ mod tests {
     /// `File::mapping_inode` returns the dentry inode by default and returns
     /// the `f_mapping` override cleanly without downcasting `File::private`.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn file_mapping_inode_uses_f_mapping_override() {
         let node_inode = test_inode(20, InodeMode::blockdev(0o600), None);
         let bdev_inode = test_inode(21, InodeMode::blockdev(0o600), None);
@@ -2091,12 +2124,5 @@ mod tests {
         assert!(!cleared.contains(RwFlags::APPEND));
         assert!(!cleared.contains(RwFlags::NOAPPEND));
         assert!(cleared.contains(RwFlags::DIRECT));
-    }
-
-    #[test]
-    fn mmap_spec_flags_and_defaults() {
-        let spec = MmapSpec::page_cache().with_flags(crate::mm::vma::VmFlags::DONTCOPY);
-        assert!(spec.vm_flags.contains(crate::mm::vma::VmFlags::DONTCOPY));
-        assert!(spec.hold.is_none());
     }
 }

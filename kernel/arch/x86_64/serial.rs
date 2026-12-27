@@ -4,6 +4,7 @@
 //!
 //! This provides the hardware interface for serial ports like /dev/ttyS0.
 
+use super::io::PortRange;
 use crate::console::{ConsoleDriver, register_console};
 use crate::irq::{IrqRegistration, IrqReturn};
 use crate::sync::Spinlock;
@@ -12,7 +13,7 @@ use crate::util::kalloc::{arc_nofail, try_arc, try_box};
 use alloc::sync::Arc;
 
 use crate::fs::chardev::{DevId, major};
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 use crate::time::timer::{TIMER_HARD, TimerList};
 use crate::tty::serial_core::{
@@ -149,10 +150,22 @@ mod fcr {
 /// THRE interrupt (a timer without one); console output is polled.
 /// While the port is up its interrupt is requested and input comes by
 /// it (Linux univ8250_setup_irq at startup).
+///
+/// # Invariants
+/// `port` is [`NO_PORT`] or the base of [`UART_PORTS`] ports inside the
+/// I/O space that are this UART's registers: the platform's (`new`:
+/// COM1 and COM2, which the early console drives before the driver
+/// claims them) or a range `request_port` claimed, until
+/// `release_port` gives it back. No other address is ever stored, so
+/// no register access leaves the range.
 pub struct SerialTty {
-    /// I/O port base address (Linux uport->iobase, moved by
-    /// TIOCSSERIAL)
-    port: AtomicU64,
+    /// I/O port base of its registers (Linux uport->iobase as far as
+    /// the driver claimed it), [`NO_PORT`] while it has none (a port
+    /// of unknown type, a move in progress). A word read with no lock
+    /// by every register access (the console writes in any context);
+    /// stored under the port lock, so a console write or a transmit
+    /// round holding it sees one value
+    port: AtomicU32,
     /// Its port lock and transmit buffer (Linux uart_port)
     uart: UartPort,
     /// IER as last written (Linux up->ier), under the port lock
@@ -164,15 +177,26 @@ pub struct SerialTty {
     irq: Spinlock<Option<IrqRegistration<PortIrq>>>,
 }
 
+/// Registers of an 8250 (Linux serial8250_port_size's 8)
+const UART_PORTS: u16 = 8;
+/// [`SerialTty::port`] of a port with no registers (no I/O port)
+const NO_PORT: u32 = u32::MAX;
+
 impl SerialTty {
     /// Create a new serial TTY
     ///
     /// ttyS`line` at I/O port `port` (e.g., 0x3F8 for COM1) on
     /// interrupt `irq` (Linux SERIAL_PORT_DFNS); `poll`: its
     /// transmitter poll timer
-    pub const fn new(line: i32, port: u16, irq: i32, poll: &'static TimerList) -> Self {
+    ///
+    /// # Safety
+    /// Ports `port..port + 8` are a UART's registers, which the
+    /// platform gives to this driver: it drives them from here on.
+    pub const unsafe fn new(line: i32, port: u16, irq: i32, poll: &'static TimerList) -> Self {
+        assert!(port <= u16::MAX - (UART_PORTS - 1));
         Self {
-            port: AtomicU64::new(port as u64),
+            // INVARIANT: the UART's registers (the caller), in range
+            port: AtomicU32::new(port as u32),
             uart: UartPort::new(
                 UartDesc {
                     line,
@@ -200,70 +224,65 @@ impl SerialTty {
     /// Write IER (under the port lock)
     fn set_ier(&self, v: u8) {
         self.ier.store(v, Ordering::Relaxed);
-        // SAFETY: IER is a register of this UART
-        unsafe { self.outb(regs::IER, v) };
+        self.outb(regs::IER, v);
     }
 
-    /// Initialize the UART hardware
-    ///
-    /// # Arguments
-    /// * `baud_rate` - Desired baud rate (e.g., 115200)
+    /// Initialize the UART hardware for `baud_rate` (such as 115200)
     pub fn init_hardware(&self, baud_rate: u32) {
         // Calculate divisor: 115200 base clock / baud_rate
         let divisor = 115200 / baud_rate;
 
-        // SAFETY: all offsets are standard 8250/16550 UART registers (0..8)
-        // within this serial port's claimed I/O port range.
-        unsafe {
-            // Disable interrupts
-            self.outb(regs::IER, 0x00);
+        let Some(io) = self.io() else {
+            return;
+        };
+        // Disable interrupts
+        io.outb(regs::IER, 0x00);
 
-            // Enable DLAB to set divisor
-            self.outb(regs::LCR, lcr::DLAB);
+        // Enable DLAB to set divisor
+        io.outb(regs::LCR, lcr::DLAB);
 
-            // Set divisor
-            self.outb(regs::DLL, (divisor & 0xFF) as u8);
-            self.outb(regs::DLH, ((divisor >> 8) & 0xFF) as u8);
+        // Set divisor
+        io.outb(regs::DLL, (divisor & 0xFF) as u8);
+        io.outb(regs::DLH, ((divisor >> 8) & 0xFF) as u8);
 
-            // Set 8N1, disable DLAB
-            self.outb(regs::LCR, lcr::MODE_8N1);
+        // Set 8N1, disable DLAB
+        io.outb(regs::LCR, lcr::MODE_8N1);
 
-            // Enable and clear FIFOs, 14-byte trigger
-            self.outb(
-                regs::FCR,
-                fcr::ENABLE | fcr::CLEAR_RX | fcr::CLEAR_TX | fcr::TRIGGER_14,
-            );
+        // Enable and clear FIFOs, 14-byte trigger
+        io.outb(
+            regs::FCR,
+            fcr::ENABLE | fcr::CLEAR_RX | fcr::CLEAR_TX | fcr::TRIGGER_14,
+        );
 
-            // Enable DTR, RTS, and OUT2 (for interrupts)
-            self.outb(regs::MCR, mcr::DTR | mcr::RTS | mcr::OUT2);
-        }
+        // Enable DTR, RTS, and OUT2 (for interrupts)
+        io.outb(regs::MCR, mcr::DTR | mcr::RTS | mcr::OUT2);
     }
 
-    /// Write a byte (polled, waits for TX ready)
+    /// Write a byte (polled, waits for TX ready); dropped by a port
+    /// with no registers
     fn write_byte(&self, byte: u8) {
-        // SAFETY: LSR and THR are valid registers of this UART's port range.
-        unsafe {
-            // Wait for transmit buffer empty
-            while self.inb(regs::LSR) & lsr::THRE == 0 {
-                core::hint::spin_loop();
-            }
-            // Send byte
-            self.outb(regs::THR, byte);
+        let Some(io) = self.io() else {
+            return;
+        };
+        // Wait for transmit buffer empty
+        while io.inb(regs::LSR) & lsr::THRE == 0 {
+            core::hint::spin_loop();
         }
+        // Send byte
+        io.outb(regs::THR, byte);
     }
 
     /// Read a byte if available
     fn read_byte(&self) -> Option<u8> {
-        // SAFETY: LSR and RBR are valid registers of this UART's port range.
-        unsafe { (self.inb(regs::LSR) & lsr::DR != 0).then(|| self.inb(regs::RBR)) }
+        let io = self.io()?;
+        (io.inb(regs::LSR) & lsr::DR != 0).then(|| io.inb(regs::RBR))
     }
 
     /// Drain the receive FIFO into `tty`'s flip buffer (IRQ context;
     /// Linux serial8250_rx_chars). True if the UART had an interrupt
     /// pending
     fn rx_chars(&self, tty: &Tty) -> bool {
-        // SAFETY: IIR is a register of this UART
-        if unsafe { self.inb(regs::IIR) } & iir::NO_INT != 0 {
+        if self.inb(regs::IIR) & iir::NO_INT != 0 {
             return false;
         }
         let mut buf = [0u8; 64];
@@ -290,20 +309,19 @@ impl SerialTty {
 
     /// Wait for transmitter to be completely empty (all bytes sent)
     fn flush(&self) {
-        // SAFETY: LSR is a valid register of this UART's port range.
-        unsafe {
-            // Wait for TEMT (Transmitter Empty) - both THR and shift register empty
-            while self.inb(regs::LSR) & lsr::TEMT == 0 {
-                core::hint::spin_loop();
-            }
+        let Some(io) = self.io() else {
+            return;
+        };
+        // Wait for TEMT (Transmitter Empty) - both THR and shift register empty
+        while io.inb(regs::LSR) & lsr::TEMT == 0 {
+            core::hint::spin_loop();
         }
     }
 
     /// Read MSR under the port lock and check for a DCD carrier drop while
     /// `!CLOCAL` and `IER.MSI` is enabled (Linux `serial8250_modem_status`).
     fn modem_status_locked(&self, dcd_enabled: bool) -> (u8, bool) {
-        // SAFETY: MSR is a register of this UART
-        let status = unsafe { self.inb(regs::MSR) };
+        let status = self.inb(regs::MSR);
         let dcd_lost = dcd_enabled
             && (self.ier.load(Ordering::Relaxed) & ier::MSI != 0)
             && (status & msr::DDCD != 0)
@@ -329,50 +347,36 @@ impl SerialTty {
         val
     }
 
-    /// Write byte to I/O port
-    ///
-    /// # Safety
-    /// `offset` is a register of this UART's port range.
+    /// Its registers, None while it has none (a port of unknown type,
+    /// a move in progress, an unbound driver): nothing is touched then
     #[inline]
-    unsafe fn outb(&self, offset: u16, value: u8) {
-        // SAFETY: caller guarantees `offset` is a register of this UART's
-        // port range; `out dx, al` performs a single byte port write.
-        unsafe {
-            core::arch::asm!(
-                "out dx, al",
-                in("dx") self.port.load(Ordering::Relaxed) as u16 + offset,
-                in("al") value,
-                options(nostack, preserves_flags)
-            );
+    fn io(&self) -> Option<PortRange> {
+        let base = u16::try_from(self.port.load(Ordering::Acquire)).ok()?;
+        // SAFETY: the type's invariant: a stored base is that of this
+        // UART's `UART_PORTS` registers, the platform's or claimed
+        Some(unsafe { PortRange::new(base, UART_PORTS) })
+    }
+
+    /// Write register `offset`; dropped by a port with no registers
+    #[inline]
+    fn outb(&self, offset: u16, value: u8) {
+        if let Some(io) = self.io() {
+            io.outb(offset, value);
         }
     }
 
-    /// Read byte from I/O port
-    ///
-    /// # Safety
-    /// As [`Self::outb`].
+    /// Read register `offset`; 0xff from a port with no registers, as
+    /// an I/O port nothing answers at reads
     #[inline]
-    unsafe fn inb(&self, offset: u16) -> u8 {
-        let value: u8;
-        // SAFETY: caller guarantees `offset` is a register of this UART's
-        // port range; `in al, dx` performs a single byte port read.
-        unsafe {
-            core::arch::asm!(
-                "in al, dx",
-                in("dx") self.port.load(Ordering::Relaxed) as u16 + offset,
-                out("al") value,
-                options(nostack, preserves_flags)
-            );
-        }
-        value
+    fn inb(&self, offset: u16) -> u8 {
+        self.io().map_or(0xff, |io| io.inb(offset))
     }
 }
 
 /// The 8250's transmitter (Linux serial8250_pops), under the port lock
 impl UartOps for SerialTty {
     fn tx_burst(&self, _from_irq: bool) -> usize {
-        // SAFETY: LSR is a register of this UART
-        if unsafe { self.inb(regs::LSR) } & lsr::THRE != 0 {
+        if self.inb(regs::LSR) & lsr::THRE != 0 {
             TX_LOADSZ
         } else {
             0
@@ -380,8 +384,8 @@ impl UartOps for SerialTty {
     }
 
     fn tx_put(&self, b: u8) {
-        // SAFETY: THR is a register of this UART, empty (tx_burst)
-        unsafe { self.outb(regs::THR, b) };
+        // THR is empty (tx_burst)
+        self.outb(regs::THR, b);
     }
 
     /// Linux serial8250_tx_chars: the x_char alone in its round
@@ -406,15 +410,13 @@ impl UartOps for SerialTty {
     /// Linux serial8250_console_write: IER saved and cleared
     fn console_begin(&self) -> u32 {
         let v = self.ier.load(Ordering::Relaxed);
-        // SAFETY: IER is a register of this UART
-        unsafe { self.outb(regs::IER, 0) };
+        self.outb(regs::IER, 0);
         u32::from(v)
     }
 
     /// ... and restored once the transmitter is empty
     fn console_end(&self, saved: u32) {
-        // SAFETY: IER is a register of this UART
-        unsafe { self.outb(regs::IER, saved as u8) };
+        self.outb(regs::IER, saved as u8);
     }
 
     /// Linux serial8250_do_startup: FIFOs cleared; no UART if LSR reads
@@ -424,12 +426,9 @@ impl UartOps for SerialTty {
     /// (uart_change_line_settings: 115200 8N1 here), DTR, RTS and OUT2
     /// raised and the receive interrupt enabled
     fn startup(&self) -> Result<(), KernelError> {
-        // SAFETY: FCR and LSR are registers of this UART
-        unsafe {
-            self.outb(regs::FCR, fcr::ENABLE | fcr::CLEAR_RX | fcr::CLEAR_TX);
-            if self.inb(regs::LSR) == 0xff {
-                return Err(KernelError::NoDevice);
-            }
+        self.outb(regs::FCR, fcr::ENABLE | fcr::CLEAR_RX | fcr::CLEAR_TX);
+        if self.inb(regs::LSR) == 0xff {
+            return Err(KernelError::NoDevice);
         }
         let irq = self.uart.irq_nr();
         if irq > 0 {
@@ -462,12 +461,9 @@ impl UartOps for SerialTty {
             self.set_ier(0);
             self.set_mctrl(mctrl);
         });
-        // SAFETY: FCR and RBR are registers of this UART
-        unsafe {
-            self.outb(regs::FCR, fcr::ENABLE | fcr::CLEAR_RX | fcr::CLEAR_TX);
-            self.outb(regs::FCR, 0);
-            self.inb(regs::RBR);
-        }
+        self.outb(regs::FCR, fcr::ENABLE | fcr::CLEAR_RX | fcr::CLEAR_TX);
+        self.outb(regs::FCR, 0);
+        self.inb(regs::RBR);
         let reg = self.irq.lock().take();
         if reg.is_some() {
             self.uart.set_irq(self, false);
@@ -475,21 +471,32 @@ impl UartOps for SerialTty {
         drop(reg);
     }
 
-    /// Linux serial8250_request_port -> serial8250_request_std_resource
-    fn request_port(&self) -> Result<(), KernelError> {
-        let base = self.port.load(Ordering::Relaxed);
-        crate::base::resource::request_region(base, 8, "serial")
+    /// Linux serial8250_request_port -> serial8250_request_std_resource:
+    /// the eight registers at `iobase` claimed (EBUSY if taken, or if
+    /// they do not fit in the I/O space, as request_region refuses
+    /// them), then driven: the base is stored only once it is ours
+    fn request_port(&self, iobase: u64) -> Result<(), KernelError> {
+        let base = u16::try_from(iobase)
+            .ok()
+            .filter(|b| *b <= u16::MAX - (UART_PORTS - 1))
+            .ok_or(KernelError::Busy)?;
+        crate::base::resource::request_region(iobase, u64::from(UART_PORTS), "serial")?;
+        // INVARIANT: in range (checked) and claimed just above
+        self.uart
+            .locked(|| self.port.store(u32::from(base), Ordering::Release));
+        Ok(())
     }
 
-    /// Linux serial8250_release_port -> serial8250_release_std_resource
+    /// Linux serial8250_release_port -> serial8250_release_std_resource:
+    /// the registers are no longer driven (under the port lock, so a
+    /// console write holding it is over), then given back
     fn release_port(&self) {
-        let base = self.port.load(Ordering::Relaxed);
-        crate::base::resource::release_region(base, 8);
-    }
-
-    /// The registers move with the port (Linux reads uport->iobase)
-    fn set_port(&self, iobase: u64, _type: i32) {
-        self.port.store(iobase, Ordering::Relaxed);
+        let old = self
+            .uart
+            .locked(|| self.port.swap(NO_PORT, Ordering::AcqRel));
+        if let Ok(base) = u16::try_from(old) {
+            crate::base::resource::release_region(u64::from(base), u64::from(UART_PORTS));
+        }
     }
 
     fn arm_poll(&self) {
@@ -514,8 +521,7 @@ impl UartOps for SerialTty {
 
     /// Linux `serial8250_do_get_mctrl`: read MSR modem status bits
     fn get_mctrl(&self) -> u32 {
-        // SAFETY: MSR is a register of this UART
-        Self::msr_to_tiocm(unsafe { self.inb(regs::MSR) })
+        Self::msr_to_tiocm(self.inb(regs::MSR))
     }
 
     /// Linux `serial8250_do_get_mctrl` -> `serial8250_modem_status`: read MSR
@@ -543,8 +549,7 @@ impl UartOps for SerialTty {
         if mctrl & TIOCM_LOOP != 0 {
             mcr |= mcr::LOOP;
         }
-        // SAFETY: MCR is a register of this UART
-        unsafe { self.outb(regs::MCR, mcr) };
+        self.outb(regs::MCR, mcr);
     }
 
     /// Linux `serial8250_do_set_termios`: program divisor, LCR, FCR, and MCR
@@ -593,14 +598,11 @@ impl UartOps for SerialTty {
                 ier &= !ier::MSI;
             }
             self.set_ier(ier);
-            // SAFETY: LCR, DLL, DLH, FCR, MCR are registers of this UART
-            unsafe {
-                self.outb(regs::LCR, lcr | lcr::DLAB);
-                self.outb(regs::DLL, (quot & 0xff) as u8);
-                self.outb(regs::DLH, ((quot >> 8) & 0xff) as u8);
-                self.outb(regs::LCR, lcr);
-                self.outb(regs::FCR, fcr);
-            }
+            self.outb(regs::LCR, lcr | lcr::DLAB);
+            self.outb(regs::DLL, (quot & 0xff) as u8);
+            self.outb(regs::DLH, ((quot >> 8) & 0xff) as u8);
+            self.outb(regs::LCR, lcr);
+            self.outb(regs::FCR, fcr);
             self.set_mctrl(mctrl);
         });
 
@@ -659,8 +661,11 @@ pub mod ports {
 }
 
 /// Static serial hardware driver instances for standard COM ports
-static SERIAL_DRIVER_S0: SerialTty = SerialTty::new(0, ports::COM1, 4, &POLL_S0);
-static SERIAL_DRIVER_S1: SerialTty = SerialTty::new(1, ports::COM2, 3, &POLL_S1);
+// SAFETY: COM1's registers, the PC's first UART (Linux
+// SERIAL_PORT_DFNS), driven by this driver alone
+static SERIAL_DRIVER_S0: SerialTty = unsafe { SerialTty::new(0, ports::COM1, 4, &POLL_S0) };
+// SAFETY: COM2's, as COM1's
+static SERIAL_DRIVER_S1: SerialTty = unsafe { SerialTty::new(1, ports::COM2, 3, &POLL_S1) };
 
 /// Lightweight pre-heap consoles for COM1 and COM2.
 static SERIAL_CONSOLE_S0: SerialConsole = SerialConsole {
@@ -698,7 +703,7 @@ fn serial8250_timeout(t: &TimerList) {
 static SERIAL_TTYS: spin::Once<[Arc<Tty>; 2]> = spin::Once::new();
 
 /// ttyS<n> is (4, 64 + n) (Linux devices.txt)
-const fn ttys_dev(n: u16) -> DevId {
+const fn ttys_dev(n: u32) -> DevId {
     DevId::new(major::TTYS, 64 + n)
 }
 
@@ -755,7 +760,7 @@ impl crate::irq::IrqHandler for PortIrq {
 /// The serial ports' ttys (Linux serial8250 ports), allocated post-heap.
 pub fn serial_ttys() -> &'static [Arc<Tty>] {
     SERIAL_TTYS.call_once(|| {
-        let make = |con: &'static SerialConsole, n: u16| {
+        let make = |con: &'static SerialConsole, n: u32| {
             let drv: Arc<dyn TtyDriver> = arc_nofail(UartTty(con.driver));
             let tty = Tty::new_arc(con.name, ttys_dev(n), drv);
             con.tty.call_once(|| tty.clone());
@@ -811,7 +816,7 @@ impl crate::base::Bound for Serial8250 {
         }
         for tty in serial_ttys() {
             tty.port_remove();
-            crate::tty::flip::flush_work(tty);
+            crate::tty::flip::flush_works(tty);
         }
         // A port of known type releases its registers
         for d in [&SERIAL_DRIVER_S0, &SERIAL_DRIVER_S1] {
@@ -837,7 +842,7 @@ fn serial8250_probe(
         if !known(d) {
             continue;
         }
-        if let Err(e) = d.request_port() {
+        if let Err(e) = d.request_port(d.uart.port().0) {
             for done in ports[..i].iter().filter(|d| known(d)) {
                 done.release_port();
             }
@@ -868,4 +873,43 @@ fn serial8250_probe(
         .filter_map(|t| crate::tty::tty_register_device(t, dev))
         .collect();
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static POLL: TimerList = TimerList::new(serial8250_timeout, TIMER_HARD);
+    // SAFETY: never driven: its registers are given up before any access
+    static PORT: SerialTty = unsafe { SerialTty::new(2, 0x3e8, 0, &POLL) };
+
+    /// A port with no registers claimed touches none (on the host any
+    /// port access would fault): a claim is the only way it gets an
+    /// address, and one outside the I/O space, or whose eight
+    /// registers would run past its end, is refused
+    #[test]
+    fn a_port_with_no_registers_touches_none() {
+        PORT.release_port();
+        assert!(PORT.io().is_none());
+        PORT.init_hardware(115_200);
+        PORT.write_byte(b'x');
+        PORT.flush();
+        assert_eq!(PORT.read_byte(), None);
+        let saved = PORT.console_begin();
+        PORT.console_putc(b'x');
+        PORT.tx_drain();
+        PORT.console_end(saved);
+        assert_eq!(PORT.startup(), Err(KernelError::NoDevice));
+        for at in [0xffff, 0xfff9, 0x1_0000, 0x1_0000_03e8] {
+            assert_eq!(PORT.request_port(at), Err(KernelError::Busy));
+            assert!(PORT.io().is_none());
+        }
+        assert_eq!(PORT.request_port(0xfff8), Ok(()));
+        assert!(PORT.io().is_some());
+        assert_eq!(PORT.request_port(0xfff8), Err(KernelError::Busy));
+        PORT.release_port();
+        assert!(PORT.io().is_none());
+        assert_eq!(PORT.request_port(0xfff8), Ok(()));
+        PORT.release_port();
+    }
 }

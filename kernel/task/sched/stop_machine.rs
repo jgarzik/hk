@@ -146,7 +146,7 @@ fn stopper_thread(cpu: u32) {
 /// Start `migration/N` on every CPU with a scheduler (Linux
 /// cpu_stop_init)
 pub fn start() {
-    for cpu in 0..crate::cpu::nr_cpu_ids() {
+    for cpu in 0..crate::cpu::num_online_cpus() {
         if !super::core::cpu_has_scheduler(cpu) {
             continue;
         }

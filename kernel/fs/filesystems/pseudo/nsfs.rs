@@ -151,6 +151,22 @@ impl FileOps for NsFileOps {
         self
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     /// Linux ns_ioctl: NS_GET_USERNS and NS_GET_PARENT give a new
     /// O_CLOEXEC descriptor of the owning user namespace or the parent
     /// (pid and user namespaces only, else EINVAL); NS_GET_NSTYPE its
@@ -417,7 +433,7 @@ pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
             0,
             0,
             0,
-            crate::time::TIMEKEEPER.current_time(),
+            crate::fs::inode::current_time(),
             Some(&mnt.sb),
             &NS_INODE_OPS,
         )

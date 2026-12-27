@@ -13,14 +13,17 @@
 //! remote reads of cmdline/environ), the sighand action lock, the shared
 //! pending set, `FsStruct.inner` (umask) and the descriptor table lock.
 
-use crate::util::textbuf::TextBuf;
+use crate::fs::seq_file::SeqBuf;
+use crate::util::string::{cstr, until_nul};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::fs::KernelError;
+use crate::fs::iov_iter::IovDest;
 use crate::mm::{Mm, MmLayout, VmaMap};
+use crate::mm::{PAGE_SHIFT, PAGE_SIZE, page_align_down};
 use crate::ns::PidNamespace;
 use crate::task::tasklist::{TASKLIST, TaskRef};
 use crate::task::{Cred, ExitState, Pid, Task, TaskKind};
@@ -36,9 +39,6 @@ enum ProcState {
 /// Linux PF_KTHREAD / PF_EXITING (stat field 9)
 const PF_EXITING: u64 = 0x0000_0004;
 const PF_KTHREAD: u64 = 0x0020_0000;
-/// The most cmdline/environ return (Linux reads them a page at a time
-/// but exec caps the strings at 128 KiB)
-const ARGS_MAX: u64 = 128 * 1024;
 
 /// What /proc reads of a task, copied under TASKLIST; the pids as the
 /// reading procfs's namespace numbers them (0 if not visible there)
@@ -205,9 +205,8 @@ fn state(s: &Snap) -> (char, &'static str) {
 /// and '\\' escaped for status (seq_escape_str ESCAPE_SPACE |
 /// ESCAPE_SPECIAL, "\n\\")
 fn comm(s: &Snap, escape: bool) -> Vec<u8> {
-    let n = s.comm.iter().position(|&b| b == 0).unwrap_or(16);
     let mut out = Vec::new();
-    for &b in &s.comm[..n] {
+    for &b in until_nul(&s.comm) {
         match b {
             b'\n' if escape => out.extend_from_slice(b"\\n"),
             b'\\' if escape => out.extend_from_slice(b"\\\\"),
@@ -260,7 +259,6 @@ struct VmStat {
 /// image's text, start_code..end_code, and the rest), and the pages
 /// mapped and swapped
 fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
-    const PAGE: u64 = 4096;
     let mut v = VmStat {
         locked: m.locked_vm(),
         start_brk: m.get_start_brk(),
@@ -270,7 +268,7 @@ fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
     let mut exec = 0;
     for vma in m.iter() {
         let (vs, ve) = vma.range();
-        let pages = (ve - vs) / PAGE;
+        let pages = (ve - vs) / PAGE_SIZE;
         let t = crate::mm::pgtable::PgTables::new(mm, m);
         let (rss, swap) = crate::mm::vma::memory::count_ptes(t, vs, ve);
         v.total += pages;
@@ -285,8 +283,8 @@ fn vm_stat(mm: &Mm, m: &VmaMap) -> VmStat {
             exec += pages;
         }
     }
-    let code = v.lay.end_code.next_multiple_of(PAGE) - (v.lay.start_code & !(PAGE - 1));
-    v.text = (code / PAGE).min(exec);
+    let code = v.lay.end_code.next_multiple_of(PAGE_SIZE) - page_align_down(v.lay.start_code);
+    v.text = (code / PAGE_SIZE).min(exec);
     v.lib = exec - v.text;
     v
 }
@@ -303,72 +301,72 @@ pub fn gen_status(t: &TaskRef, ns: &PidNamespace) -> Vec<u8> {
     let Some(s) = snap(t, ns) else {
         return Vec::new();
     };
-    let mut o = TextBuf::default();
-    let c = &s.cred;
-    let (letter, name) = state(&s);
-    o.0.extend_from_slice(b"Name:\t");
-    o.0.extend_from_slice(&comm(&s, true));
-    o.0.push(b'\n');
-    if let Some(fs) = &s.fs {
-        let _ = writeln!(o, "Umask:\t{:04o}", fs.get_umask());
-    }
-    let _ = writeln!(o, "State:\t{letter} ({name})");
-    let _ = writeln!(o, "Tgid:\t{}\nNgid:\t0\nPid:\t{}", s.tgid, s.pid);
-    let _ = writeln!(o, "PPid:\t{}\nTracerPid:\t{}", s.ppid, s.tracer);
-    let _ = writeln!(o, "Uid:\t{}\t{}\t{}\t{}", c.uid, c.euid, c.suid, c.fsuid);
-    let _ = writeln!(o, "Gid:\t{}\t{}\t{}\t{}", c.gid, c.egid, c.sgid, c.fsgid);
-    let _ = write!(o, "FDSize:\t{}\nGroups:\t", fd_size(&s));
-    // Linux: the groups space-separated, then a trailing space
-    for (i, g) in c.groups.as_slice().iter().enumerate() {
-        let _ = write!(o, "{}{g}", if i > 0 { " " } else { "" });
-    }
-    let _ = writeln!(o, " ");
-    for (i, key) in ["NStgid:", "NSpid:", "NSpgid:", "NSsid:"]
-        .iter()
-        .enumerate()
-    {
-        let _ = write!(o, "{key}");
-        let [leader, me, pg, se] = s.pids.each_ref().map(Option::as_deref);
-        let nr = |p: Option<&crate::task::pid::Pid>, u: &crate::task::pid::UPid| {
-            p.map_or(0, |p| p.nr_ns(&u.ns))
-        };
-        for u in me
-            .map_or(&[][..], |p| p.numbers())
-            .iter()
-            .skip(ns.level as usize)
-        {
-            let id = [nr(leader, u), u.nr, nr(pg, u), nr(se, u)][i];
-            let _ = write!(o, "\t{id}");
+    crate::fs::seq_file::generate(|o| {
+        let c = &s.cred;
+        let (letter, name) = state(&s);
+        let _ = o.write_bytes(b"Name:\t");
+        let _ = o.write_bytes(&comm(&s, true));
+        let _ = o.write_char('\n');
+        if let Some(fs) = &s.fs {
+            let _ = writeln!(o, "Umask:\t{:04o}", fs.get_umask());
         }
-        let _ = writeln!(o);
-    }
-    let _ = writeln!(o, "Kthread:\t{}", u8::from(s.kthread));
-    if let Some(v) = task_vm(t) {
-        status_mem(&mut o, &v);
-    }
-    status_sig(&mut o, &s);
-    hex_line(&mut o, "CapInh", c.cap_inheritable.0);
-    hex_line(&mut o, "CapPrm", c.cap_permitted.0);
-    hex_line(&mut o, "CapEff", c.cap_effective.0);
-    hex_line(&mut o, "CapBnd", c.cap_bset.0);
-    hex_line(&mut o, "CapAmb", c.cap_ambient.0);
-    let _ = writeln!(o, "NoNewPrivs:\t{}", u8::from(s.no_new_privs));
-    let _ = writeln!(o, "Seccomp:\t{}\nSeccomp_filters:\t0", s.seccomp);
-    let _ = writeln!(o, "Speculation_Store_Bypass:\tunknown");
-    let _ = writeln!(o, "SpeculationIndirectBranch:\tunknown");
-    let n = crate::cpu::nr_cpu_ids();
-    let cpus = s.cpus.and(&crate::util::cpumask::CpuSet::first(n));
-    let _ = writeln!(o, "Cpus_allowed:\t{}", cpus.fmt_hex(n));
-    let _ = writeln!(o, "Cpus_allowed_list:\t{}", cpus.fmt_list());
-    let _ = writeln!(o, "Mems_allowed:\t1\nMems_allowed_list:\t0");
-    let _ = writeln!(o, "voluntary_ctxt_switches:\t{}", s.nvcsw);
-    let _ = writeln!(o, "nonvoluntary_ctxt_switches:\t{}", s.nivcsw);
-    o.0
+        let _ = writeln!(o, "State:\t{letter} ({name})");
+        let _ = writeln!(o, "Tgid:\t{}\nNgid:\t0\nPid:\t{}", s.tgid, s.pid);
+        let _ = writeln!(o, "PPid:\t{}\nTracerPid:\t{}", s.ppid, s.tracer);
+        let _ = writeln!(o, "Uid:\t{}\t{}\t{}\t{}", c.uid, c.euid, c.suid, c.fsuid);
+        let _ = writeln!(o, "Gid:\t{}\t{}\t{}\t{}", c.gid, c.egid, c.sgid, c.fsgid);
+        let _ = write!(o, "FDSize:\t{}\nGroups:\t", fd_size(&s));
+        // Linux: the groups space-separated, then a trailing space
+        for (i, g) in c.groups.as_slice().iter().enumerate() {
+            let _ = write!(o, "{}{g}", if i > 0 { " " } else { "" });
+        }
+        let _ = writeln!(o, " ");
+        for (i, key) in ["NStgid:", "NSpid:", "NSpgid:", "NSsid:"]
+            .iter()
+            .enumerate()
+        {
+            let _ = write!(o, "{key}");
+            let [leader, me, pg, se] = s.pids.each_ref().map(Option::as_deref);
+            let nr = |p: Option<&crate::task::pid::Pid>, u: &crate::task::pid::UPid| {
+                p.map_or(0, |p| p.nr_ns(&u.ns))
+            };
+            for u in me
+                .map_or(&[][..], |p| p.numbers())
+                .iter()
+                .skip(ns.level as usize)
+            {
+                let id = [nr(leader, u), u.nr, nr(pg, u), nr(se, u)][i];
+                let _ = write!(o, "\t{id}");
+            }
+            let _ = writeln!(o);
+        }
+        let _ = writeln!(o, "Kthread:\t{}", u8::from(s.kthread));
+        if let Some(v) = task_vm(t) {
+            status_mem(o, &v);
+        }
+        status_sig(o, &s);
+        hex_line(o, "CapInh", c.cap_inheritable.0);
+        hex_line(o, "CapPrm", c.cap_permitted.0);
+        hex_line(o, "CapEff", c.cap_effective.0);
+        hex_line(o, "CapBnd", c.cap_bset.0);
+        hex_line(o, "CapAmb", c.cap_ambient.0);
+        let _ = writeln!(o, "NoNewPrivs:\t{}", u8::from(s.no_new_privs));
+        let _ = writeln!(o, "Seccomp:\t{}\nSeccomp_filters:\t0", s.seccomp);
+        let _ = writeln!(o, "Speculation_Store_Bypass:\tunknown");
+        let _ = writeln!(o, "SpeculationIndirectBranch:\tunknown");
+        let n = crate::cpu::nr_cpu_ids();
+        let cpus = s.cpus.and(&crate::util::cpumask::CpuSet::first(n));
+        let _ = writeln!(o, "Cpus_allowed:\t{}", cpus.fmt_hex(n));
+        let _ = writeln!(o, "Cpus_allowed_list:\t{}", cpus.fmt_list());
+        let _ = writeln!(o, "Mems_allowed:\t1\nMems_allowed_list:\t0");
+        let _ = writeln!(o, "voluntary_ctxt_switches:\t{}", s.nvcsw);
+        let _ = writeln!(o, "nonvoluntary_ctxt_switches:\t{}", s.nivcsw);
+    })
 }
 
 /// The Vm* lines (Linux task_mem; hk keeps no high-water marks, so
 /// VmPeak/VmHWM are the current sizes)
-fn status_mem(o: &mut TextBuf, v: &VmStat) {
+fn status_mem(o: &mut SeqBuf, v: &VmStat) {
     // Printed one by one, as Linux task_mem: no table on the stack
     kb_line(o, "VmPeak", v.total);
     kb_line(o, "VmSize", v.total);
@@ -390,7 +388,7 @@ fn status_mem(o: &mut TextBuf, v: &VmStat) {
 }
 
 /// Threads, SigQ and the signal sets (Linux task_sig)
-fn status_sig(o: &mut TextBuf, s: &Snap) {
+fn status_sig(o: &mut SeqBuf, s: &Snap) {
     let qlim = s
         .signal
         .as_ref()
@@ -408,13 +406,13 @@ fn status_sig(o: &mut TextBuf, s: &Snap) {
 }
 
 /// A `key:\t` line of `pages` in kB (Linux task_mem's SEQ_PUT_DEC)
-fn kb_line(o: &mut TextBuf, key: &str, pages: u64) {
-    let _ = writeln!(o, "{key}:\t{:>8} kB", pages * 4);
+fn kb_line(o: &mut SeqBuf, key: &str, pages: u64) {
+    let _ = writeln!(o, "{key}:\t{:>8} kB", pages << (PAGE_SHIFT - 10));
 }
 
 /// A `key:\t` line of a 64-bit set in hex (Linux render_sigset_t,
 /// render_cap_t)
-fn hex_line(o: &mut TextBuf, key: &str, v: u64) {
+fn hex_line(o: &mut SeqBuf, key: &str, v: u64) {
     let _ = writeln!(o, "{key}:\t{v:016x}");
 }
 
@@ -450,116 +448,175 @@ fn fmt_stat(
     let flags = if s.kthread { PF_KTHREAD } else { 0 } | if s.exiting { PF_EXITING } else { 0 };
     let running = s.state == ProcState::Running;
     let wchan = u8::from(permitted && s.threads < 2 && !running);
-    let mut o = TextBuf::default();
-    let _ = write!(o, "{} (", s.pid);
-    o.0.extend_from_slice(&comm(s, false));
-    let _ = write!(o, ") {} ", state(s).0);
-    let _ = write!(o, "{} {} {} 0 -1 {} ", s.ppid, s.pgid, s.sid, flags);
-    let _ = write!(o, "{} 0 {} 0 ", s.min_flt, s.maj_flt);
-    let _ = write!(
-        o,
-        "{} {} {} {} ",
-        ticks(s.utime),
-        ticks(s.stime),
-        ticks(s.cutime),
-        ticks(s.cstime)
-    );
-    let _ = write!(o, "{} {} {} 0 {} ", prio, s.nice, s.threads, ticks(s.start));
-    let (vsize, rss) = v.map_or((0, 0), |v| (v.total * 4096, v.rss));
-    let _ = write!(o, "{vsize} {rss} {rlim} ");
-    let code = |x: u64| if permitted { x } else { 1 };
-    let (sc, ec, ss) = match v {
-        Some(v) => (
-            code(v.lay.start_code),
-            code(v.lay.end_code),
-            if permitted { v.lay.start_stack } else { 0 },
-        ),
-        None => (0, 0, 0),
-    };
-    let _ = write!(o, "{sc} {ec} {ss} 0 0 ");
-    let low = |x: u64| x & 0x7fff_ffff;
-    let _ = write!(
-        o,
-        "{} {} {} {} ",
-        low(s.pending),
-        low(s.blocked),
-        low(ign),
-        low(cgt)
-    );
-    let _ = write!(o, "{wchan} 0 0 {} {} ", s.exit_signal, s.cpu);
-    let _ = write!(o, "{} {} 0 0 0", s.rt_priority, s.policy);
-    match v {
-        Some(v) if permitted => {
-            let a = &v.lay;
-            let _ = write!(
-                o,
-                " {} {} {} {} {} {} {}",
-                a.start_data,
-                a.end_data,
-                v.start_brk,
-                a.arg_start,
-                a.arg_end,
-                a.env_start,
-                a.env_end
-            );
+    crate::fs::seq_file::generate(|o| {
+        let _ = write!(o, "{} (", s.pid);
+        let _ = o.write_bytes(&comm(s, false));
+        let _ = write!(o, ") {} ", state(s).0);
+        let _ = write!(o, "{} {} {} 0 -1 {} ", s.ppid, s.pgid, s.sid, flags);
+        let _ = write!(o, "{} 0 {} 0 ", s.min_flt, s.maj_flt);
+        let _ = write!(
+            o,
+            "{} {} {} {} ",
+            ticks(s.utime),
+            ticks(s.stime),
+            ticks(s.cutime),
+            ticks(s.cstime)
+        );
+        let _ = write!(o, "{} {} {} 0 {} ", prio, s.nice, s.threads, ticks(s.start));
+        let (vsize, rss) = v.map_or((0, 0), |v| (v.total * PAGE_SIZE, v.rss));
+        let _ = write!(o, "{vsize} {rss} {rlim} ");
+        let code = |x: u64| if permitted { x } else { 1 };
+        let (sc, ec, ss) = match v {
+            Some(v) => (
+                code(v.lay.start_code),
+                code(v.lay.end_code),
+                if permitted { v.lay.start_stack } else { 0 },
+            ),
+            None => (0, 0, 0),
+        };
+        let _ = write!(o, "{sc} {ec} {ss} 0 0 ");
+        let low = |x: u64| x & 0x7fff_ffff;
+        let _ = write!(
+            o,
+            "{} {} {} {} ",
+            low(s.pending),
+            low(s.blocked),
+            low(ign),
+            low(cgt)
+        );
+        let _ = write!(o, "{wchan} 0 0 {} {} ", s.exit_signal, s.cpu);
+        let _ = write!(o, "{} {} 0 0 0", s.rt_priority, s.policy);
+        match v {
+            Some(v) if permitted => {
+                let a = &v.lay;
+                let _ = write!(
+                    o,
+                    " {} {} {} {} {} {} {}",
+                    a.start_data,
+                    a.end_data,
+                    v.start_brk,
+                    a.arg_start,
+                    a.arg_end,
+                    a.env_start,
+                    a.env_end
+                );
+            }
+            _ => {
+                let _ = o.write_bytes(b" 0 0 0 0 0 0 0");
+            }
         }
-        _ => o.0.extend_from_slice(b" 0 0 0 0 0 0 0"),
-    }
-    let _ = writeln!(o, " {}", if permitted { s.exit_code } else { 0 });
-    o.0
+        let _ = writeln!(o, " {}", if permitted { s.exit_code } else { 0 });
+    })
 }
 
-/// Read [start, end) of `mm` (Linux access_remote_vm, FOLL_FORCE), the
-/// mmap_lock not held; what could be read, at most ARGS_MAX bytes
-fn read_remote(mm: &Mm, start: u64, end: u64) -> Vec<u8> {
-    let len = end.saturating_sub(start).min(ARGS_MAX) as usize;
-    let Ok(mut buf) = crate::util::kmem::try_vec(len, 0u8) else {
-        return Vec::new();
-    };
-    let n = crate::mm::vma::remote::access_remote_vm_read(mm, start, &mut buf, true).unwrap_or(0);
-    buf.truncate(n);
-    buf
+/// Bytes of `mm` at `addr` into `page` (Linux access_remote_vm): what
+/// could be read, 0 for none
+fn read_remote(mm: &Mm, addr: u64, page: &mut [u8]) -> usize {
+    crate::mm::vma::remote::access_remote_vm_read(mm, addr, page, true).unwrap_or(0)
 }
 
-/// /proc/<pid>/cmdline (Linux get_mm_cmdline): the argument strings;
-/// if the program overwrote the final NUL of its arguments
-/// (setproctitle), the area through the environment up to the first NUL
-pub fn gen_cmdline(t: &TaskRef) -> Vec<u8> {
+/// The window of an argument or environment read: `to`'s room, at most
+/// what [start + pos, end) holds. exec bounds a string and the whole
+/// area (MAX_ARG_STRLEN, a quarter of the stack limit), not this file.
+fn window(start: u64, end: u64, pos: u64, to: &IovDest<'_>) -> usize {
+    let left = end.saturating_sub(start).saturating_sub(pos);
+    left.min(to.len() as u64) as usize
+}
+
+/// /proc/<pid>/cmdline at `pos` (Linux get_task_cmdline,
+/// get_mm_cmdline): the argument strings, copied a page at a time into
+/// the reader's window, short where the memory cannot be read; if the
+/// program overwrote the final NUL of its arguments (setproctitle), its
+/// title instead
+pub fn read_cmdline(t: &TaskRef, to: &mut IovDest<'_>, pos: u64) -> Result<usize, KernelError> {
     let Some(mm) = super::task_mm(t).and_then(|m| crate::mm::mmget_not_zero(&m)) else {
-        return Vec::new();
+        return Ok(0);
     };
-    let a = match mm.mmap_read_killable() {
-        Ok(m) => m.args(),
-        Err(_) => return Vec::new(),
-    };
-    if a.arg_start >= a.arg_end {
-        return Vec::new();
+    let a = mm.mmap_read_killable()?.args();
+    // Not spawned far enough to have one
+    if a.env_end == 0 || a.arg_start >= a.arg_end {
+        return Ok(0);
     }
-    let args = read_remote(&mm, a.arg_start, a.arg_end);
-    if args.last().is_none_or(|&c| c == 0) {
-        return args;
-    }
-    // setproctitle: past the arguments only if the environment follows
+    // A title may run past the arguments, but only into an environment
+    // that follows them
     let end = if a.env_start == a.arg_end && a.env_end >= a.env_start {
         a.env_end
     } else {
         a.arg_end
     };
-    let mut all = read_remote(&mm, a.arg_start, end);
-    if let Some(nul) = all.iter().position(|&c| c == 0) {
-        all.truncate(nul + 1);
+    if window(a.arg_start, end, pos, to) == 0 {
+        return Ok(0);
     }
-    all
+    let mut last = [0u8; 1];
+    if read_remote(&mm, a.arg_end - 1, &mut last) == 1 && last[0] != 0 {
+        return read_proctitle(&mm, a.arg_start, to, pos);
+    }
+    let n = window(a.arg_start, a.arg_end, pos, to);
+    let mut page = crate::util::kmem::try_vec(n.min(PAGE_SIZE as usize), 0u8)?;
+    let mut done = 0;
+    while done < n {
+        let want = (n - done).min(PAGE_SIZE as usize);
+        let got = read_remote(&mm, a.arg_start + pos + done as u64, &mut page[..want]);
+        if got == 0 {
+            break;
+        }
+        // EFAULT if the reader's buffer took nothing at all
+        match to.copy_to(&page[..got]) {
+            Ok(put) if put > 0 => done += put,
+            Err(e) if done == 0 => return Err(e),
+            _ => break,
+        }
+    }
+    Ok(done)
 }
 
-/// /proc/<pid>/environ (Linux environ_read): the environment strings of
-/// the address space pinned at open, which checked ptrace-read access
-pub fn gen_environ(mm: &Mm) -> Result<Vec<u8>, KernelError> {
-    let a = mm.mmap_read_killable()?.args();
-    if a.env_end == 0 {
-        return Ok(Vec::new());
+/// Linux get_mm_proctitle: the first page of the argument area up to
+/// and with its first NUL, from `pos`
+fn read_proctitle(
+    mm: &Mm,
+    arg_start: u64,
+    to: &mut IovDest<'_>,
+    pos: u64,
+) -> Result<usize, KernelError> {
+    if pos >= PAGE_SIZE {
+        return Ok(0);
     }
-    Ok(read_remote(mm, a.env_start, a.env_end))
+    let mut page = crate::util::kmem::try_vec(PAGE_SIZE as usize, 0u8)?;
+    let got = read_remote(mm, arg_start, &mut page);
+    let len = cstr(&page[..got]).map_or(got, |s| s.len() + 1);
+    let pos = pos as usize;
+    if len <= pos {
+        return Ok(0);
+    }
+    to.copy_to(&page[pos..len])
+}
+
+/// /proc/<pid>/environ at `*pos` (Linux environ_read): the environment
+/// strings of `mm`, the address space pinned at open, which checked
+/// ptrace-read access; copied a page at a time. A page that cannot be
+/// read ends the read with 0 and one the reader's buffer does not take
+/// whole with EFAULT, the position past what was copied before.
+pub fn read_environ(mm: &Mm, to: &mut IovDest<'_>, pos: &mut u64) -> Result<usize, KernelError> {
+    let a = mm.mmap_read_killable()?.args();
+    // Not spawned far enough to have one
+    if a.env_end == 0 {
+        return Ok(0);
+    }
+    let mut page = crate::util::kmem::try_vec((PAGE_SIZE as usize).min(to.len()), 0u8)?;
+    let mut done = 0;
+    loop {
+        let want = window(a.env_start, a.env_end, *pos, to).min(PAGE_SIZE as usize);
+        if want == 0 {
+            return Ok(done);
+        }
+        let got = read_remote(mm, a.env_start + *pos, &mut page[..want]);
+        if got == 0 {
+            return Ok(0);
+        }
+        to.copy_to_full(&page[..got])?;
+        done += got;
+        *pos += got as u64;
+    }
 }
 
 #[cfg(test)]

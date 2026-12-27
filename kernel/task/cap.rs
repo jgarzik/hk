@@ -118,33 +118,18 @@ pub const CAP_SYS_TIME: Cap = Cap::new(25);
 pub const CAP_SYS_TTY_CONFIG: Cap = Cap::new(26);
 /// Privileged mknod operations
 pub const CAP_MKNOD: Cap = Cap::new(27);
-/// Take file leases
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_LEASE: Cap = Cap::new(28);
-/// Write to audit log
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_AUDIT_WRITE: Cap = Cap::new(29);
 /// Configure audit
 pub const CAP_AUDIT_CONTROL: Cap = Cap::new(30);
 /// Set file capabilities
 pub const CAP_SETFCAP: Cap = Cap::new(31);
 /// Override MAC access
 pub const CAP_MAC_OVERRIDE: Cap = Cap::new(32);
-/// Configure MAC
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_MAC_ADMIN: Cap = Cap::new(33);
 /// Configure syslog
 pub const CAP_SYSLOG: Cap = Cap::new(34);
 /// Trigger wake alarms
 pub const CAP_WAKE_ALARM: Cap = Cap::new(35);
 /// Prevent system suspend
 pub const CAP_BLOCK_SUSPEND: Cap = Cap::new(36);
-/// Read audit log
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_AUDIT_READ: Cap = Cap::new(37);
-/// Performance monitoring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const CAP_PERFMON: Cap = Cap::new(38);
 /// BPF operations
 pub const CAP_BPF: Cap = Cap::new(39);
 /// Checkpoint/restore operations
@@ -177,16 +162,10 @@ pub const CAP_FS_SET: KernelCap = KernelCap(
 /// Capability securebits (Linux `include/uapi/linux/securebits.h`)
 pub mod securebits {
     pub const SECBIT_NOROOT: u32 = 1 << 0;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SECBIT_NOROOT_LOCKED: u32 = 1 << 1;
     pub const SECBIT_NO_SETUID_FIXUP: u32 = 1 << 2;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SECBIT_NO_SETUID_FIXUP_LOCKED: u32 = 1 << 3;
     pub const SECBIT_KEEP_CAPS: u32 = 1 << 4;
     pub const SECBIT_KEEP_CAPS_LOCKED: u32 = 1 << 5;
     pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 1 << 6;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SECBIT_NO_CAP_AMBIENT_RAISE_LOCKED: u32 = 1 << 7;
 
     pub const SECURE_ALL_BITS: u32 =
         SECBIT_NOROOT | SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS | SECBIT_NO_CAP_AMBIENT_RAISE;

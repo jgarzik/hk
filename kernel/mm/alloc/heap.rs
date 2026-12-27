@@ -7,13 +7,19 @@
 //! what the slab cannot serve: a block larger than its biggest page
 //! order, or a multi-page one it found no contiguous pages for. The
 //! fallback needs a context that may sleep; an atomic caller gets the
-//! slab's failure. Memory is freed to whichever gave it (by address).
+//! slab's failure. An allocation with no error path (all but those of
+//! a `util::kalloc::may_fail` scope) is `Gfp::NOFAIL`: where it may
+//! sleep it waits for memory, the OOM killer included, instead of
+//! returning the null block that panics. Memory is freed to whichever
+//! gave it (by address).
 //! The arena's lock is an `IrqSpinlock` leaf, like the slab locks, so
 //! the heap is IRQ-safe; vmalloc frees from interrupts are deferred.
 //! A vmalloc block is not physically contiguous: heap memory handed to
 //! a device must come from the DMA API (`hw::dma` asserts), or from
 //! [`kzalloc`], which has no fallback (skb heads and fragments).
 
+use crate::mm::PAGE_SIZE;
+use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::IrqSpinlock;
 use ::core::alloc::{GlobalAlloc, Layout};
 
@@ -73,22 +79,26 @@ impl HeapAllocator {
         }
     }
 
-    /// Initialize the heap with the given memory region
+    /// Initialize the heap with the `size` bytes at `start`
     ///
     /// # Safety
-    /// The memory region must be valid and not used elsewhere.
-    pub unsafe fn init(&self, start: usize, size: usize) {
+    /// The memory region must be valid and not used elsewhere, and
+    /// `start` a pointer to all of it.
+    pub unsafe fn init(&self, start: *mut u8, size: usize) {
         let mut inner = self.inner.lock();
-        let start = round_up(start, GRAIN);
-        let size = size & !(GRAIN - 1);
-        inner.heap_start = start;
-        inner.heap_end = start + size;
+        // Up to the grain, the size cut by as much, then down to it
+        let pad = start.align_offset(GRAIN).min(size);
+        let size = (size - pad) & !(GRAIN - 1);
+        inner.heap_start = start.addr() + pad;
+        inner.heap_end = inner.heap_start + size;
 
         // Create initial free block spanning entire heap
-        let block = start as *mut Block;
         // SAFETY: caller guarantees `[start, start + size)` is valid,
-        // writable, and exclusively owned by this allocator; `start` is
-        // aligned to `GRAIN` (>= align_of::<Block>()).
+        // writable, and exclusively owned by this allocator; `pad`
+        // stays inside it and aligns the block to `GRAIN` (>=
+        // align_of::<Block>()).
+        let block = unsafe { start.byte_add(pad).cast::<Block>() };
+        // SAFETY: as above
         unsafe {
             (*block).size = size;
             (*block).next = None;
@@ -108,6 +118,8 @@ impl HeapAllocator {
 /// headers of split remainders are aligned
 const GRAIN: usize = 16;
 const HDR: usize = core::mem::size_of::<Block>();
+/// The back pointer to its block below every allocation
+const BACK: usize = core::mem::size_of::<*mut Block>();
 
 /// `n` rounded up to `a`, a power of two (a mask, not `next_multiple_of`:
 /// `a` is a run-time alignment on the allocation path)
@@ -134,14 +146,14 @@ unsafe impl GlobalAlloc for HeapAllocator {
             // under `self.inner`; split remainders and back-pointers stay
             // within `[start, start + bsize)`.
             unsafe {
-                let start = block as usize;
+                let start = block.addr();
                 let bsize = (*block).size;
-                let aligned = round_up(start + HDR + core::mem::size_of::<usize>(), align);
+                let aligned = round_up(start + HDR + BACK, align);
                 let used = round_up(aligned - start + size, GRAIN);
                 if bsize >= used {
                     let next = (*block).next;
                     let link = if bsize - used >= HDR + MIN_BLOCK_SIZE {
-                        let rest = (start + used) as *mut Block;
+                        let rest = block.byte_add(used);
                         (*rest).size = bsize - used;
                         (*rest).next = next;
                         (*block).size = used;
@@ -153,9 +165,12 @@ unsafe impl GlobalAlloc for HeapAllocator {
                         Some(p) => (*p).next = link,
                         None => inner.free_list = link,
                     }
-                    *((aligned - core::mem::size_of::<usize>()) as *mut usize) = start;
+                    // The block's own pointer, kept just below what
+                    // is handed out: `dealloc` finds the block by it
+                    let user = block.cast::<u8>().byte_add(aligned - start);
+                    user.cast::<*mut Block>().sub(1).write(block);
                     inner.free_bytes -= (*block).size;
-                    return aligned as *mut u8;
+                    return user;
                 }
                 prev = current;
                 current = (*block).next;
@@ -173,16 +188,16 @@ unsafe impl GlobalAlloc for HeapAllocator {
         }
         let mut inner = self.inner.lock();
         // SAFETY: `ptr` was returned by `Self::alloc`, which stored the
-        // `Block` start address immediately before `ptr`; `self.inner`
+        // `Block`'s pointer immediately before `ptr`; `self.inner`
         // serializes free-list traversal and adjacent-block coalescing.
         unsafe {
-            let start = *((ptr as usize - core::mem::size_of::<usize>()) as *const usize);
-            let block = start as *mut Block;
+            let block = ptr.cast::<*mut Block>().sub(1).read();
+            let start = block.addr();
             inner.free_bytes += (*block).size;
             let mut prev: Option<*mut Block> = None;
             let mut cur = inner.free_list;
             while let Some(c) = cur {
-                if c as usize > start {
+                if c.addr() > start {
                     break;
                 }
                 prev = cur;
@@ -190,13 +205,13 @@ unsafe impl GlobalAlloc for HeapAllocator {
             }
             (*block).next = cur;
             if let Some(c) = cur
-                && start + (*block).size == c as usize
+                && start + (*block).size == c.addr()
             {
                 (*block).size += (*c).size;
                 (*block).next = (*c).next;
             }
             match prev {
-                Some(p) if p as usize + (*p).size == start => {
+                Some(p) if p.addr() + (*p).size == start => {
                     (*p).size += (*block).size;
                     (*p).next = (*block).next;
                 }
@@ -225,8 +240,8 @@ static ARENA_BUF: ArenaBuf = ArenaBuf(core::cell::UnsafeCell::new([0; ARENA_SIZE
 
 /// The block came from the boot arena (its static bounds: no lock)
 fn in_arena(p: *mut u8) -> bool {
-    let base = ARENA_BUF.0.get() as usize;
-    (base..base + ARENA_SIZE).contains(&(p as usize))
+    let base = ARENA_BUF.0.get().addr();
+    (base..base + ARENA_SIZE).contains(&p.addr())
 }
 
 /// The global allocator: boot arena, then slab
@@ -235,8 +250,8 @@ pub struct KernelAlloc {
     /// Set once the page allocator is up (Release; read Acquire)
     slab: core::sync::atomic::AtomicBool,
     /// The arena is set up: by the first allocation, and every other
-    /// caller waits until it is (a flag set before the setup let a
-    /// second early caller use it half made)
+    /// caller waits until it is done (a `Once`, so that no early
+    /// caller sees the arena half made)
     init: spin::Once<()>,
 }
 
@@ -252,7 +267,7 @@ impl KernelAlloc {
     fn arena(&self) -> &HeapAllocator {
         self.init.call_once(|| {
             // SAFETY: the buffer is used by this arena only, set up once
-            unsafe { self.arena.init(ARENA_BUF.0.get() as usize, ARENA_SIZE) };
+            unsafe { self.arena.init(ARENA_BUF.0.get().cast(), ARENA_SIZE) };
         });
         &self.arena
     }
@@ -269,22 +284,48 @@ impl KernelAlloc {
 }
 
 /// Largest block the slab serves (its biggest page order)
-const SLAB_MAX: usize = 4096 << crate::mm::alloc::page_alloc::MAX_ORDER;
+const SLAB_MAX: usize = (PAGE_SIZE as usize) << crate::mm::alloc::page_alloc::MAX_ORDER;
 
-/// kvmalloc: the slab, else vmalloc for a block it cannot serve
-fn kvmalloc(layout: Layout) -> *mut u8 {
+/// kvmalloc: the slab, else vmalloc for a block it cannot serve (Linux
+/// kvmalloc_node). `gfp` is `Gfp::NOFAIL` for an allocation with no
+/// error path, else empty. Where vmalloc can step in (more than a
+/// page, of no more than page alignment), the contiguous attempt does
+/// not insist, whatever `gfp` says: one round of reclaim, no OOM kill,
+/// no warning (Linux kmalloc_gfp_adjust: __GFP_NORETRY | __GFP_NOWARN,
+/// and no __GFP_NOFAIL); vmalloc's single pages then get `gfp`.
+fn kvmalloc(layout: Layout, gfp: Gfp) -> *mut u8 {
     let (size, align) = (layout.size(), layout.align());
+    let fallback = size > PAGE_SIZE as usize && align <= PAGE_SIZE as usize;
     if size <= SLAB_MAX {
-        let p = crate::mm::alloc::slab::kmalloc(size, align);
-        // One page or less: vmalloc could not do better
-        if !p.is_null() || size <= 4096 {
+        let gfp = if fallback {
+            Gfp::NORETRY | Gfp::NOWARN
+        } else {
+            gfp
+        };
+        let p = crate::mm::alloc::slab::kmalloc(size, align, gfp);
+        if !p.is_null() || !fallback {
             return p;
         }
     }
-    if align > 4096 {
+    if !fallback {
         return core::ptr::null_mut();
     }
-    crate::mm::alloc::vmalloc::alloc(size)
+    crate::mm::alloc::vmalloc::alloc(size, gfp)
+}
+
+/// What the global allocator adds to the heap's GFP: `Gfp::NOFAIL`,
+/// unless the allocation has an error path (`util::kalloc::may_fail`:
+/// the `try_*` forms and `util::kmem`). `Box::new`, a `Vec` or a map
+/// growing and all else that reaches the allocator panics on a null
+/// block, so in a context that may sleep it does not get one (Linux
+/// __GFP_NOFAIL). The block is small (a slab of a few pages at most,
+/// or single pages through vmalloc), as Linux asks of NOFAIL.
+fn alloc_gfp() -> Gfp {
+    if crate::util::kalloc::in_may_fail() {
+        Gfp::empty()
+    } else {
+        Gfp::NOFAIL
+    }
 }
 
 /// `size` zeroed bytes of physically contiguous memory (Linux kzalloc),
@@ -302,7 +343,7 @@ pub fn kzalloc(size: usize) -> Option<core::ptr::NonNull<u8>> {
         unsafe { alloc::alloc::alloc(Layout::array::<u8>(size).ok()?) }
     } else {
         crate::sync::lockdep::might_alloc(size, 1);
-        crate::mm::alloc::slab::kmalloc(size, 1)
+        crate::mm::alloc::slab::kmalloc(size, 1, Gfp::empty())
     };
     let p = core::ptr::NonNull::new(p)?;
     // SAFETY: `size` bytes, just allocated for us
@@ -323,7 +364,9 @@ pub unsafe fn kfree(p: core::ptr::NonNull<u8>, size: usize) {
             alloc::alloc::dealloc(p.as_ptr(), l);
         }
     } else {
-        crate::mm::alloc::slab::kfree(p.as_ptr(), size, 1);
+        // SAFETY: `kzalloc(size)` took it from `slab::kmalloc(size, 1)`;
+        // freed once and used no more (the caller's contract)
+        unsafe { crate::mm::alloc::slab::kfree(p.as_ptr(), size, 1) };
     }
 }
 
@@ -338,7 +381,7 @@ unsafe impl GlobalAlloc for KernelAlloc {
         }
         crate::sync::lockdep::might_alloc(layout.size(), layout.align());
         if self.slab.load(core::sync::atomic::Ordering::Acquire) {
-            kvmalloc(layout)
+            kvmalloc(layout, alloc_gfp())
         } else {
             // SAFETY: `self.arena()` initializes the boot arena once before
             // delegating to `HeapAllocator::alloc`.
@@ -355,14 +398,17 @@ unsafe impl GlobalAlloc for KernelAlloc {
             // block it is; freed once (GlobalAlloc::dealloc's contract)
             unsafe { crate::mm::alloc::vmalloc::free(ptr, layout.size()) };
         } else {
-            crate::mm::alloc::slab::kfree(ptr, layout.size(), layout.align());
+            // SAFETY: not the arena's and not vmalloc's, so `alloc`
+            // took it from `slab::kmalloc` with this layout; freed once
+            // (GlobalAlloc::dealloc's contract)
+            unsafe { crate::mm::alloc::slab::kfree(ptr, layout.size(), layout.align()) };
         }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new: usize) -> *mut u8 {
         if crate::mm::alloc::vmalloc::contains(ptr as u64) {
             // Same pages: in place
-            if layout.size().div_ceil(4096) == new.div_ceil(4096) {
+            if layout.size().div_ceil(PAGE_SIZE as usize) == new.div_ceil(PAGE_SIZE as usize) {
                 return ptr;
             }
         } else if !in_arena(ptr) && crate::mm::alloc::slab::fits(layout.size(), new, layout.align())
@@ -394,7 +440,7 @@ mod tests {
         let mut arena = Box::new(Arena([0; 64 * 1024]));
         let h = HeapAllocator::new();
         // SAFETY: `arena` is 16-byte aligned, writable, and outlives `h`.
-        unsafe { h.init(arena.0.as_mut_ptr() as usize, arena.0.len()) };
+        unsafe { h.init(arena.0.as_mut_ptr(), arena.0.len()) };
         let big = Layout::from_size_align(60 * 1024, 8).unwrap();
         let mut ptrs = std::vec::Vec::new();
         for i in 0..200 {

@@ -8,6 +8,7 @@
 //! `/proc/partitions` lists every block device. Partition scans and
 //! rescans run under the disk's `open_mutex`.
 
+use crate::fs::seq_file::SeqBuf;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -59,7 +60,7 @@ pub fn part_name(disk: &str, partno: u16) -> String {
 struct BlockClassOps;
 
 impl ClassOps for BlockClassOps {
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         block_uevent(dev, env);
     }
 }
@@ -115,7 +116,7 @@ fn battr(
         0o444,
         kernfs::show(move |o| {
             if let Some(b) = b.upgrade() {
-                o.bytes(f(&b).as_bytes());
+                let _ = o.write_bytes(f(&b).as_bytes());
             }
         }),
     )?;
@@ -432,7 +433,7 @@ pub fn del_gendisk(disk: &Arc<Disk>) {
 /// /proc/partitions (Linux show_partition): every block device with a
 /// non-zero size, in device number order; gathered one device at a
 /// time from the bdev superblock, formatted with no lock held
-pub fn proc_partitions() -> Vec<u8> {
+pub fn proc_partitions(m: &mut SeqBuf) -> Result<(), KernelError> {
     let mut all: Vec<Arc<BlockDevice>> = Vec::new();
     for_each_bdev(|b| {
         if b.nr_sects() != 0 {
@@ -440,18 +441,18 @@ pub fn proc_partitions() -> Vec<u8> {
         }
     });
     all.sort_unstable_by_key(|b| b.dev);
-    let mut s = String::from("major minor  #blocks  name\n\n");
+    let _ = m.write_str("major minor  #blocks  name\n\n");
     for b in all {
         let _ = writeln!(
-            s,
+            m,
             "{:4}  {:7} {:10} {}",
-            b.dev.major,
-            b.dev.minor,
+            b.dev.major(),
+            b.dev.minor(),
             b.nr_sects() >> 1,
             b.name
         );
     }
-    s.into_bytes()
+    Ok(())
 }
 
 #[cfg(test)]

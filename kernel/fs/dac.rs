@@ -232,9 +232,13 @@ pub fn may_open(c: &Cred, inode: &Inode, acc: u32, flags: u32) -> Result<(), Ker
     Ok(())
 }
 
-/// may_create: write and search on the parent (callers report EEXIST
-/// first, like Linux)
+/// may_create: nothing is made in a removed directory (ENOENT), then
+/// write and search on the parent (callers report EEXIST first, like
+/// Linux)
 pub fn may_create(c: &Cred, dir: &Inode) -> Result<(), KernelError> {
+    if dir.is_dead() {
+        return Err(KernelError::NotFound);
+    }
     permission_as(c, dir, MAY_WRITE | MAY_EXEC)
 }
 
@@ -302,9 +306,7 @@ pub fn init_owner(dir: &Inode, mode: InodeMode) -> (Uid, Gid, InodeMode) {
     (fsuid, dir.gid(), mode)
 }
 
-// =============================================================================
 // Attribute changes (setattr_prepare and friends)
-// =============================================================================
 
 /// setattr_should_drop_suidgid: set-id bits a write or truncate by `c`
 /// must clear (SUID always, SGID if group-executable or the caller is
@@ -475,7 +477,7 @@ pub fn chmod(p: &super::Path, perm: u16) -> Result<(), KernelError> {
     let _l = inode.lock();
     let attr = super::inode::Iattr {
         mode: Some(perm & 0o7777),
-        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        ctime: Some(crate::fs::inode::current_time()),
         ..Default::default()
     };
     super::inode::notify_change(&inode, &attr)
@@ -506,7 +508,7 @@ pub fn chown(p: &super::Path, uid: Option<Uid>, gid: Option<Gid>) -> Result<(), 
     let attr = super::inode::Iattr {
         uid,
         gid,
-        ctime: Some(crate::time::TIMEKEEPER.current_time()),
+        ctime: Some(crate::fs::inode::current_time()),
         kill_suid: !is_dir,
         kill_sgid: !is_dir,
         kill_priv: !is_dir,

@@ -20,9 +20,7 @@ use crate::uaccess::{access_ok, copy_from_user, copy_to_user, get_user, put_user
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::{FromBytes, IntoBytes};
 
-// =============================================================================
 // Signal Context (sigcontext)
-// =============================================================================
 
 /// x86_64 signal context (matches Linux struct sigcontext)
 ///
@@ -92,9 +90,7 @@ crate::pod!(SigContext {
     reserved
 });
 
-// =============================================================================
 // User Context (ucontext_t)
-// =============================================================================
 
 /// x86_64 ucontext structure (matches Linux struct ucontext)
 ///
@@ -122,9 +118,7 @@ crate::pod!(UContext {
     uc_sigmask
 });
 
-// =============================================================================
 // RT Signal Frame
-// =============================================================================
 
 /// x86_64 RT signal frame (pushed on user stack)
 ///
@@ -176,9 +170,7 @@ const HANDLER_CLEAR_EFLAGS: u64 = 0x400 | 0x100 | 0x1_0000;
 /// to a non-canonical RIP faults in kernel mode)
 const USER_ADDR_LIMIT: u64 = 0x0000_8000_0000_0000;
 
-// =============================================================================
 // Signal Frame Setup
-// =============================================================================
 
 /// No exec-time signal return page: x86-64 handlers need SA_RESTORER
 /// (Linux x86-64 too; glibc always sets it)
@@ -203,7 +195,8 @@ const USER_SS: u16 = 0x1b; // RPL=3, index=3
 /// pt_regs are redirected to it:
 /// - RIP = handler, RSP = frame, RDI = signo, RSI = &info, RDX = &uc
 ///
-/// Returns Ok(()) on success, Err(errno) on failure.
+/// EINVAL for an action without SA_RESTORER; EFAULT if the frame
+/// cannot be written.
 pub fn setup_rt_frame(
     sig: Signal,
     action: &SigAction,
@@ -229,14 +222,12 @@ pub fn setup_rt_frame(
         _ => return Err(KernelError::InvalidArgument), // not a (usable) handler
     };
 
-    // Get restorer (trampoline that calls rt_sigreturn)
-    // If SA_RESTORER is set, use the provided restorer address
-    // Otherwise we'd need to provide a default trampoline
+    // The handler returns to the restorer, which calls rt_sigreturn.
+    // x86-64 has no default one (Linux x64_setup_rt_frame: "x86-64
+    // should always use SA_RESTORER"); libc always passes it.
     let restorer = if action.flags & sa_flags::SA_RESTORER != 0 {
         action.restorer
     } else {
-        // No restorer provided - signal delivery will fail
-        // In a real kernel we'd provide a VDSO trampoline
         return Err(KernelError::InvalidArgument);
     };
 

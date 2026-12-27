@@ -17,9 +17,15 @@
 //!   by default) whose items carry an [`Owner`] mark,
 //!   so removing or stepping from any given item is safe in O(1): a
 //!   dentry's children.
-//! - [`WeakList`]: the list holds a `Weak` per entry, which leaves it in
-//!   its own teardown: superblocks, a superblock's mounts (inodes are on
-//!   `fs::inode::InodeList`s, which hold no reference).
+//!
+//! No list here holds an entry weakly: a walk forms `&Item`, and the
+//! links are read and written through the neighbours, so an item must
+//! be off every list before its last reference is dropped (its `Drop`
+//! holds `&mut Item`). A list of objects that leave it in their
+//! teardown holds a reference to their memory instead, given back by
+//! the unlink: superblocks (`fs::superblock::put_super`), a
+//! superblock's mounts, the AF_UNIX tables. (Inodes are on
+//! `fs::inode::InodeList`s, which hold no reference.)
 //!
 //! A list and the links of its entries are only touched under the lock
 //! that owns the list (the caller's: `&mut List` is that proof); the
@@ -28,7 +34,7 @@
 //! a list, the ends hold null), which [`PtrList`] checks on insert.
 
 use alloc::boxed::Box;
-use alloc::sync::{Arc, Weak};
+use alloc::sync::Arc;
 use core::marker::PhantomData;
 use core::ptr::null_mut;
 use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering::Relaxed};
@@ -162,10 +168,20 @@ impl Link {
 /// Maps a list's items to their [`Link`] and back
 ///
 /// # Safety
-/// `link` and `item` must be inverse: `item(link(x)) == x`.
+/// `link`, `link_ptr` and `item` name the same field:
+/// `item(link_ptr(x)) == x`, and `link_ptr` and `item` only offset the
+/// pointer they are given (no reference is formed), so each result
+/// reaches what its argument reached.
 pub unsafe trait Adapter {
     type Item;
     fn link(item: &Self::Item) -> &Link;
+    /// The link of the item at `item`: what a list stores, so the
+    /// pointer [`Adapter::item`] steps back to is the one it was given
+    /// (a `&Link` would reach the link only)
+    ///
+    /// # Safety
+    /// `item` points to a live `Item`.
+    unsafe fn link_ptr(item: *const Self::Item) -> *const Link;
     /// # Safety
     /// `link` is the link of a live `Item`.
     unsafe fn item(link: *const Link) -> *const Self::Item;
@@ -182,6 +198,11 @@ macro_rules! adapter {
             type Item = $t;
             fn link(item: &$t) -> &$crate::util::list::Link {
                 &item.$($field).+
+            }
+            unsafe fn link_ptr(item: *const $t) -> *const $crate::util::list::Link {
+                // SAFETY: the caller passes a live item; a place
+                // projection, no reference
+                unsafe { &raw const (*item).$($field).+ }
             }
             unsafe fn item(link: *const $crate::util::list::Link) -> *const $t {
                 // SAFETY: the caller passes a link inside a live item
@@ -230,9 +251,26 @@ impl<A: Adapter> List<A> {
         self.len == 0
     }
 
+    /// The link of `item`, reaching what `item` reaches
     fn lk(item: *const A::Item) -> *mut Link {
         // SAFETY: callers pass live items
-        core::ptr::from_ref::<Link>(A::link(unsafe { &*item })).cast_mut()
+        unsafe { A::link_ptr(item) }.cast_mut()
+    }
+
+    /// The list's own pointer to the link `l` of an entry: the one made
+    /// from the pointer the entry was listed with, whatever `l` was
+    /// made from (a `&Item` of a caller that names an entry)
+    ///
+    /// # Safety
+    /// `l` is the link of an entry of this list.
+    unsafe fn listed(&self, l: *mut Link) -> *mut Link {
+        // SAFETY: a live link of this list, and so is its predecessor
+        unsafe {
+            match (*l).prev.load(Relaxed).as_ref() {
+                Some(p) => p.next.load(Relaxed),
+                None => self.head,
+            }
+        }
     }
 
     /// Append `item` (Linux list_add_tail)
@@ -281,7 +319,9 @@ impl<A: Adapter> List<A> {
     /// # Safety
     /// `at` is on this list; `item` as for [`List::push_back`].
     pub unsafe fn insert_after(&mut self, at: *const A::Item, item: *const A::Item) {
-        let (a, l) = (Self::lk(at), Self::lk(item));
+        // SAFETY: `at` is on this list (the caller)
+        let a = unsafe { self.listed(Self::lk(at)) };
+        let l = Self::lk(item);
         // SAFETY: `a` is on this list, `l` is a free live link
         unsafe {
             let n = (*a).next.load(Relaxed);
@@ -296,12 +336,16 @@ impl<A: Adapter> List<A> {
         self.len += 1;
     }
 
-    /// Unlink `item` (Linux list_del)
+    /// Unlink `item` (Linux list_del); returns the pointer it was
+    /// listed with, which is the one to turn back into an owning
+    /// pointer (`item` may come from a `&Item`, which reaches the item
+    /// and not, say, an `Arc`'s counts)
     ///
     /// # Safety
     /// `item` is on this list.
-    pub unsafe fn remove(&mut self, item: *const A::Item) {
-        let l = Self::lk(item);
+    pub unsafe fn remove(&mut self, item: *const A::Item) -> *const A::Item {
+        // SAFETY: on this list (the caller)
+        let l = unsafe { self.listed(Self::lk(item)) };
         // SAFETY: `l` and its neighbours are links of this list
         unsafe {
             let next = (*l).next.load(Relaxed);
@@ -320,6 +364,8 @@ impl<A: Adapter> List<A> {
             (*l).prev.store(UNLINKED, Relaxed);
         }
         self.len -= 1;
+        // SAFETY: the link of the entry just unlinked, still live
+        unsafe { A::item(l) }
     }
 
     /// Move every item of `other` to the end of this list, in order,
@@ -386,8 +432,7 @@ impl<A: Adapter> List<A> {
         // SAFETY: a non-null tail is an entry's link
         let item = (!self.tail.is_null()).then(|| unsafe { A::item(self.tail) })?;
         // SAFETY: it is on this list
-        unsafe { self.remove(item) };
-        Some(item)
+        Some(unsafe { self.remove(item) })
     }
 
     /// Remove and return the first item (Linux list_first_entry +
@@ -395,8 +440,7 @@ impl<A: Adapter> List<A> {
     pub fn pop_front(&mut self) -> Option<*const A::Item> {
         let item = self.front()?;
         // SAFETY: it is on this list
-        unsafe { self.remove(item) };
-        Some(item)
+        Some(unsafe { self.remove(item) })
     }
 
     /// The items, front to back (Linux list_for_each_entry; the list
@@ -468,8 +512,7 @@ impl<A: Adapter> CursorMut<'_, A> {
         // SAFETY: `cur` is a live link on `self.list`.
         self.cur = unsafe { (*self.cur).next.load(Relaxed) };
         // SAFETY: `item` is currently on `self.list`.
-        unsafe { self.list.remove(item) };
-        Some(item)
+        Some(unsafe { self.list.remove(item) })
     }
 
     /// Reset the cursor back to the front of the list.
@@ -654,12 +697,9 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
     /// # Safety
     /// `item` is on this list.
     pub unsafe fn remove(&mut self, item: &A::Item) -> P {
-        let p = core::ptr::from_ref::<A::Item>(item);
-        // SAFETY: on this list, which owns it from into_raw
-        unsafe {
-            self.list.remove(p);
-            P::from_raw(p)
-        }
+        // SAFETY: on this list (the caller); what comes back is the
+        // pointer it was listed with, from into_raw
+        unsafe { P::from_raw(self.list.remove(core::ptr::from_ref(item))) }
     }
 
     /// Remove and return the first entry
@@ -708,11 +748,9 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
     /// Unlink and return the first entry `f` picks
     pub fn remove_first(&mut self, f: impl Fn(&A::Item) -> bool) -> Option<P> {
         let p = core::ptr::from_ref(self.list.iter().find(|i| f(i))?);
-        // SAFETY: found on this list, which owns it from into_raw
-        unsafe {
-            self.list.remove(p);
-            Some(P::from_raw(p))
-        }
+        // SAFETY: found on this list, which hands back the pointer it
+        // owns from into_raw
+        Some(unsafe { P::from_raw(self.list.remove(p)) })
     }
 
     /// Unlink every entry `f` picks, in one walk, handing each to `sink`
@@ -725,11 +763,9 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
             cur = unsafe { self.list.next(p) };
             // SAFETY: a live entry of this list
             if f(unsafe { &*p }) {
-                // SAFETY: on this list, which owns it from into_raw
-                unsafe {
-                    self.list.remove(p);
-                    sink(P::from_raw(p));
-                }
+                // SAFETY: on this list, which hands back the pointer it
+                // owns from into_raw
+                sink(unsafe { P::from_raw(self.list.remove(p)) });
             }
         }
     }
@@ -749,7 +785,7 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
                 // one into_raw pointer per entry (type invariant), so
                 // the pointer moves with it
                 unsafe {
-                    self.list.remove(p);
+                    let p = self.list.remove(p);
                     to.list.push_back(p);
                 }
             }
@@ -771,13 +807,40 @@ impl<A: Adapter> PtrList<A, Arc<A::Item>> {
 
     /// A new reference to the first entry `f` accepts, left on the list
     /// (Linux skb_queue_walk + a get under the list's lock)
-    pub fn find_arc(&self, mut f: impl FnMut(&A::Item) -> bool) -> Option<Arc<A::Item>> {
-        let p = core::ptr::from_ref(self.iter().find(|x| f(x))?);
-        // SAFETY: an entry of the list, which owns a strong reference to
-        // it from Arc::into_raw (type invariant)
-        unsafe { Arc::increment_strong_count(p) };
-        // SAFETY: the reference just taken, of an Arc allocation
-        Some(unsafe { Arc::from_raw(p) })
+    pub fn find_arc(&self, f: impl FnMut(&A::Item) -> bool) -> Option<Arc<A::Item>> {
+        // SAFETY: from the front: no entry is named
+        unsafe { self.find_arc_after(None, f) }
+    }
+
+    /// A new reference to the first entry after `after` (None: from the
+    /// front) that `f` accepts, left on the list (Linux
+    /// list_for_each_entry_continue + a get under the list's lock)
+    ///
+    /// # Safety
+    /// `after` is on this list.
+    pub unsafe fn find_arc_after(
+        &self,
+        after: Option<&A::Item>,
+        mut f: impl FnMut(&A::Item) -> bool,
+    ) -> Option<Arc<A::Item>> {
+        let mut cur = match after {
+            // SAFETY: on this list (the caller)
+            Some(a) => unsafe { self.list.next(core::ptr::from_ref(a)) },
+            None => self.list.front(),
+        };
+        while let Some(p) = cur {
+            // SAFETY: an entry of the list, which owns a strong
+            // reference to it from Arc::into_raw (type invariant)
+            if f(unsafe { &*p }) {
+                // SAFETY: as above: a live Arc allocation
+                unsafe { Arc::increment_strong_count(p) };
+                // SAFETY: the reference just taken
+                return Some(unsafe { Arc::from_raw(p) });
+            }
+            // SAFETY: `p` is on this list
+            cur = unsafe { self.list.next(p) };
+        }
+        None
     }
 }
 
@@ -866,7 +929,7 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> OwnedList<A, P> {
             id: crate::util::id_batch::next_from(
                 &NEXT_OWNER,
                 |c| Some(OWNER_LAST.get(c as u32)),
-                crate::cpu::nr_possible() as usize,
+                crate::cpu::nr_cpu_ids() as usize,
             ),
         }
     }
@@ -1014,173 +1077,6 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> OwnedList<A, P> {
 impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> Default for OwnedList<A, P> {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// A [`List`] that holds a `Weak` reference to each entry: for objects
-/// that stay listed for their whole life and leave the list in their
-/// teardown (Linux super_blocks and fs_supers, whose entries
-/// __put_super and generic_shutdown_super unlink; an sb's s_mounts and
-/// s_inodes). A walker under the list's lock may meet an entry whose
-/// last strong reference is gone and whose teardown waits for that lock
-/// (Linux SB_DYING, I_FREEING): [`WeakEntry::upgrade`] fails for it
-/// (refcount_inc_not_zero).
-///
-/// The item's owner keeps the contract the walkers rely on: every
-/// entry leaves the list (`remove`) under its lock as the first step of
-/// its `Drop`, before any field is dropped, so a linked entry is never
-/// a dropped value. The list's `Weak` keeps the allocation, which is
-/// what lets an entry be upgraded from its link.
-///
-/// # Invariants
-/// Every item on `list` was inserted with `Weak::into_raw`: the list
-/// holds that weak reference until the item leaves it through
-/// `from_raw`.
-pub struct WeakList<A: Adapter> {
-    list: List<A>,
-    /// It drops `Weak<Item>`s wherever it goes: Send/Sync as Weak's
-    _owns: PhantomData<Weak<A::Item>>,
-}
-
-impl<A: Adapter> WeakList<A> {
-    pub const fn new() -> Self {
-        Self {
-            list: List::new(),
-            _owns: PhantomData,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.list.is_empty()
-    }
-
-    /// Append `item` (Linux list_add_tail); panics if it is on a list
-    /// through this link
-    pub fn push_back(&mut self, item: &Arc<A::Item>) {
-        assert!(A::link(item).claim(), "WeakList: item already linked");
-        // SAFETY: unlinked and claimed for this insert (the CAS); the
-        // weak reference keeps the allocation, and the owner unlinks it
-        // before it is dropped (type contract)
-        unsafe { self.list.push_back(Weak::into_raw(Arc::downgrade(item))) };
-    }
-
-    /// Prepend `item` (Linux list_add / hlist_add_head)
-    pub fn push_front(&mut self, item: &Arc<A::Item>) {
-        assert!(A::link(item).claim(), "WeakList: item already linked");
-        // SAFETY: as in push_back
-        unsafe { self.list.push_front(Weak::into_raw(Arc::downgrade(item))) };
-    }
-
-    /// Unlink `item` and hand back the list's weak reference (dropping
-    /// it never runs the item's `Drop`)
-    ///
-    /// # Safety
-    /// `item` is on this list.
-    pub unsafe fn remove(&mut self, item: &A::Item) -> Weak<A::Item> {
-        let p = core::ptr::from_ref::<A::Item>(item);
-        // SAFETY: on this list, which holds the weak reference from
-        // into_raw
-        unsafe {
-            self.list.remove(p);
-            Weak::from_raw(p)
-        }
-    }
-
-    /// Remove the first entry, handing back the list's weak reference
-    pub fn pop_front(&mut self) -> Option<Weak<A::Item>> {
-        // SAFETY: entries were inserted with into_raw
-        self.list.pop_front().map(|p| unsafe { Weak::from_raw(p) })
-    }
-
-    /// The entries, front to back (the list must not change meanwhile:
-    /// its lock is held for the walk)
-    pub fn iter(&self) -> WeakIter<'_, A> {
-        WeakIter {
-            list: self,
-            cur: self.list.front(),
-        }
-    }
-
-    /// The entries after `item`, which the walker holds (an `Arc`), so
-    /// it is still listed (Linux list_for_each_entry_continue)
-    ///
-    /// # Safety
-    /// `item` is on this list.
-    pub unsafe fn iter_after(&self, item: &A::Item) -> WeakIter<'_, A> {
-        WeakIter {
-            list: self,
-            // SAFETY: on this list (the caller)
-            cur: unsafe { self.list.next(item) },
-        }
-    }
-}
-
-impl<A: Adapter> Drop for WeakList<A> {
-    fn drop(&mut self) {
-        while self.pop_front().is_some() {}
-    }
-}
-
-/// Iterator over a [`WeakList`]'s entries
-pub struct WeakIter<'a, A: Adapter> {
-    list: &'a WeakList<A>,
-    cur: Option<*const A::Item>,
-}
-
-impl<'a, A: Adapter> Iterator for WeakIter<'a, A> {
-    type Item = WeakEntry<'a, A>;
-    fn next(&mut self) -> Option<WeakEntry<'a, A>> {
-        let p = self.cur?;
-        // SAFETY: an entry of the borrowed list
-        self.cur = unsafe { self.list.list.next(p) };
-        Some(WeakEntry { p, _l: PhantomData })
-    }
-}
-
-/// One entry of a [`WeakList`], under the list's lock
-///
-/// # Invariants
-/// `p` is on the list borrowed for 'a, which holds a weak reference to
-/// it from `Weak::into_raw`.
-pub struct WeakEntry<'a, A: Adapter> {
-    p: *const A::Item,
-    _l: PhantomData<&'a WeakList<A>>,
-}
-
-impl<'a, A: Adapter> WeakEntry<'a, A> {
-    /// The item, possibly in its teardown (its last strong reference
-    /// gone, its `Drop` waiting for the list's lock): only what stays
-    /// valid until that `Drop` unlinks it may be used (no field has
-    /// been dropped yet; Linux reads a dying sb under sb_lock likewise)
-    pub fn get(&self) -> &'a A::Item {
-        // SAFETY: listed, so not dropped (type contract: an entry leaves
-        // the list before any of it is dropped, under the lock the
-        // borrowed list stands for)
-        unsafe { &*self.p }
-    }
-
-    /// The list's weak reference, borrowed
-    fn weak(&self) -> core::mem::ManuallyDrop<Weak<A::Item>> {
-        // SAFETY: the list holds this weak reference (type invariant);
-        // ManuallyDrop leaves it the list's
-        core::mem::ManuallyDrop::new(unsafe { Weak::from_raw(self.p) })
-    }
-
-    /// A strong reference, unless the item is in its teardown (Linux
-    /// refcount_inc_not_zero). It must not be dropped under the list's
-    /// lock: the last one's `Drop` takes that lock.
-    pub fn upgrade(&self) -> Option<Arc<A::Item>> {
-        self.weak().upgrade()
-    }
-
-    /// Some strong reference is alive
-    pub fn is_live(&self) -> bool {
-        self.weak().strong_count() != 0
-    }
-
-    /// Its strong references (a /proc refcount column)
-    pub fn strong_count(&self) -> usize {
-        self.weak().strong_count()
     }
 }
 

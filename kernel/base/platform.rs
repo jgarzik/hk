@@ -18,11 +18,11 @@ use crate::util::kalloc::{box_nofail, try_arc};
 struct PlatformBusOps;
 
 impl BusOps for PlatformBusOps {
-    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+    fn matches(&self, dev: &Arc<Device>, drv: &Arc<Driver>) -> bool {
         platform_match(dev, drv)
     }
 
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         platform_uevent(dev, env);
     }
 }

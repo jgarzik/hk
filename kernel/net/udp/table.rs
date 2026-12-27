@@ -1,4 +1,4 @@
-//! The unified dual-stack UDP socket table (Linux `udp_table`: hash by
+//! The UDP socket table of both families (Linux `udp_table`: hash by
 //! local port, hash2 by local address and port, hash4 by a connected
 //! socket's four-tuple; `net/ipv4/udp.c`, `net/ipv6/udp.c`).
 //!

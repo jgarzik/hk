@@ -22,14 +22,22 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::block::DevId;
 use crate::fs::inode::InodeList;
 use crate::fs::pageio::fs_writeback::IoListA;
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
 use crate::task::workqueue::{DelayedWork, Workqueue, wq_flags};
 
 /// The periodic writeback's interval in scheduler ticks
-/// (vm.dirty_writeback_centisecs)
+/// (vm.dirty_writeback_centisecs); 0 when it is off
 fn interval() -> u64 {
-    let cs = WRITEBACK_CS.load(Ordering::Relaxed).max(1);
-    cs * 10 / crate::task::sched::TICK_MS
+    match WRITEBACK_CS.load(Ordering::Relaxed) {
+        0 => 0,
+        cs => (cs * 10 / crate::task::sched::TICK_MS).max(1),
+    }
+}
+
+/// Periodic writeback is on (Linux dirty_writeback_interval != 0)
+fn periodic() -> bool {
+    WRITEBACK_CS.load(Ordering::Relaxed) != 0
 }
 
 /// The writeback workqueue (Linux bdi_wq: WQ_MEM_RECLAIM, so writeback
@@ -102,7 +110,8 @@ impl BdiWriteback {
     }
 
     /// The lists got their first dirty inode: arm the periodic writeback
-    /// (Linux wb_wakeup_delayed)
+    /// (Linux wb_wakeup_delayed; at once with the interval at 0, when
+    /// the pass then finds nothing to do)
     pub fn wakeup_delayed(&self) {
         BDI_WORKQUEUE.queue_delayed_work(self.dwork.clone(), interval());
     }
@@ -116,24 +125,26 @@ impl BdiWriteback {
 }
 
 /// The periodic writeback of one disk, in the worker thread (Linux
-/// wb_workfn)
+/// wb_workfn). With vm.dirty_writeback_centisecs 0 old data is not
+/// flushed (Linux wb_check_old_data_flush) and the work is not armed
+/// again; background writeback still runs.
 fn wb_workfn(wb: &BdiWriteback) {
     let cutoff = if wb.background.swap(false, Ordering::AcqRel) {
         u64::MAX
-    } else {
+    } else if periodic() {
         let expire_ns = EXPIRE_CS.load(Ordering::Relaxed).saturating_mul(10_000_000);
         crate::time::monotonic_ns().saturating_sub(expire_ns)
+    } else {
+        return;
     };
     // Younger data waits for a later pass (Linux wb_workfn re-arms
-    // while the wb has dirty I/O)
-    if crate::fs::pageio::fs_writeback::wb_do_writeback(wb, cutoff) {
+    // while the wb has dirty I/O and the interval is not 0)
+    if crate::fs::pageio::fs_writeback::wb_do_writeback(wb, cutoff) && periodic() {
         wb.wakeup_delayed();
     }
 }
 
-// ============================================================================
 // Dirty limits (Linux mm/page-writeback.c)
-// ============================================================================
 
 /// Bit 63 selects bytes mode (`val = raw & !LIMIT_BYTES_BIT`); clear selects
 /// ratio percent (`val = raw`). Packing both into one `AtomicU64` prevents
@@ -154,9 +165,9 @@ static WRITEBACK_CS: AtomicU64 = AtomicU64::new(500);
 fn limit(packed: &AtomicU64) -> u64 {
     let raw = packed.load(Ordering::Relaxed);
     if raw & LIMIT_BYTES_BIT != 0 {
-        return (raw & !LIMIT_BYTES_BIT) / 4096;
+        return (raw & !LIMIT_BYTES_BIT) / PAGE_SIZE;
     }
-    let total = crate::FRAME_ALLOCATOR.stats().total_bytes / 4096;
+    let total = crate::FRAME_ALLOCATOR.stats().total_bytes / PAGE_SIZE;
     total * raw / 100
 }
 
@@ -204,7 +215,7 @@ pub fn dirtied(n: i64) {
 
 /// Linux writeback_set_ratelimit: from the dirty limits and the CPUs
 fn set_ratelimit() -> u64 {
-    let cpus = u64::from(crate::cpu::nr_possible().max(1));
+    let cpus = u64::from(crate::cpu::nr_cpu_ids().max(1));
     let r = (limit(&DIRTY_LIMIT) / (cpus * 32)).max(16);
     RATELIMIT_PAGES.store(r, Ordering::Relaxed);
     r
@@ -326,7 +337,7 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
         path: "vm/dirty_bytes",
         mode: 0o644,
         show: || alloc::vec![show_bytes(&DIRTY_LIMIT)],
-        store: |v| set_packed_limit(&DIRTY_LIMIT, true, v[0], 2 * 4096, i64::MAX),
+        store: |v| set_packed_limit(&DIRTY_LIMIT, true, v[0], 2 * PAGE_SIZE as i64, i64::MAX),
         text: None,
     },
     crate::sysctl::Ctl {
@@ -346,7 +357,12 @@ pub static WB_CTLS: &[crate::sysctl::Ctl] = &[
         show: || alloc::vec![WRITEBACK_CS.load(Ordering::Relaxed) as i64],
         store: |v| {
             crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
-            WRITEBACK_CS.store(v[0] as u64, Ordering::Relaxed);
+            let old = WRITEBACK_CS.swap(v[0] as u64, Ordering::Relaxed);
+            // A new interval takes effect at once; 0 turns periodic
+            // writeback off (Linux dirty_writeback_centisecs_handler)
+            if v[0] != 0 && v[0] as u64 != old {
+                crate::block::bdev::wakeup_flusher_threads();
+            }
             Ok(())
         },
         text: None,

@@ -21,6 +21,7 @@
 //! guard drops, or take a reference ([`find_pid`], Linux find_get_pid).
 
 use crate::util::error::KernelError;
+use crate::util::hash::hash_long;
 use crate::util::kalloc::{arc_nofail, box_nofail, try_box_array};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -41,7 +42,7 @@ pub struct PidMapTable(());
 unsafe impl crate::sync::UniqueOwner for PidMapTable {}
 
 /// Ids per bitmap page (Linux BITS_PER_PAGE)
-const PER_PAGE: u32 = 4096 * 8;
+const PER_PAGE: u32 = crate::mm::PAGE_SIZE as u32 * 8;
 /// Linux PID_MAX_LIMIT (64-bit): numbers are handed out up to it before
 /// they wrap, so a freed number is not reused soon (raw tids still name
 /// tasks in places: ptrace and parent links until the tasklist
@@ -405,7 +406,8 @@ impl Drop for PidMap {
 }
 
 /// Hash buckets (power of two)
-const BUCKETS: usize = 4096;
+const PIDHASH_BITS: u32 = 12;
+const BUCKETS: usize = 1 << PIDHASH_BITS;
 
 /// The pid hash: chains of `UPid`s (Linux pid_hash)
 static HASH: [AtomicPtr<UPid>; BUCKETS] =
@@ -416,9 +418,9 @@ static HASH: [AtomicPtr<UPid>; BUCKETS] =
 static PIDMAP_LOCK: Spinlock<PidMapTable> = Spinlock::new(PidMapTable(()));
 
 fn bucket(ns: &PidNamespace, nr: u32) -> &'static AtomicPtr<UPid> {
-    let h = (core::ptr::from_ref::<PidNamespace>(ns) as usize >> 4)
-        ^ (nr as usize).wrapping_mul(0x9e37_79b9);
-    &HASH[h & (BUCKETS - 1)]
+    // Linux pid_hashfn
+    let key = core::ptr::from_ref(ns).addr().wrapping_add(nr as usize);
+    &HASH[hash_long(key, PIDHASH_BITS) as usize]
 }
 
 /// A new `Pid` in `ns` and each ancestor namespace (Linux alloc_pid);

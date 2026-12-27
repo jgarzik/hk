@@ -126,12 +126,6 @@ pub trait TtyDriver: Send + Sync {
         Err(KernelError::NotTty)
     }
 
-    /// True if carrier (DCD) is raised (Linux `tty_port_operations.carrier_raised`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "implemented by UartTty"))]
-    fn carrier_raised(&self) -> bool {
-        true
-    }
-
     /// A hangup with no `/dev/console` file open (Linux `uart_hangup`,
     /// `uart_shutdown`), under the tty's `port`: queued output is dropped
     /// and its buffer freed; `up`: the port was up, and now goes down;

@@ -56,9 +56,7 @@ use crate::task::{Ucount, UcountsRef};
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, strncpy_from_user};
 use crate::util::error::{KernelError, KernelResult};
 
-// ============================================================================
 // Constants (Linux ABI compatible)
-// ============================================================================
 
 /// Maximum message priority (priorities are 0 to MQ_PRIO_MAX-1)
 pub const MQ_PRIO_MAX: u32 = 32768;
@@ -93,9 +91,7 @@ const NOTIFY_COOKIE_LEN: usize = 32;
 const NOTIFY_WOKENUP: u8 = 1;
 const NOTIFY_REMOVED: u8 = 2;
 
-// ============================================================================
 // Data Structures
-// ============================================================================
 
 /// Message queue attributes (Linux ABI compatible)
 #[repr(C)]
@@ -508,6 +504,14 @@ impl FileOps for MqFileOps {
         self
     }
 
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }
@@ -532,7 +536,7 @@ impl FileOps for MqFileOps {
         Ok(n)
     }
 
-    fn poll(&self, file: &File, table: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, table: Option<&mut PollTable<'f>>) -> u16 {
         let Some(mq) = mq_of(file) else {
             return crate::io::poll::POLLERR;
         };
@@ -578,9 +582,7 @@ impl FileOps for MqFileOps {
     }
 }
 
-// ============================================================================
 // Global Registry
-// ============================================================================
 
 /// The queues by name (Linux: the mqueue root directory, under its
 /// i_rwsem): sleeping, as a create allocates the queue under it
@@ -672,9 +674,7 @@ fn create_mq_file(queue: Arc<MqQueue>, access_mode: i32, oflag: i32) -> KernelRe
     File::new_anon(dentry, None, file_flags, &MQ_FOPS, private).alloc()
 }
 
-// ============================================================================
 // Syscall Implementations
-// ============================================================================
 
 /// Validate a raw mq_open/mq_unlink name.
 ///

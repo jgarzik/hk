@@ -1,36 +1,9 @@
-//! AArch64 CPU initialization and feature detection
-//!
-//! Handles early CPU setup including exception level detection,
-//! feature verification, and basic CPU configuration.
+//! AArch64 CPU setup: FP/SIMD access and PAN, the CPU's hardware id,
+//! interrupt masking and idle
 
 use core::arch::asm;
 
 use crate::arch::HwCpuId;
-
-/// Current Exception Level
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExceptionLevel {
-    EL0, // User mode
-    EL1, // Kernel mode
-    EL2, // Hypervisor mode
-    EL3, // Secure monitor mode
-}
-
-/// Read the current exception level
-pub fn current_el() -> ExceptionLevel {
-    let el: u64;
-    // SAFETY: reading `CurrentEL` is always valid at EL1+.
-    unsafe {
-        asm!("mrs {}, CurrentEL", out(reg) el);
-    }
-    match (el >> 2) & 0x3 {
-        0 => ExceptionLevel::EL0,
-        1 => ExceptionLevel::EL1,
-        2 => ExceptionLevel::EL2,
-        3 => ExceptionLevel::EL3,
-        _ => unreachable!(),
-    }
-}
 
 /// The affinity fields of MPIDR_EL1 (Aff3, Aff2..Aff0), as DT cpu `reg`
 /// holds them (Linux MPIDR_HWID_BITMASK)
@@ -62,18 +35,10 @@ pub fn hw_id() -> HwCpuId {
     read_mpidr() & MPIDR_HWID_BITMASK
 }
 
-/// Initialize CPU features and configuration
-///
-/// Called early in boot before the MMU is enabled.
+/// The boot CPU's features: FP/SIMD access and PAN. Called from
+/// `early_init` on the boot page tables, at EL1 (an entry at EL2 is not
+/// handled: BUGS.md).
 pub fn init() {
-    // Verify we're running at EL1 (kernel mode)
-    let el = current_el();
-    if el != ExceptionLevel::EL1 {
-        // We should be at EL1 after the bootloader hands off to us
-        // If not, we'd need to drop from EL2 to EL1
-        // For now, just continue - QEMU with -kernel starts us at EL1
-    }
-
     // Enable floating point and SIMD (NEON)
     // CPACR_EL1.FPEN = 0b11 (bits [21:20])
     // SAFETY: kernel runs at EL1 during early CPU init; enabling FPEN unlocks

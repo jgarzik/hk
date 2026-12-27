@@ -16,6 +16,7 @@ pub const MAX_DEPTH: usize = 5;
 
 use super::argstr::ArgStrings;
 use crate::util::error::{KernelError, KernelResult};
+use crate::util::string::until_nul;
 
 fn spacetab(c: u8) -> bool {
     c == b' ' || c == b'\t'
@@ -73,7 +74,7 @@ fn parse_line(head: &[u8]) -> KernelResult<Interp<'_>> {
             .map(|s| {
                 let a = &line[s..];
                 // The argument stops at a NUL
-                &a[..a.iter().position(|&c| c == 0).unwrap_or(a.len())]
+                until_nul(a)
             })
     } else {
         None

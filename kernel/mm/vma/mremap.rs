@@ -10,16 +10,14 @@
 //! its frame reference, under both tables' PTE locks, and the old
 //! range's TLB flushed. All under the mm lock.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
-use super::PAGE_SIZE;
 use super::huge_page::split_huge_pmd;
 use crate::FRAME_ALLOCATOR;
 use crate::arch::paging;
 use crate::mm::pgtable::pagewalk::{PteRange, PteWalk, walk_pte_range};
 use crate::mm::pgtable::{PgTables, Pmd, PteTable};
-use crate::mm::{Mm, pgtable::tlb};
+use crate::mm::{Mm, PAGE_SIZE, pgtable::tlb};
 use crate::util::error::KernelError;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 /// The 4KB entry for `addr` holds something (a page or a swap entry)
 fn mapped(t: PgTables<'_>, addr: u64) -> bool {
@@ -49,7 +47,7 @@ pub fn move_prep(
     impl PteWalk for Prep<'_> {
         type Err = KernelError;
         fn huge(&mut self, pmd: Pmd<'_>, _: u64, _: u64) -> Result<bool, KernelError> {
-            split_huge_pmd(self.mm, pmd).ok_or(KernelError::OutOfMemory)?;
+            split_huge_pmd(self.mm, pmd)?;
             Ok(false)
         }
         /// Entries are read without the old table's PTE lock, so the
@@ -83,7 +81,7 @@ pub fn move_ptes(mm: &Mm, t: PgTables<'_>, old: u64, new: u64, len: u64) {
         delta: new.wrapping_sub(old),
     };
     let _ = walk_pte_range(t, old, old + len, &mut m);
-    tlb::flush_tlb_mm_range(mm, old, old + len, tlb::PAGE_SHIFT, false);
+    tlb::flush_tlb_mm_range(mm, old, old + len, crate::mm::PAGE_SHIFT, false);
 }
 
 /// `move_ptes`'s walk
@@ -137,7 +135,7 @@ impl PteWalk for Move<'_> {
 pub fn selftest() -> Option<&'static str> {
     let root = FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
     // Owns `root`: dropping it frees the tables and pages left
-    let mm = crate::mm::mm_alloc(root);
+    let mm = crate::mm::mm_alloc(root).ok()?;
     let r = {
         let map = mm.mmap_write();
         selftest_in(&mm, PgTables::new(&mm, &map))
@@ -160,7 +158,7 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
             break;
         };
         let va = OLD + i as u64 * PAGE_SIZE;
-        let Some(p) = t.pte_alloc(mm, va) else {
+        let Ok(p) = t.pte_alloc(mm, va) else {
             r = Some("mremap_selftest_alloc");
             break;
         };
@@ -178,14 +176,14 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
         let mut n = 0;
         let mut alloc = |va| {
             n += 1;
-            n <= fail && t.pte_alloc(mm, va).is_some()
+            n <= fail && t.pte_alloc(mm, va).is_ok()
         };
         if move_prep(mm, t, OLD, NEW, len, &mut alloc).is_ok() || !holds(t, OLD, NEW, &ptes) {
             r = Some("mremap_enomem_intact");
         }
     }
     if r.is_none() {
-        let mut alloc = |va| t.pte_alloc(mm, va).is_some();
+        let mut alloc = |va| t.pte_alloc(mm, va).is_ok();
         if move_prep(mm, t, OLD, NEW, len, &mut alloc).is_err() {
             r = Some("mremap_prep");
         } else {

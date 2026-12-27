@@ -1376,6 +1376,28 @@ fn test_create_del_edges(name: &'static [u8]) -> bool {
     // #4: group 0 dellink -> EPERM; group containing lo -> EOPNOTSUPP deleting nothing.
     t.eq(b"create dg0", create_dummy_req(&mut nl, b"dg0\0"), 0);
     let dg0_idx = get_link_by_name(&mut nl, b"dg0\0").map_or(0, |q| q.ifindex);
+    // rtnl_dellink: nothing named is EINVAL; a namespace by pid or fd
+    // is not supported, and deletes nothing; an index that is not
+    // positive leaves the name to say which
+    let mut none = Req::new(RTM_DELLINK, 0, &ifinfo(0, 0, 0));
+    t.eq(b"dellink nothing", i64::from(nl.ack(&mut none)), EINVAL);
+    let mut by_pid = Req::new(RTM_DELLINK, 0, &ifinfo(dg0_idx, 0, 0));
+    by_pid.u32(IFLA_NET_NS_PID, hk_syscall::sys_getpid() as u32);
+    t.eq(
+        b"dellink netns pid",
+        i64::from(nl.ack(&mut by_pid)),
+        EOPNOTSUPP,
+    );
+    t.ok(
+        b"dg0 survived netns pid",
+        get_link_by_name(&mut nl, b"dg0\0").is_ok(),
+        0,
+    );
+    t.eq(b"create dg1", create_dummy_req(&mut nl, b"dg1\0"), 0);
+    let mut by_name = Req::new(RTM_DELLINK, 0, &ifinfo(u32::MAX, 0, 0));
+    by_name.attr(IFLA_IFNAME, b"dg1\0");
+    t.eq(b"dellink by name", i64::from(nl.ack(&mut by_name)), 0);
+    t.ok(b"dg1 gone", get_link_by_name(&mut nl, b"dg1\0").is_err(), 0);
     let mut del_g0 = Req::new(RTM_DELLINK, 0, &ifinfo(0, 0, 0));
     del_g0.u32(IFLA_GROUP, 0);
     t.eq(

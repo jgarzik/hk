@@ -2,6 +2,7 @@
 
 pub(crate) mod fault_signals;
 mod fork_delay;
+mod resethand;
 mod sigaltstack;
 mod sigmask;
 mod signalfd;
@@ -13,6 +14,7 @@ pub(super) fn run_tests() {
     signals::run_tests();
     signo::run_tests();
     sigqueue::run_tests();
+    resethand::run_tests();
     fork_delay::run_tests();
     sigmask::run_tests();
     fault_signals::run_tests();

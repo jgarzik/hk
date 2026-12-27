@@ -18,7 +18,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::R
 use crate::net::NetNamespace;
 use crate::net::core::neigh::NeighParms;
 use crate::net::device::{NetDevice, flags as dev_flags};
-use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT, IFA_F_SECONDARY};
+use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT};
 use crate::net::inet6::devconf::{DevConf6, addr_gen, ci};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
 use crate::net::rtnl::{self, RtnlGuard};
@@ -30,21 +30,10 @@ use crate::util::error::KernelError;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList};
 
-/// Additional IPv6 `IFA_F_*` flags (Linux `include/uapi/linux/if_addr.h`).
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_TEMPORARY: u32 = IFA_F_SECONDARY;
 pub const IFA_F_NODAD: u32 = 0x02;
 pub const IFA_F_OPTIMISTIC: u32 = 0x04;
 pub const IFA_F_DADFAILED: u32 = 0x08;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_HOMEADDRESS: u32 = 0x10;
 pub const IFA_F_TENTATIVE: u32 = 0x40;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_MANAGETEMPADDR: u32 = 0x100;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_MCAUTOJOIN: u32 = 0x400;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const IFA_F_STABLE_PRIVACY: u32 = 0x800;
 
 /// Address originating protocol (`IFAPROT_*`, Linux `include/uapi/linux/if_addr.h`).
 pub const IFAPROT_UNSPEC: u8 = 0;
@@ -52,9 +41,31 @@ pub const IFAPROT_KERNEL_LO: u8 = 1;
 pub const IFAPROT_KERNEL_RA: u8 = 2;
 pub const IFAPROT_KERNEL_LL: u8 = 3;
 
+/// The least an advertisement leaves of an address's valid lifetime,
+/// seconds (Linux MIN_VALID_LIFETIME: two hours)
+const MIN_VALID_LIFETIME: u32 = 2 * 3600;
+
+/// Where an address is in duplicate address detection (Linux
+/// INET6_IFADDR_STATE_PREDAD, _DAD, _POSTDAD; an address taken off its
+/// device is _DEAD). It changes with `Inet6Ifaddr.meta` held.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dad {
+    /// To run when the device is up: not begun, or the device went
+    /// down under it
+    Pre,
+    /// This run is under way: only its own timer ends it
+    Run(u32),
+    /// Over: no duplicate, one found, or none to run
+    Post,
+}
+
 /// Mutable non-hot-path metadata of an [`Inet6Ifaddr`] (leaf `SpinRwLock`).
 #[derive(Clone, Copy)]
 struct Ifa6Meta {
+    dad: Dad,
+    /// How many runs of duplicate detection were begun: the number of
+    /// the last one
+    dad_runs: u32,
     rt_priority: u32,
     proto: u8,
     valid_lft: u32,
@@ -73,6 +84,9 @@ pub struct Inet6Ifaddr {
     flags: AtomicU32,
     /// Lifetimes, protocol, and prefix-route priority.
     meta: crate::sync::SpinRwLock<Ifa6Meta>,
+    /// The device made it from an advertised prefix
+    /// ([`Inet6Ifaddr::autoconf`])
+    autoconf: bool,
     link: Link,
     rcu: RcuHead,
 }
@@ -80,17 +94,19 @@ pub struct Inet6Ifaddr {
 crate::adapter!(pub Ifa6List, Inet6Ifaddr, link);
 crate::rcu_head!(Inet6Ifaddr, rcu);
 
-use crate::net::now_ms;
+use crate::time::monotonic_ms;
 
 impl Inet6Ifaddr {
     pub fn new(addr: Ipv6Addr, prefixlen: u8) -> Self {
-        let now = now_ms();
+        let now = monotonic_ms();
         Self {
             addr,
             prefixlen,
             scope: addr.rt_scope(),
             flags: AtomicU32::new(IFA_F_PERMANENT),
             meta: crate::sync::SpinRwLock::new(Ifa6Meta {
+                dad: Dad::Pre,
+                dad_runs: 0,
                 rt_priority: 0,
                 proto: IFAPROT_UNSPEC,
                 valid_lft: INFINITY_LIFE_TIME,
@@ -98,9 +114,31 @@ impl Inet6Ifaddr {
                 cstamp_ms: now,
                 tstamp_ms: now,
             }),
+            autoconf: false,
             link: Link::new(),
             rcu: RcuHead::new(),
         }
+    }
+
+    /// The address a device makes itself from an advertised prefix
+    /// (Linux addrconf_prefix_rcv_add_addr). Unlike one set by hand it
+    /// brings no on-link route (Linux ipv6_add_addr adds none,
+    /// inet6_addr_add does): whether the prefix is on-link is the
+    /// router's to say, with a route of its own. It is not permanent,
+    /// whatever lifetimes the router gives it; its first ones,
+    /// `prefered` and `valid`, are the advertisement's as they are.
+    pub fn autoconf(addr: Ipv6Addr, prefixlen: u8, prefered: u32, valid: u32) -> Self {
+        let mut ifa = Self::new(addr, prefixlen);
+        ifa.autoconf = true;
+        ifa.set_flags(0);
+        ifa.set_proto(IFAPROT_KERNEL_RA);
+        ifa.lifetime(prefered, valid, 0, 0);
+        ifa
+    }
+
+    /// Made by [`Inet6Ifaddr::autoconf`]
+    pub fn is_autoconf(&self) -> bool {
+        self.autoconf
     }
 
     pub fn flags(&self) -> u32 {
@@ -123,8 +161,73 @@ impl Inet6Ifaddr {
         self.flags() & IFA_F_TENTATIVE != 0
     }
 
-    pub fn is_dadfailed(&self) -> bool {
-        self.flags() & IFA_F_DADFAILED != 0
+    /// Where it is in duplicate address detection
+    pub fn dad(&self) -> Dad {
+        self.meta.read().dad
+    }
+
+    /// Begin a run of duplicate detection (Linux addrconf_dad_work:
+    /// PREDAD to DAD): the address is tentative until [`Self::dad_end`]
+    /// is given the run's number, which is returned
+    pub fn dad_begin(&self) -> u32 {
+        let mut m = self.meta.write();
+        m.dad_runs = m.dad_runs.wrapping_add(1);
+        m.dad = Dad::Run(m.dad_runs);
+        self.set_flag(IFA_F_TENTATIVE);
+        m.dad_runs
+    }
+
+    /// The time of run `run` is up (Linux addrconf_dad_work with no
+    /// probe left): if it is still the run under way the address has
+    /// no duplicate and is no longer tentative; true then. A run that a
+    /// duplicate, the device going down or a later run ended ends
+    /// nothing: the address stays as that left it (Linux cancels the
+    /// run's work: addrconf_del_dad_work).
+    pub fn dad_end(&self, run: u32) -> bool {
+        let mut m = self.meta.write();
+        if m.dad != Dad::Run(run) {
+            return false;
+        }
+        m.dad = Dad::Post;
+        self.clear_flag(IFA_F_TENTATIVE | IFA_F_DADFAILED);
+        true
+    }
+
+    /// It runs no duplicate detection: usable at once (Linux
+    /// addrconf_dad_begin for IFA_F_NODAD, a loopback or NOARP device)
+    pub fn dad_skip(&self) {
+        let mut m = self.meta.write();
+        m.dad = Dad::Post;
+        self.clear_flag(IFA_F_TENTATIVE | IFA_F_DADFAILED);
+    }
+
+    /// Another node has the address (Linux addrconf_dad_failure,
+    /// addrconf_dad_stop): the run under way is over, and the address
+    /// stays tentative and says why; true then. With no run under way
+    /// nothing changes (Linux addrconf_dad_end finds no
+    /// INET6_IFADDR_STATE_DAD): the caller saw the address tentative
+    /// with no lock, and the run has ended or the device gone down
+    /// since.
+    pub fn dad_fail(&self) -> bool {
+        let mut m = self.meta.write();
+        if !matches!(m.dad, Dad::Run(_)) {
+            return false;
+        }
+        m.dad = Dad::Post;
+        self.set_flag(IFA_F_TENTATIVE | IFA_F_DADFAILED);
+        true
+    }
+
+    /// The device went down under an address that stays on it (Linux
+    /// addrconf_ifdown: addrconf_del_dad_work, PREDAD): a run under way
+    /// is off, and the address is tentative, unless it runs no
+    /// detection, until a run begun after the device is up ends
+    pub fn dad_park(&self) {
+        let mut m = self.meta.write();
+        m.dad = Dad::Pre;
+        if self.flags() & IFA_F_NODAD == 0 {
+            self.set_flag(IFA_F_TENTATIVE);
+        }
     }
 
     pub fn is_deprecated(&self) -> bool {
@@ -152,16 +255,48 @@ impl Inet6Ifaddr {
         self.meta.write().proto = v;
     }
 
+    /// The lifetimes an administrator gives it (Linux
+    /// inet6_rtm_newaddr): one valid for ever is permanent, any other
+    /// is not
     pub fn set_lifetime(&self, prefered: u32, valid: u32) {
-        let now = now_ms();
+        let perm = match valid {
+            INFINITY_LIFE_TIME => IFA_F_PERMANENT,
+            _ => 0,
+        };
+        self.lifetime(prefered, valid, IFA_F_PERMANENT, perm);
+    }
+
+    /// The lifetimes a later advertisement of its prefix gives an
+    /// address that is there (Linux addrconf_prefix_rcv_add_addr, RFC
+    /// 4862 5.5.3 e): none once its valid lifetime has run out. Else
+    /// the preferred lifetime is the advertised one, and the valid
+    /// lifetime too unless that would cut it below two hours, or below
+    /// what it has left if that is less: an advertisement, which any
+    /// node on the link can send, does not expire an address. Whether
+    /// the address is permanent stays as it is. True if they were set.
+    pub fn ra_lifetime(&self, prefered: u32, valid: u32) -> bool {
+        let left = {
+            let m = self.meta.read();
+            let age = monotonic_ms().saturating_sub(m.tstamp_ms) / 1000;
+            u64::from(m.valid_lft).saturating_sub(age)
+        };
+        if left == 0 {
+            return false;
+        }
+        let floor = u32::try_from(left).map_or(MIN_VALID_LIFETIME, |l| l.min(MIN_VALID_LIFETIME));
+        self.lifetime(prefered, valid.max(floor), 0, 0);
+        true
+    }
+
+    /// Set the lifetimes from now; of the flags, IFA_F_DEPRECATED
+    /// follows `prefered` and those in `clear` become `set`
+    fn lifetime(&self, prefered: u32, valid: u32, clear: u32, set: u32) {
+        let now = monotonic_ms();
         {
             let mut m = self.meta.write();
             m.valid_lft = valid;
             m.prefered_lft = prefered;
-            let mut add = 0u32;
-            if valid == INFINITY_LIFE_TIME {
-                add |= IFA_F_PERMANENT;
-            }
+            let mut add = set;
             if prefered == 0 {
                 add |= IFA_F_DEPRECATED;
             }
@@ -170,7 +305,7 @@ impl Inet6Ifaddr {
             let _ = self
                 .flags
                 .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    Some((cur & !(IFA_F_PERMANENT | IFA_F_DEPRECATED)) | add)
+                    Some((cur & !(clear | IFA_F_DEPRECATED)) | add)
                 });
             m.tstamp_ms = now;
             if m.cstamp_ms == 0 {
@@ -179,6 +314,26 @@ impl Inet6Ifaddr {
         }
         if let Some(delay) = self.next_event_ms(now) {
             schedule_lifetime_check6(delay);
+        }
+    }
+
+    /// When its valid lifetime ends, monotonic ms (Linux tstamp +
+    /// valid_lft)
+    pub fn valid_until(&self) -> u64 {
+        let m = self.meta.read();
+        m.tstamp_ms
+            .saturating_add(u64::from(m.valid_lft).saturating_mul(1000))
+    }
+
+    /// When its on-link route expires, monotonic ms; 0, never, for a
+    /// permanent address (Linux inet6_rtm_newaddr: RTF_EXPIRES only
+    /// with a finite valid lifetime)
+    pub fn route_expires(&self) -> u64 {
+        let forever = self.meta.read().valid_lft == INFINITY_LIFE_TIME;
+        if forever || self.flags() & IFA_F_PERMANENT != 0 {
+            0
+        } else {
+            self.valid_until()
         }
     }
 
@@ -225,7 +380,7 @@ impl Inet6Ifaddr {
             );
         }
         let elapsed_s =
-            (now_ms().saturating_sub(m.tstamp_ms) / 1000).min(u64::from(u32::MAX)) as u32;
+            (monotonic_ms().saturating_sub(m.tstamp_ms) / 1000).min(u64::from(u32::MAX)) as u32;
         let pref = if m.prefered_lft == INFINITY_LIFE_TIME {
             INFINITY_LIFE_TIME
         } else {
@@ -260,6 +415,11 @@ pub struct Inet6Dev {
     if_flags: AtomicU32,
     /// Sysctl registration handle for `net/ipv6/{conf,neigh}/<dev>`.
     sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    /// Router advertisements received and not yet applied
+    pub(crate) ra_queue: crate::sync::Spinlock<crate::net::inet6::ndisc::RaQueue>,
+    /// The work that applies them, made at the device's registration
+    /// (`ndisc::ra_init`): softnet only queues it
+    pub(crate) ra_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
 }
 
 /// `Inet6Dev.if_flags` bits (Linux `include/net/if_inet6.h`).
@@ -280,6 +440,8 @@ impl Default for Inet6Dev {
             all_routers: AtomicBool::new(false),
             if_flags: AtomicU32::new(0),
             sysctl: crate::sync::Spinlock::new(None),
+            ra_queue: crate::sync::Spinlock::new(crate::net::inet6::ndisc::RaQueue::new()),
+            ra_work: spin::Once::new(),
         }
     }
 }
@@ -383,6 +545,23 @@ impl Inet6Dev {
         }
     }
 
+    /// The device's link-local address that is in use (Linux
+    /// ipv6_get_lladdr, tentative ones banned)
+    pub fn lladdr(&self) -> Option<Ipv6Addr> {
+        let g = crate::sync::rcu::read_lock();
+        self.addrs_rcu(&g)
+            .find(|ifa| ifa.addr.is_link_local() && ifa.is_usable())
+            .map(|ifa| ifa.addr)
+    }
+
+    /// Is `addr` in the prefix of an address of this device (Linux
+    /// ipv6_chk_prefix)?
+    pub fn chk_prefix(&self, addr: Ipv6Addr) -> bool {
+        let g = crate::sync::rcu::read_lock();
+        self.addrs_rcu(&g)
+            .any(|ifa| addr.prefix(ifa.prefixlen) == ifa.addr.prefix(ifa.prefixlen))
+    }
+
     /// Find an address matching `addr` on this device.
     pub fn find_addr(&self, addr: Ipv6Addr) -> Option<Arc<Inet6Ifaddr>> {
         self.addr_list.find(|ifa| ifa.addr == addr)
@@ -410,9 +589,10 @@ pub fn inet6_insert_ifa(
     let arc = crate::util::kalloc::try_arc(ifa)?;
     idev.addr_list.push_back(Arc::clone(&arc));
     idev.mc_join(arc.addr.solicited_node_multicast());
-    net.fib6.add_ifaddr(_rtnl, net, dev, &arc);
+    net.fib6
+        .add_ifaddr(_rtnl, net, dev, &arc, !arc.is_autoconf());
     net.dev6_addr_genid.fetch_add(1, Relaxed);
-    if let Some(delay) = arc.next_event_ms(now_ms()) {
+    if let Some(delay) = arc.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check6(delay);
     }
     Ok(arc)
@@ -434,7 +614,7 @@ pub fn inet6_del_ifa(
         removed.defer();
     }
     idev.mc_leave(addr.solicited_node_multicast());
-    net.fib6.del_ifaddr(_rtnl, net, dev, addr, arc.prefixlen);
+    net.fib6.del_ifaddr(_rtnl, net, dev, &arc);
     net.dev6_addr_genid.fetch_add(1, Relaxed);
     Ok(arc)
 }
@@ -462,13 +642,20 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     }
     idev.sync_all_routers(crate::net::inet6::devconf::forwarding(dev));
     net.fib6.add_multicast_route(rtnl, dev);
-    // Restore local/prefix routes for addresses preserved across link-down
-    // (KEEP_ADDR_ON_DOWN > 0); their solicited-node multicast memberships were
-    // retained in mc_list across down/up.
-    for kept in idev.addrs() {
-        net.fib6.add_ifaddr(rtnl, net, dev, &kept);
-    }
+    // The addresses the device has from before (Linux
+    // addrconf_permanent_addr, fixup_permanent_addr): each gets its
+    // local route back, a permanent one its on-link route too, and one
+    // that waits for the device runs duplicate detection. Their
+    // solicited-node multicast memberships were retained in mc_list
+    // across down/up.
     idev.set_if_flag(if_flags::READY);
+    for kept in idev.addrs() {
+        let perm = kept.flags() & IFA_F_PERMANENT != 0;
+        net.fib6.add_ifaddr(rtnl, net, dev, &kept, perm);
+        if kept.dad() == Dad::Pre {
+            crate::net::inet6::ndisc::start_dad(net, dev, &kept);
+        }
+    }
 
     let flags = dev.admin_flags();
     if flags & dev_flags::IFF_LOOPBACK != 0 {
@@ -509,14 +696,77 @@ pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>)
     if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
     }
-    if idev.cnf.get(ci::KEEP_ADDR_ON_DOWN) <= 0 {
-        inet6_flush_addrs(rtnl, net, dev);
+    let keep = keep_on_down(net, idev);
+    for ifa in idev.addrs() {
+        if keep && kept_on_down(&ifa) {
+            park_addr(rtnl, net, dev, &ifa);
+        } else if let Ok(gone) = inet6_del_ifa(rtnl, net, dev, ifa.addr) {
+            crate::net::inet6::rtnetlink::notify_addr6(
+                net,
+                dev,
+                &gone,
+                crate::net::netlink::rtnetlink::RTM_DELADDR,
+                crate::net::netlink::NlInfo::default(),
+            );
+        }
     }
     if idev.all_nodes.swap(false, Ordering::AcqRel) {
         idev.mc_leave(Ipv6Addr::ALL_NODES_IF_LOCAL);
         idev.mc_leave(Ipv6Addr::ALL_NODES_LINK_LOCAL);
     }
     idev.sync_all_routers(false);
+}
+
+/// Whether a device that goes down keeps addresses at all (Linux
+/// addrconf_ifdown): keep_addr_on_down of all devices, or else its own,
+/// is positive, and IPv6 is not disabled on it
+fn keep_on_down(net: &NetNamespace, idev: &Inet6Dev) -> bool {
+    if idev.cnf.get(ci::DISABLE_IPV6) != 0 {
+        return false;
+    }
+    let keep = match net.devconf6_all.get(ci::KEEP_ADDR_ON_DOWN) {
+        0 => idev.cnf.get(ci::KEEP_ADDR_ON_DOWN),
+        all => all,
+    };
+    keep > 0
+}
+
+/// The addresses such a device keeps (Linux addrconf_ifdown): the
+/// permanent ones that are not link-local or loopback
+fn kept_on_down(ifa: &Inet6Ifaddr) -> bool {
+    ifa.flags() & IFA_F_PERMANENT != 0 && !ifa.addr.is_link_local() && !ifa.addr.is_loopback()
+}
+
+/// An address stays on a device that goes down (Linux addrconf_ifdown,
+/// INET6_IFADDR_STATE_PREDAD): its local route goes, unless a device
+/// that is up has the address, and duplicate detection is to run again
+/// when the device is up ([`Inet6Ifaddr::dad_park`])
+fn park_addr(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa: &Inet6Ifaddr) {
+    ifa.dad_park();
+    if !routed_elsewhere(net, ifa.addr, Some(dev)) {
+        net.fib6.del_local(rtnl, ifa.addr);
+    }
+    net.dev6_addr_genid.fetch_add(1, Relaxed);
+}
+
+/// Whether IPv6 is up on `dev`: only then do its addresses have routes
+/// (Linux takes an address's local route out in addrconf_ifdown and
+/// puts it back in fixup_permanent_addr, and fib6_nh_init refuses an
+/// on-link route to a device that is not IFF_UP)
+pub fn dev_ready(dev: &NetDevice) -> bool {
+    dev.is_up() && dev.in6_dev().if_flags() & if_flags::READY != 0
+}
+
+/// Whether a device IPv6 is up on, `but` aside, has `addr`: the
+/// address's local route, one for all the devices that have it, is
+/// that device's too (Linux has one such route for each: ifp->rt). An
+/// address a device that is down keeps holds no route.
+pub fn routed_elsewhere(net: &NetNamespace, addr: Ipv6Addr, but: Option<&NetDevice>) -> bool {
+    net.devices().iter().any(|d| {
+        but.is_none_or(|b| d.ifindex() != b.ifindex())
+            && dev_ready(d)
+            && d.in6_dev().find_addr(addr).is_some()
+    })
 }
 
 /// Permanently tear down IPv6 state on `NETDEV_UNREGISTER`.
@@ -531,6 +781,7 @@ pub fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevic
     idev.all_nodes.store(false, Ordering::Release);
     idev.all_routers.store(false, Ordering::Release);
     idev.mc_clear();
+    idev.ra_queue.lock().clear();
     idev.sysctl_unregister();
     crate::net::inet6::rtnetlink::notify_netconf6_del(net, dev);
 }
@@ -577,7 +828,7 @@ fn lifetime_work6() -> &'static Arc<IrqSpinlock<DelayedWork>> {
 /// Schedule `check_lifetimes6` to run after at most `delay_ms` milliseconds.
 #[cfg(not(test))]
 pub(crate) fn schedule_lifetime_check6(delay_ms: u64) {
-    let now = now_ms();
+    let now = monotonic_ms();
     let target = now.saturating_add(delay_ms);
     let mut cur = NEXT_WAKE6_MS.load(Ordering::Acquire);
     while target < cur {
@@ -604,7 +855,7 @@ pub(crate) fn schedule_lifetime_check6(_delay_ms: u64) {}
 fn check_lifetimes6() {
     let r = rtnl::lock();
     NEXT_WAKE6_MS.store(u64::MAX, Ordering::Release);
-    let now = now_ms();
+    let now = monotonic_ms();
     let mut next_delay: Option<u64> = None;
 
     for net in crate::net::netns::all_net_ns() {
@@ -774,6 +1025,97 @@ fn score_candidate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn addr(nodad: bool) -> Inet6Ifaddr {
+        let ifa = Inet6Ifaddr::new(
+            Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+            64,
+        );
+        if nodad {
+            ifa.set_flag(IFA_F_NODAD);
+        }
+        ifa
+    }
+
+    fn failed(ifa: &Inet6Ifaddr) -> bool {
+        ifa.flags() & IFA_F_DADFAILED != 0
+    }
+
+    #[test]
+    fn only_the_run_under_way_ends_duplicate_detection() {
+        let ifa = addr(false);
+        assert_eq!(ifa.dad(), Dad::Pre);
+        let old = ifa.dad_begin();
+        assert!(ifa.is_tentative());
+        // The device goes down: the run's timer, when it fires, ends
+        // nothing, down or up again with a new run under way
+        ifa.dad_park();
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(!ifa.dad_end(old));
+        assert!(ifa.is_tentative());
+        let new = ifa.dad_begin();
+        assert_ne!(new, old);
+        assert!(!ifa.dad_end(old));
+        assert!(ifa.is_tentative());
+        assert!(ifa.dad_end(new));
+        assert!(!ifa.is_tentative());
+        assert_eq!(ifa.dad(), Dad::Post);
+        // A run ends once
+        assert!(!ifa.dad_end(new));
+    }
+
+    #[test]
+    fn a_duplicate_ends_the_run_and_a_later_run_clears_it() {
+        let ifa = addr(false);
+        let run = ifa.dad_begin();
+        ifa.dad_fail();
+        assert!(!ifa.dad_end(run));
+        assert!(ifa.is_tentative() && failed(&ifa));
+        // Down and up: detection runs again, and may pass
+        ifa.dad_park();
+        let run = ifa.dad_begin();
+        assert!(failed(&ifa));
+        assert!(ifa.dad_end(run));
+        assert!(!ifa.is_tentative() && !failed(&ifa));
+    }
+
+    #[test]
+    fn a_duplicate_ends_only_a_run_under_way() {
+        // Seen as the run's time was up: the address is good
+        let ifa = addr(false);
+        let run = ifa.dad_begin();
+        assert!(ifa.dad_end(run));
+        assert!(!ifa.dad_fail());
+        assert_eq!(ifa.dad(), Dad::Post);
+        assert!(!ifa.is_tentative() && !failed(&ifa));
+        // Seen as the device went down: detection runs when it is up
+        let ifa = addr(false);
+        ifa.dad_begin();
+        ifa.dad_park();
+        assert!(!ifa.dad_fail());
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(ifa.is_tentative() && !failed(&ifa));
+        // Before any run: nothing to end
+        let ifa = addr(false);
+        assert!(!ifa.dad_fail());
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(!failed(&ifa));
+        // A run under way ends, the address tentative and failed
+        let run = ifa.dad_begin();
+        assert!(ifa.dad_fail());
+        assert!(ifa.is_tentative() && failed(&ifa));
+        assert!(!ifa.dad_end(run));
+    }
+
+    #[test]
+    fn an_address_without_detection_is_not_tentative_when_parked() {
+        let ifa = addr(true);
+        ifa.dad_skip();
+        assert_eq!(ifa.dad(), Dad::Post);
+        ifa.dad_park();
+        assert_eq!(ifa.dad(), Dad::Pre);
+        assert!(!ifa.is_tentative());
+    }
 
     #[test]
     fn rfc6724_prefers_matching_scope_and_prefix() {

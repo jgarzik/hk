@@ -21,12 +21,14 @@ use alloc::vec::Vec;
 use core::mem::ManuallyDrop;
 use core::ptr::NonNull;
 use core::sync::atomic::{
-    AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed, fence,
+    AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed,
 };
 
 use crate::sync::{SpinRwLock, Spinlock};
+use crate::util::hash::GOLDEN_RATIO_64;
 use crate::util::hlist_bl::BlHead;
 use crate::util::list::{Link, List, OwnedList, Owner};
+use crate::util::refcount;
 
 use super::inode::{Inode, InodeRef};
 use super::mount::{MOUNT_LOCK, Mount, MountRef};
@@ -170,7 +172,7 @@ fn table() -> &'static [Bucket] {
 /// parent alone picks the bucket
 fn d_key(parent: &Dentry, hash: u64) -> u64 {
     let p = core::ptr::from_ref(parent).addr() as u64;
-    (hash ^ p.rotate_left(29)).wrapping_mul(0x61c8_8646_80b5_83eb)
+    (hash ^ p.rotate_left(29)).wrapping_mul(GOLDEN_RATIO_64)
 }
 
 /// The bucket of `key` (Linux d_hash: its top bits)
@@ -1525,26 +1527,14 @@ impl DentryRef {
     /// lockref_get_not_dead): for a dentry found with no reference held,
     /// under an RCU read guard that keeps its memory
     pub fn try_get(d: &Dentry) -> Option<Self> {
-        let mut n = d.d_count.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return None;
-            }
-            match d
-                .d_count
-                .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return Some(Self(NonNull::from(d))),
-                Err(v) => n = v,
-            }
-        }
+        refcount::inc_not_zero(&d.d_count).then(|| Self(NonNull::from(d)))
     }
 }
 
 impl Clone for DentryRef {
     /// dget: the caller's reference keeps the count above zero
     fn clone(&self) -> Self {
-        self.d_count.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&self.d_count);
         Self(self.0)
     }
 }
@@ -1578,11 +1568,10 @@ impl Drop for DentryRef {
             // SAFETY: a reference held (the caller's, or the parent's
             // that the kill below handed over) keeps it live
             let r = unsafe { d.as_ref() };
-            if r.d_count.fetch_sub(1, Ordering::Release) != 1 {
+            // Every access through other references comes before the kill
+            if !refcount::dec_and_test(&r.d_count) {
                 return;
             }
-            // Every access through other references before the kill
-            fence(Ordering::Acquire);
             // SAFETY: the count reached zero: no reference is left and
             // none can be taken (`try_get` refuses), so this is its one
             // kill
@@ -1637,7 +1626,7 @@ unsafe impl RefPtr for DentryRef {
     #[inline]
     unsafe fn clone_raw(p: *const Dentry) -> Self {
         // SAFETY: the caller's reference keeps it live and counted
-        unsafe { &*p }.d_count.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&unsafe { &*p }.d_count);
         // SAFETY: the reference just taken, never null
         Self(unsafe { NonNull::new_unchecked(p.cast_mut()) })
     }
@@ -1965,39 +1954,6 @@ fn first_child(d: &Dentry) -> Option<DentryRef> {
     DentryRef::try_get(c)
 }
 
-/// Prune up to `budget` unused leaves of the tree under `root`, post
-/// order, so a directory left empty goes too; positive ones stay if
-/// `keep`
-#[cfg(test)]
-fn prune_tree(root: &DentryRef, budget: usize, keep: bool) -> usize {
-    let mut freed = 0;
-    let mut cur = root.clone();
-    loop {
-        while let Some(c) = first_child(&cur) {
-            cur = c;
-        }
-        loop {
-            if DentryRef::ptr_eq(&cur, root) || freed >= budget {
-                return freed;
-            }
-            let Some(parent) = cur.get_parent() else {
-                return freed;
-            };
-            let next = next_sibling(&parent, &cur);
-            if prune_one(&parent, &cur, keep) {
-                freed += 1;
-            }
-            match next {
-                Some(n) => {
-                    cur = n;
-                    break;
-                }
-                None => cur = parent,
-            }
-        }
-    }
-}
-
 /// The dcache shrinker (Linux `prune_dcache_sb` via `DENTRY_LRU`): pops up to
 /// `budget` candidates from the oldest end of `DENTRY_LRU` in O(budget) instead
 /// of walking the entire directory tree. Dentries touched since entering the
@@ -2104,10 +2060,6 @@ pub struct DcacheShrinker;
 pub static DCACHE_SHRINKER: DcacheShrinker = DcacheShrinker;
 
 impl crate::mm::reclaim::shrinker::Shrinker for DcacheShrinker {
-    fn name(&self) -> &'static str {
-        "dcache"
-    }
-
     fn count_objects(&self, _sc: &crate::mm::reclaim::shrinker::ShrinkControl) -> usize {
         dcache_lru_count()
     }
@@ -2220,36 +2172,7 @@ pub fn d_exchange(a: &DentryRef, b: &DentryRef) {
     __d_move(a, b, true);
 }
 
-/// Global root dentry anchor (keeps the namespace root dentry pinned for
-/// liveness via `set_root`).
-///
-/// The dentry cache itself consists of the global hash table
-/// (`DENTRY_HASHTABLE`) and the unused-dentry LRU list (`DENTRY_LRU`).
-pub struct DentryCache {
-    /// Root dentry of the namespace (pinned for liveness via `set_root`)
-    _root: SpinRwLock<Option<DentryRef>>,
-}
-
-impl DentryCache {
-    /// Create a new empty dentry cache
-    pub const fn new() -> Self {
-        Self {
-            _root: SpinRwLock::new(None),
-        }
-    }
-
-    /// Set the root dentry
-    pub fn set_root(&self, root: DentryRef) {
-        *self._root.write() = Some(root);
-    }
-}
-
-/// Global dentry cache instance
-pub static DCACHE: DentryCache = DentryCache::new();
-
-// ============================================================================
 // Rename locking helpers (Linux lock_rename pattern)
-// ============================================================================
 
 /// Check if `ancestor` is an ancestor of `child` in the directory tree
 ///

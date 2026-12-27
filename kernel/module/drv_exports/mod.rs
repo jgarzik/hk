@@ -23,7 +23,7 @@ use core::ffi::c_void;
 
 use crate::base::core::Device;
 use crate::export_symbol;
-use crate::module::{self, Module};
+use crate::module::{self, Module, out_bytes};
 use crate::trace::{self, TraceEvent, TraceSystem, TraceSystemReg};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
@@ -31,9 +31,7 @@ use crate::util::kalloc::try_box;
 use super::drv_abi::*;
 pub(super) use super::{errno_to_err, set_err};
 
-// ============================================================================
 // Internal conversion helpers
-// ============================================================================
 
 /// Read a UTF-8 string slice from `(ptr, len)` passed across FFI.
 ///
@@ -68,11 +66,13 @@ pub(super) unsafe fn copy_str_out(src: &str, buf: *mut u8, cap: usize) -> usize 
 /// Borrow an `&Arc<Device>` from a `*const HkDevice` without altering its refcount.
 ///
 /// # Safety
-/// `dev` must point to a live `Device` owned by an `Arc<Device>`.
+/// `dev` is a handle the kernel made from an `Arc<Device>` that is still
+/// held (`Arc::as_ptr`, `Arc::into_raw`).
 pub(super) unsafe fn device_arc_borrow(
     dev: *const HkDevice,
 ) -> core::mem::ManuallyDrop<Arc<Device>> {
-    // SAFETY: `Device` is always allocated inside `Arc<Device>`.
+    // SAFETY: caller contract: the handle came from an `Arc<Device>`,
+    // whose count this borrow leaves alone.
     core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(dev.cast::<Device>()) })
 }
 
@@ -119,9 +119,7 @@ impl Drop for DropCtx {
     }
 }
 
-// ============================================================================
-// 1. Module self-reference
-// ============================================================================
+// Module self-reference
 
 /// Capture a weak reference to the currently initializing module (call inside
 /// `mod_init()`, pass to `hk_register_chardev`/`hk_disk_add`/`hk_tty_create`,
@@ -200,9 +198,7 @@ pub unsafe extern "C" fn hk_module_put(r: *mut HkModRef) {
 }
 export_symbol!(hk_module_put);
 
-// ============================================================================
-// 1. Module parameters, CPU topology, and memory barriers
-// ============================================================================
+// Module parameters, CPU topology, and memory barriers
 
 /// Look up module parameter `param` for `modname` (checking `init_module` args
 /// first, then kernel cmdline `<modname>.<param>=<val>`).
@@ -247,12 +243,12 @@ pub unsafe extern "C" fn hk_modparam_get(
 }
 export_symbol!(hk_modparam_get);
 
-/// Return the number of possible CPUs (`nr_cpu_ids`).
+/// The online CPUs, ids below it (`cpu::num_online_cpus`).
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_nr_cpu_ids() -> u32 {
-    crate::cpu::nr_cpu_ids()
+pub extern "C" fn hk_num_online_cpus() -> u32 {
+    crate::cpu::num_online_cpus()
 }
-export_symbol!(hk_nr_cpu_ids);
+export_symbol!(hk_num_online_cpus);
 
 /// First CPU belonging to `group` when `nr_cpus` are split into `nr_groups`
 /// (`util::group_cpus::first_cpu`).
@@ -296,15 +292,14 @@ pub unsafe extern "C" fn hk_get_random_bytes(buf: *mut u8, len: usize) {
     if buf.is_null() || len == 0 {
         return;
     }
-    // SAFETY: caller guarantees `buf[..len]` is valid writable memory.
-    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    // SAFETY: writable for `len` bytes and the caller's alone (its
+    // contract)
+    let slice = unsafe { out_bytes(buf, len) };
     let _ = crate::random::get_random_bytes(slice, 0);
 }
 export_symbol!(hk_get_random_bytes);
 
-// ============================================================================
-// 9. Tracepoints (`trace.rs`)
-// ============================================================================
+// Tracepoints (`trace.rs`)
 
 /// Register a dynamic trace system and its events under `/sys/kernel/tracing/events/<name>`.
 /// Writes each event handle into `events_out[0..event_count]`.

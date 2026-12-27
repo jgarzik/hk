@@ -29,10 +29,9 @@
 //! node (Linux irqaction) is allocated before the lock is taken, and a
 //! removed or refused one is freed after unlocking.
 
+use crate::fs::seq_file::SeqBuf;
 use alloc::boxed::Box;
-use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -98,29 +97,28 @@ pub struct ChipInfo {
 
 /// `/proc/interrupts` (Linux show_interrupts): the lines with a handler,
 /// their counts per CPU, controller and handlers
-pub fn proc_interrupts() -> Vec<u8> {
+pub fn proc_interrupts(m: &mut SeqBuf) -> Result<(), KernelError> {
     use core::fmt::Write;
     const PREC: usize = 3;
-    let cpus = crate::cpu::nr_cpu_ids();
-    let mut out = String::new();
-    let _ = write!(out, "{:w$}", "", w = PREC + 8);
+    let cpus = crate::cpu::num_online_cpus();
+    let _ = write!(m, "{:w$}", "", w = PREC + 8);
     for cpu in 0..cpus {
-        let _ = write!(out, "CPU{cpu:<8}");
+        let _ = write!(m, "CPU{cpu:<8}");
     }
-    out.push('\n');
+    let _ = m.write_char('\n');
     for (i, desc) in IRQ_TABLE.0.iter().enumerate() {
         let names = desc.names();
         if names.len == 0 {
             continue;
         }
         let irq = CurrentArch::FIRST_IRQ + i as u32;
-        let _ = write!(out, "{irq:PREC$}: ");
+        let _ = write!(m, "{irq:PREC$}: ");
         for cpu in 0..cpus {
-            let _ = write!(out, "{:10} ", KSTAT.get(cpu)[i].load(Ordering::Relaxed));
+            let _ = write!(m, "{:10} ", KSTAT.get(cpu)[i].load(Ordering::Relaxed));
         }
         let c = CurrentArch::irq_chip(irq);
         let _ = writeln!(
-            out,
+            m,
             " {:>8} {:PREC$}{:<9}  {}",
             c.name,
             c.hwirq,
@@ -128,7 +126,7 @@ pub fn proc_interrupts() -> Vec<u8> {
             names.as_str()
         );
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// Short text in place: a handler's name, or a line's, joined
@@ -544,7 +542,7 @@ mod tests {
         fn pci_intx_irq(_: u8, _: u8, _: u8, _: u8, _: u8) -> Option<u32> {
             None
         }
-        fn msi_alloc(_: u32) -> Option<(u32, MsiMsg)> {
+        fn msi_alloc_dev(_: u32, _: u32, _: usize, _: &mut [u32]) -> Option<MsiMsg> {
             None
         }
         fn msi_free(_: u32) {}

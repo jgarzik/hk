@@ -15,11 +15,13 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use super::pde::emit_dots;
-use super::{ProcfsInodeData, current_time, proc_setattr, set_data};
+use super::{ProcfsInodeData, proc_setattr, set_data};
 use crate::fs::KernelError;
 use crate::fs::dentry::{Dentry, LookupBits};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK};
-use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::copy_slice_at;
 use crate::net::sysctl::{CtlRef, DEV_DIRS, DevDir, NetCtlEntry, Sel, registered};
@@ -357,9 +359,7 @@ pub(super) fn compare(c: &Dentry, stored: &[u8], name: &[u8]) -> bool {
     net.is_none_or(|id| id == current_net_id())
 }
 
-// ============================================================================
 // Sysctl InodeOps and FileOps
-// ============================================================================
 
 /// Inode operations for `/proc/sys/net` directories.
 pub(super) struct SysctlDirIops;

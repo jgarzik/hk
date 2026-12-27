@@ -20,6 +20,7 @@
 
 use crate::arch::{CurrentArch, EarlyConOps};
 use crate::cmdline::{self, ConsoleMatch};
+use crate::fs::seq_file::SeqBuf;
 use crate::sync::IrqSpinlock;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -836,7 +837,7 @@ pub fn init_null_console() {
 }
 
 /// Format `/proc/consoles` (Linux fs/proc/consoles.c `show_console_dev`)
-pub fn proc_consoles() -> alloc::vec::Vec<u8> {
+pub fn proc_consoles(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use core::fmt::Write;
     let mut snap: [Option<(ConsoleRef, ConsoleFlags)>; MAX_CONSOLES] =
         [const { None }; MAX_CONSOLES];
@@ -850,7 +851,6 @@ pub fn proc_consoles() -> alloc::vec::Vec<u8> {
             }
         }
     }
-    let mut out = alloc::string::String::new();
     for (con, flags) in snap[..n].iter().flatten() {
         let name = con.name();
         let dev = con.tty().map(|t| t.dev());
@@ -876,19 +876,21 @@ pub fn proc_consoles() -> alloc::vec::Vec<u8> {
         };
         if let Some(d) = dev {
             let _ = writeln!(
-                out,
+                m,
                 "{:<20} -W- ({}{}{} {} a) {:4}:{}",
-                name, f_en, f_cd, f_bt, f_pb, d.major, d.minor
+                name,
+                f_en,
+                f_cd,
+                f_bt,
+                f_pb,
+                d.major(),
+                d.minor()
             );
         } else {
-            let _ = writeln!(
-                out,
-                "{:<20} -W- ({}{}{} {} a)",
-                name, f_en, f_cd, f_bt, f_pb
-            );
+            let _ = writeln!(m, "{:<20} -W- ({}{}{} {} a)", name, f_en, f_cd, f_bt, f_pb);
         }
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// Null console (`ttynull`, selected by `console=null` or `console=`)

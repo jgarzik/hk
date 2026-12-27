@@ -250,7 +250,7 @@ pub fn sys_mount(
     };
     // Linux copy_mount_options: the options string, within a page
     let data = if !data_ptr.is_null() {
-        strncpy_from_user(data_ptr.addr(), 4096).map_err(too_long)?
+        strncpy_from_user(data_ptr.addr(), crate::mm::PAGE_SIZE as usize).map_err(too_long)?
     } else {
         Default::default()
     };

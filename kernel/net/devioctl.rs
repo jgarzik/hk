@@ -6,6 +6,7 @@
 //! (SIOC[GS]IFADDR/NETMASK/BRDADDR, SIOCADDRT/DELRT) need an AF_INET
 //! socket. The namespace is the socket's. User memory only via uaccess.
 
+use crate::util::string::{strscpy_pad, until_nul};
 use alloc::sync::Arc;
 use core::mem::size_of;
 
@@ -138,17 +139,11 @@ impl SockAddrIn {
 impl Ifreq {
     /// ifr_name up to the NUL (always NUL-terminated at `IFNAMSIZ - 1`)
     fn name(&self) -> &str {
-        let n = self.name[..IFNAMSIZ - 1]
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(IFNAMSIZ - 1);
-        core::str::from_utf8(&self.name[..n]).unwrap_or("")
+        core::str::from_utf8(until_nul(&self.name[..IFNAMSIZ - 1])).unwrap_or("")
     }
 
     fn set_name(&mut self, s: &str) {
-        self.name.fill(0);
-        let n = s.len().min(IFNAMSIZ - 1);
-        self.name[..n].copy_from_slice(&s.as_bytes()[..n]);
+        strscpy_pad(&mut self.name, s.as_bytes());
     }
 
     fn data_get<T: FromBytes>(&self) -> T {
@@ -284,12 +279,8 @@ fn dev_ifreq(net: &NetNamespace, cmd: u32, ifr: &mut Ifreq) -> Result<(), Kernel
         }
         SIOCSIFNAME => {
             let r = r.as_ref().ok_or(KernelError::InvalidArgument)?;
-            let n = ifr.data[..IFNAMSIZ - 1]
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(IFNAMSIZ - 1);
-            let new_name =
-                core::str::from_utf8(&ifr.data[..n]).map_err(|_| KernelError::InvalidArgument)?;
+            let new_name = core::str::from_utf8(until_nul(&ifr.data[..IFNAMSIZ - 1]))
+                .map_err(|_| KernelError::InvalidArgument)?;
             rtnl::dev_change_name(r, net, &dev, new_name)?;
         }
         SIOCSIFHWADDR => {

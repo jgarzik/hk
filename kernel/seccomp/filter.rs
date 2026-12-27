@@ -27,6 +27,7 @@ use alloc::vec::Vec;
 use crate::bpf::BpfInsn;
 use crate::bpf::classic::{self, Insn};
 use crate::bpf::convert;
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 
 use super::{SECCOMP_RET_ACTION_FULL, SeccompData};
@@ -49,15 +50,9 @@ pub struct SeccompFilter {
     prev: Option<Arc<SeccompFilter>>,
 }
 
-/// seccomp_data words (LDX_W_ABS; the classic interpreter's view)
-impl classic::Env for SeccompData {
-    fn word(&self, k: u32) -> Option<u32> {
-        let b = crate::util::pod::IntoBytes::as_bytes(self);
-        let k = k as usize;
-        let w = b.get(k..k.checked_add(4)?)?;
-        Some(u32::from_ne_bytes([w[0], w[1], w[2], w[3]]))
-    }
-}
+/// A seccomp filter reads seccomp_data alone, its converted program's
+/// context: no packet, no ancillary values
+impl classic::Env for SeccompData {}
 
 /// What seccomp allows of a checked program, rewriting the seccomp_data
 /// loads (Linux seccomp_check_filter)
@@ -134,8 +129,8 @@ fn const_allow(insns: &[Insn], nr: u32) -> bool {
 fn cache_prepare(insns: &[Insn], prev: Option<&SeccompFilter>) -> [u64; CACHE_NR / 64] {
     let mut bits = prev.map_or([u64::MAX; CACHE_NR / 64], |p| p.cache);
     for nr in 0..CACHE_NR {
-        if bits[nr / 64] & (1 << (nr % 64)) != 0 && !const_allow(insns, nr as u32) {
-            bits[nr / 64] &= !(1 << (nr % 64));
+        if bitmap::test_bit(&bits, nr) && !const_allow(insns, nr as u32) {
+            bitmap::clear_bit(&mut bits, nr);
         }
     }
     bits
@@ -191,7 +186,7 @@ impl SeccompFilter {
     /// (Linux seccomp_cache_check_allow)
     pub fn cache_allows(&self, nr: u64) -> bool {
         let nr = nr as usize;
-        nr < CACHE_NR && self.cache[nr / 64] & (1 << (nr % 64)) != 0
+        nr < CACHE_NR && bitmap::test_bit(&self.cache, nr)
     }
 
     /// Run this filter and every one it stacks on: the most restrictive
@@ -236,21 +231,31 @@ pub struct SockFprog {
 }
 crate::pod!(SockFprog { len, _pad, filter });
 
-/// Copy a struct sock_fprog from user memory and build a filter on
-/// `prev` (Linux seccomp_prepare_user_filter)
-pub fn create_filter_from_user(
-    fprog_ptr: u64,
-    prev: Option<Arc<SeccompFilter>>,
-) -> Result<Arc<SeccompFilter>, KernelError> {
-    use crate::uaccess::{copy_from_user, copy_val_from_user};
-
-    // Read whole (Linux seccomp_prepare_user_filter: copy_from_user of
-    // the struct), so no field address is computed from the pointer
-    let fprog = copy_val_from_user::<SockFprog>(fprog_ptr).map_err(|_| KernelError::BadAddress)?;
-    let (len, ptr) = (usize::from(fprog.len), fprog.filter);
+/// Copy a struct sock_fprog from user memory (Linux
+/// seccomp_prepare_user_filter: EFAULT) and check its length (Linux
+/// seccomp_prepare_filter: EINVAL for none or more than BPF_MAXINSNS)
+pub fn read_fprog(fprog_ptr: u64) -> Result<SockFprog, KernelError> {
+    // Read whole (copy_from_user of the struct), so no field address is
+    // computed from the pointer
+    let fprog = crate::uaccess::copy_val_from_user::<SockFprog>(fprog_ptr)
+        .map_err(|_| KernelError::BadAddress)?;
+    let len = usize::from(fprog.len);
     if len == 0 || len > classic::BPF_MAXINSNS {
         return Err(KernelError::InvalidArgument);
     }
+    Ok(fprog)
+}
+
+/// Copy the instructions `fprog` (from [`read_fprog`]) names from user
+/// memory and build a filter on `prev` (Linux seccomp_prepare_filter ->
+/// bpf_prog_create_from_user)
+pub fn create_filter_from_user(
+    fprog: &SockFprog,
+    prev: Option<Arc<SeccompFilter>>,
+) -> Result<Arc<SeccompFilter>, KernelError> {
+    use crate::uaccess::copy_from_user;
+
+    let (len, ptr) = (usize::from(fprog.len), fprog.filter);
     let mut raw = crate::util::kmem::try_vec(len * 8, 0u8)?;
     copy_from_user(&mut raw, ptr, len * 8).map_err(|_| KernelError::BadAddress)?;
     let insns = raw

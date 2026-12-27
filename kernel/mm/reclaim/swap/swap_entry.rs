@@ -46,14 +46,8 @@ impl SwapEntry {
     pub const SWAP_MARKER: u64 = 0x1 << 59;
     const SWAP_MARKER_MASK: u64 = 0xF << 59;
 
-    /// Create a new swap entry
-    ///
-    /// # Arguments
-    /// - `swap_type`: Swap device index (0-31)
-    /// - `offset`: Slot offset within the swap device
-    ///
-    /// # Panics
-    /// Panics if swap_type >= MAX_SWAPFILES
+    /// The entry of slot `offset` of swap device `swap_type`, which is
+    /// below MAX_SWAPFILES (checked in debug builds)
     #[inline]
     pub fn new(swap_type: u8, offset: u64) -> Self {
         debug_assert!((swap_type as usize) < MAX_SWAPFILES);
@@ -98,9 +92,7 @@ impl SwapEntry {
         Self(val)
     }
 
-    // ========================================================================
     // PTE encoding/decoding
-    // ========================================================================
 
     /// Convert swap entry to a PTE value
     ///
@@ -164,10 +156,6 @@ impl fmt::Debug for SwapEntry {
         }
     }
 }
-
-// ============================================================================
-// Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {

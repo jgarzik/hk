@@ -7,8 +7,8 @@
 //! - **vmsplice**: Copy user memory into pipe pages
 //!
 //! Pipe-to-pipe (`tee`) shares `PipePage` references zero-copy; file-to-pipe,
-//! pipe-to-file, `sendfile`, and `vmsplice` currently copy a page at a time
-//! through kernel buffers.
+//! pipe-to-file, `sendfile`, and `vmsplice` copy a page at a time through
+//! kernel buffers.
 
 use alloc::sync::Arc;
 
@@ -24,15 +24,13 @@ use crate::io::pipe::PipePage;
 use crate::io::pipe::{
     Pipe, PipeBuffer, PipeGuard, PipeReadFileOps, PipeWriteFileOps, pipe_buf_flags, sigpipe,
 };
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::mm::cache::filemap::PAGE_SIZE;
 use crate::uaccess::{UserPtr, copy_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
 
-// =============================================================================
 // Splice flags (from include/linux/splice.h)
-// =============================================================================
 
 /// Move pages instead of copying (hint, may not always be honored)
 pub const SPLICE_F_MOVE: u32 = 0x01;
@@ -49,23 +47,13 @@ pub const SPLICE_F_GIFT: u32 = 0x08;
 /// Every splice flag (Linux SPLICE_F_ALL)
 const SPLICE_F_ALL: u32 = SPLICE_F_MOVE | SPLICE_F_NONBLOCK | SPLICE_F_MORE | SPLICE_F_GIFT;
 
-// =============================================================================
 // Splice operations on pipe
-// =============================================================================
 
 /// Link pipe buffers for tee() operation
 ///
-/// Duplicates data from source pipe to destination pipe without consuming
-/// the source. This is done by incrementing page refcounts.
-///
-/// # Arguments
-/// * `src` - Source pipe
-/// * `dst` - Destination pipe
-/// * `len` - Maximum bytes to tee
-/// * `_flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes tee'd
+/// Duplicates up to `len` bytes from source pipe to destination pipe
+/// without consuming the source: the buffers share the pages. Returns
+/// the number of bytes duplicated.
 pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usize, KernelError> {
     if core::ptr::eq(src, dst) {
         return Err(KernelError::InvalidArgument);
@@ -90,13 +78,13 @@ pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usiz
             let to_copy = (len - copied).min(src_buf.len as usize);
 
             if to_copy > 0 {
-                // Create new buffer pointing to same page
-                // Clear GIFT and CAN_MERGE flags
+                // The copy shares the page, so it may not be merged
+                // into (Linux link_pipe clears PIPE_BUF_FLAG_CAN_MERGE)
                 let new_buf = PipeBuffer::new(
                     Arc::clone(page),
                     src_buf.offset,
                     to_copy as u32,
-                    src_buf.flags & !(pipe_buf_flags::GIFT | pipe_buf_flags::CAN_MERGE),
+                    src_buf.flags & !pipe_buf_flags::CAN_MERGE,
                 );
 
                 if dst_guard.push_buffer(new_buf).is_err() {
@@ -118,9 +106,7 @@ pub fn link_pipe(src: &Pipe, dst: &Pipe, len: usize, _flags: u32) -> Result<usiz
     Ok(copied)
 }
 
-// =============================================================================
 // Helper: Extract pipe from file if it's a pipe
-// =============================================================================
 
 /// The pipe behind `file`, a pipe end or a FIFO (Linux get_pipe_info);
 /// callers check the file's direction on the same `File` they looked up
@@ -166,24 +152,13 @@ fn write_back_offset(
     Ok(n)
 }
 
-// =============================================================================
 // Splice syscall implementations
-// =============================================================================
 
 /// sys_splice - move data between file and pipe
 ///
-/// At least one of fd_in or fd_out must be a pipe.
-///
-/// # Arguments
-/// * `fd_in` - Input file descriptor
-/// * `off_in` - Offset for input (NULL=0 to use file position)
-/// * `fd_out` - Output file descriptor
-/// * `off_out` - Offset for output (NULL=0 to use file position)
-/// * `len` - Maximum bytes to transfer
-/// * `flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes transferred, or negative errno
+/// At least one of fd_in or fd_out must be a pipe. A NULL `off_in` or
+/// `off_out` uses the file position. Returns the number of bytes
+/// transferred.
 pub fn sys_splice(
     fd_in: crate::task::Fd,
     off_in: UserPtr<i64>,
@@ -237,6 +212,9 @@ pub fn sys_splice(
         }
 
         let pos = read_user_offset(off_in)?;
+        if pos.is_some() && !in_file.f_mode().contains(crate::fs::FMode::PREAD) {
+            return Err(KernelError::InvalidArgument);
+        }
         verify_area(&in_file, pos, len)?;
         let flags = flags | if nb(&out_file) { SPLICE_F_NONBLOCK } else { 0 };
         let ret = do_splice_file_to_pipe(&in_file, pos, &out_pipe, len, flags);
@@ -251,6 +229,9 @@ pub fn sys_splice(
         }
 
         let pos = read_user_offset(off_out)?;
+        if pos.is_some() && !out_file.f_mode().contains(crate::fs::FMode::PWRITE) {
+            return Err(KernelError::InvalidArgument);
+        }
         // Linux do_splice: an O_APPEND output is EINVAL
         if out_file.get_flags() & crate::fs::file::flags::O_APPEND != 0 {
             return Err(KernelError::InvalidArgument);
@@ -330,12 +311,12 @@ fn move_bufs(
 
         if let Some(ref page) = src_buf.page {
             // A whole buffer moves with its flags; part of one shares
-            // the page, so the copy may not be stolen or merged into
-            // (Linux splice_pipe_to_pipe)
+            // the page, so the copy may not be merged into (Linux
+            // splice_pipe_to_pipe)
             let flags = if to_move == available {
                 src_buf.flags
             } else {
-                src_buf.flags & !(pipe_buf_flags::GIFT | pipe_buf_flags::CAN_MERGE)
+                src_buf.flags & !pipe_buf_flags::CAN_MERGE
             };
             let new_buf = PipeBuffer::new(Arc::clone(page), src_buf.offset, to_move as u32, flags);
 
@@ -396,15 +377,21 @@ fn do_splice_file_to_pipe(
     // Zeroed: a read that claims more than it wrote cannot pass old
     // memory to the pipe's reader; allocate both frame and Arc upfront so an
     // OOM never drops bytes already consumed from `file`.
-    let mut page =
-        pipe_page(Gfp::HIGHUSER_MOVABLE.with(Gfp::ZERO)).ok_or(KernelError::OutOfMemory)?;
+    let mut page = pipe_page(Gfp::HIGHUSER_MOVABLE | Gfp::ZERO).ok_or(KernelError::OutOfMemory)?;
     let mut g = pipe.lock_room(flags & SPLICE_F_NONBLOCK != 0)?;
+    // Linux do_splice_read: nothing to read, once there is room
+    if len == 0 {
+        return Ok(0);
+    }
+    if !file.ops().can_splice_read(file) {
+        return Err(KernelError::InvalidArgument);
+    }
 
     // Read into the new page, not page cache pages: works for every
     // file (Linux copy_splice_read)
     let buf = &mut Arc::get_mut(&mut page)
         .ok_or(KernelError::OutOfMemory)?
-        .as_bytes_mut()[..len.min(PAGE_SIZE)];
+        .as_bytes_mut()[..len.min(PAGE_SIZE as usize)];
     // pread at the offset, else read (advances the file position)
     let n = match off_in {
         Some(off_in) => file.pread(buf, off_in),
@@ -416,7 +403,7 @@ fn do_splice_file_to_pipe(
     }
     // Not mergeable: only pipe_write makes such buffers (Linux
     // copy_splice_read's default_pipe_buf_ops, no CAN_MERGE)
-    let pb = PipeBuffer::new(page, 0, n as u32, pipe_buf_flags::OWNED);
+    let pb = PipeBuffer::new(page, 0, n as u32, 0);
     // Room was seen under this lock: the push cannot fail
     if g.push_buffer(pb).is_err() {
         return Err(KernelError::WouldBlock);
@@ -434,6 +421,9 @@ fn do_splice_pipe_to_file(
     len: usize,
     flags: u32,
 ) -> KernelResult<usize> {
+    if !file.ops().can_splice_write(file) {
+        return Err(KernelError::InvalidArgument);
+    }
     let nonblock = flags & SPLICE_F_NONBLOCK != 0;
 
     // Data, or EOF, decided under the lock the writes keep. The pipe
@@ -510,7 +500,7 @@ fn do_splice_pipe_to_file(
 /// goes through the task's internal pipe, whose pages copy_splice_read
 /// allocates)
 fn bounce_page() -> KernelResult<alloc::vec::Vec<u8>> {
-    crate::util::kmem::try_vec(PAGE_SIZE, 0u8)
+    crate::util::kmem::try_vec(PAGE_SIZE as usize, 0u8)
 }
 
 /// Allocate an `Arc<PipePage>` backed by a fresh `OwnedFrame` with `gfp`.
@@ -521,22 +511,18 @@ fn pipe_page(gfp: Gfp) -> Option<Arc<PipePage>> {
 
 /// sys_tee - duplicate pipe content
 ///
-/// Both fd_in and fd_out must be pipes.
-///
-/// # Arguments
-/// * `fd_in` - Input pipe file descriptor
-/// * `fd_out` - Output pipe file descriptor
-/// * `len` - Maximum bytes to duplicate
-/// * `flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes duplicated, or negative errno
+/// Both fd_in and fd_out must be pipes. Returns the number of bytes
+/// duplicated.
 pub fn sys_tee(
     fd_in: crate::task::Fd,
     fd_out: crate::task::Fd,
     len: usize,
     flags: u32,
 ) -> KernelResult<usize> {
+    // The flags before the length, the length before the descriptors
+    if flags & !SPLICE_F_ALL != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     if len == 0 {
         return Ok(0);
     }
@@ -574,14 +560,7 @@ pub fn sys_tee(
 
 /// sys_vmsplice - splice user pages into pipe
 ///
-/// # Arguments
-/// * `fd` - Pipe file descriptor
-/// * `iov` - User iovec array pointer
-/// * `nr_segs` - Number of iovec entries
-/// * `flags` - Splice flags
-///
-/// # Returns
-/// Number of bytes spliced, or negative errno
+/// Returns the number of bytes spliced.
 pub fn sys_vmsplice(
     fd: crate::task::Fd,
     iov: UserPtr<IoVec>,
@@ -593,17 +572,22 @@ pub fn sys_vmsplice(
     }
 
     let file = fget(fd)?;
+    // Neither readable nor writable: EBADF before the segments are read
+    if !file.is_writable() && !file.is_readable() {
+        return Err(KernelError::BadFd);
+    }
     // The segments as readv takes them (Linux import_iovec): EINVAL
     // past UIO_MAXIOV or for a negative length, cut to MAX_RW_COUNT
     let n = i32::try_from(nr_segs).map_err(|_| KernelError::InvalidArgument)?;
     let segs = crate::fs::iov::import_iovec(iov, n)?;
+    // No bytes: 0, whatever the file is and the pipe's state
+    if segs.iter().all(|s| s.iov_len == 0) {
+        return Ok(0);
+    }
     // Not a pipe: EBADF (Linux get_pipe_info failing in both directions)
     let pipe = pipe_of_file(&file).ok_or(KernelError::BadFd)?;
     let nonblock = flags & SPLICE_F_NONBLOCK != 0;
     if !file.is_writable() {
-        if !file.is_readable() {
-            return Err(KernelError::BadFd);
-        }
         // Open only for reading (Linux vmsplice_to_user): the pipe's
         // data copied into the segments as a read, waiting unless
         // SPLICE_F_NONBLOCK (the file's O_NONBLOCK does not count)
@@ -655,24 +639,18 @@ fn iter_to_pipe(g: &mut PipeGuard<'_>, segs: &[IoVec]) -> KernelResult<usize> {
 /// EFAULT, ENOMEM
 fn page_from_user(addr: u64, len: u64) -> KernelResult<PipeBuffer> {
     let mut page = pipe_page(Gfp::HIGHUSER_MOVABLE).ok_or(KernelError::OutOfMemory)?;
-    let n = len.min(PAGE_SIZE as u64 - addr % PAGE_SIZE as u64) as usize;
+    let n = len.min(PAGE_SIZE - addr % PAGE_SIZE) as usize;
     let dst = &mut Arc::get_mut(&mut page)
         .ok_or(KernelError::OutOfMemory)?
         .as_bytes_mut()[..n];
     copy_from_user(dst, addr, n).map_err(|_| KernelError::BadAddress)?;
-    Ok(PipeBuffer::new(page, 0, n as u32, pipe_buf_flags::OWNED))
+    Ok(PipeBuffer::new(page, 0, n as u32, 0))
 }
 
 /// sys_sendfile64 - send file data to socket/file
 ///
-/// # Arguments
-/// * `out_fd` - Output file descriptor (usually socket)
-/// * `in_fd` - Input file descriptor
-/// * `offset` - Pointer to offset (NULL=0 to use file position)
-/// * `count` - Number of bytes to send
-///
-/// # Returns
-/// Number of bytes sent, or negative errno
+/// A NULL `offset` uses `in_fd`'s file position. Returns the number of
+/// bytes sent.
 pub fn sys_sendfile64(
     out_fd: crate::task::Fd,
     in_fd: crate::task::Fd,
@@ -697,13 +675,15 @@ fn do_sendfile(
     if !in_file.is_readable() {
         return Err(KernelError::BadFd);
     }
-    // A pipe has no position (ESPIPE) and no read to splice from
+    // A stream has no position to read at (Linux FMODE_PREAD); a pipe
+    // has no read to splice from either
+    let mode = in_file.f_mode();
+    if pos.is_some() && !mode.contains(crate::fs::FMode::PREAD) {
+        return Err(KernelError::IllegalSeek);
+    }
+    let seeks = mode.contains(crate::fs::FMode::LSEEK);
     if pipe_of_file(&in_file).is_some() {
-        return Err(if pos.is_some() {
-            KernelError::IllegalSeek
-        } else {
-            KernelError::InvalidArgument
-        });
+        return Err(KernelError::InvalidArgument);
     }
     verify_area(&in_file, pos, count)?;
     let mut count = count.min(MAX_RW_COUNT);
@@ -720,15 +700,28 @@ fn do_sendfile(
         }
         count = (max - start) as usize;
     }
-    if count == 0 {
-        return Ok(0);
-    }
     if let Some(out_pipe) = pipe_of_file(&out_file) {
+        // Also for no bytes: the wait for room comes first (Linux
+        // splice_file_to_pipe)
         let nb = out_file.get_flags() & crate::fs::file::flags::O_NONBLOCK != 0;
         let flags = if nb { SPLICE_F_NONBLOCK } else { 0 };
         do_splice_file_to_pipe(&in_file, pos, &out_pipe, count, flags)
     } else {
         verify_area(&out_file, None, count)?;
+        // Linux do_splice_direct: no splice to an O_APPEND file, also
+        // of no bytes
+        if out_file.get_flags() & crate::fs::file::flags::O_APPEND != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        // "We require the input to be seekable, as we don't want to
+        // randomly drop data for eg socket -> socket splicing" (Linux
+        // splice_direct_to_actor), before the count is looked at
+        if !seeks {
+            return Err(KernelError::InvalidArgument);
+        }
+        if count == 0 {
+            return Ok(0);
+        }
         do_sendfile_to_file(&in_file, pos, &out_file, count)
     }
 }
@@ -740,11 +733,14 @@ fn do_sendfile_to_file(
     out_file: &FileRef,
     count: usize,
 ) -> KernelResult<usize> {
+    if !in_file.ops().can_splice_read(in_file) || !out_file.ops().can_splice_write(out_file) {
+        return Err(KernelError::InvalidArgument);
+    }
     let mut buf = bounce_page()?;
     let mut transferred = 0;
 
     while transferred < count {
-        let to_read = (count - transferred).min(PAGE_SIZE);
+        let to_read = (count - transferred).min(PAGE_SIZE as usize);
 
         // Read from input file
         let at = in_file.get_pos();
@@ -780,9 +776,7 @@ fn do_sendfile_to_file(
     Ok(transferred)
 }
 
-// =============================================================================
 // copy_file_range syscall
-// =============================================================================
 
 /// sys_copy_file_range - copy a range between two regular files in the
 /// kernel (Linux fs/read_write.c copy_file_range, vfs_copy_file_range)
@@ -930,7 +924,7 @@ fn copy_range(
     let mut buf = bounce_page()?;
     let mut copied: u64 = 0;
     while copied < len {
-        let want = ((len - copied) as usize).min(PAGE_SIZE);
+        let want = ((len - copied) as usize).min(PAGE_SIZE as usize);
         let step = fin.pread(&mut buf[..want], pos_in + copied).and_then(|n| {
             if n == 0 {
                 return Ok((0, 0));

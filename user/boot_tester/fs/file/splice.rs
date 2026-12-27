@@ -28,6 +28,19 @@
 //!   longer than a page whole, and one buffer per page touched: a short
 //!   segment across a page boundary into one free slot is partial,
 //!   and a later write does not merge into its buffer (iter_to_pipe)
+//! - TEE_FLAGS: tee with an unknown flag is EINVAL, also for a zero
+//!   length and bad descriptors (the flags come first)
+//! - SENDFILE_APPEND: sendfile to an O_APPEND file is EINVAL, whatever
+//!   the count, and appends nothing (do_splice_direct)
+//! - SENDFILE_STREAM_IN: sendfile from an input that cannot seek (a
+//!   socket) to a file is EINVAL, whatever the count, and takes nothing
+//!   from it; with an offset it is ESPIPE; to a pipe it goes
+//!   (splice_direct_to_actor, splice_file_to_pipe)
+//! - SENDFILE_PIPE_ROOM: sendfile to a pipe waits for room before it
+//!   looks at the count: no reader is EPIPE and a full nonblocking pipe
+//!   EAGAIN for a count of 0 too (splice_file_to_pipe's wait_for_space)
+//! - VMSPLICE_EMPTY: vmsplice of no bytes is 0 without looking at the
+//!   pipe: one with no reader is no EPIPE, a file is no EBADF
 //! - SPLICE_MERGE: only write() makes a mergeable buffer (Linux
 //!   pipe_write): a write after a file-to-pipe splice, a tee or a
 //!   partial pipe-to-pipe move takes its own buffer, one after a whole
@@ -37,11 +50,12 @@ use crate::harness::T;
 use core::ffi::CStr;
 use hk_syscall::SigAction;
 use hk_syscall::{
-    F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC, SIGPIPE, SYS_VMSPLICE, Span,
-    Timespec, sys_close, sys_copy_file_range, sys_exit, sys_fcntl, sys_fork, sys_lseek,
-    sys_nanosleep, sys_open, sys_pipe2, sys_pread64, sys_pwrite64, sys_read, sys_rt_sigaction,
-    sys_sendfile, sys_socketpair, sys_splice, sys_tee, sys_unlink, sys_vmsplice, sys_write,
-    syscall6,
+    CLOCK_MONOTONIC, EFD_NONBLOCK, F_SETFL, IoIn, O_APPEND, O_CREAT, O_NONBLOCK, O_RDWR, O_TRUNC,
+    SEEK_SET, SIGPIPE, SYS_VMSPLICE, Span, Timespec, sys_close, sys_copy_file_range, sys_eventfd2,
+    sys_exit, sys_fcntl, sys_fork, sys_getpid, sys_inotify_init1, sys_lseek, sys_memfd_create,
+    sys_mq_open, sys_mq_unlink, sys_nanosleep, sys_open, sys_pidfd_open, sys_pipe2, sys_pread64,
+    sys_pwrite64, sys_read, sys_rt_sigaction, sys_sendfile, sys_signalfd4, sys_socketpair,
+    sys_splice, sys_tee, sys_timerfd_create, sys_unlink, sys_vmsplice, sys_write, syscall6,
 };
 
 const SRC: &CStr = c"/splice_src";
@@ -63,6 +77,13 @@ pub fn run_tests() {
     splice_wait();
     vmsplice_wait();
     splice_merge();
+    tee_flags();
+    sendfile_append();
+    sendfile_stream_in();
+    sendfile_pipe_room();
+    sendfile_memfd();
+    sendfile_anon_inode();
+    vmsplice_empty();
     sys_unlink(SRC);
     sys_unlink(DST);
 }
@@ -142,6 +163,113 @@ fn splice_args() {
     for fd in [a[0], a[1], b[0], b[1]] {
         close(fd);
     }
+    t.done();
+}
+
+fn tee_flags() {
+    let mut t = T::new(b"TEE_FLAGS");
+    let a = pipe();
+    let b = pipe();
+    sys_write(a[1] as u64, b"xyz");
+    t.eq(b"flags", sys_tee(a[0], b[1], 1, 0x10), EINVAL);
+    t.eq(b"flags, no length", sys_tee(a[0], b[1], 0, 0x10), EINVAL);
+    t.eq(b"flags, bad fds", sys_tee(-1, -1, 1, 0x10), EINVAL);
+    t.eq(b"no length, bad fds", sys_tee(-1, -1, 0, 0), 0);
+    t.eq(b"tee", sys_tee(a[0], b[1], 1, 0), 1);
+    for fd in [a[0], a[1], b[0], b[1]] {
+        close(fd);
+    }
+    t.done();
+}
+
+fn sendfile_append() {
+    let mut t = T::new(b"SENDFILE_APPEND");
+    let src = file(SRC, b"data", 0);
+    let out = file(DST, b"12", O_APPEND);
+    t.eq(b"append", sys_sendfile(out, src, None, 4), EINVAL);
+    t.eq(b"append, no count", sys_sendfile(out, src, None, 0), EINVAL);
+    t.eq(b"size", sys_lseek(out, 0, 2), 2);
+    t.eq(b"input position", sys_lseek(src, 0, 1), 0);
+    close(src);
+    close(out);
+    t.done();
+}
+
+fn sendfile_stream_in() {
+    const AF_UNIX: i32 = 1;
+    // Nonblocking: a read too many is an error, not a wait
+    const STREAM: i32 = 1 | O_NONBLOCK as i32;
+    let mut t = T::new(b"SENDFILE_STREAM_IN");
+    let mut sv = [-1i32; 2];
+    t.eq(b"pair", sys_socketpair(AF_UNIX, STREAM, 0, &mut sv), 0);
+    t.eq(b"queued", sys_write(sv[0] as u64, b"ab"), 2);
+    let out = file(DST, b"", 0);
+    t.eq(b"to a file", sys_sendfile(out, sv[1], None, 1), EINVAL);
+    t.eq(b"no count", sys_sendfile(out, sv[1], None, 0), EINVAL);
+    let mut off: i64 = 0;
+    let r = sys_sendfile(out, sv[1], Some(&mut off), 1);
+    t.eq(b"at an offset", r, ESPIPE);
+    t.eq(b"nothing written", sys_lseek(out, 0, 2), 0);
+    // To a pipe the socket is read
+    let p = pipe();
+    t.eq(b"to a pipe", sys_sendfile(p[1], sv[1], None, 1), 1);
+    let mut b = [0u8; 4];
+    t.eq(b"piped", sys_read(p[0] as u64, &mut b), 1);
+    t.eq(b"left", sys_read(sv[1] as u64, &mut b), 1);
+    t.ok(b"in order", b[0] == b'b', b[0].into());
+    for fd in [sv[0], sv[1], out, p[0], p[1]] {
+        close(fd);
+    }
+    t.done();
+}
+
+fn sendfile_pipe_room() {
+    let mut t = T::new(b"SENDFILE_PIPE_ROOM");
+    let src = file(SRC, b"data", 0);
+    // Room: nothing to send is 0
+    let p = pipe();
+    t.eq(b"room", sys_sendfile(p[1], src, None, 0), 0);
+    close(p[0]);
+    close(p[1]);
+    // Full, and the output does not block
+    let p = full_pipe();
+    sys_fcntl(p[1], F_SETFL, u64::from(O_NONBLOCK));
+    t.eq(b"full", sys_sendfile(p[1], src, None, 0), EAGAIN);
+    t.eq(b"full, a byte", sys_sendfile(p[1], src, None, 1), EAGAIN);
+    // No reader
+    close(p[0]);
+    sigpipe(SigAction::IGN);
+    t.eq(b"no reader", sys_sendfile(p[1], src, None, 0), EPIPE);
+    sigpipe(SigAction::DFL);
+    t.eq(b"input position", sys_lseek(src, 0, 1), 0);
+    close(p[1]);
+    close(src);
+    t.done();
+}
+
+fn vmsplice_empty() {
+    let mut t = T::new(b"VMSPLICE_EMPTY");
+    let p = pipe();
+    close(p[0]);
+    // No reader: a write would be EPIPE
+    sigpipe(SigAction::IGN);
+    let empty: [u8; 0] = [];
+    t.eq(b"no segments", sys_vmsplice(p[1], &[], 0), 0);
+    t.eq(
+        b"empty segment",
+        sys_vmsplice(p[1], &[IoIn::new(&empty)], 0),
+        0,
+    );
+    let out = file(DST, b"", 0);
+    t.eq(b"file", sys_vmsplice(out, &[IoIn::new(&empty)], 0), 0);
+    t.eq(
+        b"byte, no reader",
+        sys_vmsplice(p[1], &[IoIn::new(b"x")], 0),
+        -32,
+    );
+    sigpipe(SigAction::DFL);
+    close(out);
+    close(p[1]);
     t.done();
 }
 
@@ -472,5 +600,145 @@ fn splice_merge() {
     t.eq(b"whole move", pages_after_write(q), 15);
     close(p[0]);
     close(p[1]);
+    t.done();
+}
+
+fn sendfile_memfd() {
+    let mut t = T::new(b"SENDFILE_MEMFD");
+    let mfd = sys_memfd_create(c"sf_memfd", 0) as i32;
+    t.ok(b"memfd_create", mfd >= 0, mfd.into());
+    if mfd < 0 {
+        t.done();
+        return;
+    }
+    t.eq(b"write", sys_write(mfd as u64, b"hello memfd"), 11);
+    t.eq(b"lseek", sys_lseek(mfd, 0, SEEK_SET), 0);
+    let out = file(DST, b"", 0);
+    t.eq(b"null off", sys_sendfile(out, mfd, None, 5), 5);
+    let mut off = 5i64;
+    t.eq(
+        b"explicit off",
+        sys_sendfile(out, mfd, Some(&mut off), 6),
+        6,
+    );
+    t.eq(b"off advanced", off, 11);
+    let mut buf = [0u8; 16];
+    t.eq(b"read back", sys_pread64(out, &mut buf[..11], 0), 11);
+    t.ok(b"contents", &buf[..11] == b"hello memfd", 0);
+    close(out);
+    close(mfd);
+    t.done();
+}
+
+fn sendfile_anon_inode() {
+    let mut t = T::new(b"SENDFILE_ANON_INODE");
+    let out = file(DST, b"", 0);
+    let p = pipe();
+
+    // eventfd: noop_llseek (LSEEK set), no PREAD/PWRITE, no splice_read
+    let efd = sys_eventfd2(1, EFD_NONBLOCK) as i32;
+    t.ok(b"eventfd", efd >= 0, efd.into());
+    if efd >= 0 {
+        let mut off = 0i64;
+        t.eq(
+            b"efd sendfile file",
+            sys_sendfile(out, efd, None, 8),
+            EINVAL,
+        );
+        t.eq(
+            b"efd sendfile pipe",
+            sys_sendfile(p[1], efd, None, 8),
+            EINVAL,
+        );
+        t.eq(
+            b"efd sendfile off",
+            sys_sendfile(out, efd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"efd sendfile zero", sys_sendfile(out, efd, None, 0), 0);
+        t.eq(b"efd lseek noop", sys_lseek(efd, 10, SEEK_SET), 0);
+        let mut b = [0u8; 8];
+        t.eq(b"efd pread", sys_pread64(efd, &mut b, 0), ESPIPE);
+        // Counter must not have been consumed by failed sendfile
+        t.eq(b"efd read", sys_read(efd as u64, &mut b), 8);
+        t.eq(b"efd counter", i64::from_ne_bytes(b), 1);
+        close(efd);
+    }
+
+    // timerfd, signalfd, inotify: same anon_inode contract
+    let tfd = sys_timerfd_create(CLOCK_MONOTONIC, 0) as i32;
+    if tfd >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 8];
+        t.eq(b"tfd sendfile", sys_sendfile(out, tfd, None, 8), EINVAL);
+        t.eq(
+            b"tfd sendfile off",
+            sys_sendfile(out, tfd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"tfd pread", sys_pread64(tfd, &mut b, 0), ESPIPE);
+        close(tfd);
+    }
+
+    let mask = 0u64;
+    let sfd = sys_signalfd4(-1, &mask, 8, 0) as i32;
+    if sfd >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 8];
+        t.eq(b"sfd sendfile", sys_sendfile(out, sfd, None, 8), EINVAL);
+        t.eq(
+            b"sfd sendfile off",
+            sys_sendfile(out, sfd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"sfd pread", sys_pread64(sfd, &mut b, 0), ESPIPE);
+        close(sfd);
+    }
+
+    let ifd = sys_inotify_init1(0) as i32;
+    if ifd >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 8];
+        t.eq(b"ifd sendfile", sys_sendfile(out, ifd, None, 8), EINVAL);
+        t.eq(
+            b"ifd sendfile off",
+            sys_sendfile(out, ifd, Some(&mut off), 8),
+            ESPIPE,
+        );
+        t.eq(b"ifd pread", sys_pread64(ifd, &mut b, 0), ESPIPE);
+        close(ifd);
+    }
+
+    // pidfd: non-seekable (no LSEEK)
+    let pidfd = sys_pidfd_open(sys_getpid() as i32, 0) as i32;
+    if pidfd >= 0 {
+        t.eq(b"pidfd lseek", sys_lseek(pidfd, 0, SEEK_SET), ESPIPE);
+        t.eq(
+            b"pidfd sendfile zero",
+            sys_sendfile(out, pidfd, None, 0),
+            EINVAL,
+        );
+        close(pidfd);
+    }
+
+    // mqueue: seekable + positional (pread works), but no splice_read
+    let mq = sys_mq_open(c"/sf_mq_test", (O_RDWR | O_CREAT) as i32, 0o600, None) as i32;
+    if mq >= 0 {
+        let mut off = 0i64;
+        let mut b = [0u8; 64];
+        t.eq(b"mq sendfile", sys_sendfile(out, mq, None, 8), EINVAL);
+        t.eq(
+            b"mq sendfile off",
+            sys_sendfile(out, mq, Some(&mut off), 8),
+            EINVAL,
+        );
+        t.ok(b"mq pread", sys_pread64(mq, &mut b, 0) > 0, 0);
+        close(mq);
+        let _ = sys_mq_unlink(c"/sf_mq_test");
+    }
+
+    close(p[0]);
+    close(p[1]);
+    close(out);
     t.done();
 }

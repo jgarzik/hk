@@ -58,6 +58,7 @@ use alloc::vec::Vec;
 use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::mm::PAGE_SIZE;
 use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
@@ -564,11 +565,10 @@ impl PacketSock {
 /// (hdr_len), and what fragments of a page each could not hold, the first
 /// of them perhaps the rest of one begun
 fn linear(len: usize, hint: usize) -> usize {
-    const PAGE: usize = 4096;
-    if NET_SKB_PAD + ETH_HLEN + len < PAGE {
+    if NET_SKB_PAD + ETH_HLEN + len < PAGE_SIZE as usize {
         return len;
     }
-    let over = len.saturating_sub((MAX_SKB_FRAGS - 1) * PAGE);
+    let over = len.saturating_sub((MAX_SKB_FRAGS - 1) * PAGE_SIZE as usize);
     hint.max(ETH_HLEN).max(over).min(len)
 }
 
@@ -787,10 +787,14 @@ impl ProtoOps for PacketSock {
         let len = total - vnet;
         let mtu = dev.mtu() as usize;
         let gso = hdr.gso_type != 0;
+        // The link header is the sender's on a SOCK_RAW socket, and
+        // counts beside the MTU there only (Linux packet_snd's reserve)
+        let raw = self.sk.stype == SOCK_RAW;
+        let reserve = if raw { ETH_HLEN } else { 0 };
         let max_len = if gso {
             usize::from(u16::MAX) + ETH_HLEN + VLAN_HLEN
         } else {
-            mtu + ETH_HLEN + VLAN_HLEN
+            mtu + reserve + VLAN_HLEN
         };
         if len > max_len {
             return Err(KernelError::MessageTooLong);
@@ -798,7 +802,6 @@ impl ProtoOps for PacketSock {
         self.sk.wmem_wait(flags & MSG_DONTWAIT != 0)?;
         let data = m.data.take_at(vnet, len)?;
         // dev_validate_header: a whole Ethernet header
-        let raw = self.sk.stype == SOCK_RAW;
         if raw && len < ETH_HLEN {
             return Err(KernelError::InvalidArgument);
         }
@@ -806,7 +809,6 @@ impl ProtoOps for PacketSock {
         if vnet != 0 {
             vnet::to_skb(&hdr, &mut skb)?;
         }
-        let reserve = if raw { ETH_HLEN } else { 0 };
         if !gso && len > mtu + reserve && !extra_vlan_allowed(&dev, skb.head()) {
             return Err(KernelError::MessageTooLong);
         }

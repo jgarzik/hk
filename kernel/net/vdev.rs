@@ -11,7 +11,7 @@
 //!
 //! ## Locking
 //!
-//! `VethOps.peer` is a leaf `spin::RwLock<Weak<NetDevice>>`, thread context
+//! `VethOps.peer` is a leaf `sync::SpinRwLock<Weak<NetDevice>>`, thread context
 //! only: read under `NetDevice.ops` (transmit, open, stop, iflink) and written
 //! under RTNL (pair creation and `detach_peer`). Peer upgrades and carrier
 //! updates always run after dropping the lock.
@@ -86,10 +86,6 @@ impl NetDeviceOps for DummyOps {
         Ok(())
     }
 
-    fn mac_address(&self) -> [u8; 6] {
-        [0; 6]
-    }
-
     fn mtu(&self) -> u32 {
         1500
     }
@@ -109,7 +105,7 @@ impl NetDeviceOps for DummyOps {
     }
 
     /// Linux dummy_change_carrier
-    fn change_carrier(&self, dev: &NetDevice, on: bool) -> Result<(), KernelError> {
+    fn change_carrier(&self, dev: &Arc<NetDevice>, on: bool) -> Result<(), KernelError> {
         if on {
             dev.netif_carrier_on();
         } else {
@@ -135,7 +131,7 @@ impl NetDeviceOps for DummyOps {
 /// Construct a new unregistered `dummy` device.
 pub fn new_dummy(name: String, mac: [u8; 6]) -> Result<Arc<NetDevice>, KernelError> {
     let ops = try_arc(DummyOps)?;
-    try_arc(NetDevice::new(name, mac, LinkInfo::DUMMY, ops))
+    NetDevice::try_new_arc(name, mac, LinkInfo::DUMMY, ops)
 }
 
 /// Driver operations for one end of a `veth` pair (Linux
@@ -213,10 +209,6 @@ impl NetDeviceOps for VethOps {
         Ok(())
     }
 
-    fn mac_address(&self) -> [u8; 6] {
-        [0; 6]
-    }
-
     fn features(&self) -> u64 {
         // Linux VETH_FEATURES
         features::SG | features::HW_CSUM | features::RXCSUM | features::GSO_SOFTWARE
@@ -230,7 +222,7 @@ impl NetDeviceOps for VethOps {
         ETH_MAX_MTU
     }
 
-    fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
+    fn open(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         let peer = self.peer().ok_or(KernelError::NotConnected)?;
         if peer.is_up() {
             dev.netif_carrier_on();
@@ -239,7 +231,7 @@ impl NetDeviceOps for VethOps {
         Ok(())
     }
 
-    fn stop(&self, dev: &NetDevice) -> Result<(), KernelError> {
+    fn stop(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         dev.netif_carrier_off();
         if let Some(peer) = self.peer() {
             peer.netif_carrier_off();
@@ -310,18 +302,18 @@ pub fn new_veth_pair(
 ) -> Result<(Arc<NetDevice>, Arc<NetDevice>), KernelError> {
     let ops_a = try_arc(VethOps::new())?;
     let ops_b = try_arc(VethOps::new())?;
-    let dev_a = try_arc(NetDevice::new(
+    let dev_a = NetDevice::try_new_arc(
         name,
         mac,
         LinkInfo::ETHER,
         Arc::clone(&ops_a) as Arc<dyn NetDeviceOps>,
-    ))?;
-    let dev_b = try_arc(NetDevice::new(
+    )?;
+    let dev_b = NetDevice::try_new_arc(
         peer_name,
         peer_mac,
         LinkInfo::ETHER,
         Arc::clone(&ops_b) as Arc<dyn NetDeviceOps>,
-    ))?;
+    )?;
     dev_a.init_carrier_off();
     dev_b.init_carrier_off();
     ops_a.set_peer(&dev_b);

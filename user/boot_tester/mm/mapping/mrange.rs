@@ -38,6 +38,13 @@
 //! - MLOCK_LIMIT: without CAP_IPC_LOCK, RLIMIT_MEMLOCK counts the pages
 //!   locked: relocking costs nothing, unlocking one page of a locked VMA
 //!   gives back exactly one page (ENOMEM past the limit)
+//! - MLOCK_SPECIAL: mlock of a special mapping (the AIO ring,
+//!   VM_DONTEXPAND) succeeds and locks nothing: VmLck does not move
+//!   (Linux mlock_fixup: vma_supports_mlock)
+//! - BRK_MLOCKALL: under mlockall(MCL_FUTURE) the heap grows locked: the
+//!   new pages are counted in VmLck and resident; growth past
+//!   RLIMIT_MEMLOCK leaves the break; a shrink gives the count back
+//!   (Linux check_brk_limits, do_brk_flags)
 //! - MUNMAP_ARGS: an unaligned start, length 0, or a range not inside
 //!   user space (past or straddling top, wrapping) is EINVAL with
 //!   nothing unmapped; holes are fine, partial ranges split the VMA
@@ -72,9 +79,9 @@ use hk_syscall::{
     MADV_COLD, MADV_DODUMP, MADV_DOFORK, MADV_DONTDUMP, MADV_DONTFORK, MADV_DONTNEED, MADV_FREE,
     MADV_KEEPONFORK, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM, MADV_REMOVE, MADV_WILLNEED,
     MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE, MAP_POPULATE, MAP_PRIVATE,
-    MAP_SHARED, MCL_CURRENT, MLOCK_ONFAULT, MS_ASYNC, MS_INVALIDATE, MS_SYNC, O_RDONLY, PROT_NONE,
-    PROT_READ, PROT_WRITE, RLIMIT_DATA, RLIMIT_MEMLOCK, RLimit, SYS_MINCORE, sys_close, sys_exit,
-    sys_fork, sys_mincore, sys_mlock, sys_mlock2, sys_mlockall, sys_msync, sys_munlock,
+    MAP_SHARED, MCL_CURRENT, MCL_FUTURE, MLOCK_ONFAULT, MS_ASYNC, MS_INVALIDATE, MS_SYNC, O_RDONLY,
+    PROT_NONE, PROT_READ, PROT_WRITE, RLIMIT_DATA, RLIMIT_MEMLOCK, RLimit, SYS_MINCORE, sys_close,
+    sys_exit, sys_fork, sys_mincore, sys_mlock, sys_mlock2, sys_mlockall, sys_msync, sys_munlock,
     sys_munlockall, sys_munmap, sys_open, sys_read, sys_setrlimit, sys_wait4, syscall6,
 };
 
@@ -101,8 +108,10 @@ pub fn run_tests() {
     mremap_grow_locked();
     mlock_holes();
     mlock_limit();
+    mlock_special();
     munmap_args();
     brk_args();
+    brk_mlockall();
     mprotect_args();
     msync_args();
     mincore_args();
@@ -804,6 +813,40 @@ fn mlock_limit_child() -> i64 {
     0
 }
 
+/// VmLck of /proc/self/status in kB, -1 if missing
+fn vm_lck() -> i64 {
+    let mut b = [0u8; 4096];
+    let n = crate::helpers::read_file(c"/proc/self/status", &mut b).max(0) as usize;
+    let key = b"VmLck:";
+    let Some(l) = b[..n].split(|&c| c == b'\n').find(|l| l.starts_with(key)) else {
+        return -1;
+    };
+    l.iter()
+        .filter(|c| c.is_ascii_digit())
+        .fold(0, |v, &c| v * 10 + i64::from(c - b'0'))
+}
+
+fn mlock_special() {
+    const NAME: &[u8] = b"MLOCK_SPECIAL";
+    let mut ctx = 0u64;
+    if hk_syscall::sys_io_setup(1, &mut ctx) != 0 {
+        return report_code(NAME, -1);
+    }
+    // The context id is the address of its ring
+    let before = vm_lck();
+    let r = sys_mlock(ctx, P);
+    let after = vm_lck();
+    sys_munlock(ctx, P);
+    // SAFETY: the context made above, not used again
+    unsafe { hk_syscall::sys_io_destroy(ctx) };
+    let code = match (r, before >= 0 && after == before) {
+        (0, true) => 0,
+        (0, false) => 1,
+        _ => 2,
+    };
+    report_code(NAME, code);
+}
+
 // ============================================================================
 // munmap, brk, mprotect, msync, mincore
 // ============================================================================
@@ -857,6 +900,68 @@ fn munmap_args() {
 fn brk_args() {
     const NAME: &[u8] = b"BRK_ARGS";
     report_code(NAME, child(&|| brk_child() == 0));
+}
+
+fn brk_mlockall() {
+    const NAME: &[u8] = b"BRK_MLOCKALL";
+    report_code(NAME, child(&|| brk_mlockall_child() == 0));
+}
+
+/// In a child: no capabilities, room for six more locked pages
+fn brk_mlockall_child() -> i64 {
+    let vm = Space::new();
+    // SAFETY: this program has no allocator
+    let mut heap = unsafe { Heap::take() };
+    let cur = Heap::end() as u64;
+    let base = up(cur);
+    let l0 = vm_lck();
+    let lim = RLimit {
+        rlim_cur: l0.max(0) as u64 * 1024 + 6 * P,
+        rlim_max: l0.max(0) as u64 * 1024 + 6 * P,
+    };
+    if l0 < 0
+        || !crate::net::netlink::messages::drop_caps()
+        || sys_setrlimit(RLIMIT_MEMLOCK, &lim) != 0
+        || sys_mlockall(MCL_FUTURE) != 0
+    {
+        return fail_at(1, l0);
+    }
+    // Two pages: locked, counted, and faulted in
+    if heap.brk(base + 2 * P) as u64 != base + 2 * P {
+        return fail_at(2, Heap::end());
+    }
+    let mut v = [0u8; 2];
+    if vm_lck() != l0 + 8 || !locked(&vm, base) || !locked(&vm, base + P) {
+        return fail_at(3, vm_lck() - l0);
+    }
+    if sys_mincore(base, 2 * P, &mut v) != 0 || v[0] & 1 == 0 || v[1] & 1 == 0 {
+        return fail_at(4, i64::from(v[0]) * 2 + i64::from(v[1]));
+    }
+    // Six more do not fit (eight locked); four do
+    if heap.brk(base + 8 * P) as u64 != base + 2 * P || vm_lck() != l0 + 8 {
+        return fail_at(5, vm_lck() - l0);
+    }
+    if heap.brk(base + 6 * P) as u64 != base + 6 * P || vm_lck() != l0 + 24 {
+        return fail_at(6, vm_lck() - l0);
+    }
+    // A shrink gives back what it unmaps
+    if heap.brk(base + P) as u64 != base + P || vm_lck() != l0 + 4 {
+        return fail_at(7, vm_lck() - l0);
+    }
+    if heap.brk(cur) as u64 != cur || vm_lck() != l0 {
+        return fail_at(8, vm_lck() - l0);
+    }
+    0
+}
+
+/// `step`, having printed it with the value that was wrong
+fn fail_at(step: i64, got: i64) -> i64 {
+    print(b"BRK_MLOCKALL: step ");
+    print_num(step);
+    print(b" got ");
+    print_num(got);
+    println(b"");
+    step
 }
 
 /// `x` rounded up to a page

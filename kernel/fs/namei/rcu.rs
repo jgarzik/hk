@@ -764,22 +764,21 @@ impl Nd<'_> {
                 }
             }
             let step = match got {
-                Some((child, inode, seq)) => {
+                Some(hit) => {
                     let flags = match (last, more) {
                         (true, _) => WALK_TRAILING,
                         (false, true) => WALK_MORE,
                         (false, false) => 0,
                     };
-                    self.step_into_rcu(rc, &mut cur, child, inode, seq, flags, f, puts)?
+                    self.step_into_rcu(rc, &mut cur, hit, flags, f, puts)?
                 }
                 None if dot => Step::On,
                 None => {
                     // handle_dots: follow_dotdot_rcu, step_into with
                     // WALK_NOFOLLOW, then a scoped walk's check
                     let (d, seq) = self.follow_dotdot_rcu(rc, &mut cur, f)?;
-                    let inode = d.d_inode_rcu(rc.g);
-                    let s =
-                        self.step_into_rcu(rc, &mut cur, d, inode, seq, WALK_NOFOLLOW, f, puts)?;
+                    let hit = (d, d.d_inode_rcu(rc.g), seq);
+                    let s = self.step_into_rcu(rc, &mut cur, hit, WALK_NOFOLLOW, f, puts)?;
                     if matches!(s, Step::On) {
                         self.recheck()?;
                     }
@@ -824,7 +823,6 @@ impl Nd<'_> {
     /// path's), with the link stack held on the caller's stack (Linux
     /// try_to_unlazy's legitimize_links; ECHILD if a link moved, and the
     /// lookup starts over in ref mode); no body is copied
-    #[allow(clippy::too_many_arguments)]
     fn lazy<'p>(
         &self,
         to: To,
@@ -922,21 +920,19 @@ impl Nd<'_> {
         Ok(Ok((child, inode, seq)))
     }
 
-    /// step_into under LOOKUP_RCU: onto `child` (its `d_seq` was
-    /// `seq` when `inode` was read), across what is mounted on it,
-    /// unless it is a symlink to follow (`flags`: WALK_*)
-    #[allow(clippy::too_many_arguments)]
+    /// step_into under LOOKUP_RCU: onto the child `hit` names (its
+    /// `d_seq` was the sample when its inode was read), across what is
+    /// mounted on it, unless it is a symlink to follow (`flags`: WALK_*)
     fn step_into_rcu<'g>(
         &self,
         rc: &Rcu<'g>,
         cur: &mut RcuPath<'g>,
-        child: &'g Dentry,
-        inode: Option<&'g Inode>,
-        seq: u32,
+        hit: Hit<'g>,
         flags: u8,
         f: LookupFlags,
         puts: &mut Puts,
     ) -> Result<Step<'g>, KernelError> {
+        let (child, inode, seq) = hit;
         // handle_mounts: what is mounted on it crossed in RCU mode, else
         // try_to_unlazy_next and traverse_mounts in ref mode
         let (mut mnt, mut d, mut seq, mut inode) = (cur.mnt, child, seq, inode);
@@ -1074,7 +1070,6 @@ impl Nd<'_> {
     /// the link held (try_to_unlazy after legitimize_links): an atime
     /// to update, a body only ref mode can give (ECHILD), or a stack
     /// level that could not be allocated.
-    #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn pick_link_rcu<'g>(
         &self,

@@ -45,10 +45,6 @@ pub struct ShrinkControl {
 
 /// Object-cache shrinker interface (Linux `struct shrinker`)
 pub trait Shrinker: Send + Sync {
-    /// Human-readable name for diagnostics
-    #[expect(dead_code, reason = "diagnostic name implemented by fs shrinkers")]
-    fn name(&self) -> &'static str;
-
     /// Estimate of currently freeable objects (or `0` / `SHRINK_EMPTY`)
     fn count_objects(&self, sc: &ShrinkControl) -> usize;
 
@@ -235,9 +231,6 @@ mod tests {
     }
 
     impl Shrinker for FakeShrinker {
-        fn name(&self) -> &'static str {
-            "fake"
-        }
         fn count_objects(&self, _sc: &ShrinkControl) -> usize {
             self.avail.load(Ordering::Relaxed)
         }

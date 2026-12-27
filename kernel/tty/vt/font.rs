@@ -9,6 +9,7 @@ use core::sync::atomic::Ordering;
 
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
 use crate::util::error::KernelError;
+use crate::util::pod::{slice_bytes, slice_bytes_mut};
 
 use super::consolemap::{
     UNI_DIRECT_BASE, default_unimap_pairs, get_user_uniscrnmap, set_user_scrnmap,
@@ -18,9 +19,7 @@ use super::switch::{VT_EVENT_RESIZE, vt_event_post};
 use super::vc::VcState;
 use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vt_tty_ptr};
 
-// =============================================================================
 // Linux uapi constants & structs (include/uapi/linux/kd.h)
-// =============================================================================
 
 pub const KD_FONT_OP_SET: u32 = 0;
 pub const KD_FONT_OP_GET: u32 = 1;
@@ -89,9 +88,7 @@ pub struct FontSetResult {
     pub new_size: Option<(usize, usize)>,
 }
 
-// =============================================================================
 // Colormap (`GIO_CMAP` / `PIO_CMAP`)
-// =============================================================================
 
 /// Read the global 16-color VGA palette (48 RGB bytes, Linux `con_get_cmap`).
 pub fn con_get_cmap(arg: u64) -> Result<(), KernelError> {
@@ -135,9 +132,7 @@ pub fn con_set_cmap(arg: u64, perm: bool) -> Result<(), KernelError> {
     Ok(())
 }
 
-// =============================================================================
 // Screen maps (`GIO_SCRNMAP` / `PIO_SCRNMAP` / `GIO_UNISCRNMAP` / `PIO_UNISCRNMAP`)
-// =============================================================================
 
 pub fn con_get_scrnmap(arg: u64) -> Result<(), KernelError> {
     let fg = FG_CONSOLE.load(Ordering::Acquire);
@@ -185,9 +180,7 @@ pub fn con_get_uniscrnmap(arg: u64) -> Result<(), KernelError> {
         let _g = CONSOLE_SEM.lock();
         *umap = get_user_uniscrnmap();
     }
-    // SAFETY: `[u16; 256]` is 512 initialized native-endian bytes with no padding.
-    let bytes = unsafe { core::slice::from_raw_parts(umap.as_ptr().cast::<u8>(), 512) };
-    copy_to_user(arg, bytes)?;
+    copy_to_user(arg, slice_bytes(&umap[..]))?;
     Ok(())
 }
 
@@ -196,17 +189,13 @@ pub fn con_set_uniscrnmap(arg: u64, perm: bool) -> Result<(), KernelError> {
         return Err(KernelError::NotPermitted);
     }
     let mut umap = crate::util::kalloc::try_box_array(|| 0u16)?;
-    // SAFETY: `[u16; 256]` is 512 writable bytes with no padding.
-    let bytes = unsafe { core::slice::from_raw_parts_mut(umap.as_mut_ptr().cast::<u8>(), 512) };
-    copy_from_user(bytes, arg, 512)?;
+    copy_from_user(slice_bytes_mut(&mut umap[..]), arg, 512)?;
     let _g = CONSOLE_SEM.lock();
     set_user_uniscrnmap(*umap);
     Ok(())
 }
 
-// =============================================================================
 // Unicode-to-font maps (`GIO_UNIMAP` / `PIO_UNIMAP` / `PIO_UNIMAPCLR`)
-// =============================================================================
 
 type SharedUnimap = alloc::sync::Arc<Vec<(u16, u16)>>;
 
@@ -392,9 +381,7 @@ pub fn con_get_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
     Ok(())
 }
 
-// =============================================================================
 // Font operations (`KDFONTOP`)
-// =============================================================================
 
 pub fn con_font_op(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelError> {
     let mut op: ConsoleFontOp = get_user(arg)?;

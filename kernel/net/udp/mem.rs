@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicIsize, AtomicUsize, Ordering};
 use crate::util::error::KernelError;
 
 /// Accounting quantum (Linux PAGE_SIZE)
-pub const QUANTUM: usize = 4096;
+pub const QUANTUM: usize = crate::mm::PAGE_SIZE as usize;
 
 /// Pages held by all UDP sockets, less what the CPUs' reserves hold
 /// (Linux udp_memory_allocated)

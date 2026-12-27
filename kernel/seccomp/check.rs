@@ -13,6 +13,7 @@ use super::{
     SECCOMP_RET_KILL_THREAD, SECCOMP_RET_LOG, SECCOMP_RET_TRACE, SECCOMP_RET_TRAP,
     SECCOMP_RET_USER_NOTIF, SeccompData, current_audit_arch,
 };
+use crate::util::error::KernelError;
 
 /// What seccomp decides for one syscall (Linux __seccomp_filter,
 /// __secure_computing_strict)
@@ -86,7 +87,7 @@ fn verdict(result: u32) -> Verdict {
         SECCOMP_RET_TRACE => Verdict::Trace(result & SECCOMP_RET_DATA),
         // No listener (hk has no seccomp user notification): ENOSYS,
         // the syscall skipped
-        SECCOMP_RET_USER_NOTIF => Verdict::Ret(-38),
+        SECCOMP_RET_USER_NOTIF => Verdict::Ret(KernelError::NotImplemented.sysret()),
         SECCOMP_RET_KILL_THREAD => Verdict::KillThread,
         _ => Verdict::KillProcess,
     }
@@ -145,7 +146,7 @@ fn secure_computing_in(regs: &crate::arch::UserFrame, nr: u64, recheck: bool) ->
 fn trace(regs: &crate::arch::UserFrame, data: u32) -> Option<u64> {
     use crate::task::ptrace::{PTRACE_EVENT_SECCOMP, ptrace_event, ptrace_event_enabled};
     if !ptrace_event_enabled(PTRACE_EVENT_SECCOMP) {
-        return Some(-38i64 as u64);
+        return Some(KernelError::NotImplemented.sysret() as u64);
     }
     ptrace_event(PTRACE_EVENT_SECCOMP, u64::from(data));
     regs.sync_syscall_args();

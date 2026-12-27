@@ -10,6 +10,4 @@ pub mod acpi;
 pub mod dma;
 pub mod mmio;
 pub mod pci;
-#[cfg(target_arch = "x86_64")]
-pub mod serial;
 pub mod swiotlb;

@@ -30,7 +30,7 @@ use crate::mm::cache::filemap::{self, AddressSpace, Aops};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
-use crate::util::list::WeakList;
+use crate::util::list::ArcList;
 
 use super::fs_abi::{
     HK_ATTR_ATIME, HK_ATTR_ATIME_SET, HK_ATTR_BLKSIZE, HK_ATTR_BLOCKS, HK_ATTR_CTIME,
@@ -50,7 +50,7 @@ fn ts_to_hk(ts: Timespec) -> HkTimespec {
     }
 }
 
-fn hk_to_ts(ts: HkTimespec) -> Timespec {
+pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
     Timespec {
         sec: ts.sec,
         nsec: ts.nsec.clamp(0, 999_999_999) as u32,
@@ -513,9 +513,7 @@ fn mod_get_block_bmap_trampoline(
     fs.call_get_block(inode, iblock, bh, create)
 }
 
-// ============================================================================
 // Aops (page cache via buffer heads & mpage)
-// ============================================================================
 
 struct ModAops;
 
@@ -540,7 +538,7 @@ impl Aops for ModAops {
                 core::ptr::from_ref(inode).cast::<HkInode>(),
                 index,
                 page.virt_mut_ptr(),
-                1 << crate::mm::alloc::page::PAGE_SHIFT,
+                1 << crate::mm::PAGE_SHIFT,
             );
             if rc > 0 {
                 filemap::set_uptodate(pa.as_u64());
@@ -629,9 +627,7 @@ impl Aops for ModAops {
     }
 }
 
-// ============================================================================
 // ExportOps
-// ============================================================================
 
 struct ModExportOps;
 
@@ -691,9 +687,7 @@ impl ExportOps for ModExportOps {
     }
 }
 
-// ============================================================================
 // SuperOps
-// ============================================================================
 
 struct ModSuperOps {
     has_export: bool,
@@ -819,9 +813,7 @@ impl SuperOps for ModSuperOps {
     }
 }
 
-// ============================================================================
 // InodeOps
-// ============================================================================
 
 struct ModInodeOps {
     maps_cache: bool,
@@ -916,7 +908,7 @@ impl InodeOps for ModInodeOps {
             name.as_ptr(),
             name.len(),
             mode.raw(),
-            rdev.to_user(),
+            u64::from(rdev.to_user()),
             &raw mut err,
         );
         if ptr.is_null() {
@@ -1189,9 +1181,7 @@ impl InodeOps for ModInodeOps {
     }
 }
 
-// ============================================================================
 // FileOps
-// ============================================================================
 
 struct ModFileOps;
 
@@ -1323,9 +1313,7 @@ impl FileOps for ModFileOps {
     }
 }
 
-// ============================================================================
 // Registration & mount trampoline
-// ============================================================================
 
 fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     // Acquire the module reference while holding `MOD_FS_LIST.lock()` so a
@@ -1395,7 +1383,7 @@ pub(crate) fn register_mod_fs(ops: HkFsOps) -> Result<*mut ModFsReg, KernelError
         mount: mod_fs_mount,
         kill_sb: kill_block_super,
         owner: owner.clone(),
-        fs_supers: FsSupers::new(WeakList::new()),
+        fs_supers: FsSupers::new(ArcList::new()),
     })?;
     let mfs = try_arc(ModuleFs {
         ops,
@@ -1461,8 +1449,4 @@ pub(crate) unsafe fn unregister_mod_fs(handle: *mut ModFsReg) -> Result<(), Kern
     drop(removed);
     drop(reg);
     res
-}
-
-pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
-    hk_to_ts(ts)
 }

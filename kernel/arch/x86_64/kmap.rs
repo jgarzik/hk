@@ -20,13 +20,15 @@
 
 use crate::arch::{IoremapOps, KmapOps};
 use crate::mm::pgtable::swapper::{idx, next, pa_symbol, set_direct_end, swapper, swapper_phys};
+use crate::util::bitmap;
 
 use super::X86_64Arch;
 use super::paging::{
-    KERNEL_MAP, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_OFFSET, PAGE_PRESENT, PAGE_SIZE, PAGE_WRITABLE,
-    RawPageTable, VMALLOC_START, VMEMMAP_START, phys_to_virt_table,
+    KERNEL_MAP, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_OFFSET, PAGE_PRESENT, PAGE_WRITABLE, RawPageTable,
+    VMALLOC_START, VMEMMAP_START, phys_to_virt_table,
 };
 use crate::arch::x86_64::multiboot2;
+use crate::mm::PAGE_SIZE;
 
 /// Page-table pages for the boot-built kernel half
 const POOL_PAGES: usize = 64;
@@ -72,9 +74,9 @@ trait RamMap {
         self.each(&mut |s, e| {
             let (s, e) = (s.max(base), e.min(base + SZ_1G));
             if s < e {
-                for i in (s - base) / SZ_2M..(e - base).div_ceil(SZ_2M) {
-                    set[i as usize / 64] |= 1 << (i % 64);
-                }
+                // Both below 512: the range lies in one gigabyte
+                let (lo, hi) = ((s - base) / SZ_2M, (e - base).div_ceil(SZ_2M));
+                bitmap::set(&mut set, lo as usize, (hi - lo) as usize);
             }
         });
         set
@@ -117,7 +119,7 @@ fn direct_pages(ram: &dyn RamMap, gb: bool, cap: u64, mut page: impl FnMut(u64, 
         } else {
             for i in 0..512u64 {
                 let p = base + i * SZ_2M;
-                if p < cap && set[i as usize / 64] & (1 << (i % 64)) != 0 {
+                if p < cap && bitmap::test_bit(&set, i as usize) {
                     page(p, false);
                 }
             }

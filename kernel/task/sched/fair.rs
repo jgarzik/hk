@@ -47,7 +47,7 @@ pub fn weight(se: &SchedEntity) -> u64 {
 /// The base slice in ns (Linux sysctl_sched_base_slice, 0.75 ms scaled
 /// by 1 + log2 of the CPUs up to 8: sched_update_scaling)
 pub fn base_slice() -> u64 {
-    let n = crate::cpu::nr_cpu_ids().clamp(1, 8);
+    let n = crate::cpu::num_online_cpus().clamp(1, 8);
     750_000 * (1 + u64::from(n.ilog2()))
 }
 

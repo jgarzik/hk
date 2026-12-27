@@ -142,13 +142,15 @@ unsafe fn do_request_firmware(
     warn: bool,
 ) -> *mut HkFirmware {
     if name.is_null() || name_len == 0 {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller guarantees `name..name+name_len` is valid readable memory.
     let bytes = unsafe { core::slice::from_raw_parts(name, name_len) };
     let Ok(name_str) = core::str::from_utf8(bytes) else {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     };
     let res = if warn {
@@ -160,12 +162,14 @@ unsafe fn do_request_firmware(
         Ok(fw) => match try_box(fw) {
             Ok(b) => Box::into_raw(b).cast::<HkFirmware>(),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 core::ptr::null_mut()
             }
         },
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }

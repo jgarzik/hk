@@ -149,17 +149,12 @@ pub struct FibNhCfg {
 
 /// The hash that picks a path: of the addresses alone, so that every
 /// fragment and every connection of two hosts goes one way (Linux
-/// fib_multipath_hash, fib_multipath_hash_policy 0)
+/// fib_multipath_hash, fib_multipath_hash_policy 0: flow_hash_from_keys,
+/// SipHash under the boot secret), per namespace by `mix`
 fn ecmp_hash(key: &FlowKey, mix: u32) -> u32 {
-    let mut h = mix ^ 0x9e37_79b9;
-    for v in [key.saddr.0, key.daddr.0] {
-        h ^= v;
-        h = h.wrapping_mul(0x85eb_ca6b);
-        h ^= h >> 13;
-        h = h.wrapping_mul(0xc2b2_ae35);
-        h ^= h >> 16;
-    }
-    h
+    let addrs = (u64::from(key.saddr.0) << 32) | u64::from(key.daddr.0);
+    // Truncation intended: Linux's flow hash is the low word
+    super::port::secure_hash(0x6563_6d70, &[u64::from(mix), addrs]) as u32
 }
 
 /// One route (Linux fib_alias + fib_info + fib_nh\[0..N\] or nexthop object):
@@ -1202,22 +1197,33 @@ pub fn fib_table_delete(
     Ok(())
 }
 
+/// Whose routes `fib_magic` makes (Linux fib_magic's `ifa`: its
+/// device's namespace and ifindex, and `prim`, the local address of the
+/// subnet's primary, the routes' preferred source)
+struct Magic<'a> {
+    rtnl: &'a RtnlGuard,
+    net: &'a NetNamespace,
+    dev: &'a NetDevice,
+    prim: Ipv4Addr,
+}
+
 /// Add or delete a route an address implies (Linux fib_magic): unicast
-/// goes to the main table, the other types to local; preferred source
-/// `prim` (the local address of the subnet's primary). Failures are
+/// goes to the main table, the other types to local. Failures are
 /// ignored, as Linux does.
-#[allow(clippy::too_many_arguments)]
 fn fib_magic(
-    rtnl: &RtnlGuard,
-    net: &NetNamespace,
+    m: &Magic<'_>,
     add: bool,
     rtype: RouteType,
     dst: Ipv4Addr,
     dst_len: u8,
-    dev: &NetDevice,
-    prim: Ipv4Addr,
     priority: u32,
 ) {
+    let Magic {
+        rtnl,
+        net,
+        dev,
+        prim,
+    } = *m;
     let cfg = FibConfig {
         table: if rtype == RouteType::Unicast {
             RT_TABLE_MAIN
@@ -1274,8 +1280,13 @@ pub fn fib_add_ifaddr(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, ifa
     } else {
         ifa.local
     };
-    let magic =
-        |rtype, dst, len, prio| fib_magic(rtnl, net, true, rtype, dst, len, dev, prim, prio);
+    let m = Magic {
+        rtnl,
+        net,
+        dev,
+        prim,
+    };
+    let magic = |rtype, dst, len, prio| fib_magic(&m, true, rtype, dst, len, prio);
     magic(RouteType::Local, addr, 32, 0);
     if !dev.is_up() {
         return;
@@ -1324,19 +1335,14 @@ pub fn fib_modify_prefix_metric(
     } else {
         RouteType::Unicast
     };
-    let (len, prim) = (ifa.prefixlen, ifa.local);
-    fib_magic(rtnl, net, true, t, prefix, len, dev, prim, new_metric);
-    fib_magic(
+    let m = Magic {
         rtnl,
         net,
-        false,
-        t,
-        prefix,
-        len,
         dev,
-        prim,
-        ifa.rt_priority(),
-    );
+        prim: ifa.local,
+    };
+    fib_magic(&m, true, t, prefix, ifa.prefixlen, new_metric);
+    fib_magic(&m, false, t, prefix, ifa.prefixlen, ifa.rt_priority());
 }
 
 /// Which of a deleted address's routes another address of the device
@@ -1471,7 +1477,13 @@ pub fn fib_del_ifaddr(
     let mask = ifa.mask();
     let brd = Ipv4Addr(ifa.address.0 | !mask.0);
     let any = Ipv4Addr(ifa.address.0 & mask.0);
-    let del = |rtype, dst, len| fib_magic(rtnl, net, false, rtype, dst, len, dev, scan.prim, 0);
+    let m = Magic {
+        rtnl,
+        net,
+        dev,
+        prim: scan.prim,
+    };
+    let del = |rtype, dst, len| fib_magic(&m, false, rtype, dst, len, 0);
     let mut subnet = false;
     if !ifa.is_secondary() && !any.is_unspecified() && (any != ifa.local || ifa.prefixlen < 32) {
         if ifa.flags() & IFA_F_NOPREFIXROUTE == 0 {

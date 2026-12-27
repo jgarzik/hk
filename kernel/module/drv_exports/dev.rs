@@ -15,7 +15,8 @@ use crate::base::dd;
 use crate::base::driver::{Bound, Driver, DriverOps, DriverReg};
 use crate::export_symbol;
 use crate::fs::chardev::DevId;
-use crate::fs::filesystems::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak, SysBuf};
+use crate::fs::filesystems::kernfs::{Attr, BinAttr, KNode, OwnedActiveBreak};
+use crate::fs::seq_file::SeqBuf;
 use crate::module::{Module, current_loading_module};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -23,34 +24,38 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, copy_str_out, device_arc_borrow, errno_to_err, set_err, str_from_raw};
 
-// ============================================================================
-// 3. Device model & sysfs (`base/`, `fs/kernfs`)
-// ============================================================================
+// Device model & sysfs (`base/`, `fs/kernfs`)
 
 /// Borrow an `&Arc<BusType>` from a `*const HkBus` without altering its refcount.
 ///
 /// # Safety
-/// `bus` must point to a live `BusType` owned by an `Arc<BusType>`.
+/// `bus` is a handle the kernel made from an `Arc<BusType>` that is
+/// still held.
 unsafe fn bus_arc_borrow(bus: *const HkBus) -> core::mem::ManuallyDrop<Arc<BusType>> {
-    // SAFETY: `BusType` is always allocated inside `Arc<BusType>`.
+    // SAFETY: caller contract: the handle came from an `Arc<BusType>`,
+    // whose count this borrow leaves alone.
     core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(bus.cast::<BusType>()) })
 }
 
 /// Borrow an `&Arc<Class>` from a `*const HkClass` without altering its refcount.
 ///
 /// # Safety
-/// `cls` must point to a live `Class` owned by an `Arc<Class>`.
+/// `cls` is a handle the kernel made from an `Arc<Class>` that is still
+/// held.
 unsafe fn class_arc_borrow(cls: *const HkClass) -> core::mem::ManuallyDrop<Arc<Class>> {
-    // SAFETY: `Class` is always allocated inside `Arc<Class>`.
+    // SAFETY: caller contract: the handle came from an `Arc<Class>`,
+    // whose count this borrow leaves alone.
     core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(cls.cast::<Class>()) })
 }
 
 /// Borrow an `&Arc<Driver>` from a `*const HkDriver` without altering its refcount.
 ///
 /// # Safety
-/// `drv` must point to a live `Driver` owned by an `Arc<Driver>`.
+/// `drv` is a handle the kernel made from an `Arc<Driver>` that is still
+/// held (`Arc::as_ptr`, `Arc::into_raw`).
 unsafe fn driver_arc_borrow(drv: *const HkDriver) -> core::mem::ManuallyDrop<Arc<Driver>> {
-    // SAFETY: `Driver` is always allocated inside `Arc<Driver>`.
+    // SAFETY: caller contract: the handle came from an `Arc<Driver>`,
+    // whose count this borrow leaves alone.
     core::mem::ManuallyDrop::new(unsafe { Arc::from_raw(drv.cast::<Driver>()) })
 }
 
@@ -73,24 +78,24 @@ impl Drop for ModBusOps {
 }
 
 impl BusOps for ModBusOps {
-    fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+    fn matches(&self, dev: &Arc<Device>, drv: &Arc<Driver>) -> bool {
         // SAFETY: module match callback contract.
         unsafe {
             (self.ops.matches)(
                 self.ops.ctx,
-                core::ptr::from_ref(dev).cast::<HkDevice>(),
-                core::ptr::from_ref(drv).cast::<HkDriver>(),
+                Arc::as_ptr(dev).cast::<HkDevice>(),
+                Arc::as_ptr(drv).cast::<HkDriver>(),
             )
         }
     }
 
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         if let Some(f) = self.ops.uevent {
             // SAFETY: module uevent callback contract.
             unsafe {
                 f(
                     self.ops.ctx,
-                    core::ptr::from_ref(dev).cast::<HkDevice>(),
+                    Arc::as_ptr(dev).cast::<HkDevice>(),
                     core::ptr::from_mut(env).cast::<HkUeventEnv>(),
                 );
             }
@@ -226,7 +231,7 @@ impl Drop for ModClassOps {
     }
 }
 
-fn call_devnode(f: HkDevnodeFn, ctx: *mut c_void, dev: &Device) -> Option<DevNode> {
+fn call_devnode(f: HkDevnodeFn, ctx: *mut c_void, dev: &Arc<Device>) -> Option<DevNode> {
     let mut buf = [0u8; 128];
     let mut len = 0usize;
     let mut mode = 0u16;
@@ -234,7 +239,7 @@ fn call_devnode(f: HkDevnodeFn, ctx: *mut c_void, dev: &Device) -> Option<DevNod
     let ok = unsafe {
         f(
             ctx,
-            core::ptr::from_ref(dev).cast::<HkDevice>(),
+            Arc::as_ptr(dev).cast::<HkDevice>(),
             buf.as_mut_ptr(),
             buf.len(),
             &raw mut len,
@@ -253,18 +258,18 @@ fn call_devnode(f: HkDevnodeFn, ctx: *mut c_void, dev: &Device) -> Option<DevNod
 }
 
 impl ClassOps for ModClassOps {
-    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+    fn devnode(&self, dev: &Arc<Device>) -> Option<DevNode> {
         let f = self.ops.devnode?;
         call_devnode(f, self.ops.ctx, dev)
     }
 
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         if let Some(f) = self.ops.uevent {
             // SAFETY: module uevent callback contract.
             unsafe {
                 f(
                     self.ops.ctx,
-                    core::ptr::from_ref(dev).cast::<HkDevice>(),
+                    Arc::as_ptr(dev).cast::<HkDevice>(),
                     core::ptr::from_mut(env).cast::<HkUeventEnv>(),
                 );
             }
@@ -577,13 +582,15 @@ struct ModDevData(DropCtx);
 ///
 /// # Safety
 /// `args` must be valid; all non-null pointers inside `args` must be valid.
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_device_create(
     args: *const HkDeviceCreateArgs,
     err_out: *mut i32,
 ) -> *mut HkDevice {
     if args.is_null() {
-        set_err(err_out, KernelError::InvalidArgument);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
     // SAFETY: caller contract.
@@ -600,7 +607,8 @@ pub unsafe extern "C" fn hk_device_create(
     let name = match unsafe { str_from_raw(a.name, a.name_len) } {
         Ok(s) => String::from(s),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -611,7 +619,8 @@ pub unsafe extern "C" fn hk_device_create(
         match unsafe { str_from_raw(a.devtype, a.devtype_len) } {
             Ok(s) => Some(String::from(s)),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -627,7 +636,8 @@ pub unsafe extern "C" fn hk_device_create(
         })) {
             Ok(d) => Some(d as Arc<dyn Any + Send + Sync>),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -638,10 +648,11 @@ pub unsafe extern "C" fn hk_device_create(
             ptr: a.devnode_ctx,
             drop_fn: a.drop_devnode_ctx,
         };
-        match try_box(move |dev: &Device| call_devnode(f, ctx_owned.as_ptr(), dev)) {
-            Ok(b) => Some(b as Box<dyn Fn(&Device) -> Option<DevNode> + Send + Sync>),
+        match try_box(move |dev: &Arc<Device>| call_devnode(f, ctx_owned.as_ptr(), dev)) {
+            Ok(b) => Some(b as Box<dyn Fn(&Arc<Device>) -> Option<DevNode> + Send + Sync>),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -661,7 +672,8 @@ pub unsafe extern "C" fn hk_device_create(
         }) {
             Ok(b) => Some(b as Box<dyn FnOnce(&Arc<Device>) -> Result<(), KernelError>>),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 return core::ptr::null_mut();
             }
         }
@@ -687,7 +699,16 @@ pub unsafe extern "C" fn hk_device_create(
         // SAFETY: `a.class`, when non-null, is a live `Arc<Class>` pointer.
         Some(Arc::clone(&*unsafe { class_arc_borrow(a.class) }))
     };
-    let devt = a.has_devt.then(|| DevId::new(a.major, a.minor));
+    let devt = if a.has_devt {
+        let Some(d) = DevId::try_new(a.major, u32::from(a.minor)) else {
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, KernelError::InvalidArgument) };
+            return core::ptr::null_mut();
+        };
+        Some(d)
+    } else {
+        None
+    };
 
     let info = DeviceInfo {
         name,
@@ -709,7 +730,8 @@ pub unsafe extern "C" fn hk_device_create(
     match device_create(info) {
         Ok(dev) => Arc::into_raw(dev).cast_mut().cast::<HkDevice>(),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -719,13 +741,15 @@ export_symbol!(hk_device_create);
 /// Increment the reference count of `dev`, returning a new owned handle.
 ///
 /// # Safety
-/// `dev` must be a valid `*const HkDevice`.
+/// `dev` must be null or a live `*const HkDevice` the kernel handed out
+/// (every one is made from an `Arc<Device>`).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_device_get(dev: *const HkDevice) -> *mut HkDevice {
     if dev.is_null() {
         return core::ptr::null_mut();
     }
-    // SAFETY: `Device` is always allocated inside `Arc<Device>`.
+    // SAFETY: caller contract: the handle came from an `Arc<Device>`
+    // (`Arc::as_ptr`, `Arc::into_raw`) that is still held.
     unsafe { Arc::increment_strong_count(dev.cast::<Device>()) };
     dev.cast_mut()
 }
@@ -879,7 +903,7 @@ pub unsafe extern "C" fn hk_device_release_driver(dev: *const HkDevice) {
 }
 export_symbol!(hk_device_release_driver);
 
-/// Write bytes into a sysfs `SysBuf` during an attribute `show` callback.
+/// Write bytes into a sysfs `SeqBuf` during an attribute `show` callback.
 ///
 /// # Safety
 /// `out` must be a valid `*mut HkSysBuf`; `data` must be readable for `len` bytes.
@@ -889,10 +913,10 @@ pub unsafe extern "C" fn hk_sysbuf_write(out: *mut HkSysBuf, data: *const u8, le
         return;
     }
     // SAFETY: caller contract.
-    let buf = unsafe { &mut *out.cast::<SysBuf>() };
+    let buf = unsafe { &mut *out.cast::<SeqBuf>() };
     // SAFETY: caller contract.
     let bytes = unsafe { core::slice::from_raw_parts(data, len) };
-    buf.bytes(bytes);
+    let _ = buf.write_bytes(bytes);
 }
 export_symbol!(hk_sysbuf_write);
 
@@ -906,7 +930,7 @@ unsafe impl Send for ModAttr {}
 unsafe impl Sync for ModAttr {}
 
 impl Attr for ModAttr {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         let Some(f) = self.ops.show else {
             return Err(KernelError::Io);
         };

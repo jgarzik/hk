@@ -14,9 +14,7 @@ use super::super::drv_abi::*;
 use super::pci::ModIrqHandler;
 use super::{DropCtx, set_err};
 
-// ============================================================================
-// 5. MMIO, DMA, and raw IRQ
-// ============================================================================
+// MMIO, DMA, and raw IRQ
 
 /// Map `len` bytes of MMIO at physical address `phys` (`ioremap`).
 ///
@@ -149,16 +147,27 @@ fn decode_dma_dir(dir: u32) -> DmaDirection {
 }
 
 /// Sync a DMA buffer for CPU access after device writes.
+///
+/// # Safety
+/// `[dma_addr, dma_addr + size)` lies within a live `hk_dma_map_single`
+/// mapping made with `dir`, and the device is not writing it.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32) {
-    dma::dma_sync_for_cpu_raw(dma_addr, size, decode_dma_dir(dir));
+pub unsafe extern "C" fn hk_dma_sync_for_cpu(dma_addr: u64, size: usize, dir: u32) {
+    // SAFETY: the caller's contract
+    unsafe { dma::dma_sync_for_cpu_raw(dma_addr, size, decode_dma_dir(dir)) };
 }
 export_symbol!(hk_dma_sync_for_cpu);
 
 /// Sync a DMA buffer for device access after CPU writes.
+///
+/// # Safety
+/// `[dma_addr, dma_addr + size)` lies within a live `hk_dma_map_single`
+/// mapping made with `dir`, and the CPU leaves the buffer alone until
+/// the next `hk_dma_sync_for_cpu` or the unmap.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32) {
-    dma::dma_sync_for_device_raw(dma_addr, size, decode_dma_dir(dir));
+pub unsafe extern "C" fn hk_dma_sync_for_device(dma_addr: u64, size: usize, dir: u32) {
+    // SAFETY: the caller's contract
+    unsafe { dma::dma_sync_for_device_raw(dma_addr, size, decode_dma_dir(dir)) };
 }
 export_symbol!(hk_dma_sync_for_device);
 
@@ -166,6 +175,7 @@ export_symbol!(hk_dma_sync_for_device);
 ///
 /// # Safety
 /// `handler` must be IRQ-safe (no sleep, no non-atomic alloc).
+/// `err_out` must be null or valid for a write of an `i32`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_request_irq(
     irq_num: u32,
@@ -183,7 +193,8 @@ pub unsafe extern "C" fn hk_request_irq(
     }) {
         Ok(a) => a,
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             return core::ptr::null_mut();
         }
     };
@@ -191,12 +202,14 @@ pub unsafe extern "C" fn hk_request_irq(
         Ok(reg) => match try_box(reg) {
             Ok(b) => Box::into_raw(b).cast::<HkIrqHandle>(),
             Err(e) => {
-                set_err(err_out, e);
+                // SAFETY: `err_out` is null or writable (the caller's contract)
+                unsafe { set_err(err_out, e) };
                 core::ptr::null_mut()
             }
         },
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -241,10 +254,15 @@ pub unsafe extern "C" fn hk_dma_map_single(
 export_symbol!(hk_dma_map_single);
 
 /// Unmap a streaming DMA mapping returned by `hk_dma_map_single`.
+///
+/// # Safety
+/// `dma_addr` is 0 or what `hk_dma_map_single` returned for `size` and
+/// `dir`, not unmapped since, and the device is done with it.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32) {
+pub unsafe extern "C" fn hk_dma_unmap_single(dma_addr: u64, size: usize, dir: u32) {
     if dma_addr != 0 && size > 0 {
-        dma::dma_unmap_single_raw(dma_addr, size, decode_dma_dir(dir));
+        // SAFETY: the caller's contract
+        unsafe { dma::dma_unmap_single_raw(dma_addr, size, decode_dma_dir(dir)) };
     }
 }
 export_symbol!(hk_dma_unmap_single);
@@ -257,20 +275,28 @@ pub extern "C" fn hk_dma_max_mapping_size(dma_mask: u64) -> usize {
 }
 export_symbol!(hk_dma_max_mapping_size);
 
-// ============================================================================
-// 5. x86 I/O ports (`atkbd.ko`, `pcspkr.ko`)
-// ============================================================================
+// x86 I/O ports (`atkbd.ko`, `pcspkr.ko`)
 
 /// Read one byte from x86 I/O port `port` (returns `0xff` on non-x86).
+///
+/// # Safety
+/// `port` is a register of the device the calling driver drives, and
+/// reading it there has no effect the rest of the kernel relies on not
+/// happening.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_ioport_inb(port: u16) -> u8 {
-    crate::arch::ioport_inb(port)
+pub unsafe extern "C" fn hk_ioport_inb(port: u16) -> u8 {
+    // SAFETY: the caller's contract
+    unsafe { crate::arch::ioport_inb(port) }
 }
 export_symbol!(hk_ioport_inb);
 
 /// Write one byte to x86 I/O port `port` (no-op on non-x86).
+///
+/// # Safety
+/// `port` is a register of the device the calling driver drives.
 #[unsafe(no_mangle)]
-pub extern "C" fn hk_ioport_outb(port: u16, val: u8) {
-    crate::arch::ioport_outb(port, val);
+pub unsafe extern "C" fn hk_ioport_outb(port: u16, val: u8) {
+    // SAFETY: the caller's contract
+    unsafe { crate::arch::ioport_outb(port, val) };
 }
 export_symbol!(hk_ioport_outb);

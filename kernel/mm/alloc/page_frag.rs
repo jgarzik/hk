@@ -30,13 +30,12 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::heap::{kfree, kzalloc};
 use super::page_alloc::Gfp;
+use crate::mm::PAGE_SIZE;
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
 
 /// Block size tried first, without reclaim (Linux SKB_FRAG_PAGE_ORDER:
 /// 32 KiB)
 const BIG: usize = 32 << 10;
-/// Block size when that is not to be had
-const SMALL: usize = 4096;
 
 /// A block of initialized memory: a fragment writer's, or an skb's head.
 /// Physically contiguous, so that a device may be given any part of it:
@@ -71,11 +70,6 @@ impl Block {
 
     pub fn len(&self) -> usize {
         self.len
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// All of it. A fragment writer's block is never handed out as a
@@ -132,8 +126,8 @@ impl PageFrag {
             }
         }
         // Linux: no direct reclaim for the large block
-        let b =
-            Block::new(BIG, Gfp::NOWAIT.with(Gfp::NOWARN)).or_else(|| Block::new(SMALL, gfp))?;
+        let b = Block::new(BIG, Gfp::NOWAIT | Gfp::NOWARN)
+            .or_else(|| Block::new(PAGE_SIZE as usize, gfp))?;
         let n = b.len;
         // INVARIANT: a new block has no Frag
         self.block = Some(b);

@@ -133,9 +133,9 @@ pub struct Rusage {
     pub ru_majflt: i64,
     /// Swaps (unused)
     pub ru_nswap: i64,
-    /// Block input operations (unused for now)
+    /// Block input operations (0: BUGS.md, getrusage gaps)
     pub ru_inblock: i64,
-    /// Block output operations (unused for now)
+    /// Block output operations (0: BUGS.md, getrusage gaps)
     pub ru_oublock: i64,
     /// IPC messages sent (unused)
     pub ru_msgsnd: i64,
@@ -177,20 +177,11 @@ pub const RUSAGE_CHILDREN: i32 = -1;
 /// RUSAGE_THREAD - get resource usage of calling thread
 pub const RUSAGE_THREAD: i32 = 1;
 
-/// sys_sysinfo - return system information
+/// sys_sysinfo - system-wide statistics: uptime, load averages, memory,
+/// swap and the number of tasks
 ///
-/// Returns system-wide statistics in a SysInfo structure.
-///
-/// # Arguments
-/// * `info_ptr` - User pointer to struct sysinfo
-///
-/// # Returns
-/// * 0 on success
-/// * -EFAULT if copy to user fails
-///
-/// # Locking
-/// Reads memory stats and process count with brief lock holds.
-/// Reads time without locking (seqlock-protected).
+/// The task count takes TASKLIST's read lock briefly; the time is read
+/// under the timekeeper's seqcount.
 pub fn sys_sysinfo(info_ptr: UserPtr<SysInfo>) -> KernelResult<()> {
     use crate::FRAME_ALLOCATOR;
     use crate::time::{ClockId, TIMEKEEPER};
@@ -215,8 +206,8 @@ pub fn sys_sysinfo(info_ptr: UserPtr<SysInfo>) -> KernelResult<()> {
             .map(|a| a << (16 - crate::task::sched::loadavg::FSHIFT)),
         totalram: mem_stats.total_bytes,
         freeram: mem_stats.free_bytes,
-        totalswap: swap_total * 4096,
-        freeswap: swap_free * 4096,
+        totalswap: swap_total * crate::mm::PAGE_SIZE,
+        freeswap: swap_free * crate::mm::PAGE_SIZE,
         procs,
         mem_unit: 1, // All sizes in bytes
         ..FromBytes::zeroed()
@@ -255,10 +246,6 @@ crate::pod!(Tms {
     tms_cstime
 });
 
-fn ns_to_clock_t(ns: u64) -> i64 {
-    crate::time::ns_to_clock_t(ns) as i64
-}
-
 /// times(2) (Linux kernel/sys.c sys_times): the process's and its
 /// reaped children's user and system time into `buf` (if not NULL),
 /// and the clock ticks since boot (Linux jiffies in USER_HZ units,
@@ -267,41 +254,28 @@ pub fn sys_times(buf: UserPtr<Tms>) -> KernelResult<i64> {
     if !buf.is_null() {
         let (utime, stime) = get_process_times(current_pid());
         let (cutime, cstime) = children_times();
+        // clock_t is signed; a u64 of ns in ticks always fits
+        let ticks = crate::time::ns_to_clock_t;
         let t = Tms {
-            tms_utime: ns_to_clock_t(utime),
-            tms_stime: ns_to_clock_t(stime),
-            tms_cutime: ns_to_clock_t(cutime),
-            tms_cstime: ns_to_clock_t(cstime),
+            tms_utime: ticks(utime) as i64,
+            tms_stime: ticks(stime) as i64,
+            tms_cutime: ticks(cutime) as i64,
+            tms_cstime: ticks(cstime) as i64,
         };
         crate::uaccess::put_user::<Tms>(buf.addr(), t)?;
     }
     Ok(crate::time::ticks_to_clock_t(get_ticks()) as i64)
 }
 
-/// sys_getrusage - get resource usage
+/// sys_getrusage - resource usage of the calling thread (RUSAGE_THREAD),
+/// its process (RUSAGE_SELF) or its reaped children (RUSAGE_CHILDREN);
+/// EINVAL for another `who`
 ///
-/// Returns resource usage statistics for the specified target.
-///
-/// # Arguments
-/// * `who` - RUSAGE_SELF, RUSAGE_CHILDREN, or RUSAGE_THREAD
-/// * `usage_ptr` - User pointer to struct rusage
-///
-/// # Returns
-/// * 0 on success
-/// * -EINVAL for invalid `who` value
-/// * -EFAULT if copy to user fails
-///
-/// # Locking
-/// Acquires TASKLIST lock to read task CPU times.
-///
-/// # Implementation Notes
-/// Returns utime and stime for the current task/process; the other
-/// fields are 0.
+/// Only utime and stime are filled; the other fields are 0 (BUGS.md,
+/// getrusage gaps).
 pub fn sys_getrusage(who: i32, usage_ptr: UserPtr<Rusage>) -> KernelResult<()> {
     use crate::uaccess::put_user;
 
-    // Validate who parameter
-    // Build rusage structure
     let usage = match who {
         RUSAGE_THREAD => {
             // RUSAGE_THREAD: return current thread's stats only

@@ -4,9 +4,8 @@
 use core::sync::atomic::Ordering;
 
 use super::filemap::{
-    AS_SHMEM, AS_UNEVICTABLE, AddressSpace, PAGE_SIZE, count_file, filemap_release_folio,
-    find_get_range, folio_private, page, page_dirty, put_page, remove, test_clear_dirty, uptodate,
-    writeback,
+    AddressSpace, AsFlags, count_file, filemap_release_folio, find_get_range, folio_private, page,
+    page_dirty, put_page, remove, test_clear_dirty, uptodate, writeback,
 };
 use super::shmem::{find_get_or_swapin, xa_is_swap, xa_to_swap};
 use crate::FRAME_ALLOCATOR;
@@ -14,6 +13,7 @@ use crate::fs::inode::Inode;
 use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{Folio, FolioLock, PageFlags};
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
+use crate::mm::{PAGE_SIZE, offset_in_page};
 use crate::util::error::KernelError;
 
 /// Bytes [offset, offset + len) of the locked folio are truncated
@@ -32,7 +32,7 @@ fn truncate_folio(m: &AddressSpace, lock: &FolioLock<'_>) {
         return;
     }
     if folio_private(phys).is_some() {
-        folio_invalidate(m, lock, 0, PAGE_SIZE);
+        folio_invalidate(m, lock, 0, PAGE_SIZE as usize);
     }
     remove(m, phys);
 }
@@ -230,7 +230,7 @@ pub fn invalidate_clean(inode: &Inode, first: u64, last: u64) -> u64 {
     let m = inode.i_mapping();
     // The cache is the only copy of an unevictable or shmem mapping's data
     // (ramfs and tmpfs/shmem have no backing filesystem to re-read from)
-    if m.has_flag(AS_UNEVICTABLE | AS_SHMEM) {
+    if m.has_flag(AsFlags::UNEVICTABLE | AsFlags::SHMEM) {
         return 0;
     }
     let mut freed = 0;
@@ -320,7 +320,7 @@ pub fn unmap_mapping_range(m: &AddressSpace, from: u64) {
 pub fn unmap_pages(m: &AddressSpace, from: u64, last: u64) {
     let chain = m.i_mmap.read();
     for (avc, snap, t) in chain.entries() {
-        let pages = (snap.end - snap.start) / PAGE_SIZE as u64;
+        let pages = (snap.end - snap.start) / PAGE_SIZE;
         if snap.pgoff + pages <= from || snap.pgoff > last {
             continue;
         }
@@ -328,10 +328,8 @@ pub fn unmap_pages(m: &AddressSpace, from: u64, last: u64) {
             continue;
         };
         let page_addr = |i: u64| {
-            snap.start.saturating_add(
-                i.saturating_sub(snap.pgoff)
-                    .saturating_mul(PAGE_SIZE as u64),
-            )
+            snap.start
+                .saturating_add(i.saturating_sub(snap.pgoff).saturating_mul(PAGE_SIZE))
         };
         let start = page_addr(from);
         let end = page_addr(last.saturating_add(1)).min(snap.end);
@@ -356,14 +354,14 @@ pub fn truncate_setsize(inode: &Inode, size: u64) {
 /// zeroed past it. The caller holds i_rwsem.
 pub fn truncate_pagecache(inode: &Inode, size: u64) {
     let m = inode.i_mapping();
-    let from = size.div_ceil(PAGE_SIZE as u64);
+    let from = size.div_ceil(PAGE_SIZE);
     unmap_mapping_range(m, from);
     truncate_from(m, from);
     unmap_mapping_range(m, from);
-    let off = (size % PAGE_SIZE as u64) as usize;
+    let off = offset_in_page(size);
     if off != 0
         && let Ok(Some(folio)) = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
-            find_get_or_swapin(m, size / PAGE_SIZE as u64, &mut false)
+            find_get_or_swapin(m, size / PAGE_SIZE, &mut false)
         })
     {
         let locked = folio.lock_owned();
@@ -374,7 +372,7 @@ pub fn truncate_pagecache(inode: &Inode, size: u64) {
         // Linux truncate_inode_partial_folio: the private data past the
         // size goes too
         if page(phys).mapping_key() == m.key() && folio_private(phys).is_some() {
-            folio_invalidate(m, locked.as_lock(), off, PAGE_SIZE - off);
+            folio_invalidate(m, locked.as_lock(), off, PAGE_SIZE as usize - off);
         }
     }
 }
@@ -389,7 +387,7 @@ pub fn punch_range(inode: &Inode, start: u64, end: u64) {
         return;
     }
     let m = inode.i_mapping();
-    let ps = PAGE_SIZE as u64;
+    let ps = PAGE_SIZE;
     let (first, past) = (start.div_ceil(ps), end / ps);
     if first < past {
         unmap_pages(m, first, past - 1);

@@ -78,7 +78,10 @@ impl Initrd {
     pub fn free(self) {
         if let Image::Loaded { start, end } = self.0 {
             let pages = crate::FRAME_ALLOCATOR.free_reserved(start, end);
-            crate::printkln!("Freeing initrd memory: {}K", pages * 4);
+            crate::printkln!(
+                "Freeing initrd memory: {}K",
+                pages << (crate::mm::PAGE_SHIFT - 10)
+            );
         }
     }
 }
@@ -286,9 +289,10 @@ fn do_entry(root: &DentryRef, e: &Entry<'_>, links: &mut Links) -> Result<bool, 
         }
         S_IFCHR | S_IFBLK | S_IFIFO | S_IFSOCK => {
             let rdev = if ty == S_IFCHR || ty == S_IFBLK {
-                DevId::new(e.rdev.0 as u16, e.rdev.1 as u16)
+                // Linux do_name: new_encode_dev(MKDEV(major, minor))
+                DevId::mkdev(e.rdev.0, e.rdev.1)
             } else {
-                DevId::new(0, 0)
+                DevId::null()
             };
             let inode = dir
                 .i_op()
@@ -324,10 +328,14 @@ fn clean_path(parent: &DentryRef, dir: &Inode, name: &[u8], ty: u32) -> Option<I
     None
 }
 
-/// Parse an 8-character ASCII hex field
+/// Parse an 8-character ASCII hex field: hex digits only (Linux
+/// parse_header reads each with simple_strtoul)
 fn parse_hex(data: &[u8]) -> Result<u32, CpioError> {
-    let s = core::str::from_utf8(data).map_err(|_| CpioError::InvalidHeader)?;
-    u32::from_str_radix(s, 16).map_err(|_| CpioError::InvalidHeader)
+    if !data.iter().all(u8::is_ascii_hexdigit) {
+        return Err(CpioError::InvalidHeader);
+    }
+    let (v, _) = crate::util::kstrtox::simple_strtoull(data, 16);
+    u32::try_from(v).map_err(|_| CpioError::InvalidHeader)
 }
 
 #[cfg(test)]

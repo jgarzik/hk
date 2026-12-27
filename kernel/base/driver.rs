@@ -14,7 +14,8 @@ use super::bus::{BusType, trim};
 use super::core::Device;
 use crate::fs::KernelError;
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::filesystems::kernfs::{Attr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::{Attr, KNode};
+use crate::fs::seq_file::SeqBuf;
 use crate::module::Module;
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -141,7 +142,7 @@ pub fn module_init() {
 struct BindAttr(Weak<Driver>);
 
 impl Attr for BindAttr {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 
@@ -163,7 +164,7 @@ impl Attr for BindAttr {
 struct UnbindAttr(Weak<Driver>);
 
 impl Attr for UnbindAttr {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 
@@ -186,7 +187,7 @@ impl Attr for UnbindAttr {
 struct DriverUevent(Weak<Driver>);
 
 impl Attr for DriverUevent {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 

@@ -20,19 +20,6 @@ pub enum Family {
 }
 
 impl Family {
-    #[expect(
-        dead_code,
-        reason = "used by dual-stack socket and fib_rules unification"
-    )]
-    pub const fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Unspec),
-            2 => Some(Self::Inet),
-            10 => Some(Self::Inet6),
-            _ => None,
-        }
-    }
-
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
@@ -76,15 +63,6 @@ impl IpAddr {
     }
 
     #[inline]
-    #[cfg_attr(not(test), expect(dead_code, reason = "family-neutral IpAddr API"))]
-    pub const fn as_v6(self) -> Option<Ipv6Addr> {
-        match self {
-            Self::V6(a) => Some(a),
-            Self::V4(_) => None,
-        }
-    }
-
-    #[inline]
     pub const fn family(self) -> Family {
         match self {
             Self::V4(_) => Family::Inet,
@@ -118,20 +96,22 @@ impl IpAddr {
         }
     }
 
+    /// No address of either family: `0.0.0.0`, `::` or `::ffff:0.0.0.0`
+    /// (Linux `ipv6_addr_any() || ipv6_mapped_addr_any()`)
+    pub fn is_any(self) -> bool {
+        match self {
+            Self::V4(a) => a.is_unspecified(),
+            Self::V6(a) => {
+                a.is_unspecified() || a.to_ipv4_mapped().is_some_and(Ipv4Addr::is_unspecified)
+            }
+        }
+    }
+
     #[inline]
     pub fn is_loopback(self) -> bool {
         match self {
             Self::V4(a) => a.is_loopback(),
             Self::V6(a) => a.is_loopback(),
-        }
-    }
-
-    #[inline]
-    #[expect(dead_code, reason = "family-neutral IpAddr API")]
-    pub fn is_multicast(self) -> bool {
-        match self {
-            Self::V4(a) => a.is_multicast(),
-            Self::V6(a) => a.is_multicast(),
         }
     }
 }
@@ -259,7 +239,6 @@ mod tests {
         assert!(a4.is_v4());
         assert!(!a4.is_v6());
         assert_eq!(a4.as_v4(), Some(v4));
-        assert_eq!(a4.as_v6(), None);
         assert_eq!(a4.family(), Family::Inet);
         assert_eq!(format!("{a4}"), "192.0.2.42");
 
@@ -271,7 +250,6 @@ mod tests {
         let a6 = IpAddr::from(v6);
         assert!(a6.is_v6());
         assert!(!a6.is_v4());
-        assert_eq!(a6.as_v6(), Some(v6));
         assert_eq!(a6.as_v4(), None);
         assert_eq!(a6.family(), Family::Inet6);
         assert_eq!(a6.to_v6_mapped(), v6);

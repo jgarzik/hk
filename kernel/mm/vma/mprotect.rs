@@ -43,7 +43,7 @@ pub fn split_huge(
         fn huge(&mut self, pmd: Pmd<'_>, addr: u64, end: u64) -> Result<bool, KernelError> {
             let base = addr & !(HUGE_PAGE_SIZE - 1);
             if addr != base || end != base + HUGE_PAGE_SIZE || prot_none(self.1) {
-                split_huge_pmd(self.0, pmd).ok_or(KernelError::OutOfMemory)?;
+                split_huge_pmd(self.0, pmd)?;
             }
             Ok(true)
         }

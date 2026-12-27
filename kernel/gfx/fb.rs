@@ -7,6 +7,19 @@ use crate::gfx::font::Font;
 use crate::gfx::{Color, FramebufferInfo, PixelFormat};
 use crate::hw::mmio::IoMem;
 
+/// One glyph to draw (Linux `struct fb_image` as fbcon's `bit_putcs`
+/// fills it): a 1-bit-per-pixel bitmap of `width` x `height` pixels
+/// (`width` in `1..=32`), each row padded to whole bytes, drawn in the
+/// colours `fg` (set bits) and `bg`
+#[derive(Clone, Copy)]
+pub struct GlyphImage<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub data: &'a [u8],
+    pub fg: Color,
+    pub bg: Color,
+}
+
 /// Linear scanout surface backed by an `IoMem` window.
 ///
 /// # Invariants
@@ -103,23 +116,20 @@ impl FbSurface {
         }
     }
 
-    /// Blit a 1-bit-per-pixel glyph of arbitrary dimensions `(font_w, font_h)`
-    /// (`font_w` in `1..=32`) at character cell `(char_x, char_y)`.
+    /// Blit the glyph `img` at character cell `(char_x, char_y)`, cells
+    /// being the glyph's size.
     ///
     /// Assembles each glyph scanline into a stack buffer and flushes it with a
     /// single bulk `IoMem::copy_to` (64-bit aligned volatile stores) to maximize
     /// write-combining throughput and avoid per-pixel MMIO overhead.
-    #[allow(clippy::too_many_arguments)]
-    pub fn blit_glyph_dims(
-        &self,
-        char_x: u32,
-        char_y: u32,
-        font_w: u32,
-        font_h: u32,
-        glyph: &[u8],
-        fg: Color,
-        bg: Color,
-    ) {
+    pub fn blit_glyph_dims(&self, char_x: u32, char_y: u32, img: &GlyphImage<'_>) {
+        let GlyphImage {
+            width: font_w,
+            height: font_h,
+            data: glyph,
+            fg,
+            bg,
+        } = *img;
         let start_x = char_x.saturating_mul(font_w);
         let start_y = char_y.saturating_mul(font_h);
         if start_x >= self.width || start_y >= self.height || font_w == 0 || font_h == 0 {
@@ -194,11 +204,13 @@ impl FbSurface {
         self.blit_glyph_dims(
             char_x,
             char_y,
-            u32::from(font.width),
-            u32::from(font.height),
-            glyph,
-            fg,
-            bg,
+            &GlyphImage {
+                width: u32::from(font.width),
+                height: u32::from(font.height),
+                data: glyph,
+                fg,
+                bg,
+            },
         );
     }
 

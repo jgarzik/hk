@@ -6,6 +6,8 @@
 //! [`TID_BASE_STUFF`]), guaranteeing lookup/readdir parity and identical inode
 //! numbers (`pid_ino(tid, entry.ino_slot)`).
 
+use crate::util::kstrtox::{kstrtoint, kstrtouint};
+use crate::util::string::{strim, strnlen, until_nul};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -14,7 +16,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqFile, copy_slice_at};
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLIN, POLLPRI, POLLRDNORM, PollTable};
@@ -26,14 +30,11 @@ use crate::util::kalloc::try_arc;
 
 use super::pde::emit_dots;
 use super::{
-    FD_INO, FDINFO_INO, NamespaceType, ProcPid, ProcfsInodeData, alive, array, current_time,
-    mounts, opts, pid_ino, proc_net, proc_setattr, set_data, task_files, task_mm, task_mmu,
-    task_nsproxy,
+    FD_INO, FDINFO_INO, NamespaceType, ProcPid, ProcfsInodeData, alive, array, mounts, opts,
+    pid_ino, proc_net, proc_setattr, set_data, task_files, task_mm, task_mmu, task_nsproxy,
 };
 
-// ============================================================================
 // PidEntry Table Model (Linux `fs/proc/base.c`: `struct pid_entry`)
-// ============================================================================
 
 /// Operations for a regular file in `/proc/<pid>/` or `/proc/<pid>/task/<tid>/`.
 pub trait PidFileOps: Send + Sync {
@@ -69,7 +70,7 @@ pub trait PidFileOps: Send + Sync {
     }
 
     /// Poll readiness (overridden by `mounts`/`mountinfo`).
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         DEFAULT_POLLMASK
     }
 
@@ -126,9 +127,7 @@ impl PidEntry {
     }
 }
 
-// ============================================================================
 // Concrete PidFileOps and PidLinkOps Implementations
-// ============================================================================
 
 /// World-readable generated per-process file (`fn(&TaskRef) -> Vec<u8>`).
 struct PidPubOps(fn(&TaskRef) -> Vec<u8>);
@@ -185,7 +184,82 @@ impl PidFileOps for PidNsOps {
     }
 }
 
-/// Per-open state for address-space files (`maps`, `smaps`, `smaps_rollup`, `environ`).
+/// `/proc/<pid>/cmdline` (Linux proc_pid_cmdline_ops): no seq_file,
+/// each read copies its window of the task's argument area
+struct CmdlineOps;
+
+impl PidFileOps for CmdlineOps {
+    fn open(&self, _file: &File, _pid: &ProcPid) -> Result<(), KernelError> {
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        file.with_pos(at, |pos| {
+            let t = pid.task().ok_or(KernelError::NoProcess)?;
+            let n = array::read_cmdline(&t, to, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
+    }
+}
+
+/// `/proc/<pid>/environ` (Linux proc_environ_operations): `mm_access`
+/// at open pins the `Mm` (so a later setuid exec's is not shown); each
+/// read copies its window of that address space's environment, nothing
+/// once it has no users
+struct EnvironOps;
+
+/// What an open `environ` pinned (Linux file->private_data)
+struct EnvironOpen(Option<Arc<crate::mm::Mm>>);
+
+impl PidFileOps for EnvironOps {
+    fn open(&self, file: &File, pid: &ProcPid) -> Result<(), KernelError> {
+        let mm = match pid.task() {
+            Some(t) => mm_access(&t)?,
+            None => None,
+        };
+        let open = try_arc(EnvironOpen(mm))?;
+        file.private.call_once(|| open);
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let open = file.private_arc::<EnvironOpen>().ok_or(KernelError::Io)?;
+        let Some(mm) = open.0.as_ref().and_then(crate::mm::mmget_not_zero) else {
+            return Ok(0);
+        };
+        // The position moves by what was copied, also when the read
+        // then fails
+        let mut pos = at.unwrap_or_else(|| file.get_pos());
+        let r = array::read_environ(&mm, to, &mut pos);
+        if at.is_none() {
+            file.set_pos(pos);
+        }
+        r
+    }
+}
+
+/// Per-open state for address-space files (`maps`, `smaps`, `smaps_rollup`).
 struct MmOpen {
     mm: Option<Arc<crate::mm::Mm>>,
     seq: SeqFile,
@@ -289,8 +363,8 @@ impl PidFileOps for PidMntOps {
             .read_iter(file, to, at, rw, || Ok((self.0)(&open.view)))
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        let Some(open) = file.private_arc::<MntOpen>() else {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        let Some(open) = file.private_ref::<MntOpen>() else {
             return POLLIN | POLLRDNORM;
         };
         let ev = &open.view.ns.events;
@@ -409,11 +483,8 @@ static SMAPS_ROLLUP_OPS: PidMmOps = PidMmOps {
 };
 static STATUS_OPS: PidNsOps = PidNsOps(array::gen_status);
 static STAT_OPS: PidNsOps = PidNsOps(array::gen_stat);
-static CMDLINE_OPS: PidPubOps = PidPubOps(array::gen_cmdline);
-static ENVIRON_OPS: PidMmOps = PidMmOps {
-    show: array::gen_environ,
-    no_mm_esrch: false,
-};
+static CMDLINE_OPS: CmdlineOps = CmdlineOps;
+static ENVIRON_OPS: EnvironOps = EnvironOps;
 static MOUNTS_OPS: PidMntOps = PidMntOps(mounts::show_mounts);
 static MOUNTINFO_OPS: PidMntOps = PidMntOps(mounts::show_mountinfo);
 static OOM_SCORE_OPS: PidPubOps = PidPubOps(gen_oom_score);
@@ -451,9 +522,7 @@ static EXE_LINK_OPS: ExeLinkOps = ExeLinkOps;
 static CWD_LINK_OPS: CwdLinkOps = CwdLinkOps;
 static ROOT_LINK_OPS: RootLinkOps = RootLinkOps;
 
-// ============================================================================
 // Static `TGID_BASE_STUFF` and `TID_BASE_STUFF` Tables
-// ============================================================================
 
 /// Helper macro defining the entries shared by both `/proc/<pid>` and
 /// `/proc/<pid>/task/<tid>`, with optional TGID-only entries spliced in.
@@ -672,9 +741,7 @@ pub fn emit_table_entries(table: &'static [PidEntry], tid: Pid, ctx: &mut DirCon
     true
 }
 
-// ============================================================================
 // `/proc/<pid>` and `/proc/<pid>/task/<tid>` Directory Ops
-// ============================================================================
 
 /// Create a `/proc/<pid>` directory inode backed by [`TGID_BASE_STUFF`].
 pub(super) fn create_pid_dir_inode(
@@ -866,9 +933,7 @@ impl FileOps for PidBaseFops {
 
 static PID_BASE_FOPS: PidBaseFops = PidBaseFops;
 
-// ============================================================================
 // Per-PID Regular File and Symlink Ops (Dispatched via `&'static PidEntry`)
-// ============================================================================
 
 fn pid_file_entry(inode: &Inode) -> Result<(&ProcPid, &'static dyn PidFileOps), KernelError> {
     match inode.data::<ProcfsInodeData>() {
@@ -926,7 +991,7 @@ impl FileOps for PidFileFops {
             .map_or(crate::fs::FMode::empty(), PidFileOps::f_mode)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         file.get_inode()
             .and_then(|i| pid_file_entry(&i).ok().map(|(_, ops)| ops))
             .map_or(DEFAULT_POLLMASK, |ops| ops.poll(file, pt))
@@ -1006,9 +1071,7 @@ impl InodeOps for PidLinkIops {
 
 static PID_LINK_IOPS: PidLinkIops = PidLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/ns` and `/proc/<pid>/ns/<type>`
-// ============================================================================
 
 struct PidNsDirIops;
 
@@ -1129,9 +1192,7 @@ impl InodeOps for PidNsLinkIops {
 
 static PID_NS_LINK_IOPS: PidNsLinkIops = PidNsLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/fd` and `/proc/<pid>/fd/<n>`
-// ============================================================================
 
 /// Linux `proc_fd_permission`: generic DAC check, else a thread of the same
 /// thread group may still search `fd/` even when non-dumpable (owned by root).
@@ -1145,6 +1206,14 @@ fn proc_fd_permission(
         Err(_) if same => Ok(()),
         r => r,
     }
+}
+
+/// The descriptor an entry of /proc/<pid>/fd or fdinfo names (Linux
+/// proc_lookupfd_common: name_to_int)
+fn fd_of(name: &[u8]) -> Result<i32, KernelError> {
+    crate::fs::name::name_to_int(name)
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or(KernelError::NotFound)
 }
 
 struct PidFdDirIops;
@@ -1167,16 +1236,12 @@ impl InodeOps for PidFdDirIops {
     }
 
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let fd: i32 = name.parse().map_err(|_| KernelError::NotFound)?;
-        if fd < 0 {
-            return Err(KernelError::NotFound);
-        }
+        let fd = fd_of(name)?;
         let file = task_files(&t)
             .and_then(|f| f.lock().get(crate::task::Fd::from_raw(fd)))
             .ok_or(KernelError::NotFound)?;
@@ -1269,9 +1334,7 @@ impl InodeOps for PidFdLinkIops {
 
 static PID_FD_LINK_IOPS: PidFdLinkIops = PidFdLinkIops;
 
-// ============================================================================
 // `/proc/<pid>/fdinfo` and `/proc/<pid>/fdinfo/<n>`
-// ============================================================================
 
 /// Linux `proc_fdinfo_permission`: `ESRCH` if gone, `EACCES` without
 /// ptrace-read access, then generic DAC. Supports RCU (`MAY_NOT_BLOCK`).
@@ -1304,16 +1367,12 @@ impl InodeOps for PidFdinfoDirIops {
     }
 
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let fd: i32 = name.parse().map_err(|_| KernelError::NotFound)?;
-        if fd < 0 {
-            return Err(KernelError::NotFound);
-        }
+        let fd = fd_of(name)?;
         let fd_exists =
             task_files(&t).is_some_and(|f| f.lock().get(crate::task::Fd::from_raw(fd)).is_some());
         if !fd_exists {
@@ -1474,15 +1533,13 @@ fn readdir_emit_fds(t: &TaskRef, ino_base: u64, file_type: FileType, ctx: &mut D
     }
 }
 
-// ============================================================================
 // `/proc/<pid>/task` Directory Ops
-// ============================================================================
 
-/// Live threads of task `t`'s thread group visible in `ns`.
+/// Live threads of task `t`'s thread group visible in `ns`; ENOMEM
 fn group_threads(
     t: &crate::task::Task,
     ns: &PidNamespace,
-) -> Vec<(*const crate::task::Task, crate::task::Tid, u32)> {
+) -> Result<Vec<(*const crate::task::Task, crate::task::Tid, u32)>, KernelError> {
     crate::task::tasklist::GlobalTaskTable::collect_group(t, |_, x| {
         if x.is_zombie() {
             return None;
@@ -1496,17 +1553,16 @@ struct PidTaskDirIops;
 
 impl InodeOps for PidTaskDirIops {
     fn lookup(&self, dir: &Inode, name: &[u8], _flags: LookupBits) -> Result<Found, KernelError> {
-        let name = core::str::from_utf8(name).map_err(|_| KernelError::NotFound)?;
         let p = dir
             .data::<ProcfsInodeData>()
             .and_then(ProcfsInodeData::pid_ref)
             .ok_or(KernelError::Io)?;
         let t = p.task().ok_or(KernelError::NotFound)?;
-        let nr: u32 = name.parse().map_err(|_| KernelError::NotFound)?;
+        let nr = crate::fs::name::name_to_int(name).ok_or(KernelError::NotFound)?;
         let ns = opts::pid_ns(dir);
         let tp = ProcPid(crate::task::pid::find_pid(&ns, nr).ok_or(KernelError::NotFound)?);
         let thread = tp.task().ok_or(KernelError::NotFound)?;
-        let mine = group_threads(&t, &ns)
+        let mine = group_threads(&t, &ns)?
             .iter()
             .any(|&(x, _, _)| core::ptr::eq(x, Arc::as_ptr(&thread)));
         if !mine {
@@ -1549,7 +1605,7 @@ impl FileOps for PidTaskDirFops {
         if !emit_dots(file, &inode, ctx) {
             return Ok(());
         }
-        for (_, tid, nr) in group_threads(&t, &opts::pid_ns(&inode)) {
+        for (_, tid, nr) in group_threads(&t, &opts::pid_ns(&inode))? {
             if !ctx.emit(DirEntry {
                 ino: pid_ino(tid, 0),
                 file_type: FileType::Directory,
@@ -1564,9 +1620,7 @@ impl FileOps for PidTaskDirFops {
 
 static PID_TASK_DIR_FOPS: PidTaskDirFops = PidTaskDirFops;
 
-// ============================================================================
 // Shared Per-PID Helpers (Self Link, FD Links, Ownership, Generators, RW)
-// ============================================================================
 
 /// The target of `/proc/self`: reader's PID in the mount's PID namespace.
 pub(super) fn self_link(inode: &Inode) -> Result<Vec<u8>, KernelError> {
@@ -1788,25 +1842,28 @@ fn copy_text_write(from: &mut IovSource<'_>, max_len: usize) -> Result<Vec<u8>, 
     Ok(kbuf)
 }
 
+fn copy_num_write<const N: usize>(
+    from: &mut IovSource<'_>,
+) -> Result<([u8; N], usize, usize), KernelError> {
+    let total = from.len();
+    let n = total.min(N);
+    let mut buf = [0u8; N];
+    from.copy_from_full(&mut buf[..n])?;
+    Ok((buf, n, total))
+}
+
 fn read_fail_nth(t: &TaskRef) -> Vec<u8> {
     let n = t.fail_nth.load(Ordering::Relaxed);
     alloc::format!("{n}\n").into_bytes()
 }
 
 fn write_fail_nth(t: &TaskRef, from: &mut IovSource<'_>, _pos: u64) -> Result<usize, KernelError> {
-    let kbuf = copy_text_write(from, 32)?;
-    let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
-    let text = text.strip_suffix('\n').unwrap_or(text);
-    let n = match text.strip_prefix("0x") {
-        Some(h) => u32::from_str_radix(h, 16),
-        None => text.parse::<u32>(),
-    }
-    .map_err(|_| KernelError::InvalidArgument)?;
-    t.fail_nth.store(n, Ordering::Relaxed);
-    Ok(len)
+    // Linux proc_fail_nth_write: kstrtouint_from_user, base 0 (copies
+    // at most 34 bytes, parses up to NUL, returns original count)
+    let (buf, n, total) = copy_num_write::<34>(from)?;
+    let val = kstrtouint(until_nul(&buf[..n]), 0)?;
+    t.fail_nth.store(val, Ordering::Relaxed);
+    Ok(total)
 }
 
 fn read_loginuid(t: &TaskRef) -> Vec<u8> {
@@ -1822,22 +1879,15 @@ fn write_loginuid(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usi
     if pos != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let kbuf = copy_text_write(from, 32)?;
-    let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
-    let uid = text
-        .strip_suffix('\n')
-        .unwrap_or(text)
-        .parse::<u32>()
-        .map_err(|_| KernelError::InvalidArgument)?;
+    // Linux proc_loginuid_write: kstrtou32_from_user, base 10
+    let (buf, n, total) = copy_num_write::<34>(from)?;
+    let uid = kstrtouint(until_nul(&buf[..n]), 10)?;
     let cur = t.loginuid.load(Ordering::Relaxed);
     if cur != u32::MAX && !crate::task::capable(crate::task::CAP_AUDIT_CONTROL) {
         return Err(KernelError::NotPermitted);
     }
     t.loginuid.store(uid, Ordering::Relaxed);
-    Ok(len)
+    Ok(total)
 }
 
 fn read_oom_score_adj(t: &TaskRef) -> Vec<u8> {
@@ -1850,26 +1900,22 @@ fn write_oom_score_adj(
     from: &mut IovSource<'_>,
     _pos: u64,
 ) -> Result<usize, KernelError> {
-    let kbuf = copy_text_write(from, 32)?;
-    let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
-    let val = text
-        .trim()
-        .parse::<i16>()
-        .map_err(|_| KernelError::InvalidArgument)?;
+    // Linux oom_score_adj_write (PROC_NUMBUF = 13): caps count to 12,
+    // parses kstrtoint(strstrip(buffer), 0), returns capped count
+    let (buf, n, _) = copy_num_write::<12>(from)?;
+    let val = kstrtoint(strim(until_nul(&buf[..n])), 0)?;
+    let val = i16::try_from(val).map_err(|_| KernelError::InvalidArgument)?;
     let sig = crate::signal::get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
     let priv_ok = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
     sig.set_oom_score_adj(val, priv_ok)?;
-    Ok(len)
+    Ok(n)
 }
 
 fn read_comm(t: &TaskRef) -> Vec<u8> {
     let comm = t.task_lock().comm();
-    let end = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
-    let mut out = Vec::with_capacity(end + 1);
-    out.extend_from_slice(&comm[..end]);
+    let name = until_nul(&comm);
+    let mut out = Vec::with_capacity(name.len() + 1);
+    out.extend_from_slice(name);
     out.push(b'\n');
     out
 }
@@ -1886,9 +1932,9 @@ fn write_comm(t: &TaskRef, from: &mut IovSource<'_>, _pos: u64) -> Result<usize,
     let copy_len = len.min(15);
     let mut comm = [0u8; 16];
     from.copy_from(&mut comm[..copy_len])?;
-    if let Some(nul) = comm[..copy_len].iter().position(|&b| b == 0) {
-        comm[nul..].fill(0);
-    }
+    // Nothing past the name's NUL
+    let end = strnlen(&comm);
+    comm[end..].fill(0);
     t.task_lock().set_comm(comm);
     Ok(len)
 }
@@ -1901,11 +1947,10 @@ fn write_uid_map(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usiz
     if pos != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize)?;
+    // Linux map_write: count >= PAGE_SIZE is EINVAL; stop at first NUL.
+    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize - 1)?;
     let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
+    let text = core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
     task_user_ns(t).write_id_map(text, false)?;
     Ok(len)
 }
@@ -1918,11 +1963,10 @@ fn write_gid_map(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usiz
     if pos != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize)?;
+    // Linux map_write: count >= PAGE_SIZE is EINVAL; stop at first NUL.
+    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize - 1)?;
     let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
+    let text = core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
     task_user_ns(t).write_id_map(text, true)?;
     Ok(len)
 }

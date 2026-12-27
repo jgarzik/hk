@@ -632,7 +632,7 @@ static GC_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
 /// The work item (Linux DECLARE_WORK(unix_gc_work)), made on first use
 fn gc_work() -> Option<Arc<IrqSpinlock<Work>>> {
     GC_WORK
-        .try_call_once(|| try_arc(IrqSpinlock::new(Work::new(unix_gc))))
+        .try_call_once(|| Work::try_new(unix_gc).and_then(|w| try_arc(IrqSpinlock::new(w))))
         .ok()
         .cloned()
 }

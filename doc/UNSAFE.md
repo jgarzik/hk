@@ -4,12 +4,14 @@ A kernel needs `unsafe`, but most of it can live in a few small, well-checked
 wrappers. Everything else should then be safe Rust. This policy follows the
 Rust-for-Linux safety standard (`Documentation/rust/coding-guidelines.rst`),
 Asterinas's rule of confining `unsafe` to a small core, and the safe-mmio
-model of device memory. The rules apply to the core kernel (`kernel/`),
-loadable modules (`modules/`), the boot tester and its syscall layer (`user/`),
-and `tools/`. Unqualified subsystem paths below are relative to `kernel/`.
+model of device memory. The rules apply to the shared ABI crate (`abi/`), the core kernel
+(`kernel/`), loadable modules (`modules/`), the boot tester and its syscall
+layer (`user/`), and `tools/`. Unqualified subsystem paths below are relative to `kernel/`.
 
-`make unsafe-stats` prints the `unsafe` count and `// SAFETY:` coverage per
-directory.
+`make unsafe-stats` (`tools/unsafe-stats.py`) prints the `unsafe` count and
+`// SAFETY:` coverage per directory; `make unsafe-check`, a gate and CI step,
+fails on an `unsafe` block or `unsafe impl` with no `// SAFETY:` comment and
+on any `static mut`, naming each.
 
 ## Rules
 
@@ -41,20 +43,23 @@ abstraction instead, and the callers stay safe. The usual wrapper shapes are:
 |---|---|
 | inode, page, and buffer lock guards (`PageGuard`, `BufferGuard`) | RAII guard |
 | socket lock `SockLock` / `SockGuard` / `BhGuard` (`net/core/sock_lock.rs`, Linux socket_lock_t) | RAII guards over owner bit + spin lock |
-| owned frames and refcounted folios (`OwnedFrame`, `Folio`, `FolioLock`, `LockedFolio` in `mm/page.rs`; `PinnedWriteSegs` in `mm/gup.rs`) | typed handle / RAII refcount + lock guard |
-| a task's saved user FP/SIMD state `ThreadStruct` and the per-CPU binding `PerCpu::fpsimd_last_state` (`arch/aarch64/fpsimd.rs`, Linux thread.uw.fpsimd_state, fpsimd_last_state.st; `with_current_state`, `thread_switch`, `dup_thread` unsafe: the running task's own state, the outgoing task current, a task not running) | cell accessed only by its task, flushed state checked; the binding followed only while the running task's registers are live, when it names that task's state (set by `bind_task_to_cpu`), else only compared |
+| owned frames and refcounted folios (`OwnedFrame`, `Folio`, `FolioLock`, `LockedFolio` in `mm/alloc/page.rs`; `PinnedWriteSegs` in `mm/vma/gup.rs`) | typed handle / RAII refcount + lock guard |
+| a task's saved user FP/SIMD state `ThreadStruct` and the per-CPU binding `ArchPerCpu.fpsimd_last_state` (`arch/aarch64/fpsimd.rs`, Linux thread.uw.fpsimd_state, fpsimd_last_state.st; `with_current_state`, `thread_switch`, `dup_thread` unsafe: the running task's own state, the outgoing task current, a task not running) | cell accessed only by its task, flushed state checked; the binding followed only while the running task's registers are live, when it names that task's state (set by `bind_task_to_cpu`), else only compared |
 | `Pod` byte views (`util/pod.rs`, `modules/hk_mod/pod.rs`) | marker trait |
 | `IoMem` registers (`hw/mmio.rs`, `modules/hk_mod/dma.rs`; ordered `read*`/`write*` plus `*_relaxed` variants) | checked volatile |
 | `IoRemap` (`hw/mmio.rs`, Linux pci_ioremap_bar / iounmap; Rust-for-Linux `io::mem::IoMem`) | owned register mapping, never copied out, unmapped on drop |
+| `WaitEntry<'q>` (`sync/waitqueue.rs`, Linux DEFINE_WAIT in the scope of its finish_wait) | a waiter's entry borrows the queue it is linked on; an entry in an object is `'static` and linked by the `unsafe` `add_wait_queue_unbound` family; the task it wakes is held by reference |
+| `PollTable<'f>` (`io/poll.rs`, Linux poll_table; __pollwait's get_file) | `poll_wait` takes a queue borrowed for the polled file's borrow, which `FileOps::poll` is generic over: one that lives while the file does; `poll_wait_owned` and `PollReg::register_owned` hold the object a queue is in; the consumer's `PollCaller` holds the file per registration, or promises to (`unsafe` `poll_unheld`) |
+| `PortRange` (`arch/x86_64/io.rs`, Linux request_region; the raw `inb`/`outb` family is `unsafe`) | a driver's own I/O ports: `unsafe` constructor, range-checked reads and writes |
 | `DmaAddr`, `DmaBox`, `DmaRing<T: Pod>`, `DmaRingView<T: Pod>`, `DmaMapping` (`hw/dma.rs`, `modules/hk_mod/dma.rs`; Rust-for-Linux `CoherentAllocation`) | private-constructor device addresses, owned coherent buffers and volatile descriptor rings freed on drop, RAII streaming mappings unmapped on drop |
-| page-table `PgTables` / `Pte` / `PteTable` / `Pmd` / `Dir`, `PgPrune` (`mm/pgtable.rs`) | typed handle borrowing the lock |
-| vmalloc-area range `VmArea` (`mm/vmalloc.rs`, Linux vm_struct) | ownership token |
-| user-mappable vmalloc pages `VmUser` (`mm/vmalloc.rs`, Linux vzalloc + vmalloc_to_page), the shared regions over them and over contiguous frames `SharedRegion` / `PgVec` (`mm/shared.rs`) | owned range whose frames each hold a reference, dropped with it (a user mapping keeps its own); accessed only through atomics and volatile copies |
-| kernel stack `VmStack`, a task's `StackSlot` (`mm/vmstack.rs`) | ownership token |
+| page-table `PgTables` / `Pte` / `PteTable` / `Pmd` / `Dir`, `PgPrune` (`mm/pgtable/mod.rs`) | typed handle borrowing the lock |
+| vmalloc-area range `VmArea` (`mm/alloc/vmalloc.rs`, Linux vm_struct) | ownership token |
+| user-mappable vmalloc pages `VmUser` (`mm/alloc/vmalloc.rs`, Linux vzalloc + vmalloc_to_page), the shared regions over them and over contiguous frames `SharedRegion` / `PgVec` (`mm/vma/shared.rs`) | owned range whose frames each hold a reference, dropped with it (a user mapping keeps its own); accessed only through atomics and volatile copies |
+| kernel stack `VmStack`, a task's `StackSlot` (`mm/alloc/vmstack.rs`) | ownership token |
 | red-black tree `RbTree` / `RbTreeNodeReservation` (`util/rbtree.rs`, Linux rb_root) | owning container of preallocated nodes |
 | intrusive red-black tree `RbRoot` / `RbNode` / `RbCursorMut` over a `ListPtr` (`util/rbtree.rs`, Linux rb_node embedded, `skb->rbnode`) | owning intrusive container, membership checked |
 | RCU callback head `RcuHead` / `HasRcuHead`, `call_rcu` (`sync/rcu.rs`, Linux rcu_head) | embedded queue node, claimed once |
-| slab RCU head `Page::slab_rcu_head` / `slab_rcu_end` (`mm/page.rs`, Linux struct slab's rcu_head in a union with slab_list, freelist and counters) | `RcuHead` over struct page fields dead once the slab is off its lists (layout const-asserted; a head has no uninitialized byte), zeroed back by its callback |
+| slab RCU head `SlabPage::rcu_head` / `rcu_end` (`mm/alloc/page.rs`, Linux struct slab's rcu_head in a union with slab_list, freelist and counters) | `RcuHead` over struct page fields dead once the slab is off its lists (layout const-asserted; a head has no uninitialized byte), zeroed back by its callback |
 | RCU pointers `RcuArc`, `RcuLockedArc` (nullable, writers proven by a `UniqueOwner`), `RcuOnceArc` (nullable, set and taken by atomic exchange), `RcuPtr` (no ownership, unsafe read) (`sync/rcu.rs`, Linux `__rcu`) | published pointer, old version released after a grace period |
 | dentry reference `DentryRef` (`fs/dentry.rs`, Linux dget/dput on d_lockref), mount reference `MountRef` (`fs/mount/mntput.rs`, Linux mntget/mntput on mnt_pcp) | counted pointer, last put deferred (RCU free, queued teardown) |
 | repeated deferred put `RcuPuts` / `HasRcuPuts`, `put_rcu` (`sync/rcu.rs`) | embedded counted queue node |
@@ -123,7 +128,7 @@ or code outside Rust's view also uses (boot page tables, IST stacks, AP
 boot data), use `sync::RacyCell`: it hands out only a raw pointer, so
 each access is an `unsafe` block with its own reason. Linker symbols are
 declared in `unsafe extern` blocks and only their addresses are used
-(`&raw const`). `make unsafe-stats` counts any `static mut` (0).
+(`&raw const`). `make unsafe-check` fails on any `static mut`.
 
 ### 7. Pointers and provenance
 
@@ -131,10 +136,45 @@ declared in `unsafe extern` blocks and only their addresses are used
 - Use pointer arithmetic (`add`, `byte_add`, `map_addr`), not a round trip
   through an integer.
 - Integer-to-pointer conversion happens only at the direct-map and ioremap
-  chokepoints (`phys_to_virt`, `ioremap`), which use
-  `with_exposed_provenance`.
+  chokepoints (`phys_to_virt`, `ioremap`), where a per-CPU variable's
+  copy is found from its template (`cpu::PerCpu::at`, Linux RELOC_HIDE:
+  the copy is in another allocation), and at the boundaries where the
+  machine keeps an address as a number, each with its fn:
+  `util::addr::kstack` (a kernel stack top or a saved stack or frame
+  pointer), `util::addr::fixed` (a device window of the boot page
+  tables, the image's alias of a physical address, a struct page of
+  the memory map), `util::addr::vmalloc` (an address of the vmalloc
+  range, which the area allocator hands out as a number),
+  `util::addr::word` (a pointer its owner stored in a word beside tag
+  bits or other kinds of value: a page's private and mapping words, a
+  timer's data, an XArray slot, a slab free-list link),
+  `uaccess::user_ptr` (a user address for the arch's copy routines;
+  x86 has its own for XSAVE/XRSTOR's memory operand) and arm64's
+  `percpu::try_current_cpu` (TPIDR_EL1, the per-CPU base). All use
+  `with_exposed_provenance`. An `as` cast from an integer to a pointer
+  is written nowhere else: one found is a bug. A value that is a
+  pointer is kept as one (the per-CPU current task: `AtomicPtr<Task>`;
+  an allocator's block pointers).
 - Never cast `&T` to `*mut T` and write through the result. Mutation
   through a shared reference needs `UnsafeCell` (an atomic, a lock, a cell).
+- A handle that is turned back into an `Arc` (`Arc::from_raw`,
+  `Arc::increment_strong_count`: the module exports' borrows and gets)
+  is made from an `Arc` that is held, by `Arc::as_ptr` or
+  `Arc::into_raw`, never from a `&T`: a reference reaches the value,
+  not the counts beside it. A callback that hands out such a handle
+  takes `&Arc<T>` (`BusOps`, `ClassOps`, `NetDeviceOps`), which also
+  shows that the value is in an `Arc`.
+- Every intrusive container (`util::list`, `util::rculist`,
+  `util::rcuhlist`, `util::hlist_nulls`, `util::hlist_bl`,
+  `util::rbtree`) and the scheduler run queue (`task::sched`) keeps the
+  owning pointer it was given: an item's link or node is projected from
+  the item pointer with no reference formed (`Adapter::link_ptr`,
+  `HAdapter::node_ptr`, `NullsAdapter::link_ptr`, `RbAdapter::node_ptr`,
+  `&raw const (*item).field`), so stepping back from a stored link gives
+  that pointer again, and unlinking hands the stored pointer back. What
+  becomes an owning pointer again (`ListPtr::from_raw`, `Arc::from_raw`,
+  `Arc::increment_strong_count`) is the container's or run queue's stored
+  pointer, never one made from the `&Item` that named the entry.
 
 ### 8. Device memory
 
@@ -164,7 +204,7 @@ Give no `options(...)` without a comment that justifies each one.
 
 ### 11. Lints
 
-The workspace `[lints]` tables (`Cargo.toml` of `kernel/`, `modules/` and
+The `[lints]` tables (`Cargo.toml` of `abi/`, `kernel/`, `modules/` and
 `user/`) and the `clippy.toml` next to each (with `check-private-items`)
 enforce these rules. The gate runs clippy with
 `-D warnings`, so every lint listed there, warn-level included, blocks
@@ -212,7 +252,7 @@ reads written before the free. Compile-time checks name every field
 on each field's own type and on `Inode`, and `Inode::init_at`, which
 builds the inode in place in its uninitialized block, writes each field
 exactly once, so a field added fails the build until both are updated.
-`SignalStruct::alloc` (signal/mod.rs) builds the signal struct in place
+`SignalStruct::alloc` (signal/group.rs) builds the signal struct in place
 the same way (`try_arc_uninit`, an `init_at` writing each field once
 under an exhaustive pattern, then `assume_init`), so its large cells
 are never copied through the stack.
@@ -220,7 +260,7 @@ are never copied through the stack.
 A file (`fs/file.rs`, Linux's SLAB_TYPESAFE_BY_RCU `struct file`) is
 reached by descriptor-table readers (`util/rcuslots.rs`) and epoll
 through its address alone, who only try for a count. Every file lives
-in a `FileObj` of `FILP_CACHE` (`mm/slab.rs`, a type-stable cache): the
+in a `FileObj` of `FILP_CACHE` (`mm/alloc/slab.rs`, a type-stable cache): the
 file, then `f_count`, an atomic the cache's constructor makes when the
 slab is made, which nothing writes afterwards but atomically (the
 cache's free-list link is in the file part, `FileObj::FREEPTR`) and

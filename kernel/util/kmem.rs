@@ -36,6 +36,14 @@ fn fits<T>(count: usize) -> Result<usize, KernelError> {
     Ok(bytes)
 }
 
+/// A collection's `try_reserve_exact`, made as an allocation that can
+/// fail (`kalloc::may_fail`): ENOMEM
+fn reserved(
+    reserve: impl FnOnce() -> Result<(), alloc::collections::TryReserveError>,
+) -> Result<(), KernelError> {
+    crate::util::kalloc::may_fail(reserve).map_err(|_| KernelError::OutOfMemory)
+}
+
 /// An allocation is about to be made: ENOMEM if fault injection picked
 /// it (`mm::alloc::fault_inject`)
 pub(crate) fn inject() -> Result<(), KernelError> {
@@ -53,8 +61,7 @@ pub fn try_vec<T: Clone>(n: usize, v: T) -> Result<Vec<T>, KernelError> {
         inject()?;
     }
     let mut x = Vec::new();
-    x.try_reserve_exact(n)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    reserved(|| x.try_reserve_exact(n))?;
     x.resize(n, v);
     Ok(x)
 }
@@ -67,8 +74,7 @@ pub fn try_vec_with<T>(n: usize, f: impl FnMut() -> T) -> Result<Vec<T>, KernelE
         inject()?;
     }
     let mut x = Vec::new();
-    x.try_reserve_exact(n)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    reserved(|| x.try_reserve_exact(n))?;
     x.resize_with(n, f);
     Ok(x)
 }
@@ -80,8 +86,7 @@ pub fn try_reserve<T>(v: &mut Vec<T>, extra: usize) -> Result<(), KernelError> {
     if extra > 0 && core::mem::size_of::<T>() > 0 {
         inject()?;
     }
-    v.try_reserve_exact(extra)
-        .map_err(|_| KernelError::OutOfMemory)
+    reserved(|| v.try_reserve_exact(extra))
 }
 
 /// A copy of `s`, or ENOMEM. For buffers made from a packet on a
@@ -103,8 +108,7 @@ pub fn spare<T>(cap: usize) -> Result<Vec<T>, KernelError> {
     fits::<T>(n)?;
     inject()?;
     let mut v = Vec::new();
-    v.try_reserve_exact(n)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    reserved(|| v.try_reserve_exact(n))?;
     Ok(v)
 }
 
@@ -173,9 +177,7 @@ impl<T> KVec<T> {
         if self.0.capacity() - self.0.len() < n {
             inject()?;
         }
-        self.0
-            .try_reserve_exact(n)
-            .map_err(|_| KernelError::OutOfMemory)
+        reserved(|| self.0.try_reserve_exact(n))
     }
 
     /// Append `v`; when full, the capacity doubles (exactly, at most to
@@ -311,9 +313,7 @@ impl<T> KDeque<T> {
         if len == self.0.capacity() {
             inject()?;
             let max = MAX_KMALLOC / core::mem::size_of::<T>().max(1);
-            self.0
-                .try_reserve_exact(grow(len, max) - len)
-                .map_err(|_| KernelError::OutOfMemory)?;
+            reserved(|| self.0.try_reserve_exact(grow(len, max) - len))?;
         }
         self.0.push_back(v);
         Ok(())

@@ -41,7 +41,6 @@
 //! addresses and routes with NETLINK_ROUTE (`netlink/`) or SIOC* ioctls
 //! (`devioctl.rs`); all changes serialize on RTNL (`rtnl.rs`).
 
-use crate::util::kalloc::arc_nofail;
 use alloc::sync::Arc;
 
 pub use crate::ns::current_net_ns;
@@ -86,12 +85,6 @@ pub use inet6::ipv6::Ipv6Addr;
 pub use uapi::IpAddr;
 
 use crate::util::error::KernelError;
-
-/// Milliseconds on the monotonic clock (single shared network clock helper).
-#[inline]
-pub fn now_ms() -> u64 {
-    crate::time::monotonic_ns() / 1_000_000
-}
 
 /// May the network log another line (Linux net_ratelimit: one limit
 /// for all it says about packets)?
@@ -155,7 +148,7 @@ pub fn alloc_netdev(
     let r = rtnl::lock();
     let name = init_net_ns().dev_alloc_name(template);
     // Device probe has no failure path (boot-time driver init)
-    (r, arc_nofail(NetDevice::new(name, mac, link, ops)))
+    (r, NetDevice::new_arc_nofail(name, mac, link, ops))
 }
 
 /// Register a device from `alloc_netdev` in the init namespace and drop

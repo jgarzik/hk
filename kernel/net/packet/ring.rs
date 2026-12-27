@@ -31,6 +31,7 @@ use crate::net::core::dev::Tap;
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::skb::data::View;
 use crate::net::socket::{AF_PACKET, SOCK_DGRAM};
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
@@ -48,8 +49,6 @@ pub const TP_STATUS_USER: u32 = 1 << 0;
 pub const TP_STATUS_COPY: u32 = 1 << 1;
 pub const TP_STATUS_LOSING: u32 = 1 << 2;
 pub const TP_STATUS_CSUMNOTREADY: u32 = 1 << 3;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const TP_STATUS_CSUM_VALID: u32 = 1 << 7;
 
 const TPACKET_ALIGNMENT: usize = 16;
 
@@ -251,15 +250,14 @@ pub struct RxRing {
 
 impl RxRing {
     fn owned(&self, i: u32) -> bool {
-        self.owner_map[(i / 64) as usize] & (1 << (i % 64)) != 0
+        bitmap::test_bit(&self.owner_map, i as usize)
     }
 
     fn set_owned(&mut self, i: u32, on: bool) {
-        let w = &mut self.owner_map[(i / 64) as usize];
         if on {
-            *w |= 1 << (i % 64);
+            bitmap::set_bit(&mut self.owner_map, i as usize);
         } else {
-            *w &= !(1 << (i % 64));
+            bitmap::clear_bit(&mut self.owner_map, i as usize);
         }
     }
 

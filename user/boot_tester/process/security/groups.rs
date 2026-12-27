@@ -6,6 +6,7 @@
 //!   `Groups:\t5 50 100 `; a forked child inherits them
 //! - GROUPS_LIMITS: gid -1 and more than NGROUPS_MAX are EINVAL;
 //!   without CAP_SETGID setgroups is EPERM
+//! - GROUPS_LARGE: a list of 1000 groups reads back whole and in order
 //! - GROUPS_DAC: a file readable only by its group (0640, group 4242)
 //!   opens for a uid-1000 process holding 4242 as a supplementary group,
 //!   and is EACCES for one that does not
@@ -26,7 +27,27 @@ const FILE: &CStr = c"/grp_test";
 pub fn run_tests() {
     in_child(b"GROUPS_SET_GET", set_get);
     in_child(b"GROUPS_LIMITS", limits);
+    in_child(b"GROUPS_LARGE", large);
     dac();
+}
+
+fn large() -> u64 {
+    const N: usize = 1000;
+    let mut set = [0u32; N];
+    for (i, g) in set.iter_mut().enumerate() {
+        *g = 10 + i as u32;
+    }
+    if sys_setgroups(&set) != 0 {
+        return 1;
+    }
+    let mut got = [0u32; N];
+    if sys_getgroups(&mut got) != N as i64 {
+        return 2;
+    }
+    if got != set {
+        return 3;
+    }
+    0
 }
 
 /// Run `f` in a child; its exit status is the failed step (0: passed)

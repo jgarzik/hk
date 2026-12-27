@@ -639,6 +639,12 @@ unsafe impl<K: Send, V: Send> Send for RbTree<K, V> {}
 // SAFETY: `&RbTree` hands out only `&K` and `&V`: Sync as a BTreeMap
 unsafe impl<K: Sync, V: Sync> Sync for RbTree<K, V> {}
 
+impl<K, V> Default for RbTree<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<K, V> RbTree<K, V> {
     pub const fn new() -> Self {
         // INVARIANT: the empty tree
@@ -653,7 +659,6 @@ impl<K, V> RbTree<K, V> {
         self.len
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "paired with len()"))]
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -805,29 +810,60 @@ impl<K: Ord, V> RbTree<K, V> {
         }
     }
 
-    /// The entry with the greatest key below `key` (BTreeMap
-    /// `range(..key).next_back()`; Rust-for-Linux `cursor_lower_bound`
-    /// then prev): one descent
-    pub fn before(&self, key: &K) -> Option<(&K, &V)> {
+    /// The link of the greatest key below `key`, or at it too (`incl`);
+    /// null if there is none. One descent.
+    fn last_below(&self, key: &K, incl: bool) -> *mut RbLink {
         let (mut n, mut found) = (self.root.node, null_mut());
         while !n.is_null() {
             // SAFETY: a link of this tree heads a live node (type
             // invariant)
             let node = unsafe { &*n.cast::<Node<K, V>>() };
-            if node.key < *key {
+            if node.key < *key || (incl && node.key == *key) {
                 found = n;
                 n = node.link.right;
             } else {
                 n = node.link.left;
             }
         }
-        if found.is_null() {
+        found
+    }
+
+    /// The entry at `l`, borrowed with the tree; None for null
+    ///
+    /// # Safety
+    /// `l` is null or a link of this tree.
+    unsafe fn entry(&self, l: *mut RbLink) -> Option<(&K, &V)> {
+        if l.is_null() {
             return None;
         }
-        // SAFETY: a link of this tree heads a live node (type
-        // invariant), borrowed with the tree
-        let node = unsafe { &*found.cast::<Node<K, V>>() };
+        // SAFETY: the caller: a link of this tree heads a live node
+        // (type invariant), borrowed with the tree
+        let node = unsafe { &*l.cast::<Node<K, V>>() };
         Some((&node.key, &node.value))
+    }
+
+    /// The entry with the greatest key below `key` (BTreeMap
+    /// `range(..key).next_back()`; Rust-for-Linux `cursor_lower_bound`
+    /// then prev): one descent
+    pub fn before(&self, key: &K) -> Option<(&K, &V)> {
+        // SAFETY: null or a link of this tree
+        unsafe { self.entry(self.last_below(key, false)) }
+    }
+
+    /// The entry with the greatest key at or below `key` (BTreeMap
+    /// `range(..=key).next_back()`): one descent
+    pub fn floor(&self, key: &K) -> Option<(&K, &V)> {
+        // SAFETY: null or a link of this tree
+        unsafe { self.entry(self.last_below(key, true)) }
+    }
+
+    /// The entries with keys below `key`, from the greatest down
+    /// (BTreeMap `range(..key).rev()`; Linux rb_prev)
+    pub fn rev_before(&self, key: &K) -> RevIter<'_, K, V> {
+        RevIter {
+            cur: self.last_below(key, false),
+            _t: PhantomData,
+        }
     }
 }
 
@@ -870,6 +906,29 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
         let node = unsafe { &*self.cur.cast::<Node<K, V>>() };
         // SAFETY: as above: the tree's links are live
         self.cur = unsafe { rb_next(self.cur) };
+        Some((&node.key, &node.value))
+    }
+}
+
+/// Iterator over an [`RbTree`]'s entries from one down, in descending
+/// key order
+pub struct RevIter<'a, K, V> {
+    cur: *mut RbLink,
+    _t: PhantomData<&'a RbTree<K, V>>,
+}
+
+impl<'a, K, V> Iterator for RevIter<'a, K, V> {
+    type Item = (&'a K, &'a V);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cur.is_null() {
+            return None;
+        }
+        // SAFETY: a link of the borrowed tree heads a live node (its type
+        // invariant), which lives while the tree is borrowed
+        let node = unsafe { &*self.cur.cast::<Node<K, V>>() };
+        // SAFETY: as above: the tree's links are live
+        self.cur = unsafe { rb_prev(self.cur) };
         Some((&node.key, &node.value))
     }
 }
@@ -988,13 +1047,6 @@ impl RbNode {
         }
     }
 
-    /// On a tree (Linux !RB_EMPTY_NODE): exact under the lock of the
-    /// tree it may be on, a hint without it
-    #[cfg(test)]
-    pub fn is_linked(&self) -> bool {
-        self.linked.load(Relaxed)
-    }
-
     /// Claim the node for an insert: false if it is on a tree or being
     /// inserted (two trees under different locks cannot both win).
     /// Acquire pairs with `release`: the last tree's accesses to `link`
@@ -1013,23 +1065,24 @@ impl RbNode {
         self.linked
             .store(false, core::sync::atomic::Ordering::Release);
     }
-
-    /// The link, as the tree core uses it (derived from the whole node,
-    /// so it casts back to the node)
-    #[inline]
-    fn raw(&self) -> *mut RbLink {
-        core::ptr::from_ref(self).cast_mut().cast::<RbLink>()
-    }
 }
 
 /// Maps a tree's items to their [`RbNode`] and back
 ///
 /// # Safety
-/// `node` returns the same field of the item on every call, and `item`
-/// is its inverse: `item(node(x)) == x`.
+/// `node`, `node_ptr`, and `item` name the same field:
+/// `item(node_ptr(x)) == x`, and `node_ptr` and `item` only offset the
+/// pointer they are given (no reference is formed), so each result reaches
+/// what its argument reached.
 pub unsafe trait RbAdapter {
     type Item;
     fn node(item: &Self::Item) -> &RbNode;
+    /// The node of the item at `item`: what a tree stores, so the pointer
+    /// [`RbAdapter::item`] steps back to is the one it was given
+    ///
+    /// # Safety
+    /// `item` points to a live `Item`.
+    unsafe fn node_ptr(item: *const Self::Item) -> *const RbNode;
     /// # Safety
     /// `node` is the node of a live `Item`.
     unsafe fn item(node: *const RbNode) -> *const Self::Item;
@@ -1047,6 +1100,10 @@ macro_rules! rb_adapter {
             fn node(item: &$t) -> &$crate::util::rbtree::RbNode {
                 &item.$($field).+
             }
+            unsafe fn node_ptr(item: *const $t) -> *const $crate::util::rbtree::RbNode {
+                // SAFETY: the caller passes a live item; a place projection, no reference
+                unsafe { &raw const (*item).$($field).+ }
+            }
             unsafe fn item(node: *const $crate::util::rbtree::RbNode) -> *const $t {
                 // SAFETY: the caller passes a node inside a live item
                 unsafe { node.cast::<u8>().sub(core::mem::offset_of!($t, $($field).+)).cast::<$t>() }
@@ -1055,11 +1112,25 @@ macro_rules! rb_adapter {
     };
 }
 
+/// The `RbLink` pointer of `item`, projected without forming any reference so
+/// the stored pointer keeps the item's provenance (including mutable
+/// provenance for `Box<A::Item>` in `with_current_mut`).
+///
+/// # Safety
+/// `item` points to a live `A::Item`.
+unsafe fn rb_link<A: RbAdapter>(item: *const A::Item) -> *mut RbLink {
+    // SAFETY: `item` is live (caller); place projection to `RbNode`, then
+    // `UnsafeCell::raw_get` to its `RbLink` at offset 0 (no reference formed)
+    unsafe {
+        let node = A::node_ptr(item);
+        UnsafeCell::raw_get(&raw const (*node).link)
+    }
+}
+
 /// The item whose node's link is `l`
 ///
 /// # Safety
-/// `l` is the link of the node of a live `A::Item` (from
-/// [`RbNode::raw`]).
+/// `l` is the link of the node of a live `A::Item` (from [`rb_link`]).
 unsafe fn rb_item<A: RbAdapter>(l: *mut RbLink) -> *const A::Item {
     // SAFETY: the caller; the link is at offset 0 of its node
     unsafe { A::item(l.cast_const().cast::<RbNode>()) }
@@ -1190,8 +1261,9 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbRoot<A, P> {
         let (parent, slot) = self.slot(&item, less);
         assert!(A::node(&item).claim(), "rbtree: item already linked");
         let p = P::into_raw(item);
-        // SAFETY: live while the tree owns it (from into_raw)
-        let l = A::node(unsafe { &*p }).raw();
+        // SAFETY: live while the tree owns it (from into_raw); place
+        // projection preserves `P::into_raw` provenance
+        let l = unsafe { rb_link::<A>(p) };
         // SAFETY: `l` is claimed for this insert and on no tree; `slot`
         // is an empty slot of this tree hanging from `parent`, unchanged
         // since the walk
@@ -1215,7 +1287,7 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbRoot<A, P> {
         // SAFETY: the link of a live item's node (type invariant)
         let p = unsafe { rb_item::<A>(l) };
         // SAFETY: no tree holds it, and this one is done with it
-        unsafe { A::node(&*p).release() };
+        unsafe { (*A::node_ptr(p)).release() };
         // SAFETY: inserted with into_raw (type invariant), taken back once
         unsafe { P::from_raw(p) }
     }
@@ -1227,20 +1299,6 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbRoot<A, P> {
         let l = unsafe { rb_first(self.root.node) };
         // SAFETY: a link of this tree
         (!l.is_null()).then(|| unsafe { self.unlink(l) })
-    }
-
-    /// Unlink `item` and hand back the tree's pointer (Linux rb_erase).
-    /// Unsafe because a node does not record which tree it is on: an
-    /// owner id per item would cost a word and a global counter, for
-    /// users that remove through a cursor anyway.
-    ///
-    /// # Safety
-    /// `item` is on this tree.
-    #[cfg(test)]
-    pub unsafe fn remove(&mut self, item: &A::Item) -> P {
-        let l = A::node(item).raw();
-        // SAFETY: the caller: a link of this tree
-        unsafe { self.unlink(l) }
     }
 
     fn cursor(&mut self, cur: *mut RbLink) -> RbCursorMut<'_, A, P> {
@@ -1305,7 +1363,7 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> Drop for RbRoot<A, P> {
             // SAFETY: the link of a live item's node (type invariant)
             let p = unsafe { rb_item::<A>(n) };
             // SAFETY: the walk is done with `n`; the tree goes away
-            unsafe { A::node(&*p).release() };
+            unsafe { (*A::node_ptr(p)).release() };
             // SAFETY: inserted with into_raw (type invariant), taken back
             // once
             drop(unsafe { P::from_raw(p) });
@@ -1386,14 +1444,6 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbCursorMut<'_, A, P> {
         unsafe { self.tree.get(l) }
     }
 
-    /// The item before the cursor (Linux rb_prev), without moving
-    #[cfg(test)]
-    pub fn peek_prev(&self) -> Option<&A::Item> {
-        let l = self.prev_link();
-        // SAFETY: null or a link of the tree
-        unsafe { self.tree.get(l) }
-    }
-
     /// Step to the next item (Linux rb_next)
     pub fn move_next(&mut self) {
         // INVARIANT: null or a link of the tree
@@ -1430,8 +1480,9 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbCursorMut<'_, A, P> {
         assert!(!old.is_null(), "rbtree: replace at the ghost");
         assert!(A::node(&new).claim(), "rbtree: item already linked");
         let p = P::into_raw(new);
-        // SAFETY: live while the tree owns it (from into_raw)
-        let l = A::node(unsafe { &*p }).raw();
+        // SAFETY: live while the tree owns it (from into_raw); place
+        // projection preserves `P::into_raw` provenance
+        let l = unsafe { rb_link::<A>(p) };
         // SAFETY: `old` is a link of the tree (type invariant), `l` a
         // claimed link on no tree
         unsafe { self.tree.root.replace(old, l) };
@@ -1440,7 +1491,7 @@ impl<A: RbAdapter, P: ListPtr<Target = A::Item>> RbCursorMut<'_, A, P> {
         // SAFETY: `old` is off the tree, its item live (type invariant)
         let q = unsafe { rb_item::<A>(old) };
         // SAFETY: no tree holds it, and this one is done with it
-        unsafe { A::node(&*q).release() };
+        unsafe { (*A::node_ptr(q)).release() };
         // SAFETY: inserted with into_raw (type invariant), taken back once
         unsafe { P::from_raw(q) }
     }
@@ -1455,14 +1506,14 @@ struct Relink<A: RbAdapter> {
 
 impl<A: RbAdapter> Drop for Relink<A> {
     fn drop(&mut self) {
-        // SAFETY: an item the tree owns (`with_current_mut`), no longer
-        // lent out
-        let node = A::node(unsafe { &*self.item });
-        // SAFETY: the tree's own link, which only it touches (RbNode
-        // type invariant); nothing else reads it now
-        unsafe { node.raw().write(self.link) };
-        // INVARIANT: still on the tree, as before the loan
-        node.linked.store(true, Relaxed);
+        // SAFETY: `self.item` is owned by the tree (`with_current_mut`), no
+        // longer lent out; project without forming `&A::Item` so mutable
+        // provenance is preserved
+        unsafe {
+            rb_link::<A>(self.item).write(self.link);
+            // INVARIANT: still on the tree, as before the loan
+            (*A::node_ptr(self.item)).linked.store(true, Relaxed);
+        }
     }
 }
 

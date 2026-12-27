@@ -1,18 +1,15 @@
-//! Network Namespace Implementation
+//! Network namespaces (Linux struct net, net/core/net_namespace.c)
 //!
-//! This module implements network namespace isolation, providing per-namespace:
-//! - Network devices (each namespace has its own loopback)
-//! - TCP connection table
-//! - IPv4 FIB (`net::inet::fib`)
-//! - ARP cache
-//! - netlink sockets
+//! A `NetNamespace` holds what Linux keeps per net: its devices (a
+//! loopback always, ifindex 1), the IPv4 and IPv6 routing tables, rules,
+//! nexthops and reassembly state, the TCP, ping, AF_UNIX, AF_PACKET and
+//! netlink socket tables, its sysctls, device configuration and MIB
+//! counters. The neighbour tables (`ARP_TBL`, `ND_TBL`) and the UDP and
+//! raw socket tables are global, as Linux's, their entries told apart
+//! by namespace.
 //!
-//! ## Linux Compatibility
-//!
-//! Follows the Linux kernel's network namespace design where:
-//! - New namespaces start with only a loopback device
-//! - Physical devices belong to the init namespace by default
-//! - Sockets, routes, and ARP entries are namespace-local
+//! A new namespace starts with only its loopback device; other devices
+//! are in the init namespace until moved.
 
 use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::{Arc, Weak};
@@ -32,22 +29,14 @@ use crate::net::inet::port::PortRange;
 use crate::net::netlink::NlNet;
 use crate::util::error::KernelError;
 use crate::util::rculist::RcuList;
+use crate::util::refcount;
 
-/// Network namespace - isolates network stack per-namespace
+/// A network namespace (Linux struct net)
 ///
-/// Tables are reached only through the lookup/insert methods below, which
-/// return owned values or `Arc` handles and never let a lock guard escape,
-/// so the backing synchronization (today `SpinRwLock`/`Mutex`, thread context
-/// only, leaf locks) can later become RCU without touching callers. Lock
-/// order: a socket lock may be held while calling these; none of them is
-/// held while taking a socket lock.
-///
-/// Each network namespace has its own:
-/// - Network devices (loopback always present, ifindex 1)
-/// - IPv4 FIB
-/// - TCP/UDP tables
-/// - ARP cache
-/// - netlink sockets
+/// Its device list and loopback are reached through the methods below,
+/// which return owned values or `Arc` handles and never let a guard
+/// escape. Lock order: a socket lock may be held while calling them;
+/// none of their locks is held while taking a socket lock.
 pub struct NetNamespace {
     /// Unique id, its `ns.ns_id` (Linux net_cookie): the sysfs
     /// namespace tag of its devices
@@ -214,7 +203,7 @@ impl core::ops::Deref for NetRef {
 impl Clone for NetRef {
     /// Linux `get_net`: the holder keeps one already
     fn clone(&self) -> Self {
-        self.count.fetch_add(1, Ordering::Relaxed);
+        refcount::inc(&self.count);
         Self(Some(Arc::clone(self.passive())))
     }
 }
@@ -223,7 +212,7 @@ impl Drop for NetRef {
     /// Linux `put_net`: the last one queues teardown
     fn drop(&mut self) {
         let Some(a) = self.0.take() else { return };
-        if a.count.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if refcount::dec_and_test(&a.count) {
             put_net_last(a);
         }
     }
@@ -289,7 +278,12 @@ impl NetNamespace {
     /// device, or ENOMEM (Linux copy_net_ns -> setup_net)
     pub fn create(user_ns: &Arc<UserNamespace>) -> Result<NetRef, KernelError> {
         // The device first: nothing to undo but itself
-        let lo = try_arc(loopback_device(try_arc(LoopbackOps)?))?;
+        let lo = NetDevice::try_new_arc(
+            alloc::string::String::from("lo"),
+            [0; 6],
+            LinkInfo::LOOPBACK,
+            try_arc(LoopbackOps)?,
+        )?;
         let nodes = tree::Nodes::new()?;
         let common = NsCommon::new(inum::Inum::alloc()?);
         let ns = Self::fresh_arc(common, user_ns.clone())?;
@@ -330,7 +324,12 @@ impl NetNamespace {
             INIT_USER_NS.clone(),
         )
         .expect("init_net: no memory at boot");
-        let lo = arc_nofail(loopback_device(arc_nofail(LoopbackOps)));
+        let lo = NetDevice::new_arc_nofail(
+            alloc::string::String::from("lo"),
+            [0; 6],
+            LinkInfo::LOOPBACK,
+            arc_nofail(LoopbackOps),
+        );
         Self::attach(ns, lo, tree::Nodes::nofail())
     }
 
@@ -426,24 +425,10 @@ impl NetNamespace {
     /// `maybe_get_net`: `refcount_inc_not_zero` on `net->ns.count`), for a
     /// walker that reached it through a passive one
     pub fn maybe_get(self: &Arc<Self>) -> Option<NetRef> {
-        let mut n = self.count.load(Ordering::Relaxed);
-        loop {
-            if n == 0 {
-                return None;
-            }
-            match self
-                .count
-                .compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed)
-            {
-                Ok(_) => return Some(NetRef(Some(Arc::clone(self)))),
-                Err(cur) => n = cur,
-            }
-        }
+        refcount::inc_not_zero(&self.count).then(|| NetRef(Some(Arc::clone(self))))
     }
 
-    // ========================================================================
     // Device management
-    // ========================================================================
 
     /// Get a network device by name in this namespace
     pub fn get_device(&self, name: &str) -> Option<Arc<NetDevice>> {
@@ -494,9 +479,8 @@ impl NetNamespace {
         self.loopback.read().clone()
     }
 
-    /// Register a network device in this namespace: assign the next
-    /// ifindex and set the device's netns (Linux register_netdevice:
-    /// Allocate the next ifindex (called under RTNL or before `ns` is published).
+    /// The next ifindex to try (Linux dev_new_index's net->ifindex); under
+    /// RTNL, or before the namespace is published
     fn next_ifindex_raw(&self) -> u32 {
         let raw = self.next_ifindex.load(Ordering::Relaxed);
         self.next_ifindex
@@ -504,6 +488,9 @@ impl NetNamespace {
         raw
     }
 
+    /// Register `dev` in this namespace (Linux register_netdevice): give
+    /// it `want_idx` or the next free ifindex, tell the subscribers, then
+    /// list it. `rtnl` is None only for a namespace not yet published.
     fn register_device_inner(
         self: &Arc<Self>,
         rtnl: Option<&crate::net::rtnl::RtnlGuard>,
@@ -529,7 +516,7 @@ impl NetNamespace {
         };
         dev.set_net(self, idx);
         dev.set_registered(&dev);
-        // Dispatch NETDEV_REGISTER through the unified ordered subscriber list
+        // Dispatch NETDEV_REGISTER to the subscribers, in their order
         // (in_dev/in6_dev init, IPv4+IPv6 netconf, FIB rules attach) before
         // publishing `dev` to RCU walkers via `list_device_inner`.
         match rtnl {
@@ -609,7 +596,7 @@ impl NetNamespace {
 
     /// Take a device off this namespace's list (Linux
     /// unlist_netdevice, then synchronize_net; RTNL held by
-    /// `net::unregister_netdevice`): no lookup finds it again, and no
+    /// `rtnl::unregister_netdevice`): no lookup finds it again, and no
     /// reader still walks over it on return; its ifindex is never reused
     pub fn unlist_device(&self, _rtnl: &crate::net::rtnl::RtnlGuard, dev: &NetDevice) {
         let gone = self.devices.remove_first(|d| core::ptr::eq(d, dev));
@@ -618,9 +605,7 @@ impl NetNamespace {
     }
 }
 
-// ============================================================================
 // Loopback Device Implementation
-// ============================================================================
 
 /// Loopback device operations
 struct LoopbackOps;
@@ -641,10 +626,6 @@ impl NetDeviceOps for LoopbackOps {
             dev.stats.rx_packet(len);
         }
         Ok(())
-    }
-
-    fn mac_address(&self) -> [u8; 6] {
-        [0, 0, 0, 0, 0, 0] // Loopback has no MAC
     }
 
     fn features(&self) -> u64 {
@@ -671,15 +652,7 @@ impl NetDeviceOps for LoopbackOps {
     }
 }
 
-/// A loopback device (down, no addresses)
-fn loopback_device(ops: Arc<LoopbackOps>) -> NetDevice {
-    use alloc::string::String;
-    NetDevice::new(String::from("lo"), [0; 6], LinkInfo::LOOPBACK, ops)
-}
-
-// ============================================================================
 // Global Init Network Namespace
-// ============================================================================
 
 /// Initial (root) network namespace
 ///

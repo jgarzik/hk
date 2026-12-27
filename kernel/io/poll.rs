@@ -9,35 +9,54 @@
 //! ```text
 //! Consumer (poll/select, epoll, AIO poll, io_uring)
 //!        ↓
-//! PollTable::new(&mut sink)   — consumer-agnostic PollQueue sink
+//! PollCaller::new(&mut sink)  — consumer-agnostic PollQueue sink
 //!        ↓
-//! Driver: file.poll(Some(&mut pt)) -> pt.poll_wait(&wq)
+//! PollCaller::poll(&file)     — makes the file's PollTable<'f>
 //!        ↓
-//! PollReg::register(wq, consumer, owner)
-//!   - Pin<Box<PollRegInner>> { entry: WaitEntry, consumer: Arc<dyn PollConsumer> }
+//! Driver: FileOps::poll(file, Some(pt)) -> pt.poll_wait(&wq)
+//!        ↓
+//! PollReg::register(wq, consumer, owner, key)
+//!   - Pin<Box<PollRegInner>> { entry: WaitEntry, key, consumer: Arc<dyn PollConsumer> }
 //!   - _owner: PollOwner (FileRef and/or Arc<dyn Any + Send + Sync>)
 //!   Drop order structurally guarantees `entry` unlinks from `wq` BEFORE
 //!   `consumer` and `_owner` drop.
 //! ```
+//!
+//! ## What keeps a polled queue alive
+//!
+//! A registration's entry sits on a driver's wait queue long after the
+//! `poll` call that put it there, so the queue must live until the
+//! registration is dropped (Linux: __pollwait takes a reference to the
+//! file, and a queue that can die before its file must send POLLFREE).
+//! hk has no POLLFREE; every polled queue is kept by one of:
+//!
+//! - The polled file. [`PollTable::poll_wait`] takes `&'f WaitQueue`,
+//!   where `'f` is the borrow of the file that `FileOps::poll` is
+//!   generic over: a driver can only pass a queue it reaches from the
+//!   file (its private data, its inode, its socket) or a static one,
+//!   and such a queue lives while the file does. The registration
+//!   holds the file ([`PollCaller::poll`]) or its consumer keeps the
+//!   file until it has dropped the registration
+//!   ([`PollCaller::poll_unheld`]: epoll, whose items a file's last
+//!   close removes).
+//! - An object the registration holds
+//!   ([`PollTable::poll_wait_owned`]: signalfd's `SigHand`).
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::any::Any;
+use core::marker::PhantomData;
 use core::pin::Pin;
 
-use crate::fs::FileRef;
+use crate::fs::{File, FileRef};
 use crate::sync::waitqueue::{WaitEntry, WaitQueue, WakeOutcome};
-use crate::task::Task;
-use crate::task::current::{INIT_TASK, current};
 use crate::task::sched::{WakeMode, try_to_wake_up};
-use crate::task::tasklist::{TaskRef, task_ref};
+use crate::task::tasklist::Wakee;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
-// =============================================================================
 // Poll Event Masks (from include/uapi/asm-generic/poll.h)
-// =============================================================================
 
 /// Data available for reading
 pub const POLLIN: u16 = 0x0001;
@@ -64,19 +83,18 @@ pub const POLLMSG: u16 = 0x0400;
 /// Linux extension: peer closed connection
 pub const POLLRDHUP: u16 = 0x2000;
 
-/// Default readable events mask
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const POLL_IN_EVENTS: u16 = POLLIN | POLLRDNORM;
-/// Default writable events mask
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const POLL_OUT_EVENTS: u16 = POLLOUT | POLLWRNORM;
-/// Error events (always checked)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const POLL_ERR_EVENTS: u16 = POLLERR | POLLHUP;
+/// Every event: the key of a poll table whose caller names none (Linux
+/// init_poll_funcptr: `_key = ~0`)
+pub const POLL_ALL: u32 = u32::MAX;
 
-// =============================================================================
+/// What select's read set reports (Linux POLLIN_SET)
+pub const POLLIN_SET: u16 = POLLRDNORM | POLLRDBAND | POLLIN | POLLHUP | POLLERR | POLLNVAL;
+/// What select's write set reports (Linux POLLOUT_SET)
+pub const POLLOUT_SET: u16 = POLLWRBAND | POLLWRNORM | POLLOUT | POLLERR | POLLNVAL;
+/// What select's exception set reports (Linux POLLEX_SET)
+pub const POLLEX_SET: u16 = POLLPRI | POLLNVAL;
+
 // User-Space Structures (Linux ABI)
-// =============================================================================
 
 /// User-space pollfd structure (exact Linux layout)
 #[repr(C)]
@@ -95,9 +113,7 @@ crate::pod!(PollFd {
     revents
 });
 
-// =============================================================================
 // Consumer-Agnostic Poll Registration (PollConsumer + PollReg + PollQueue)
-// =============================================================================
 
 /// Action returned by [`PollConsumer::wake`] under the wait queue lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,9 +141,10 @@ pub trait PollConsumer: Send + Sync + 'static {
 /// Keeps the [`WaitQueue`] targeted by a [`PollReg`] alive until after the
 /// registration's [`WaitEntry`] has been unlinked.
 pub enum PollOwner {
-    /// Lifetime of the wait queue is guaranteed externally (e.g. static queue,
-    /// epoll item unregistered by `eventpoll_release` before the file frees,
-    /// or AIO `Kiocb` whose `file` field drops after `op`).
+    /// Nothing held: who registered keeps the queue alive (an epoll
+    /// item, unregistered by `eventpoll_release` before the file
+    /// frees). [`PollReg::register`]'s and
+    /// [`PollCaller::poll_unheld`]'s contracts.
     External,
     /// Reference to the polled [`File`] owning the wait queue.
     File { _file: FileRef },
@@ -160,17 +177,25 @@ impl PollOwner {
 ///    unlinks `entry`, waiting out any in-flight `poll_wake_trampoline`).
 /// 2. `consumer` drops SECOND, once no waker can reach it.
 struct PollRegInner {
-    entry: WaitEntry,
+    entry: WaitEntry<'static>,
+    /// The events it was registered for (Linux `poll_table_entry.key`)
+    key: u32,
     consumer: Arc<dyn PollConsumer>,
 }
 
 /// Trampoline invoked under the wait queue's lock for every [`PollReg`].
-fn poll_wake_trampoline(e: &WaitEntry, _mode: WakeMode, key: usize) -> WakeOutcome {
+/// A wakeup that names its events and none the registration is for does
+/// not reach the consumer (Linux pollwake: `key && !(key & entry->key)`).
+fn poll_wake_trampoline(e: &WaitEntry<'_>, _mode: WakeMode, key: usize) -> WakeOutcome {
     // SAFETY: `PollReg::register` exposes `&PollRegInner`'s provenance into
     // `e.data`, and `PollRegInner::entry` unlinks under the queue lock before
     // `PollRegInner::consumer` or the `Box<PollRegInner>` is dropped.
     let inner = unsafe { &*core::ptr::with_exposed_provenance::<PollRegInner>(e.data()) };
-    match inner.consumer.wake(key as u32) {
+    let key = key as u32;
+    if key != 0 && key & inner.key == 0 {
+        return WakeOutcome::Ignore;
+    }
+    match inner.consumer.wake(key) {
         PollWakeAction::Ignore => WakeOutcome::Ignore,
         PollWakeAction::Keep => WakeOutcome::Keep,
         PollWakeAction::Remove => WakeOutcome::Remove,
@@ -190,26 +215,35 @@ pub struct PollReg {
 }
 
 impl PollReg {
-    /// Register `consumer` on `wq`, retaining `owner` until after the wait
-    /// entry is unlinked on drop.
-    pub fn register(
+    /// Register `consumer` on `wq` for the events `key` (the poll
+    /// table's, as [`PollQueue::poll_queue`] hands it over), retaining
+    /// `owner` until after the wait entry is unlinked on drop.
+    ///
+    /// # Safety
+    /// `wq` is alive until the registration is dropped: `owner` keeps
+    /// it alive (it holds the object the queue is in, or the polled
+    /// file when the queue came through [`PollQueue::poll_queue`]), or
+    /// the caller does.
+    pub unsafe fn register(
         wq: &WaitQueue,
         consumer: Arc<dyn PollConsumer>,
         owner: PollOwner,
+        key: u32,
     ) -> Result<Self, KernelError> {
         let boxed = try_box(PollRegInner {
-            entry: WaitEntry::new(),
+            entry: WaitEntry::with_func(poll_wake_trampoline, 0),
+            key,
             consumer,
         })?;
         let raw: *mut PollRegInner = Box::into_raw(boxed);
         // SAFETY: `raw` is uniquely owned, valid, aligned, and not yet linked
         // on any `WaitQueue`. Writing `entry` via `raw` preserves provenance
         // over the entire `PollRegInner` allocation for `poll_wake_trampoline`.
-        // The overwritten dummy `WaitEntry::new()` is unlinked so dropping it
-        // is a no-op.
+        // The overwritten placeholder entry is unlinked and owns nothing,
+        // so not dropping it loses nothing.
         unsafe {
             core::ptr::addr_of_mut!((*raw).entry).write(WaitEntry::with_func(
-                Some(poll_wake_trampoline),
+                poll_wake_trampoline,
                 raw.cast_const().expose_provenance(),
             ));
         }
@@ -219,30 +253,33 @@ impl PollReg {
             inner,
             _owner: owner,
         };
-        wq.add_wait_queue(reg.entry_pin());
+        // SAFETY: `wq` outlives the registration (the caller's
+        // contract), whose drop takes the entry off first
+        unsafe { wq.add_wait_queue_unbound(reg.entry_pin()) };
         Ok(reg)
     }
 
-    /// Register `consumer` on a wait queue projected directly from `owner`,
-    /// statically tying the queue's lifetime to `self._owner`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "owned-queue registration for tests and callers")
-    )]
-    pub fn register_owned<T: Send + Sync + 'static>(
-        owner: Arc<T>,
-        wq: impl FnOnce(&T) -> &WaitQueue,
+    /// Register `consumer` for the events `key` on a queue that lives in
+    /// `owner`, which the registration holds; `wq` picks the queue out
+    /// of the owner.
+    pub fn register_owned<T: Any + Send + Sync>(
+        owner: &Arc<T>,
+        wq: impl for<'a> FnOnce(&'a T) -> &'a WaitQueue,
         consumer: Arc<dyn PollConsumer>,
+        key: u32,
     ) -> Result<Self, KernelError> {
-        let q: *const WaitQueue = wq(&owner);
-        // SAFETY: `q` borrows from `&*owner`, whose `Arc<T>` is moved into
-        // `PollOwner::Object` and dropped strictly AFTER `self.inner` unlinks
-        // `entry` from `q`.
-        Self::register(unsafe { &*q }, consumer, PollOwner::Object { _obj: owner })
+        let q = wq(owner);
+        let held = PollOwner::Object {
+            _obj: owner.clone(),
+        };
+        // SAFETY: `wq` is generic over the borrow of the owner, so the
+        // queue it returns is reached from the owner (or static): it
+        // lives while `held` keeps the owner
+        unsafe { Self::register(q, consumer, held, key) }
     }
 
     /// Structurally pinned reference to the embedded `WaitEntry`.
-    fn entry_pin(&self) -> Pin<&WaitEntry> {
+    fn entry_pin(&self) -> Pin<&WaitEntry<'static>> {
         // SAFETY: `entry` is structurally pinned inside `PollRegInner` and
         // never moved out of `self.inner`.
         unsafe { self.inner.as_ref().map_unchecked(|inner| &inner.entry) }
@@ -254,53 +291,43 @@ impl PollReg {
     /// `PollReg` (and freeing its heap allocation / owner ref) is deferred
     /// until after unlocking. Dropping `PollReg` also unlinks automatically.
     pub fn unlink(&self) {
-        // SAFETY: `self._owner` (or the caller's external lifetime contract
-        // for `PollOwner::External`) keeps the `WaitQueue` alive for `&self`.
-        unsafe { self.entry_pin().unlink() };
+        self.entry_pin().unlink();
     }
 
     /// True if this registration is currently linked on `wq`.
     pub fn is_on(&self, wq: &WaitQueue) -> bool {
         self.inner.entry.is_on(wq)
     }
-
-    /// True if this registration is still linked on a wait queue (false after
-    /// [`PollWakeAction::Remove`] or [`PollReg::unlink`]).
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "used by tests and upcoming io_uring POLL_ADD")
-    )]
-    pub fn is_armed(&self) -> bool {
-        self.inner.entry.is_queued()
-    }
 }
 
-/// Sink passed to [`PollTable::new`] to receive wait-queue registrations from
+/// Sink passed to [`PollCaller::new`] to receive wait-queue registrations from
 /// `FileOps::poll` without `io/poll.rs` knowing any concrete consumer type.
 pub trait PollQueue {
-    /// Register on `wq`, keeping `owner` alive for the registration's lifetime.
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner);
+    /// Register on `wq` for the events `key` (the table's, for
+    /// [`PollReg::register`]), keeping `owner` alive for the
+    /// registration's lifetime.
+    ///
+    /// # Safety
+    /// `wq` is alive as long as `owner` is held, and, when `owner`
+    /// holds no file, as long as the file being polled is alive (the
+    /// consumer's [`PollCaller::poll_unheld`] promise covers that).
+    unsafe fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32);
 }
 
-// =============================================================================
 // Poll Context (Per-Syscall State for poll/select)
-// =============================================================================
 
 /// [`PollConsumer`] that wakes a polling task (used by [`PollContext`]).
-struct TaskWaker(Option<TaskRef>);
+struct TaskWaker(Wakee);
 
 impl TaskWaker {
     fn current() -> Self {
-        let cur = current();
-        let task = (!core::ptr::eq(&raw const *cur, &raw const INIT_TASK)).then(|| task_ref(&cur));
-        Self(task)
+        Self(Wakee::current())
     }
 }
 
 impl PollConsumer for TaskWaker {
     fn wake(&self, _key: u32) -> PollWakeAction {
-        let task: &Task = self.0.as_deref().unwrap_or(&INIT_TASK);
-        try_to_wake_up(task, WakeMode::Any);
+        try_to_wake_up(self.0.task(), WakeMode::Any);
         PollWakeAction::Keep
     }
 }
@@ -340,8 +367,12 @@ impl PollContext {
     }
 
     /// Register the polling task on `wq` (Linux `__pollwait`): one entry per
-    /// call so registering stays O(1) per fd.
-    fn add_entry(&mut self, wq: &WaitQueue, owner: PollOwner) {
+    /// call so registering stays O(1) per fd, woken for the events `key`
+    /// alone (Linux `entry->key = p->_key`).
+    ///
+    /// # Safety
+    /// As [`PollQueue::poll_queue`].
+    unsafe fn add_entry(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.error.is_some() {
             return;
         }
@@ -363,7 +394,8 @@ impl PollContext {
                 }
             },
         };
-        match PollReg::register(wq, waker, owner) {
+        // SAFETY: the caller's contract, which is `PollReg::register`'s
+        match unsafe { PollReg::register(wq, waker, owner, key) } {
             Ok(reg) => self.regs.push(reg),
             Err(e) => self.error = Some(e),
         }
@@ -371,75 +403,42 @@ impl PollContext {
 }
 
 impl PollQueue for PollContext {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
-        self.add_entry(wq, owner);
+    unsafe fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
+        // SAFETY: this fn's contract
+        unsafe { self.add_entry(wq, owner, key) };
     }
 }
 
-// =============================================================================
 // Poll Table (Passed to file->poll())
-// =============================================================================
 
-/// Poll table passed to `FileOps::poll`.
-///
-/// Files call [`Self::poll_wait`] (and optionally [`Self::hold`] for an
-/// auxiliary queue owner such as `signalfd`'s `SigHand`) to register interest
-/// in wait queues, then return a mask of currently ready events.
-pub struct PollTable<'a> {
+/// A consumer's side of its polls (Linux `poll_table` in its
+/// `poll_wqueues`: `_qproc` and `_key`): where registrations go, the
+/// events waited for on the file polled next, and whether to register
+/// at all.
+pub struct PollCaller<'s> {
     /// Consumer sink receiving each `(wq, owner)` pair
-    sink: &'a mut dyn PollQueue,
-    /// Event mask of interest (filters wakeups)
-    pub key: u32,
-    /// Polled file kept alive across its `poll_wait` calls (used by poll/select)
-    current_file: Option<FileRef>,
-    /// Auxiliary owner supplied by a driver via `hold()` (e.g. `Arc<SigHand>`)
-    extra_owner: Option<Arc<dyn Any + Send + Sync>>,
+    sink: &'s mut dyn PollQueue,
     /// Whether to actually register (false after first ready event)
     qproc_enabled: bool,
+    /// The events the caller waits for on the file it polls next (Linux
+    /// `poll_table._key`): what its registrations are woken for
+    key: u32,
 }
 
-impl<'a> PollTable<'a> {
-    /// Create a new poll table forwarding registrations to `sink`.
-    pub fn new(sink: &'a mut dyn PollQueue) -> Self {
+impl<'s> PollCaller<'s> {
+    /// Polls whose registrations go to `sink`.
+    pub fn new(sink: &'s mut dyn PollQueue) -> Self {
         Self {
             sink,
-            key: 0,
-            current_file: None,
-            extra_owner: None,
             qproc_enabled: true,
+            key: POLL_ALL,
         }
     }
 
-    /// Register interest in a wait queue.
-    ///
-    /// Called by `FileOps::poll` implementations.
-    pub fn poll_wait(&mut self, wq: &WaitQueue) {
-        if !self.qproc_enabled {
-            return;
-        }
-        let owner = PollOwner::from_parts(self.current_file.clone(), self.extra_owner.clone());
-        self.sink.poll_queue(wq, owner);
-    }
-
-    /// Keep `file` alive for wait queues registered during its upcoming `poll()`
-    /// call (no-op once registration is disabled). Clears any auxiliary owner
-    /// left over from a previous file.
-    pub fn hold_file(&mut self, file: &FileRef) {
-        self.extra_owner = None;
-        if self.qproc_enabled {
-            self.current_file = Some(file.clone());
-        } else {
-            self.current_file = None;
-        }
-    }
-
-    /// Keep an auxiliary `owner` (in which a wait queue about to be registered
-    /// lives, e.g. `signalfd`'s `SigHand`) alive while registered (no-op once
-    /// registration is disabled).
-    pub fn hold(&mut self, owner: Arc<dyn Any + Send + Sync>) {
-        if self.qproc_enabled {
-            self.extra_owner = Some(owner);
-        }
+    /// The events waited for on the file polled next (Linux do_pollfd,
+    /// wait_key_set: `pwait->_key`)
+    pub fn set_key(&mut self, key: u32) {
+        self.key = key;
     }
 
     /// Disable further registrations.
@@ -447,20 +446,104 @@ impl<'a> PollTable<'a> {
     /// Called after finding a ready fd to avoid unnecessary registrations.
     pub fn disable(&mut self) {
         self.qproc_enabled = false;
-        self.current_file = None;
-        self.extra_owner = None;
     }
 
-    /// Set the event key for the next `poll_wait` call.
-    pub fn set_key(&mut self, events: u16) {
-        // Include error/hangup events that are always monitored
-        self.key = u32::from(events | POLLERR | POLLHUP);
+    /// Poll `file`: its ready events, with a registration on each of
+    /// its queues unless registering is disabled. Each registration
+    /// holds the file (Linux __pollwait: get_file).
+    pub fn poll(&mut self, file: &FileRef) -> u16 {
+        self.poll_with(file, Some(file))
+    }
+
+    /// `poll` whose registrations hold nothing (Linux
+    /// ep_ptable_queue_proc: the file's last close takes them off).
+    ///
+    /// # Safety
+    /// The caller keeps `file` alive until every registration this
+    /// makes has been dropped.
+    pub unsafe fn poll_unheld(&mut self, file: &File) -> u16 {
+        self.poll_with(file, None)
+    }
+
+    /// Poll `file` with its table: `held` is what each registration
+    /// keeps the file by
+    fn poll_with<'f>(&'f mut self, file: &'f File, held: Option<&'f FileRef>) -> u16 {
+        if !self.qproc_enabled {
+            return file.poll(None);
+        }
+        let mut pt = PollTable {
+            sink: &mut *self.sink,
+            file: held,
+            key: self.key,
+            _f: PhantomData,
+        };
+        file.poll(Some(&mut pt))
     }
 }
 
-// =============================================================================
+/// Poll table passed to `FileOps::poll` for one poll of one file.
+///
+/// The file's `poll` calls [`Self::poll_wait`] for each of its wait
+/// queues (or [`Self::poll_wait_owned`] for a queue that is not the
+/// file's own, such as `signalfd`'s in its `SigHand`), then returns a
+/// mask of currently ready events.
+///
+/// `'f` is the borrow of the file being polled. `FileOps::poll` is
+/// generic over it, so a `&'f WaitQueue` it can produce is one it
+/// reaches from the file or a static: a queue that lives as long as the
+/// file. A table is made only by [`PollCaller`], straight into
+/// `File::poll`, and is invariant in `'f`: nothing can pass a table
+/// made for one borrow as a table for a shorter one.
+pub struct PollTable<'f> {
+    /// Consumer sink receiving each `(wq, owner)` pair
+    sink: &'f mut dyn PollQueue,
+    /// The polled file, for each registration to hold (none: the
+    /// consumer keeps the file, [`PollCaller::poll_unheld`])
+    file: Option<&'f FileRef>,
+    /// What the registrations are woken for
+    key: u32,
+    _f: PhantomData<fn(&'f WaitQueue) -> &'f WaitQueue>,
+}
+
+impl<'f> PollTable<'f> {
+    /// Register interest in a wait queue of the polled file.
+    ///
+    /// Called by `FileOps::poll` implementations.
+    pub fn poll_wait(&mut self, wq: &'f WaitQueue) {
+        // SAFETY: `wq` is reached from the polled file for any borrow
+        // `'f` of it (see the type), so it lives while the file does
+        unsafe { self.poll_wait_raw(wq) };
+    }
+
+    /// `poll_wait` for a queue of unknown origin.
+    ///
+    /// # Safety
+    /// `wq` is alive as long as the file being polled is.
+    pub unsafe fn poll_wait_raw(&mut self, wq: &WaitQueue) {
+        let owner = PollOwner::from_parts(self.file.cloned(), None);
+        // SAFETY: the caller's contract; a held file is in `owner`
+        unsafe { self.sink.poll_queue(wq, owner, self.key) };
+    }
+
+    /// Register interest in a wait queue that lives in `owner`, not in
+    /// the polled file (`signalfd`: its `SigHand`'s queue). `wq` picks
+    /// the queue out of the owner, which the registration holds.
+    pub fn poll_wait_owned<T: Any + Send + Sync>(
+        &mut self,
+        owner: &Arc<T>,
+        wq: impl for<'a> FnOnce(&'a T) -> &'a WaitQueue,
+    ) {
+        let q = wq(owner);
+        let obj: Arc<dyn Any + Send + Sync> = owner.clone();
+        let held = PollOwner::from_parts(self.file.cloned(), Some(obj));
+        // SAFETY: `wq` is generic over the borrow of the owner, so the
+        // queue it returns is reached from the owner (or static): it
+        // lives while `held` keeps the owner
+        unsafe { self.sink.poll_queue(q, held, self.key) };
+    }
+}
+
 // Helper Functions
-// =============================================================================
 
 /// Convert poll events to select category
 ///
@@ -468,24 +551,33 @@ impl<'a> PollTable<'a> {
 /// (Linux POLLIN_SET, POLLOUT_SET, POLLEX_SET: a hangup only reads, an
 /// error is no exceptional condition).
 pub fn poll_to_select(events: u16) -> (bool, bool, bool) {
-    let readable = events & (POLLIN | POLLRDNORM | POLLRDBAND | POLLHUP | POLLERR) != 0;
-    let writable = events & (POLLOUT | POLLWRNORM | POLLWRBAND | POLLERR) != 0;
-    let exceptional = events & POLLPRI != 0;
-    (readable, writable, exceptional)
+    (
+        events & POLLIN_SET != 0,
+        events & POLLOUT_SET != 0,
+        events & POLLEX_SET != 0,
+    )
 }
 
-// =============================================================================
+/// The events select waits for on an fd in its read set (`r`) and its
+/// write set (`w`): those of the sets, the exception set's always
+/// (Linux wait_key_set)
+pub fn select_key(r: bool, w: bool) -> u32 {
+    let mut key = POLLEX_SET;
+    if r {
+        key |= POLLIN_SET;
+    }
+    if w {
+        key |= POLLOUT_SET;
+    }
+    u32::from(key)
+}
+
 // Default Poll Mask
-// =============================================================================
 
 /// Default poll mask for regular files
 ///
 /// Regular files are always readable and writable.
 pub const DEFAULT_POLLMASK: u16 = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM;
-
-// =============================================================================
-// Host Unit Tests
-// =============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -550,28 +642,27 @@ mod tests {
         });
         let consumer = RecordingConsumer::new(u32::from(POLLIN | POLLERR), false);
 
-        let reg = PollReg::register_owned(owner.clone(), |o| &o.wq, consumer.clone())
-            .expect("register_owned");
-        assert!(reg.is_armed());
+        let reg = PollReg::register_owned(&owner, |o| &o.wq, consumer.clone(), POLL_ALL)
+            .expect("register");
         assert!(reg.is_on(&owner.wq));
         assert!(!owner.wq.is_empty());
 
         // Non-matching key is ignored and does not count as woken
         assert_eq!(owner.wq.wake_poll(u32::from(POLLOUT)), 0);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 0);
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
 
         // Matching key wakes consumer and keeps registration armed
         assert_eq!(owner.wq.wake_poll(u32::from(POLLIN)), 1);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 1);
         assert_eq!(consumer.last_key.load(Ordering::SeqCst), u32::from(POLLIN));
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
 
         // Unkeyed wake also invokes persistent consumer
         assert_eq!(owner.wq.wake_all(), 1);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 2);
         assert_eq!(consumer.last_key.load(Ordering::SeqCst), 0);
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
 
         // Drop our external Arc<OwnedQueue>; PollReg still keeps the WaitQueue alive
         drop(owner);
@@ -597,20 +688,20 @@ mod tests {
         });
         let consumer = RecordingConsumer::new(u32::from(POLLOUT), true);
 
-        let reg = PollReg::register_owned(owner.clone(), |o| &o.wq, consumer.clone())
-            .expect("register_owned");
-        assert!(reg.is_armed());
+        let reg = PollReg::register_owned(&owner, |o| &o.wq, consumer.clone(), POLL_ALL)
+            .expect("register");
+        assert!(reg.is_on(&owner.wq));
 
         // Non-matching key must leave one-shot registration armed
         assert_eq!(owner.wq.wake_poll(u32::from(POLLIN)), 0);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 0);
-        assert!(reg.is_armed());
+        assert!(reg.is_on(&owner.wq));
         assert!(!owner.wq.is_empty());
 
         // Matching key wakes once and atomically unlinks under the queue lock
         assert_eq!(owner.wq.wake_poll(u32::from(POLLOUT)), 1);
         assert_eq!(consumer.calls.load(Ordering::SeqCst), 1);
-        assert!(!reg.is_armed());
+        assert!(!reg.is_on(&owner.wq));
         assert!(owner.wq.is_empty());
 
         // Subsequent wakeups do not fire the disarmed consumer
@@ -623,15 +714,59 @@ mod tests {
         assert!(queue_was_empty.load(Ordering::SeqCst));
     }
 
+    /// A poll or select entry is woken for the events its table named
+    /// when it was made, and by a wakeup that names none (Linux
+    /// pollwake); other events on the queue pass it by
     #[test]
-    fn poll_table_dispatches_to_custom_sink_and_respects_disable() {
+    fn poll_context_wakes_for_its_key_only() {
+        let wq = WaitQueue::new();
+        let mut ctx = PollContext::sized(1);
+        table(&mut ctx, u32::from(POLLOUT | POLLERR | POLLHUP)).poll_wait(&wq);
+        assert_eq!(wq.wake_poll(u32::from(POLLIN | POLLRDNORM)), 0);
+        assert_eq!(wq.wake_poll(u32::from(POLLOUT)), 1);
+        assert_eq!(wq.wake_poll(u32::from(POLLIN | POLLHUP)), 1);
+        assert_eq!(wq.wake_all(), 1);
+        // A table whose caller names no events takes them all
+        let mut all = PollContext::sized(1);
+        table(&mut all, POLL_ALL).poll_wait(&wq);
+        assert_eq!(wq.wake_poll(u32::from(POLLIN)), 1);
+        drop((ctx, all));
+    }
+
+    /// A table as `PollCaller` makes one, of no file: the test keeps
+    /// each queue past its registrations
+    fn table<'f>(sink: &'f mut dyn PollQueue, key: u32) -> PollTable<'f> {
+        PollTable {
+            sink,
+            file: None,
+            key,
+            _f: PhantomData,
+        }
+    }
+
+    /// select waits for its sets' events (Linux wait_key_set)
+    #[test]
+    fn select_key_follows_the_sets() {
+        let has = |key: u32, ev: u16| key & u32::from(ev) != 0;
+        let none = select_key(false, false);
+        assert!(has(none, POLLPRI) && !has(none, POLLIN | POLLOUT | POLLHUP | POLLERR));
+        let r = select_key(true, false);
+        assert!(has(r, POLLIN) && has(r, POLLHUP) && has(r, POLLERR) && !has(r, POLLOUT));
+        let w = select_key(false, true);
+        assert!(has(w, POLLOUT) && has(w, POLLERR) && !has(w, POLLIN | POLLHUP));
+    }
+
+    #[test]
+    fn poll_table_hands_a_custom_sink_the_queue_and_its_owner() {
         struct VecSink {
             regs: Vec<PollReg>,
             consumer: Arc<dyn PollConsumer>,
         }
         impl PollQueue for VecSink {
-            fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
-                let reg = PollReg::register(wq, self.consumer.clone(), owner).expect("register");
+            unsafe fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
+                // SAFETY: this fn's contract
+                let reg = unsafe { PollReg::register(wq, self.consumer.clone(), owner, key) }
+                    .expect("register");
                 self.regs.push(reg);
             }
         }
@@ -649,16 +784,7 @@ mod tests {
             consumer: consumer.clone(),
         };
 
-        {
-            let mut pt = PollTable::new(&mut sink);
-            pt.set_key(POLLIN);
-            assert_eq!(pt.key, u32::from(POLLIN | POLLERR | POLLHUP));
-            pt.hold(owner.clone());
-            pt.poll_wait(&owner.wq);
-            pt.disable();
-            // Further registrations after disable() are ignored
-            pt.poll_wait(&owner.wq);
-        }
+        table(&mut sink, POLL_ALL).poll_wait_owned(&owner, |o| &o.wq);
 
         assert_eq!(sink.regs.len(), 1);
         assert_eq!(owner.wq.wake_poll(u32::from(POLLIN)), 1);

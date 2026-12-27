@@ -4,8 +4,9 @@
 //!
 //! A `RacyCell` is an `UnsafeCell` that may be a `static`: it only hands
 //! out a raw pointer, so every access is `unsafe` and states its own
-//! rule (early boot on one CPU, the hardware's own use). It replaces
-//! `static mut` (core's `SyncUnsafeCell` is unstable).
+//! rule (early boot on one CPU, the hardware's own use). It is what
+//! hk uses where C has a plain global and Rust a `static mut` (core's
+//! `SyncUnsafeCell` is unstable).
 
 use core::cell::UnsafeCell;
 

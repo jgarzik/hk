@@ -2,12 +2,15 @@
 //! subsystem of their own (Linux lib/, include/linux; `lib` itself is a name Rust reserves
 //! for crate roots)
 
+pub mod addr;
+pub mod bitmap;
 pub mod bytes;
 pub mod cpumask;
 pub mod elf;
 pub mod error;
 pub mod errseq;
 pub mod group_cpus;
+pub mod hash;
 pub mod hlist_bl;
 pub mod hlist_nulls;
 pub mod id_batch;
@@ -28,11 +31,12 @@ pub mod rbtree;
 pub mod rcuhlist;
 pub mod rculist;
 pub mod rcuslots;
+pub mod refcount;
 pub mod scope;
 pub mod seg;
 pub mod siphash;
 pub mod smallvec;
-pub mod textbuf;
+pub mod string;
 pub mod win_minmax;
 
 /// Recover a `NonNull<T>` to an enclosing struct from a pointer to one of its

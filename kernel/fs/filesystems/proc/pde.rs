@@ -13,14 +13,16 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::Once;
 
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags};
-use crate::fs::inode::{FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link};
+use crate::fs::inode::{
+    FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link, current_time,
+};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::{SeqBuf, SeqFile, SeqOps, try_generate};
 use crate::fs::superblock::SuperBlock;
@@ -28,9 +30,7 @@ use crate::io::poll::{DEFAULT_POLLMASK, PollTable};
 use crate::sync::RwSem;
 use crate::util::kalloc::try_arc;
 
-use super::{
-    ProcPid, ProcfsInodeData, current_time, opts, pid, pid_ino, proc_setattr, proc_sysctl, set_data,
-};
+use super::{ProcPid, ProcfsInodeData, opts, pid, pid_ino, proc_setattr, proc_sysctl, set_data};
 
 /// Root `/proc` inode number (Linux `PROC_ROOT_INO`).
 pub(super) const PROC_ROOT_INO: u64 = 1;
@@ -78,16 +78,13 @@ pub trait ProcFileOps: Send + Sync {
     }
 
     /// Poll readiness (default: `DEFAULT_POLLMASK`).
-    fn poll(&self, _file: &File, _pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, _file: &'f File, _pt: Option<&mut PollTable<'f>>) -> u16 {
         DEFAULT_POLLMASK
     }
 }
 
-/// Single-shot `/proc` file callback writing into a [`SeqBuf`].
+/// A single-shot `/proc` file's generator (Linux single_open's show)
 pub type SingleShow = fn(&mut SeqBuf) -> Result<(), KernelError>;
-
-/// Single-shot `/proc` file callback returning `Vec<u8>` directly.
-pub type SingleVecShow = fn() -> Vec<u8>;
 
 /// What a registered [`ProcDirEntry`] represents.
 pub enum PdeKind {
@@ -97,8 +94,6 @@ pub enum PdeKind {
     },
     /// Single-shot generated file writing into a [`SeqBuf`] (`proc_create_single`).
     Single(SingleShow),
-    /// Single-shot generated file returning `Vec<u8>` directly.
-    SingleVec(SingleVecShow),
     /// Record-oriented sequence file (`proc_create_seq`).
     Seq(&'static dyn SeqOps),
     /// Custom file backed by [`ProcFileOps`] (`proc_create_file`).
@@ -116,7 +111,6 @@ pub struct ProcDirEntry {
     pub ino: u64,
     pub mode: InodeMode,
     pub is_root: bool,
-    removed: AtomicBool,
     pub kind: PdeKind,
 }
 
@@ -131,14 +125,8 @@ impl ProcDirEntry {
             ino,
             mode,
             is_root,
-            removed: AtomicBool::new(false),
             kind,
         })
-    }
-
-    /// True once removed via [`proc_remove`].
-    pub fn is_removed(&self) -> bool {
-        self.removed.load(Ordering::Acquire)
     }
 
     /// Directory entry file type for `readdir`.
@@ -146,11 +134,9 @@ impl ProcDirEntry {
         match self.kind {
             PdeKind::Dir { .. } | PdeKind::SysctlNetRoot => FileType::Directory,
             PdeKind::Symlink(_) => FileType::Symlink,
-            PdeKind::Single(_)
-            | PdeKind::SingleVec(_)
-            | PdeKind::Seq(_)
-            | PdeKind::File(_)
-            | PdeKind::Sysctl(_) => FileType::Regular,
+            PdeKind::Single(_) | PdeKind::Seq(_) | PdeKind::File(_) | PdeKind::Sysctl(_) => {
+                FileType::Regular
+            }
         }
     }
 
@@ -219,22 +205,14 @@ fn register_pde(
     parent_or_root(parent).insert_child(name, entry)
 }
 
-/// Register a single-shot `/proc/<name>` file whose `show` writes into a [`SeqBuf`]
-/// (Linux `proc_create_single`).
+/// Register a single-shot `/proc` file under `parent` (`None` = the
+/// `/proc` root) whose `show` writes into a [`SeqBuf`] (Linux
+/// `proc_create_single`).
 pub fn proc_create_single(
     name: &str,
     mode: u16,
-    show: fn(&mut SeqBuf) -> Result<(), KernelError>,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_create_single_in(None, name, mode, show)
-}
-
-/// Register a single-shot `/proc` file under `parent` (`None` = `/proc` root).
-pub fn proc_create_single_in(
     parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    show: fn(&mut SeqBuf) -> Result<(), KernelError>,
+    show: SingleShow,
 ) -> Result<Arc<ProcDirEntry>, KernelError> {
     let mode = if mode == 0 { 0o444 } else { mode };
     register_pde(
@@ -245,23 +223,6 @@ pub fn proc_create_single_in(
     )
 }
 
-/// Register a single-shot `/proc` file backed by a `fn() -> Vec<u8>` generator
-/// under `parent` (`None` = `/proc` root).
-pub fn proc_create_single_fn(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    show: fn() -> Vec<u8>,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
-    let mode = if mode == 0 { 0o444 } else { mode };
-    register_pde(
-        parent,
-        name,
-        InodeMode::regular(mode),
-        PdeKind::SingleVec(show),
-    )
-}
-
 /// Register a record-oriented `/proc/<name>` sequence file backed by [`SeqOps`]
 /// (Linux `proc_create_seq`).
 pub fn proc_create_seq(
@@ -269,18 +230,8 @@ pub fn proc_create_seq(
     mode: u16,
     ops: &'static dyn SeqOps,
 ) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_create_seq_in(None, name, mode, ops)
-}
-
-/// Register a record-oriented `/proc` sequence file under `parent` (`None` = `/proc` root).
-pub fn proc_create_seq_in(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    ops: &'static dyn SeqOps,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
     let mode = if mode == 0 { 0o444 } else { mode };
-    register_pde(parent, name, InodeMode::regular(mode), PdeKind::Seq(ops))
+    register_pde(None, name, InodeMode::regular(mode), PdeKind::Seq(ops))
 }
 
 /// Register a custom `/proc/<name>` file backed by [`ProcFileOps`]
@@ -290,18 +241,8 @@ pub fn proc_create_file(
     mode: u16,
     ops: &'static dyn ProcFileOps,
 ) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_create_file_in(None, name, mode, ops)
-}
-
-/// Register a custom `/proc` file under `parent` (`None` = `/proc` root).
-pub fn proc_create_file_in(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    mode: u16,
-    ops: &'static dyn ProcFileOps,
-) -> Result<Arc<ProcDirEntry>, KernelError> {
     let mode = if mode == 0 { 0o444 } else { mode };
-    register_pde(parent, name, InodeMode::regular(mode), PdeKind::File(ops))
+    register_pde(None, name, InodeMode::regular(mode), PdeKind::File(ops))
 }
 
 /// Register a `/proc` subdirectory under `parent` (`None` = `/proc` root)
@@ -339,16 +280,7 @@ pub(super) fn proc_mkdir_or_get(
 /// Register a fixed `/proc/<name>` symlink pointing to `target`
 /// (Linux `proc_symlink`).
 pub fn proc_symlink(name: &str, target: &'static [u8]) -> Result<Arc<ProcDirEntry>, KernelError> {
-    proc_symlink_in(None, name, target)
-}
-
-/// Register a fixed `/proc` symlink under `parent` (`None` = `/proc` root).
-pub fn proc_symlink_in(
-    parent: Option<&Arc<ProcDirEntry>>,
-    name: &str,
-    target: &'static [u8],
-) -> Result<Arc<ProcDirEntry>, KernelError> {
-    register_pde(parent, name, InodeMode::symlink(), PdeKind::Symlink(target))
+    register_pde(None, name, InodeMode::symlink(), PdeKind::Symlink(target))
 }
 
 /// Register a global `/proc/sys/...` sysctl file under `parent`.
@@ -377,21 +309,7 @@ pub(super) fn proc_create_sysctl_net_root(
     )
 }
 
-/// Unregister `name` from `parent` (`None` = `/proc` root), marking the PDE
-/// removed so any cached dentries fail revalidation.
-#[cfg_attr(not(test), expect(dead_code, reason = "public procfs removal API"))]
-pub fn proc_remove(parent: Option<&Arc<ProcDirEntry>>, name: &str) -> Option<Arc<ProcDirEntry>> {
-    let PdeKind::Dir { children } = &parent_or_root(parent).kind else {
-        return None;
-    };
-    let removed = children.write().remove(name)?;
-    removed.removed.store(true, Ordering::Release);
-    Some(removed)
-}
-
-// ============================================================================
 // PDE VFS Instantiation and Operations
-// ============================================================================
 
 /// Instantiate a VFS inode for `pde` on superblock `sb` (Linux `proc_get_inode`).
 pub(super) fn instantiate_pde(
@@ -416,7 +334,7 @@ pub(super) fn instantiate_pde(
             set_data(&inode, ProcfsInodeData::Pde(pde.clone()))?;
             Ok(inode)
         }
-        PdeKind::Single(_) | PdeKind::SingleVec(_) | PdeKind::Seq(_) | PdeKind::File(_) => {
+        PdeKind::Single(_) | PdeKind::Seq(_) | PdeKind::File(_) => {
             let inode = Inode::alloc(
                 Inode::new(
                     pde.ino,
@@ -557,9 +475,7 @@ impl InodeOps for PdeDirIops {
             }
             // Look up a live task by its number in the mount's PID namespace
             // (Linux `proc_pid_lookup`); `hidepid=invisible` hides other users' tasks.
-            if let Some(p) = name
-                .parse::<u32>()
-                .ok()
+            if let Some(p) = crate::fs::name::name_to_int(name.as_bytes())
                 .and_then(|nr| crate::task::pid::find_pid(&opts::pid_ns(dir), nr))
                 .map(ProcPid)
                 && let Some(t) = p.task()
@@ -643,7 +559,7 @@ fn readdir_emit_pids(root: &Inode, ctx: &mut DirContext<'_>) -> Result<(), Kerne
         }
         let nr = t.thread_pid()?.nr_in(&ns)?;
         Some((nr, crate::task::tasklist::task_ref(t.task)))
-    });
+    })?;
     // O(N log N) in-place heapsort avoids Rust's `small_sort_general` (832 B
     // stack scratch buffer) on `/proc` readdir.
     let n = pids.len();
@@ -701,8 +617,8 @@ impl InodeOps for PdeFileIops {
 
 pub(super) static PDE_FILE_IOPS: PdeFileIops = PdeFileIops;
 
-/// File operations for registered `/proc` regular files (`Single`, `SingleVec`,
-/// `Seq`, `File`), backed by the unified [`SeqFile`].
+/// File operations for registered `/proc` regular files (`Single`,
+/// `Seq`, `File`), backed by [`SeqFile`].
 pub(super) struct PdeFileFops;
 
 impl FileOps for PdeFileFops {
@@ -723,7 +639,7 @@ impl FileOps for PdeFileFops {
         crate::fs::FMode::CAN_POLL
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(inode) = file.get_inode() else {
             return DEFAULT_POLLMASK;
         };
@@ -742,7 +658,7 @@ impl FileOps for PdeFileFops {
         };
         match pde.kind {
             PdeKind::File(ops) => ops.open(file),
-            PdeKind::Single(_) | PdeKind::SingleVec(_) | PdeKind::Seq(_) => {
+            PdeKind::Single(_) | PdeKind::Seq(_) => {
                 let sf = try_arc(SeqFile::new())?;
                 file.private.call_once(|| sf);
                 Ok(())
@@ -768,7 +684,6 @@ impl FileOps for PdeFileFops {
         let sf = file.private_arc::<SeqFile>().ok_or(KernelError::Io)?;
         sf.read_iter(file, to, at, rw, || match pde.kind {
             PdeKind::Single(show) => try_generate(show),
-            PdeKind::SingleVec(show) => Ok(show()),
             PdeKind::Seq(ops) => ops.render(file),
             _ => Err(KernelError::Io),
         })

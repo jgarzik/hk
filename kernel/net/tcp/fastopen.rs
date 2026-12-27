@@ -15,6 +15,7 @@ use super::cb::Foc;
 use super::output::Tuple;
 use crate::net::IpAddr;
 use crate::util::error::KernelError;
+use crate::util::kstrtox::sscanf_uint;
 
 /// Bytes of one key (Linux TCP_FASTOPEN_KEY_LENGTH) and of a primary
 /// and backup pair (TCP_FASTOPEN_KEY_BUF_LENGTH)
@@ -173,11 +174,14 @@ pub fn key_show(c: Option<&Ctx>) -> String {
 /// Linux sscanf_key: "%x-%x-%x-%x" into a key's bytes
 fn key_parse(s: &str) -> Result<[u8; KEY_LEN], KernelError> {
     let mut b = [0u8; KEY_LEN];
-    let mut it = s.trim().split('-');
-    for c in b.chunks_mut(4) {
-        let w = it.next().ok_or(KernelError::InvalidArgument)?;
-        let w = u32::from_str_radix(w.trim(), 16).map_err(|_| KernelError::InvalidArgument)?;
-        c.copy_from_slice(&w.to_le_bytes());
+    let mut s = s.as_bytes();
+    for (i, c) in b.chunks_mut(4).enumerate() {
+        if i > 0 {
+            s = s.strip_prefix(b"-").ok_or(KernelError::InvalidArgument)?;
+        }
+        let (w, rest) = sscanf_uint(s, 16).ok_or(KernelError::InvalidArgument)?;
+        c.copy_from_slice(&(w as u32).to_le_bytes());
+        s = rest;
     }
     Ok(b)
 }
@@ -212,6 +216,19 @@ mod tests {
         );
         assert_eq!(key_show(None), "00000000-00000000-00000000-00000000");
         assert!(key_store("1-2-3").is_err());
+    }
+
+    /// The key's words as Linux sscanf("%x-%x-%x-%x") reads them: a
+    /// 0x prefix, text after the last number ignored, no sign
+    #[test]
+    fn key_words_as_sscanf() {
+        let k = key_parse("0x1-2-3-4").unwrap();
+        assert_eq!(k[..8], [1, 0, 0, 0, 2, 0, 0, 0]);
+        assert_eq!(key_parse(" 1-2-3-4zz").unwrap(), k);
+        assert!(key_parse("+1-2-3-4").is_err());
+        assert!(key_parse("1 -2-3-4").is_err());
+        assert!(key_parse("1-2-3-").is_err());
+        assert!(key_parse("").is_err());
     }
 
     /// A backup key's cookie still checks, as key 2

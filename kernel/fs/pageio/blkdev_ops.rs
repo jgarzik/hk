@@ -32,7 +32,8 @@ use crate::block::claim::Holder;
 use crate::block::gendisk::HdGeometry;
 use crate::block::genhd;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Timespec};
-use crate::mm::cache::filemap::{self, Aops, PAGE_SIZE};
+use crate::mm::PAGE_SIZE;
+use crate::mm::cache::filemap::{self, Aops};
 use crate::uaccess::{UserPtr, ioctl_read, ioctl_write};
 use crate::util::error::KernelError;
 
@@ -259,7 +260,7 @@ fn invalidate_pages(
     } else {
         filemap::write_and_wait_range(&b.bd_inode, pos, end)?;
     }
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     filemap::invalidate_pages2(&b.bd_inode, pos / p, end / p)
 }
 
@@ -267,7 +268,7 @@ fn invalidate_pages(
 /// kiocb_invalidate_post_direct_write): a page left is not the write's
 /// error but the mapping's (`filemap::dio_warn_stale_pagecache`)
 fn invalidate_post(b: &BlockDevice, pos: u64, count: usize) {
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     if b.bd_inode.i_mapping().nrpages() != 0
         && filemap::invalidate_pages2(&b.bd_inode, pos / p, last(pos, count) / p).is_err()
     {
@@ -325,7 +326,7 @@ fn write_fallback(
     if let Err(e) = filemap::write_and_wait_range(&b.bd_inode, at, end) {
         return short(e);
     }
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     filemap::invalidate_clean(&b.bd_inode, at / p, end / p);
     Ok(direct + n)
 }

@@ -1,11 +1,11 @@
 //! Generic neighbour subsystem (Linux net/core/neighbour.c)
 //!
 //! A `NeighTable` (Linux struct neigh_table, one per address family for
-//! every namespace: `arp::arp_tbl`) maps (device, protocol address) to a
-//! link-layer address with the Linux NUD state machine. Protocols plug
-//! in through `NeighOps` (bucket hash, solicit, transmit with a
-//! resolved address, report an undeliverable packet): ARP is the first
-//! user; IPv6 neighbour discovery adds a second table with 16-byte keys.
+//! every namespace: `arp::arp_tbl`, `ndisc::nd_tbl`) maps (device,
+//! protocol address) to a link-layer address with the Linux NUD state
+//! machine. Protocols plug in through `NeighOps` (bucket hash, solicit,
+//! transmit with a resolved address, report an undeliverable packet):
+//! ARP with 4-byte keys, IPv6 neighbour discovery with 16-byte keys.
 //!
 //! The state machine itself (`NState`) is pure (time in ms is passed in)
 //! and unit-tested; the table wraps it with entries, per-entry timers,
@@ -33,7 +33,7 @@
 //!   forced GC over the gc list when the table passes gc_thresh2/3.
 //! - Dumps and /proc/net/arp walk the table under RCU into
 //!   preallocated buffers (`NlBuf`, `SeqBuf`).
-//! - Proxy entries (`phash`, `net::pneigh`) and the queue of proxied
+//! - Proxy entries (`phash`, `net::core::pneigh`) and the queue of proxied
 //!   requests waiting for proxy_delay (`proxy`, with its `Alarm`;
 //!   Linux tbl->proxy_queue, proxy_timer, pneigh_enqueue).
 //! - Each entry runs on its device's parameters (`NeighParms`, Linux
@@ -59,7 +59,6 @@
 use crate::util::kalloc::{try_arc_gfp, with_gfp};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
@@ -275,7 +274,7 @@ impl NeighParms {
     pub fn set_reach_time(&self) {
         let base = self.get(var::BASE_REACHABLE_TIME).max(0) as u64;
         self.reachable_time.store(rand_reach(base), Relaxed);
-        self.reach_stamp.store(now_ms(), Relaxed);
+        self.reach_stamp.store(monotonic_ms(), Relaxed);
     }
 
     /// A value as a non-negative quantity (a negative sysctl write
@@ -855,11 +854,7 @@ impl NeighHash {
     /// neigh_hash_alloc: GFP_ATOMIC, it grows under the table lock)
     fn alloc(shift: u32) -> Result<Arc<Self>, KernelError> {
         with_gfp(Gfp::ATOMIC, || {
-            let n = 1usize << shift;
-            let mut v = Vec::new();
-            v.try_reserve_exact(n)
-                .map_err(|_| KernelError::OutOfMemory)?;
-            v.extend((0..n).map(|_| RcuHList::new()));
+            let v = crate::util::kmem::try_vec_with(1usize << shift, RcuHList::new)?;
             // Linux neigh_get_hash_rnd: odd
             let rnd = core::array::from_fn(|_| crate::random::get_random_u32() | 1);
             try_arc_gfp(
@@ -920,7 +915,7 @@ pub struct NeighTable {
     managed_work: spin::Once<Arc<IrqSpinlock<DelayedWork>>>,
 }
 
-use crate::net::now_ms;
+use crate::time::monotonic_ms;
 
 /// Linux neigh_rand_reach_time: uniform in [base/2, 3*base/2)
 fn rand_reach(base: u64) -> u64 {
@@ -1009,11 +1004,6 @@ impl NeighTable {
         self.entries.load(Relaxed)
     }
 
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-
     /// The entry for `key` on `dev`, under `g` (Linux
     /// __neigh_lookup_noref)
     fn lookup_rcu<'a>(
@@ -1078,7 +1068,7 @@ impl NeighTable {
         flags: u32,
         exempt: bool,
     ) -> Result<Arc<Neighbour>, KernelError> {
-        let now = now_ms();
+        let now = monotonic_ms();
         let (t2, t3) = (self.gc_thresh(1), self.gc_thresh(2));
         if !exempt {
             let entries = self.gc_entries.fetch_add(1, Relaxed);
@@ -1279,7 +1269,7 @@ impl NeighTable {
         }
         drop((self.ops.dev_list)(&n.dev).access_mut(o).remove(n));
         self.mark_dead(o, n, i);
-        (n.dev.clone(), n.info_locked(i, now_ms()))
+        (n.dev.clone(), n.info_locked(i, monotonic_ms()))
     }
 
     /// Free unused entries from the front of the gc list, down to
@@ -1288,7 +1278,7 @@ impl NeighTable {
     fn forced_gc(&self) -> usize {
         let max_clean = self.gc_entries.load(Relaxed) as i64 - self.gc_thresh(1) as i64;
         let tmax = crate::time::monotonic_ns() + 1_000_000;
-        let now = now_ms();
+        let now = monotonic_ms();
         let (mut shrunk, mut loops) = (0usize, 0);
         let mut timed_out = false;
         let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
@@ -1348,7 +1338,7 @@ impl NeighTable {
     /// out of their timers that failed or went unused for gc_stale,
     /// one chain per lock hold; then run again in BASE_REACHABLE/2
     fn periodic_work(&'static self) {
-        let now = now_ms();
+        let now = monotonic_ms();
         let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
         let mut o = TBL_LOCK.lock();
         if self.len() >= self.gc_thresh(0) {
@@ -1437,7 +1427,7 @@ impl NeighTable {
             };
         }
         let deadline = i.st.timer;
-        let now = now_ms();
+        let now = monotonic_ms();
         let p = self.nparms(n, now);
         let (verdict, act) = i.st.event_send(&p, now);
         // The fast path leaves the timer alone (Linux touches it only
@@ -1515,7 +1505,7 @@ impl NeighTable {
             }
             let lists = |s: &NState| (s.gc_exempt(), s.flags & ntf::MANAGED);
             let old = lists(&i.st);
-            let now = now_ms();
+            let now = monotonic_ms();
             let (act, notify) = i.st.update(&self.nparms(n, now), ll, new, flags, now);
             sync_timer(n, &i.st);
             let note = notify.then(|| (n.dev.clone(), n.info_locked(&i, now)));
@@ -1540,7 +1530,7 @@ impl NeighTable {
                 return;
             }
             let deadline = i.st.timer;
-            let now = now_ms();
+            let now = monotonic_ms();
             let (_, act) = i.st.event_send(&self.nparms(n, now), now);
             if i.st.timer != deadline {
                 sync_timer(n, &i.st);
@@ -1579,7 +1569,7 @@ impl NeighTable {
     /// Whether a new address for `n` may override the cached one now
     /// (Linux arp_process: after `locktime` since the last update)
     pub fn may_override(&self, n: &Neighbour) -> bool {
-        let now = now_ms();
+        let now = monotonic_ms();
         now > n.inner.lock().st.updated + self.nparms(n, now).locktime
     }
 
@@ -1587,7 +1577,7 @@ impl NeighTable {
     /// its state untouched (Linux neigh_confirm, from sock_confirm_neigh
     /// and dst_confirm_neigh); the timer finds the fresh confirmation
     pub fn confirm(&self, n: &Neighbour) {
-        let now = now_ms();
+        let now = monotonic_ms();
         let mut i = n.inner.lock();
         let now = now.cast_signed();
         if i.st.confirmed != now {
@@ -1721,7 +1711,7 @@ impl NeighTable {
     /// its device's proxy_delay, unless proxy_qlen are queued already
     /// (Linux pneigh_enqueue)
     pub fn pneigh_enqueue(&'static self, p: &NeighParms, mut skb: Box<SkBuff>) {
-        let now = now_ms();
+        let now = monotonic_ms();
         let delay = p.val(var::PROXY_DELAY);
         let sched_next = if delay > 0 {
             now + u64::from(crate::random::get_random_u32()) % delay
@@ -1750,7 +1740,7 @@ impl NeighTable {
     /// after the queue's lock is dropped (Linux under it).
     pub fn proxy_process(&'static self) {
         self.proxy_timer.fired();
-        let now = now_ms();
+        let now = monotonic_ms();
         let mut due = SkbHead::new();
         let next = {
             let mut q = self.proxy.lock();
@@ -1831,7 +1821,8 @@ impl NeighTable {
     /// The entry for `key` on `dev`, as dumps report it
     pub fn info(&self, dev: &NetDevice, key: &Key) -> Option<NeighInfo> {
         let g = rcu::read_lock();
-        self.lookup_rcu(&g, dev, key).map(|n| n.info(now_ms()))
+        self.lookup_rcu(&g, dev, key)
+            .map(|n| n.info(monotonic_ms()))
     }
 }
 
@@ -1845,7 +1836,7 @@ fn neigh_timer_handler(n: Arc<Neighbour>) {
         if i.dead {
             return;
         }
-        let now = now_ms();
+        let now = monotonic_ms();
         let (act, notify) = i.st.timer(&tbl.nparms(&n, now), now);
         let note = notify.then(|| (n.dev.clone(), n.info_locked(&i, now)));
         sync_timer(&n, &i.st);

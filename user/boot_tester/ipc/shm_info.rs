@@ -4,16 +4,31 @@
 //!   (shmget ENOENT) but keeps the id until the last detach: IPC_STAT
 //!   shows SHM_DEST and key 0, shmat by id still attaches the same
 //!   memory; after the last shmdt the id is gone (EINVAL)
+//! - SHM_STAT_TIMES: a new segment has no attach or detach time and no
+//!   last pid (Linux newseg), only its creator's; shmat sets the attach
+//!   time and the last pid, shmdt the detach time
 //! - SHM_INFO: IPC_INFO limits (shmmin 1, shmseg = shmmni), SHM_INFO
 //!   counts (used ids, pages, resident pages), SHM_STAT / SHM_STAT_ANY
 //!   by index return the full id, /proc/sysvipc/shm lists the segment,
 //!   /proc/meminfo Shmem counts its pages
+//! - SHM_CREATOR_GONE: a segment outlives its creator's
+//!   unshare(CLONE_NEWIPC) and exit (Linux exit_shm only orphans it
+//!   while kernel.shm_rmid_forced is 0, the default): the creator's own
+//!   attachment still works after the unshare, where the id and key
+//!   name nothing; afterwards the parent finds it by key, unattached,
+//!   with its contents
+//! - IPC_FIRST_ID: the first segment, semaphore set and message queue
+//!   of an IPC namespace have id 0 and the next segment id 1 (Linux
+//!   ipc_init_ids: last_idx -1, ids allocated cyclically from 0)
 
 use crate::harness::T;
 use crate::helpers::read_file;
 use crate::mm::reclaim::lifetime::meminfo;
 use hk_syscall::Space;
-use hk_syscall::{IPC_CREAT, Out, Shmctl, shm, sys_shmctl, sys_shmget};
+use hk_syscall::{
+    CLONE_NEWIPC, IPC_CREAT, Out, Shmctl, shm, sys_exit, sys_fork, sys_shmctl, sys_shmget,
+    sys_unshare, sys_wait4,
+};
 
 const ENOENT: i64 = -2;
 const EINVAL: i64 = -22;
@@ -21,7 +36,89 @@ const SHM_DEST: u64 = 0o1000;
 
 pub fn run_tests() {
     rmid_attached();
+    stat_times();
     info();
+    creator_gone();
+    first_id();
+}
+
+fn first_id() {
+    use hk_syscall::{IPC_PRIVATE, sys_msgget, sys_semget};
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_unshare(CLONE_NEWIPC) != 0 {
+            sys_exit(100);
+        }
+        let shm = || sys_shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0o600);
+        let st = if shm() != 0 {
+            1
+        } else if shm() != 1 {
+            2
+        } else if sys_semget(IPC_PRIVATE, 1, IPC_CREAT | 0o600) != 0 {
+            3
+        } else if sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o600) != 0 {
+            4
+        } else {
+            0
+        };
+        sys_exit(st);
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    crate::harness::report_exit(b"IPC_FIRST_ID", st, 0);
+}
+
+/// The child of [`creator_gone`]: its exit status, a bit per failure
+fn creator(key: i32) -> u64 {
+    let mut vm = Space::new();
+    let id = sys_shmget(key, 4096, IPC_CREAT | 0o600) as i32;
+    let a = vm.shmat(id, 0, 0);
+    if id < 0 || a <= 0 {
+        return 1;
+    }
+    vm.put(a as u64, 7u64);
+    let mut bad = 0;
+    if sys_unshare(CLONE_NEWIPC) != 0 {
+        bad |= 2;
+    }
+    if vm.get::<u64>(a as u64) != 7 {
+        bad |= 4;
+    }
+    if stat(id, shm::IPC_STAT).1 != EINVAL {
+        bad |= 8;
+    }
+    if sys_shmget(key, 4096, 0) != ENOENT {
+        bad |= 16;
+    }
+    bad
+}
+
+fn creator_gone() {
+    let mut vm = Space::new();
+    let mut t = T::new(b"SHM_CREATOR_GONE");
+    let key = 0x1234_abce;
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(creator(key));
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    t.eq(b"child", i64::from(st >> 8), 0);
+    let id = sys_shmget(key, 4096, 0) as i32;
+    if !t.ok(b"still there", id >= 0, i64::from(id)) {
+        return t.done();
+    }
+    let (ds, r) = stat(id, shm::IPC_STAT);
+    t.eq(b"stat", r, 0);
+    t.eq(b"nattch", ds[11] as i64, 0);
+    t.eq(b"not SHM_DEST", ((ds[2] >> 32) & SHM_DEST) as i64, 0);
+    let a = vm.shmat(id, 0, 0);
+    if t.ok(b"attach", a > 0, a) {
+        t.eq(b"contents", vm.get::<u64>(a as u64) as i64, 7);
+        vm.shmdt(a as u64);
+    }
+    t.eq(b"rmid", sys_shmctl(id, shm::IPC_RMID, 0), 0);
+    t.done();
 }
 
 /// shmid64_ds as 14 words (key: low half of word 0, mode: high half
@@ -62,6 +159,40 @@ fn rmid_attached() {
     }
     t.eq(b"detach", vm.shmdt(a as u64), 0);
     t.eq(b"id gone", stat(id, shm::IPC_STAT).1, EINVAL);
+    t.done();
+}
+
+/// shmid64_ds words: shm_atime 7, shm_dtime 8, shm_cpid and shm_lpid
+/// the halves of 10, shm_nattch 11
+fn stat_times() {
+    let mut vm = Space::new();
+    let mut t = T::new(b"SHM_STAT_TIMES");
+    let pid = hk_syscall::sys_getpid();
+    let id = sys_shmget(0, 4096, IPC_CREAT | 0o600) as i32;
+    if !t.ok(b"shmget", id >= 0, i64::from(id)) {
+        return t.done();
+    }
+    let (ds, r) = stat(id, shm::IPC_STAT);
+    t.eq(b"stat", r, 0);
+    t.eq(b"new atime", ds[7] as i64, 0);
+    t.eq(b"new dtime", ds[8] as i64, 0);
+    t.eq(b"new cpid", (ds[10] & 0xffff_ffff) as i64, pid);
+    t.eq(b"new lpid", (ds[10] >> 32) as i64, 0);
+    t.eq(b"new nattch", ds[11] as i64, 0);
+    let a = vm.shmat(id, 0, 0);
+    if t.ok(b"attach", a > 0, a) {
+        let (ds, _) = stat(id, shm::IPC_STAT);
+        t.ok(b"attached atime", ds[7] != 0, ds[7] as i64);
+        t.eq(b"attached dtime", ds[8] as i64, 0);
+        t.eq(b"attached lpid", (ds[10] >> 32) as i64, pid);
+        t.eq(b"attached nattch", ds[11] as i64, 1);
+        t.eq(b"detach", vm.shmdt(a as u64), 0);
+        let (ds, _) = stat(id, shm::IPC_STAT);
+        t.ok(b"detached dtime", ds[8] != 0, ds[8] as i64);
+        t.eq(b"detached lpid", (ds[10] >> 32) as i64, pid);
+        t.eq(b"detached nattch", ds[11] as i64, 0);
+    }
+    sys_shmctl(id, shm::IPC_RMID, 0);
     t.done();
 }
 

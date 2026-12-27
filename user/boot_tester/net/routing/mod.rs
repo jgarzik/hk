@@ -1,5 +1,6 @@
 //! net routing tests
 
+pub(crate) mod fib6;
 mod fib_flush;
 pub(crate) mod fib_rules;
 mod ifaddr_life;
@@ -11,6 +12,7 @@ pub(crate) mod route_iif;
 
 pub(super) fn run_tests() {
     fib_flush::run_tests();
+    fib6::run_tests();
     ifaddr_life::run_tests();
     route_iif::run_tests();
     multipath::run_tests();

@@ -297,24 +297,47 @@ fn start_path(start: Start<'_>) -> Result<Path, KernelError> {
     }
 }
 
-/// Child `name` of directory `parent`, whose lock the caller holds for
-/// writing (Linux lookup_one_qstr_excl), for a lookup with `flags`: the
-/// dcache, else, unless the directory is dead (ENOENT), the file system
-/// ([`d_alloc_lookup`]). A negative dentry is ENOENT. Permission is the
+/// Linux lookup_one_qstr_excl: child `name` of directory `parent`,
+/// whose lock the caller holds for writing, for a lookup with `flags`:
+/// the dcache, else, unless the directory is dead (ENOENT), the file
+/// system ([`d_alloc_lookup`]; ENAMETOOLONG past NAME_MAX). None is a
+/// name that does not exist (a negative dentry, or a file system that
+/// keeps none): ENOENT without LOOKUP_CREATE. A name that exists is
+/// EEXIST with LOOKUP_EXCL. Every other error is the caller's to
+/// return: none of them says the name is free. Permission is the
 /// caller's business.
+pub fn lookup_excl(
+    parent: &DentryRef,
+    name: &[u8],
+    flags: LookupBits,
+) -> Result<Option<DentryRef>, KernelError> {
+    let dir = parent.get_inode().ok_or(KernelError::NotFound)?;
+    let d = match lookup_dcache(parent, &dir, name, flags)? {
+        Some(d) => Some(d),
+        None if dir.is_dead() => return Err(KernelError::NotFound),
+        None => {
+            name_ok(name)?;
+            match d_alloc_lookup(parent, &dir, name, flags) {
+                Err(KernelError::NotFound) => None,
+                r => Some(r?),
+            }
+        }
+    };
+    match d.filter(|d| !d.is_negative()) {
+        None if !flags.contains(LookupBits::CREATE) => Err(KernelError::NotFound),
+        Some(_) if flags.contains(LookupBits::EXCL) => Err(KernelError::AlreadyExists),
+        d => Ok(d),
+    }
+}
+
+/// [`lookup_excl`] of a name that must exist (`flags` without
+/// LOOKUP_CREATE): ENOENT otherwise
 pub fn lookup_one(
     parent: &DentryRef,
     name: &[u8],
     flags: LookupBits,
 ) -> Result<DentryRef, KernelError> {
-    name_ok(name)?;
-    let dir = parent.get_inode().ok_or(KernelError::NotFound)?;
-    let d = match lookup_dcache(parent, &dir, name, flags)? {
-        Some(d) => d,
-        None if dir.is_dead() => return Err(KernelError::NotFound),
-        None => d_alloc_lookup(parent, &dir, name, flags)?,
-    };
-    positive(d)
+    lookup_excl(parent, name, flags)?.ok_or(KernelError::NotFound)
 }
 
 /// No file system here has longer names (Linux simple_lookup and the
@@ -1317,9 +1340,10 @@ fn follow_dotdot(p: Path, root: &Path, f: LookupFlags) -> Result<Path, KernelErr
 }
 
 /// Create the entry `p` names (Linux filename_create +
-/// vfs_mkdir/mknod/symlink/link) under the parent's lock: EEXIST first,
-/// ENOENT for a name with a trailing slash that is not a directory to
-/// make, then may_create (write+search), then `make` builds the inode
+/// vfs_mkdir/mknod/symlink/link) under the parent's lock: the lookup's
+/// answer first (EEXIST; ENOENT for a name with a trailing slash that
+/// is not a directory to make, or in a removed directory; ENAMETOOLONG),
+/// then may_create (write+search), then `make` builds the inode
 /// with the caller's credentials; the new dentry is cached
 pub fn create_entry(
     p: &Parent,
@@ -1340,12 +1364,7 @@ pub fn create_entry(
         // slash that does not make a directory
         let mut cf = LookupBits::CREATE | LookupBits::EXCL;
         cf.set(LookupBits::CREATE, !p.slash);
-        if lookup_one(parent, name, cf).is_ok() {
-            return Err(KernelError::AlreadyExists);
-        }
-        if p.slash {
-            return Err(KernelError::NotFound);
-        }
+        lookup_excl(parent, name, cf)?;
         let _w = w?;
         super::dac::may_create(&c, &dir)?;
         // The dentry first, so an ENOMEM leaves no entry made
@@ -1415,10 +1434,8 @@ pub fn delete_entry(p: &Parent, isdir: bool) -> Result<(), KernelError> {
     })()
 }
 
-// ---------------------------------------------------------------------------
 // User path names (Linux getname, path_init, filename_lookup,
 // filename_parentat, filename_create)
-// ---------------------------------------------------------------------------
 
 /// Copy a path name in (Linux getname_flags): EFAULT for a bad pointer,
 /// ENAMETOOLONG without a NUL in PATH_MAX bytes, ENOENT for an empty name

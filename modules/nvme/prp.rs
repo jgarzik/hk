@@ -13,10 +13,11 @@
 //!   4 KiB PRP list pages (`512` `u64` entries per page; when chained across multiple
 //!   PRP list pages, entry `511` of each non-last list page points to the next list page).
 
-use hk_mod::dma::{DmaRing, FRAME_SIZE};
+use hk_mod::abi::PAGE_SIZE;
+use hk_mod::dma::DmaRing;
 
 /// NVMe controller page size (`CC.MPS = 0`, 4 KiB).
-pub const PRP_PAGE_SIZE: usize = FRAME_SIZE;
+pub const PRP_PAGE_SIZE: usize = PAGE_SIZE;
 /// Offset mask within a 4 KiB PRP page (`0xfff`).
 pub const PRP_PAGE_MASK: u64 = (PRP_PAGE_SIZE as u64) - 1;
 /// Number of 64-bit PRP entries in one 4 KiB PRP list page (`512`).

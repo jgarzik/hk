@@ -109,8 +109,9 @@ pub fn sys_socketpair(
     Ok(())
 }
 
-/// The address argument as bytes (empty when none)
-fn addr_arg(addr: UserPtr<u8>, len: u64) -> KernelResult<Vec<u8>> {
+/// The address argument as bytes (empty when none), copied in (Linux
+/// move_addr_to_kernel)
+pub fn addr_arg(addr: UserPtr<u8>, len: u64) -> KernelResult<Vec<u8>> {
     if len > i32::MAX as u64 {
         return Err(KernelError::InvalidArgument);
     }
@@ -122,19 +123,20 @@ pub fn sys_bind(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
     s.bind(&addr_arg(addr, len)?)
 }
 
-/// `connect` on an already-resolved socket file (supports `io_uring` fixed files)
-pub fn connect_file(file: &File, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
+/// `connect` of an already-resolved socket file to the address `a`,
+/// copied in by `addr_arg` (Linux __sys_connect_file; io_uring copies
+/// the address when it takes the request)
+pub fn connect_file(file: &File, a: &[u8]) -> KernelResult<()> {
     let s = sock_from_file(file)?;
-    let a = addr_arg(addr, len)?;
     let nb = file_nb(file, 0) & MSG_DONTWAIT != 0;
-    let r = s.connect(&a, nb);
+    let r = s.connect(a, nb);
     crate::net::core::dev::netif_rx_flush_local();
     r
 }
 
 pub fn sys_connect(fd: i32, addr: UserPtr<u8>, len: u64) -> KernelResult<()> {
     let file = fget(crate::task::Fd::from_raw(fd))?;
-    connect_file(&file, addr, len)
+    connect_file(&file, &addr_arg(addr, len)?)
 }
 
 pub fn sys_listen(fd: i32, backlog: i32) -> KernelResult<()> {
@@ -237,6 +239,9 @@ pub fn sys_setsockopt(
     ) {
         crate::trace::compat::sockopt(true, level, opt);
     }
+    // An option may send what was held back (UDP_CORK, TCP_CORK,
+    // TCP_NODELAY): Linux delivers it over lo as release_sock ends
+    crate::net::core::dev::netif_rx_flush_local();
     r
 }
 
@@ -291,10 +296,11 @@ pub fn sendto_file(
     alen: u64,
 ) -> KernelResult<usize> {
     let s = sock_from_file(file)?;
-    let data = Src::User(Iov::single(buf.addr(), len)?);
+    let iov = Iov::single(buf.addr(), len)?;
+    let addr = addr_in(addr, alen)?;
     let mut m = SendMsg {
-        addr: addr_in(addr, alen)?,
-        data,
+        addr: addr.as_deref(),
+        data: Src::User(&iov),
         control: Vec::new(),
     };
     let r = sock_sendmsg(&*s, &mut m, file_nb(file, flags));
@@ -324,7 +330,8 @@ pub fn recvfrom_file(
     lenp: UserPtr<u32>,
 ) -> KernelResult<usize> {
     let s = sock_from_file(file)?;
-    let mut m = RecvMsg::new(Dst::User(Iov::single(buf.addr(), len)?), !addr.is_null(), 0);
+    let iov = Iov::single(buf.addr(), len)?;
+    let mut m = RecvMsg::new(Dst::User(&iov), !addr.is_null(), 0);
     let n = s.recvmsg(&mut m, file_nb(file, flags))?;
     if !addr.is_null() {
         addr_out(addr, lenp, m.name.as_deref().unwrap_or(&[]))?;
@@ -344,34 +351,69 @@ pub fn sys_recvfrom(
     recvfrom_file(&file, buf, len, flags, addr, lenp)
 }
 
+/// A user msghdr copied in with its iovec array and, for a send, its
+/// destination address (Linux sendmsg_copy_msghdr,
+/// recvmsg_copy_msghdr): what no longer depends on the caller's
+/// memory. The data, a send's control data and a receive's name and
+/// control buffers stay in user memory until the message moves.
+pub struct KMsg {
+    h: MsgHdr,
+    iov: Iov,
+    addr: Option<Vec<u8>>,
+}
+
+impl KMsg {
+    /// The header of a message to send
+    pub fn send(msg: UserPtr<UserMsgHdr>) -> KernelResult<Self> {
+        let h = MsgHdr::read(msg)?;
+        let iov = h.iov()?;
+        let addr = h.addr()?;
+        Ok(Self { h, iov, addr })
+    }
+
+    /// The header of a message to receive
+    pub fn recv(msg: UserPtr<UserMsgHdr>) -> KernelResult<Self> {
+        let h = MsgHdr::read(msg)?;
+        let iov = h.iov()?;
+        Ok(Self { h, iov, addr: None })
+    }
+
+    /// The header of a buffer-select receive (Linux `io_recvmsg_copy_hdr`
+    /// with `IOSQE_BUFFER_SELECT`: reads msghdr only, skips iov import)
+    pub fn recv_buf_select(msg: UserPtr<UserMsgHdr>) -> KernelResult<Self> {
+        let h = MsgHdr::read(msg)?;
+        Ok(Self {
+            h,
+            iov: Iov::default(),
+            addr: None,
+        })
+    }
+}
+
 /// One sendmsg on an already resolved socket
-fn sendmsg_one(
-    file: &File,
-    s: &dyn ProtoOps,
-    msg: UserPtr<UserMsgHdr>,
-    flags: i32,
-) -> KernelResult<usize> {
-    let h = MsgHdr::read(msg)?;
-    let data = Src::User(h.iov()?);
+fn sendmsg_one(file: &File, s: &dyn ProtoOps, k: &KMsg, flags: i32) -> KernelResult<usize> {
     let mut m = SendMsg {
-        addr: h.addr()?,
-        data,
-        control: h.control_in()?,
+        addr: k.addr.as_deref(),
+        data: Src::User(&k.iov),
+        control: k.h.control_in()?,
     };
     let r = sock_sendmsg(s, &mut m, file_nb(file, flags));
     crate::net::core::dev::netif_rx_flush_local();
     r
 }
 
-/// `sendmsg` on an already-resolved socket file (supports `io_uring` fixed files)
-pub fn sendmsg_file(file: &File, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
+/// `sendmsg` of a header already copied in, on an already-resolved
+/// socket file (io_uring: Linux __sys_sendmsg_sock)
+pub fn sendmsg_file(file: &File, k: &KMsg, flags: i32) -> KernelResult<usize> {
     let s = sock_from_file(file)?;
-    sendmsg_one(file, &*s, msg, flags)
+    sendmsg_one(file, &*s, k, flags)
 }
 
 pub fn sys_sendmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
     let file = fget(crate::task::Fd::from_raw(fd))?;
-    sendmsg_file(&file, msg, flags)
+    let s = sock_from_file(&file)?;
+    let k = KMsg::send(msg)?;
+    sendmsg_one(&file, &*s, &k, flags)
 }
 
 /// One recvmsg; writes msg_namelen (with a name buffer, as Linux
@@ -380,11 +422,12 @@ pub fn sys_sendmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResul
 fn recvmsg_one(
     file: &File,
     s: &dyn ProtoOps,
+    k: &KMsg,
     msg: UserPtr<UserMsgHdr>,
     flags: i32,
 ) -> KernelResult<(usize, i32)> {
-    let h = MsgHdr::read(msg)?;
-    let mut m = RecvMsg::new(Dst::User(h.iov()?), !h.name.is_null(), h.controllen);
+    let h = k.h;
+    let mut m = RecvMsg::new(Dst::User(&k.iov), !h.name.is_null(), h.controllen);
     m.flags = flags & MSG_CMSG_CLOEXEC;
     let n = s.recvmsg(&mut m, file_nb(file, flags))?;
     // The control data first, its files installed once it is out
@@ -410,15 +453,24 @@ fn recvmsg_one(
     Ok((n, fl))
 }
 
-/// `recvmsg` on an already-resolved socket file (supports `io_uring` fixed files)
-pub fn recvmsg_file(file: &File, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
+/// `recvmsg` with a header already copied in, on an already-resolved
+/// socket file; the lengths and flags go back to `msg` (io_uring: Linux
+/// __sys_recvmsg_sock)
+pub fn recvmsg_file(
+    file: &File,
+    k: &KMsg,
+    msg: UserPtr<UserMsgHdr>,
+    flags: i32,
+) -> KernelResult<usize> {
     let s = sock_from_file(file)?;
-    recvmsg_one(file, &*s, msg, flags).map(|(n, _)| n)
+    recvmsg_one(file, &*s, k, msg, flags).map(|(n, _)| n)
 }
 
 pub fn sys_recvmsg(fd: i32, msg: UserPtr<UserMsgHdr>, flags: i32) -> KernelResult<usize> {
     let file = fget(crate::task::Fd::from_raw(fd))?;
-    recvmsg_file(&file, msg, flags)
+    let s = sock_from_file(&file)?;
+    let k = KMsg::recv(msg)?;
+    recvmsg_one(&file, &*s, &k, msg, flags).map(|(n, _)| n)
 }
 
 /// sendmmsg(fd, msgvec, vlen, flags): the count sent, or the first
@@ -428,7 +480,8 @@ pub fn sys_sendmmsg(fd: i32, vec: UserPtr<MMsgHdr>, vlen: u32, flags: i32) -> Ke
     let mut n = 0;
     for i in 0..(vlen as usize).min(UIO_MAXIOV) {
         let at = MMsgHdr::at(vec, i);
-        let r = sendmsg_one(&file, &*s, MMsgHdr::hdr(at), flags)
+        let r = KMsg::send(MMsgHdr::hdr(at))
+            .and_then(|k| sendmsg_one(&file, &*s, &k, flags))
             .and_then(|k| MMsgHdr::set_len(at, k as u32));
         match r {
             Ok(()) => n += 1,
@@ -478,12 +531,12 @@ fn do_recvmmsg(
     let mut n = 0;
     while n < vlen as usize {
         let at = MMsgHdr::at(vec, n);
-        let r = recvmsg_one(&file, &*s, MMsgHdr::hdr(at), flags & !MSG_WAITFORONE).and_then(
-            |(k, fl)| {
-                MMsgHdr::set_len(at, k as u32)?;
-                Ok(fl)
-            },
-        );
+        let hdr = MMsgHdr::hdr(at);
+        let one = |k: KMsg| recvmsg_one(&file, &*s, &k, hdr, flags & !MSG_WAITFORONE);
+        let r = KMsg::recv(hdr).and_then(one).and_then(|(k, fl)| {
+            MMsgHdr::set_len(at, k as u32)?;
+            Ok(fl)
+        });
         let fl = match r {
             Ok(fl) => fl,
             Err(e) if n == 0 => return Err(e),

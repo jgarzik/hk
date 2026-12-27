@@ -1,43 +1,28 @@
-//! Scheduler and priority syscalls
-//!
-//! This module contains syscalls for scheduling and priority management:
-//! - nice, getpriority, setpriority
-//! - sched_getscheduler, sched_setscheduler
-//! - sched_getparam, sched_setparam
-//! - sched_getaffinity, sched_setaffinity
-//! - sched_rr_get_interval
-//! - getcpu
+//! Scheduler and priority syscalls: getpriority, setpriority,
+//! sched_getscheduler, sched_setscheduler, sched_getparam,
+//! sched_setparam, sched_getaffinity, sched_setaffinity,
+//! sched_get_priority_max, sched_get_priority_min,
+//! sched_rr_get_interval and getcpu
 
+use super::core::SchedAttr;
 use crate::task::current::{current_euid, current_pgid, current_pid_ns, current_tid, current_uid};
 use crate::task::tasklist::TaskRef;
 use crate::task::{SchedParam, Task};
 use crate::time::uapi::LinuxTimespec;
-use crate::uaccess::{UserPtr, access_ok};
+use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-/// sys_getcpu - get CPU and NUMA node for calling thread
-///
-/// Returns the CPU number and NUMA node that the calling thread is running on.
-///
-/// # Arguments
-/// * `cpu` - Current CPU number (from per-CPU data)
-/// * `cpup` - Optional user pointer to store CPU number (can be 0/NULL)
-/// * `nodep` - Optional user pointer to store NUMA node (can be 0/NULL)
-///
-/// EFAULT if a copy to user space fails.
-///
-/// # Locking
-/// None required - reads per-CPU data which is stable during syscall execution.
-/// This matches Linux's implementation which uses raw_smp_processor_id().
+/// sys_getcpu - the CPU the calling thread runs on and that CPU's NUMA
+/// node, each stored if its pointer is not NULL (EFAULT if a store
+/// fails). No lock: the CPU number is this CPU's own, as Linux reads
+/// raw_smp_processor_id().
 pub fn sys_getcpu(cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelResult<()> {
     use crate::uaccess::put_user;
     let cpu = crate::cpu::this_id();
 
-    // Write CPU number if pointer provided
     if !cpup.is_null() {
         put_user::<u32>(cpup.addr(), cpu)?;
     }
-    // Write NUMA node if pointer provided, lock-free from per-CPU node table.
     if !nodep.is_null() {
         let node = crate::mm::alloc::numa::cpu_node(cpu);
         put_user::<u32>(nodep.addr(), node)?;
@@ -45,60 +30,50 @@ pub fn sys_getcpu(cpup: UserPtr<u32>, nodep: UserPtr<u32>) -> KernelResult<()> {
     Ok(())
 }
 
-/// sys_getpriority - get program scheduling priority
-///
-/// # Arguments
-/// * `which` - PRIO_PROCESS, PRIO_PGRP, or PRIO_USER
-/// * `who` - PID, PGID, or UID depending on `which` (0 = calling process)
-///
-/// # Returns
-/// * 20 - nice (range 1-40) on success, to avoid negative return values
-/// * Negative errno on error (-ESRCH, -EINVAL)
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read priority.
+/// sys_getpriority - 20 - nice (1 to 40, never negative) of the thread
+/// `which` and `who` name; of several, the highest (Linux: the largest
+/// 20 - nice). ESRCH if they name none, EINVAL for a bad `which`.
 pub fn sys_getpriority(which: i32, who: i32) -> KernelResult<i64> {
-    use crate::task::PRIO_USER;
-
-    // `who` is an int (id_t of a pid or pgid): a negative one names none
-    if which != PRIO_USER && who < 0 {
-        return Err(KernelError::NoProcess);
-    }
-    let who = u64::from(who as u32);
-    // 20 - nice (range 1-40) to avoid negative return values; of a
-    // group, the highest (Linux: the largest 20 - nice)
-    // 0 is the calling thread (Linux: current)
-    let nice = |t: &Task| super::core::lookup_task_nice(t).map(|n| i64::from(20 - n));
-    if which == PRIO_USER {
-        let mut best = None;
-        for_each_user_task(who, |t| best = best.max(nice(t)));
-        return best.ok_or(KernelError::NoProcess);
-    }
-    let tasks = prio_tasks(which, who)?;
-    tasks
-        .iter()
-        .filter_map(|t| nice(t))
-        .max()
-        .ok_or(KernelError::NoProcess)
+    let mut best = None;
+    for_each_prio_task(which, who, |t| {
+        best = best.max(super::core::lookup_task_nice(t).map(|n| i64::from(20 - n)));
+    })?;
+    best.ok_or(KernelError::NoProcess)
 }
 
-/// The threads `which` and `who` name for getpriority/setpriority (the
-/// caller's numbers, 0 the caller's own): EINVAL for a bad `which`
-fn prio_tasks(which: i32, who: u64) -> KernelResult<alloc::vec::Vec<TaskRef>> {
-    use crate::task::{PRIO_PGRP, PRIO_PROCESS};
-    Ok(match which {
-        PRIO_PROCESS => {
-            let tid =
-                crate::task::pid::from_vnr_or(who, current_tid()).ok_or(KernelError::NoProcess)?;
-            crate::task::tasklist::find_task(tid).into_iter().collect()
+/// Run `f` on each thread `which` and `who` name for getpriority and
+/// setpriority (the caller's numbers; 0 is the calling thread, its
+/// process group or its user), walked in place with nothing allocated,
+/// as Linux does: one thread found under RCU, a process group's threads
+/// under TASKLIST's read lock (do_each_pid_thread under tasklist_lock),
+/// a user's under RCU. `f` takes no TASKLIST and only spin locks.
+/// EINVAL for a bad `which`.
+fn for_each_prio_task(which: i32, who: i32, mut f: impl FnMut(&Task)) -> KernelResult<()> {
+    use crate::task::pid::{find_pgrp, from_vnr_or};
+    use crate::task::{PRIO_PGRP, PRIO_PROCESS, PRIO_USER};
+    // `who` is an int (id_t): a negative pid or pgid names none
+    let id = u64::from(who as u32);
+    match which {
+        PRIO_PROCESS if who >= 0 => {
+            let tid = from_vnr_or(id, current_tid());
+            if let Some(t) = tid.and_then(crate::task::tasklist::find_task) {
+                f(&t);
+            }
         }
-        PRIO_PGRP => {
-            let pgid =
-                crate::task::pid::from_vnr_or(who, current_pgid()).ok_or(KernelError::NoProcess)?;
-            crate::task::pgrp::pgrp_tasks(pgid)
+        PRIO_PGRP if who >= 0 => {
+            let pgid = from_vnr_or(id, current_pgid());
+            if let Some(pg) = pgid.and_then(|n| find_pgrp(&crate::ns::INIT_PID_NS, n)) {
+                let table = crate::task::tasklist::TASKLIST.read();
+                for t in table.pgrp_threads(&pg) {
+                    f(t.task);
+                }
+            }
         }
+        PRIO_PROCESS | PRIO_PGRP => {}
+        PRIO_USER => for_each_user_task(id, f),
         _ => return Err(KernelError::InvalidArgument),
-    })
+    }
+    Ok(())
 }
 
 /// Run `f` on each thread whose real uid is `who` (0: the caller's) and
@@ -124,7 +99,10 @@ fn for_each_user_task(who: u64, mut f: impl FnMut(&Task)) {
 /// Set task `t`'s nice value (Linux set_one_prio): EPERM unless the
 /// caller's euid is its uid or euid or the caller has CAP_SYS_NICE;
 /// EACCES for a lower nice beyond RLIMIT_NICE without CAP_SYS_NICE.
-/// `error` is the result so far: a success turns ESRCH into Ok.
+/// `error` is the result so far: a success turns ESRCH into Ok. The
+/// caller may hold TASKLIST's read lock (the group walk, as Linux under
+/// tasklist_lock): only RCU, the rlimit leaf and the task's pi_lock
+/// and run-queue lock are taken.
 fn set_one_prio(
     t: &Task,
     niceval: i32,
@@ -144,8 +122,12 @@ fn set_one_prio(
     if !owner && !capable(CAP_SYS_NICE) {
         return Err(KernelError::NotPermitted);
     }
-    // Linux can_nice: 20 - nice within the target's RLIMIT_NICE
-    let rlim = crate::task::rlimit::get_task_rlimit(t, crate::task::rlimit::RLIMIT_NICE)
+    // Linux can_nice: 20 - nice within the target's RLIMIT_NICE (its
+    // signal struct borrowed: the caller may hold TASKLIST, under
+    // which nothing is released)
+    let rlim = t
+        .cpu_group()
+        .and_then(|s| s.get_rlimit(crate::task::rlimit::RLIMIT_NICE))
         .map_or(crate::task::rlimit::RLIM_INFINITY, |r| r.rlim_cur);
     let lower = niceval < cur_nice;
     if lower && (20 - niceval) as u64 > rlim && !capable(CAP_SYS_NICE) {
@@ -158,65 +140,25 @@ fn set_one_prio(
     }
 }
 
-/// sys_setpriority - set program scheduling priority
-///
-/// # Arguments
-/// * `which` - PRIO_PROCESS, PRIO_PGRP, or PRIO_USER
-/// * `who` - PID, PGID, or UID depending on `which` (0 = calling process)
-/// * `niceval` - New nice value (-20 to 19)
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error (-ESRCH, -EINVAL, -EACCES, -EPERM)
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to modify priority.
-///
-/// # Permission Model
-/// - Root (euid=0): Can set any priority for any process
-/// - Non-root: Can only lower priority (increase nice value), not raise it
+/// sys_setpriority - set the nice value (clamped to -20..=19) of every
+/// thread `which` and `who` name (Linux set_one_prio each): the first
+/// success clears ESRCH, an error stays. EINVAL for a bad `which`.
 pub fn sys_setpriority(which: i32, who: i32, niceval: i32) -> KernelResult<()> {
-    use crate::task::{PRIO_MAX, PRIO_MIN, PRIO_USER};
-
-    // Clamp nice value to valid range (Linux does this)
+    use crate::task::{PRIO_MAX, PRIO_MIN};
     let niceval = niceval.clamp(PRIO_MIN, PRIO_MAX);
-    if which != PRIO_USER && who < 0 {
-        return Err(KernelError::NoProcess);
-    }
-    let who = u64::from(who as u32);
     let caller_euid = current_euid();
-
-    // Every thread named (Linux set_one_prio each): the first success
-    // clears ESRCH, an error stays
     let mut ret = Err(KernelError::NoProcess);
-    if which == PRIO_USER {
-        for_each_user_task(who, |t| ret = set_one_prio(t, niceval, caller_euid, ret));
-        return ret;
-    }
-    let tasks = prio_tasks(which, who)?;
-    for t in &tasks {
+    for_each_prio_task(which, who, |t| {
         ret = set_one_prio(t, niceval, caller_euid, ret);
-    }
+    })?;
     ret
 }
 
-/// sys_sched_getscheduler - get scheduling policy
-///
-/// Returns the scheduling policy of the process specified by pid.
-/// If pid is 0, returns the policy of the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-///
-/// # Returns
-/// * Scheduling policy (SCHED_NORMAL, SCHED_FIFO, SCHED_RR, etc.) on success
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read policy.
+/// sys_sched_getscheduler - the scheduling policy (SCHED_*) of the
+/// thread `pid` names (0: the caller). EINVAL for a negative pid, ESRCH
+/// for none.
 pub fn sys_sched_getscheduler(pid: i32) -> KernelResult<i64> {
     let pid = i64::from(pid);
-    // pid < 0 is invalid
     if pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -226,56 +168,43 @@ pub fn sys_sched_getscheduler(pid: i32) -> KernelResult<i64> {
     Ok(i64::from(policy))
 }
 
-/// sys_sched_setscheduler - set scheduling policy and parameters
-///
-/// Sets the scheduling policy and parameters for the process specified by pid.
-/// If pid is 0, sets for the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `policy` - Scheduling policy (SCHED_NORMAL, SCHED_FIFO, etc.)
-/// * `param_ptr` - Pointer to sched_param struct
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Permission Model
-/// - Root (euid=0): Can set any policy
-/// - Without CAP_SYS_NICE: see `check_setscheduler`
-///
-/// # Locking
-/// Acquires TASKLIST lock to modify policy.
+/// sched_setscheduler(2): a negative policy is EINVAL at once (Linux:
+/// it is sched_setparam's marker inside the kernel)
 pub fn sys_sched_setscheduler(
     pid: i32,
     policy: i32,
     param_ptr: UserPtr<SchedParam>,
 ) -> KernelResult<()> {
-    use crate::uaccess::get_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
-    if pid < 0 {
+    if policy < 0 {
         return Err(KernelError::InvalidArgument);
     }
+    do_setscheduler(pid, Some(policy), param_ptr)
+}
 
-    // Validate param_ptr, read sched_param from user space
-    if param_ptr.is_null() {
+/// sched_setscheduler and sched_setparam (`policy` None: the task
+/// keeps its own) in Linux do_sched_setscheduler's order: EINVAL for a
+/// NULL `param_ptr` or a negative pid, EFAULT for the copy in, ESRCH
+/// for the task, then __sched_setscheduler's EINVAL for a policy or
+/// priority that cannot be (`SchedAttr::new`), and the permission
+/// checks last
+fn do_setscheduler(
+    pid: i32,
+    policy: Option<i32>,
+    param_ptr: UserPtr<SchedParam>,
+) -> KernelResult<()> {
+    use crate::uaccess::get_user;
+    if param_ptr.is_null() || pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
     let param: SchedParam = get_user::<SchedParam>(param_ptr.addr())?;
-
-    // Validate policy
-    if !crate::task::is_valid_policy(policy) {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    let t = sched_target(pid)?;
-    let euid = current_euid();
-    check_setscheduler(&t, policy, param.sched_priority, euid)?;
-
-    // Set the scheduler
-    super::core::set_task_scheduler(&t, policy, param.sched_priority)
+    let t = sched_target(i64::from(pid))?;
+    let policy = match policy {
+        Some(p) => p,
+        None => super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?,
+    };
+    let attr = SchedAttr::new(policy, param.sched_priority)?;
+    check_setscheduler(&t, attr, current_euid())?;
+    super::core::set_task_scheduler(&t, attr)
 }
 
 /// The task a sched syscall's `pid` names (the caller's number, 0 the
@@ -291,20 +220,14 @@ fn sched_target(pid: i64) -> KernelResult<TaskRef> {
 /// only its own tasks (check_same_owner: its euid is their uid or euid),
 /// an rt policy within RLIMIT_RTPRIO (none to switch to one, and no
 /// raise past it), leaving SCHED_IDLE only as far as RLIMIT_NICE allows
-/// its nice, and never clearing its SCHED_RESET_ON_FORK (`policy` may
-/// carry the flag)
-fn check_setscheduler(
-    t: &Task,
-    policy: i32,
-    prio: i32,
-    euid: crate::task::Uid,
-) -> Result<(), KernelError> {
-    use crate::task::{CAP_SYS_NICE, SCHED_IDLE, SCHED_RESET_ON_FORK, capable, is_rt_policy};
+/// its nice, and never clearing its SCHED_RESET_ON_FORK
+fn check_setscheduler(t: &Task, attr: SchedAttr, euid: crate::task::Uid) -> KernelResult<()> {
+    use crate::task::{CAP_SYS_NICE, SCHED_IDLE, capable, is_rt_policy};
     if capable(CAP_SYS_NICE) {
         return Ok(());
     }
-    let reset = policy & SCHED_RESET_ON_FORK != 0;
-    let policy = policy & !SCHED_RESET_ON_FORK;
+    let (policy, reset) = (attr.policy(), attr.reset_on_fork());
+    let prio = i32::from(attr.rt_priority());
     // One setting of the parameters (one load)
     let se = &t.se;
     let p = se.params();
@@ -344,113 +267,32 @@ fn check_setscheduler(
     Ok(())
 }
 
-/// sys_sched_getparam - get scheduling parameters
-///
-/// Returns the scheduling parameters of the process specified by pid.
-/// If pid is 0, returns the parameters of the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `param_ptr` - Pointer to sched_param struct to fill
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read parameters.
+/// sched_getparam(2), in Linux's order: EINVAL for a NULL `param_ptr`
+/// or a negative pid, ESRCH for the task, and only then the copy out
+/// (EFAULT); the rt priority, 0 for a task that is not rt
 pub fn sys_sched_getparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
     use crate::uaccess::put_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
-    if pid < 0 {
+    if param_ptr.is_null() || pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
-
-    // Validate param_ptr (EFAULT before ESRCH)
-    if param_ptr.is_null() {
-        return Err(KernelError::InvalidArgument);
-    }
-    if !access_ok(param_ptr.addr(), core::mem::size_of::<SchedParam>()) {
-        return Err(KernelError::BadAddress);
-    }
-
-    let t = sched_target(pid)?;
-
-    // Get the RT priority (0 for non-RT tasks)
+    let t = sched_target(i64::from(pid))?;
     let rt_prio = super::core::lookup_task_rt_priority(&t).ok_or(KernelError::NoProcess)?;
-
     let param = SchedParam {
         sched_priority: rt_prio,
     };
-
     put_user::<SchedParam>(param_ptr.addr(), param)?;
     Ok(())
 }
 
-/// sys_sched_setparam - set scheduling parameters
-///
-/// Sets the scheduling parameters for the process specified by pid,
-/// keeping the current scheduling policy.
-/// If pid is 0, sets for the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `param_ptr` - Pointer to sched_param struct
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Permission Model
-/// - Root (euid=0): Can set any parameters
-/// - Without CAP_SYS_NICE: see `check_setscheduler`
-///
-/// # Locking
-/// Acquires TASKLIST lock to modify parameters.
+/// sched_setparam(2): a new rt priority under the task's own policy
 pub fn sys_sched_setparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
-    use crate::uaccess::get_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
-    if pid < 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-
-    // Validate param_ptr, read sched_param from user space
-    if param_ptr.is_null() {
-        return Err(KernelError::InvalidArgument);
-    }
-    let param: SchedParam = get_user::<SchedParam>(param_ptr.addr())?;
-
-    let t = sched_target(pid)?;
-
-    // Get current policy to preserve it
-    let current_policy = super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?;
-
-    check_setscheduler(&t, current_policy, param.sched_priority, current_euid())?;
-
-    // Set the scheduler with current policy
-    super::core::set_task_scheduler(&t, current_policy, param.sched_priority)
+    do_setscheduler(pid, None, param_ptr)
 }
 
-/// sys_sched_getaffinity - get CPU affinity mask
-///
-/// Returns the CPU affinity mask of the process specified by pid.
-/// If pid is 0, returns the mask of the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `cpusetsize` - Size of the user buffer in bytes
-/// * `mask_ptr` - Pointer to user buffer for the CPU mask
-///
-/// # Returns
-/// * Number of bytes written on success (minimum of cpusetsize and sizeof(cpu_set_t))
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read affinity mask.
+/// sys_sched_getaffinity - the CPUs the thread `pid` names (0: the
+/// caller) may run on that are up, copied to `mask_ptr`. Returns the
+/// bytes written: the smaller of `cpusetsize` and the kernel's mask
+/// size.
 pub fn sys_sched_getaffinity(
     pid: i32,
     cpusetsize: u32,
@@ -495,26 +337,9 @@ fn cpumask_size() -> usize {
     (crate::cpu::nr_cpu_ids() as usize).div_ceil(64) * 8
 }
 
-/// sys_sched_setaffinity - set CPU affinity mask
-///
-/// Sets the CPU affinity mask for the process specified by pid.
-/// If pid is 0, sets for the calling process.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `cpusetsize` - Size of the user buffer in bytes
-/// * `mask_ptr` - Pointer to user buffer containing the CPU mask
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Permission Model
-/// - Can always set own affinity
-/// - Setting another process's affinity requires CAP_SYS_NICE (or root)
-///
-/// # Locking
-/// Acquires TASKLIST lock to modify affinity mask.
+/// sys_sched_setaffinity - set the CPUs the thread `pid` names (0: the
+/// caller) may run on. The caller's own tasks, or any with
+/// CAP_SYS_NICE (EPERM).
 pub fn sys_sched_setaffinity(pid: i32, cpusetsize: u32, mask_ptr: UserPtr<u8>) -> KernelResult<()> {
     use crate::uaccess::copy_from_user;
     let pid = i64::from(pid);
@@ -552,7 +377,6 @@ pub fn sys_sched_setaffinity(pid: i32, cpusetsize: u32, mask_ptr: UserPtr<u8>) -
         return Err(KernelError::NotPermitted);
     }
 
-    // Set the CPU affinity mask
     super::core::set_task_cpus_allowed(&t, mask)
 }
 
@@ -582,55 +406,16 @@ pub fn sys_sched_get_priority_min(policy: i32) -> KernelResult<i64> {
     }
 }
 
-/// sys_sched_rr_get_interval - get round-robin time quantum
-///
-/// Returns the round-robin time quantum for the process specified by pid.
-/// If pid is 0, returns for the calling process.
-///
-/// For non-SCHED_RR tasks, returns 0.
-///
-/// # Arguments
-/// * `pid` - Process ID (0 = calling process)
-/// * `tp_ptr` - Pointer to timespec structure to fill
-///
-/// # Returns
-/// * 0 on success
-/// * Negative errno on error
-///
-/// # Locking
-/// Acquires TASKLIST lock briefly to read policy.
+/// sched_rr_get_interval(2), in Linux's order: EINVAL for a negative
+/// pid, ESRCH for the task, and only then the copy out (EFAULT, for a
+/// NULL `tp_ptr` too); the interval is `rr_interval`'s
 pub fn sys_sched_rr_get_interval(pid: i32, tp_ptr: UserPtr<LinuxTimespec>) -> KernelResult<()> {
     use crate::uaccess::put_user;
-    let pid = i64::from(pid);
-
-    // pid < 0 is invalid
     if pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
-
-    // Validate tp_ptr (EFAULT before ESRCH)
-    if tp_ptr.is_null() {
-        return Err(KernelError::InvalidArgument);
-    }
-    if !access_ok(tp_ptr.addr(), core::mem::size_of::<LinuxTimespec>()) {
-        return Err(KernelError::BadAddress);
-    }
-
-    let t = sched_target(pid)?;
-
-    // Get the scheduling policy
-    let policy = super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?;
-
-    // Only SCHED_RR has a meaningful time quantum
-    let base_policy = policy & !crate::task::SCHED_RESET_ON_FORK;
-    let time_slice_ns = if base_policy == crate::task::SCHED_RR {
-        crate::task::RR_TIMESLICE_NS
-    } else {
-        0
-    };
-
-    let ts = LinuxTimespec::from_ns(time_slice_ns);
-
+    let t = sched_target(i64::from(pid))?;
+    let ts = LinuxTimespec::from_ns(super::core::rr_interval(&t));
     put_user::<LinuxTimespec>(tp_ptr.addr(), ts)?;
     Ok(())
 }

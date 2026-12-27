@@ -420,7 +420,10 @@ impl TcpCb {
 
     /// Linux tcp_sacktag_one: count the newly SACKed range [`start`,
     /// `end`) of an skb tagged `sacked`; its new tags
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Linux tcp_sacktag_one's arguments, one for one"
+    )]
     fn sacktag_one(
         &mut self,
         st: &mut SackState,
@@ -515,7 +518,10 @@ impl TcpCb {
     /// fragments and their truesize), then account for them
     /// (tcp_shifted_skb). Returns true if `skb` was eaten whole; None if
     /// nothing moved.
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Linux tcp_shifted_skb's arguments, one for one"
+    )]
     fn shift(
         &mut self,
         prev: Seq,

@@ -470,6 +470,10 @@ mod tests {
         NsActive::new_initial(new_uts_ns(owner))
     }
 
+    fn same(a: &NsRef, b: &NsRef) -> bool {
+        core::ptr::eq(a.common(), b.common())
+    }
+
     fn ids(it: impl Iterator<Item = NsRef>) -> Vec<u64> {
         it.map(|r| r.common().ns_id).collect()
     }
@@ -479,7 +483,7 @@ mod tests {
         let u = lookup(Tree::All, INIT_USER_NS.ns.ns_id).unwrap();
         assert!(matches!(u, NsRef::User(ref n) if Arc::ptr_eq(n, &INIT_USER_NS)));
         let t = lookup(Tree::Type(CLONE_NEWUTS), INIT_UTS_NS.ns.ns_id).unwrap();
-        assert!(t.ptr_eq(&NsRef::Uts(INIT_UTS_NS.clone())));
+        assert!(same(&t, &NsRef::Uts(INIT_UTS_NS.clone())));
         // The wrong type's tree does not have it
         assert!(lookup(Tree::Type(CLONE_NEWPID), INIT_UTS_NS.ns.ns_id).is_none());
         // Owned by the initial user namespace, which itself has no owner
@@ -493,11 +497,10 @@ mod tests {
         let u = user_ns();
         let a = uts_ns(&u);
         let id = a.ns.ns_id;
-        assert!(
-            lookup(Tree::All, id)
-                .unwrap()
-                .ptr_eq(&NsRef::Uts(a.passive().clone()))
-        );
+        assert!(same(
+            &lookup(Tree::All, id).unwrap(),
+            &NsRef::Uts(a.passive().clone())
+        ));
         assert!(lookup(Tree::Type(CLONE_NEWUTS), id).is_some());
         assert!(lookup(Tree::owned_by(&u), id).is_some());
         assert!(lookup(Tree::Type(0x1234), id).is_none());

@@ -23,9 +23,6 @@ pub mod flags {
     pub const IFF_BROADCAST: u32 = 1 << 1;
     /// Loopback interface
     pub const IFF_LOOPBACK: u32 = 1 << 3;
-    /// Point-to-point link
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IFF_POINTOPOINT: u32 = 1 << 4;
     /// Resources allocated
     pub const IFF_RUNNING: u32 = 1 << 6;
     /// No ARP protocol
@@ -52,8 +49,6 @@ pub mod flags {
 /// RFC 2863 operational states (Linux IF_OPER_*)
 pub mod operstate {
     pub const IF_OPER_UNKNOWN: u8 = 0;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const IF_OPER_NOTPRESENT: u8 = 1;
     pub const IF_OPER_DOWN: u8 = 2;
     pub const IF_OPER_LOWERLAYERDOWN: u8 = 3;
     pub const IF_OPER_TESTING: u8 = 4;
@@ -108,9 +103,6 @@ pub trait NetDeviceOps: Send + Sync {
     /// (`NetDeviceStats::tx_sent`).
     fn xmit(&self, skb: Box<SkBuff>) -> Result<(), KernelError>;
 
-    #[expect(dead_code, reason = "trait method implemented outside net/")]
-    fn mac_address(&self) -> [u8; 6];
-
     /// Initial MTU (default: 1500)
     fn mtu(&self) -> u32 {
         1500
@@ -135,11 +127,11 @@ pub trait NetDeviceOps: Send + Sync {
     /// Open/start the interface (Linux ndo_open; called under RTNL with
     /// the device going up). Drivers report the current link state with
     /// `netif_carrier_on/off` from here.
-    fn open(&self, _dev: &NetDevice) -> Result<(), KernelError> {
+    fn open(&self, _dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         Ok(())
     }
 
-    fn stop(&self, _dev: &NetDevice) -> Result<(), KernelError> {
+    fn stop(&self, _dev: &Arc<NetDevice>) -> Result<(), KernelError> {
         Ok(())
     }
 
@@ -150,7 +142,7 @@ pub trait NetDeviceOps: Send + Sync {
     }
 
     /// Pretend the carrier is on or off (Linux ndo_change_carrier)
-    fn change_carrier(&self, _dev: &NetDevice, _on: bool) -> Result<(), KernelError> {
+    fn change_carrier(&self, _dev: &Arc<NetDevice>, _on: bool) -> Result<(), KernelError> {
         Err(KernelError::OperationNotSupported)
     }
 
@@ -327,7 +319,7 @@ impl LinkInfo {
 /// serialized by RTNL (`net::rtnl`); the fields are atomics or leaf
 /// `SpinRwLock`s so the receive path reads them without RTNL.
 pub struct NetDevice {
-    /// Interface name (e.g., "eth0"); leaf spin SpinRwLock, written only under RTNL
+    /// Interface name (e.g., "eth0"); leaf `SpinRwLock`, written only under RTNL
     /// (`dev_change_name` / `dev_change_net_namespace`).
     name: SpinRwLock<Arc<str>>,
 
@@ -396,7 +388,7 @@ pub struct NetDevice {
     /// __LINK_STATE_LINKWATCH_PENDING)
     pub linkwatch_pending: AtomicBool,
     /// On the queue of carrier changes (Linux link_watch_list;
-    /// `net::link_watch`)
+    /// `net::core::link_watch`)
     pub link_watch_list: crate::util::list::Link,
     /// Transmit was activated with the carrier on (Linux: the queue's
     /// qdisc is not noop); written under RTNL
@@ -476,8 +468,36 @@ crate::adapter!(pub TodoList, NetDevice, todo_list);
 crate::adapter!(pub LinkWatchList, NetDevice, link_watch_list);
 
 impl NetDevice {
-    /// Create a device named `name` (see `net::dev_alloc_name`)
+    /// Allocate and initialize a device named `name` directly inside an `Arc`
+    /// via `try_arc_with`, avoiding placing the ~2 KiB `NetDevice` struct on
+    /// the caller's stack (see `NetNamespace::dev_alloc_name`).
+    pub fn try_new_arc(
+        name: String,
+        mac: [u8; 6],
+        link: LinkInfo,
+        ops: Arc<dyn NetDeviceOps>,
+    ) -> Result<Arc<Self>, KernelError> {
+        crate::util::kalloc::try_arc_with(|| Self::init(name, mac, link, ops))
+    }
+
+    /// Infallible variant of [`Self::try_new_arc`] for boot-time driver init.
+    pub fn new_arc_nofail(
+        name: String,
+        mac: [u8; 6],
+        link: LinkInfo,
+        ops: Arc<dyn NetDeviceOps>,
+    ) -> Arc<Self> {
+        crate::util::kalloc::arc_nofail_with(|| Self::init(name, mac, link, ops))
+    }
+
+    /// Create a device named `name` (test-only by-value constructor).
+    #[cfg(test)]
     pub fn new(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
+        Self::init(name, mac, link, ops)
+    }
+
+    #[inline(always)]
+    fn init(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
         let features =
@@ -841,7 +861,7 @@ impl NetDevice {
     }
 
     /// Linux netif_change_carrier (RTNL held)
-    pub(crate) fn change_carrier(&self, on: bool) -> Result<(), KernelError> {
+    pub(crate) fn change_carrier(self: &Arc<Self>, on: bool) -> Result<(), KernelError> {
         let ops = self.ops().ok_or(KernelError::NoDevice)?;
         ops.change_carrier(self, on)
     }
@@ -940,7 +960,7 @@ impl NetDevice {
     /// Open the device (RTNL held; see `rtnl::dev_change_flags`). Like
     /// Linux __dev_open, running is set before the driver's open, so a
     /// poll scheduled by an interrupt it enables re-enables them.
-    pub(crate) fn open(&self) -> Result<(), KernelError> {
+    pub(crate) fn open(self: &Arc<Self>) -> Result<(), KernelError> {
         let ops = self.ops().ok_or(KernelError::NoDevice)?;
         self.running.store(true, Ordering::SeqCst);
         if let Err(e) = ops.open(self) {
@@ -956,7 +976,7 @@ impl NetDevice {
 
     /// Close the device (RTNL held; Linux __dev_close: running is
     /// cleared before the driver's stop, which disables NAPI)
-    pub(crate) fn close(&self) {
+    pub(crate) fn close(self: &Arc<Self>) {
         self.flags.fetch_and(!flags::IFF_UP, Ordering::AcqRel);
         self.running.store(false, Ordering::SeqCst);
         // Linux dev_deactivate_many
@@ -969,7 +989,7 @@ impl NetDevice {
     /// Stop the driver and open it again, the device staying up (RTNL
     /// held; see `rtnl::dev_restart`). If it does not open, the device is
     /// down.
-    pub(crate) fn restart(&self) -> Result<(), KernelError> {
+    pub(crate) fn restart(self: &Arc<Self>) -> Result<(), KernelError> {
         let ops = self.ops().ok_or(KernelError::NoDevice)?;
         self.running.store(false, Ordering::SeqCst);
         let _ = ops.stop(self);
@@ -1021,7 +1041,7 @@ impl NetDevice {
         self.ops.read().is_none()
     }
 
-    /// Detach the driver (RTNL held; `net::unregister_netdevice`): waits
+    /// Detach the driver (RTNL held; `rtnl::unregister_netdevice`): waits
     /// for a transmit in flight; no driver callback runs after it
     pub(crate) fn detach_ops(&self, _rtnl: &crate::net::rtnl::RtnlGuard) {
         let ops = self.ops.write().take();

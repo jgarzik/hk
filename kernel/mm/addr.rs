@@ -1,17 +1,46 @@
-//! Typed physical addresses ([`PhysAddr`]) and page frame numbers ([`Pfn`]).
+//! The page size and its arithmetic (Linux include/vdso/page.h,
+//! include/linux/pfn.h, PAGE_ALIGN and offset_in_page of
+//! include/linux/mm.h), and typed physical addresses ([`PhysAddr`]) and
+//! page frame numbers ([`Pfn`]).
 //!
-//! Prevents mixing physical addresses, PFNs, byte offsets, and lengths at
-//! compile time across `mm/`, `fs/pageio/`, and `block/`.
+//! The types prevent mixing physical addresses, PFNs, byte offsets, and
+//! lengths at compile time across `mm/`, `fs/pageio/`, and `block/`.
 
 use core::fmt;
 
-use super::alloc::page::PAGE_SHIFT;
+/// The page size is 1 << this (Linux PAGE_SHIFT): the arch's base page
+pub const PAGE_SHIFT: u32 = crate::arch::paging::PAGE_SHIFT;
 
-/// Page size in bytes (`1 << PAGE_SHIFT`).
-#[cfg(test)]
-const PAGE_SIZE_U64: u64 = 1 << PAGE_SHIFT;
-#[cfg(test)]
-const PAGE_MASK: u64 = PAGE_SIZE_U64 - 1;
+/// Bytes in a page (Linux PAGE_SIZE), in the type of addresses and file
+/// positions; a buffer length is `PAGE_SIZE as usize`
+pub const PAGE_SIZE: u64 = 1 << PAGE_SHIFT;
+
+/// The page-number bits of an address (Linux PAGE_MASK)
+pub const PAGE_MASK: u64 = !(PAGE_SIZE - 1);
+
+// The page size loadable modules are built with
+const _: () = assert!(PAGE_SIZE == hk_abi::fs::PAGE_SIZE as u64);
+
+/// `x` up to a page boundary (Linux PAGE_ALIGN): wraps to 0 in the last
+/// page, as Linux does; a caller for which `x` may be that large checks
+/// the result
+#[inline]
+pub const fn page_align(x: u64) -> u64 {
+    x.wrapping_add(PAGE_SIZE - 1) & PAGE_MASK
+}
+
+/// `x` down to a page boundary (Linux PAGE_ALIGN_DOWN)
+#[inline]
+pub const fn page_align_down(x: u64) -> u64 {
+    x & PAGE_MASK
+}
+
+/// The offset of address or file position `x` in its page (Linux
+/// offset_in_page), as an index into the page's bytes
+#[inline]
+pub const fn offset_in_page(x: u64) -> usize {
+    (x & !PAGE_MASK) as usize
+}
 
 /// A physical memory address (RAM frame, DMA buffer, or MMIO address).
 #[repr(transparent)]
@@ -24,10 +53,6 @@ pub struct PhysAddr(u64);
 pub struct Pfn(u64);
 
 impl PhysAddr {
-    /// Null / zero physical address.
-    #[cfg(test)]
-    pub const ZERO: Self = Self(0);
-
     /// Wrap a raw physical address.
     #[inline]
     pub const fn new(raw: u64) -> Self {
@@ -40,14 +65,7 @@ impl PhysAddr {
         self.0
     }
 
-    /// True if this address is zero.
-    #[cfg(test)]
-    #[inline]
-    pub const fn is_zero(self) -> bool {
-        self.0 == 0
-    }
-
-    /// Page frame number containing this address (`self >> PAGE_SHIFT`).
+    /// Page frame number containing this address (Linux PHYS_PFN).
     #[inline]
     pub const fn pfn(self) -> Pfn {
         Pfn::new(self.0 >> PAGE_SHIFT)
@@ -57,37 +75,6 @@ impl PhysAddr {
     #[inline]
     pub const fn from_pfn(pfn: Pfn) -> Self {
         Self(pfn.0 << PAGE_SHIFT)
-    }
-
-    /// Align down to the containing 4 KiB page boundary.
-    #[cfg(test)]
-    #[inline]
-    pub const fn page_align_down(self) -> Self {
-        Self(self.0 & !PAGE_MASK)
-    }
-
-    /// Byte offset within the containing 4 KiB page (`0..4096`).
-    #[cfg(test)]
-    #[inline]
-    pub const fn page_offset(self) -> usize {
-        (self.0 & PAGE_MASK) as usize
-    }
-
-    /// True when aligned to a 4 KiB page boundary.
-    #[cfg(test)]
-    #[inline]
-    pub const fn is_page_aligned(self) -> bool {
-        self.0 & PAGE_MASK == 0
-    }
-
-    /// Add a byte offset, returning `None` on overflow.
-    #[cfg(test)]
-    #[inline]
-    pub const fn checked_add(self, bytes: u64) -> Option<Self> {
-        match self.0.checked_add(bytes) {
-            Some(v) => Some(Self(v)),
-            None => None,
-        }
     }
 }
 
@@ -104,24 +91,10 @@ impl Pfn {
         self.0
     }
 
-    /// Base physical address of this frame (`self << PAGE_SHIFT`).
+    /// Base physical address of this frame (Linux PFN_PHYS).
     #[inline]
     pub const fn phys(self) -> PhysAddr {
         PhysAddr::from_pfn(self)
-    }
-
-    /// Advance by `pages` frames (wrapping).
-    #[cfg(test)]
-    #[inline]
-    pub const fn add(self, pages: u64) -> Self {
-        Self(self.0.wrapping_add(pages))
-    }
-
-    /// Subtract `pages` frames (wrapping).
-    #[cfg(test)]
-    #[inline]
-    pub const fn sub(self, pages: u64) -> Self {
-        Self(self.0.wrapping_sub(pages))
     }
 }
 
@@ -172,21 +145,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn phys_and_pfn_roundtrip_and_alignment() {
-        let pa = PhysAddr::new(0x1234_5678);
-        assert!(!pa.is_zero());
-        assert!(!pa.is_page_aligned());
-        assert_eq!(pa.page_offset(), 0x678);
-        assert_eq!(pa.page_align_down(), PhysAddr::new(0x1234_5000));
-        assert!(pa.page_align_down().is_page_aligned());
+    fn page_consts() {
+        assert_eq!(PAGE_SIZE, 4096);
+        assert_eq!(PAGE_MASK, 0xffff_ffff_ffff_f000);
+        assert_eq!(PAGE_SIZE, 1 << PAGE_SHIFT);
+    }
 
+    #[test]
+    fn page_align_rounds_up_and_wraps() {
+        assert_eq!(page_align(0), 0);
+        assert_eq!(page_align(1), PAGE_SIZE);
+        assert_eq!(page_align(PAGE_SIZE - 1), PAGE_SIZE);
+        assert_eq!(page_align(PAGE_SIZE), PAGE_SIZE);
+        assert_eq!(page_align(PAGE_SIZE + 1), 2 * PAGE_SIZE);
+        // The last page has no boundary above it: 0, as Linux PAGE_ALIGN
+        assert_eq!(page_align(u64::MAX), 0);
+        assert_eq!(page_align(PAGE_MASK), PAGE_MASK);
+        assert_eq!(page_align(PAGE_MASK + 1), 0);
+    }
+
+    #[test]
+    fn page_align_down_and_offset() {
+        assert_eq!(page_align_down(0), 0);
+        assert_eq!(page_align_down(PAGE_SIZE - 1), 0);
+        assert_eq!(page_align_down(PAGE_SIZE), PAGE_SIZE);
+        assert_eq!(page_align_down(u64::MAX), PAGE_MASK);
+        assert_eq!(offset_in_page(0), 0);
+        assert_eq!(offset_in_page(PAGE_SIZE - 1), 4095);
+        assert_eq!(offset_in_page(PAGE_SIZE), 0);
+        assert_eq!(offset_in_page(0x1234_5678), 0x678);
+        for x in [0, 1, 4095, 4096, 0xdead_beef, u64::MAX] {
+            assert_eq!(page_align_down(x) + offset_in_page(x) as u64, x);
+        }
+    }
+
+    #[test]
+    fn phys_and_pfn_roundtrip() {
+        let pa = PhysAddr::new(0x1234_5678);
         let pfn = pa.pfn();
         assert_eq!(pfn, Pfn::new(0x12345));
         assert_eq!(pfn.phys(), PhysAddr::new(0x1234_5000));
-        assert_eq!(PhysAddr::from_pfn(pfn.add(2)), PhysAddr::new(0x1234_7000));
-        assert_eq!(pfn.add(2).sub(2), pfn);
-        assert_eq!(pa.checked_add(0x1000), Some(PhysAddr::new(0x1234_6678)));
-        assert_eq!(PhysAddr::new(u64::MAX).checked_add(1), None);
-        assert!(PhysAddr::ZERO.is_zero());
+        assert_eq!(
+            PhysAddr::from_pfn(Pfn::new(0x12347)),
+            PhysAddr::new(0x1234_7000)
+        );
+        assert_eq!(pfn.as_u64(), 0x12345);
+        assert_eq!(pa.as_u64(), 0x1234_5678);
     }
 }

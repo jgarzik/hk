@@ -41,6 +41,7 @@ pub fn run_tests() {
     report_r(b"DOTDOT_ROOT_OVERMOUNT", dotdot_root_overmount());
     report_r(b"GETCWD_IN_MOUNT", getcwd_in_mount());
     report_r(b"MOUNT_NESTED_BUSY", nested_busy());
+    report_r(b"MOUNT_SAME_SB_TWICE", same_sb_twice());
     report_r(b"EXDEV_SAME_SB", exdev_same_sb());
     report_r(b"BIND_VIEW", bind_view());
     report_r(b"RBIND", rbind());
@@ -358,6 +359,31 @@ fn nested_busy() -> R {
     sys_umount2(nb, 0);
     sys_rmdir(c"/tmp/nb/in");
     sys_rmdir(nb);
+    r
+}
+
+/// A file system whose one superblock is already mounted on a point is
+/// not mounted there again (Linux do_add_mount: EBUSY); another
+/// superblock stacks
+fn same_sb_twice() -> R {
+    let d = c"/tmp/ssb";
+    sys_mkdir(d, 0o755);
+    let sysfs = || sys_mount(Some(c"sysfs"), d, Some(c"sysfs"), 0, None);
+    let r = (|| {
+        let r = sysfs();
+        check(b"sysfs", r == 0, r)?;
+        let r = sysfs();
+        check(b"sysfs again", r == EBUSY, r)?;
+        let r = ramfs(d);
+        check(b"ramfs over it", r == 0, r)?;
+        let r = ramfs(d);
+        check(b"ramfs again", r == 0, r)?;
+        // The sysfs mount is no longer the top one: its superblock stacks
+        let r = sysfs();
+        check(b"sysfs on ramfs", r == 0, r)
+    })();
+    while sys_umount2(d, 0) == 0 {}
+    sys_rmdir(d);
     r
 }
 

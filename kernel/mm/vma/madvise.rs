@@ -17,9 +17,9 @@ use super::uapi::{
     MADV_HUGEPAGE, MADV_KEEPONFORK, MADV_NOHUGEPAGE, MADV_NORMAL, MADV_PAGEOUT, MADV_RANDOM,
     MADV_REMOVE, MADV_SEQUENTIAL, MADV_WILLNEED, MADV_WIPEONFORK,
 };
-use super::{PAGE_SIZE, VmFlags, Vma};
+use super::{VmFlags, Vma};
 use crate::mm::pgtable::PgTables;
-use crate::mm::{Mm, VmaMap};
+use crate::mm::{Mm, VmaMap, offset_in_page, page_align};
 use crate::sync::{RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -115,10 +115,10 @@ fn valid(advice: i32) -> bool {
 /// unaligned start or a length that wraps when rounded up to pages;
 /// None for an empty range
 fn check_range(start: u64, len: u64) -> Result<Option<u64>, KernelError> {
-    if start & (PAGE_SIZE - 1) != 0 {
+    if offset_in_page(start) != 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let len_pages = len.wrapping_add(PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+    let len_pages = page_align(len);
     if len != 0 && len_pages == 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -246,8 +246,10 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
 fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64, pageout: bool) {
     let has_file = vma.file().is_some();
     let is_shmem = vma.file().is_some_and(|f| {
-        f.get_inode()
-            .is_some_and(|i| i.i_mapping().has_flag(crate::mm::cache::filemap::AS_SHMEM))
+        f.get_inode().is_some_and(|i| {
+            i.i_mapping()
+                .has_flag(crate::mm::cache::filemap::AsFlags::SHMEM)
+        })
     });
     let file_ok = can_do_file_pageout(vma);
     // Linux madvise_pageout: skip shared non-anonymous VMAs without write/owner access
@@ -437,7 +439,10 @@ fn new_flags(vma: &Vma, advice: i32) -> Result<VmFlags, KernelError> {
 
 /// Give [start, end) of the VMA starting at `vma_start` the flags `flags`
 /// (Linux madvise_update_vma): nothing to do if they are its own, else it is
-/// split at the range edges and the part merged with its neighbours
+/// split at the range edges and the part merged with its neighbours. A
+/// split that fails for want of memory or at vm.max_map_count is EAGAIN
+/// (Linux madvise_vma_behavior: ENOMEM from madvise means addresses
+/// that are not mapped).
 fn update_flags(
     mm: &mut VmaMap,
     vma_start: u64,
@@ -451,8 +456,12 @@ fn update_flags(
     {
         return Ok(());
     }
-    mm.split_at_checked(start)?;
-    mm.split_at_checked(end)?;
+    let again = |e| match e {
+        KernelError::OutOfMemory => KernelError::WouldBlock,
+        e => e,
+    };
+    mm.split_at_checked(start).map_err(again)?;
+    mm.split_at_checked(end).map_err(again)?;
     if !mm.set_flags(start, flags) {
         return Err(KernelError::WouldBlock);
     }

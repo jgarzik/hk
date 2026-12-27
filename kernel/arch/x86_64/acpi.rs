@@ -14,6 +14,7 @@
 use crate::arch::PowerInfo;
 use crate::hw::acpi::aml::{self, SleepType};
 use crate::hw::acpi::hw::{PmRegs, ResetReg, Space};
+use crate::mm::PAGE_SHIFT;
 use crate::mm::pgtable::ioremap::{ioremap, iounmap};
 use crate::util::error::KernelError;
 use alloc::vec::Vec;
@@ -455,7 +456,8 @@ fn parse_madt(t: &[u8]) -> Result<AcpiInfo, KernelError> {
     let mut info = AcpiInfo {
         lapic_base: u64::from(le32(t, 36).ok_or_else(short)?),
         cpus: Vec::new(),
-        power_info: None, // Will be set after FADT parsing
+        // Set from the FADT by the caller
+        power_info: None,
         ioapics: Vec::new(),
         isos: Vec::new(),
     };
@@ -911,10 +913,10 @@ fn parse_srat(t: &[u8]) -> Result<(), KernelError> {
         if node_id >= MAX_NUMA_NODES || length == 0 {
             continue;
         }
-        let start_pfn = base_addr / 4096;
+        let start_pfn = base_addr >> PAGE_SHIFT;
         // firmware's numbers: a range past 2^64 ends there
-        let end_pfn = base_addr.saturating_add(length) / 4096;
-        let pages = length / 4096;
+        let end_pfn = base_addr.saturating_add(length) >> PAGE_SHIFT;
+        let pages = length >> PAGE_SHIFT;
 
         // Get or create node
         if topology.nodes[node_id].is_none() {

@@ -13,13 +13,11 @@
 use crate::arch::paging;
 use crate::mm::pgtable::PgTables;
 use crate::mm::pgtable::ptl::pt_lock;
-use crate::mm::{Mm, Vma, VmaMap};
+use crate::mm::{Mm, PAGE_MASK, Vma, VmaMap, offset_in_page, page_align_down};
 use crate::util::error::KernelError;
 
 use crate::arch::phys_to_virt;
-
-/// Page size constant
-const PAGE_SIZE: u64 = 4096;
+use crate::mm::PAGE_SIZE;
 
 /// The VMA of `addr` in the target, if it may be accessed (Linux
 /// check_vma_flags): a user address with a VMA; without `force` the VMA
@@ -42,26 +40,33 @@ fn remote_vma(mm: &VmaMap, addr: u64, write: bool, force: bool) -> Result<&Vma, 
 }
 
 /// Fault page `addr` of `target` in, the mmap_lock not held (it takes
-/// it); EFAULT if it cannot be, EINTR on a fatal signal
-fn fault_in(target: &Mm, addr: u64, write: bool) -> Result<(), KernelError> {
-    use crate::mm::vma::fault::{Access, handle_mm_fault};
+/// it); EFAULT if it cannot be, EINTR on a fatal signal. A read fault
+/// with `force` is not refused by the VMA's protection (Linux
+/// faultin_page under FOLL_FORCE): `remote_vma` admitted the access. A
+/// write fault is one the VMA allows, forced or not.
+fn fault_in(target: &Mm, addr: u64, write: bool, force: bool) -> Result<(), KernelError> {
+    use crate::mm::vma::fault::{Access, handle_mm_fault, handle_mm_fault_forced};
     if crate::signal::fatal_signal_pending() {
         return Err(KernelError::Interrupted);
     }
-    let access = if write { Access::Write } else { Access::Read };
-    handle_mm_fault(target, addr, access).map_err(|_| KernelError::BadAddress)
+    let r = match (write, force) {
+        (true, _) => handle_mm_fault(target, addr, Access::Write),
+        (false, true) => handle_mm_fault_forced(target, addr),
+        (false, false) => handle_mm_fault(target, addr, Access::Read),
+    };
+    r.map_err(|_| KernelError::BadAddress)
 }
 
 /// `phys` is in a frame of the allocator (a 4KB page, or a 2MB page by
 /// its head), not MMIO or other memory outside it
 pub(super) fn ordinary(phys: u64) -> bool {
     let fa = &crate::FRAME_ALLOCATOR;
-    fa.refcount(phys & !(PAGE_SIZE - 1)) > 0 || fa.refcount_huge(phys & !((2 << 20) - 1)) > 0
+    fa.refcount(page_align_down(phys)) > 0 || fa.refcount_huge(phys & !((2 << 20) - 1)) > 0
 }
 
 /// Bytes from `addr` to the end of its page, at most `n`
 fn page_chunk(addr: u64, n: usize) -> usize {
-    n.min((PAGE_SIZE - (addr & (PAGE_SIZE - 1))) as usize)
+    n.min(PAGE_SIZE as usize - offset_in_page(addr))
 }
 
 /// What a remote access returns after `done` bytes when page `e` fails:
@@ -96,7 +101,7 @@ pub fn access_remote_vm_read(
         };
         if n == 0 {
             // Not present: fault it in and retry
-            if let Err(e) = fault_in(target, addr, false) {
+            if let Err(e) = fault_in(target, addr, false, force) {
                 return short(done, e);
             }
             continue;
@@ -137,7 +142,7 @@ pub fn access_remote_vm_write(
             // Not present: a read fault brings in the page a forced
             // write then copies
             Ok(Wrote::Absent) => {
-                if let Err(e) = fault_in(target, addr, writable) {
+                if let Err(e) = fault_in(target, addr, writable, force) {
                     return short(done, e);
                 }
             }
@@ -239,7 +244,7 @@ fn write_tracked(
     let mut folio = None;
     let r = with_frame(mm, t, addr, |phys| {
         let r = copy_to_frame(phys, buf);
-        let p = phys & !(PAGE_SIZE - 1);
+        let p = page_align_down(phys);
         if r.is_ok() && crate::FRAME_ALLOCATOR.incref(p) {
             // SAFETY: `p` is a live mapped page-cache frame and we just
             // acquired one reference via `incref`.
@@ -263,7 +268,7 @@ fn write_tracked(
 /// (it keeps its frame; a forced access reaches it, Linux FOLL_FORCE)
 fn frame_of(pte: u64, addr: u64) -> Option<u64> {
     let mapped = paging::pte_present(pte) || paging::pte_protnone(pte);
-    mapped.then(|| paging::pte_addr(pte) | (addr & (PAGE_SIZE - 1)))
+    mapped.then(|| paging::pte_addr(pte) | (addr & !PAGE_MASK))
 }
 
 /// A private 4KB entry `pte` maps a page this mapping alone owns:

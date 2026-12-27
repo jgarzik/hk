@@ -10,6 +10,8 @@
 //! Events (Linux vm_event_states) only count up: a word per CPU, summed
 //! by the reader. /proc/vmstat shows both.
 
+use crate::fs::seq_file::SeqBuf;
+use crate::mm::PAGE_SHIFT;
 use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 /// A counter (Linux enum node_stat_item)
@@ -25,7 +27,8 @@ pub enum Item {
     Shmem,
 }
 
-const N: usize = 4;
+/// How many items there are: one past the last
+const N: usize = Item::Shmem as usize + 1;
 
 /// The folded counts (Linux vm_node_stat)
 static GLOBAL: [AtomicI64; N] = [const { AtomicI64::new(0) }; N];
@@ -80,7 +83,8 @@ pub enum Event {
     PgMajFault,
 }
 
-const NR_EVENTS: usize = 6;
+/// How many events there are: one past the last
+const NR_EVENTS: usize = Event::PgMajFault as usize + 1;
 
 crate::percpu! {
     /// Written by its CPU alone, interrupts off
@@ -103,14 +107,13 @@ fn events(e: Event) -> u64 {
 }
 
 /// /proc/vmstat: Linux's names, those hk counts, in Linux's order
-pub fn proc_vmstat() -> alloc::vec::Vec<u8> {
+pub fn proc_vmstat(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
     use crate::mm::{
         alloc::slab,
         reclaim::{lru, swap},
     };
     use core::fmt::Write;
     let [inact_anon, act_anon, inact_file, act_file] = lru::LRUVEC.counts().map(|n| n as u64);
-    let mut out = alloc::string::String::new();
     for (name, v) in [
         ("nr_free_pages", crate::FRAME_ALLOCATOR.free_frames() as u64),
         ("nr_inactive_anon", inact_anon),
@@ -118,7 +121,10 @@ pub fn proc_vmstat() -> alloc::vec::Vec<u8> {
         ("nr_inactive_file", inact_file),
         ("nr_active_file", act_file),
         ("nr_unevictable", read(Item::Unevictable)),
-        ("nr_slab_unreclaimable", slab::slab_bytes() as u64 / 4096),
+        (
+            "nr_slab_unreclaimable",
+            slab::slab_bytes() as u64 >> PAGE_SHIFT,
+        ),
         ("nr_file_pages", read(Item::FilePages)),
         ("nr_dirty", read(Item::FileDirty)),
         ("nr_shmem", read(Item::Shmem)),
@@ -131,9 +137,9 @@ pub fn proc_vmstat() -> alloc::vec::Vec<u8> {
         ("pgfault", events(Event::PgFault)),
         ("pgmajfault", events(Event::PgMajFault)),
     ] {
-        let _ = writeln!(out, "{name} {v}");
+        let _ = writeln!(m, "{name} {v}");
     }
-    out.into_bytes()
+    Ok(())
 }
 
 /// Ticks between folds: a second (Linux sysctl_stat_interval = HZ)
@@ -164,7 +170,7 @@ pub fn tick() {
 fn threshold() -> i64 {
     static T: spin::Once<i64> = spin::Once::new();
     *T.call_once(|| {
-        let cpus = u64::from(crate::cpu::nr_possible());
+        let cpus = u64::from(crate::cpu::nr_cpu_ids());
         let mem = crate::FRAME_ALLOCATOR.stats().total_bytes >> 27;
         calc_threshold(cpus, mem)
     })

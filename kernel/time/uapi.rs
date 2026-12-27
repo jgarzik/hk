@@ -21,9 +21,7 @@ pub const USEC_PER_SEC: i64 = 1_000_000;
 /// Nanoseconds per microsecond.
 pub const NSEC_PER_USEC: i64 = 1_000;
 
-// ============================================================================
 // LinuxTimespec (struct timespec / struct __kernel_timespec)
-// ============================================================================
 
 /// Linux `struct timespec` / `struct __kernel_timespec` (64-bit ABI).
 #[repr(C)]
@@ -119,9 +117,7 @@ impl LinuxTimespec {
     }
 }
 
-// ============================================================================
 // LinuxTimeval (struct timeval / struct __kernel_timex_timeval)
-// ============================================================================
 
 /// Linux `struct timeval` / `struct __kernel_timex_timeval` (64-bit ABI).
 #[repr(C)]
@@ -217,9 +213,7 @@ impl LinuxTimeval {
     }
 }
 
-// ============================================================================
 // ITimerSpec & ITimerVal
-// ============================================================================
 
 /// Linux `struct itimerspec` (64-bit ABI, used by `timerfd_*` and POSIX `timer_*`).
 #[repr(C)]
@@ -314,9 +308,7 @@ impl ITimerVal {
     }
 }
 
-// ============================================================================
 // SigEvent (struct sigevent)
-// ============================================================================
 
 /// POSIX notification methods (`sigev_notify`, Linux `include/uapi/asm-generic/siginfo.h`).
 pub mod sigev_notify {

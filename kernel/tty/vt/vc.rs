@@ -1015,22 +1015,11 @@ mod tests {
             cells: IrqSpinlock<Vec<u16>>,
         }
         impl Consw for MockVga {
-            fn name(&self) -> &'static str {
-                "mockvga"
-            }
             fn con_startup(&self) -> bool {
                 true
             }
             fn con_init(&self, _vc: &mut VcState, _init: bool) {}
             fn con_deinit(&self, _vc: &mut VcState) {}
-            fn con_clear(&self, vc: &VcState, sy: usize, sx: usize, h: usize, w: usize) {
-                let mut g = self.cells.lock();
-                for r in sy..(sy + h).min(self.rows) {
-                    for c in sx..(sx + w).min(self.cols) {
-                        g[r * self.cols + c] = vc.erase_char;
-                    }
-                }
-            }
             fn con_putcs(&self, _vc: &VcState, cells: &[u16], ypos: usize, xpos: usize) {
                 let mut g = self.cells.lock();
                 for (i, &c) in cells.iter().enumerate() {

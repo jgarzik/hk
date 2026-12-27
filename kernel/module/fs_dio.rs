@@ -2,9 +2,9 @@
 //! block-backed `.ko` filesystem modules (Linux `fs/direct-io.c`
 //! `__blockdev_direct_IO`).
 //!
-//! Generalized from vfat's direct I/O path so both `vfat.ko` and `ext4.ko`
-//! share one audited, lock-ordered direct I/O implementation over their
-//! `get_block` / `write_failed` / `mmu_private` callbacks.
+//! `vfat.ko` and `ext4.ko` share this one lock-ordered direct I/O
+//! implementation over their `get_block` / `write_failed` /
+//! `mmu_private` callbacks.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -15,7 +15,8 @@ use crate::fs::file::{File, RwFlags};
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::pageio::buffer::BufferHead;
-use crate::mm::cache::filemap::{self, PAGE_SIZE};
+use crate::mm::PAGE_SIZE;
+use crate::mm::cache::filemap;
 use crate::mm::vma::gup::PageSeg;
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
@@ -141,12 +142,12 @@ fn direct_read(
 fn invalidate_pages(inode: &Inode, pos: u64, count: usize) -> Result<(), KernelError> {
     let end = last(pos, count);
     filemap::write_and_wait_range(inode, pos, end)?;
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     filemap::invalidate_pages2(inode, pos / p, end / p)
 }
 
 fn invalidate_post(inode: &Inode, pos: u64, count: usize) {
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     if inode.i_mapping().nrpages() != 0
         && filemap::invalidate_pages2(inode, pos / p, last(pos, count) / p).is_err()
     {
@@ -232,14 +233,12 @@ fn fallback(
     if let Err(e) = filemap::write_and_wait_range(inode, at, end) {
         return short(e);
     }
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     filemap::invalidate_clean(inode, at / p, end / p);
     Ok(direct + n)
 }
 
-// ============================================================================
 // Asynchronous direct I/O (io_uring)
-// ============================================================================
 
 struct ModAio {
     inner: Arc<dyn AsyncIo>,
@@ -260,13 +259,14 @@ impl PostWrite {
     fn new(pos: u64) -> Result<Self, KernelError> {
         let job: Arc<IrqSpinlock<Option<Job>>> = try_arc(IrqSpinlock::new(None))?;
         let j = job.clone();
-        let work = try_arc(IrqSpinlock::new(Work::new(move || {
+        let work = Work::try_new(move || {
             let done = j.lock().take();
             if let Some((w, res)) = done {
                 w.invalidate(&res);
                 w.finish(res);
             }
-        })))?;
+        })
+        .and_then(|w| try_arc(IrqSpinlock::new(w)))?;
         Ok(Self { pos, work, job })
     }
 }
@@ -323,8 +323,9 @@ impl Drop for ModAio {
     }
 }
 
-// SAFETY: same contract as `VfatAio`: `segs` are pinned while `inner` lives,
-// `complete` defers cache invalidation to `SYSTEM_WQ` and releases `i_dio_count`.
+// SAFETY: `segs` are `inner`'s, pinned while `inner` lives, and `self`
+// holds `inner`; `complete` defers the cache invalidation, which may
+// sleep, to `SYSTEM_WQ`, and otherwise only ends `inner`.
 unsafe impl AsyncIo for ModAio {
     fn segs(&self) -> &[PageSeg] {
         self.inner.segs()

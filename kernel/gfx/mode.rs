@@ -43,14 +43,13 @@ pub struct GfxModeInfo {
 }
 
 impl GfxModeInfo {
-    /// Create a new mode from basic parameters
+    /// A mode of `width` x `height` at `refresh` Hz for a display without
+    /// timings of its own (a firmware framebuffer, a virtual head): the
+    /// blanking and sync values are made up to be plausible
     pub fn new(width: u32, height: u32, refresh: u32) -> Self {
-        // Generate reasonable timing values for the mode
-        // These are approximate and work for simple framebuffer display
         let hdisplay = width;
         let vdisplay = height;
 
-        // Simple blanking estimates (not accurate for real hardware)
         let htotal = hdisplay + hdisplay / 10; // ~10% blanking
         let vtotal = vdisplay + vdisplay / 20; // ~5% blanking
 
@@ -188,6 +187,20 @@ impl GfxCrtc {
         self.mode_valid = true;
         self.mode = Some(mode);
     }
+}
+
+/// One mode-set request (Linux `struct drm_mode_set`): framebuffer
+/// `fb_id` shown on CRTC `crtc_id` from its pixel (`x`, `y`), through
+/// `connectors`; `fb_id` 0 turns the CRTC off. `mode`, when given,
+/// becomes the CRTC's mode.
+#[derive(Debug, Clone, Copy)]
+pub struct GfxModeSet<'a> {
+    pub crtc_id: u32,
+    pub fb_id: u32,
+    pub x: u32,
+    pub y: u32,
+    pub connectors: &'a [u32],
+    pub mode: Option<&'a GfxModeInfo>,
 }
 
 /// DRM Framebuffer - pixel buffer for display

@@ -36,9 +36,16 @@
 //!   of a new pid namespace writing "1" moves itself, not the global
 //!   init. Afterwards the boot tester is put back in the root cgroup in
 //!   case the wrong process was moved.
+//! - CGROUP_PROCS_PIDNS_READ: the numbers read from cgroup.procs are
+//!   the reader's too (Linux cgroup_procs_show: task_pid_vnr): a member
+//!   its pid namespace does not number reads as 0.
 //! - CGROUP_SUBTREE_CONTROL: a cgroup may enable for its children only a
 //!   controller it has itself (ENOENT otherwise); an unknown token is
 //!   EINVAL (Linux cgroup_subtree_control_write).
+//!
+//! - CGROUP_SUBTREE_EXIT_RACE: processes exit in a cgroup while its
+//!   parent's cgroup.subtree_control turns pids on and off for it;
+//!   afterwards pids.current counts exactly the processes left.
 //!
 //! - PIDS_EVENTS: a fork refused by a cgroup's pids.max counts in its
 //!   pids.events.local and in pids.events there and above (not below):
@@ -50,6 +57,12 @@
 //!   rewrites it with two values, a reader only ever sees one of them
 //!   whole, never one's quota with the other's period (Linux
 //!   cpu_max_show reads the two unlocked and may tear, so not there).
+//!
+//! - IO_MAX_DEV: io.max names a device as MAJ:MIN, a dev_t of 12 major
+//!   and 20 minor bits; numbers past those widths name no disk: ENODEV
+//!   (Linux blkg_conf_open_bdev: MKDEV cuts them off and no such disk is
+//!   found), nothing is stored. A device that is not two numbers is
+//!   EINVAL.
 //!
 //! - PIDS_MAX_BOUNDS: pids.max takes kstrtoll numbers (hex too) in
 //!   0..PIDS_MAX (PID_MAX_LIMIT + 1): PID_MAX_LIMIT is the largest, one
@@ -64,23 +77,29 @@
 //!   at /nb shows "/" there, "/d" for /nb/d, "/../nc" for its sibling
 //!   /nc and "/.." for the root.
 //!
+//! - CGROUP_PROCS_LARGE: `cgroup.procs` of a cgroup whose output exceeds
+//!   a page (`4096` bytes) is read in full without truncation (Linux
+//!   `cgroup_seqfile_show`, unlike sysfs attributes capped at `PAGE_SIZE - 1`).
+//!
 //! Runs after cgroup.rs, which mounts cgroup2 at /sys/fs/cgroup and
 //! enables +pids at the root.
 
 use crate::path::Path;
 use crate::thread::Thread;
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::harness::report_step;
 use hk_syscall::Map;
 use hk_syscall::{
-    CLONE_NEWPID, CloneArgs, MAP_ANONYMOUS, MAP_SHARED, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ,
-    PROT_WRITE, sys_clone3, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir, sys_open,
+    CLONE_NEWPID, CLONE_VM, CloneArgs, FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_PRIVATE,
+    MAP_SHARED, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, SIGCHLD, clone_on,
+    sys_clone3, sys_close, sys_exit, sys_fork, sys_futex, sys_getpid, sys_mkdir, sys_open,
     sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare, sys_wait4, sys_write,
 };
 
 const EAGAIN: i64 = -11;
 const EINVAL: i64 = -22;
+const ENODEV: i64 = -19;
 
 pub fn run_tests() {
     report_step(b"PIDS_MAX_FORK", pids_max_fork());
@@ -92,7 +111,9 @@ pub fn run_tests() {
     report_step(b"CGROUP_PROCS_TGID", in_child(cgroup_procs_tgid));
     report_step(b"CGROUP_PROCS_EXITED_LEADER", procs_exited_leader());
     report_step(b"CGROUP_PROCS_PIDNS", procs_pidns());
+    report_step(b"CGROUP_PROCS_PIDNS_READ", procs_pidns_read());
     report_step(b"CGROUP_SUBTREE_CONTROL", subtree_control());
+    report_step(b"CGROUP_SUBTREE_EXIT_RACE", subtree_exit_race());
     // Hierarchical pids.events and pids.events.local: Linux 6.11
     // (3f26a885a068); CI's reference kernel may be older
     if crate::helpers::linux_at_least(6, 11) {
@@ -101,9 +122,179 @@ pub fn run_tests() {
         crate::helpers::skip(b"PIDS_EVENTS", b"Linux 6.11 pids events");
     }
     report_step(b"CPU_MAX_RW", cpu_max_rw());
+    report_step(b"IO_MAX_DEV", io_max_dev());
     report_step(b"PIDS_MAX_BOUNDS", pids_max_bounds());
     report_step(b"CGROUP_NAME_BYTES", name_bytes());
     report_step(b"CGROUP_NS_PATH", ns_path());
+    report_step(b"CGROUP_PROCS_LARGE", procs_large());
+}
+
+extern "C" fn large_procs_waiter(done_addr: u64) -> ! {
+    // SAFETY: `done_addr` points to a shared `AtomicU32` kept mapped until the
+    // parent reaps every child via `sys_wait4`.
+    let done = unsafe { &*(done_addr as *const AtomicU32) };
+    while done.load(Ordering::Acquire) == 0 {
+        sys_futex(done, FUTEX_WAIT, 0, None, None, 0);
+    }
+    sys_exit(0);
+}
+
+fn decimal_digits(mut n: u64) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// A cgroup whose `cgroup.procs` exceeds 4096 bytes reads whole without
+/// truncation at `PAGE_SIZE - 1` (Linux `cgroup_seqfile_show`).
+fn procs_large() -> i64 {
+    const CG: &[u8] = b"pl_large";
+    const MAX_PROCS: usize = 1100;
+    const STACK_SZ: usize = 8192;
+    const READ_CAP: usize = 16384;
+    if sys_mkdir(&path(CG, b""), 0o755) != 0 {
+        return 90;
+    }
+    let _ = write_file(CG, b"pids.max", b"max");
+    let rc = in_child(|| {
+        if !join(CG) {
+            return 1;
+        }
+        let Ok(stacks) = Map::new(
+            (MAX_PROCS * STACK_SZ) as u64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        ) else {
+            return 2;
+        };
+        let Ok(read_buf) = Map::new(
+            READ_CAP as u64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        ) else {
+            return 3;
+        };
+        let done = AtomicU32::new(0);
+        let my_pid = sys_getpid() as u64;
+        let mut expected_bytes = decimal_digits(my_pid) + 1;
+        let mut expected_sum = my_pid;
+        let mut expected_count = 1usize;
+        let mut pids = [0i64; MAX_PROCS];
+        let mut spawned = 0usize;
+
+        while expected_bytes <= 4096 + 512 && spawned < MAX_PROCS {
+            let stack_top = stacks.addr() + ((spawned + 1) * STACK_SZ) as u64;
+            // SAFETY: each child gets its own 8 KiB slice of `stacks`, does
+            // not return, and only reads `done` before calling `sys_exit`.
+            let cpid = unsafe {
+                clone_on(
+                    CLONE_VM | u64::from(SIGCHLD),
+                    stack_top,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    large_procs_waiter,
+                    core::ptr::from_ref(&done) as u64,
+                )
+            };
+            if cpid <= 0 {
+                break;
+            }
+            pids[spawned] = cpid;
+            spawned += 1;
+            expected_bytes += decimal_digits(cpid as u64) + 1;
+            expected_sum += cpid as u64;
+            expected_count += 1;
+        }
+
+        let mut err = 0i64;
+        if expected_bytes <= 4096 {
+            err = 4;
+        } else {
+            let fd = sys_open(&path(CG, b"cgroup.procs"), O_RDONLY, 0);
+            if fd < 0 {
+                err = 5;
+            } else {
+                // SAFETY: `read_buf` is an owned anonymous mapping of `READ_CAP` bytes.
+                let buf = unsafe {
+                    core::slice::from_raw_parts_mut(read_buf.addr() as *mut u8, READ_CAP)
+                };
+                let mut total = 0usize;
+                loop {
+                    let end = (total + 1024).min(READ_CAP);
+                    if total == end {
+                        err = 6;
+                        break;
+                    }
+                    let n = sys_read(fd as u64, &mut buf[total..end]);
+                    if n < 0 {
+                        err = 7;
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as usize;
+                }
+                sys_close(fd as u64);
+
+                if err == 0 {
+                    if total <= 4096 || total != expected_bytes {
+                        err = 8;
+                    } else if buf[total - 1] != b'\n' {
+                        err = 9;
+                    } else {
+                        let mut count = 0usize;
+                        let mut sum = 0u64;
+                        let mut bad = false;
+                        for line in buf[..total].split(|&b| b == b'\n') {
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let mut val = 0u64;
+                            for &c in line {
+                                if !c.is_ascii_digit() {
+                                    bad = true;
+                                    break;
+                                }
+                                val = val * 10 + u64::from(c - b'0');
+                            }
+                            if bad {
+                                break;
+                            }
+                            count += 1;
+                            sum += val;
+                        }
+                        if bad || count != expected_count || sum != expected_sum {
+                            err = 10;
+                        }
+                    }
+                }
+            }
+        }
+
+        done.store(1, Ordering::Release);
+        sys_futex(&done, FUTEX_WAKE, i32::MAX as u32, None, None, 0);
+        for &cpid in &pids[..spawned] {
+            let mut ws = 0;
+            let _ = sys_wait4(cpid, Some(&mut ws), 0, None);
+        }
+        err
+    });
+    let rm = sys_rmdir(&path(CG, b""));
+    if rc != 0 {
+        rc
+    } else if rm != 0 {
+        91
+    } else {
+        0
+    }
 }
 
 const CLONE_NEWCGROUP: u64 = 0x0200_0000;
@@ -222,6 +413,49 @@ fn procs_pidns() -> i64 {
     join(b"");
     remove_cgroup(C);
     step
+}
+
+/// A process joins a cgroup and makes a pid namespace for its child,
+/// which inherits the cgroup: the child reads cgroup.procs as "1" for
+/// itself and "0" for its parent, which its namespace does not number
+fn procs_pidns_read() -> i64 {
+    const C: &[u8] = b"pl_nsr";
+    sys_mkdir(&path(C, b""), 0o755);
+    let step = in_child(|| {
+        if !join(C) {
+            return 1;
+        }
+        if sys_unshare(CLONE_NEWPID) != 0 {
+            return 2;
+        }
+        let pid = sys_fork();
+        if pid == 0 {
+            let step = if sys_getpid() != 1 {
+                3
+            } else if !zero_and_one() {
+                4
+            } else {
+                0
+            };
+            sys_exit(step);
+        }
+        let mut ws = 0;
+        sys_wait4(pid, Some(&mut ws), 0, None);
+        if ws & 0x7f != 0 {
+            6
+        } else {
+            i64::from(ws >> 8) & 0xff
+        }
+    });
+    remove_cgroup(C);
+    step
+}
+
+/// cgroup.procs of cgroup pl_nsr lists exactly "0" and "1", in any order
+fn zero_and_one() -> bool {
+    let mut d = [0u8; 32];
+    let n = read_raw(b"pl_nsr", b"cgroup.procs", &mut d);
+    n > 0 && matches!(&d[..n as usize], b"0\n1\n" | b"1\n0\n")
 }
 
 /// /proc/self/cgroup ends with `tail`
@@ -402,6 +636,37 @@ fn cpu_max_rw() -> i64 {
         bad
     })();
     write_file(CG, b"cpu.max", b"max 100000");
+    sys_rmdir(&path(CG, b""));
+    step
+}
+
+fn io_max_dev() -> i64 {
+    const CG: &[u8] = b"iomax";
+    if write_file(b"", b"cgroup.subtree_control", b"+io") < 0 {
+        return 1;
+    }
+    sys_mkdir(&path(CG, b""), 0o755);
+    let mut d = [0u8; 64];
+    let step = (|| {
+        // A major past 12 bits, a minor past 20, both
+        for bad in [
+            &b"4096:0 rbps=1048576"[..],
+            b"4095:1048576 rbps=1048576",
+            b"4294967295:4294967295 wiops=5",
+        ] {
+            if write_file(CG, b"io.max", bad) != ENODEV {
+                return 2;
+            }
+        }
+        if write_file(CG, b"io.max", b"sda rbps=1048576") != EINVAL {
+            return 3;
+        }
+        // Nothing was stored
+        if read_raw(CG, b"io.max", &mut d) != 0 {
+            return 4;
+        }
+        0
+    })();
     sys_rmdir(&path(CG, b""));
     step
 }
@@ -878,6 +1143,98 @@ fn procs_exited_leader() -> i64 {
         return 2;
     }
     0
+}
+
+/// The forker of [`subtree_exit_race`], in cgroup `c`: batches of
+/// children that exit at once, each batch reaped; then a byte to
+/// `done` and a wait for `go` to close
+fn exit_storm(c: &[u8], done: i32, go: i32) -> ! {
+    const BATCHES: usize = 500;
+    if !join(c) {
+        sys_exit(1);
+    }
+    for _ in 0..BATCHES {
+        let mut kids = [0i64; 4];
+        for k in &mut kids {
+            *k = sys_fork();
+            if *k == 0 {
+                sys_exit(0);
+            }
+        }
+        for k in kids {
+            if k > 0 {
+                sys_wait4(k, None, 0, None);
+            }
+        }
+    }
+    sys_write(done as u64, b"x");
+    let mut b = [0u8; 1];
+    sys_read(go as u64, &mut b);
+    sys_exit(0);
+}
+
+/// Members of sxr/c exit while sxr's cgroup.subtree_control turns pids
+/// on and off for it, each change charging or uncharging every member
+/// (Linux cgroup_update_dfl_csses, with exits held off by
+/// cgroup_threadgroup_rwsem): once the exits are over and pids is on,
+/// pids.current counts the one process left, in sxr/c and in sxr, and
+/// nothing after it has gone
+fn subtree_exit_race() -> i64 {
+    const P: &[u8] = b"sxr";
+    const C: &[u8] = b"sxr/c";
+    let (mut done, mut go) = ([0i32; 2], [0i32; 2]);
+    if hk_syscall::sys_pipe2(&mut done, hk_syscall::O_NONBLOCK) != 0
+        || hk_syscall::sys_pipe2(&mut go, 0) != 0
+    {
+        return 90;
+    }
+    sys_mkdir(&path(P, b""), 0o755);
+    sys_mkdir(&path(C, b""), 0o755);
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_close(done[0] as u64);
+        sys_close(go[1] as u64);
+        exit_storm(C, done[1], go[0]);
+    }
+    sys_close(done[1] as u64);
+    sys_close(go[0] as u64);
+    let ctl = |on: bool| {
+        let v: &[u8] = if on { b"+pids" } else { b"-pids" };
+        write_file(P, b"cgroup.subtree_control", v)
+    };
+    // Until the forker's byte (or its death: end of file)
+    let mut b = [0u8; 1];
+    let mut on = false;
+    while sys_read(done[0] as u64, &mut b) == EAGAIN {
+        on = !on;
+        ctl(on);
+        sys_sched_yield();
+    }
+    ctl(true);
+    let alone = [read_num(C, b"pids.current"), read_num(P, b"pids.current")];
+    sys_close(go[1] as u64);
+    let mut ws = 0;
+    sys_wait4(pid, Some(&mut ws), 0, None);
+    let gone = [read_num(C, b"pids.current"), read_num(P, b"pids.current")];
+    sys_close(done[0] as u64);
+    ctl(false);
+    remove_cgroup(C);
+    remove_cgroup(P);
+    if ws != 0 {
+        return 1;
+    }
+    if alone == [1, 1] && gone == [0, 0] {
+        return 0;
+    }
+    // pids.current of sxr/c and sxr, with the forker and without
+    use crate::helpers::{print, print_num, println};
+    print(b"CGROUP_SUBTREE_EXIT_RACE: pids.current");
+    for v in alone.into_iter().chain(gone) {
+        print(b" ");
+        print_num(v);
+    }
+    println(b", want 1 1 0 0");
+    2
 }
 
 /// pl_sub has pids (the root enables it) and nothing else

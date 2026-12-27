@@ -5,8 +5,9 @@
 //! seq_file semantics: a read that does not continue where the last one
 //! ended (the first, one at offset 0, one after a seek) runs show() into
 //! a per-open buffer that continuing reads slice;
-//! one write() is one store() of at most `ATTR_MAX` bytes (E2BIG past
-//! it, Linux atomic_write_len), copied in before the lock. poll()
+//! one write() is one store() of at most `ATTR_MAX` bytes (a longer
+//! one is cut to that and reported short, or E2BIG for an attribute
+//! with an atomic write length), copied in before the lock. poll()
 //! reports POLLERR|POLLPRI once the node was notified since the file
 //! last read it. Binary attributes read and write at the file offset,
 //! below their size, at most a page per call (Linux
@@ -23,7 +24,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
-use super::{ATTR_MAX, AttrNode, BinAttr, KNode, KernfsRoot, Kind, SysBuf, SyscallOps};
+use super::{ATTR_MAX, AttrNode, BinAttr, KNode, KernfsRoot, Kind, SyscallOps};
 use crate::fs::KernelError;
 use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, generic_llseek};
@@ -35,7 +36,7 @@ use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::SeqFile;
 use crate::fs::superblock::SuperBlock;
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLPRI, PollTable};
-use crate::mm::cache::filemap::PAGE_SIZE;
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::try_vec;
@@ -182,7 +183,21 @@ fn knode_rcu(inode: &Inode) -> Option<&KfInode> {
 pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelError> {
     let (mode, size) = match &kn.kind {
         Kind::Dir(_) => (InodeMode::directory(kn.mode), 0),
-        Kind::Attr(_) => (InodeMode::regular(kn.mode), ATTR_MAX as u64),
+        Kind::Attr(a) => {
+            let sz = kn
+                .get_active()
+                .and_then(|_act| {
+                    a.ops().map(|o| {
+                        if o.max_show_len().is_some() {
+                            ATTR_MAX as u64
+                        } else {
+                            0
+                        }
+                    })
+                })
+                .unwrap_or(0);
+            (InodeMode::regular(kn.mode), sz)
+        }
         Kind::Bin(b) => {
             let sz = kn
                 .get_active()
@@ -192,7 +207,7 @@ pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelEr
         }
         Kind::Link(_) => (InodeMode::symlink(), 0),
     };
-    let now = crate::time::TIMEKEEPER.current_time();
+    let now = crate::fs::inode::current_time();
     let mut init = Inode::new(kn.ino, mode, 0, 0, size, now, Some(sb), &KERNFS_IOPS);
     if !mode.is_symlink() {
         init = init.with_fop(&KERNFS_FOPS);
@@ -270,7 +285,7 @@ impl InodeOps for KernfsIops {
         let kn = knode(&victim_inode).ok_or(KernelError::Io)?;
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
         ops.rmdir(&kn)?;
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = crate::fs::inode::current_time();
         dir.set_ctime(now);
         dir.set_mtime(now);
         victim_inode.set_ctime(now);
@@ -380,6 +395,9 @@ struct OpenAttr {
     seq: SeqFile,
     /// Node event count seen by the last show() (poll compares)
     event: AtomicU32,
+    /// The attribute's, read at open under the active reference (the
+    /// write path needs it outside one)
+    atomic_write_len: usize,
 }
 
 fn attr_of(file: &File) -> Result<(Arc<KNode>, Arc<OpenAttr>), KernelError> {
@@ -399,15 +417,18 @@ fn attr_node(kn: &KNode) -> &AttrNode {
 }
 
 impl OpenAttr {
-    /// Linux sysfs_kf_seq_show into a fresh buffer, cut at ATTR_MAX - 1
+    /// Linux `sysfs_kf_seq_show` / `cgroup_seqfile_show` into a fresh buffer,
+    /// truncated only when `ops.max_show_len()` imposes a limit (sysfs).
     fn fill(&self, kn: &KNode, a: &AttrNode) -> Result<Vec<u8>, KernelError> {
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
         self.event
             .store(a.event.load(Ordering::Acquire), Ordering::Release);
-        let mut out = SysBuf::default();
-        a.ops().ok_or(KernelError::NoDevice)?.show(&mut out)?;
-        out.0.truncate(ATTR_MAX - 1);
-        Ok(out.0)
+        let ops = a.ops().ok_or(KernelError::NoDevice)?;
+        let mut out = crate::fs::seq_file::try_generate(|m| ops.show(m))?;
+        if let Some(limit) = ops.max_show_len() {
+            out.truncate(limit);
+        }
+        Ok(out)
     }
 }
 
@@ -456,7 +477,7 @@ fn bin_io(
 /// read into a kernel buffer under an active reference, copied out
 /// after it
 fn bin_read(kn: &KNode, to: &mut IovDest<'_>, off: u64) -> Result<usize, KernelError> {
-    let mut buf = try_vec(to.len().min(PAGE_SIZE), 0u8)?;
+    let mut buf = try_vec(to.len().min(PAGE_SIZE as usize), 0u8)?;
     let n = bin_io(kn, off, buf.len(), |b, n| b.read(off, &mut buf[..n]))?;
     to.copy_to(&buf[..n])
 }
@@ -464,7 +485,7 @@ fn bin_read(kn: &KNode, to: &mut IovDest<'_>, off: u64) -> Result<usize, KernelE
 /// Linux kernfs_fop_write_iter of a binary attribute: at most a page,
 /// copied in before the active reference is taken, clipped inside `_act`
 fn bin_write(kn: &KNode, from: &mut IovSource<'_>, off: u64) -> Result<usize, KernelError> {
-    let mut buf = try_vec(from.len().min(PAGE_SIZE), 0u8)?;
+    let mut buf = try_vec(from.len().min(PAGE_SIZE as usize), 0u8)?;
     // Whole or EFAULT (Linux kernfs_fop_write_iter)
     from.copy_from_full(&mut buf)?;
     bin_io(kn, off, buf.len(), |b, n| b.write(off, &buf[..n]))
@@ -483,8 +504,10 @@ impl KernfsFops {
         of.seq.read_at(to, off, || of.fill(&kn, a))
     }
 
-    /// Write at `off`: one store() of the whole write (E2BIG past
-    /// `ATTR_MAX`), from a kernel copy taken before the lock
+    /// Write at `off` (Linux kernfs_fop_write_iter): one store() from a
+    /// kernel copy taken before the lock, of the whole write for an
+    /// attribute with an atomic write length (E2BIG past it), else of
+    /// at most `ATTR_MAX` bytes of it
     fn write_any(
         &self,
         file: &File,
@@ -495,13 +518,17 @@ impl KernfsFops {
             return bin_write(&kn, from, off);
         }
         let (kn, of) = attr_of(file)?;
-        if from.len() > ATTR_MAX {
+        let len = if of.atomic_write_len == 0 {
+            from.len().min(ATTR_MAX)
+        } else if from.len() > of.atomic_write_len {
             return Err(KernelError::ArgListTooLong);
-        }
-        if from.is_empty() {
+        } else {
+            from.len()
+        };
+        if len == 0 {
             return Ok(0);
         }
-        let mut data = try_vec(from.len(), 0u8)?;
+        let mut data = try_vec(len, 0u8)?;
         // Whole or EFAULT (Linux kernfs_fop_write_iter)
         from.copy_from_full(&mut data)?;
         of.seq.serialize(|| {
@@ -551,9 +578,11 @@ impl FileOps for KernfsFops {
             };
         }
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
+        let a = attr_node(&kn);
         let of = OpenAttr {
             seq: SeqFile::new(),
-            event: AtomicU32::new(attr_node(&kn).event.load(Ordering::Acquire)),
+            event: AtomicU32::new(a.event.load(Ordering::Acquire)),
+            atomic_write_len: a.ops().map_or(0, |o| o.atomic_write_len()),
         };
         let of = try_arc(of)?;
         file.private.call_once(|| of);
@@ -673,13 +702,14 @@ impl FileOps for KernfsFops {
     }
 
     /// Linux kernfs_generic_poll
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Ok((kn, of)) = attr_of(file) else {
             return DEFAULT_POLLMASK;
         };
         let a = attr_node(&kn);
         if let Some(pt) = pt {
-            pt.poll_wait(&a.poll);
+            // The queue is the node's, which the registration holds
+            pt.poll_wait_owned(&kn, |kn| &attr_node(kn).poll);
         }
         if of.event.load(Ordering::Acquire) != a.event.load(Ordering::Acquire) {
             DEFAULT_POLLMASK | POLLERR | POLLPRI
@@ -703,7 +733,47 @@ pub static KERNFS_FOPS: KernfsFops = KernfsFops;
 
 #[cfg(test)]
 mod tests {
-    use super::bin_len;
+    use super::*;
+    use crate::fs::dentry::Dentry;
+    use crate::fs::file::flags as fflags;
+    use crate::fs::seq_file::SeqBuf;
+    use crate::fs::superblock::{FileSystemType, FsContext, SuperOps, fs_flags};
+
+    struct TestSbOps;
+    impl SuperOps for TestSbOps {}
+    static TEST_SB_OPS: TestSbOps = TestSbOps;
+    static TEST_FS_TYPE: FileSystemType = FileSystemType::new_static(
+        "kernfs_test",
+        fs_flags::FS_PSEUDO,
+        |_| Err(KernelError::OperationNotSupported),
+        kernfs_kill_sb,
+    );
+
+    struct LongAttr {
+        len: usize,
+        unbounded: bool,
+    }
+
+    impl crate::fs::filesystems::kernfs::Attr for LongAttr {
+        fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
+            let chunk = [b'x'; 256];
+            let mut left = self.len;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                let _ = out.write_bytes(&chunk[..n]);
+                left -= n;
+            }
+            Ok(())
+        }
+
+        fn max_show_len(&self) -> Option<usize> {
+            if self.unbounded {
+                None
+            } else {
+                Some(ATTR_MAX - 1)
+            }
+        }
+    }
 
     #[test]
     fn bin_len_clips_to_size() {
@@ -713,5 +783,65 @@ mod tests {
         // Size 0: no limit (Linux sysfs_kf_bin_read)
         assert_eq!(bin_len(0, 0, 10), 10);
         assert_eq!(bin_len(0, 1 << 40, 10), 10);
+    }
+
+    #[test]
+    fn sysfs_attr_truncates_at_page_minus_one_and_unbounded_does_not() {
+        let root = KernfsRoot::new(None);
+        let sysfs_kn = root
+            .kn
+            .create_file(
+                b"sysfs_long",
+                0o444,
+                Arc::new(LongAttr {
+                    len: 5500,
+                    unbounded: false,
+                }),
+            )
+            .expect("create sysfs_long");
+        let seq_kn = root
+            .kn
+            .create_file(
+                b"seq_long",
+                0o444,
+                Arc::new(LongAttr {
+                    len: 5500,
+                    unbounded: true,
+                }),
+            )
+            .expect("create seq_long");
+        let sb = kernfs_get_tree(&FsContext::new(&TEST_FS_TYPE, b""), &TEST_SB_OPS, &root, 0)
+            .expect("kernfs_get_tree")
+            .unlock();
+
+        let read_all = |kn: &Arc<KNode>| -> (u64, Vec<u8>) {
+            let ino = inode(&sb, kn).expect("inode");
+            let sz = ino.get_size();
+            let d = crate::fs::dentry::DentryRef::new(Dentry::new_root(ino, Arc::downgrade(&sb)))
+                .expect("dentry");
+            let f = File::new(d, None, fflags::O_RDONLY, &KERNFS_FOPS);
+            KERNFS_FOPS.open(&f).expect("open");
+            let mut out = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let mut dst = IovDest::kernel(&mut buf);
+                let n = KERNFS_FOPS
+                    .read_iter(&f, &mut dst, None, RwFlags::default())
+                    .expect("read_iter");
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            (sz, out)
+        };
+
+        let (sysfs_sz, sysfs_out) = read_all(&sysfs_kn);
+        assert_eq!(sysfs_sz, ATTR_MAX as u64);
+        assert_eq!(sysfs_out.len(), ATTR_MAX - 1);
+
+        let (seq_sz, seq_out) = read_all(&seq_kn);
+        assert_eq!(seq_sz, 0);
+        assert_eq!(seq_out.len(), 5500);
     }
 }

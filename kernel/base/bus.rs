@@ -15,12 +15,15 @@ use super::core::{DevBus, Device};
 use super::driver::Driver;
 use crate::fs::KernelError;
 use crate::fs::filesystems::kernfs::sysfs;
-use crate::fs::filesystems::kernfs::{Attr, KNode, SysBuf};
+use crate::fs::filesystems::kernfs::{Attr, KNode};
+use crate::fs::seq_file::SeqBuf;
 use crate::module::Module;
 use crate::sync::Mutex as SleepMutex;
 use crate::sync::Spinlock;
 use crate::util::kalloc::{try_arc, try_arc_str};
 use crate::util::klist::{Klist, KlistIter};
+use crate::util::kstrtox::sscanf_uint;
+use crate::util::string::until_nul;
 
 static BUS_DIR: Once<Arc<KNode>> = Once::new();
 static SYSTEM_DIR: Once<Arc<KNode>> = Once::new();
@@ -43,37 +46,26 @@ pub fn system_dir() -> &'static Arc<KNode> {
 /// Bus-specific callbacks (Linux `bus_type->match`, `uevent`, `drv_groups`).
 pub trait BusOps: Send + Sync {
     /// Does `drv` handle `dev` (Linux `bus->match`)?
-    fn matches(&self, dev: &Device, drv: &Driver) -> bool;
+    fn matches(&self, dev: &Arc<Device>, drv: &Arc<Driver>) -> bool;
 
     /// Bus variables of a device's uevents (Linux `bus->uevent`).
-    fn uevent(&self, _dev: &Device, _env: &mut Vec<Vec<u8>>) {}
+    fn uevent(&self, _dev: &Arc<Device>, _env: &mut Vec<Vec<u8>>) {}
 
     /// Bus files of each driver directory (Linux `bus->drv_groups`).
     fn drv_attrs(&self, _drv: &Arc<Driver>, _dir: &Arc<KNode>) {}
 }
 
-/// Hex numbers of a sysfs write, as sscanf("%x %x ...") reads them:
-/// at most `max`, stopping at the first that does not parse
+/// Hex numbers of a sysfs write, as Linux sscanf("%x %x ...") reads
+/// them: at most `max`, stopping at the first field that starts with
+/// no hex digit; each is narrowed to 32 bits
 pub fn hex_fields(data: &[u8], max: usize) -> Vec<u32> {
     let mut out = Vec::new();
-    for w in data
-        .split(|c| c.is_ascii_whitespace())
-        .filter(|w| !w.is_empty())
+    let mut s = until_nul(data);
+    while out.len() < max
+        && let Some((v, rest)) = sscanf_uint(s, 16)
     {
-        if out.len() == max {
-            break;
-        }
-        let w = w
-            .strip_prefix(b"0x")
-            .or_else(|| w.strip_prefix(b"0X"))
-            .unwrap_or(w);
-        let Ok(t) = core::str::from_utf8(w) else {
-            break;
-        };
-        let Ok(v) = u32::from_str_radix(t, 16) else {
-            break;
-        };
-        out.push(v);
+        out.push(v as u32);
+        s = rest;
     }
     out
 }
@@ -138,7 +130,7 @@ impl Drop for BusReg {
 struct Autoprobe(Weak<BusType>);
 
 impl Attr for Autoprobe {
-    fn show(&self, out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
         let bus = self.0.upgrade().ok_or(KernelError::NoDevice)?;
         let _ = writeln!(out, "{}", u8::from(bus.autoprobe.load(Ordering::Acquire)));
         Ok(())
@@ -157,7 +149,7 @@ impl Attr for Autoprobe {
 struct DriversProbe(Weak<BusType>);
 
 impl Attr for DriversProbe {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 
@@ -178,7 +170,7 @@ impl Attr for DriversProbe {
 struct BusUevent(Weak<BusType>);
 
 impl Attr for BusUevent {
-    fn show(&self, _out: &mut SysBuf) -> Result<(), KernelError> {
+    fn show(&self, _out: &mut SeqBuf) -> Result<(), KernelError> {
         Err(KernelError::Io)
     }
 
@@ -219,12 +211,12 @@ impl BusType {
     }
 
     /// Match `dev` against `drv` using this bus's match policy.
-    pub fn matches(&self, dev: &Device, drv: &Driver) -> bool {
+    pub fn matches(&self, dev: &Arc<Device>, drv: &Arc<Driver>) -> bool {
         self.ops.matches(dev, drv)
     }
 
     /// Append bus-specific uevent variables for `dev`.
-    pub fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    pub fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         self.ops.uevent(dev, env);
     }
 
@@ -359,5 +351,24 @@ impl BusType {
     /// Linux bus_find_device_by_name
     pub fn find_device(&self, name: &[u8]) -> Option<Arc<Device>> {
         self.devices.find(|d| d.name().as_bytes() == name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hex_fields;
+
+    /// As Linux sscanf("%x %x ..."): a 0x prefix, a number ends at the
+    /// first byte that is no hex digit and the scan at the first field
+    /// with none, no sign, wrapping to 32 bits
+    #[test]
+    fn hex_fields_as_sscanf() {
+        assert_eq!(hex_fields(b"1af4 0x1000\n", 7), [0x1af4, 0x1000]);
+        assert_eq!(hex_fields(b"  1 2 3", 2), [1, 2]);
+        assert_eq!(hex_fields(b"12zz 5", 7), [0x12]);
+        assert_eq!(hex_fields(b"1ffffffff 2", 7), [0xffff_ffff, 2]);
+        assert_eq!(hex_fields(b"+10", 7), []);
+        assert_eq!(hex_fields(b"1 -2", 7), [1]);
+        assert_eq!(hex_fields(b"", 7), []);
     }
 }

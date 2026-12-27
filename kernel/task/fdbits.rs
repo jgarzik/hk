@@ -16,12 +16,13 @@
 //! read under the lock only.
 
 use super::{FD_CLOEXEC, Fd};
+use crate::util::bitmap::{
+    self, BITS, clear_bit, find_last_bit, find_next_bit, find_next_zero_bit, set_bit, test_bit,
+};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::rcuslots::{RcuRef, SlotsOwner, SlotsRef};
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering};
-
-const BITS: usize = u64::BITS as usize;
 
 /// Slots of a new table (Linux NR_OPEN_DEFAULT)
 pub const NR_OPEN_DEFAULT: usize = BITS;
@@ -72,87 +73,6 @@ pub static FS_CTLS: &[crate::sysctl::Ctl] = &[
         text: None,
     },
 ];
-
-/// The bits below `b` (b < 64)
-fn low_mask(b: usize) -> u64 {
-    (1u64 << b) - 1
-}
-
-/// First zero bit of `bits` at or above `from`, else `bits.len() * 64`
-fn next_zero(bits: &[u64], from: usize) -> usize {
-    let n = bits.len() * BITS;
-    if from >= n {
-        return n;
-    }
-    let mut w = from / BITS;
-    let mut v = bits[w] | low_mask(from % BITS);
-    while v == !0 {
-        w += 1;
-        if w == bits.len() {
-            return n;
-        }
-        v = bits[w];
-    }
-    w * BITS + (!v).trailing_zeros() as usize
-}
-
-/// First set bit of `bits` at or above `from`, else `bits.len() * 64`
-fn next_set(bits: &[u64], from: usize) -> usize {
-    let n = bits.len() * BITS;
-    if from >= n {
-        return n;
-    }
-    let mut w = from / BITS;
-    let mut v = bits[w] & !low_mask(from % BITS);
-    while v == 0 {
-        w += 1;
-        if w == bits.len() {
-            return n;
-        }
-        v = bits[w];
-    }
-    w * BITS + v.trailing_zeros() as usize
-}
-
-/// Last set bit of `bits` (Linux find_last_bit)
-fn last_set(bits: &[u64]) -> Option<usize> {
-    let w = bits.iter().rposition(|&v| v != 0)?;
-    Some(w * BITS + (BITS - 1 - bits[w].leading_zeros() as usize))
-}
-
-fn test_bit(bits: &[u64], b: usize) -> bool {
-    bits[b / BITS] & (1 << (b % BITS)) != 0
-}
-
-fn set(bits: &mut [u64], b: usize) {
-    bits[b / BITS] |= 1 << (b % BITS);
-}
-
-fn clear(bits: &mut [u64], b: usize) {
-    bits[b / BITS] &= !(1 << (b % BITS));
-}
-
-/// Set bits `lo..=hi` (Linux bitmap_set)
-fn set_range(bits: &mut [u64], lo: usize, hi: usize) {
-    let mut b = lo;
-    while b <= hi {
-        let off = b % BITS;
-        let n = (BITS - off).min(hi - b + 1);
-        let m = if n == BITS { !0 } else { low_mask(n) << off };
-        bits[b / BITS] |= m;
-        b += n;
-    }
-}
-
-/// Copy the first `n` bits of `src` into `dst`, whose other bits are
-/// zero (Linux bitmap_copy_and_extend)
-fn copy_bits(dst: &mut [u64], src: &[u64], n: usize) {
-    let w = n / BITS;
-    dst[..w].copy_from_slice(&src[..w]);
-    if !n.is_multiple_of(BITS) {
-        dst[w] = src[w] & low_mask(n % BITS);
-    }
-}
 
 /// One descriptor table (Linux struct fdtable)
 pub struct Fdt<F: RcuRef> {
@@ -228,22 +148,22 @@ impl<F: RcuRef> Fdt<F> {
     /// Mark `fd` open, close-on-exec or not (Linux __set_open_fd)
     fn set_open(&mut self, fd: usize, cloexec: bool) {
         let (open, ce, full) = self.bits_mut();
-        set(open, fd);
+        set_bit(open, fd);
         if cloexec {
-            set(ce, fd);
+            set_bit(ce, fd);
         } else {
-            clear(ce, fd);
+            clear_bit(ce, fd);
         }
         if open[fd / BITS] == !0 {
-            set(full, fd / BITS);
+            set_bit(full, fd / BITS);
         }
     }
 
     /// Mark `fd` free (Linux __clear_open_fd)
     fn clear_open(&mut self, fd: usize) {
         let (open, _, full) = self.bits_mut();
-        clear(open, fd);
-        clear(full, fd / BITS);
+        clear_bit(open, fd);
+        clear_bit(full, fd / BITS);
     }
 
     /// Lowest free descriptor at or above `start` (< max_fds), else
@@ -251,16 +171,16 @@ impl<F: RcuRef> Fdt<F> {
     /// words `full` says have room)
     fn find_next_fd(&self, start: usize) -> usize {
         let max = self.max_fds();
-        let w = start / BITS;
-        let v = self.open()[w] | low_mask(start % BITS);
-        if v != !0 {
-            return w * BITS + (!v).trailing_zeros() as usize;
+        let word_end = (start + 1).next_multiple_of(BITS);
+        let fd = find_next_zero_bit(self.open(), word_end, start);
+        if fd < word_end {
+            return fd;
         }
-        let bitbit = next_zero(self.full(), w) * BITS;
+        let bitbit = find_next_zero_bit(self.full(), max / BITS, start / BITS) * BITS;
         if bitbit >= max {
             return max;
         }
-        next_zero(self.open(), start.max(bitbit))
+        find_next_zero_bit(self.open(), max, start.max(bitbit))
     }
 
     /// Copy `old`'s bits into this bigger, empty table (Linux
@@ -268,9 +188,10 @@ impl<F: RcuRef> Fdt<F> {
     fn copy_bits_from(&mut self, old: &Fdt<F>) {
         let n = old.max_fds();
         let (open, ce, full) = self.bits_mut();
-        copy_bits(open, old.open(), n);
-        copy_bits(ce, old.cloexec(), n);
-        copy_bits(full, old.full(), n / BITS);
+        let size = open.len() * BITS;
+        bitmap::copy_and_extend(open, old.open(), n, size);
+        bitmap::copy_and_extend(ce, old.cloexec(), n, size);
+        bitmap::copy_and_extend(full, old.full(), n / BITS, size / BITS);
     }
 }
 
@@ -356,9 +277,9 @@ impl<F: RcuRef> FdTable<F> {
         }
         let (_, ce, _) = self.fdt.bits_mut();
         if flags & FD_CLOEXEC != 0 {
-            set(ce, i);
+            set_bit(ce, i);
         } else {
-            clear(ce, i);
+            clear_bit(ce, i);
         }
         true
     }
@@ -465,7 +386,7 @@ impl<F: RcuRef> FdTable<F> {
         let end = hi.min(self.max_fds() - 1);
         let mut fd = from;
         loop {
-            fd = next_set(self.fdt.open(), fd);
+            fd = find_next_bit(self.fdt.open(), self.max_fds(), fd);
             if fd > end {
                 return None;
             }
@@ -480,12 +401,12 @@ impl<F: RcuRef> FdTable<F> {
     /// cleared and its file, if one is installed, detached (Linux
     /// do_close_on_exec, one descriptor per lock hold)
     pub fn take_cloexec(&mut self, from: usize) -> Option<(usize, Option<F>)> {
-        let fd = next_set(self.fdt.cloexec(), from);
+        let fd = find_next_bit(self.fdt.cloexec(), self.max_fds(), from);
         if fd >= self.max_fds() {
             return None;
         }
         let (_, ce, _) = self.fdt.bits_mut();
-        clear(ce, fd);
+        clear_bit(ce, fd);
         Some((fd, self.close_fd(Fd::from_raw(fd as i32))))
     }
 
@@ -494,7 +415,7 @@ impl<F: RcuRef> FdTable<F> {
         let hi = hi.min(self.max_fds() - 1);
         if lo <= hi {
             let (_, ce, _) = self.fdt.bits_mut();
-            set_range(ce, lo, hi);
+            bitmap::set(ce, lo, hi - lo + 1);
         }
     }
 
@@ -502,7 +423,7 @@ impl<F: RcuRef> FdTable<F> {
     pub fn next_installed(&self, from: usize) -> Option<Fd> {
         let mut fd = from;
         loop {
-            fd = next_set(self.fdt.open(), fd);
+            fd = find_next_bit(self.fdt.open(), self.max_fds(), fd);
             if fd >= self.max_fds() {
                 return None;
             }
@@ -516,7 +437,11 @@ impl<F: RcuRef> FdTable<F> {
     /// Slots a copy needs: through the last open descriptor, in whole
     /// words (Linux sane_fdtable_size)
     pub fn sane_size(&self) -> usize {
-        last_set(self.fdt.open()).map_or(NR_OPEN_DEFAULT, |l| (l + 1).next_multiple_of(BITS))
+        let max = self.max_fds();
+        match find_last_bit(self.fdt.open(), max) {
+            l if l < max => (l + 1).next_multiple_of(BITS),
+            _ => NR_OPEN_DEFAULT,
+        }
     }
 
     /// A copy in `new`, which holds at least [`sane_size`](Self::sane_size)
@@ -525,9 +450,10 @@ impl<F: RcuRef> FdTable<F> {
     pub fn dup_into(&self, mut new: Fdt<F>) -> Self {
         let n = self.sane_size();
         let (open, ce, full) = new.bits_mut();
-        copy_bits(open, self.fdt.open(), n);
-        copy_bits(ce, self.fdt.cloexec(), n);
-        copy_bits(full, self.fdt.full(), n / BITS);
+        let size = open.len() * BITS;
+        bitmap::copy_and_extend(open, self.fdt.open(), n, size);
+        bitmap::copy_and_extend(ce, self.fdt.cloexec(), n, size);
+        bitmap::copy_and_extend(full, self.fdt.full(), n / BITS, size / BITS);
         for i in 0..n {
             match self.fdt.fd.get(i) {
                 f @ Some(_) => drop(new.fd.replace(i, f)),

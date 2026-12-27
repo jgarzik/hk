@@ -2,11 +2,12 @@
 //! (Linux `mm/shmem.c`)
 
 use super::filemap::{
-    AS_SHMEM, AddressSpace, Lookup, PAGE_SIZE, count_file, find_get, grab, lookup_entry, page,
-    put_page, remove, set_uptodate, uptodate,
+    AddressSpace, AsFlags, Lookup, count_file, find_get, grab, lookup_entry, page, put_page,
+    remove, set_uptodate, uptodate,
 };
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::Inode;
+use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::page::{Folio, LockedFolio, PageFlags};
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::util::error::KernelError;
@@ -45,7 +46,7 @@ pub(super) fn shmem_swapin(
     index: u64,
     e: SwapEntry,
 ) -> Result<Option<LockedFolio>, KernelError> {
-    let kind = if m.has_flag(AS_SHMEM) {
+    let kind = if m.has_flag(AsFlags::SHMEM) {
         crate::mm::memcontrol::ChargeKind::Shmem
     } else {
         crate::mm::memcontrol::ChargeKind::File
@@ -63,7 +64,7 @@ pub(super) fn shmem_swapin(
         let mut pages = m.i_pages.lock();
         if pages.load(index) == xa_mk_swap(e) {
             FRAME_ALLOCATOR.incref(phys);
-            let old = pages.store(index, phys, &mut || None);
+            let old = pages.store(index, phys, None);
             debug_assert_eq!(old, Some(xa_mk_swap(e)));
             crate::sync::Sole::sole_add(&m.nrpages, 1);
             crate::sync::Sole::sole_add(&m.swapped, u64::MAX);
@@ -89,7 +90,7 @@ pub(super) fn shmem_swapin(
         let restored = {
             let mut pages = m.i_pages.lock();
             if pg.mapping_key() == m.key() {
-                let old = pages.store(index, xa_mk_swap(e), &mut || None);
+                let old = pages.store(index, xa_mk_swap(e), None);
                 debug_assert_eq!(old, Some(phys));
                 pg.clear_mapping_key();
                 crate::sync::Sole::sole_add(&m.nrpages, u64::MAX);
@@ -146,7 +147,7 @@ pub(super) fn find_get_or_swapin(
 /// it (EINTR). The caller holds i_rwsem.
 pub fn falloc_range(inode: &Inode, start: u64, end: u64) -> Result<(), KernelError> {
     let m = inode.i_mapping();
-    let ps = PAGE_SIZE as u64;
+    let ps = PAGE_SIZE;
     let (first, past) = (start / ps, end.div_ceil(ps));
     for index in first..past {
         let r = if crate::signal::fatal_signal_pending() {

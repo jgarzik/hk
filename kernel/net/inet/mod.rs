@@ -1,6 +1,7 @@
-//! IPv4 network and transport layer (Linux `net/ipv4/`).
-//!
-//! Family-specific; IPv6 is a sibling in `net::inet6`.
+//! IPv4 network layer, and what Linux keeps in `net/ipv4/` for both
+//! families: the inet socket core (`af_inet`), ports (`port`), and the
+//! raw and ping sockets of IPv4 and IPv6 (`raw`, `ping`). The IPv6
+//! network layer is `net::inet6`.
 
 pub mod af_inet;
 pub mod arp;

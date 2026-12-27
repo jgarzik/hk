@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 
 use super::{AF_INET, AF_INET6, InetDiagEntry};
 use crate::net::uapi::IpAddr;
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 
 const NOP: u8 = 0;
@@ -160,7 +161,7 @@ impl Starts {
         v.resize(n, 0);
         let mut i = 0;
         while i < bc.len() {
-            v[i / OP / 64] |= 1 << (i / OP % 64);
+            bitmap::set_bit(&mut v, i / OP);
             match Op::at(&bc[i..]) {
                 Some(o) if o.yes >= OP && o.yes & 3 == 0 => i += o.yes,
                 _ => break,
@@ -171,7 +172,7 @@ impl Starts {
 
     /// Offset `at`, a multiple of 4 in the program, is one
     fn has(&self, at: usize) -> bool {
-        self.0[at / OP / 64] & 1 << (at / OP % 64) != 0
+        bitmap::test_bit(&self.0, at / OP)
     }
 }
 

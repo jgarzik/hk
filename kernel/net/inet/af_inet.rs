@@ -1,9 +1,10 @@
 //! AF_INET sockets (Linux net/ipv4/af_inet.c, ip_sockglue.c)
 //!
 //! `create` dispatches (type, protocol) to the transport (Linux inetsw:
-//! TCP, UDP, ping, and raw sockets). `Inet` is the IPv4 part of a transport
-//! socket (Linux inet_sock): addresses, ports, IP-level options. IPv6 will
-//! add a sibling family reusing the TCP/UDP cores with its own address part.
+//! TCP, UDP, ping, and raw sockets). `Inet` is the part every such socket
+//! of either family has (Linux inet_sock): addresses, ports, IP-level
+//! options; an AF_INET6 socket carries an `Inet6` (`inet6::af_inet6`)
+//! beside it.
 //!
 //! ## Locking
 //!
@@ -172,8 +173,27 @@ impl Inet {
         }
     }
 
+    /// IP_HDRINCL and a raw socket's IPV6_HDRINCL: one bit (Linux
+    /// INET_FLAGS_HDRINCL)
     pub fn set_hdrincl(&self, on: bool) {
         self.set_flag(ipf::HDRINCL, on);
+    }
+
+    /// IP_FREEBIND and IPV6_FREEBIND: one bit (Linux INET_FLAGS_FREEBIND)
+    pub fn set_freebind(&self, on: bool) {
+        self.set_flag(ipf::FREEBIND, on);
+    }
+
+    /// IP_TRANSPARENT and IPV6_TRANSPARENT: one bit (Linux
+    /// INET_FLAGS_TRANSPARENT); turning it on needs CAP_NET_RAW or
+    /// CAP_NET_ADMIN
+    pub fn set_transparent(&self, on: bool) -> Result<(), KernelError> {
+        use crate::task::{CAP_NET_ADMIN, CAP_NET_RAW, capable};
+        if on && !capable(CAP_NET_RAW) && !capable(CAP_NET_ADMIN) {
+            return Err(KernelError::NotPermitted);
+        }
+        self.set_flag(ipf::TRANSPARENT, on);
+        Ok(())
     }
 
     /// TTL for output
@@ -217,7 +237,8 @@ impl Inet {
     }
 
     /// It may bind an address that is not local (Linux
-    /// inet_can_nonlocal_bind: IP_FREEBIND or IP_TRANSPARENT)
+    /// inet_can_nonlocal_bind: IP_FREEBIND or IP_TRANSPARENT, which
+    /// IPV6_FREEBIND and IPV6_TRANSPARENT set too)
     pub fn nonlocal_bind(&self) -> bool {
         self.flag(ipf::FREEBIND) || self.flag(ipf::TRANSPARENT)
     }
@@ -284,7 +305,6 @@ impl Inet {
             IP_RECVTTL => Some(ipf::RECVTTL),
             IP_RECVTOS => Some(ipf::RECVTOS),
             IP_RECVERR => Some(ipf::RECVERR),
-            IP_FREEBIND => Some(ipf::FREEBIND),
             IP_BIND_ADDRESS_NO_PORT => Some(ipf::BIND_NO_PORT),
             IP_MULTICAST_LOOP => Some(ipf::MC_LOOP),
             IP_RECVOPTS => Some(ipf::RECVOPTS),
@@ -292,7 +312,13 @@ impl Inet {
             _ => None,
         };
         if let Some(f) = bool_flag {
-            self.set_flag(f, v.int_or_byte()? != 0);
+            let on = v.int_or_byte()? != 0;
+            self.set_flag(f, on);
+            // Linux: skb_errqueue_purge, what was queued goes with the
+            // wish for it
+            if f == ipf::RECVERR && !on {
+                sk.purge_err();
+            }
             return Ok(());
         }
         match opt {
@@ -301,18 +327,8 @@ impl Inet {
                 let o = parse_ip_options(&sk.net, v)?;
                 self.set_options(Some(o));
             }
-            // Linux do_ip_setsockopt: turning it on needs CAP_NET_RAW or
-            // CAP_NET_ADMIN
-            IP_TRANSPARENT => {
-                let on = v.int_or_byte()? != 0;
-                if on
-                    && !crate::task::capable(crate::task::CAP_NET_RAW)
-                    && !crate::task::capable(crate::task::CAP_NET_ADMIN)
-                {
-                    return Err(KernelError::NotPermitted);
-                }
-                self.set_flag(ipf::TRANSPARENT, on);
-            }
+            IP_FREEBIND => self.set_freebind(v.int_or_byte()? != 0),
+            IP_TRANSPARENT => self.set_transparent(v.int_or_byte()? != 0)?,
             // Linux do_ip_setsockopt: raw sockets only
             IP_HDRINCL if sk.stype != SOCK_RAW => return Err(KernelError::NoProtocolOption),
             IP_HDRINCL => self.set_hdrincl(v.int_or_byte()? != 0),
@@ -506,7 +522,6 @@ pub fn options_get(
     crate::net::inet::options::get(user, &cap, &at)
 }
 
-/// Ports below this need CAP_NET_BIND_SERVICE (ip_unprivileged_port_start)
 /// Ports below this require `CAP_NET_BIND_SERVICE` (Linux `PROT_SOCK`).
 pub(crate) const PROT_SOCK: u16 = 1024;
 

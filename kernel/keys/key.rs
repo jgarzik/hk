@@ -19,28 +19,10 @@ pub type KeySerial = i32;
 /// Key permission mask (Linux ABI compatible)
 pub type KeyPerm = u32;
 
-// =============================================================================
 // Key permission bits (Linux ABI compatible)
-// =============================================================================
 
 // Possessor permissions (bits 24-29)
-/// Possessor can view key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_VIEW: u32 = 0x01000000;
-/// Possessor can read key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_READ: u32 = 0x02000000;
-/// Possessor can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_WRITE: u32 = 0x04000000;
-/// Possessor can search keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_SEARCH: u32 = 0x08000000;
-/// Possessor can link key to keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_POS_LINK: u32 = 0x10000000;
 /// Possessor can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
 pub const KEY_POS_SETATTR: u32 = 0x20000000;
 /// All possessor permissions
 pub const KEY_POS_ALL: u32 = 0x3f000000;
@@ -50,66 +32,20 @@ pub const KEY_POS_ALL: u32 = 0x3f000000;
 pub const KEY_USR_VIEW: u32 = 0x00010000;
 /// Owner can read key payload
 pub const KEY_USR_READ: u32 = 0x00020000;
-/// Owner can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_USR_WRITE: u32 = 0x00040000;
-/// Owner can search keyring
-pub const KEY_USR_SEARCH: u32 = 0x00080000;
 /// Owner can link key to keyring
 pub const KEY_USR_LINK: u32 = 0x00100000;
-/// Owner can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_USR_SETATTR: u32 = 0x00200000;
 /// All owner permissions
 pub const KEY_USR_ALL: u32 = 0x003f0000;
 
 // Group permissions (bits 8-13)
-/// Group can view key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_VIEW: u32 = 0x00000100;
-/// Group can read key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_READ: u32 = 0x00000200;
-/// Group can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_WRITE: u32 = 0x00000400;
-/// Group can search keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_SEARCH: u32 = 0x00000800;
-/// Group can link key to keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_LINK: u32 = 0x00001000;
-/// Group can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_GRP_SETATTR: u32 = 0x00002000;
 /// All group permissions
 pub const KEY_GRP_ALL: u32 = 0x00003f00;
 
 // Other permissions (bits 0-5)
-/// Others can view key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_VIEW: u32 = 0x00000001;
-/// Others can read key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_READ: u32 = 0x00000002;
-/// Others can update key payload
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_WRITE: u32 = 0x00000004;
-/// Others can search keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_SEARCH: u32 = 0x00000008;
-/// Others can link key to keyring
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_LINK: u32 = 0x00000010;
-/// Others can change key attributes
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const KEY_OTH_SETATTR: u32 = 0x00000020;
 /// All other permissions
 pub const KEY_OTH_ALL: u32 = 0x0000003f;
 
-// =============================================================================
 // Permission checking constants
-// =============================================================================
 
 /// Need VIEW permission
 pub const KEY_NEED_VIEW: u32 = 0x01;
@@ -278,9 +214,18 @@ impl Key {
         Ok(())
     }
 
-    /// Read the key's payload
-    pub fn read_payload(&self) -> Option<Vec<u8>> {
-        self.payload.read().clone()
+    /// Copy the key's payload into `dst` without allocating, returning the
+    /// full payload length.
+    pub fn read_payload_into(&self, dst: &mut [u8]) -> usize {
+        let payload = self.payload.read();
+        let Some(data) = payload.as_ref() else {
+            return 0;
+        };
+        let len = dst.len().min(data.len());
+        if len > 0 {
+            dst[..len].copy_from_slice(&data[..len]);
+        }
+        data.len()
     }
 
     /// Get the key's current state
@@ -342,7 +287,8 @@ impl Key {
     ) -> Result<(), KernelError> {
         let _sem = self.payload.write();
         allow(self.uid(), self.gid())?;
-        if let Some(u) = uid {
+        if let Some(u) = uid.filter(|&u| u != self.uid()) {
+            self.move_quota(u)?;
             self.uid.store(u, Ordering::Relaxed);
         }
         if let Some(g) = gid {
@@ -351,17 +297,61 @@ impl Key {
         Ok(())
     }
 
-    /// Whether `serial` is this keyring or reachable from it through
-    /// nested keyrings, at most `depth` levels down; deeper keyrings are
-    /// not searched (possession, Linux search_process_keyrings)
-    pub(crate) fn keyring_reaches(&self, serial: KeySerial, depth: u32) -> bool {
-        self.reaches(serial, depth, false).unwrap_or(false)
+    /// The key's quota charge moves to its new owner `uid` (Linux
+    /// keyctl_chown_key "transfer the quota burden to the new user"):
+    /// EDQUOT if that user is at its limit, and nothing moves. Under the
+    /// payload lock (key->sem), which every change of the charge holds.
+    fn move_quota(&self, uid: u32) -> Result<(), KernelError> {
+        let bytes = self.quota_bytes.load(Ordering::Relaxed);
+        if bytes == 0 {
+            return Ok(());
+        }
+        super::key_user_charge(uid, bytes)?;
+        super::key_user_uncharge(self.quota_uid.load(Ordering::Relaxed), bytes);
+        self.quota_uid.store(uid, Ordering::Relaxed);
+        Ok(())
     }
 
-    /// As `keyring_reaches`, but a keyring past `depth` is ELOOP when
-    /// `too_deep` (Linux KEYRING_SEARCH_DETECT_TOO_DEEP). Each keyring's
-    /// own links are matched before any nested keyring is entered, as
-    /// Linux search_nested_keyrings does.
+    /// Whether the search of this keyring, one the caller possesses,
+    /// finds `key` (Linux keyring_search_rcu as lookup_user_key runs it):
+    /// the keyring itself, or a key linked in it or in a nested keyring
+    /// at most KEYRING_SEARCH_MAX_DEPTH levels down. The search needs
+    /// SEARCH on this keyring, on each nested keyring it enters and on
+    /// `key`; all are possessed as it goes, so the possessor bits count.
+    pub(crate) fn keyring_finds(&self, key: &Key) -> bool {
+        self.is_keyring()
+            && may(self, true, KEY_NEED_SEARCH)
+            && (self.serial == key.serial
+                || (may(key, true, KEY_NEED_SEARCH)
+                    && self.finds(key.serial, KEYRING_SEARCH_MAX_DEPTH)))
+    }
+
+    /// `serial` is linked in this keyring, or in a nested one the caller
+    /// may search, at most `depth` levels down; a keyring's own links
+    /// before its nested keyrings (Linux search_nested_keyrings). Revoked
+    /// and invalidated keyrings are never descended into.
+    fn finds(&self, serial: KeySerial, depth: u32) -> bool {
+        if !self.is_instantiated() {
+            return false;
+        }
+        let links = self.links();
+        if links.iter().any(|k| k.serial == serial) {
+            return true;
+        }
+        depth != 0
+            && links
+                .iter()
+                .filter(|k| k.is_keyring() && k.is_instantiated() && may(k, true, KEY_NEED_SEARCH))
+                .any(|k| k.finds(serial, depth - 1))
+    }
+
+    /// Whether `serial` is this keyring or reachable from it through
+    /// nested keyrings, at most `depth` levels down, whatever their
+    /// permissions (Linux keyring_detect_cycle:
+    /// KEYRING_SEARCH_NO_CHECK_PERM); a keyring past `depth` is ELOOP
+    /// when `too_deep` (KEYRING_SEARCH_DETECT_TOO_DEEP), else not
+    /// searched. Each keyring's own links are matched before any nested
+    /// keyring is entered, as Linux search_nested_keyrings does.
     fn reaches(&self, serial: KeySerial, depth: u32, too_deep: bool) -> Result<bool, KernelError> {
         if self.serial == serial {
             return Ok(true);
@@ -420,9 +410,7 @@ impl Key {
         &self.key_type
     }
 
-    // ==========================================================================
     // Keyring-specific operations
-    // ==========================================================================
 
     /// Link `key` into this keyring (if this is a keyring)
     pub fn keyring_add(&self, key: &Arc<Key>) -> Result<(), KernelError> {
@@ -448,13 +436,43 @@ impl Key {
             }
         }
 
-        let mut keys = self.keyring_keys.write();
-        if keys.iter().any(|k| k.serial == key.serial) {
-            return Ok(()); // Already linked, success
-        }
-        keys.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
-        keys.push(key.clone());
+        let displaced = {
+            let mut keys = self.keyring_keys.write();
+            if keys.iter().any(|k| k.serial == key.serial) {
+                return Ok(()); // Already linked, success
+            }
+            // A keyring holds one key of a type and description: the
+            // link takes the place of the one there (Linux __key_link:
+            // assoc_array_insert replaces the object with the same
+            // index key)
+            let same = keys
+                .iter()
+                .position(|k| k.type_name == key.type_name && k.description == key.description);
+            match same {
+                Some(i) => Some(core::mem::replace(&mut keys[i], key.clone())),
+                None => {
+                    crate::util::kmem::try_reserve(&mut keys, 1)?;
+                    keys.push(key.clone());
+                    None
+                }
+            }
+        };
+        // The displaced link's reference goes after the lock (it may be
+        // the last)
+        drop(displaced);
         Ok(())
+    }
+
+    /// The key of `type_name` and `description` linked in this keyring
+    /// that add_key updates in place of making another (Linux
+    /// find_key_to_update): not a revoked or invalidated one
+    pub fn find_to_update(&self, type_name: &str, description: &str) -> Option<Arc<Key>> {
+        self.keyring_keys
+            .read()
+            .iter()
+            .find(|k| k.type_name == type_name && k.description == description)
+            .filter(|k| !matches!(k.state(), KeyState::Revoked | KeyState::Dead))
+            .cloned()
     }
 
     /// Unlink the key `key_serial` from this keyring
@@ -487,57 +505,83 @@ impl Key {
         Ok(())
     }
 
-    /// The serials of the live keys in this keyring
-    pub fn keyring_keys(&self) -> Vec<KeySerial> {
-        self.links().iter().map(|k| k.serial).collect()
+    /// Write live linked key serials into `dst` (as `i32` native-endian
+    /// bytes) without allocating, returning the full byte length needed.
+    pub fn read_keyring_serials(&self, dst: &mut [u8]) -> usize {
+        let keys = self.keyring_keys.read();
+        let count = keys.iter().filter(|k| k.state() != KeyState::Dead).count();
+        let needed = count * 4;
+        if !dst.is_empty() && dst.len() >= needed {
+            let mut off = 0;
+            for k in keys.iter().filter(|k| k.state() != KeyState::Dead) {
+                dst[off..off + 4].copy_from_slice(&k.serial.to_ne_bytes());
+                off += 4;
+            }
+        }
+        needed
     }
 
-    /// An instantiated, unrevoked key of this type and description
-    fn matches(&self, type_name: &str, description: &str) -> bool {
-        self.type_name == type_name
-            && self.description == description
-            && self.is_instantiated()
-            && !self.is_revoked()
-    }
-
-    /// Recursively search this keyring and the nested keyrings the
-    /// caller may search (Linux search_nested_keyrings): a nested keyring
-    /// or a match without SEARCH permission is skipped; ENOKEY if nothing
-    /// is found, EACCES if only skipped keys matched
+    /// Search this keyring, held by a reference that is `possessed` or
+    /// not, and the nested keyrings the caller may search (Linux
+    /// keyring_search_rcu, search_nested_keyrings). What the search
+    /// meets has the possession of that reference, the key it returns
+    /// too (Linux ctx->possessed). Revoked and dead keyrings are never
+    /// searched. EACCES without SEARCH on this keyring; a nested keyring
+    /// or a match without SEARCH is skipped; ENOKEY if nothing is found,
+    /// EKEYREVOKED if a revoked match was seen, EACCES if only skipped
+    /// keys matched.
     pub fn keyring_search_recursive(
         &self,
+        possessed: bool,
         type_name: &str,
         description: &str,
-    ) -> Result<Arc<Key>, KernelError> {
+    ) -> Result<KeyRef, KernelError> {
+        if !self.is_instantiated() {
+            return Err(KernelError::NoKey);
+        }
+        if !may(self, possessed, KEY_NEED_SEARCH) {
+            return Err(KernelError::PermissionDenied);
+        }
         let mut denied = false;
-        self.search_depth(
+        let mut revoked = false;
+        let s = Search {
+            possessed,
             type_name,
             description,
-            KEYRING_SEARCH_MAX_DEPTH,
-            &mut denied,
-        )
-        .ok_or(if denied {
-            KernelError::PermissionDenied
-        } else {
-            KernelError::NoKey
-        })
+        };
+        match self.search_depth(&s, KEYRING_SEARCH_MAX_DEPTH, &mut denied, &mut revoked) {
+            Some(key) => Ok(KeyRef { key, possessed }),
+            None if revoked => Err(KernelError::KeyRevoked),
+            None if denied => Err(KernelError::PermissionDenied),
+            None => Err(KernelError::NoKey),
+        }
     }
 
     /// At most `depth` nested keyrings deep (Linux KEYRING_SEARCH_MAX_DEPTH);
     /// a keyring's own keys before its nested keyrings
     fn search_depth(
         &self,
-        type_name: &str,
-        description: &str,
+        s: &Search<'_>,
         depth: u32,
         denied: &mut bool,
+        revoked: &mut bool,
     ) -> Option<Arc<Key>> {
-        if !self.is_keyring() {
+        if !self.is_keyring() || !self.is_instantiated() {
             return None;
         }
         let links = self.links();
-        for key in links.iter().filter(|k| k.matches(type_name, description)) {
-            if check_key_permission(key, KEY_NEED_SEARCH) {
+        for key in links
+            .iter()
+            .filter(|k| k.type_name == s.type_name && k.description == s.description)
+        {
+            if key.is_revoked() {
+                *revoked = true;
+                continue;
+            }
+            if !key.is_instantiated() {
+                continue;
+            }
+            if may(key, s.possessed, KEY_NEED_SEARCH) {
                 return Some(key.clone());
             }
             *denied = true;
@@ -547,8 +591,37 @@ impl Key {
         }
         links
             .iter()
-            .filter(|k| k.is_keyring() && check_key_permission(k, KEY_NEED_SEARCH))
-            .find_map(|k| k.search_depth(type_name, description, depth - 1, denied))
+            .filter(|k| {
+                k.is_keyring() && k.is_instantiated() && may(k, s.possessed, KEY_NEED_SEARCH)
+            })
+            .find_map(|k| k.search_depth(s, depth - 1, denied, revoked))
+    }
+}
+
+/// What a keyring search looks for, and whether the reference it began
+/// with is possessed (Linux keyring_search_context)
+struct Search<'a> {
+    possessed: bool,
+    type_name: &'a str,
+    description: &'a str,
+}
+
+/// A key as a lookup returned it: with whether the caller possesses it
+/// (Linux key_ref_t). A keyring named by its KEY_SPEC_* id is
+/// possessed; a key named by its serial if the search of the caller's
+/// keyrings finds it (lookup_user_key); what a keyring search or
+/// add_key's update finds has the possession of the keyring's reference
+/// (keyring_search_rcu, find_key_to_update).
+pub struct KeyRef {
+    pub key: Arc<Key>,
+    pub possessed: bool,
+}
+
+impl core::ops::Deref for KeyRef {
+    type Target = Key;
+
+    fn deref(&self) -> &Key {
+        &self.key
     }
 }
 
@@ -556,59 +629,70 @@ impl Key {
 /// bits (Linux `key_task_permission(make_key_ref(key, 0), ...)`), used by
 /// `find_keyring_by_name` where possession is not granted by lookup.
 pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
+    may(key, false, needed)
+}
+
+/// The bits of `key`'s mask for the current task's class (Linux
+/// key_task_permission): the owner's by the fsuid, the group's by the
+/// fsgid or a supplementary group (only if the key grants any group
+/// bits), else other's
+fn class_perm(key: &Key) -> KeyPerm {
     let me = crate::task::current::current();
     let c = me.cred();
     let perm = key.perm();
     let gid = key.gid();
-    let k = if key.uid() == c.fsuid.raw() {
+    if key.uid() == c.fsuid.raw() {
         perm >> 16
     } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
         perm >> 8
     } else {
         perm
-    };
-    k & needed & 0xff == needed
+    }
 }
 
 /// Whether the current task may do `needed` (KEY_NEED_* bits) to `key`
-/// (Linux key_task_permission): one class of bits by the fsuid, the
-/// fsgid or a supplementary group (only if the key grants any group
-/// bits), else other's; a key the caller possesses (reachable from its
-/// thread, process or session keyring) adds the possessor bits. No root
-/// bypass: privileged operations check their own capability.
-pub fn check_key_permission(key: &Key, needed: u32) -> bool {
-    let me = crate::task::current::current();
-    let c = me.cred();
-    let perm = key.perm();
-    let gid = key.gid();
-    let mut k = if key.uid() == c.fsuid.raw() {
-        perm >> 16
-    } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
-        perm >> 8
-    } else {
-        perm
-    };
-    // The keyring walk only when the class bits are not enough
-    if k & needed & 0xff == needed {
-        return true;
+/// (Linux key_task_permission): its class's bits, and if it holds the
+/// key `possessed` the possessor's too. No root bypass: privileged
+/// operations check their own capability.
+fn may(key: &Key, possessed: bool, needed: u32) -> bool {
+    let mut perm = class_perm(key);
+    if possessed {
+        perm |= key.perm() >> 24;
     }
-    if super::keyring::possessed(key, &crate::task::current::current()) {
-        k |= perm >> 24;
-    }
-    k & needed & 0xff == needed
+    perm & needed & 0xff == needed
 }
 
-/// Default permissions for new keys
-pub const KEY_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_ALL;
+/// Whether the current task may do `needed` to the key `k` refers to,
+/// possessed or not as the lookup that returned `k` found (Linux
+/// key_task_permission on a key_ref_t)
+pub fn check_key_permission(k: &KeyRef, needed: u32) -> bool {
+    may(k, k.possessed, needed)
+}
 
-/// Default permissions for new keyrings
-pub const KEYRING_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_ALL | KEY_USR_SEARCH;
+/// Default permissions for keys and keyrings created by `add_key`
+/// (Linux `__key_create_or_update` with `KEY_PERM_UNDEF`): possessor
+/// gets all rights, owner gets VIEW only.
+pub const KEY_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW;
 
-/// Default permissions for session keyrings created by
-/// `KEYCTL_JOIN_SESSION_KEYRING` (Linux `join_session_keyring` /
-/// `install_session_keyring_to_cred`): possessor has all rights; owner has
-/// VIEW|READ|LINK (no SEARCH unless explicitly granted via KEYCTL_SETPERM).
+/// Default permissions for thread and process keyrings (Linux
+/// `install_thread_keyring_to_cred` / `install_process_keyring_to_cred`).
+pub const KEYRING_DEFAULT_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW;
+
+/// Default permissions for anonymous session keyrings (`_ses`, Linux
+/// `install_session_keyring_to_cred`): possessor gets all rights; owner
+/// gets VIEW and READ (no LINK, no SEARCH).
+pub const ANON_SESSION_KEYRING_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ;
+
+/// Default permissions for named session keyrings created by
+/// `KEYCTL_JOIN_SESSION_KEYRING` (Linux `join_session_keyring`):
+/// possessor has all rights; owner has VIEW|READ|LINK (no SEARCH unless
+/// explicitly granted via KEYCTL_SETPERM).
 pub const SESSION_KEYRING_PERM: KeyPerm = KEY_POS_ALL | KEY_USR_VIEW | KEY_USR_READ | KEY_USR_LINK;
+
+/// Default permissions for `_uid.<uid>` and `_uid_ses.<uid>` keyrings
+/// (Linux `look_up_user_keyrings`): possessor gets all except SETATTR;
+/// owner gets all rights.
+pub const USER_KEYRING_PERM: KeyPerm = (KEY_POS_ALL & !KEY_POS_SETATTR) | KEY_USR_ALL;
 
 impl Drop for Key {
     /// The last link and reference went (Linux key_put -> key GC): the
@@ -664,6 +748,47 @@ mod tests {
         drop(top);
     }
 
+    /// KEYCTL_CHOWN moves the key's quota charge to its new owner
+    /// (Linux keyctl_chown_key); a new owner at its limit is EDQUOT and
+    /// the key stays where it was
+    #[test]
+    fn chown_moves_quota() {
+        use super::super::{KEY_USERS, key_user_charge, key_user_uncharge};
+        // Uids no other test charges
+        let (a, b, full) = (0x7001_0001, 0x7001_0002, 0x7001_0003);
+        let used = |uid: u32| {
+            let users = KEY_USERS.read();
+            users.get(&uid).map_or((0, 0), |u| (u.nkeys, u.nbytes))
+        };
+        key_user_charge(a, 10).unwrap();
+        let key = Key::new(
+            1,
+            super::super::types::user_key_type(),
+            alloc::string::String::from("q"),
+            a,
+            0,
+            0,
+        );
+        key.set_quota(a, 10);
+
+        while key_user_charge(full, 1).is_ok() {}
+        let at_limit = used(full);
+        assert_eq!(
+            key.chown(Some(full), None, |_, _| Ok(())),
+            Err(KernelError::QuotaExceeded)
+        );
+        assert_eq!((key.uid(), used(a), used(full)), (a, (1, 10), at_limit));
+
+        key.chown(Some(b), None, |_, _| Ok(())).unwrap();
+        assert_eq!((key.uid(), used(a), used(b)), (b, (0, 0), (1, 10)));
+        // The charge is returned to the owner it moved to
+        drop(key);
+        assert_eq!(used(b), (0, 0));
+        for _ in 0..at_limit.0 {
+            key_user_uncharge(full, 1);
+        }
+    }
+
     /// A keyring's children freed with it leave the serial tree too:
     /// they are torn down after being moved out of their Arc, at another
     /// address than the one their entry names
@@ -694,7 +819,8 @@ mod tests {
         parent.keyring_keys.write().push(child);
         drop(parent);
         for s in serials {
-            assert!(!super::super::has_entry(s), "serial {} left in the tree", s);
+            let listed = super::super::KEY_DATABASE.read().get(&s).is_some();
+            assert!(!listed, "serial {} left in the tree", s);
         }
     }
 }

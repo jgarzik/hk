@@ -14,13 +14,7 @@ use super::bio::{Bio, BioFlags, BioOp, SECTOR_SHIFT, SECTOR_SIZE, bio_endio, bio
 use super::blk_mq::BlkMq;
 use super::flush::{FlushQueue, flush_queues};
 use super::request::Request;
-
-const PAGE: usize = 4096;
-
-/// Default cap on a request's sectors when the device has none (Linux
-/// BLK_DEF_MAX_SECTORS_CAP: 4 MiB)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const BLK_DEF_MAX_SECTORS_CAP: u32 = (4 << 20) >> SECTOR_SHIFT;
+use crate::mm::PAGE_SIZE;
 
 /// Limits of a queue (Linux struct queue_limits)
 #[derive(Debug, Clone, Copy)]
@@ -90,7 +84,7 @@ impl Default for QueueLimits {
             max_sectors: 128, // 64 KiB
             max_hw_sectors: 128,
             max_segments: 32,
-            max_segment_size: PAGE as u32,
+            max_segment_size: PAGE_SIZE as u32,
             rotational: true,
             dma_alignment: SECTOR_SIZE as u32 - 1,
             io_min: 0,

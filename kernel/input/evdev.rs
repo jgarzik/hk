@@ -23,6 +23,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::Mutex;
 use crate::sync::waitqueue::WaitQueue;
 use crate::uaccess::{copy_from_user, copy_to_user, get_user, put_user};
+use crate::util::bitmap::Bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 use crate::util::pod::{FromBytes, IntoBytes};
@@ -33,14 +34,14 @@ use super::codes::{
     LED_CNT, MSC_CNT, REL_CNT, SND_CNT, SW_CNT, SYN_DROPPED, SYN_REPORT,
 };
 use super::{
-    ABS_WORDS, Bitmap, EV_WORDS, InputDev, InputHandle, InputHandler, KEY_WORDS, LED_WORDS,
-    MSC_WORDS, REL_WORDS, SND_WORDS, SW_WORDS, input_class, input_close_device, input_grab_device,
+    ABS_WORDS, EV_WORDS, InputDev, InputHandle, InputHandler, KEY_WORDS, LED_WORDS, MSC_WORDS,
+    REL_WORDS, SND_WORDS, SW_WORDS, input_class, input_close_device, input_grab_device,
     input_inject_event, input_open_device, input_register_handle, input_register_handler,
     input_release_device, input_unregister_handle,
 };
 
 /// Base minor for `/dev/input/eventN` (Linux `EVDEV_MINOR_BASE = 64`).
-const EVDEV_MINOR_BASE: u16 = 64;
+const EVDEV_MINOR_BASE: u32 = 64;
 /// Maximum simultaneous `evdev` devices (`event0..event31`).
 const EVDEV_MINORS: usize = 32;
 /// Per-client event ring capacity (power of 2).
@@ -294,22 +295,9 @@ impl Evdev {
 /// `POLLHUP | POLLERR` on stale descriptors (matching Linux `evdev.c`).
 struct EvdevSlotCharDevice {
     minor: usize,
-    #[expect(dead_code, reason = "returned by CharDevice::name")]
-    name: &'static str,
 }
 
-const EVDEV_NAMES: [&str; EVDEV_MINORS] = [
-    "event0", "event1", "event2", "event3", "event4", "event5", "event6", "event7", "event8",
-    "event9", "event10", "event11", "event12", "event13", "event14", "event15", "event16",
-    "event17", "event18", "event19", "event20", "event21", "event22", "event23", "event24",
-    "event25", "event26", "event27", "event28", "event29", "event30", "event31",
-];
-
 impl CharDevice for EvdevSlotCharDevice {
-    fn name(&self) -> &str {
-        self.name
-    }
-
     fn can_poll(&self) -> bool {
         true
     }
@@ -467,8 +455,8 @@ impl CharDevice for EvdevSlotCharDevice {
         Ok(written)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
-        let Some(client) = file.private_arc::<EvdevClient>() else {
+    fn poll<'f>(&self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
+        let Some(client) = file.private_ref::<EvdevClient>() else {
             return POLLHUP | POLLERR;
         };
         if let Some(pt) = pt {
@@ -837,9 +825,7 @@ fn evdev_ioctl(client: &Arc<EvdevClient>, cmd: IoctlCmd, arg: u64) -> Result<i64
     }
 }
 
-// =============================================================================
 // `evdev` InputHandler registration
-// =============================================================================
 
 /// Allocated `event0..event31` minor slots (guarded by `INPUT_MUTEX`).
 static EVDEV_TABLE: Mutex<[Option<Arc<Evdev>>; EVDEV_MINORS]> =
@@ -888,7 +874,7 @@ impl InputHandler for EvdevHandler {
         evdev.handle.call_once(|| Arc::downgrade(&handle));
         input_register_handle(&handle)?;
 
-        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u16);
+        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u32);
         EVDEV_TABLE.lock()[minor] = Some(Arc::clone(&evdev));
 
         let parent = dev.sysfs_device();
@@ -939,11 +925,11 @@ impl InputHandler for EvdevHandler {
 
 /// Register `/dev/input/event0..event31` chardev slots and the `evdev` handler.
 pub fn init() {
-    for (minor, &name) in EVDEV_NAMES.iter().enumerate() {
-        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u16);
+    for minor in 0..EVDEV_MINORS {
+        let devt = DevId::new(major::INPUT, EVDEV_MINOR_BASE + minor as u32);
         let _ = register_chardev(
             devt,
-            crate::util::kalloc::arc_nofail(EvdevSlotCharDevice { minor, name }),
+            crate::util::kalloc::arc_nofail(EvdevSlotCharDevice { minor }),
         );
     }
     let _ = input_register_handler(&EVDEV_HANDLER);

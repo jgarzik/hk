@@ -72,10 +72,8 @@ impl SpinPolicy for ThreadPolicy {
 
     #[inline(always)]
     #[track_caller]
-    #[cfg_attr(not(feature = "lockdep"), expect(unused_variables))]
     fn enter(id: usize, class: Class, check: bool) {
         preempt_disable();
-        #[cfg(feature = "lockdep")]
         super::lockdep::acquire(id, class, core::panic::Location::caller(), check);
     }
 
@@ -86,9 +84,7 @@ impl SpinPolicy for ThreadPolicy {
 
     #[inline(always)]
     #[track_caller]
-    #[cfg_attr(not(feature = "lockdep"), expect(unused_variables))]
     fn note_try_acquired(id: usize, class: Class) {
-        #[cfg(feature = "lockdep")]
         super::lockdep::acquire(id, class, core::panic::Location::caller(), false);
     }
 
@@ -98,9 +94,7 @@ impl SpinPolicy for ThreadPolicy {
     }
 
     #[inline(always)]
-    #[cfg_attr(not(feature = "lockdep"), expect(unused_variables))]
     fn leave(id: usize, (): ()) {
-        #[cfg(feature = "lockdep")]
         super::lockdep::release(id);
         preempt_enable();
     }
@@ -174,9 +168,7 @@ pub fn raw_leave(id: usize) {
     ThreadPolicy::leave(id, ());
 }
 
-// ============================================================================
 // Exclusive spinning lock: RawSpinlock<T, P>
-// ============================================================================
 
 /// Generic spinning mutual-exclusion lock parameterized by [`SpinPolicy`].
 pub struct RawSpinlock<T: ?Sized, P: SpinPolicy> {
@@ -415,9 +407,7 @@ impl<T: ?Sized, P: SpinPolicy> Drop for RawSpinlockGuard<'_, T, P> {
     }
 }
 
-// ============================================================================
 // Reader-writer spinning lock: RawSpinRwLock<T, P>
-// ============================================================================
 
 /// Generic spinning reader-writer lock parameterized by [`SpinPolicy`].
 pub struct RawSpinRwLock<T: ?Sized, P: SpinPolicy> {

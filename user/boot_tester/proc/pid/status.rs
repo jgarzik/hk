@@ -215,6 +215,29 @@ fn test_proc_login() {
         if write_file(c"/proc/self/oom_score_adj", b"-1001\n") != EINVAL {
             sys_exit(22);
         }
+        // Long writes are judged by their first 12 bytes (Linux PROC_NUMBUF - 1)
+        // and return the capped count (12).
+        if write_file(c"/proc/self/oom_score_adj", b"0000000000001") != 12 {
+            sys_exit(25);
+        }
+        let n = read_file(c"/proc/self/oom_score_adj", &mut b);
+        if n <= 0 || &b[..n as usize] != b"0\n" {
+            sys_exit(26);
+        }
+        let mut long_buf = [b'x'; 42];
+        long_buf[0] = b'0';
+        long_buf[1] = 0;
+        if write_file(c"/proc/self/oom_score_adj", &long_buf) != 12 {
+            sys_exit(27);
+        }
+        let fi = hk_syscall::sys_open(c"/proc/self/fail-nth", hk_syscall::O_WRONLY, 0);
+        if fi >= 0 {
+            let r = sys_write(fi as u64, &long_buf);
+            sys_close(fi as u64);
+            if r != 42 {
+                sys_exit(28);
+            }
+        }
         if write_file(c"/proc/self/oom_score_adj", b"-500\n") <= 0 {
             sys_exit(23);
         }

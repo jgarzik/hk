@@ -1,4 +1,4 @@
-//! IPv6 network and transport layer (Linux `net/ipv6/`).
+//! IPv6 network layer and the AF_INET6 socket layer (Linux `net/ipv6/`).
 
 pub mod af_inet6;
 pub mod devconf;

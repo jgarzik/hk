@@ -5,6 +5,8 @@
 //! (`autofs_v5_packet`), `AUTOFS_IOC_*` ioctls on mount FDs, and
 //! `AUTOFS_DEV_IOCTL_*` ioctls on `/dev/autofs` (major 10, minor 235).
 
+use crate::util::kstrtox::kstrtouint;
+use crate::util::string::strnlen;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -13,7 +15,7 @@ use core::any::Any;
 use core::fmt::Write as _;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
-use crate::fs::chardev::{CharDevice, DevId, register_misc_device};
+use crate::fs::chardev::{CharDevice, register_misc_device};
 use crate::fs::dac::{MAY_WRITE, generic_permission};
 use crate::fs::dentry::{Dentry, DentryOps, DentryRef, d_path};
 use crate::fs::file::{DirContext, DirEntry, File, FileOps, FileRef, flags as fflags};
@@ -43,7 +45,7 @@ use crate::util::pod::IntoBytes;
 pub const AUTOFS_SUPER_MAGIC: u64 = 0x0187;
 
 /// Misc device minor number for `/dev/autofs` (Linux `AUTOFS_MINOR`).
-const AUTOFS_MINOR: u16 = 235;
+const AUTOFS_MINOR: u32 = 235;
 
 /// Autofs protocol v5 constants (`include/uapi/linux/auto_fs.h`).
 const AUTOFS_MIN_PROTO_VERSION: u32 = 3;
@@ -54,8 +56,6 @@ const AUTOFS_PROTO_SUBVERSION: u32 = 5;
 const AUTOFS_DEV_IOCTL_VERSION_MAJOR: u32 = 1;
 const AUTOFS_DEV_IOCTL_VERSION_MINOR: u32 = 1;
 
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const AUTOFS_TYPE_ANY: u32 = 0;
 pub const AUTOFS_TYPE_INDIRECT: u32 = 1;
 pub const AUTOFS_TYPE_DIRECT: u32 = 2;
 pub const AUTOFS_TYPE_OFFSET: u32 = 4;
@@ -365,9 +365,7 @@ pub fn sb_autofs_type(sb: &SuperBlock) -> Option<u32> {
     sb_info(sb).map(|s| s.autofs_type())
 }
 
-// ============================================================================
 // Autofs Inode / Directory / File Operations
-// ============================================================================
 
 enum AutofsInodeData {
     Dir {
@@ -467,7 +465,7 @@ impl AutofsInodeOps {
             {
                 let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
                 let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
-                let now = crate::time::TIMEKEEPER.current_time();
+                let now = crate::fs::inode::current_time();
                 let child = Inode::alloc(
                     Inode::new(
                         ino,
@@ -540,7 +538,7 @@ impl InodeOps for AutofsInodeOps {
             }
             let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
             let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
-            let now = crate::time::TIMEKEEPER.current_time();
+            let now = crate::fs::inode::current_time();
             let child = Inode::alloc(
                 Inode::new(
                     ino,
@@ -595,7 +593,7 @@ impl InodeOps for AutofsInodeOps {
             }
             let ino = sbi.next_ino.fetch_add(1, Ordering::Relaxed);
             let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
-            let now = crate::time::TIMEKEEPER.current_time();
+            let now = crate::fs::inode::current_time();
             let mut t = Vec::new();
             t.try_reserve_exact(target.len())
                 .map_err(|_| KernelError::OutOfMemory)?;
@@ -873,7 +871,7 @@ impl SuperOps for AutofsSuperOps {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
         Ok(StatFs {
             f_type: AUTOFS_SUPER_MAGIC,
-            f_bsize: 4096,
+            f_bsize: crate::mm::PAGE_SIZE,
             f_namelen: 255,
             ..StatFs::default()
         })
@@ -909,9 +907,7 @@ static AUTOFS_DOPS: DentryOps = DentryOps {
     ..DentryOps::NONE
 };
 
-// ============================================================================
 // Mount Option Parsing & Superblock Lifecycle
-// ============================================================================
 
 struct AutofsOpts {
     pipefd: Option<i32>,
@@ -923,12 +919,10 @@ struct AutofsOpts {
     gid: u32,
 }
 
-fn parse_u32_ascii(b: &[u8]) -> Option<u32> {
-    core::str::from_utf8(b).ok()?.parse::<u32>().ok()
-}
-
-fn parse_i32_ascii(b: &[u8]) -> Option<i32> {
-    core::str::from_utf8(b).ok()?.parse::<i32>().ok()
+/// An option's number (Linux fs_param_is_u32: kstrtouint, base 0)
+fn opt_u32(v: Option<&[u8]>) -> Result<u32, KernelError> {
+    v.and_then(|v| kstrtouint(v, 0).ok())
+        .ok_or(KernelError::InvalidArgument)
 }
 
 fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
@@ -950,38 +944,24 @@ fn parse_autofs_opts(data: &[u8]) -> Result<AutofsOpts, KernelError> {
         };
         match k {
             b"fd" => {
-                let fd = v
-                    .and_then(parse_i32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
-                if fd < 0 {
-                    return Err(KernelError::InvalidArgument);
-                }
+                // Linux fs_param_is_fd: a u32 no greater than INT_MAX
+                let fd = i32::try_from(opt_u32(v)?).map_err(|_| KernelError::InvalidArgument)?;
                 opts.pipefd = Some(fd);
             }
             b"pgrp" => {
-                opts.pgrp = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.pgrp = opt_u32(v)?;
             }
             b"minproto" => {
-                opts.min_proto = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.min_proto = opt_u32(v)?;
             }
             b"maxproto" => {
-                opts.max_proto = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.max_proto = opt_u32(v)?;
             }
             b"uid" => {
-                opts.uid = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.uid = opt_u32(v)?;
             }
             b"gid" => {
-                opts.gid = v
-                    .and_then(parse_u32_ascii)
-                    .ok_or(KernelError::InvalidArgument)?;
+                opts.gid = opt_u32(v)?;
             }
             b"direct" if v.is_none() => opts.autofs_type = AUTOFS_TYPE_DIRECT,
             b"indirect" if v.is_none() => opts.autofs_type = AUTOFS_TYPE_INDIRECT,
@@ -1013,8 +993,7 @@ fn fill_super(
         _ => fget(crate::task::Fd::from_raw(pipefd))?,
     };
 
-    let (maj, min) = sb.dev_major_minor();
-    let dev_user = DevId::new(maj as u16, min as u16).to_user() as u32;
+    let dev_user = sb.dev().to_user();
     let version = opts.max_proto.min(AUTOFS_PROTO_VERSION);
 
     let sbi = try_arc(AutofsSbInfo {
@@ -1037,7 +1016,7 @@ fn fill_super(
         dev_user,
     })?;
 
-    let now: Timespec = crate::time::TIMEKEEPER.current_time();
+    let now: Timespec = crate::fs::inode::current_time();
     let root_inode = Inode::alloc(
         Inode::new(
             1,
@@ -1079,17 +1058,11 @@ fn autofs_kill_sb(sb: &SuperBlock, g: SbUmount<'_>) {
 pub static AUTOFS_TYPE: FileSystemType =
     FileSystemType::new_static("autofs", fs_flags::FS_PSEUDO, autofs_mount, autofs_kill_sb);
 
-// ============================================================================
 // `/dev/autofs` Misc Character Device (`AUTOFS_DEV_IOCTL_*`)
-// ============================================================================
 
 struct AutofsDevCharDevice;
 
 impl CharDevice for AutofsDevCharDevice {
-    fn name(&self) -> &str {
-        "autofs"
-    }
-
     fn read(&self, _file: &File, _to: &mut IovDest<'_>) -> Result<usize, KernelError> {
         Err(KernelError::InvalidArgument)
     }
@@ -1129,9 +1102,7 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             .ok_or(KernelError::BadAddress)?;
         copy_from_user(&mut path_bytes, path_addr, path_len)
             .map_err(|_| KernelError::BadAddress)?;
-        if let Some(nul) = path_bytes.iter().position(|&b| b == 0) {
-            path_bytes.truncate(nul);
-        }
+        path_bytes.truncate(strnlen(&path_bytes));
     }
 
     let mut opened_fd: Option<crate::task::Fd> = None;

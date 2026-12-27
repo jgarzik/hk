@@ -52,7 +52,8 @@ use crate::fs::file::{File, FileOps, flags};
 use crate::fs::io::fget;
 use crate::io::pipe::FD_CLOEXEC;
 use crate::io::poll::{
-    POLLIN, POLLRDNORM, PollConsumer, PollOwner, PollQueue, PollReg, PollTable, PollWakeAction,
+    POLLIN, POLLRDNORM, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollTable,
+    PollWakeAction,
 };
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -69,21 +70,7 @@ pub const EPOLL_CTL_MOD: i32 = 3;
 
 /// epoll event masks (input)
 pub const EPOLLIN: u32 = 0x001;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLPRI: u32 = 0x002;
 pub const EPOLLOUT: u32 = 0x004;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDNORM: u32 = 0x040;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDBAND: u32 = 0x080;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLWRNORM: u32 = 0x100;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLWRBAND: u32 = 0x200;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLMSG: u32 = 0x400;
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const EPOLLRDHUP: u32 = 0x2000;
 
 /// epoll event masks (output only)
 pub const EPOLLERR: u32 = 0x008;
@@ -115,9 +102,7 @@ pub use crate::arch::uapi::EpollEvent;
 /// Most events one epoll_wait returns (Linux EP_MAX_EVENTS)
 const EP_MAX_EVENTS: usize = i32::MAX as usize / core::mem::size_of::<EpollEvent>();
 
-// ============================================================================
 // Items
-// ============================================================================
 
 /// Local sink used during `EPOLL_CTL_ADD` to collect an item's [`PollReg`]s
 /// while polling its file outside `EpItem.regs` (Linux `ep_ptable_queue_proc`).
@@ -129,7 +114,7 @@ struct EpSink {
 }
 
 impl PollQueue for EpSink {
-    fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner) {
+    unsafe fn poll_queue(&mut self, wq: &WaitQueue, owner: PollOwner, key: u32) {
         if self.failed || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
@@ -137,7 +122,8 @@ impl PollQueue for EpSink {
             self.failed = true;
             return;
         }
-        match PollReg::register(wq, self.consumer.clone(), owner) {
+        // SAFETY: this fn's contract
+        match unsafe { PollReg::register(wq, self.consumer.clone(), owner, key) } {
             Ok(reg) => self.regs.push(reg),
             Err(_) => self.failed = true,
         }
@@ -257,9 +243,7 @@ impl EpItem {
     }
 }
 
-// ============================================================================
 // The epoll instance
-// ============================================================================
 
 /// Every item by (file address, fd) (Linux ep->rbr)
 type EpItems = BTreeMap<(usize, Fd), Arc<EpItem>>;
@@ -369,10 +353,11 @@ impl Eventpoll {
             consumer,
             failed: false,
         };
-        let revents = {
-            let mut pt = PollTable::new(&mut local);
-            u32::from(file.f_op.poll(file, Some(&mut pt)))
-        };
+        // SAFETY: the registrations go into the item, which is on the
+        // file's `f_ep` (above) and is removed, its registrations
+        // dropped, by `eventpoll_release` before the file is freed;
+        // until they are in the item this fn's caller holds the file
+        let revents = u32::from(unsafe { PollCaller::new(&mut local).poll_unheld(file) });
         {
             let mut regs = item.regs.lock();
             *regs = local.regs;
@@ -532,7 +517,7 @@ impl Eventpoll {
     /// another's scan or insert nests its `mtx` in that one's (Linux
     /// mutex_lock_nested by depth): the loop check keeps the nesting
     /// acyclic and at most EP_MAX_NESTS deep.
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         if let Some(pt) = pt {
             pt.poll_wait(&self.poll_wq);
         }
@@ -734,9 +719,7 @@ fn ep_loop_check(ep: &Arc<Eventpoll>, target: &Arc<Eventpoll>) -> Result<bool, K
     })
 }
 
-// ============================================================================
 // The epoll file
-// ============================================================================
 
 /// File operations for epoll fd
 pub struct EpollFileOps;
@@ -748,11 +731,27 @@ impl FileOps for EpollFileOps {
         self
     }
 
+    fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
+        crate::fs::file::noop_llseek(file, offset, whence)
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(ep) = file.private_ref::<Eventpoll>() else {
             return crate::io::poll::POLLERR;
         };
@@ -798,9 +797,7 @@ pub fn get_eventpoll(file: &File) -> Option<Arc<Eventpoll>> {
     file.private_arc::<Eventpoll>()
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// sys_epoll_create(size): size is ignored but must be positive
 pub fn sys_epoll_create(size: i32) -> KernelResult<Fd> {

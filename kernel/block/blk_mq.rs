@@ -66,6 +66,7 @@ use crate::sync::waitqueue::WaitQueue;
 use crate::task::workqueue::{
     DelayedWork, Work, Workqueue, wq_flags::WQ_HIGHPRI, wq_flags::WQ_MEM_RECLAIM,
 };
+use crate::util::bitmap;
 use crate::util::cpumask::NR_CPUS;
 use crate::util::kalloc::try_arc;
 use crate::util::kmem::KVec;
@@ -102,12 +103,6 @@ pub trait MqOps: Send {
     fn complete(&mut self, done: &mut RequestList);
     /// Requests it can have started at once (Linux tag set queue_depth)
     fn depth(&self) -> usize;
-    /// The driver's own type, for its remove to take apart (`release`)
-    #[expect(
-        dead_code,
-        reason = "implemented by ModMqOps in module/drv_exports/blk.rs"
-    )]
-    fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send>;
 }
 
 /// Cache-line-aligned wrapper preventing false sharing across per-CPU /
@@ -228,7 +223,7 @@ crate::percpu! {
 /// Start each CPU's kblockd worker, bound to it (Linux blk_dev_init);
 /// before any disk
 pub fn kblockd_init() {
-    for cpu in 0..crate::cpu::nr_cpu_ids() {
+    for cpu in 0..crate::cpu::num_online_cpus() {
         if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }
@@ -262,20 +257,22 @@ impl HctxRun {
     fn new(h: usize, me: &Arc<spin::Once<Weak<BlkMq>>>) -> Result<Self, KernelError> {
         let hold: Arc<Spinlock<Option<Arc<BlkMq>>>> = try_arc(Spinlock::new(None))?;
         let k = hold.clone();
-        let work = try_arc(IrqSpinlock::new(Work::new(move || {
+        let work = Work::try_new(move || {
             // Taken under the lock, run and dropped unlocked: it may be
             // the queues' last hold
             let mq = k.lock().take();
             if let Some(mq) = mq {
                 mq.run(h);
             }
-        })))?;
+        })
+        .and_then(|w| try_arc(IrqSpinlock::new(w)))?;
         let me = me.clone();
-        let delayed = try_arc(IrqSpinlock::new(DelayedWork::new(move || {
+        let delayed = DelayedWork::try_new(move || {
             if let Some(mq) = me.get().and_then(Weak::upgrade) {
                 mq.run(h);
             }
-        })))?;
+        })
+        .and_then(|dw| try_arc(IrqSpinlock::new(dw)))?;
         Ok(Self {
             work,
             hold,
@@ -290,11 +287,11 @@ struct HctxSet([u64; NR_CPUS.div_ceil(64)]);
 
 impl HctxSet {
     fn add(&mut self, h: usize) {
-        self.0[h / 64] |= 1 << (h % 64);
+        bitmap::set_bit(&mut self.0, h);
     }
 
     fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..NR_CPUS).filter(|&h| self.0[h / 64] & (1 << (h % 64)) != 0)
+        bitmap::iter(&self.0, NR_CPUS)
     }
 }
 
@@ -695,9 +692,6 @@ mod tests {
         fn depth(&self) -> usize {
             2
         }
-        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-            self
-        }
     }
 
     fn bio(nowait: bool) -> Box<Bio> {
@@ -785,9 +779,6 @@ mod tests {
         fn depth(&self) -> usize {
             4
         }
-        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-            self
-        }
     }
 
     /// A request the driver refuses for want of room (virtio-blk: no
@@ -840,9 +831,6 @@ mod tests {
         fn complete(&mut self, _done: &mut RequestList) {}
         fn depth(&self) -> usize {
             4
-        }
-        fn into_any(self: Box<Self>) -> Box<dyn core::any::Any + Send> {
-            self
         }
     }
 

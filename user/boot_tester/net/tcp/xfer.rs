@@ -6,6 +6,10 @@
 
 use hk_syscall::Anon;
 use hk_syscall::{
+    F_GETFL, F_SETFL, F_SETOWN, SO_SNDBUF, SigInfo, Timespec, Zeroable, sys_fcntl, sys_getpid,
+    sys_rt_sigprocmask, sys_rt_sigtimedwait,
+};
+use hk_syscall::{
     FIONREAD, POLLIN, SHUT_WR, SO_RCVBUF, SO_RCVTIMEO, SO_SNDTIMEO, TCP_INFO, sys_accept, sys_exit,
     sys_fork, sys_getsockopt, sys_ioctl, sys_listen, sys_pipe, sys_setsockopt, sys_shutdown,
     sys_wait4,
@@ -27,6 +31,74 @@ pub fn run_tests() {
     test_many();
     test_lock_sock_concurrent();
     test_echo_2mb();
+    test_sndtimeo_sigio();
+}
+
+/// A send that gives up at SO_SNDTIMEO leaves the socket marked as
+/// short of room, so the room that comes later raises SIGIO (Linux
+/// sk_stream_wait_memory sets SOCKWQ_ASYNC_NOSPACE again before it
+/// returns EAGAIN; sock_wake_async sends nothing without it)
+fn test_sndtimeo_sigio() {
+    const SIGIO: u32 = 29;
+    const O_ASYNC: u64 = 0o20000;
+    const SIG_BLOCK: i32 = 0;
+    const SIG_SETMASK: i32 = 2;
+    let mut t = T::new(b"TCP_SNDTIMEO_SIGIO");
+    let mask = 1u64 << (SIGIO - 1);
+    let mut old = 0u64;
+    sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old));
+    // SIGIO pending, or arriving within `ms`: the signal or -errno
+    let take = |ms: i64| {
+        let mut info = SigInfo::zeroed();
+        let ts = Timespec {
+            tv_sec: ms / 1000,
+            tv_nsec: ms % 1000 * 1_000_000,
+        };
+        sys_rt_sigtimedwait(&mask, Some(&mut info), Some(&ts))
+    };
+    let l = tcp();
+    setint(l, SO_RCVBUF, 8192);
+    bind(l, LO, 0);
+    sys_listen(l, 1);
+    let c = tcp();
+    setint(c, SO_SNDBUF, 8192);
+    t.eq(b"connect", connect(c, LO, port(l)), 0);
+    let a = accept(l);
+    let tv: [i64; 2] = [0, 50_000];
+    sys_setsockopt(c, SO_SNDTIMEO, &tv);
+    sys_fcntl(c, F_SETOWN, sys_getpid() as u64);
+    let fl = sys_fcntl(c, F_GETFL, 0);
+    t.eq(b"O_ASYNC", sys_fcntl(c, F_SETFL, fl as u64 | O_ASYNC), 0);
+    // Bytes nobody reads, until a send waits for room in vain
+    let buf = &mut *crate::net::nl::rxbuf();
+    let (mut sent, mut last) = (0, 0);
+    while sent < 64 * MB {
+        last = send(c, &buf[..16384], 0);
+        if last < 0 {
+            break;
+        }
+        sent += last as usize;
+    }
+    t.ok(b"some fit", sent > 0 && sent < 64 * MB, sent as i64);
+    t.eq(b"timed out", last, EAGAIN);
+    // What room an acknowledgement made on the way raised is not it
+    while take(0) > 0 {}
+    let mut got = 0;
+    while got < sent && poll1(a, POLLIN, 1000).0 > 0 {
+        let r = recv(a, buf, 0);
+        if r <= 0 {
+            break;
+        }
+        got += r as usize;
+    }
+    t.eq(b"all read", got as i64, sent as i64);
+    t.eq(b"SIGIO", take(1000), i64::from(SIGIO));
+    while take(0) > 0 {}
+    sys_rt_sigprocmask(SIG_SETMASK, Some(&old), None);
+    for fd in [c, a, l] {
+        close(fd);
+    }
+    t.done();
 }
 
 /// SO_RCVTIMEO / SO_SNDTIMEO of `ms`

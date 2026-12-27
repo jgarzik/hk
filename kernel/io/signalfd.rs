@@ -282,15 +282,14 @@ impl Signalfd {
     }
 
     /// Poll for readiness
-    pub fn poll(&self, pt: Option<&mut PollTable<'_>>) -> u16 {
+    pub fn poll<'f>(&'f self, pt: Option<&mut PollTable<'f>>) -> u16 {
         // The caller's handler table, held by the poll for as long as it
         // stays registered on its queue (Linux instead detaches pollers
         // when it is freed, signalfd_cleanup)
         if let Some(poll_table) = pt
             && let Some(sighand) = crate::signal::get_task_sighand(&current())
         {
-            poll_table.hold(sighand.clone());
-            poll_table.poll_wait(&sighand.signalfd_wq);
+            poll_table.poll_wait_owned(&sighand, |s| &s.signalfd_wq);
         }
 
         if self.has_pending_signals() {
@@ -311,6 +310,22 @@ impl FileOps for SignalfdFileOps {
         self
     }
 
+    fn llseek(&self, file: &File, offset: i64, whence: i32) -> Result<u64, KernelError> {
+        crate::fs::file::noop_llseek(file, offset, whence)
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL | crate::fs::FMode::NOWAIT
     }
@@ -327,7 +342,7 @@ impl FileOps for SignalfdFileOps {
         signalfd.read(to, nb)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(signalfd) = file.private_ref::<Signalfd>() else {
             return crate::io::poll::POLLERR;
         };
@@ -335,21 +350,15 @@ impl FileOps for SignalfdFileOps {
     }
 }
 
-/// Create a signalfd file
-///
-/// # Arguments
-/// * `mask` - Signal mask to monitor
-/// * `sfd_flags` - SFD_CLOEXEC | SFD_NONBLOCK
-///
-/// # Returns
-/// FileRef for the new signalfd
+/// Create a signalfd file reporting the signals of `mask`; `sfd_flags`
+/// are SFD_CLOEXEC | SFD_NONBLOCK
 pub fn create_signalfd(mask: SigSet, sfd_flags: i32) -> Result<FileRef, KernelError> {
     let signalfd = Signalfd::new(mask)?;
 
     // Create dummy dentry for signalfd
 
-    // Determine file flags - signalfd is read-only
-    let mut file_flags = flags::O_RDONLY;
+    // O_RDWR (Linux do_signalfd4), as F_GETFL and fdinfo show
+    let mut file_flags = flags::O_RDWR;
     if sfd_flags & sfd_flags::SFD_NONBLOCK != 0 {
         file_flags |= flags::O_NONBLOCK;
     }

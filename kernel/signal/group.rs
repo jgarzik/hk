@@ -11,9 +11,7 @@ use crate::util::error::KernelError;
 
 use super::*;
 
-// =============================================================================
 // SignalStruct - Per-Process Structure (mirrors Linux signal_struct)
-// =============================================================================
 
 use crate::task::rlimit::{RLIM_NLIMITS, RLimit};
 
@@ -91,9 +89,16 @@ pub struct SignalStruct {
     /// __wake_up_parent), under TASKLIST as Linux holds tasklist_lock
     pub wait_chldexit: crate::sync::waitqueue::WaitQueue,
     /// Threads not yet exiting (Linux signal->live): +1 at each
-    /// CLONE_THREAD, -1 when a thread starts its exit; the thread that
-    /// takes it to 0 is the group's last (group_dead)
+    /// CLONE_THREAD, -1 in a thread's exit once its signals are dealt
+    /// with (`thread_exiting`); the thread that takes it to 0 is the
+    /// group's last (group_dead)
     live: AtomicU32,
+    /// Threads that have not entered their exit (Linux
+    /// signal->quick_threads): +1 at each CLONE_THREAD, -1 first thing
+    /// in a thread's exit, under siglock as `shared`; the thread that
+    /// takes it to 0 with no group exit under way makes its status the
+    /// group's (`sync_exit`)
+    quick: crate::sync::InstanceCell<u32, SigHand>,
     /// CPU time (ns) of the group's threads already gone (Linux
     /// signal->utime, stime, sum_sched_runtime): added when one leaves
     /// the group, under TASKLIST's write lock; read under its read lock
@@ -153,10 +158,11 @@ pub struct SignalStruct {
     /// (Linux signal->oom_score_adj, signal->oom_score_adj_min); lock-free atomic.
     oom_score_adj: core::sync::atomic::AtomicU32,
     /// Address space marked as an OOM victim (Linux signal->oom_mm): set by
-    /// `oom_kill_process` under `OOM_LOCK` so concurrent OOMs wait until
+    /// `mark_oom_victim` under `OOM_LOCK` so concurrent OOMs wait until
     /// `exit_mmap()` finishes freeing pages and sets `MMF_OOM_SKIP`, even
     /// after `SIGKILL` is dequeued and `exit_mm()` drops `mm_users` to 0.
-    /// Spin leaf, thread context, under `OOM_LOCK`.
+    /// Spin leaf, thread context; read by the page allocator's slowpath
+    /// with no other lock held (`oom_kill::current_is_victim`).
     oom_mm: Spinlock<Option<Arc<crate::mm::Mm>>>,
 }
 
@@ -323,6 +329,7 @@ impl SignalStruct {
             session: crate::sync::rcu::RcuLockedArc::none(),
             wait_chldexit: crate::sync::waitqueue::WaitQueue::new(),
             live: AtomicU32::new(1),
+            quick: crate::sync::InstanceCell::new(1),
             dead_times: crate::task::TableCell::new(crate::task::sched::cputime::TaskCputime::default()),
             child_times: crate::task::TableCell::new((0, 0)),
             cputimer: crate::time::cpu_timer::GroupCputimer::new(),
@@ -353,10 +360,12 @@ impl SignalStruct {
         }
     }
 
-    /// Return the OOM-victim address space if this group was marked by the OOM
-    /// killer (Linux `tsk_is_oom_victim` / `signal->oom_mm`).
-    pub fn oom_mm(&self) -> Option<Arc<crate::mm::Mm>> {
-        self.oom_mm.lock().clone()
+    /// The group is an OOM victim (Linux `tsk_is_oom_victim`): whether
+    /// its address space has been torn down since (`MMF_OOM_SKIP`), or
+    /// still holds its memory. None for a group the OOM killer never
+    /// marked. No reference is taken, so a caller under RCU drops none.
+    pub fn oom_victim_reaped(&self) -> Option<bool> {
+        self.oom_mm.lock().as_ref().map(|m| m.oom_skip())
     }
 
     /// Update `oom_score_adj` (and `oom_score_adj_min` when `privileged`,
@@ -452,6 +461,7 @@ impl SignalStruct {
         self.threads.set_owner(table, g, new);
         self.shared.set_owner(g, new);
         self.jobctl.set_owner(g, new);
+        self.quick.set_owner(g, new);
         self.ignored_timers.set_owner(g, new);
     }
 
@@ -532,27 +542,40 @@ impl SignalStruct {
         self.live.load(Ordering::Acquire)
     }
 
-    /// A thread joins the group (CLONE_THREAD)
-    pub fn thread_added(&self) {
+    /// A thread joins the group (CLONE_THREAD), under its table's
+    /// siglock `g` (Linux copy_process: quick_threads++ and
+    /// atomic_inc(&signal->live) under siglock)
+    pub fn thread_added(&self, g: &SigGuard<'_>) {
+        *self.quick.borrow_mut(g) += 1;
         self.live.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// A thread starts its exit with wait status `code`; true if it was
-    /// the group's last live one (Linux do_exit: group_dead =
-    /// atomic_dec_and_test(&live)). The last one with no group exit
-    /// under way makes its status the group's (Linux
-    /// synchronize_group_exit, quick_threads): a fatal signal after
-    /// that starts nothing.
-    pub fn thread_exiting(&self, me: &Task, code: Option<i32>) -> bool {
-        let dead = self.live.fetch_sub(1, Ordering::AcqRel) == 1;
-        // Linux synchronize_group_exit: under siglock
-        if dead && let Some(c) = code {
-            let rcu = crate::sync::rcu::read_lock();
-            if let Some(g) = lock_task_sighand(me, &rcu) {
-                self.start_exit(&g, c, true);
-            }
+    /// Thread `me` enters its exit with wait status `code` (Linux
+    /// synchronize_group_exit, the first step of do_exit): under
+    /// siglock, the last one in with no group exit under way makes its
+    /// status the group's and ends a group stop, so everything after in
+    /// its exit sees the group exiting and a fatal signal starts
+    /// nothing.
+    pub fn sync_exit(&self, me: &Task, code: Option<i32>) {
+        let rcu = crate::sync::rcu::read_lock();
+        let Some(g) = lock_task_sighand(me, &rcu) else {
+            return;
+        };
+        let mut q = self.quick.borrow_mut(&g);
+        *q -= 1;
+        if *q == 0
+            && let Some(c) = code
+            && self.start_exit(&g, c, true)
+        {
+            stop::end_for_kill(&mut self.jobctl(&g));
         }
-        dead
+    }
+
+    /// A thread is past its exit's signal work; true if it was the
+    /// group's last live one (Linux do_exit: group_dead =
+    /// atomic_dec_and_test(&signal->live))
+    pub fn thread_exiting(&self) -> bool {
+        self.live.fetch_sub(1, Ordering::AcqRel) == 1
     }
 
     /// The group's exit state
@@ -683,10 +706,6 @@ impl Drop for SignalStruct {
         crate::time::posix_timer::drop_timers(self);
     }
 }
-
-// =============================================================================
-// TASK_SIGNAL Global Table
-// =============================================================================
 
 // Task.signal field accessors (SignalStruct - shared by thread group)
 

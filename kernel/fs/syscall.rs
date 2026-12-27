@@ -21,9 +21,7 @@ pub use super::perm::*;
 pub use super::stat::*;
 pub use super::xattr::*;
 
-// =============================================================================
 // RWF flags for preadv2/pwritev2
-// =============================================================================
 
 /// High priority request (poll for completion on async polled I/O; ignored on sync I/O)
 pub const RWF_HIPRI: i32 = 0x00000001;
@@ -64,9 +62,7 @@ pub const MAX_RW_COUNT: usize = 0x7fff_f000;
 /// Most segments in one iovec array (Linux UIO_MAXIOV)
 pub const UIO_MAXIOV: usize = 1024;
 
-// =============================================================================
 // RLIMIT_NOFILE enforcement helpers
-// =============================================================================
 
 /// Get the RLIMIT_NOFILE limit for the current task.
 ///

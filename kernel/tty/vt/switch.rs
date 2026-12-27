@@ -11,6 +11,7 @@ use crate::task::pid::Pid;
 use crate::task::workqueue::{SYSTEM_WQ, Work};
 use crate::tty::Winsize;
 use crate::util::error::KernelError;
+use crate::util::kfifo::Kfifo;
 
 use super::consw::BlankMode;
 use super::vc::{DEFAULT_PALETTE, KD_GRAPHICS, KD_TEXT, VT_PROCESS, Vc, VcState, VtMode};
@@ -19,9 +20,7 @@ use super::{
     vc_allocate_locked, vcs, vt_busy, vt_tty_ptr,
 };
 
-// =============================================================================
 // Linux uapi constants (include/uapi/linux/vt.h, kd.h)
-// =============================================================================
 
 pub const VT_ACKACQ: u64 = 0x02;
 
@@ -51,55 +50,51 @@ crate::pod!(VtEvent {
     pad,
 });
 
-// =============================================================================
 // Allocation-free VT event ring (`VT_WAITEVENT` / `VT_WAITACTIVE`)
-// =============================================================================
 
 const EVENT_RING_CAP: usize = 32;
 
-struct VtEventRing {
-    buf: [VtEvent; EVENT_RING_CAP],
+/// The last `EVENT_RING_CAP` VT events, numbered: a waiter remembers
+/// the number it has seen up to and takes nothing out
+struct VtEvents {
+    recent: Kfifo<VtEvent, EVENT_RING_CAP>,
+    /// Events ever posted: the number of the next one
     seq: u64,
 }
 
-impl VtEventRing {
+impl VtEvents {
     const fn new() -> Self {
         Self {
-            buf: [VtEvent {
+            recent: Kfifo::new(VtEvent {
                 event: 0,
                 oldev: 0,
                 newev: 0,
                 pad: [0; 4],
-            }; EVENT_RING_CAP],
+            }),
             seq: 0,
         }
     }
 
     fn push(&mut self, ev: VtEvent) {
-        let slot = (self.seq as usize) % EVENT_RING_CAP;
-        self.buf[slot] = ev;
+        if self.recent.is_full() {
+            self.recent.skip();
+        }
+        self.recent.put(ev);
         self.seq = self.seq.wrapping_add(1);
     }
 
     /// Find the earliest event with sequence `>= from_seq` matching `mask`.
     fn find_since(&self, from_seq: u64, mask: u32) -> Option<(u64, VtEvent)> {
-        if self.seq <= from_seq {
-            return None;
-        }
-        let earliest = self.seq.saturating_sub(EVENT_RING_CAP as u64);
-        let start = from_seq.max(earliest);
-        for s in start..self.seq {
-            let ev = self.buf[(s as usize) % EVENT_RING_CAP];
-            if (ev.event & mask) != 0 {
-                return Some((s + 1, ev));
-            }
-        }
-        None
+        let first = self.seq - self.recent.len() as u64;
+        (first..)
+            .zip(self.recent.iter())
+            .find(|&(s, ev)| s >= from_seq && (ev.event & mask) != 0)
+            .map(|(s, ev)| (s + 1, ev))
     }
 }
 
-/// Leaf lock protecting the recent VT event ring.
-static VT_EVENT_LOCK: IrqSpinlock<VtEventRing> = IrqSpinlock::new(VtEventRing::new());
+/// Leaf lock protecting the recent VT events.
+static VT_EVENT_LOCK: IrqSpinlock<VtEvents> = IrqSpinlock::new(VtEvents::new());
 /// Wait queue woken on every posted VT event.
 static VT_EVENT_WQ: WaitQueue = WaitQueue::new();
 
@@ -158,9 +153,7 @@ pub fn vt_waitactive(n: usize) -> Result<(), KernelError> {
     })
 }
 
-// =============================================================================
 // Blanking state
-// =============================================================================
 
 static CONSOLE_BLANKED: AtomicBool = AtomicBool::new(false);
 static VESA_BLANK_MODE: AtomicU8 = AtomicU8::new(0);
@@ -226,9 +219,7 @@ pub fn do_unblank_screen_locked(g: &VtGlobal) {
     vt_event_post(VT_EVENT_UNBLANK, fg, fg);
 }
 
-// =============================================================================
 // Deferred console switch (`set_console` -> `CONSOLE_WORK` on `SYSTEM_WQ`)
-// =============================================================================
 
 /// Pending switch target (`-1` = none, `0..63` = VC index).
 static WANT_CONSOLE: AtomicIsize = AtomicIsize::new(-1);
@@ -635,4 +626,52 @@ pub fn vt_resize_all(cols: usize, rows: usize) -> Result<(), KernelError> {
         vt_event_post(VT_EVENT_RESIZE, fg, fg);
     }
     if let Some(e) = err { Err(e) } else { Ok(()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EVENT_RING_CAP, VT_EVENT_RESIZE, VT_EVENT_SWITCH, VtEvent, VtEvents};
+
+    fn ev(event: u32, n: u32) -> VtEvent {
+        VtEvent {
+            event,
+            oldev: 0,
+            newev: n,
+            pad: [0; 4],
+        }
+    }
+
+    /// A waiter's cursor finds each matching event once, in order
+    #[test]
+    fn finds_events_after_the_cursor() {
+        let mut r = VtEvents::new();
+        assert!(r.find_since(0, VT_EVENT_SWITCH).is_none());
+        r.push(ev(VT_EVENT_SWITCH, 1));
+        r.push(ev(VT_EVENT_RESIZE, 2));
+        r.push(ev(VT_EVENT_SWITCH, 3));
+        let (next, e) = r.find_since(0, VT_EVENT_SWITCH).unwrap();
+        assert_eq!((next, e.newev), (1, 1));
+        let (next, e) = r.find_since(next, VT_EVENT_SWITCH).unwrap();
+        assert_eq!((next, e.newev), (3, 3));
+        assert!(r.find_since(next, VT_EVENT_SWITCH).is_none());
+        // A cursor taken now sees only what comes later
+        assert!(
+            r.find_since(r.seq, VT_EVENT_SWITCH | VT_EVENT_RESIZE)
+                .is_none()
+        );
+    }
+
+    /// A full ring keeps the newest events, and their numbers
+    #[test]
+    fn old_events_fall_out() {
+        let mut r = VtEvents::new();
+        let n = EVENT_RING_CAP as u32 + 5;
+        for i in 0..n {
+            r.push(ev(VT_EVENT_SWITCH, i));
+        }
+        let (next, e) = r.find_since(0, VT_EVENT_SWITCH).unwrap();
+        assert_eq!((next, e.newev), (6, 5));
+        let (next, e) = r.find_since(u64::from(n) - 1, VT_EVENT_SWITCH).unwrap();
+        assert_eq!((next, e.newev), (u64::from(n), n - 1));
+    }
 }

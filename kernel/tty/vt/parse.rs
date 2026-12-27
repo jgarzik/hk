@@ -668,7 +668,8 @@ fn dispatch_csi(vc: &mut VcState, cmd: u8, sw: Option<&dyn Consw>, resp: &mut Re
             }
         }
         b']' => {
-            // Linux private CSI ] (setterm): ignore safely for now
+            // Linux private CSI ] (setterm_command): accepted and
+            // ignored (BUGS.md, "TTY gaps")
         }
         _ => {}
     }

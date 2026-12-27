@@ -31,6 +31,7 @@
 //! under it (`EVENT_MUTEX` -> the tracefs directory's i_rwsem); an
 //! enable file's write takes it under that file's i_rwsem.
 
+use crate::util::string::until_nul;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -49,7 +50,6 @@ use crate::fs::libfs;
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::util::kalloc::{arc_nofail, try_arc};
 use crate::util::kmem::try_vec;
-use crate::util::textbuf::TextBuf;
 
 /// Bytes of each CPU's ring
 const RING_SIZE: usize = 64 * 1024;
@@ -600,8 +600,7 @@ pub fn emit(ev: &TraceEvent, args: fmt::Arguments<'_>) {
     ring.lock().push(&hdr, &text[..tlen]);
     if TP_PRINTK.load(Ordering::Relaxed) && !IN_TP_PRINTK.get(cpu).swap(true, Ordering::Acquire) {
         let cb = cur.comm();
-        let cl = cb.iter().position(|&c| c == 0).unwrap_or(cb.len());
-        let comm = core::str::from_utf8(&cb[..cl]).unwrap_or("?");
+        let comm = core::str::from_utf8(until_nul(&cb)).unwrap_or("?");
         let msg = core::str::from_utf8(&text[..tlen]).unwrap_or("?");
         crate::printkln!("{}-{} [{:03}] {}", comm, cur.tid(), cpu, msg);
         IN_TP_PRINTK.get(cpu).store(false, Ordering::Release);
@@ -622,7 +621,7 @@ fn parse(cpu: u32, b: &[u8]) -> Option<(Rec<'_>, usize)> {
     let len = usize::from(u16::from_le_bytes(b.get(0..2)?.try_into().ok()?));
     let rec = b.get(..len).filter(|r| r.len() >= HDR)?;
     let comm = &rec[14..30];
-    let comm = &comm[..comm.iter().position(|&c| c == 0).unwrap_or(16)];
+    let comm = until_nul(comm);
     Some((
         Rec {
             cpu,
@@ -657,44 +656,49 @@ fn trace_text() -> Result<Vec<u8>, KernelError> {
             .map_err(|_| KernelError::OutOfMemory)?;
         copies.push((cpu, b));
     }
-    let mut out = TextBuf::default();
-    let _ = write!(
-        out,
-        "# tracer: nop\n#\n# entries-in-buffer/entries-written: {}/{}   #P:{}\n#\n\
-         #           TASK-PID     CPU#     TIMESTAMP  FUNCTION\n\
-         #              | |         |         |         |\n",
-        entries,
-        written,
-        crate::cpu::nr_cpu_ids()
-    );
-    let mut pos: Vec<usize> = try_vec(copies.len(), 0)?;
-    loop {
-        let mut best: Option<(usize, Rec<'_>, usize)> = None;
-        for (i, (cpu, b)) in copies.iter().enumerate() {
-            if let Some((r, l)) = parse(*cpu, &b[pos[i]..])
-                && best.as_ref().is_none_or(|(_, x, _)| r.ts < x.ts)
-            {
-                best = Some((i, r, l));
-            }
-        }
-        let Some((i, r, l)) = best else {
-            break;
-        };
-        let comm = core::str::from_utf8(r.comm).unwrap_or("?");
+    crate::fs::seq_file::try_generate(|out| {
         let _ = write!(
             out,
-            "{:>16}-{:<7} [{:03}] {:5}.{:06}: ",
-            comm,
-            r.pid,
-            r.cpu,
-            r.ts / 1_000_000_000,
-            r.ts % 1_000_000_000 / 1000
+            "# tracer: nop\n#\n# entries-in-buffer/entries-written: {}/{}   #P:{}\n#\n\
+         #           TASK-PID     CPU#     TIMESTAMP  FUNCTION\n\
+         #              | |         |         |         |\n",
+            entries,
+            written,
+            crate::cpu::num_online_cpus()
         );
-        out.0.extend_from_slice(r.text);
-        out.0.push(b'\n');
-        pos[i] += l;
-    }
-    Ok(out.0)
+        let mut pos: Vec<usize> = try_vec(copies.len(), 0)?;
+        loop {
+            let mut best: Option<(usize, Rec<'_>, usize)> = None;
+            for (i, (cpu, b)) in copies.iter().enumerate() {
+                if let Some((r, l)) = parse(*cpu, &b[pos[i]..])
+                    && best.as_ref().is_none_or(|(_, x, _)| r.ts < x.ts)
+                {
+                    best = Some((i, r, l));
+                }
+            }
+            let Some((i, r, l)) = best else {
+                break;
+            };
+            // Too small: the caller runs this again with more room
+            if out.has_overflowed() {
+                break;
+            }
+            let comm = core::str::from_utf8(r.comm).unwrap_or("?");
+            let _ = write!(
+                out,
+                "{:>16}-{:<7} [{:03}] {:5}.{:06}: ",
+                comm,
+                r.pid,
+                r.cpu,
+                r.ts / 1_000_000_000,
+                r.ts % 1_000_000_000 / 1000
+            );
+            let _ = out.write_bytes(r.text);
+            let _ = out.write_char('\n');
+            pos[i] += l;
+        }
+        Ok(())
+    })
 }
 
 /// /sys/kernel/tracing/trace (Linux tracing_fops)

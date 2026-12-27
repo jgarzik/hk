@@ -1,4 +1,5 @@
 use super::*;
+use crate::tty::termios::TIOCM_CAR;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicUsize;
@@ -17,6 +18,8 @@ struct Fake {
 
 const TAKEN: u64 = 0x3f8;
 const ABSENT: u64 = 0x3e8;
+/// `Fake.at` of a port with no registers claimed
+const NO_PORT: u64 = u64::MAX;
 
 fn fake() -> Fake {
     Fake {
@@ -39,7 +42,7 @@ impl super::super::TtyDriver for NullTty {
     fn console_write(&self, _data: &[u8]) {}
 }
 
-fn null_tty(name: &'static str, minor: u16) -> Arc<super::super::Tty> {
+fn null_tty(name: &'static str, minor: u32) -> Arc<super::super::Tty> {
     super::super::Tty::new_arc(
         name,
         crate::fs::chardev::DevId::new(crate::fs::chardev::major::TTYS, minor),
@@ -99,27 +102,24 @@ impl UartOps for Fake {
     fn tx_drain(&self) {}
     fn arm_poll(&self) {}
     fn startup(&self) -> Result<(), KernelError> {
-        if self.at.load(Ordering::Relaxed) == ABSENT {
+        if matches!(self.at.load(Ordering::Relaxed), ABSENT | NO_PORT) {
             return Err(KernelError::NoDevice);
         }
         Ok(())
     }
-    fn request_port(&self) -> Result<(), KernelError> {
-        let at = self.at.load(Ordering::Relaxed);
+    fn request_port(&self, at: u64) -> Result<(), KernelError> {
         let mut c = self.claimed.lock().unwrap();
         // Linux __request_region: outside the root or busy
         if at > 0xffff || at == TAKEN || c.contains(&at) {
             return Err(KernelError::Busy);
         }
         c.push(at);
+        self.at.store(at, Ordering::Relaxed);
         Ok(())
     }
     fn release_port(&self) {
-        let at = self.at.load(Ordering::Relaxed);
+        let at = self.at.swap(NO_PORT, Ordering::Relaxed);
         self.claimed.lock().unwrap().retain(|&x| x != at);
-    }
-    fn set_port(&self, iobase: u64, _type: i32) {
-        self.at.store(iobase, Ordering::Relaxed);
     }
 }
 
@@ -301,6 +301,36 @@ fn port_move() {
     assert_eq!(p.activate(&f, &tty, true), Ok(false));
 }
 
+/// A port whose registers are not claimed is not driven: a move to an
+/// unknown type releases the old ones and claims none (Linux
+/// uart_change_port), so the driver is left with no port, whatever
+/// address came with it; a move that cannot be claimed leaves it on
+/// the old one
+#[test]
+fn unclaimed_port_is_not_driven() {
+    let f = fake();
+    let p = port();
+    let tty = null_tty("t", 99);
+    let mut tp = TtyPort::new();
+    assert_eq!(p.activate(&f, &tty, true), Ok(true));
+    tp.initialized = true;
+    let home = p.get_info(&tp).unwrap();
+    let mut ss = home;
+    ss.port = TAKEN as u32;
+    assert_eq!(
+        p.set_info(&f, &tty, &mut tp, &ss, 1, true),
+        Err(KernelError::Busy)
+    );
+    assert_eq!(f.at.load(Ordering::Relaxed), 0x2f8);
+    let mut ss = home;
+    ss.type_ = PORT_UNKNOWN;
+    ss.port = 0xffff;
+    assert_eq!(p.set_info(&f, &tty, &mut tp, &ss, 1, true), Ok(()));
+    assert_eq!(p.port(), (0xffff, PORT_UNKNOWN));
+    assert!(f.claimed.lock().unwrap().is_empty());
+    assert_eq!(f.at.load(Ordering::Relaxed), NO_PORT);
+}
+
 /// TIOCSSERIAL's port_high is the iobase's high half (Linux
 /// HIGH_BITS_OFFSET): an address above the I/O space cannot be
 /// claimed (EBUSY, the port stays); an IRQ is canonical (x86: 2 is
@@ -324,8 +354,10 @@ fn port_high_and_irq() {
     let mut ss = home;
     ss.irq = 2;
     assert_eq!(p.set_info(&f, &tty, &mut tp, &ss, 1, true), Ok(()));
-    let want = if cfg!(target_arch = "x86_64") { 9 } else { 2 };
-    assert_eq!(p.get_info(&tp).unwrap().irq, want);
+    assert_eq!(
+        p.get_info(&tp).unwrap().irq,
+        crate::arch::irq_canonicalize(2)
+    );
 }
 
 /// A port whose device is gone (Linux uart_port_check NULL): an
@@ -565,7 +597,6 @@ fn uart_tty_adapter_forwards_to_uart_device() {
     );
 
     assert!(drv.has_modem());
-    assert!(drv.carrier_raised());
     assert_eq!(drv.activate(&tty, true), Ok(true));
     assert_eq!(drv.write(&tty, b"hi"), Ok(2));
     assert_eq!(&*dev.out.lock().unwrap(), b"hi");

@@ -29,8 +29,9 @@ use crate::mm::pgtable::swapper::{
 use super::Aarch64Arch;
 use super::paging::{
     AF, AP_EL1_RO, AP_EL1_RW, ATTR_IDX_DEVICE, ATTR_IDX_NORMAL, IO_BASE, IO_SIZE, KIMAGE_OFFSET,
-    PAGE_OFFSET, PAGE_SIZE, PXN, PageTableEntry, RawPageTable, SH_INNER, UXN, VMEMMAP_START,
+    PAGE_OFFSET, PXN, PageTableEntry, RawPageTable, SH_INNER, UXN, VMEMMAP_START,
 };
+use crate::mm::PAGE_SIZE;
 
 /// Page-table pages for the boot-built kernel tables
 const POOL_PAGES: usize = 48;

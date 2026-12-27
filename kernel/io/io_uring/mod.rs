@@ -4,7 +4,7 @@
 //! region and the SQE array, mapped by user space at IORING_OFF_SQ_RING
 //! (or CQ_RING: one region, IORING_FEAT_SINGLE_MMAP) and IORING_OFF_SQES.
 //! io_uring_enter consumes the SQEs user space published (each copied
-//! once), prepares a single unified [`req::IoReq`] via the static
+//! once), prepares a [`req::IoReq`] for each via the static
 //! [`opdef::OP_DEFS`] table (uniformly resolving `sqe.fd` and
 //! `IOSQE_FIXED_FILE` for every file-taking opcode), runs them, and
 //! posts one CQE each (unless IOSQE_CQE_SKIP_SUCCESS); a full CQ keeps
@@ -66,6 +66,7 @@ use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, Mutex};
 use crate::task::current::current;
+use crate::task::rlimit::{RLIMIT_NOFILE, rlimit};
 use crate::uaccess::{UserPtr, copy_from_user, copy_val_from_user};
 use crate::util::error::KernelResult;
 use crate::util::kalloc::try_arc;
@@ -190,6 +191,15 @@ impl Default for Link {
     }
 }
 
+/// [`IoRing::inflight_hold`]'s count on the ring
+pub(super) struct InflightHold<'a>(&'a IoRing);
+
+impl Drop for InflightHold<'_> {
+    fn drop(&mut self) {
+        self.0.inflight_put();
+    }
+}
+
 /// A request a drain held back (Linux io_defer_entry, allocated before
 /// list_add_tail on the defer list)
 struct Deferred {
@@ -251,6 +261,18 @@ impl Submit {
                 .ok_or(KernelError::BadFd);
         }
         crate::fs::io::fget(crate::task::Fd::from_raw(fd)).map_err(|_| KernelError::BadFd)
+    }
+
+    /// Empty registered slot `idx` (Linux io_fixed_fd_remove): the file
+    /// it held, for the caller to release after the lock. ENXIO with no
+    /// table, EINVAL past it, EBADF for an empty slot.
+    pub fn fixed_remove(&mut self, idx: usize) -> KernelResult<FileRef> {
+        let t = self.files.as_mut().ok_or(KernelError::NoDeviceOrAddress)?;
+        let slot = t.get_mut(idx).ok_or(KernelError::InvalidArgument)?;
+        let old = slot.take().ok_or(KernelError::BadFd)?;
+        // Linux io_file_bitmap_clear
+        self.file_hint = idx;
+        Ok(old)
     }
 
     /// [`IoRing::fixed_install`] with the submission lock held (Linux
@@ -553,18 +575,23 @@ impl IoRing {
     /// Queue `req` onto the submitter's `io-wq` for blocking execution.
     fn punt_req(&self, mut req: IoReq) {
         let ud = req.user_data;
-        let wq = match req.prepare_async().and_then(|t| t.io_wq()) {
-            Ok(wq) => wq,
-            Err(e) => {
-                self.post_cqe(ud, e.to_errno_neg(), 0);
-                return;
-            }
-        };
+        match req.prepare_async().and_then(|t| t.io_wq()) {
+            Ok(wq) => self.queue_iowq(req, &wq),
+            Err(e) => self.post_cqe(ud, e.to_errno_neg(), 0),
+        }
+    }
+
+    /// Hand `req`, counted in flight, to a worker of `wq` (Linux
+    /// io_queue_iowq). Its work item is allocated here (Linux embeds it
+    /// in the request): without memory the request ends with ENOMEM,
+    /// never without a completion, and still counted when that is
+    /// posted.
+    fn queue_iowq(&self, req: IoReq, wq: &iowq::IoWq) {
         let unbound = req.unbound();
         req.count();
-        match iowq::Work::new(iowq::WorkKind::Req(req)) {
-            Ok(w) => wq.queue(w, unbound),
-            Err(e) => self.post_cqe(ud, e.to_errno_neg(), 0),
+        match iowq::Work::slot() {
+            Ok(s) => wq.queue(s.put(iowq::WorkKind::Req(req)), unbound),
+            Err(e) => req.fail(e),
         }
     }
 
@@ -595,20 +622,10 @@ impl IoRing {
         let Some(wq) = wq_slot else {
             return;
         };
-        let mut uds = match KVec::try_with_capacity(reqs.len()) {
-            Ok(v) => v,
-            Err(e) => return self.fail_all(&reqs, e),
-        };
-        for r in reqs.iter() {
-            let _ = uds.try_push(r.user_data);
-        }
-        match iowq::Work::new(iowq::WorkKind::Chain(reqs.into_vec())) {
-            Ok(w) => wq.queue(w, unbound),
-            Err(e) => {
-                for &ud in uds.iter() {
-                    self.post_cqe(ud, e.to_errno_neg(), 0);
-                }
-            }
+        match iowq::Work::slot() {
+            Ok(s) => wq.queue(s.put(iowq::WorkKind::Chain(reqs.into_vec())), unbound),
+            // Counted until their CQEs are posted
+            Err(e) => self.fail_all(&reqs, e),
         }
     }
 
@@ -632,9 +649,9 @@ impl IoRing {
                     .intersects(OpFlags::NEEDS_ASYNC_WQ | OpFlags::SUPPORTS_NOWAIT)
             });
             let outcome = if blocking {
-                sg.unlocked(|| req.run_linked(None, &mut stack))
+                sg.unlocked(|| req.run_linked(None, None, &mut stack))
             } else {
-                req.run_linked(Some(sg.get()), &mut stack)
+                req.run_linked(Some(sg.get()), None, &mut stack)
             };
             match outcome {
                 LinkedOutcome::Continue => {}
@@ -685,11 +702,13 @@ impl IoRing {
                 return None;
             }
         };
+        // Held back, it does not hold its task (Linux: only a tracked
+        // request counts for a thread's exit, and that one the exit
+        // ends, `cancel_tctx_deferred`)
         if let Err(e) = tctx.note_deferred(self) {
             self.post_cqe(user_data, e.to_errno_neg(), 0);
             return None;
         }
-        req.count_tctx();
         match crate::util::kalloc::try_box(Deferred {
             link: crate::util::list::Link::new(),
             req,
@@ -706,24 +725,26 @@ impl IoRing {
         None
     }
 
-    /// Cancel all deferred entries owned by `tctx` (called during exit/exec).
-    pub(super) fn cancel_tctx_deferred(&self, tctx: &tctx::Tctx) {
+    /// End the held-back requests of `tctx`'s task that its exit or
+    /// exec ends: all of them (`all`: its group exits, or an exec), else
+    /// those that hold an io_uring file. Everything held back before
+    /// the last of them ends with it, whoever's it is (Linux
+    /// io_cancel_defer_files: list_cut_position at the last match of
+    /// io_match_task_safe); the rest stays for the drain to let go.
+    pub(super) fn cancel_tctx_deferred(&self, tctx: &tctx::Tctx, all: bool) {
+        let ends = |d: &Deferred| {
+            let t = d.req.tctx();
+            t.is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), tctx)) && (all || d.req.holds_ring())
+        };
         let mut canceled = crate::util::list::BoxList::<DeferredLink>::new();
         {
             let mut d = self.defer.lock();
-            let mut keep = crate::util::list::BoxList::<DeferredLink>::new();
-            while let Some(item) = d.pop_front() {
-                if item
-                    .req
-                    .tctx()
-                    .is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), tctx))
-                {
+            let last = d.iter().zip(1usize..).filter(|(f, _)| ends(f)).last();
+            for _ in 0..last.map_or(0, |(_, n)| n) {
+                if let Some(item) = d.pop_front() {
                     canceled.push_back(item);
-                } else {
-                    keep.push_back(item);
                 }
             }
-            *d = keep;
         }
         let had = !canceled.is_empty();
         while let Some(item) = canceled.pop_front() {
@@ -734,51 +755,65 @@ impl IoRing {
         }
     }
 
-    /// With nothing in flight, queue what the defer list holds up to the
-    /// next drain: a drain alone, else every request before the next one
-    /// (Linux io_queue_deferred). Increments `self.inflight` under
-    /// `self.defer.lock()` so concurrent submissions cannot bypass an
-    /// active drain.
+    /// Queue what the defer list lets go (Linux io_queue_deferred): its
+    /// first request and a drain only with nothing in flight, a drain
+    /// alone, else every request up to the next drain. A request is
+    /// counted in flight under `self.defer.lock()` as it leaves the
+    /// list, so concurrent submissions cannot bypass an active drain.
+    /// One whose task has gone meanwhile ends here (`fail_deferred`),
+    /// and the loop goes on to what it held back.
     fn flush_defer(&self) {
-        let first = {
-            let mut d = self.defer.lock();
-            if self.inflight.load(Ordering::Acquire) != 0 {
-                return;
-            }
-            let Some(f) = d.pop_front() else {
-                return;
-            };
-            f.req.count_ring();
-            f
-        };
-        let drain = first.drain;
-        self.queue_deferred(first.req, first.wq);
-        if drain {
-            return;
-        }
+        let mut first = true;
         loop {
             let next = {
                 let mut d = self.defer.lock();
-                if d.iter().next().is_none_or(|f| f.drain) {
+                let waits = match d.iter().next() {
+                    None => return,
+                    Some(f) => first || f.drain,
+                };
+                if waits && self.inflight.load(Ordering::Acquire) != 0 {
                     return;
                 }
-                d.pop_front().inspect(|n| {
-                    n.req.count_ring();
-                })
+                d.pop_front().inspect(|n| n.req.count_ring())
             };
-            if let Some(n) = next {
-                self.queue_deferred(n.req, n.wq);
+            let Some(n) = next else {
+                return;
+            };
+            if n.req.tctx().is_some_and(|t| t.in_cancel()) {
+                self.fail_deferred(n.req);
+                first = n.drain;
+                continue;
             }
+            self.queue_iowq(n.req, &n.wq);
+            if n.drain {
+                return;
+            }
+            first = false;
         }
     }
 
-    /// Queue a held-back request on its captured io-wq
-    fn queue_deferred(&self, req: IoReq, wq: Arc<iowq::IoWq>) {
-        let unbound = req.unbound();
-        req.count();
-        if let Ok(w) = iowq::Work::new(iowq::WorkKind::Req(req)) {
-            wq.queue(w, unbound);
+    /// End `req`, let go by a drain after its task began its exit: no
+    /// task is left to submit it (Linux io_req_task_submit in the
+    /// fallback work: -EFAULT). The ring stays counted in flight across
+    /// its end, so its count's drop does not flush the defer list from
+    /// inside `flush_defer`, whose loop goes on.
+    fn fail_deferred(&self, req: IoReq) {
+        self.inflight_get();
+        req.fail(KernelError::BadAddress);
+        if self.inflight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.idle.wake_all();
         }
+    }
+
+    /// The ring counted in flight until the result is dropped, for the
+    /// one who ends a request: the request's own count goes when its
+    /// operation is done with it, before its CQE is posted, and what a
+    /// drain holds back may go only after that (Linux
+    /// __io_submit_flush_completions: the CQEs, then the requests
+    /// freed, then io_queue_deferred)
+    pub(super) fn inflight_hold(&self) -> InflightHold<'_> {
+        self.inflight_get();
+        InflightHold(self)
     }
 
     /// One more asynchronous request in flight
@@ -909,9 +944,14 @@ impl IoRing {
         r
     }
 
-    /// Register files for fixed file access (Linux
-    /// io_sqe_files_register): EBUSY if some are
-    fn register_files(&self, fds: &[i32]) -> KernelResult<()> {
+    /// Register the `nr` files of the fd array at `arg` for fixed file
+    /// access (Linux io_sqe_files_register): EBUSY if some are, then
+    /// the count's limits, then the array
+    fn register_files(&self, arg: u64, nr: u32) -> KernelResult<()> {
+        if self.submit.lock().files.is_some() {
+            return Err(KernelError::Busy);
+        }
+        let fds = read_user_fds(arg, files_nr(nr)?)?;
         let mut files = KVec::try_with_capacity(fds.len())?;
         let fd_table = current().files().ok_or(KernelError::BadFd)?;
         let mut s = self.submit.lock();
@@ -920,7 +960,7 @@ impl IoRing {
         }
         {
             let t = fd_table.lock();
-            for &fd in fds {
+            for &fd in &fds {
                 let slot = if fd == -1 {
                     None
                 } else {
@@ -964,8 +1004,19 @@ impl IoRing {
     }
 
     /// Replace registered files from `offset` on
-    fn update_files(&self, offset: u32, fds: &[i32]) -> KernelResult<usize> {
+    fn update_files(&self, offset: u32, arg: u64, nr: u32) -> KernelResult<usize> {
         const SKIP: i32 = -2;
+        // Linux __io_sqe_files_update checks the table and the range
+        // before it reads the first fd
+        let len = self.submit.lock().files.as_ref().map(|t| t.len());
+        let len = len.ok_or(KernelError::NoDeviceOrAddress)?;
+        if (offset as usize)
+            .checked_add(nr as usize)
+            .is_none_or(|e| e > len)
+        {
+            return Err(KernelError::InvalidArgument);
+        }
+        let fds = &read_user_fds(arg, nr as usize)?[..];
         let mut old = KVec::try_with_capacity(fds.len())?;
         let fd_table = current().files().ok_or(KernelError::BadFd)?;
         let mut s = self.submit.lock();
@@ -1024,9 +1075,7 @@ impl Drop for IoRing {
     }
 }
 
-// ============================================================================
 // The io_uring file
-// ============================================================================
 
 /// File operations of an io_uring fd (Linux io_uring_fops)
 pub struct IoUringFileOps;
@@ -1052,13 +1101,29 @@ impl FileOps for IoUringFileOps {
         self
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_read(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn can_splice_write(&self, _file: &File) -> bool {
+        false
+    }
+
     fn f_mode(&self, _file: &File) -> crate::fs::FMode {
         crate::fs::FMode::CAN_POLL
     }
 
     /// Readable with CQEs to reap (or overflowed ones), writable while
     /// the SQ has room (Linux io_uring_poll)
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(r) = file.private_ref::<IoRing>() else {
             return crate::io::poll::POLLERR;
         };
@@ -1102,13 +1167,22 @@ pub fn get_io_uring(file: &File) -> Option<Arc<IoRing>> {
     file.private_arc::<IoRing>()
 }
 
-/// Copy an `int fds[n]` array from user space (EMFILE over
-/// IORING_MAX_FIXED_FILES, as Linux io_sqe_files_register)
-fn read_user_fds(arg: u64, n: usize) -> Result<Vec<i32>, KernelError> {
-    const IORING_MAX_FIXED_FILES: usize = 1 << 15;
-    if n > IORING_MAX_FIXED_FILES {
+/// The size of a file table to register (Linux io_sqe_files_register):
+/// EINVAL for none, EMFILE past IORING_MAX_FIXED_FILES or the caller's
+/// RLIMIT_NOFILE
+fn files_nr(nr: u32) -> KernelResult<usize> {
+    const IORING_MAX_FIXED_FILES: u32 = 1 << 20;
+    if nr == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if nr > IORING_MAX_FIXED_FILES || u64::from(nr) > rlimit(RLIMIT_NOFILE) {
         return Err(KernelError::ProcessFileLimit);
     }
+    Ok(nr as usize)
+}
+
+/// Copy an `int fds[n]` array from user space; the caller bounds `n`
+fn read_user_fds(arg: u64, n: usize) -> Result<Vec<i32>, KernelError> {
     let mut fds = crate::util::kmem::try_vec(n, 0i32)?;
     copy_from_user(crate::util::pod::slice_bytes_mut(&mut fds), arg, n * 4)?;
     Ok(fds)
@@ -1125,9 +1199,7 @@ pub fn is_uring(f: &File) -> bool {
     f.f_op.as_any().is::<IoUringFileOps>()
 }
 
-// ============================================================================
 // Syscalls
-// ============================================================================
 
 /// The SQ and CQ sizes for `entries` and `p` (Linux io_uring_fill_params)
 fn ring_sizes(entries: u32, p: &IoUringParams) -> KernelResult<(u32, u32)> {
@@ -1230,13 +1302,7 @@ crate::pod!(FilesUpdate { offset, resv, fds });
 pub fn sys_io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> KernelResult<usize> {
     let ring = ring_of(fd)?;
     match opcode {
-        IORING_REGISTER_FILES => {
-            if nr_args == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            let fds = read_user_fds(arg, nr_args as usize)?;
-            ring.register_files(&fds).map(|()| 0)
-        }
+        IORING_REGISTER_FILES => ring.register_files(arg, nr_args).map(|()| 0),
         IORING_UNREGISTER_FILES if arg == 0 && nr_args == 0 => ring.unregister_files().map(|()| 0),
         IORING_UNREGISTER_FILES => Err(KernelError::InvalidArgument),
         IORING_REGISTER_BUFFERS => ring.register_buffers(arg, nr_args).map(|()| 0),
@@ -1255,16 +1321,11 @@ pub fn sys_io_uring_register(fd: u32, opcode: u32, arg: u64, nr_args: u32) -> Ke
             if up.resv != 0 {
                 return Err(KernelError::InvalidArgument);
             }
-            let fds = read_user_fds(up.fds, nr_args as usize)?;
-            ring.update_files(up.offset, &fds)
+            ring.update_files(up.offset, up.fds, nr_args)
         }
         _ => Err(KernelError::InvalidArgument),
     }
 }
-
-// ============================================================================
-// Host Unit Tests
-// ============================================================================
 
 #[cfg(test)]
 mod tests {
@@ -1323,7 +1384,7 @@ mod tests {
             crate::fs::FMode::CAN_POLL
         }
 
-        fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+        fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
             let Some(m) = file.private_ref::<MockPollFile>() else {
                 return POLLERR;
             };
@@ -1391,9 +1452,7 @@ mod tests {
             let def = opdef::op_def(op).expect("file opcode must be in OP_DEFS");
             assert!(
                 def.flags.contains(OpFlags::NEEDS_FILE),
-                "opcode {} ({}) must set NEEDS_FILE",
-                op,
-                def.name
+                "opcode {op} must set NEEDS_FILE"
             );
         }
 
@@ -1414,9 +1473,7 @@ mod tests {
             let def = opdef::op_def(op).expect("non-file opcode must be in OP_DEFS");
             assert!(
                 !def.flags.contains(OpFlags::NEEDS_FILE),
-                "opcode {} ({}) must not set NEEDS_FILE",
-                op,
-                def.name
+                "opcode {op} must not set NEEDS_FILE"
             );
         }
 
@@ -1452,8 +1509,6 @@ mod tests {
     }
 
     #[test]
-    // `File::try_alloc_with` calls `current_cred()`, which reads EL1 on aarch64.
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn uniform_fixed_file_resolution_for_fsync_ftruncate_and_sockets() {
         let ring = IoRing::new_for_test(8, 16);
         let mock = Arc::new(MockPollFile {
@@ -1544,7 +1599,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn poll_add_arms_wakes_with_mask_and_cancels() {
         let ring = IoRing::new_for_test(8, 16);
         let mock = Arc::new(MockPollFile {
@@ -1858,11 +1912,10 @@ mod tests {
         .expect("Task::alloc")
     }
 
-    /// Reproduces Finding #2: link chains must wait for armed `POLL_ADD` and
-    /// `TIMEOUT` requests instead of running the linked tail immediately, and
-    /// must respect normal-link vs hardlink vs `IORING_TIMEOUT_ETIME_SUCCESS`.
+    /// Link chains wait for armed `POLL_ADD` and `TIMEOUT` requests (the
+    /// linked tail does not run at once), and respect normal-link vs
+    /// hardlink vs `IORING_TIMEOUT_ETIME_SUCCESS`.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn link_chain_waits_for_armed_poll_and_timeout() {
         let _cur = crate::task::current::set_test_current(make_test_task());
         let ring = IoRing::new_for_test(16, 32);
@@ -2077,11 +2130,10 @@ mod tests {
         assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
     }
 
-    /// Reproduces Finding #3: `POLL_ADD` on a ring's own fd (or mutual ring
-    /// polls) must not create a strong reference cycle that leaks the ring on
-    /// close, and task exit must cancel any armed polls/timeouts on open rings.
+    /// `POLL_ADD` on a ring's own fd (or mutual ring polls) must not create
+    /// a strong reference cycle that leaks the ring on close, and task exit
+    /// must cancel any armed polls/timeouts on open rings.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn poll_add_on_ring_fd_does_not_leak_ring() {
         let _cur = crate::task::current::set_test_current(make_test_task());
 
@@ -2184,8 +2236,9 @@ mod tests {
             "ring B leaked after closing in mutual A<->B poll"
         );
 
-        // 3. Task exit (`task_cancel(false)`) cancels armed polls & timeouts
-        //    owned by the exiting task on a still-open shared ring.
+        // 3. The exit of a whole group (`task_cancel(false)` in a task
+        //    with no other thread) cancels the polls it armed on a
+        //    still-open shared ring; its timeouts stay armed.
         let shared = IoRing::new_for_test(8, 16);
         let mock = Arc::new(MockPollFile {
             wq: WaitQueue::new(),
@@ -2241,14 +2294,149 @@ mod tests {
         }
         cqes.sort_unstable();
         let canceled = KernelError::Canceled.to_errno_neg();
-        assert_eq!(cqes, alloc::vec![(0xC201, canceled), (0xC202, canceled)]);
+        assert_eq!(cqes, alloc::vec![(0xC201, canceled)]);
+        assert!(timeout::front_timeout_for_test(&shared).is_some());
     }
 
-    /// Reproduces Finding #4: `IOSQE_IO_DRAIN` must wait for armed `POLL_ADD`
-    /// requests (both single-shot and multishot) until final completion or
-    /// cancellation.
+    /// The chain parked behind an armed timeout or poll holds its
+    /// members' files. One that holds an io_uring file ends at its
+    /// task's exit, like any request that does (Linux REQ_F_INFLIGHT,
+    /// io_match_linked): left armed, the ring it is parked on would
+    /// keep itself alive for good.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
+    fn exit_ends_parked_chain_that_holds_a_ring() {
+        let canceled = KernelError::Canceled.to_errno_neg();
+        for timeout in [true, false] {
+            let ring = IoRing::new_for_test(8, 16);
+            let weak = Arc::downgrade(&ring);
+            let ring_file = make_mock_file(
+                InodeMode::regular(0o600),
+                flags::O_RDWR,
+                &IO_URING_FOPS,
+                ring.clone(),
+            );
+            let mock = Arc::new(MockPollFile {
+                wq: WaitQueue::new(),
+                ready: AtomicU16::new(0),
+                fsync_calls: AtomicUsize::new(0),
+            });
+            let pipe = make_mock_file(InodeMode::fifo(0o600), flags::O_RDWR, &MOCK_POLL_FOPS, mock);
+            let poll = |ud, file| {
+                IoReq::from_data_for_test(
+                    &ring,
+                    ud,
+                    IORING_OP_POLL_ADD,
+                    0,
+                    Some(file),
+                    req::OpData::PollAdd {
+                        events: u32::from(POLLIN | POLLERR | POLLHUP),
+                        multishot: false,
+                    },
+                )
+            };
+            {
+                let _exiting = crate::task::current::set_test_current(make_test_task());
+                let mut tail = alloc::vec![poll(0xD002, ring_file.clone())];
+                let res = if timeout {
+                    let head = IoReq::from_data_for_test(
+                        &ring,
+                        0xD001,
+                        IORING_OP_TIMEOUT,
+                        0,
+                        None,
+                        req::OpData::Timeout(req::TimeoutPrep {
+                            clock: HrClock::Monotonic,
+                            deadline: u64::MAX / 2,
+                            count: 0,
+                            etime_success: false,
+                        }),
+                    );
+                    timeout::issue_timeout_with_tail(head, IssueFlags::NONBLOCK, None, &mut tail)
+                } else {
+                    let head = poll(0xD001, pipe);
+                    poll::issue_poll_add_with_tail(head, IssueFlags::NONBLOCK, None, &mut tail)
+                };
+                assert!(matches!(res, IssueResult::Queued));
+                assert!(tail.is_empty(), "the link is parked");
+                task_cancel(false);
+            }
+            let mut cqes = alloc::vec![];
+            while let Some(c) = ring.rings.test_pop_cqe() {
+                cqes.push((c.user_data, c.res));
+            }
+            assert_eq!(cqes, alloc::vec![(0xD001, canceled), (0xD002, canceled)]);
+            drop(ring);
+            crate::fs::file::fput_close_sync(ring_file);
+            assert!(weak.upgrade().is_none(), "ring leaked (timeout: {timeout})");
+        }
+    }
+
+    /// IORING_OP_ASYNC_CANCEL finds work queued on the submitter's io-wq
+    /// (Linux io_wq_cancel_cb, IO_WQ_CANCEL_OK): it ends unrun,
+    /// ECANCELED, the cancel returns 0, and with
+    /// IORING_ASYNC_CANCEL_ALL the number ended; other work stays.
+    #[test]
+    fn async_cancel_finds_queued_work() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        // A chain runs in a worker: found by its head
+        let nop = |ud, flags| IoUringSqe {
+            opcode: IORING_OP_NOP,
+            flags,
+            user_data: ud,
+            ..Default::default()
+        };
+        let cancel = |ud, flags| IoUringSqe {
+            opcode: IORING_OP_ASYNC_CANCEL,
+            addr: ud,
+            op_flags: flags,
+            user_data: 0xCA,
+            ..Default::default()
+        };
+        let cqes = |ring: &IoRing| {
+            let mut v = alloc::vec![];
+            while let Some(c) = ring.rings.test_pop_cqe() {
+                v.push((c.user_data, c.res));
+            }
+            v
+        };
+        let canceled = KernelError::Canceled.to_errno_neg();
+        for ud in [1, 2, 2, 3] {
+            ring.rings.test_push_sqe(nop(ud, IOSQE_IO_LINK));
+            ring.rings.test_push_sqe(nop(ud | 0x10, 0));
+        }
+        assert_eq!(ring.submit(8), 8);
+        assert!(cqes(&ring).is_empty(), "the chains wait on the io-wq");
+        ring.rings.test_push_sqe(cancel(1, 0));
+        assert_eq!(ring.submit(1), 1);
+        let one = |ud| [(ud, canceled), (ud | 0x10, canceled)];
+        assert_eq!(cqes(&ring), [&one(1)[..], &[(0xCA, 0)]].concat());
+        // A link is not found by its own user_data
+        ring.rings.test_push_sqe(cancel(0x12, 0));
+        assert_eq!(ring.submit(1), 1);
+        assert_eq!(
+            cqes(&ring),
+            alloc::vec![(0xCA, KernelError::NotFound.to_errno_neg())]
+        );
+        ring.rings.test_push_sqe(cancel(2, IORING_ASYNC_CANCEL_ALL));
+        assert_eq!(ring.submit(1), 1);
+        assert_eq!(
+            cqes(&ring),
+            [&one(2)[..], &one(2)[..], &[(0xCA, 2)]].concat()
+        );
+        ring.rings.test_push_sqe(cancel(1, 0));
+        assert_eq!(ring.submit(1), 1);
+        let enoent = KernelError::NotFound.to_errno_neg();
+        assert_eq!(cqes(&ring), alloc::vec![(0xCA, enoent)]);
+        if let Some(t) = crate::task::current::current().io_uring.get() {
+            t.drain_iowq_for_test();
+        }
+        assert_eq!(cqes(&ring), alloc::vec![(3, 0), (0x13, 0)]);
+    }
+
+    /// `IOSQE_IO_DRAIN` must wait for armed `POLL_ADD` requests (both
+    /// single-shot and multishot) until final completion or cancellation.
+    #[test]
     fn drain_waits_for_armed_poll() {
         let _cur = crate::task::current::set_test_current(make_test_task());
         let ring = IoRing::new_for_test(8, 16);
@@ -2353,10 +2541,86 @@ mod tests {
         assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
     }
 
-    /// Reproduces Finding #5: `IORING_TIMEOUT_ETIME_SUCCESS` must still post
-    /// `-ETIME` (not `0`) on expiry, in both the timer-callback and
-    /// already-expired paths, while allowing `IOSQE_CQE_SKIP_SUCCESS` to skip
-    /// the expiry CQE.
+    /// A request a drain held back still completes when its io-wq work
+    /// item cannot be allocated: with each allocation of the flush failing
+    /// in turn, the NOP posts 0 or `-ENOMEM`, never nothing, and what
+    /// waits behind it is let go only after that CQE.
+    #[test]
+    fn deferred_request_without_work_posts_enomem() {
+        use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+        let enomem = KernelError::OutOfMemory.to_errno_neg();
+        let mut failed = 0;
+        for nth in 1.. {
+            let (probe, _reg) = probed(&ring);
+            mock.ready.store(0, Ordering::Release);
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                flags: IOSQE_FIXED_FILE,
+                fd: 0,
+                op_flags: u32::from(POLLIN),
+                user_data: 0xE001,
+                ..Default::default()
+            });
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_DRAIN,
+                user_data: 0xE002,
+                ..Default::default()
+            });
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_NOP,
+                user_data: 0xE003,
+                ..Default::default()
+            });
+            assert_eq!(ring.submit(3), 3);
+            assert!(ring.rings.test_pop_cqe().is_none());
+            // The poll's completion lets the NOP go: its work is made here
+            mock.ready.store(POLLIN, Ordering::Release);
+            assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+            set_fail_nth(nth);
+            ring.drain_poll_work();
+            let left = fail_nth();
+            set_fail_nth(0);
+            if let Some(t) = crate::task::current::current().io_uring.get() {
+                t.drain_iowq_for_test();
+            }
+            let c1 = ring.rings.test_pop_cqe().expect("poll CQE");
+            assert_eq!((c1.user_data, c1.res), (0xE001, i32::from(POLLIN)));
+            let c2 = ring.rings.test_pop_cqe().expect("the held-back NOP's CQE");
+            assert_eq!(c2.user_data, 0xE002);
+            assert!(c2.res == 0 || c2.res == enomem, "res {}", c2.res);
+            failed += usize::from(c2.res == enomem);
+            let c3 = ring.rings.test_pop_cqe().expect("the NOP behind the drain");
+            assert_eq!((c3.user_data, c3.res), (0xE003, 0));
+            assert!(ring.rings.test_pop_cqe().is_none());
+            // Something was still held back at the poll's CQE and at the
+            // drain's, whichever way the drain ended
+            assert_eq!(probe.held.load(Ordering::SeqCst), 0b011, "res {}", c2.res);
+            assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+            if left != 0 {
+                break;
+            }
+        }
+        assert!(failed > 0, "no allocation of the flush failed");
+    }
+
+    /// `IORING_TIMEOUT_ETIME_SUCCESS` must still post `-ETIME` (not `0`) on
+    /// expiry, in both the timer-callback and already-expired paths, while
+    /// allowing `IOSQE_CQE_SKIP_SUCCESS` to skip the expiry CQE.
     #[test]
     fn timeout_etime_success_posts_etime_not_zero() {
         let ring = IoRing::new_for_test(8, 16);
@@ -2515,10 +2779,9 @@ mod tests {
         assert_eq!((cqe.user_data, cqe.res), (0xE022, etime));
     }
 
-    /// Regression test: post-`teardown()` `io-wq` chain issuance must refuse to
-    /// arm `POLL_ADD` or `TIMEOUT` so no `IoRing <-> ArmedTail` cycle can form.
+    /// Post-`teardown()` `io-wq` chain issuance must refuse to arm `POLL_ADD`
+    /// or `TIMEOUT` so no `IoRing <-> ArmedTail` cycle can form.
     #[test]
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn post_teardown_chain_does_not_arm_or_leak_ring() {
         let _cur = crate::task::current::set_test_current(make_test_task());
         let ring = IoRing::new_for_test(8, 16);
@@ -2558,6 +2821,8 @@ mod tests {
             IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
         ));
         assert!(ring.polls.lock().is_empty());
+        assert_eq!(tail_poll.len(), 1);
+        assert!(ring.rings.test_pop_cqe().is_none());
 
         let tmo_req = IoReq::from_data_for_test(
             &ring,
@@ -2587,7 +2852,10 @@ mod tests {
             IssueResult::Done(e) if e == KernelError::Canceled.to_errno_neg()
         ));
         assert!(ring.cq.lock().timeouts.is_empty());
+        assert_eq!(tail_tmo.len(), 1);
+        assert!(ring.rings.test_pop_cqe().is_none());
 
+        drop((tail_poll, tail_tmo));
         if let Some(t) = crate::task::current::current().io_uring.get() {
             t.drain_iowq_for_test();
         }
@@ -2596,5 +2864,178 @@ mod tests {
             weak_ring.upgrade().is_none(),
             "IoRing must not leak via post-teardown armed poll/timeout tail"
         );
+    }
+
+    /// Post-teardown arming failure must restore the tail so the head CQE
+    /// posts before the tail and `IOSQE_IO_HARDLINK` tails still run.
+    #[test]
+    fn post_teardown_chain_posts_head_cqe_before_tail() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(InodeMode::fifo(0o600), flags::O_RDWR, &MOCK_POLL_FOPS, mock);
+        let canceled = KernelError::Canceled.to_errno_neg();
+
+        ring.teardown();
+
+        let cases = [
+            (
+                0xF101u64,
+                0xF102u64,
+                IOSQE_IO_LINK,
+                canceled,
+                IORING_OP_POLL_ADD,
+            ),
+            (0xF103, 0xF104, IOSQE_IO_HARDLINK, 0, IORING_OP_POLL_ADD),
+            (0xF105, 0xF106, IOSQE_IO_LINK, canceled, IORING_OP_TIMEOUT),
+            (0xF107, 0xF108, IOSQE_IO_HARDLINK, 0, IORING_OP_TIMEOUT),
+        ];
+        for (h_ud, t_ud, h_flags, t_res, op) in cases {
+            let head = if op == IORING_OP_POLL_ADD {
+                IoReq::from_data_for_test(
+                    &ring,
+                    h_ud,
+                    IORING_OP_POLL_ADD,
+                    h_flags,
+                    Some(file.clone()),
+                    req::OpData::PollAdd {
+                        events: u32::from(POLLIN),
+                        multishot: false,
+                    },
+                )
+            } else {
+                IoReq::from_data_for_test(
+                    &ring,
+                    h_ud,
+                    IORING_OP_TIMEOUT,
+                    h_flags,
+                    None,
+                    req::OpData::Timeout(req::TimeoutPrep {
+                        clock: HrClock::Monotonic,
+                        deadline: u64::MAX / 2,
+                        count: 0,
+                        etime_success: false,
+                    }),
+                )
+            };
+            let tail =
+                IoReq::from_data_for_test(&ring, t_ud, IORING_OP_NOP, 0, None, req::OpData::Nop);
+            let mut reqs = crate::util::kmem::KVec::new();
+            reqs.try_push(head).unwrap();
+            reqs.try_push(tail).unwrap();
+            let mut sg = SubmitGuard::lock(&ring);
+            ring.chain_inline(&mut sg, reqs);
+            drop(sg);
+            let c1 = ring.rings.test_pop_cqe().expect("head CQE");
+            let c2 = ring.rings.test_pop_cqe().expect("tail CQE");
+            assert_eq!((c1.user_data, c1.res), (h_ud, canceled));
+            assert_eq!((c2.user_data, c2.res), (t_ud, t_res));
+        }
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+    }
+
+    /// A poller of the ring: at each CQE, whether the defer list still
+    /// holds a request (bit `n` for the `n`th CQE)
+    struct DeferProbe {
+        ring: alloc::sync::Weak<IoRing>,
+        cqes: AtomicUsize,
+        held: AtomicUsize,
+    }
+
+    impl crate::io::poll::PollConsumer for DeferProbe {
+        fn wake(&self, _key: u32) -> crate::io::poll::PollWakeAction {
+            let n = self.cqes.fetch_add(1, Ordering::SeqCst);
+            if let Some(r) = self.ring.upgrade()
+                && !r.defer.lock().is_empty()
+            {
+                self.held.fetch_or(1 << n, Ordering::SeqCst);
+            }
+            crate::io::poll::PollWakeAction::Keep
+        }
+    }
+
+    /// `ring` with a [`DeferProbe`] among its pollers
+    fn probed(ring: &Arc<IoRing>) -> (Arc<DeferProbe>, crate::io::poll::PollReg) {
+        let probe = Arc::new(DeferProbe {
+            ring: Arc::downgrade(ring),
+            cqes: AtomicUsize::new(0),
+            held: AtomicUsize::new(0),
+        });
+        let reg = crate::io::poll::PollReg::register_owned(
+            &ring.wq,
+            |q| q,
+            probe.clone(),
+            crate::io::poll::POLL_ALL,
+        )
+        .expect("probe");
+        (probe, reg)
+    }
+
+    /// A request a drain holds back is let go only once the CQE of what
+    /// it waits for is posted (Linux __io_submit_flush_completions: the
+    /// CQEs, then the requests freed, then io_queue_deferred): a worker
+    /// that ends a request alone, and one that ends the last of a chain.
+    #[test]
+    fn drain_is_let_go_after_the_cqe_it_waits_for() {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::regular(0o644),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        let fsync = |ud, link| IoUringSqe {
+            opcode: IORING_OP_FSYNC,
+            flags: IOSQE_FIXED_FILE | link,
+            fd: 0,
+            user_data: ud,
+            ..Default::default()
+        };
+        let drain = |ud| IoUringSqe {
+            opcode: IORING_OP_NOP,
+            flags: IOSQE_IO_DRAIN,
+            user_data: ud,
+            ..Default::default()
+        };
+        // Each: the SQEs, the drain last, and the CQE count at which
+        // the drain may first be gone from the defer list
+        let alone = alloc::vec![fsync(1, 0), drain(2)];
+        let chain = alloc::vec![fsync(1, IOSQE_IO_LINK), fsync(2, 0), drain(3)];
+        for sqes in [alone, chain] {
+            let ring = IoRing::new_for_test(8, 16);
+            ring.set_fixed_files_for_test(alloc::vec![Some(file.clone())]);
+            let (probe, _reg) = probed(&ring);
+            let n = sqes.len() as u32;
+            for sqe in sqes {
+                ring.rings.test_push_sqe(sqe);
+            }
+            assert_eq!(ring.submit(n), n);
+            assert!(ring.rings.test_pop_cqe().is_none());
+            assert!(!ring.defer.lock().is_empty(), "the drain is held back");
+            if let Some(t) = crate::task::current::current().io_uring.get() {
+                t.drain_iowq_for_test();
+            }
+            for ud in 1..=u64::from(n) {
+                let c = ring.rings.test_pop_cqe().expect("a CQE each");
+                assert_eq!((c.user_data, c.res), (ud, 0));
+            }
+            assert_eq!(probe.cqes.load(Ordering::SeqCst), n as usize);
+            // Held at every CQE before its own
+            assert_eq!(
+                probe.held.load(Ordering::SeqCst),
+                (1 << (n - 1)) - 1,
+                "the drain was let go before a CQE it waits for ({n} SQEs)"
+            );
+            assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+        }
     }
 }

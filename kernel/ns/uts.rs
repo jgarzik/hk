@@ -16,6 +16,7 @@
 
 use crate::sync::SpinRwLock;
 use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::string::{strscpy_pad, until_nul};
 use alloc::string::String;
 use alloc::sync::Arc;
 use spin::LazyLock;
@@ -79,26 +80,6 @@ crate::pod!(NewUtsname {
 ///
 /// Contains the utsname data for this namespace. Each namespace
 /// can have its own hostname/domainname independent of others.
-///
-/// ## Fields
-///
-/// - `name`: The actual utsname data, protected by SpinRwLock
-/// - `user_ns`: Owning user namespace (for capability checks)
-///
-/// ## Usage
-///
-/// ```rust,ignore
-/// let uts_ns = current_uts_ns();
-///
-/// // Reading (shared lock)
-/// let name = *uts_ns.name.read();
-///
-/// // Writing (exclusive lock)
-/// {
-///     let mut guard = uts_ns.name.write();
-///     copy_str(&mut guard.nodename, b"newhostname");
-/// }
-/// ```
 pub struct UtsNamespace {
     /// The utsname data for this namespace
     ///
@@ -128,14 +109,14 @@ impl UtsNamespace {
         let mut name = NewUtsname::zeroed();
 
         // Set default values (like Linux's init_uts_ns)
-        copy_str(&mut name.sysname, UTS_SYSNAME.as_bytes());
-        copy_str(&mut name.nodename, b"localhost");
-        copy_str(&mut name.release, UTS_RELEASE.as_bytes());
-        copy_str(&mut name.version, b"#1 SMP");
+        strscpy_pad(&mut name.sysname, UTS_SYSNAME.as_bytes());
+        strscpy_pad(&mut name.nodename, b"localhost");
+        strscpy_pad(&mut name.release, UTS_RELEASE.as_bytes());
+        strscpy_pad(&mut name.version, b"#1 SMP");
 
-        copy_str(&mut name.machine, crate::arch::uapi::UTS_MACHINE);
+        strscpy_pad(&mut name.machine, crate::arch::uapi::UTS_MACHINE);
 
-        copy_str(&mut name.domainname, b"(none)");
+        strscpy_pad(&mut name.domainname, b"(none)");
 
         Self {
             name: SpinRwLock::new(name),
@@ -177,22 +158,9 @@ pub static INIT_UTS_NS: LazyLock<Arc<UtsNamespace>> = LazyLock::new(|| {
     ns
 });
 
-// ============================================================================
 // Helper Functions
-// ============================================================================
 
-/// Copy a byte slice into a fixed-size buffer
-///
-/// Ensures NUL-termination and doesn't overflow the buffer.
-fn copy_str(dest: &mut [u8], src: &[u8]) {
-    let len = src.len().min(dest.len() - 1);
-    dest[..len].copy_from_slice(&src[..len]);
-    dest[len..].fill(0);
-}
-
-// ============================================================================
-// Syscall Handlers (Phase 2)
-// ============================================================================
+// Syscall Handlers
 
 /// uname(buf)
 pub fn sys_uname(buf: UserPtr<NewUtsname>) -> KernelResult<()> {
@@ -235,8 +203,7 @@ pub fn sys_setdomainname(name: UserPtr<u8>, len: u64) -> KernelResult<()> {
 
 fn uts_field_str(pick: fn(&NewUtsname) -> [u8; UTS_FIELD_SIZE]) -> String {
     let field = pick(&super::current_uts_ns().name.read());
-    let end = field.iter().position(|&b| b == 0).unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end]).into_owned()
+    String::from_utf8_lossy(until_nul(&field)).into_owned()
 }
 
 fn store_uts_hostname(s: &str) -> Result<(), KernelError> {
@@ -248,7 +215,7 @@ fn store_uts_hostname(s: &str) -> Result<(), KernelError> {
     }
     let uts = super::current_uts_ns();
     let mut name = uts.name.write();
-    copy_str(&mut name.nodename, s.as_bytes());
+    strscpy_pad(&mut name.nodename, s.as_bytes());
     Ok(())
 }
 
@@ -261,7 +228,7 @@ fn store_uts_domainname(s: &str) -> Result<(), KernelError> {
     }
     let uts = super::current_uts_ns();
     let mut name = uts.name.write();
-    copy_str(&mut name.domainname, s.as_bytes());
+    strscpy_pad(&mut name.domainname, s.as_bytes());
     Ok(())
 }
 

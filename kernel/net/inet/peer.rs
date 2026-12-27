@@ -178,7 +178,7 @@ impl Default for InetPeerBase {
 fn threshold() -> usize {
     let pages = crate::FRAME_ALLOCATOR.buffer_pages();
     // 64-byte cache-aligned entries in 1% of the memory
-    (pages * 4096 / (100 * 64)).clamp(4096, 65536 + 128)
+    (pages * crate::mm::PAGE_SIZE as usize / (100 * 64)).clamp(4096, 65536 + 128)
 }
 
 /// Linux inet_peer_gc's time to live with `total` entries, in its
@@ -210,7 +210,7 @@ impl InetPeerBase {
     /// The peer of `addr`, made if there is none (Linux inet_getpeer
     /// with a reference); None without memory
     pub fn get(&self, addr: Ipv4Addr) -> Option<Arc<InetPeer>> {
-        self.get_at(addr, crate::net::now_ms(), threshold())
+        self.get_at(addr, crate::time::monotonic_ms(), threshold())
     }
 
     /// [`get`](Self::get) at `now` (ms) with collector threshold
@@ -297,8 +297,8 @@ mod tests {
     }
 
     /// Lookups of the addresses around a peer's do not make the
-    /// collector take it, the table being full (CVE-2026-90110): which
-    /// entries a lookup passes cannot be told from the addresses
+    /// collector take it, the table being full: which entries a lookup
+    /// passes cannot be told from the addresses
     #[test]
     fn neighbours_do_not_evict() {
         let b = InetPeerBase::default();

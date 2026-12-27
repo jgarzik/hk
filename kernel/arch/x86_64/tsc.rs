@@ -4,7 +4,6 @@
 //! CPU cycles. On modern processors with invariant TSC, it runs at a constant
 //! rate regardless of CPU frequency changes, making it ideal for timekeeping.
 
-use super::io;
 use crate::printkln;
 
 /// TSC clocksource implementation
@@ -23,10 +22,8 @@ impl TscClockSource {
             printkln!("TSC: Warning - invariant TSC not detected, clock may drift");
         }
 
-        // Calibrate TSC frequency against PIT
-        let frequency_hz = calibrate_tsc_frequency();
-
-        Some(Self { frequency_hz })
+        // Calibrated against the PIT before the other CPUs started
+        Some(Self { frequency_hz: hz() })
     }
 
     /// Get the calibrated TSC frequency in Hz
@@ -70,49 +67,102 @@ fn has_invariant_tsc() -> bool {
     edx & (1 << 8) != 0
 }
 
-/// Calibrate TSC frequency using PIT channel 2
-///
-/// Measures TSC ticks over a known PIT interval to determine frequency.
-fn calibrate_tsc_frequency() -> u64 {
-    const CALIBRATION_MS: u64 = 10;
-    const PIT_FREQ: u64 = 1193182; // PIT frequency in Hz
+/// The TSC's frequency in Hz: measured once, by the first caller,
+/// which is the boot CPU before it starts the others (their bring-up
+/// is timed with it, `delay_ms` and `Span`; Linux tsc_early_init)
+static TSC_HZ: spin::Once<u64> = spin::Once::new();
 
-    let pit_count = ((PIT_FREQ * CALIBRATION_MS) / 1000) as u16;
+/// The TSC's frequency in Hz, calibrated against the PIT at the first
+/// call (boot CPU, interrupts off)
+pub fn hz() -> u64 {
+    *TSC_HZ.call_once(calibrate)
+}
 
-    // Set up PIT channel 2 for one-shot countdown
-    // Enable speaker gate (bit 0) for PIT channel 2, disable speaker (bit 1)
-    let gate = io::inb(0x61);
-    io::outb(0x61, (gate & 0xFC) | 0x01);
+/// Whole calibrations tried before the boot gives up. Linux runs on
+/// without the TSC when the PIT gives no rate and there is no HPET or
+/// PM timer to take one from; hk has no other clock, so it tries again
+/// (a round is 120 ms at most), then stops.
+const ROUNDS: u32 = 16;
 
-    // Configure PIT channel 2: mode 0 (interrupt on terminal count)
-    // 0xB0 = Channel 2 (bits 7-6), lobyte/hibyte (bits 5-4), mode 0 (bits 3-1), binary (bit 0)
-    io::outb(0x43, 0xB0);
+/// Measure the TSC against the PIT (Linux native_calibrate_cpu_early)
+fn calibrate() -> u64 {
+    for _ in 0..ROUNDS {
+        match super::pit::calibrate(read_tsc) {
+            Some(hz) if hz != 0 => return hz,
+            _ => printkln!("TSC: PIT calibration disturbed, trying again"),
+        }
+    }
+    panic!("TSC: no undisturbed calibration against the PIT");
+}
 
-    // Load count (low byte first, then high byte)
-    io::outb(0x42, (pit_count & 0xFF) as u8);
-    io::outb(0x42, ((pit_count >> 8) & 0xFF) as u8);
+/// `ms` milliseconds in TSC cycles (at most `u64::MAX`)
+fn cycles(ms: u32, hz: u64) -> u64 {
+    u64::try_from(u128::from(ms) * u128::from(hz) / 1000).unwrap_or(u64::MAX)
+}
 
-    // Read starting TSC
-    let tsc_start = TscClockSource::read_tsc();
+/// A span of time from a start, measured on the TSC as cycles gone by
+/// (Linux delay_tsc's bclock and cycles): the count may wrap, a
+/// difference of two reads does not
+pub struct Span {
+    start: u64,
+    cycles: u64,
+}
 
-    // Wait for PIT to count down (poll OUT pin via port 0x61 bit 5)
-    while (io::inb(0x61) & 0x20) == 0 {
-        core::hint::spin_loop();
+impl Span {
+    /// `ms` milliseconds from now
+    pub fn ms(ms: u32) -> Self {
+        Self {
+            start: read_tsc(),
+            cycles: cycles(ms, hz()),
+        }
     }
 
-    // Read ending TSC
-    let tsc_end = TscClockSource::read_tsc();
+    /// Is the span over at TSC value `now`
+    fn over_at(&self, now: u64) -> bool {
+        now.wrapping_sub(self.start) >= self.cycles
+    }
 
-    // Restore speaker gate
-    io::outb(0x61, gate);
+    /// Is the span over
+    pub fn over(&self) -> bool {
+        self.over_at(read_tsc())
+    }
+}
 
-    // Calculate frequency
-    let tsc_elapsed = tsc_end - tsc_start;
-    (tsc_elapsed * 1000) / CALIBRATION_MS
+/// Busy-wait `ms` milliseconds on the TSC (Linux delay_tsc)
+pub fn delay_ms(ms: u32) {
+    let span = Span::ms(ms);
+    while !span.over() {
+        core::hint::spin_loop();
+    }
 }
 
 /// Global function to read TSC (for use when TscClockSource isn't available)
 #[inline]
 pub fn read_tsc() -> u64 {
     TscClockSource::read_tsc()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_survives_a_wrapping_count() {
+        let s = Span {
+            start: u64::MAX - 5,
+            cycles: 100,
+        };
+        assert!(!s.over_at(u64::MAX));
+        // Wrapped: 6 cycles to 0, then 93 more
+        assert!(!s.over_at(93));
+        assert!(s.over_at(94));
+    }
+
+    #[test]
+    fn long_wait_does_not_overflow() {
+        assert_eq!(cycles(10, 3_000_000_000), 30_000_000);
+        // 49 days at 5 GHz is more than 64 bits of cycles
+        assert_eq!(cycles(u32::MAX, 5_000_000_000_000), u64::MAX);
+        assert_eq!(cycles(0, 3_000_000_000), 0);
+    }
 }

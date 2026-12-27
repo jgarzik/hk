@@ -11,9 +11,7 @@ use crate::util::list::OwnedList;
 
 use super::*;
 
-// ============================================================================
 // Umount Support
-// ============================================================================
 
 /// Umount flags (from Linux)
 pub mod umount_flags {

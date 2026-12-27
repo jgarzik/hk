@@ -12,7 +12,7 @@ use crate::util::error::KernelError;
 
 use super::fs_abi::{HkBdev, HkBh, HkInode, HkSb};
 use super::fs_bridge::with_inode_mmb;
-use super::{err_to_i32, set_err};
+use super::{err_to_i32, out_bytes, set_err};
 
 /// Convert a borrowed `*const HkSb` back to `&SuperBlock`.
 ///
@@ -62,9 +62,7 @@ fn bh_into_raw(bh: BhRef) -> *mut HkBh {
     ptr.cast_mut().cast::<HkBh>()
 }
 
-// ============================================================================
 // Block device & buffer head exports
-// ============================================================================
 
 /// Size of the block device in bytes.
 ///
@@ -153,7 +151,8 @@ pub unsafe extern "C" fn hk_sb_bread(sb: *const HkSb, block: u64, err_out: *mut 
     match buffer::sb_bread(unsafe { sb_ref(sb) }, block) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -170,7 +169,8 @@ pub unsafe extern "C" fn hk_sb_getblk(sb: *const HkSb, block: u64, err_out: *mut
     match buffer::sb_getblk(unsafe { sb_ref(sb) }, block) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -190,13 +190,15 @@ pub unsafe extern "C" fn hk_bdev_bread(
 ) -> *mut HkBh {
     // SAFETY: caller contract.
     let Some(bdev) = unsafe { sb_ref(sb) }.bdev() else {
-        set_err(err_out, KernelError::NoDevice);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::NoDevice) };
         return core::ptr::null_mut();
     };
     match buffer::bread(bdev, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -216,13 +218,15 @@ pub unsafe extern "C" fn hk_bdev_getblk(
 ) -> *mut HkBh {
     // SAFETY: caller contract.
     let Some(bdev) = unsafe { sb_ref(sb) }.bdev() else {
-        set_err(err_out, KernelError::NoDevice);
+        // SAFETY: `err_out` is null or writable (the caller's contract)
+        unsafe { set_err(err_out, KernelError::NoDevice) };
         return core::ptr::null_mut();
     };
     match buffer::bdev_getblk(bdev, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -255,7 +259,8 @@ pub unsafe extern "C" fn hk_bdev_bread_raw(
     match buffer::bread(&bd, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -278,7 +283,8 @@ pub unsafe extern "C" fn hk_bdev_getblk_raw(
     match buffer::bdev_getblk(&bd, block, size as usize) {
         Ok(bh) => bh_into_raw(bh),
         Err(e) => {
-            set_err(err_out, e);
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
             core::ptr::null_mut()
         }
     }
@@ -402,8 +408,9 @@ export_symbol!(hk_bforget);
 /// `bh` must be valid; `dst` must be writable for `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn hk_bh_read(bh: *const HkBh, off: usize, dst: *mut u8, len: usize) {
-    // SAFETY: caller contract.
-    let out = unsafe { core::slice::from_raw_parts_mut(dst, len) };
+    // SAFETY: writable for `len` bytes and the caller's alone (its
+    // contract)
+    let out = unsafe { out_bytes(dst, len) };
     // SAFETY: caller contract.
     unsafe { bh_ref(bh) }.read_data(off, out);
 }

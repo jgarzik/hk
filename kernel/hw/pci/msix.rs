@@ -145,12 +145,6 @@ impl MsixVectors {
         self.irqs.len()
     }
 
-    /// Never: `enable` refuses zero vectors
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.irqs.is_empty()
-    }
-
     /// OS IRQ number of vector `i`, or `None` if out of range (Linux `pci_irq_vector`)
     pub fn irq_of(&self, i: usize) -> Option<u32> {
         self.irqs.get(i).map(MsiIrq::irq)

@@ -35,7 +35,8 @@ pub fn run_tests() {
     test_prctl_set_get_name();
     test_prctl_name_truncation();
     test_prctl_dumpable();
-    test_prctl_no_new_privs();
+    // In a child: the flag never clears, and init's children inherit it
+    crate::harness::isolated(b"PRCTL_NO_NEW_PRIVS", test_prctl_no_new_privs);
     test_prctl_timerslack();
     test_prctl_einval();
     test_keepcaps_default();

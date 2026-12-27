@@ -33,13 +33,13 @@ use super::xarray::{MARK_DIRTY, MARK_WRITEBACK, XArray};
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::mm::PhysAddr;
 use crate::mm::alloc::page::{
     Folio, FolioLock, LockedFolio, Page, PageFlags, PageGuard, phys_to_page,
 };
 use crate::mm::reclaim::swap::swap_entry::SwapEntry;
 use crate::mm::vma::anon_vma::AnonVma;
 use crate::mm::vma::fault::VmFault;
+use crate::mm::{PAGE_SIZE, PhysAddr, offset_in_page};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 
@@ -49,16 +49,18 @@ pub use super::truncate::{
     truncate_setsize, unmap_mapping_range,
 };
 
-/// Page size
-pub const PAGE_SIZE: usize = 4096;
-
-/// The mapping's pages never leave memory (Linux AS_UNEVICTABLE: ramfs,
-/// `noswap` tmpfs)
-pub const AS_UNEVICTABLE: u32 = 1 << 0;
-
-/// The mapping is tmpfs / shmem and can swap its pages out into `i_pages`
-/// swap entries (Linux `shmem_mapping`)
-pub const AS_SHMEM: u32 = 1 << 1;
+bitflags::bitflags! {
+    /// A mapping's flags (Linux enum mapping_flags, AS_*)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub struct AsFlags: u32 {
+        /// The mapping's pages never leave memory (Linux
+        /// AS_UNEVICTABLE: ramfs, `noswap` tmpfs)
+        const UNEVICTABLE = 1 << 0;
+        /// The mapping is tmpfs / shmem and can swap its pages out into
+        /// `i_pages` swap entries (Linux `shmem_mapping`)
+        const SHMEM = 1 << 1;
+    }
+}
 
 /// Filesystem I/O of a mapping (Linux address_space_operations)
 pub trait Aops: Sync {
@@ -195,7 +197,7 @@ pub struct AddressSpace {
     pub(super) nrpages: AtomicU64,
     /// Swapped-out shmem entries in `i_pages` (Linux shmem_inode_info.swapped)
     pub(super) swapped: AtomicU64,
-    /// AS_* flags
+    /// Its [`AsFlags`], set once at the inode's making
     flags: AtomicU32,
     /// The filesystem's I/O
     a_ops: Once<&'static dyn Aops>,
@@ -353,12 +355,13 @@ impl AddressSpace {
             .map_err(|_| KernelError::Busy)
     }
 
-    pub fn set_flags(&self, f: u32) {
-        self.flags.fetch_or(f, Ordering::Relaxed);
+    pub fn set_flags(&self, f: AsFlags) {
+        self.flags.fetch_or(f.bits(), Ordering::Relaxed);
     }
 
-    pub fn has_flag(&self, f: u32) -> bool {
-        self.flags.load(Ordering::Relaxed) & f != 0
+    /// Any of `f` is set
+    pub fn has_flag(&self, f: AsFlags) -> bool {
+        AsFlags::from_bits_truncate(self.flags.load(Ordering::Relaxed)).intersects(f)
     }
 
     /// Pages cached (Linux mapping->nrpages)
@@ -387,7 +390,7 @@ use crate::mm::alloc::vmstat::{Item, add as vm_add, read as vm_read};
 /// `d` pages entered (or left) the cache of `m`
 pub(super) fn count_file(m: &AddressSpace, d: i64) {
     vm_add(Item::FilePages, d);
-    if m.has_flag(AS_UNEVICTABLE) {
+    if m.has_flag(AsFlags::UNEVICTABLE) {
         vm_add(Item::Unevictable, d);
     }
     if m.acct.get().is_some() {
@@ -526,7 +529,7 @@ pub fn set_writeback(phys: u64, on: bool) {
 
 /// Byte offset of the page in its file (Linux folio_pos)
 pub fn folio_pos(phys: u64) -> u64 {
-    page(phys).index() * PAGE_SIZE as u64
+    page(phys).index() * PAGE_SIZE
 }
 
 /// The page-cache mapping the page is in, if any (Linux
@@ -534,7 +537,16 @@ pub fn folio_pos(phys: u64) -> u64 {
 /// inode, whose memory is freed a grace period after its teardown, and
 /// the teardown takes every page out first. As Linux, a caller that
 /// changes the mapping keeps the page from being truncated meanwhile.
-pub fn folio_mapping(phys: u64, _rcu: &crate::sync::rcu::RcuReadGuard) -> Option<&AddressSpace> {
+///
+/// # Safety
+/// `phys` is a user or page-cache page that is not freed meanwhile:
+/// the caller holds a reference on it (its own, or the one the page's
+/// attached buffers hold). In any other page the mapping word is not
+/// an `AddressSpace`'s address.
+pub unsafe fn folio_mapping(
+    phys: u64,
+    _rcu: &crate::sync::rcu::RcuReadGuard,
+) -> Option<&AddressSpace> {
     let pg = page(phys);
     if pg.has_any_flag(PageFlags::ANON | PageFlags::SLAB) {
         return None;
@@ -543,11 +555,11 @@ pub fn folio_mapping(phys: u64, _rcu: &crate::sync::rcu::RcuReadGuard) -> Option
     if key == 0 || key & 1 != 0 {
         return None;
     }
-    // SAFETY: a page-cache page's mapping word is its AddressSpace's
-    // address (`insert`), cleared before the inode holding it is torn
-    // down; read under the guard, the inode's memory outlives it
-    // (freed by RCU, `i_callback`)
-    Some(unsafe { &*(key as *const AddressSpace) })
+    // SAFETY: a live page-cache page (the caller's contract), whose
+    // mapping word is its AddressSpace's address (`insert`), cleared
+    // before the inode holding it is torn down; read under the guard,
+    // the inode's memory outlives it (freed by RCU, `i_callback`)
+    Some(unsafe { &*crate::util::addr::word::<AddressSpace>(key).cast_const() })
 }
 
 /// Result of looking up one index in `AddressSpace.i_pages`
@@ -574,6 +586,20 @@ pub(super) fn lookup_entry(m: &AddressSpace, index: u64) -> Lookup {
         Lookup::Page(unsafe { Folio::from_raw(PhysAddr::new(v)) })
     } else {
         Lookup::None
+    }
+}
+
+/// The page of `index` is in core (Linux mincore_page): in the page
+/// cache and uptodate, so that mapping and reading it needs no page-in.
+/// A tmpfs page that was swapped out is, if its page is still in the
+/// swap cache and uptodate.
+pub fn mincore_page(m: &AddressSpace, index: u64) -> bool {
+    match lookup_entry(m, index) {
+        Lookup::None => false,
+        Lookup::Page(f) => uptodate(f.phys_u64()),
+        Lookup::Swap(e) => {
+            crate::mm::reclaim::swap::swap_state::lookup(e).is_some_and(|f| uptodate(f.phys_u64()))
+        }
     }
 }
 
@@ -639,7 +665,7 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
     let pg = page(phys);
     pg.set_index(index);
     pg.set_mapping_key(m.key());
-    if m.has_flag(AS_SHMEM) {
+    if m.has_flag(AsFlags::SHMEM) {
         pg.set_flag(PageFlags::SWAPBACKED);
     }
     FRAME_ALLOCATOR.incref(phys);
@@ -664,7 +690,7 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
             crate::sync::Sole::sole_add(&m.nrpages, 1);
             drop(pages);
             count_file(m, 1);
-            if !m.has_flag(AS_UNEVICTABLE) {
+            if !m.has_flag(AsFlags::UNEVICTABLE) {
                 crate::mm::reclaim::lru::lru_add_file(phys);
             }
             Ok(())
@@ -709,7 +735,7 @@ pub fn grab(m: &AddressSpace, index: u64) -> Result<LockedFolio, KernelError> {
 /// (Linux filemap_alloc_folio + filemap_add_folio); None if one is
 /// there already (Linux EEXIST)
 fn add_new(m: &AddressSpace, index: u64) -> Result<Option<LockedFolio>, KernelError> {
-    let kind = if m.has_flag(AS_SHMEM) {
+    let kind = if m.has_flag(AsFlags::SHMEM) {
         crate::mm::memcontrol::ChargeKind::Shmem
     } else {
         crate::mm::memcontrol::ChargeKind::File
@@ -766,7 +792,7 @@ fn read_page_major(inode: &Inode, index: u64, major: &mut bool) -> Result<Folio,
     loop {
         let Some(folio) = find_get_or_swapin(m, index, major)? else {
             // A hole in a tmpfs file is a new page, nothing is read
-            *major |= !m.has_flag(AS_SHMEM);
+            *major |= !m.has_flag(AsFlags::SHMEM);
             let _inv = m.invalidate_lock.read();
             let Some(locked) = add_new(m, index)? else {
                 continue;
@@ -896,7 +922,7 @@ pub(super) unsafe fn locked_mapping<'a>(phys: u64) -> Option<&'a AddressSpace> {
     // torn down only after `truncate_final` locked every page, so the
     // mapping lives while the caller holds this page's lock (its
     // contract)
-    Some(unsafe { &*(key as *const AddressSpace) })
+    Some(unsafe { &*crate::util::addr::word::<AddressSpace>(key).cast_const() })
 }
 
 /// The mapping's host inode borrowed directly (no `InodeRef` grab/drop;
@@ -1061,7 +1087,7 @@ pub fn write_and_wait_range(inode: &Inode, start: u64, end: u64) -> Result<(), K
     if end < start || inode.i_mapping().nrpages() == 0 {
         return Ok(());
     }
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     write_range(inode, start / p, end / p)
 }
 
@@ -1092,7 +1118,7 @@ pub fn mapping_tagged(m: &AddressSpace, mark: usize) -> bool {
 /// A page is cached for bytes [start, end] (Linux
 /// filemap_range_has_page)
 pub fn range_has_page(m: &AddressSpace, start: u64, end: u64) -> bool {
-    let p = PAGE_SIZE as u64;
+    let p = PAGE_SIZE;
     end >= start && m.i_pages.lock().find(start / p, end / p, None).is_some()
 }
 
@@ -1104,7 +1130,7 @@ pub fn range_needs_writeback(m: &AddressSpace, start: u64, end: u64) -> bool {
     if end < start || m.nrpages() == 0 {
         return false;
     }
-    let (first, last) = (start / PAGE_SIZE as u64, end / PAGE_SIZE as u64);
+    let (first, last) = (start / PAGE_SIZE, end / PAGE_SIZE);
     {
         let pages = m.i_pages.lock();
         if !pages.marked(MARK_DIRTY) && !pages.marked(MARK_WRITEBACK) {
@@ -1165,9 +1191,9 @@ fn wait_writeback(m: &AddressSpace, first: u64, last: u64) {
 /// bytes outside the write zeroed, and simple_write_end marks it
 /// uptodate
 pub fn simple_write_begin(inode: &Inode, pos: u64, len: usize) -> Result<LockedFolio, KernelError> {
-    let page = grab(inode.i_mapping(), pos / PAGE_SIZE as u64)?;
-    if !uptodate(page.phys_u64()) && len != PAGE_SIZE {
-        let from = (pos % PAGE_SIZE as u64) as usize;
+    let page = grab(inode.i_mapping(), pos / PAGE_SIZE)?;
+    if !uptodate(page.phys_u64()) && len != PAGE_SIZE as usize {
+        let from = offset_in_page(pos);
         page.zero_range(0, from);
         page.zero_from(from + len);
     }
@@ -1187,7 +1213,7 @@ pub fn simple_write_end(
     let phys = page.phys_u64();
     if !uptodate(phys) {
         if copied < len {
-            let from = (pos % PAGE_SIZE as u64) as usize;
+            let from = offset_in_page(pos);
             page.zero_range(from + copied, len - copied);
         }
         set_uptodate(phys);
@@ -1261,7 +1287,7 @@ fn read_with(
         if at >= inode.get_size() {
             break;
         }
-        let index = at / PAGE_SIZE as u64;
+        let index = at / PAGE_SIZE;
         let page = match get(index) {
             Ok(p) => p,
             Err(e) => return short(done, e),
@@ -1269,8 +1295,8 @@ fn read_with(
         // i_size again after the page was read (a truncate may have
         // raced the read)
         let size = inode.get_size();
-        let off = (at % PAGE_SIZE as u64) as usize;
-        let n = (PAGE_SIZE - off)
+        let off = offset_in_page(at);
+        let n = (PAGE_SIZE as usize - off)
             .min(to.len())
             .min(size.saturating_sub(at) as usize);
         let r = match page {
@@ -1338,8 +1364,8 @@ pub fn write_iter_nowait(
 /// waiting: EAGAIN where that would wait for a page lock or a read
 pub fn grab_nowait(inode: &Inode, at: u64, n: usize) -> Result<LockedFolio, KernelError> {
     let m = inode.i_mapping();
-    let index = at / PAGE_SIZE as u64;
-    let whole = n == PAGE_SIZE || index * PAGE_SIZE as u64 >= inode.get_size();
+    let index = at / PAGE_SIZE;
+    let whole = n == PAGE_SIZE as usize || index * PAGE_SIZE >= inode.get_size();
     let Some(folio) = find_get(m, index) else {
         if !whole {
             return Err(KernelError::WouldBlock);
@@ -1353,7 +1379,7 @@ pub fn grab_nowait(inode: &Inode, at: u64, n: usize) -> Result<LockedFolio, Kern
     if page(phys).mapping_key() != m.key() || !(whole || uptodate(phys)) {
         return Err(KernelError::WouldBlock);
     }
-    if !uptodate(phys) && index * PAGE_SIZE as u64 >= inode.get_size() {
+    if !uptodate(phys) && index * PAGE_SIZE >= inode.get_size() {
         locked.zero_all();
         set_uptodate(phys);
     }
@@ -1370,11 +1396,11 @@ fn write_with(
 ) -> Result<usize, KernelError> {
     let a = inode.i_mapping().aops();
     let mut done = 0;
-    let mut limit = PAGE_SIZE;
+    let mut limit = PAGE_SIZE as usize;
     while !from.is_empty() {
         let at = pos + done as u64;
-        let off = (at % PAGE_SIZE as u64) as usize;
-        let n = (PAGE_SIZE - off).min(from.len()).min(limit);
+        let off = offset_in_page(at);
+        let n = (PAGE_SIZE as usize - off).min(from.len()).min(limit);
         if from.fault_in(n) == n {
             return short(done, KernelError::BadAddress);
         }
@@ -1385,7 +1411,7 @@ fn write_with(
         match copy_page(inode, a, from, page, at, n) {
             Ok(w) => {
                 done += w;
-                limit = PAGE_SIZE;
+                limit = PAGE_SIZE as usize;
             }
             Err(0) => {}
             Err(c) => limit = c,
@@ -1415,7 +1441,7 @@ fn copy_page(
     at: u64,
     n: usize,
 ) -> Result<usize, usize> {
-    let off = (at % PAGE_SIZE as u64) as usize;
+    let off = offset_in_page(at);
     let c = from.copy_to_folio_nofault(&page, off, n);
     let status = a.write_end(inode, at, n, c, page);
     from.revert(c - status);
@@ -1434,7 +1460,7 @@ fn copy_page(
 /// `major` is set if the page has to be read: from the file, or a
 /// tmpfs page from swap (Linux VM_FAULT_MAJOR).
 pub fn fault(inode: &Inode, index: u64, major: &mut bool) -> Result<LockedFolio, VmFault> {
-    let past = |i: &Inode| index >= i.get_size().div_ceil(PAGE_SIZE as u64);
+    let past = |i: &Inode| index >= i.get_size().div_ceil(PAGE_SIZE);
     if past(inode) {
         return Err(VmFault::Bus);
     }
@@ -1510,13 +1536,13 @@ pub fn active_file_referenced(phys: u64) -> bool {
     // SAFETY: page lock is held across the borrow of `m`.
     match unsafe { locked_mapping(phys) } {
         Some(m) => {
-            if m.has_flag(AS_UNEVICTABLE) {
+            if m.has_flag(AsFlags::UNEVICTABLE) {
                 true
             } else {
                 let index = pg.index();
                 let (refs, locked, exec) =
                     crate::mm::vma::rmap::folio_referenced_file(m, index, phys);
-                locked || (!m.has_flag(AS_SHMEM) && refs > 0 && exec)
+                locked || (!m.has_flag(AsFlags::SHMEM) && refs > 0 && exec)
             }
         }
         None => false,
@@ -1540,10 +1566,10 @@ pub fn classify_reclaim_folio(phys: u64, _lock: &FolioLock<'_>) -> ReclaimMappin
     let Some(m) = (unsafe { locked_mapping(phys) }) else {
         return ReclaimMapping::NotReady;
     };
-    if m.has_flag(AS_UNEVICTABLE) {
+    if m.has_flag(AsFlags::UNEVICTABLE) {
         return ReclaimMapping::Unevictable;
     }
-    let is_shmem = m.has_flag(AS_SHMEM);
+    let is_shmem = m.has_flag(AsFlags::SHMEM);
     let Some(inode) = host_igrab(m) else {
         return ReclaimMapping::NotReady;
     };
@@ -1616,7 +1642,7 @@ pub fn remove_mapping(m: &AddressSpace, phys: u64, index: u64, swap: Option<Swap
         if state_ok && pg.try_freeze_refcount(2, 0) {
             match swap {
                 Some(e) => {
-                    let old = pages.store(index, super::shmem::xa_mk_swap(e), &mut || None);
+                    let old = pages.store(index, super::shmem::xa_mk_swap(e), None);
                     debug_assert_eq!(old, Some(phys));
                     crate::sync::Sole::sole_add(&m.swapped, 1);
                 }

@@ -1,7 +1,4 @@
-//! Unified sequence-file abstraction (Linux `fs/seq_file.c`).
-//!
-//! Combines the three previously separate sequence buffers (`proc/seq.rs`,
-//! `proc/pid.rs`, and `kernfs/vfs.rs`) onto one abstraction:
+//! Sequence files (Linux `fs/seq_file.c`), shared by procfs and kernfs:
 //! - [`SeqBuf`]: fixed-capacity, non-allocating `fmt::Write` buffer for
 //!   generators that may run under a spin lock or an RCU read guard. On
 //!   overflow the buffer is dropped and regenerated at twice the capacity.
@@ -21,7 +18,7 @@ use crate::fs::iov_iter::IovDest;
 use crate::sync::Mutex;
 
 /// Initial buffer capacity (Linux `seq_buf_alloc`'s `PAGE_SIZE`).
-const FIRST: usize = 4096;
+const FIRST: usize = crate::mm::PAGE_SIZE as usize;
 
 /// A fixed-capacity text buffer (Linux `struct seq_file`'s `buf`/`size`/`count`).
 ///
@@ -44,6 +41,17 @@ impl SeqBuf {
             overflow: false,
             pad_until: 0,
         }
+    }
+
+    /// [`Self::with_size`] for a size the caller's data sets: ENOMEM
+    pub fn try_with_size(size: usize) -> Result<Self, KernelError> {
+        let mut buf = Vec::new();
+        crate::util::kmem::try_reserve(&mut buf, size)?;
+        Ok(Self {
+            buf,
+            overflow: false,
+            pad_until: 0,
+        })
     }
 
     /// True if a write did not fit and the caller should retry with a larger buffer
@@ -313,6 +321,17 @@ mod tests {
         assert_eq!(m.buf, b"ab      \nlong\n");
     }
 
+    /// A buffer of a size the caller's data sets holds that much and
+    /// no more.
+    #[test]
+    fn try_with_size_is_fixed() {
+        let mut m = SeqBuf::try_with_size(4).unwrap();
+        assert!(m.write_str("abcd").is_ok());
+        assert!(m.write_str("e").is_err());
+        assert!(m.has_overflowed());
+        assert_eq!(m.into_vec(), b"abcd");
+    }
+
     /// A write that does not fit is dropped whole and marks overflow.
     #[test]
     fn overflow_drops_the_write() {
@@ -409,5 +428,13 @@ mod tests {
         assert!(out.starts_with(b"item-0000\n"));
         assert!(out.ends_with(b"item-0599\n"));
         assert_eq!(ops.stops.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn try_with_size_uses_kmem_bounds() {
+        assert_eq!(
+            SeqBuf::try_with_size(crate::util::kmem::MAX_KMALLOC + 1).err(),
+            Some(KernelError::OutOfMemory)
+        );
     }
 }

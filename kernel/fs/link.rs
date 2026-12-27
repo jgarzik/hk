@@ -10,7 +10,7 @@ use crate::fs::namei::{
 };
 use crate::fs::{
     InodeRef, KernelError, LookupFlags, MAY_WRITE, Path, dac, is_subdir, lock_rename,
-    lock_two_nondirs, lookup_one,
+    lock_rename_children, lookup_excl, lookup_one,
 };
 use crate::uaccess::{UserPtr, UserSlice};
 use crate::util::error::KernelResult;
@@ -18,29 +18,14 @@ use crate::util::error::KernelResult;
 use super::file::flags::{AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW};
 use super::mount::MountRef;
 
-// =============================================================================
 // symlink, symlinkat syscalls
-// =============================================================================
 
-/// sys_symlink - create a symbolic link
-///
-/// Creates a symbolic link named linkpath pointing to target.
-///
-/// # Arguments
-/// * `target_ptr` - User pointer to target path string
-/// * `linkpath_ptr` - User pointer to link path string
-///
+/// sys_symlink - create a symbolic link named linkpath pointing to target
 pub fn sys_symlink(target_ptr: UserPtr<u8>, linkpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_symlinkat(target_ptr, AT_FDCWD, linkpath_ptr)
 }
 
 /// sys_symlinkat - create a symbolic link relative to directory fd
-///
-/// # Arguments
-/// * `target_ptr` - User pointer to target path string
-/// * `newdirfd` - Directory fd for linkpath, or AT_FDCWD
-/// * `linkpath_ptr` - User pointer to link path string
-///
 ///
 /// Linux do_symlinkat: the target is a name too (ENOENT if empty), the
 /// link a new name (filename_create); a file system without symlinks
@@ -65,21 +50,12 @@ pub(super) fn no_op_eperm(e: KernelError) -> KernelError {
     }
 }
 
-// =============================================================================
 // readlink, readlinkat syscalls
-// =============================================================================
 
 /// sys_readlink - read value of a symbolic link
 ///
-/// Reads the target of a symbolic link into a buffer.
-///
-/// # Arguments
-/// * `path_ptr` - User pointer to path string
-/// * `buf_ptr` - User buffer to store the target
-/// * `bufsiz` - Size of the buffer
-///
-/// # Returns
-/// Number of bytes placed in buffer (not null-terminated)
+/// Returns the number of bytes placed in the buffer (not
+/// NUL-terminated).
 pub fn sys_readlink(
     path_ptr: UserPtr<u8>,
     buf_ptr: UserPtr<u8>,
@@ -90,14 +66,7 @@ pub fn sys_readlink(
 
 /// sys_readlinkat - read value of a symbolic link relative to directory fd
 ///
-/// # Arguments
-/// * `dirfd` - Directory fd for relative paths, or AT_FDCWD
-/// * `path_ptr` - User pointer to path string
-/// * `buf_ptr` - User buffer to store the target
-/// * `bufsiz` - Size of the buffer
-///
-/// # Returns
-/// Number of bytes placed in buffer (not null-terminated)
+/// Returns the number of bytes placed in the buffer.
 ///
 /// Linux do_readlinkat: bufsiz is an int (<= 0 is EINVAL); an empty path
 /// names dirfd itself (an O_PATH symlink), which if no symlink is ENOENT,
@@ -144,18 +113,9 @@ pub fn sys_readlinkat(
     Ok(n)
 }
 
-// =============================================================================
 // link, linkat syscalls
-// =============================================================================
 
-/// sys_link - create a hard link
-///
-/// Creates a new name for an existing file.
-///
-/// # Arguments
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newpath_ptr` - User pointer to new path
-///
+/// sys_link - create a hard link: a new name for an existing file
 pub fn sys_link(oldpath_ptr: UserPtr<u8>, newpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_linkat(AT_FDCWD, oldpath_ptr, AT_FDCWD, newpath_ptr, 0)
 }
@@ -193,14 +153,8 @@ fn link_source(dirfd: i32, path_ptr: UserPtr<u8>, flags: i32) -> KernelResult<Pa
 
 /// sys_linkat - create a hard link relative to directory fds
 ///
-/// # Arguments
-/// * `olddirfd` - Directory fd for oldpath, or AT_FDCWD
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newdirfd` - Directory fd for newpath, or AT_FDCWD
-/// * `newpath_ptr` - User pointer to new path
-/// * `flags` - AT_SYMLINK_FOLLOW to follow a final symlink in oldpath,
-///   AT_EMPTY_PATH to link `olddirfd` itself
-///
+/// `flags`: AT_SYMLINK_FOLLOW to follow a final symlink in oldpath,
+/// AT_EMPTY_PATH to link `olddirfd` itself.
 pub fn sys_linkat(
     olddirfd: i32,
     oldpath_ptr: UserPtr<u8>,
@@ -233,18 +187,12 @@ pub fn sys_linkat(
     Ok(())
 }
 
-// =============================================================================
 // unlink, unlinkat syscalls
-// =============================================================================
 
 /// sys_unlink - delete a name from the filesystem
 ///
 /// Removes a directory entry for a file. If this was the last link to the file
 /// and no processes have it open, the file is deleted.
-///
-/// # Arguments
-/// * `pathname_ptr` - User pointer to path string
-///
 pub fn sys_unlink(pathname_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_unlinkat(AT_FDCWD, pathname_ptr, 0)
 }
@@ -252,12 +200,6 @@ pub fn sys_unlink(pathname_ptr: UserPtr<u8>) -> KernelResult<()> {
 /// sys_unlinkat - delete a name relative to a directory file descriptor
 ///
 /// If AT_REMOVEDIR is specified in flags, performs rmdir instead of unlink.
-///
-/// # Arguments
-/// * `dirfd` - Directory file descriptor, or AT_FDCWD for current directory
-/// * `pathname_ptr` - User pointer to path string
-/// * `flags` - Flags (AT_REMOVEDIR to remove directory)
-///
 ///
 /// Linux unlinkat + do_unlinkat: only AT_REMOVEDIR is a flag; a last
 /// name of "/", "." or ".." is EISDIR
@@ -276,9 +218,7 @@ pub fn sys_unlinkat(dirfd: i32, pathname_ptr: UserPtr<u8>, flags: i32) -> Kernel
     delete_entry(&p, false)
 }
 
-// =============================================================================
 // rename, renameat, renameat2 syscalls
-// =============================================================================
 
 /// renameat2 flags (Linux include/uapi/linux/fs.h)
 pub const RENAME_NOREPLACE: u32 = 1 << 0;
@@ -295,23 +235,11 @@ fn rename_flags_ok(flags: u32) -> bool {
 }
 
 /// sys_rename - rename a file
-///
-/// # Arguments
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newpath_ptr` - User pointer to new path
-///
 pub fn sys_rename(oldpath_ptr: UserPtr<u8>, newpath_ptr: UserPtr<u8>) -> KernelResult<()> {
     sys_renameat2(AT_FDCWD, oldpath_ptr, AT_FDCWD, newpath_ptr, 0)
 }
 
 /// sys_renameat - rename a file relative to directory fds
-///
-/// # Arguments
-/// * `olddirfd` - Directory fd for oldpath, or AT_FDCWD
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newdirfd` - Directory fd for newpath, or AT_FDCWD
-/// * `newpath_ptr` - User pointer to new path
-///
 pub fn sys_renameat(
     olddirfd: i32,
     oldpath_ptr: UserPtr<u8>,
@@ -321,15 +249,7 @@ pub fn sys_renameat(
     sys_renameat2(olddirfd, oldpath_ptr, newdirfd, newpath_ptr, 0)
 }
 
-/// sys_renameat2 - rename a file with flags
-///
-/// # Arguments
-/// * `olddirfd` - Directory fd for oldpath, or AT_FDCWD
-/// * `oldpath_ptr` - User pointer to existing path
-/// * `newdirfd` - Directory fd for newpath, or AT_FDCWD
-/// * `newpath_ptr` - User pointer to new path
-/// * `flags` - RENAME_NOREPLACE, RENAME_EXCHANGE, etc.
-///
+/// sys_renameat2 - rename a file with flags (RENAME_*)
 pub fn sys_renameat2(
     olddirfd: i32,
     oldpath_ptr: UserPtr<u8>,
@@ -401,20 +321,12 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
         tflags = LookupBits::empty();
     }
     tflags.set(LookupBits::EXCL, flags & RENAME_NOREPLACE != 0);
-    let dst = lookup_one(np, nname, tflags)
-        .ok()
-        .filter(|d| d.get_inode().is_some());
+    // The target must exist for EXCHANGE (ENOENT) and must not for
+    // NOREPLACE (EEXIST); a lookup that fails otherwise (a name too
+    // long, a removed directory) fails the rename
+    let dst = lookup_excl(np, nname, tflags)?;
     let dinode = dst.as_ref().and_then(|d| d.get_inode());
     let is_dir = sinode.mode().is_dir();
-
-    // The target must exist for EXCHANGE and must not for NOREPLACE
-    // (Linux __start_renaming)
-    if flags & RENAME_EXCHANGE != 0 && dinode.is_none() {
-        return Err(KernelError::NotFound);
-    }
-    if flags & RENAME_NOREPLACE != 0 && dinode.is_some() {
-        return Err(KernelError::AlreadyExists);
-    }
 
     // lock_rename's trap (Linux __start_renaming): the source may not
     // be an ancestor of the new parent (moving a directory into its own
@@ -491,13 +403,15 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
         }
     }
 
-    // The link counts that change, under their inodes' locks (Linux
-    // lock_two_nondirectories); a directory being replaced is locked
-    // too (Linux vfs_rename), so a mount on it is either seen here or
-    // refused for the dead directory
+    // The children's locks (Linux vfs_rename): a directory whose ".."
+    // the file system rewrites (the source moving to another parent,
+    // the target of a cross-directory exchange), a directory being
+    // replaced (so a mount on it is either seen here or refused for the
+    // dead directory), and the non-directories, whose link counts
+    // change
     let dead = dinode.as_ref().filter(|d| !exchange && d.mode().is_dir());
-    let nondirs = lock_two_nondirs(Some(&sinode), dinode.as_ref());
-    let dead_lock = dead.map(|d| d.lock());
+    let cross = !InodeRef::ptr_eq(odir, ndir);
+    let children = lock_rename_children(&sinode, dinode.as_ref(), cross, exchange);
     // Linux vfs_rename: neither side may be a mountpoint here
     let r = if super::mount::is_local_mountpoint(&src)
         || dst.as_ref().is_some_and(super::mount::is_local_mountpoint)
@@ -520,8 +434,7 @@ fn rename_locked(old: Side<'_>, new: Side<'_>, flags: u32) -> Result<(), KernelE
     }
     // The times are the filesystem's (Linux simple_rename_timestamp
     // in ->rename)
-    drop(dead_lock);
-    drop(nondirs);
+    drop(children);
     r?;
     // The dentries follow the rename: whoever holds one (a cwd, an fd,
     // a mountpoint) sees the new place

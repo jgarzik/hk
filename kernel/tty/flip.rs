@@ -3,18 +3,25 @@
 //! A UART interrupt handler queues received bytes in its tty's flip
 //! buffer (`Tty.flip`, an IrqSpinlock ring) and pushes them
 //! (`tty_flip_buffer_push`): the port's work item (`Tty.flip_work`,
-//! Linux `tty_bufhead.work`) runs on `SYSTEM_WQ` in thread context and
-//! feeds them to the line discipline, where echo may write the UART and
-//! signals may be sent (neither is possible in the handler). The same
+//! Linux `tty_bufhead.work`) runs on `SYSTEM_UNBOUND_WQ` in thread context
+//! and feeds them to the line discipline, where echo may write the UART
+//! and signals may be sent (neither is possible in the handler). The same
 //! work item sends the SIGIO of a write wakeup that came from a TX
-//! interrupt (`Tty::write_wakeup`).
+//! interrupt (`Tty::write_wakeup`). It has that workqueue and not
+//! `SYSTEM_WQ` because a poll of the tty waits for it (`flush_work`), and
+//! io_uring and aio poll from `SYSTEM_WQ` items (Linux: system_unbound_wq).
+//!
+//! A hangup the driver asks for (carrier lost) has a work item of its
+//! own on `SYSTEM_WQ` (`Tty.hangup_work`, Linux `tty->hangup_work`,
+//! tty_hangup): a reader waits for the buffer work under `read_lock`,
+//! and a hangup takes `files`, which is never taken under it.
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 
 use super::{Tty, n_tty};
 use crate::sync::IrqSpinlock;
-use crate::task::workqueue::{self, SYSTEM_WQ, Work};
+use crate::task::workqueue::{self, SYSTEM_UNBOUND_WQ, SYSTEM_WQ, Work};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box_array};
 
@@ -113,11 +120,11 @@ impl Flip {
     }
 }
 
-/// Queue `tty`'s flip work item on `SYSTEM_WQ` (IRQ-safe, no allocation).
+/// Queue `tty`'s flip work item on `SYSTEM_UNBOUND_WQ` (IRQ-safe, no allocation).
 #[inline]
 fn schedule(tty: &Tty) {
     if let Some(work) = tty.flip_work.get() {
-        SYSTEM_WQ.queue_work(Arc::clone(work));
+        SYSTEM_UNBOUND_WQ.queue_work(Arc::clone(work));
     }
 }
 
@@ -129,23 +136,46 @@ pub fn flush_work(tty: &Tty) {
     }
 }
 
-/// Initialize the per-port flip work item for a tty. Captures only a
-/// `Weak<Tty>` so dropping the tty never leaks or forms a reference cycle.
+/// Wait for `tty`'s hangup work and then its flip work, queued or
+/// running, to finish (Linux release_tty: `flush_work(&tty->hangup_work)`
+/// and tty_buffer_cancel_work): a driver going away calls it, once its
+/// interrupt can queue neither any more, so that no hangup and no input
+/// reaches its port afterwards. Sleeps; no lock held, and not from a
+/// `SYSTEM_WQ` item.
+pub fn flush_works(tty: &Tty) {
+    if let Some(work) = tty.hangup_work.get() {
+        let _ = workqueue::flush_work(work);
+    }
+    flush_work(tty);
+}
+
+/// Initialize the per-port flip work item and the hangup work item for
+/// a tty. Each captures only a `Weak<Tty>` so dropping the tty never
+/// leaks or forms a reference cycle.
 pub fn register(tty: &Arc<Tty>) -> Result<(), KernelError> {
     let weak = Arc::downgrade(tty);
     let work = try_arc(IrqSpinlock::new(Work::try_new(move || {
         let Some(tty) = weak.upgrade() else {
             return;
         };
-        tty.deferred_hangup();
         tty.deferred_wakeup();
         if flush_to_ldisc(&tty) && tty.pty().is_some() {
             tty.driver.unthrottle(&tty);
         }
     })?))?;
+    let weak = Arc::downgrade(tty);
+    let hangup = try_arc(IrqSpinlock::new(Work::try_new(move || {
+        if let Some(tty) = weak.upgrade() {
+            tty.deferred_hangup();
+        }
+    })?))?;
     tty.flip_work.call_once(|| work);
-    if !flip_empty(tty) || tty.has_wakeup_due() || tty.has_hangup_due() {
+    tty.hangup_work.call_once(|| hangup);
+    if !flip_empty(tty) || tty.has_wakeup_due() {
         schedule(tty);
+    }
+    if tty.has_hangup_due() {
+        kick_hangup(tty);
     }
     Ok(())
 }
@@ -160,7 +190,7 @@ pub fn receive(tty: &Tty, bytes: &[u8]) {
     schedule(tty);
 }
 
-/// Insert up to available flip space and push to `SYSTEM_WQ` (for ptys):
+/// Insert up to available flip space and push to `SYSTEM_UNBOUND_WQ` (for ptys):
 /// returns the count inserted.
 pub fn receive_partial(tty: &Tty, bytes: &[u8]) -> usize {
     if bytes.is_empty() {
@@ -255,7 +285,11 @@ pub fn kick_wakeup(tty: &Tty) {
 }
 
 /// A tty's carrier-loss hangup is due from an interrupt handler or modem
-/// status check (`Tty::carrier_lost`): its flip work runs `hangup(false)`
+/// status check (`Tty::carrier_lost`): its hangup work runs
+/// `hangup(false)` (Linux tty_hangup: schedule_work). IRQ-safe, no
+/// allocation.
 pub fn kick_hangup(tty: &Tty) {
-    schedule(tty);
+    if let Some(work) = tty.hangup_work.get() {
+        SYSTEM_WQ.queue_work(Arc::clone(work));
+    }
 }

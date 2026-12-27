@@ -65,13 +65,9 @@ use crate::fs::file::{File, FileOps, RwFlags, flags};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::fasync::{FasyncList, POLL_IN, POLL_OUT, fasync_helper, kill_fasync};
 use crate::io::poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
-use crate::mm::cache::filemap::PAGE_SIZE;
+use crate::mm::PAGE_SIZE;
 use crate::sync::waitqueue::WaitQueue;
 use crate::task::UcountsRef;
-
-/// Pipe buffer size (matches Linux PIPE_BUF for atomic writes)
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const PIPE_BUF: usize = 4096;
 
 /// Buffer slots of a new pipe (Linux PIPE_DEF_BUFFERS)
 pub const PIPE_DEF_BUFFERS: usize = 16;
@@ -119,7 +115,7 @@ fn round_pipe_size(size: u64) -> usize {
     if size > 1 << 31 {
         return 0;
     }
-    (size as usize).max(PAGE_SIZE).next_power_of_two()
+    (size as usize).max(PAGE_SIZE as usize).next_power_of_two()
 }
 
 /// /proc/sys/fs/pipe-* (Linux fs/pipe.c fs_pipe_sysctls)
@@ -167,20 +163,10 @@ pub static PIPE_CTLS: &[crate::sysctl::Ctl] = &[
 
 /// Pipe buffer flags
 pub mod pipe_buf_flags {
-    /// Page is in LRU (can be reclaimed)
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const LRU: u32 = 0x01;
-    /// Page was atomically mapped
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const ATOMIC: u32 = 0x02;
-    /// User donated this page (for vmsplice with SPLICE_F_GIFT)
-    pub const GIFT: u32 = 0x04;
     /// Pages are a packet (for packet mode)
     pub const PACKET: u32 = 0x08;
     /// Can merge with previous buffer
     pub const CAN_MERGE: u32 = 0x10;
-    /// This buffer was created by the kernel (owned)
-    pub const OWNED: u32 = 0x20;
 }
 
 /// A page of pipe data (Linux the page of a pipe_buffer): shared by
@@ -247,10 +233,6 @@ impl PipeBuffer {
 
     /// Release the page reference
     pub fn release(&mut self) {
-        if let Some(ref page) = self.page {
-            // The Arc counts every buffer sharing the page (tee)
-            let _ = page;
-        }
         self.page = None;
         self.offset = 0;
         self.len = 0;
@@ -389,17 +371,16 @@ impl PipeInner {
             }
             self.total_len += written;
         }
-        let flags = pipe_buf_flags::OWNED
-            | if packet {
-                pipe_buf_flags::PACKET
-            } else {
-                pipe_buf_flags::CAN_MERGE
-            };
+        let flags = if packet {
+            pipe_buf_flags::PACKET
+        } else {
+            pipe_buf_flags::CAN_MERGE
+        };
         while !from.is_empty() && !self.is_full() {
             let Some(mut page) = allocate_pipe_page() else {
                 return (written, Some(KernelError::OutOfMemory));
             };
-            let n = from.len().min(PAGE_SIZE);
+            let n = from.len().min(PAGE_SIZE as usize);
             let Some(inner) = Arc::get_mut(&mut page) else {
                 return (written, Some(KernelError::OutOfMemory));
             };
@@ -424,7 +405,7 @@ impl PipeInner {
     /// has room for all of it; the bytes copied, EFAULT if the copy came
     /// up short (nothing is kept)
     fn merge_from(&mut self, from: &mut IovSource<'_>) -> Result<usize, KernelError> {
-        let chars = from.len() & (PAGE_SIZE - 1);
+        let chars = from.len() & (PAGE_SIZE as usize - 1);
         if chars == 0 {
             return Ok(0);
         }
@@ -432,7 +413,7 @@ impl PipeInner {
             return Ok(0);
         };
         let off = (buf.offset + buf.len) as usize;
-        if buf.flags & pipe_buf_flags::CAN_MERGE == 0 || off + chars > PAGE_SIZE {
+        if buf.flags & pipe_buf_flags::CAN_MERGE == 0 || off + chars > PAGE_SIZE as usize {
             return Ok(0);
         }
         // Only merge into an unshared buffer (`Arc::get_mut` proves exclusivity).
@@ -546,8 +527,10 @@ impl Pipe {
         let user = crate::task::current_ucounts();
         let max_size = PIPE_MAX_SIZE.load(Ordering::Relaxed);
         let mut slots = PIPE_DEF_BUFFERS;
-        if slots * PAGE_SIZE > max_size && !crate::task::capable(crate::task::CAP_SYS_RESOURCE) {
-            slots = max_size / PAGE_SIZE;
+        if slots * PAGE_SIZE as usize > max_size
+            && !crate::task::capable(crate::task::CAP_SYS_RESOURCE)
+        {
+            slots = max_size / PAGE_SIZE as usize;
         }
         let mut user_bufs = account_pipe_buffers(&user, 0, slots);
         if over(&PIPE_USER_PAGES_SOFT, user_bufs) && unprivileged() {
@@ -585,7 +568,7 @@ impl Pipe {
     /// F_GETPIPE_SZ: the pipe's size in bytes (Linux pipe_fcntl:
     /// max_usage pages)
     pub fn size(&self) -> usize {
-        self.lock().max_usage() * PAGE_SIZE
+        self.lock().max_usage() * PAGE_SIZE as usize
     }
 
     /// F_SETPIPE_SZ (Linux pipe_set_size): `arg` rounded up to a power
@@ -596,7 +579,7 @@ impl Pipe {
     /// are woken
     pub fn set_size(&self, arg: u64) -> Result<usize, KernelError> {
         let size = round_pipe_size(arg);
-        let slots = size / PAGE_SIZE;
+        let slots = size / PAGE_SIZE as usize;
         if slots == 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -622,7 +605,7 @@ impl Pipe {
             return Err(e);
         }
         self.max_usage.store(g.max_usage(), Ordering::Relaxed);
-        let n = g.max_usage() * PAGE_SIZE;
+        let n = g.max_usage() * PAGE_SIZE as usize;
         drop(g);
         self.wait_queue.wake_all();
         Ok(n)
@@ -956,6 +939,14 @@ impl FileOps for PipeReadFileOps {
         Err(KernelError::IllegalSeek)
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
     fn as_any(&self) -> &dyn core::any::Any {
         self
     }
@@ -982,7 +973,7 @@ impl FileOps for PipeReadFileOps {
         pipe_read(pipe_of(file)?, to, nonblock)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(pipe) = file.private_ref::<Pipe>() else {
             return POLLERR;
         };
@@ -1000,8 +991,10 @@ impl FileOps for PipeReadFileOps {
         if !pipe.ring_empty() {
             mask |= POLLIN | POLLRDNORM;
         }
-        // Write end closed: EOF once drained
-        if !has_writers && mask == 0 {
+        // No writer left (Linux pipe_poll: EPOLLHUP whenever writers is
+        // 0, with EPOLLIN while data is buffered; an anonymous pipe has
+        // always had one, so a FIFO's w_counter test does not apply)
+        if !has_writers {
             mask |= POLLHUP;
         }
         mask
@@ -1029,6 +1022,14 @@ static PIPE_WRITE_FOPS: PipeWriteFileOps = PipeWriteFileOps;
 impl FileOps for PipeWriteFileOps {
     fn llseek(&self, _file: &File, _offset: i64, _whence: i32) -> Result<u64, KernelError> {
         Err(KernelError::IllegalSeek)
+    }
+
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn core::any::Any {
@@ -1060,7 +1061,7 @@ impl FileOps for PipeWriteFileOps {
         pipe_write(pipe_of(file)?, from, nonblock, packet)
     }
 
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Some(pipe) = file.private_ref::<Pipe>() else {
             return POLLERR;
         };
@@ -1097,9 +1098,7 @@ impl FileOps for PipeWriteFileOps {
     }
 }
 
-// =============================================================================
 // Pipe Creation
-// =============================================================================
 
 /// FIONREAD: the bytes buffered, under the pipe's lock (Linux
 /// pipe_ioctl); anything else ENOTTY
@@ -1118,9 +1117,7 @@ pub fn pipe_of(file: &File) -> Result<&Pipe, KernelError> {
         .ok_or(KernelError::BadFd)
 }
 
-// =============================================================================
 // FIFOs (Linux fs/pipe.c fifo_open)
-// =============================================================================
 
 /// An open FIFO: its inode's pipe, and the write-open count when it was
 /// opened (POLLHUP needs a writer to have come and gone since)
@@ -1313,9 +1310,17 @@ impl FileOps for FifoFileOps {
         Err(KernelError::IllegalSeek)
     }
 
+    fn seekable(&self, _file: &File) -> bool {
+        false
+    }
+
+    fn positional(&self, _file: &File) -> bool {
+        false
+    }
+
     /// Linux pipe_poll for a FIFO: POLLHUP only once a writer has come
     /// and gone since this reader opened
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         let Ok(f) = fifo_of(file) else {
             return POLLERR;
         };
@@ -1440,16 +1445,14 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
         fsuid,
         fsgid,
         0,
-        crate::time::TIMEKEEPER.current_time(),
+        crate::fs::inode::current_time(),
         Some(&PIPEFS.sb()?),
         &NULL_INODE_OPS,
     ))?;
     PIPEFS.path("", inode)
 }
 
-// =============================================================================
 // FD flags
-// =============================================================================
 
 /// File descriptor flag: close on exec
 pub const FD_CLOEXEC: u32 = 1;

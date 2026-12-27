@@ -33,7 +33,9 @@ use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::abi::*;
-use super::req::{ArmedTail, IoReq, IssueFlags, IssueResult, OpData, TimeoutPrep, done};
+use super::req::{
+    ArmedTail, IoReq, IssueFlags, IssueResult, OpData, TimeoutPrep, chain_holds_ring, done,
+};
 use super::tctx::{Tctx, tctx};
 use super::{Cq, IoRing, Submit};
 use crate::fs::FileRef;
@@ -75,6 +77,10 @@ pub struct TimeoutArm {
     sqe_flags: u8,
     /// True if a linked chain tail was attached when armed (immutable).
     has_tail: bool,
+    /// A request of that tail holds an io_uring file (Linux
+    /// io_match_linked: REQ_F_INFLIGHT; immutable): its task's exit
+    /// ends the timeout, whoever stays
+    tracked: bool,
     /// Whether the linked tail should continue (`true`) or cancel (`false`),
     /// stored under `IoRing.cq` before moving to `cq.reap_timeouts`.
     tail_continue: AtomicBool,
@@ -108,6 +114,7 @@ impl TimeoutArm {
         prep: TimeoutPrep,
         sqe_flags: u8,
         has_tail: bool,
+        tracked: bool,
     ) -> KernelResult<Arc<Self>> {
         let arm = try_arc(Self {
             link: Link::new(),
@@ -119,6 +126,7 @@ impl TimeoutArm {
             etime_success: prep.etime_success,
             sqe_flags,
             has_tail,
+            tracked,
             tail_continue: AtomicBool::new(false),
             tail: Mutex::new(None),
             done: AtomicBool::new(false),
@@ -162,7 +170,7 @@ fn timeout_fire(t: &HrTimer) {
     // SAFETY: `t.data()` was set to `Arc::as_ptr(&arm)` in `TimeoutArm::new`,
     // and every teardown/drop path waits out running callbacks via
     // `HrTimer::cancel_sync()` before freeing `TimeoutArm` or its `IoRing`.
-    let arm = unsafe { &*(t.data() as *const TimeoutArm) };
+    let arm = unsafe { &*(crate::util::addr::word::<TimeoutArm>(t.data() as u64).cast_const()) };
     if arm.done.load(Ordering::Acquire) {
         return;
     }
@@ -207,9 +215,9 @@ fn timeout_fire(t: &HrTimer) {
     }
 }
 
-/// Validate a `__kernel_timespec` `[tv_sec, tv_nsec]` and compute
-/// `(HrClock, deadline_ns)`.
-pub fn parse_timespec(sec: i64, nsec: i64, op_flags: u32) -> KernelResult<(HrClock, u64)> {
+/// The timeout flags, which Linux __io_timeout_prep checks before it
+/// reads the timespec
+fn check_flags(op_flags: u32) -> KernelResult<()> {
     if op_flags & !TIMEOUT_VALID_FLAGS != 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -217,6 +225,13 @@ pub fn parse_timespec(sec: i64, nsec: i64, op_flags: u32) -> KernelResult<(HrClo
     if op_flags & IORING_TIMEOUT_BOOTTIME != 0 && op_flags & IORING_TIMEOUT_REALTIME != 0 {
         return Err(KernelError::InvalidArgument);
     }
+    Ok(())
+}
+
+/// Validate a `__kernel_timespec` `[tv_sec, tv_nsec]` and compute
+/// `(HrClock, deadline_ns)`.
+pub fn parse_timespec(sec: i64, nsec: i64, op_flags: u32) -> KernelResult<(HrClock, u64)> {
+    check_flags(op_flags)?;
     let ts = LinuxTimespec {
         tv_sec: sec,
         tv_nsec: nsec,
@@ -243,12 +258,13 @@ pub fn prep_timeout(
     sqe: &IoUringSqe,
     _file: Option<&FileRef>,
 ) -> KernelResult<OpData> {
-    if sqe.addr == 0 || sqe.buf_index != 0 || sqe.splice_fd_in != 0 {
+    if sqe.buf_index != 0 || sqe.len != 1 || sqe.splice_fd_in != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if sqe.flags & IOSQE_FIXED_FILE != 0 {
         return Err(KernelError::InvalidArgument);
     }
+    check_flags(sqe.op_flags)?;
     let ts = LinuxTimespec::read_user(UserPtr::new(sqe.addr))?;
     let (clock, deadline) = parse_timespec(ts.tv_sec, ts.tv_nsec, sqe.op_flags)?;
     Ok(OpData::Timeout(TimeoutPrep {
@@ -271,7 +287,7 @@ pub fn issue_timeout(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) -
 /// onto the [`TimeoutArm`] and dispatched in thread context on expiry/count/cancel.
 pub(super) fn issue_timeout_with_tail(
     req: IoReq,
-    _flags: IssueFlags,
+    flags: IssueFlags,
     held: Option<&mut Submit>,
     tail_rev: &mut Vec<IoReq>,
 ) -> IssueResult {
@@ -311,6 +327,7 @@ pub(super) fn issue_timeout_with_tail(
         prep,
         req.sqe_flags,
         has_tail,
+        chain_holds_ring(tail_rev),
     ) {
         Ok(a) => a,
         Err(e) => return done(Err(e)),
@@ -347,7 +364,7 @@ pub(super) fn issue_timeout_with_tail(
     };
     if closed {
         if let Some(tail) = arm.tail.lock().take() {
-            tail.dispatch(false);
+            tail.restore(tail_rev, flags.contains(IssueFlags::WORKER));
         }
         return done(Err(KernelError::Canceled));
     }
@@ -475,7 +492,7 @@ pub fn cancel_timeouts(ring: &IoRing, target: u64, all: bool) -> i32 {
 
 /// Cancel every armed [`TimeoutArm`] on `ring` submitted by `owner` (called on
 /// task exit/exec via `Tctx::cancel`).
-pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx) {
+pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx, all: bool) {
     reap_done_timeouts(ring);
     let mut cancelled = 0u32;
     let mut removed = ArcList::<TimeoutAdapter>::new();
@@ -483,7 +500,10 @@ pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx) {
         let mut cq = ring.cq.lock();
         let mut keep = ArcList::<TimeoutAdapter>::new();
         while let Some(arm) = cq.timeouts.pop_front() {
-            if arm.owner_tctx.strong_count() > 0 && core::ptr::eq(arm.owner_tctx.as_ptr(), owner) {
+            let mine = arm.owner_tctx.strong_count() > 0
+                && core::ptr::eq(arm.owner_tctx.as_ptr(), owner)
+                && (all || arm.tracked);
+            if mine {
                 if !arm.done.swap(true, Ordering::AcqRel) {
                     let _ = arm.timer.try_cancel();
                     if arm.has_tail {

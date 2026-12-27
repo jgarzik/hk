@@ -450,6 +450,17 @@ fn test_fs_connect_errors() {
     t.eq(b"listen dgram", sys_listen(d, 1), EOPNOTSUPP);
     t.eq(b"listen unbound", sys_listen(c, 1), EINVAL);
     t.eq(b"accept unlistened", sys_accept(i), EINVAL);
+    // A listener shut down for receiving: EINVAL for one that would
+    // wait, but one that does not wait only finds no connection
+    // (skb_recv_datagram)
+    for (ty, want) in [(SOCK_STREAM, EINVAL), (SOCK_STREAM | SOCK_NONBLOCK, EAGAIN)] {
+        let shut: &[u8] = b"/tmp/ux_shut";
+        let l = listener(ty, &sun_path(shut), 1);
+        t.eq(b"SHUT_RD", sys_shutdown(l, SHUT_RD), 0);
+        t.eq(b"accept after SHUT_RD", sys_accept(l), want);
+        close(l);
+        unlink(shut);
+    }
     for p in [reg, nod, dg, idle] {
         unlink(p);
     }

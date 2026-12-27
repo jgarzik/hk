@@ -34,9 +34,10 @@
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::arch::paging::{VMALLOC_AREA, VMALLOC_AREA_SIZE};
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
+use crate::util::bitmap;
 
-const PAGE_SIZE: u64 = 4096;
 /// Pages in the area
 const PAGES: usize = (VMALLOC_AREA_SIZE / PAGE_SIZE) as usize;
 const WORDS: usize = PAGES / 64;
@@ -131,13 +132,10 @@ impl<const W: usize> Map<W> {
     }
 
     fn set_used(&mut self, p: usize, n: usize, used: bool) {
-        for q in p..p + n {
-            let (w, b) = (q / 64, 1u64 << (q % 64));
-            if used {
-                self.used[w] |= b;
-            } else {
-                self.used[w] &= !b;
-            }
+        if used {
+            bitmap::set(&mut self.used, p, n);
+        } else {
+            bitmap::clear(&mut self.used, p, n);
         }
     }
 
@@ -145,9 +143,7 @@ impl<const W: usize> Map<W> {
     pub(crate) fn put(&mut self, p: usize, n: usize) {
         self.set_used(p, n, false);
         let c = self.cur;
-        for q in p..p + n {
-            self.dirty[c][q / 64] |= 1 << (q % 64);
-        }
+        bitmap::set(&mut self.dirty[c], p, n);
         self.nr_dirty[c] += n;
     }
 
@@ -308,40 +304,71 @@ fn drain_deferred() {
 }
 
 /// `size` bytes, page-aligned, from a context that may sleep; null if
-/// the area or memory is exhausted or the context is atomic
-pub fn alloc(size: usize) -> *mut u8 {
+/// the area or memory is exhausted or the context is atomic. With
+/// `Gfp::NOFAIL` in `gfp` (the heap's allocations that have no error
+/// path) only an atomic context gets null: the pages are NOFAIL, and
+/// the area and the page tables are tried again a tick later until
+/// they are had (Linux __vmalloc_node_range, __vmalloc_area_node).
+pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
+    use crate::mm::alloc::page_alloc::Gfp;
     if crate::sync::in_atomic() || size == 0 {
         return core::ptr::null_mut();
     }
-    drain_deferred();
+    let nofail = gfp.contains(Gfp::NOFAIL);
     let pages = size.div_ceil(PAGE_SIZE as usize);
-    // One more for the guard page
-    let Some(p) = take_range(pages + 1) else {
+    // More than the machine has, or than the area holds: no wait makes
+    // it fit (Linux __vmalloc_node_range: "exceeds total pages")
+    let ram = crate::FRAME_ALLOCATOR.stats().total_bytes / PAGE_SIZE;
+    if pages as u64 > ram || pages >= PAGES {
         return core::ptr::null_mut();
+    }
+    // One more for the guard page. Each round first puts back what
+    // interrupt handlers freed meanwhile (`free`): with the area full,
+    // theirs may be the only room there will be
+    let p = loop {
+        drain_deferred();
+        match take_range(pages + 1) {
+            Some(p) => break p,
+            None if nofail => wait_tick(),
+            None => return core::ptr::null_mut(),
+        }
     };
     // SAFETY: the pages (and guard page) just taken from AREA, ours
     // alone until put back
     let mut area = unsafe { VmArea::new(va_of(p), pages) };
-    // NOFAIL: the heap's large blocks (its only user), as its slab
-    // pages (`mm::alloc::slab`)
-    let gfp =
-        crate::mm::alloc::page_alloc::Gfp::KERNEL.with(crate::mm::alloc::page_alloc::Gfp::NOFAIL);
+    // The heap's large blocks (its only user), as its slab pages:
+    // one GFP rule for both (GFP_KERNEL here, where the caller may
+    // sleep; reclaim's reserves are the page allocator's to give)
+    let gfp = crate::mm::alloc::slab::heap_gfp() | Gfp::HEAP | gfp;
     for i in 0..pages {
-        let ok = crate::FRAME_ALLOCATOR.alloc_gfp(gfp).is_some_and(|pa| {
-            // SAFETY: a fresh frame, ours, handed to the area
-            let mapped = unsafe { area.map(i, pa) };
-            if !mapped {
-                crate::FRAME_ALLOCATOR.free(pa);
+        loop {
+            let ok = crate::FRAME_ALLOCATOR.alloc_gfp(gfp).is_some_and(|pa| {
+                // SAFETY: a fresh frame, ours, handed to the area
+                let mapped = unsafe { area.map(i, pa) };
+                if !mapped {
+                    crate::FRAME_ALLOCATOR.free(pa);
+                }
+                mapped
+            });
+            if ok {
+                break;
             }
-            mapped
-        });
-        if !ok {
-            unmap(&mut area, i);
-            AREA.lock().put(p, pages + 1);
-            return core::ptr::null_mut();
+            if !nofail {
+                unmap(&mut area, i);
+                AREA.lock().put(p, pages + 1);
+                return core::ptr::null_mut();
+            }
+            wait_tick();
         }
     }
-    area.base() as *mut u8
+    crate::util::addr::vmalloc(area.base())
+}
+
+/// Sleep a tick before a `Gfp::NOFAIL` step is tried again (Linux
+/// schedule_timeout_uninterruptible(1))
+fn wait_tick() {
+    use crate::task::sched::{get_ticks, sleep_current_until};
+    sleep_current_until(get_ticks() + 1);
 }
 
 /// Zeroed pages, virtually contiguous in the vmalloc area, that user
@@ -404,7 +431,7 @@ impl VmUser {
 
     /// The first page, to the kernel (as `alloc`'s pointer)
     pub fn base(&self) -> *mut u8 {
-        self.area.base() as *mut u8
+        crate::util::addr::vmalloc(self.area.base())
     }
 
     /// The frame of page `i` (None past the end)
@@ -451,10 +478,9 @@ fn release(mut area: VmArea) {
 /// `ptr` was returned by `alloc(size)`, is not used afterwards, and is
 /// freed once.
 pub unsafe fn free(ptr: *mut u8, size: usize) {
-    use crate::arch::{CurrentArch, PerCpuOps};
     debug_assert!(contains(ptr as u64) && (ptr as u64).is_multiple_of(PAGE_SIZE));
     let pages = size.div_ceil(PAGE_SIZE as usize);
-    if CurrentArch::interrupt_depth() == 0 {
+    if !crate::sync::in_interrupt() {
         // SAFETY: the block of `alloc(size)`, ours alone and unused (the
         // caller's guarantee)
         release(unsafe { VmArea::new(ptr as u64, pages) });

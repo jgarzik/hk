@@ -6,7 +6,8 @@
 //! This implementation follows the Linux cgroup v2 (unified hierarchy) model:
 //! - Single unified hierarchy
 //! - All controllers follow the same tree structure
-//! - Tasks can only be in leaf cgroups (no internal process constraint)
+//! - The no-internal-processes rule (tasks in leaf cgroups only) is not
+//!   enforced (BUGS.md, "cgroup controller application gaps")
 //!
 //! # Architecture
 //!
@@ -17,10 +18,10 @@
 //! # Controllers
 //!
 //! - `pids`: Limits number of tasks in a cgroup
-//! - `freezer`: Freeze/thaw task execution
-//! - `cpu`: CPU bandwidth limits and weights
-//! - `memory`: Memory usage limits and accounting
-//! - `io`: Block I/O bandwidth limits
+//! - `memory`: Memory usage limits and accounting (`mm/memcontrol.rs`)
+//! - `freezer`, `cpu`, `io`: `cgroup.freeze`, CPU bandwidth and weights,
+//!   and block I/O limits are stored and read back; nothing freezes or
+//!   throttles a task by them (BUGS.md, as above)
 
 use crate::fs::filesystems::kernfs::{KNode, KernfsRoot};
 use crate::sync::RwSem;
@@ -82,7 +83,6 @@ pub struct Cgroup {
     /// Only populated for controllers enabled on this cgroup
     subsys: RwSem<BTreeMap<ControllerType, Arc<CgroupSubsysState>>>,
 
-    /// Tasks currently in this cgroup (pid list for iteration)
     /// Member tasks, linked through `Task.cg_node` (Linux css_set->tasks
     /// under css_set_lock): nothing allocates to join
     tasks: SpinRwLock<crate::util::list::List<CgTask>>,
@@ -273,7 +273,7 @@ impl Cgroup {
         self.subsys
             .read()
             .iter()
-            .filter_map(|(&c, css)| Some((css.clone(), CGROUP_ROOT.get_controller(c)?)))
+            .map(|(&c, css)| (css.clone(), CGROUP_ROOT.get_controller(c)))
             .collect()
     }
 
@@ -356,63 +356,48 @@ impl Cgroup {
         }
     }
 
-    /// Simulate a populated count change in host unit tests (exercises the
-    /// exact same `update_populated_counts` + `flush_populated_notify` path).
-    #[cfg(test)]
-    pub(crate) fn test_bump_populated(&self, inc: bool) {
-        let (ns, mask, ov) = self.update_populated_counts(inc);
-        self.flush_populated_notify(ns, mask, ov);
-    }
-
     /// Removed by rmdir (Linux cgroup_is_dead)
     pub fn is_dead(&self) -> bool {
         self.dead.load(Ordering::Acquire)
     }
 
-    /// The member processes' ids (tgids, repeated per thread): sized
-    /// from the count, filled under the lock, again if it grew (Linux
-    /// cgroup.procs walks css_task_iter into a seq_file buffer)
-    pub fn task_tgids(&self) -> Vec<Pid> {
+    /// What `f` picks of each member task (Linux css_task_iter, into a
+    /// buffer): room for every member is made before the lock, the
+    /// buffer filled under it with nothing allocated, again if the list
+    /// grew in between; ENOMEM. `f` runs under `tasks` (a spin lock) on
+    /// a task that may be exiting: it reads the task's own fields and
+    /// takes no reference to it.
+    pub fn collect_tasks<T>(&self, f: impl Fn(&Task) -> Option<T>) -> Result<Vec<T>, KernelError> {
         loop {
             let n = self.tasks.read().len();
-            let mut v = Vec::with_capacity(n);
+            let mut v = Vec::new();
+            crate::util::kmem::try_reserve(&mut v, n)?;
             let tasks = self.tasks.read();
-            if tasks.len() > n {
+            if tasks.len() > v.capacity() {
                 continue;
             }
-            v.extend(tasks.iter().map(|t| t.pid));
-            return v;
+            v.extend(tasks.iter().filter_map(&f));
+            return Ok(v);
         }
     }
 
-    /// The member threads' TIDs (for attaching/detaching tasks when
-    /// `cgroup.subtree_control` enables/disables controllers on children).
-    pub fn task_tids(&self) -> Vec<Pid> {
-        loop {
-            let n = self.tasks.read().len();
-            let mut v = Vec::with_capacity(n);
-            let tasks = self.tasks.read();
-            if tasks.len() > n {
-                continue;
-            }
-            v.extend(tasks.iter().map(|t| t.tid() as Pid));
-            return v;
-        }
+    /// `f` on each member task, under `tasks`' read lock (a spin lock):
+    /// for what must not fail and so cannot gather the members first,
+    /// a controller's attach and detach when it is enabled or disabled
+    /// for a populated cgroup. `f` neither sleeps nor allocates, and
+    /// takes no reference to the task (it may be exiting).
+    pub fn for_each_task(&self, f: impl FnMut(&Task)) {
+        self.tasks.read().iter().for_each(f);
     }
 
-    /// All thread-group IDs in this cgroup and its descendant cgroups
-    /// (used by memcg OOM victim selection). Walks the subtree iteratively
-    /// with an explicit work stack (matching Linux `css_next_descendant_pre`)
-    /// so arbitrarily deep cgroup hierarchies cannot overflow the kernel stack.
-    /// Takes `children` and `tasks` locks sequentially (never nested).
-    pub fn subtree_tgids(&self) -> Vec<Pid> {
-        let mut out = self.task_tgids();
-        let mut stack = self.children();
-        while let Some(node) = stack.pop() {
-            out.extend(node.task_tgids());
-            stack.extend(node.children());
-        }
-        out
+    /// This cgroup is `anc` or below it (Linux cgroup_is_descendant):
+    /// no reference is taken, so it may be asked under a spin lock
+    pub fn is_descendant(&self, anc: &Cgroup) -> bool {
+        core::ptr::eq(self, anc)
+            || self
+                .ancestors
+                .get(anc.level as usize)
+                .is_some_and(|a| core::ptr::eq(a.as_ptr(), anc))
     }
 
     /// Check if cgroup is empty (no tasks, no children)
@@ -655,11 +640,8 @@ impl CgroupRoot {
     }
 
     /// A controller's operations (Linux cgroup_subsys[]: a static table)
-    pub fn get_controller(
-        &self,
-        controller: ControllerType,
-    ) -> Option<&'static dyn CgroupSubsysOps> {
-        Some(controller_ops(controller))
+    pub fn get_controller(&self, controller: ControllerType) -> &'static dyn CgroupSubsysOps {
+        controller_ops(controller)
     }
 
     /// Every controller (Linux for_each_subsys)
@@ -691,6 +673,17 @@ pub static CGROUP_ROOT: LazyLock<Arc<CgroupRoot>> = LazyLock::new(|| arc_nofail(
 /// The cgroup of task `t` (`Task.cgroup`, Linux task->cgroups)
 pub fn get_task_cgroup(t: &Task) -> Option<Arc<Cgroup>> {
     t.cgroup.lock().clone()
+}
+
+/// Task `t`'s cgroup is `root` or below it (Linux
+/// task_under_cgroup_hierarchy), read under `Task.cgroup` with no
+/// reference taken: a task that has left its cgroup (exiting) is under
+/// none
+pub fn task_under(t: &Task, root: &Cgroup) -> bool {
+    t.cgroup
+        .lock()
+        .as_ref()
+        .is_some_and(|cg| cg.is_descendant(root))
 }
 
 /// Set the cgroup of task `t` (the old one is dropped after its lock)
@@ -740,8 +733,7 @@ pub fn cgroup_init() {
         if root_cg.css(controller).is_some() {
             continue;
         }
-        if let Some(ops) = root.get_controller(controller)
-            && let Ok(private) = ops.css_alloc(None)
+        if let Ok(private) = root.get_controller(controller).css_alloc(None)
             && let Ok(css) = CgroupSubsysState::new(&root_cg, Some(private))
         {
             if controller == ControllerType::Memory {
@@ -840,16 +832,25 @@ fn migrate_one(
 
 /// Detach the exiting task `t` from its cgroup (Linux cgroup_exit):
 /// from exit_current while it still runs, before it is a zombie, so no
-/// reap can remove it from the task list first
+/// reap can remove it from the task list first.
+///
+/// CGROUP_THREADGROUP_RWSEM is held shared from the read of the
+/// cgroup's controllers to the task's leaving its list (Linux takes it
+/// in exit_signals, around PF_EXITING, and uncharges through the
+/// css_set the task keeps; hk has no css_set, so what the task is
+/// charged to is what its cgroup has enabled). A cgroup.subtree_control
+/// write, which holds it exclusively while it charges or uncharges
+/// every listed member for a controller it turns on or off, therefore
+/// sees this task either still a member, which its exit then uncharges
+/// with the new set, or gone, never between the two.
 pub fn detach_task(t: &Task) {
+    let _tg = CGROUP_THREADGROUP_RWSEM.read();
     let root = CGROUP_ROOT.clone();
     let pid = t.tid();
     if let Some(cg) = remove_task_cgroup(t) {
         for controller in cg.enabled_controllers() {
-            if let Some(css) = cg.css(controller)
-                && let Some(ops) = root.get_controller(controller)
-            {
-                ops.exit(&css, pid);
+            if let Some(css) = cg.css(controller) {
+                root.get_controller(controller).exit(&css, pid);
             }
         }
         cg.remove_task(t);
@@ -865,10 +866,13 @@ pub fn detach_task(t: &Task) {
 pub static CGROUP_MUTEX: crate::sync::Mutex<CgroupHierarchy> =
     crate::sync::Mutex::new(CgroupHierarchy::new());
 
-/// Fork against migration (Linux cgroup_threadgroup_rwsem, its default
-/// global form): a fork holds it shared from admission to post_fork, a
-/// cgroup.procs write exclusively while it moves a thread group, so no
-/// thread is created in the old cgroup behind a migration. Under
+/// Fork and exit against migration (Linux cgroup_threadgroup_rwsem,
+/// its default global form): a fork holds it shared from admission to
+/// post_fork and an exit while it leaves its cgroup ([`detach_task`]);
+/// a cgroup.procs write holds it exclusively while it moves a thread
+/// group, and a cgroup.subtree_control write while it charges or
+/// uncharges a cgroup's members, so no thread is created in the old
+/// cgroup behind a migration and none leaves half counted. Under
 /// CGROUP_MUTEX; above `Cgroup.subsys`, TASKLIST and the cgroup spin
 /// locks.
 pub static CGROUP_THREADGROUP_RWSEM: crate::sync::RwSem<()> = crate::sync::RwSem::new(());
@@ -876,7 +880,8 @@ pub static CGROUP_THREADGROUP_RWSEM: crate::sync::RwSem<()> = crate::sync::RwSem
 /// The threads of the process `pid` names in the caller's pid
 /// namespace (any of its threads; 0: the caller's): ESRCH if none
 /// (Linux cgroup_procs_write_start finds the task by find_task_by_vpid,
-/// then its group leader's whole group; exiting threads are skipped)
+/// then its group leader's whole group; exiting threads are skipped);
+/// ENOMEM
 pub fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, KernelError> {
     use crate::task::current::current;
     use crate::task::tasklist::{GlobalTaskTable, find_task_by_vpid, task_ref};
@@ -885,9 +890,9 @@ pub fn thread_group(pid: Pid) -> Result<Vec<crate::task::tasklist::TaskRef>, Ker
     } else {
         find_task_by_vpid(pid).ok_or(KernelError::NoProcess)?
     };
-    Ok(GlobalTaskTable::collect_group(&t, |_, x| {
+    GlobalTaskTable::collect_group(&t, |_, x| {
         (!x.task.has_flag(crate::task::pf::EXITING)).then(|| task_ref(x.task))
-    }))
+    })
 }
 
 /// Create a child cgroup with permissions `mode` (Linux `cgroup_mkdir`: EINVAL
@@ -932,9 +937,8 @@ pub fn cgroup_mkdir_mode(
     let res: Result<(), KernelError> = (|| {
         cgroupfs::populate_core_files(&new_cg)?;
         for controller in root.registered_controllers() {
-            if parent.subtree_control_enabled(controller)
-                && let Some(ops) = root.get_controller(controller)
-            {
+            if parent.subtree_control_enabled(controller) {
+                let ops = root.get_controller(controller);
                 let parent_css = parent.css(controller);
                 let private = ops.css_alloc(parent_css.as_ref())?;
                 let css = CgroupSubsysState::new(&new_cg, Some(private))?;
@@ -957,12 +961,6 @@ pub fn cgroup_mkdir_mode(
     }
 
     Ok(new_cg)
-}
-
-/// Create a child cgroup with default mode `0o755` (for host unit tests).
-#[cfg(test)]
-pub fn cgroup_mkdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<Arc<Cgroup>, KernelError> {
-    cgroup_mkdir_mode(parent, name, 0o755)
 }
 
 /// Destroy the cgroup owning directory `kn` (Linux `cgroup_rmdir` /
@@ -990,10 +988,8 @@ pub(crate) fn cgroup_destroy_kn(kn: &Arc<KNode>, break_active: bool) -> Result<(
     // Cleanup CSS for all controllers
     let root = CGROUP_ROOT.clone();
     for controller in child.enabled_controllers() {
-        if let Some(css) = child.remove_css(&mut hier, controller)
-            && let Some(ops) = root.get_controller(controller)
-        {
-            ops.css_free(&css);
+        if let Some(css) = child.remove_css(&mut hier, controller) {
+            root.get_controller(controller).css_free(&css);
         }
     }
 
@@ -1006,20 +1002,7 @@ pub(crate) fn cgroup_destroy_kn(kn: &Arc<KNode>, break_active: bool) -> Result<(
     Ok(())
 }
 
-/// Remove a child cgroup by name (for host unit tests not holding a kernfs
-/// active reference).
-#[cfg(test)]
-pub fn cgroup_rmdir(parent: &Arc<Cgroup>, name: &[u8]) -> Result<(), KernelError> {
-    let child_kn = {
-        let _hier = CGROUP_MUTEX.lock();
-        parent.lookup_child(name).ok_or(KernelError::NotFound)?.kn()
-    };
-    cgroup_destroy_kn(&child_kn, false)
-}
-
-// ============================================================================
 // Helper functions for task integration (clone/exit)
-// ============================================================================
 
 /// A child admitted into its cgroup before it exists (Linux
 /// cgroup_can_fork .. cgroup_post_fork / cgroup_cancel_fork): the
@@ -1062,10 +1045,8 @@ pub fn can_fork(into: Option<Arc<Cgroup>>) -> Result<Option<ForkCg>, KernelError
         _lock: lock,
     };
     for controller in cg.enabled_controllers() {
-        if let Some(css) = cg.css(controller)
-            && let Some(ops) = CGROUP_ROOT.get_controller(controller)
-        {
-            ops.can_fork(&css)?;
+        if let Some(css) = cg.css(controller) {
+            CGROUP_ROOT.get_controller(controller).can_fork(&css)?;
             fc.charged.push(controller);
         }
     }
@@ -1086,10 +1067,8 @@ impl Drop for ForkCg {
     /// Linux cgroup_cancel_fork
     fn drop(&mut self) {
         for &controller in &self.charged {
-            if let Some(css) = self.cg.css(controller)
-                && let Some(ops) = CGROUP_ROOT.get_controller(controller)
-            {
-                ops.cancel_fork(&css);
+            if let Some(css) = self.cg.css(controller) {
+                CGROUP_ROOT.get_controller(controller).cancel_fork(&css);
             }
         }
     }

@@ -9,6 +9,9 @@
 //!   worker is reaped
 //! - IO_URING_DRAIN: an IOSQE_IO_DRAIN request waits for the one before
 //!   it without blocking io_uring_enter; the CQEs come in order
+//! - IO_URING_DRAIN_ORDER: over many rounds, the CQE of a request a
+//!   worker ends is never behind that of the drain its end lets go
+//!   (which another worker runs)
 //! - IO_URING_LINK: a chain behind a blocked read does not block
 //!   io_uring_enter and runs in order
 //! - IO_URING_FIXED_PAGES: READ_FIXED of a buffered file fills the
@@ -44,11 +47,12 @@ const EACCES: i64 = -13;
 type Case = (&'static [u8], fn() -> R);
 
 pub fn run_tests() {
-    let cases: [Case; 7] = [
+    let cases: [Case; 8] = [
         (b"IO_URING_PUNT_PIPE", punt_pipe),
         (b"IO_URING_ASYNC_WORKER", async_worker),
         (b"IO_URING_PUNT_EXIT", punt_exit),
         (b"IO_URING_DRAIN", drain),
+        (b"IO_URING_DRAIN_ORDER", drain_order),
         (b"IO_URING_LINK", link),
         (b"IO_URING_FIXED_PAGES", fixed_pages),
         (b"IO_URING_WORKER_CRED", worker_cred),
@@ -262,6 +266,57 @@ fn drain() -> R {
     sys_close(rd as u64);
     sys_close(wr as u64);
     res
+}
+
+/// Rounds of an IOSQE_ASYNC NOP, which a worker ends, and a drain NOP
+/// behind it, which that end hands to another worker: the CQEs come in
+/// the order of the SQEs every time. Across CPUs (the other worker
+/// starts while the first is still in its wakeup), then in a child on
+/// one CPU (the worker woken may run before the one that woke it goes
+/// on).
+fn drain_order() -> R {
+    const ROUNDS: u32 = 500;
+    const WHAT: &[u8] = b"rounds (1 ring, 2 submit, 3 wait, 4 order)";
+    let n = drain_rounds(ROUNDS);
+    check(WHAT, n == 0, n as i64)?;
+    let pid = sys_fork();
+    if pid == 0 {
+        // Its io workers, made later, inherit the one CPU
+        hk_syscall::sys_sched_setaffinity(0, &1u64);
+        sys_exit(drain_rounds(ROUNDS));
+    }
+    check(b"fork", pid > 0, pid)?;
+    let mut st = 0;
+    while sys_wait4(pid, Some(&mut st), 0, None) == -4 {}
+    check(WHAT, st == 0, i64::from(st >> 8))
+}
+
+/// `rounds` of the two requests on a ring of its own: 0, or what failed
+fn drain_rounds(rounds: u32) -> u64 {
+    let Ok(mut r) = Ring::simple(4) else {
+        return 1;
+    };
+    for _ in 0..rounds {
+        let mut a = IoUringSqe::new(IORING_OP_NOP, -1, 1);
+        a.flags = IOSQE_ASYNC;
+        r.push(a);
+        let mut d = IoUringSqe::new(IORING_OP_NOP, -1, 2);
+        d.flags = IOSQE_IO_DRAIN;
+        r.push(d);
+        if r.enter(2, 0, 0) != 2 {
+            return 2;
+        }
+        if wait(&r, 2) != 0 {
+            return 3;
+        }
+        let (Some(a), Some(b)) = (r.pop(), r.pop()) else {
+            return 3;
+        };
+        if (a.user_data, a.res, b.user_data, b.res) != (1, 0, 2, 0) {
+            return 4;
+        }
+    }
+    0
 }
 
 fn link() -> R {

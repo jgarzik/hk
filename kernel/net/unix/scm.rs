@@ -194,26 +194,27 @@ impl FpList {
     }
 
     /// The files in order, those held by edges included (each a new
-    /// reference)
-    fn all_files(&self) -> Vec<FileRef> {
+    /// reference), for a list of its own; None without memory
+    fn all_files(&self) -> Option<Vec<Option<FileRef>>> {
+        let mut files = Vec::new();
+        crate::util::kmem::try_reserve(&mut files, self.files.len()).ok()?;
         let mut edges = self.edges.iter();
-        self.files
-            .iter()
-            .filter_map(|f| match f {
-                Some(f) => Some(f.clone()),
-                None => edges.next().map(|e| e.file.clone()),
-            })
-            .collect()
+        files.extend(self.files.iter().map(|f| match f {
+            Some(f) => Some(f.clone()),
+            None => edges.next().map(|e| e.file.clone()),
+        }));
+        Some(files)
     }
 
     /// Copy for MSG_PEEK (Linux scm_fp_dup: not in flight itself),
-    /// telling a running collection (unix_peek_fpl)
-    pub fn dup(&self) -> Self {
+    /// telling a running collection (unix_peek_fpl); None without
+    /// memory, and the peeked message shows no files
+    pub fn dup(&self) -> Option<Self> {
         let mut d = Self::new(self.user.clone());
-        d.files = self.all_files().into_iter().map(Some).collect();
+        d.files = self.all_files()?;
         d.count_unix = self.count_unix;
         gc::peek_fpl(&d);
-        d
+        Some(d)
     }
 
     /// Take the files out (received): no longer in flight; the edges'

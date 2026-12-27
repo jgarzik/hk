@@ -107,5 +107,9 @@ pub fn anon_inode_getfile(
     let inode = ANON_INODE.get().cloned().ok_or(KernelError::NoDevice)?;
     let p = crate::fs::filesystems::pseudo::ANON_INODEFS.path(name, inode)?;
     let (mnt, dentry) = p.into_parts();
-    File::new_anon(dentry, Some(mnt), flags, f_op, private).alloc()
+    let mut f = File::new_anon(dentry, Some(mnt), flags, f_op, private);
+    // Linux file_init_path (used by anon_inode_getfile): FMODE_PREAD and
+    // FMODE_PWRITE are never set on anonymous-inode files.
+    f.clear_f_mode(crate::fs::FMode::PREAD | crate::fs::FMode::PWRITE);
+    f.alloc()
 }

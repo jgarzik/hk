@@ -18,12 +18,6 @@ reader!(le16, u16, from_le_bytes);
 reader!(le32, u32, from_le_bytes);
 reader!(le64, u64, from_le_bytes);
 reader!(
-    #[cfg(test)]
-    be16,
-    u16,
-    from_be_bytes
-);
-reader!(
     #[cfg_attr(
         all(target_arch = "x86_64", not(test)),
         expect(dead_code, reason = "aarch64 only")
@@ -53,7 +47,6 @@ mod tests {
     fn le_and_be_bounds() {
         let buf = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
         assert_eq!(le16(&buf, 0), Some(0x0201));
-        assert_eq!(be16(&buf, 0), Some(0x0102));
         assert_eq!(le32(&buf, 4), Some(0x0807_0605));
         assert_eq!(be32(&buf, 4), Some(0x0506_0708));
         assert_eq!(le64(&buf, 0), Some(0x0807_0605_0403_0201));

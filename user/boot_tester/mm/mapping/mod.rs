@@ -5,6 +5,7 @@ mod dev_mem;
 mod fork_mm;
 pub(crate) mod layout;
 mod memfd;
+mod mincore;
 mod mmap;
 mod mprotect;
 mod mrange;
@@ -16,6 +17,7 @@ pub(super) fn run_tests() {
     dev_mem::run_tests();
     mmap::run_tests();
     memfd::run_tests();
+    mincore::run_tests();
     crate::harness::isolated(b"FORK_MM", fork_mm::run_tests);
     crate::harness::isolated(b"MPROTECT", mprotect::run_tests);
     crate::harness::isolated(b"TLB", tlb::run_tests);

@@ -166,9 +166,7 @@ impl Arch for Aarch64Arch {
     type TrapFrame = Aarch64TrapFrame;
 }
 
-// ============================================================================
 // CpuOps trait implementation
-// ============================================================================
 
 impl CpuOps for Aarch64Arch {
     #[inline]
@@ -200,9 +198,7 @@ impl CpuOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // HaltOps trait implementation
-// ============================================================================
 
 impl HaltOps for Aarch64Arch {
     fn halt_loop() -> ! {
@@ -213,28 +209,17 @@ impl HaltOps for Aarch64Arch {
     }
 }
 
-/// Early architecture initialization: UART, CPU features, RTC
+/// Early architecture initialization: CPU features, RTC (`_start_rust`
+/// set the PL011 up before anything else)
 fn early_init() {
-    // Initialize PL011 serial for console output
-    // Note: On aarch64, serial is initialized separately in _start_rust
-    // before early_init() is called, so we can print debug messages.
-    // This is a no-op if already initialized.
-    serial::init();
-
     // Initialize CPU features (FPU, etc.)
     cpu::init();
 
     // Initialize PL031 RTC (ensure it's enabled)
     rtc::init();
-
-    // Note: MMU is initialized explicitly via init_mmu() from _start_rust
-    // because it needs to happen before heap allocation but after serial init.
-    // Exception vectors and GIC are initialized later in kmain_aarch64.
 }
 
-// ============================================================================
 // PlatformOps trait implementation (device tree)
-// ============================================================================
 
 impl PlatformOps for Aarch64Arch {
     fn numa_init() -> bool {
@@ -256,9 +241,7 @@ impl PlatformOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // SmpOps trait implementation
-// ============================================================================
 
 impl SmpOps for Aarch64Arch {
     fn smp_init(platform: &PlatformInfo) -> usize {
@@ -270,9 +253,7 @@ impl SmpOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // LocalTimerOps trait implementation
-// ============================================================================
 
 impl LocalTimerOps for Aarch64Arch {
     const TIMER_VECTOR: u8 = 30; // GIC PPI 30 for physical timer
@@ -288,16 +269,13 @@ impl LocalTimerOps for Aarch64Arch {
     fn calibrate_and_start_timer(_vector: u8, interval_ms: u32) -> u32 {
         // Initialize timer (reads and caches frequency)
         timer::init();
-        // Start the periodic timer
         timer::start(interval_ms);
         // Return ticks per ms (frequency / 1000)
         (timer::read_frequency() / 1000) as u32
     }
 }
 
-// ============================================================================
 // TimekeeperOps trait implementation
-// ============================================================================
 
 /// ARM Generic Timer clock source
 pub struct GenericTimerClockSource {
@@ -337,9 +315,7 @@ impl TimekeeperOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // PowerOps trait implementation
-// ============================================================================
 
 impl PowerOps for Aarch64Arch {
     fn power_init(_info: &PowerInfo) {
@@ -347,9 +323,7 @@ impl PowerOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // ArchBusOps trait implementation
-// ============================================================================
 
 /// DT-discovered PCI MMIO window `[start, end)`, set by `pci_config_init`
 static PCI_MMIO_WINDOW: spin::Once<(u64, u64)> = spin::Once::new();
@@ -434,9 +408,7 @@ impl ArchBusOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // UserModeOps trait implementation
-// ============================================================================
 
 impl UserModeOps for Aarch64Arch {
     unsafe fn jump_to_user(entry: u64, user_stack: u64, kernel_stack: u64, syscall_nr: u64) -> ! {
@@ -448,8 +420,9 @@ impl UserModeOps for Aarch64Arch {
         // left through vectors.S ret_to_user. The image's code was synced
         // to the instruction caches when exec loaded it
         // (paging::sync_page).
-        let regs = (kernel_stack - core::mem::size_of::<Aarch64TrapFrame>() as u64)
-            as *mut Aarch64TrapFrame;
+        let regs = crate::util::addr::kstack::<Aarch64TrapFrame>(
+            kernel_stack - core::mem::size_of::<Aarch64TrapFrame>() as u64,
+        );
         // The exec syscall's number stays (Linux start_thread keeps
         // syscallno)
         let mut frame = Aarch64TrapFrame::new_user(entry, user_stack);
@@ -478,9 +451,7 @@ impl UserModeOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // ContextOps trait implementation
-// ============================================================================
 
 impl ContextOps for Aarch64Arch {
     type TaskContext = Aarch64TaskContext;
@@ -529,15 +500,11 @@ impl ContextOps for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // Page table re-export from paging module
-// ============================================================================
 
 pub use paging::Aarch64PageTable;
 
-// ============================================================================
 // SchedArch trait implementation
-// ============================================================================
 
 impl SchedArch for Aarch64Arch {
     type SchedPageTable = Aarch64PageTable;
@@ -548,9 +515,7 @@ impl SchedArch for Aarch64Arch {
     }
 }
 
-// ============================================================================
 // Kernel Init Unification Trait Implementations
-// ============================================================================
 
 impl MemoryLayoutOps for Aarch64Arch {
     fn memblock_init() {
@@ -650,7 +615,9 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
         }
     }
 
-    // Initialize architecture (CPU features, RTC, etc.)
+    // CPU features and the RTC. The final page tables come next
+    // (`kmap::init`); exception vectors and the GIC are set up from
+    // `kmain` (`ExceptionOps::init_exceptions`)
     early_init();
 
     // Final kernel page tables (linear map of all RAM, which goes to
@@ -687,14 +654,22 @@ pub fn irq_canonicalize(irq: i32) -> i32 {
 }
 
 /// AArch64 has no legacy x86 port I/O space; reads return floating-bus `0xff`.
+///
+/// # Safety
+/// None here; the x86-64 fn of this name is a port read, and the two
+/// share their callers.
 #[inline]
-pub fn ioport_inb(_port: u16) -> u8 {
+pub unsafe fn ioport_inb(_port: u16) -> u8 {
     0xff
 }
 
 /// AArch64 has no legacy x86 port I/O space; writes are a no-op.
+///
+/// # Safety
+/// None here; the x86-64 fn of this name is a port write, and the two
+/// share their callers.
 #[inline]
-pub fn ioport_outb(_port: u16, _val: u8) {}
+pub unsafe fn ioport_outb(_port: u16, _val: u8) {}
 
 /// Generic `K_RAW` scancode emulation on non-x86 architectures.
 pub fn emulate_raw_scancode(

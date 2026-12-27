@@ -4,6 +4,7 @@
 //! `set_boot` records it once, and everything else reads it as a byte
 //! slice (through the direct map) with bounds-checked accesses.
 
+use crate::util::string::until_nul;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::arch::phys_to_virt;
@@ -81,10 +82,9 @@ fn tags_of(kind: u32) -> impl Iterator<Item = &'static [u8]> {
     tags().filter(move |t| le32(t, 0) == Some(kind))
 }
 
-/// NUL-terminated UTF-8 string at the start of `b`
-fn cstr(b: &'static [u8]) -> Option<&'static str> {
-    let n = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    core::str::from_utf8(&b[..n]).ok()
+/// The UTF-8 text at the start of `b`, up to its NUL
+fn text(b: &'static [u8]) -> Option<&'static str> {
+    core::str::from_utf8(until_nul(b)).ok()
 }
 
 /// Call `f(base, length, type)` for every memory map entry
@@ -106,7 +106,7 @@ pub fn for_each_region(mut f: impl FnMut(u64, u64, u32)) {
 
 /// The kernel command line
 pub fn get_cmdline() -> Option<&'static str> {
-    cstr(tags_of(TAG_CMDLINE).next()?.get(8..)?)
+    text(tags_of(TAG_CMDLINE).next()?.get(8..)?)
 }
 
 /// The bootloader's copies of the ACPI RSDP, the 2.0+ one first: under
@@ -121,7 +121,7 @@ pub fn rsdp_copies() -> impl Iterator<Item = &'static [u8]> {
 fn module(tag: &'static [u8]) -> Option<(u64, u64, Option<&'static str>)> {
     let start = u64::from(le32(tag, 8)?);
     let end = u64::from(le32(tag, 12)?);
-    Some((start, end, tag.get(16..).and_then(cstr)))
+    Some((start, end, tag.get(16..).and_then(text)))
 }
 
 /// Every physical range the bootloader placed in memory that the

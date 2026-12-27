@@ -31,20 +31,20 @@ use core::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use spin::Once;
 
 use crate::sync::{IrqRwLock, IrqSpinlock};
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_arc;
 
 use crate::cgroup::subsys::{CgroupSubsysOps, ControlFile, ControllerType, CssPrivate};
 use crate::cgroup::{Cgroup, CgroupSubsysState};
+use crate::mm::PAGE_SIZE;
 
 /// Unlimited memory
 pub const MEMORY_MAX_UNLIMITED: u64 = u64::MAX;
 
-/// Page size in bytes
-const PAGE_BYTES: u64 = 4096;
-
 /// Maximum concurrent non-root memory cgroup slots (fits in low 14 bits of u16;
-/// fixed-size table in BSS so `register_memcg_slot` never allocates under `IrqRwLock`)
+/// fixed-size table in BSS so `reserve_memcg_slot` and `publish_memcg_slot`
+/// never allocate under the table's `IrqRwLock`)
 const MAX_MEMCG_SLOTS: usize = 2048;
 /// Number of `u64` words in a slot-ID bitmask covering `0..MAX_MEMCG_SLOTS`
 pub const MEMCG_SLOT_WORDS: usize = MAX_MEMCG_SLOTS / 64;
@@ -175,7 +175,7 @@ fn flush_stock_batch(slot: u16, nr_pages: u64, kind_delta: [i64; 4]) {
     if slot == 0 || (nr_pages == 0 && kind_delta == [0; 4]) {
         return;
     }
-    let uncharge_bytes = (nr_pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let uncharge_bytes = (nr_pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
     let tbl = MEMCG_TABLE.read();
     if let Some(st) = tbl.get_live(usize::from(slot)) {
         flush_stock_into(st, uncharge_bytes, kind_delta);
@@ -229,34 +229,24 @@ fn reserve_memcg_slot() -> Result<u16, KernelError> {
         if let Some(id) = reserve_from_free_mask(&mut tbl) {
             Some(id)
         } else {
-            let mut pick = None;
-            for w in 0..MEMCG_SLOT_WORDS {
-                let mut bits = tbl.live_mask[w];
-                while bits != 0 {
-                    let b = bits.trailing_zeros() as usize;
-                    bits &= bits - 1;
-                    let idx = w * 64 + b;
-                    let reusable = matches!(
-                        &tbl.slots[idx],
-                        MemcgSlot::Live { state, dead: true }
-                            if Arc::strong_count(state) == 1
-                                && state.current.load(Ordering::Acquire) <= 0
-                    );
-                    if reusable {
-                        let old = core::mem::replace(&mut tbl.slots[idx], MemcgSlot::Reserved);
-                        tbl.live_mask[w] &= !(1u64 << b);
-                        if let MemcgSlot::Live { state, .. } = old {
-                            replaced = Some(state);
-                        }
-                        pick = Some(idx as u16);
-                        break;
-                    }
+            let reusable = |tbl: &MemcgTable, idx: usize| {
+                matches!(
+                    &tbl.slots[idx],
+                    MemcgSlot::Live { state, dead: true }
+                        if Arc::strong_count(state) == 1
+                            && state.current.load(Ordering::Acquire) <= 0
+                )
+            };
+            let pick = bitmap::iter(&tbl.live_mask, MAX_MEMCG_SLOTS).find(|&i| reusable(&tbl, i));
+            pick.map(|idx| {
+                let old = core::mem::replace(&mut tbl.slots[idx], MemcgSlot::Reserved);
+                bitmap::clear_bit(&mut tbl.live_mask, idx);
+                if let MemcgSlot::Live { state, .. } = old {
+                    replaced = Some(state);
                 }
-                if pick.is_some() {
-                    break;
-                }
-            }
-            pick
+                // Below MAX_MEMCG_SLOTS
+                idx as u16
+            })
         }
     };
     // Drop any recycled Arc outside the IrqRwLock
@@ -270,17 +260,14 @@ fn try_reserve_free_slot() -> Option<u16> {
 }
 
 fn reserve_from_free_mask(tbl: &mut MemcgTable) -> Option<u16> {
-    for w in 0..MEMCG_SLOT_WORDS {
-        let bits = tbl.free_mask[w];
-        if bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            let idx = w * 64 + b;
-            tbl.free_mask[w] &= !(1u64 << b);
-            tbl.slots[idx] = MemcgSlot::Reserved;
-            return Some(idx as u16);
-        }
+    let idx = bitmap::find_first_bit(&tbl.free_mask, MAX_MEMCG_SLOTS);
+    if idx == MAX_MEMCG_SLOTS {
+        return None;
     }
-    None
+    bitmap::clear_bit(&mut tbl.free_mask, idx);
+    tbl.slots[idx] = MemcgSlot::Reserved;
+    // Below MAX_MEMCG_SLOTS
+    Some(idx as u16)
 }
 
 fn publish_memcg_slot(slot_id: u16, state: &Arc<MemoryState>) {
@@ -290,7 +277,7 @@ fn publish_memcg_slot(slot_id: u16, state: &Arc<MemoryState>) {
         state: state.clone(),
         dead: false,
     };
-    tbl.live_mask[idx / 64] |= 1u64 << (idx % 64);
+    bitmap::set_bit(&mut tbl.live_mask, idx);
 }
 
 fn cancel_memcg_slot(slot_id: u16) {
@@ -298,7 +285,7 @@ fn cancel_memcg_slot(slot_id: u16) {
     let mut tbl = MEMCG_TABLE.write();
     if matches!(tbl.slots[idx], MemcgSlot::Reserved) {
         tbl.slots[idx] = MemcgSlot::Free;
-        tbl.free_mask[idx / 64] |= 1u64 << (idx % 64);
+        bitmap::set_bit(&mut tbl.free_mask, idx);
     }
 }
 
@@ -342,13 +329,13 @@ impl MemoryState {
         pages: u64,
         kind: ChargeKind,
     ) -> Result<(), Arc<MemoryState>> {
-        try_charge_hierarchy(self, (pages * PAGE_BYTES) as i64, kind, false)
+        try_charge_hierarchy(self, (pages * PAGE_SIZE) as i64, kind, false)
     }
 
     /// Host-test hierarchical uncharge helper
     #[cfg(test)]
     pub(crate) fn uncharge_for_test(&self, pages: u64, kind: ChargeKind) {
-        uncharge_hierarchy(self, (pages * PAGE_BYTES) as i64, kind);
+        uncharge_hierarchy(self, (pages * PAGE_SIZE) as i64, kind);
     }
 
     fn with_slot(slot_id: u16, parent: Option<Arc<MemoryState>>) -> Self {
@@ -378,6 +365,11 @@ impl MemoryState {
     /// Current usage in bytes
     pub fn current(&self) -> u64 {
         self.current.load(Ordering::Relaxed).max(0) as u64
+    }
+
+    /// Headroom below `memory.max` in bytes (Linux `mem_cgroup_margin`)
+    pub fn margin(&self) -> u64 {
+        self.max().saturating_sub(self.current())
     }
 
     fn kind_counter(&self, kind: ChargeKind) -> &AtomicI64 {
@@ -480,7 +472,7 @@ fn try_charge_with_stock(
     force: bool,
 ) -> Result<(), Arc<MemoryState>> {
     let slot_id = leaf.slot_id;
-    let bytes = (pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
 
     // 1. Local per-CPU stock hit: zero global atomics.
     {
@@ -496,7 +488,7 @@ fn try_charge_with_stock(
     // local; fall back to the exact request if a batch would exceed `memory.max`.
     let batch = pages.max(CHARGE_BATCH);
     if batch > pages {
-        let batch_bytes = (batch.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+        let batch_bytes = (batch.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
         if try_charge_hierarchy_inner(leaf, batch_bytes, None, force).is_ok() {
             let extra = batch - pages;
             let displaced = {
@@ -547,7 +539,7 @@ pub fn uncharge_page_tag(tag: u16, pages: u64) {
         return;
     }
     let kind = ChargeKind::from_tag(tag);
-    let bytes = (pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
 
     // Buffer small uncharges in the local CPU stock to avoid bouncing ancestor
     // cache lines on every freed 4 KiB page.
@@ -591,23 +583,17 @@ fn subtree_slot_mask(root: &MemoryState) -> [u64; MEMCG_SLOT_WORDS] {
         return mask;
     }
     let tbl = MEMCG_TABLE.read();
-    for w in 0..MEMCG_SLOT_WORDS {
-        let mut bits = tbl.live_mask[w];
-        while bits != 0 {
-            let b = bits.trailing_zeros() as usize;
-            bits &= bits - 1;
-            let slot = w * 64 + b;
-            let Some(st) = tbl.get_live(slot) else {
-                continue;
-            };
-            let mut cur: Option<&MemoryState> = Some(st);
-            while let Some(c) = cur {
-                if c.slot_id == root_slot {
-                    mask[w] |= 1u64 << b;
-                    break;
-                }
-                cur = c.parent.as_deref();
+    for slot in bitmap::iter(&tbl.live_mask, MAX_MEMCG_SLOTS) {
+        let Some(st) = tbl.get_live(slot) else {
+            continue;
+        };
+        let mut cur: Option<&MemoryState> = Some(st);
+        while let Some(c) = cur {
+            if c.slot_id == root_slot {
+                bitmap::set_bit(&mut mask, slot);
+                break;
             }
+            cur = c.parent.as_deref();
         }
     }
     mask
@@ -621,7 +607,7 @@ pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool
         return false;
     };
     let slot = usize::from(pg.memcg_id() & SLOT_MASK);
-    slot != 0 && slot < MAX_MEMCG_SLOTS && (mask[slot / 64] & (1u64 << (slot % 64))) != 0
+    slot != 0 && slot < MAX_MEMCG_SLOTS && bitmap::test_bit(mask, slot)
 }
 
 /// Resolve the effective `MemoryState` for `cg` (Linux `cgroup_e_css`):
@@ -639,9 +625,7 @@ fn effective_memory_state(mut cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
 }
 
 /// Charge `pages` frames starting at physical address `phys` to the current
-/// task's memory cgroup (Linux `mem_cgroup_charge`).
-///
-/// Charge `pages` pages to `current`'s effective memory cgroup.
+/// task's effective memory cgroup (Linux `mem_cgroup_charge`).
 ///
 /// Enforces `memory.max` hierarchically: on breach, increments `events.max`,
 /// attempts memcg-scoped direct reclaim, and either defers OOM kill/wait to
@@ -686,7 +670,7 @@ fn try_charge_current_inner(
         return Ok(());
     }
 
-    let bytes = (pages.saturating_mul(PAGE_BYTES)).min(i64::MAX as u64) as i64;
+    let bytes = (pages.saturating_mul(PAGE_SIZE)).min(i64::MAX as u64) as i64;
     let force = cur.has_flag(crate::task::pf::MEMALLOC);
 
     // Fast path (per-CPU stock + batching)
@@ -763,14 +747,9 @@ fn try_charge_current_inner(
     if let Some(over) = last_over
         && let Some(oom_cg) = over.cgroup.get().and_then(Weak::upgrade)
     {
-        let limit_pages = (over.max() / PAGE_BYTES).max(1);
-        match crate::mm::reclaim::oom_kill::out_of_memory(
-            crate::mm::reclaim::oom_kill::OomScope::Memcg {
-                cgroup: oom_cg,
-                limit_pages,
-            },
-        ) {
-            crate::mm::reclaim::oom_kill::OomResult::Killed => {
+        let limit_pages = (over.max() / PAGE_SIZE).max(1);
+        match mem_cgroup_out_of_memory(&over, oom_cg, bytes as u64, limit_pages) {
+            MemcgOom::Killed => {
                 over.events_oom.fetch_add(1, Ordering::Relaxed);
                 over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
                 if !crate::signal::fatal_signal_pending() {
@@ -785,7 +764,19 @@ fn try_charge_current_inner(
                     }
                 }
             }
-            crate::mm::reclaim::oom_kill::OomResult::InProgress => {
+            MemcgOom::Retry => {
+                if !crate::signal::fatal_signal_pending()
+                    && try_charge_hierarchy(&state, bytes, kind, false).is_ok()
+                {
+                    if let Some(pg) =
+                        crate::mm::alloc::page::phys_to_page(crate::mm::PhysAddr::new(phys))
+                    {
+                        pg.set_memcg_id(make_tag(kind, slot_id));
+                    }
+                    return Ok(());
+                }
+            }
+            MemcgOom::InProgress => {
                 if !crate::signal::fatal_signal_pending() {
                     crate::task::sched::yield_now();
                     if try_charge_hierarchy(&state, bytes, kind, false).is_ok() {
@@ -798,13 +789,52 @@ fn try_charge_current_inner(
                     }
                 }
             }
-            crate::mm::reclaim::oom_kill::OomResult::NoVictim => {
+            MemcgOom::NoVictim => {
                 over.events_oom.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
     cur.set_flag(crate::task::pf::MEMCG_OOM);
     Err(KernelError::OutOfMemory)
+}
+
+#[cfg(not(test))]
+enum MemcgOom {
+    Killed,
+    Retry,
+    InProgress,
+    NoVictim,
+}
+
+/// The OOM killer for `cgroup`'s subtree, limited to `limit_pages`
+/// (Linux mem_cgroup_out_of_memory): sleeps killably for the OOM lock
+/// and rechecks headroom under it so a second charger whose peer's
+/// victim already freed memory does not kill another process.
+#[cfg(not(test))]
+fn mem_cgroup_out_of_memory(
+    over: &MemoryState,
+    cgroup: Arc<Cgroup>,
+    need_bytes: u64,
+    limit_pages: u64,
+) -> MemcgOom {
+    use crate::mm::reclaim::oom_kill::{OomResult, OomScope, oom_lock_killable, out_of_memory};
+    let Ok(held) = oom_lock_killable() else {
+        return MemcgOom::Retry;
+    };
+    if over.margin() >= need_bytes {
+        return MemcgOom::Retry;
+    }
+    match out_of_memory(
+        &held,
+        OomScope::Memcg {
+            cgroup,
+            limit_pages,
+        },
+    ) {
+        OomResult::Killed => MemcgOom::Killed,
+        OomResult::InProgress => MemcgOom::InProgress,
+        OomResult::NoVictim => MemcgOom::NoVictim,
+    }
 }
 
 /// Complete a deferred page-fault memcg OOM after `mmap_lock` has been
@@ -826,7 +856,7 @@ pub fn oom_synchronize() -> bool {
     let mut walk: Option<Arc<MemoryState>> = Some(state);
     while let Some(st) = walk {
         let max = st.max();
-        if max != u64::MAX && st.current() + PAGE_BYTES > max {
+        if max != u64::MAX && st.current() + PAGE_SIZE > max {
             over = Some(st);
             break;
         }
@@ -840,14 +870,9 @@ pub fn oom_synchronize() -> bool {
         over.events_oom.fetch_add(1, Ordering::Relaxed);
         return false;
     };
-    let limit_pages = (over.max() / PAGE_BYTES).max(1);
-    match crate::mm::reclaim::oom_kill::out_of_memory(
-        crate::mm::reclaim::oom_kill::OomScope::Memcg {
-            cgroup: oom_cg,
-            limit_pages,
-        },
-    ) {
-        crate::mm::reclaim::oom_kill::OomResult::Killed => {
+    let limit_pages = (over.max() / PAGE_SIZE).max(1);
+    match mem_cgroup_out_of_memory(&over, oom_cg, PAGE_SIZE, limit_pages) {
+        MemcgOom::Killed => {
             over.events_oom.fetch_add(1, Ordering::Relaxed);
             over.events_oom_kill.fetch_add(1, Ordering::Relaxed);
             if !crate::signal::fatal_signal_pending() {
@@ -855,14 +880,15 @@ pub fn oom_synchronize() -> bool {
             }
             true
         }
-        crate::mm::reclaim::oom_kill::OomResult::InProgress => {
+        MemcgOom::Retry => true,
+        MemcgOom::InProgress => {
             if !crate::signal::fatal_signal_pending() {
                 let wake = crate::task::sched::get_ticks().saturating_add(1);
                 crate::task::sched::sleep_current_until(wake);
             }
             true
         }
-        crate::mm::reclaim::oom_kill::OomResult::NoVictim => {
+        MemcgOom::NoVictim => {
             over.events_oom.fetch_add(1, Ordering::Relaxed);
             false
         }
@@ -1006,7 +1032,7 @@ fn memory_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelEr
 }
 
 /// Most pages a limit holds (Linux PAGE_COUNTER_MAX on 64-bit)
-const PAGE_COUNTER_MAX: u64 = i64::MAX as u64 / 4096;
+const PAGE_COUNTER_MAX: u64 = i64::MAX as u64 / PAGE_SIZE;
 
 /// memory.max's limit in bytes (Linux page_counter_memparse: memparse,
 /// nothing after it): whole pages, and the page counter's maximum is
@@ -1016,11 +1042,11 @@ fn parse_memory_size(s: &str) -> Result<u64, KernelError> {
     if !rest.is_empty() {
         return Err(KernelError::InvalidArgument);
     }
-    let pages = (bytes / 4096).min(PAGE_COUNTER_MAX);
+    let pages = (bytes / PAGE_SIZE).min(PAGE_COUNTER_MAX);
     Ok(if pages == PAGE_COUNTER_MAX {
         MEMORY_MAX_UNLIMITED
     } else {
-        pages * 4096
+        pages * PAGE_SIZE
     })
 }
 
@@ -1124,5 +1150,20 @@ mod tests {
                 .load(Ordering::Relaxed),
             0
         );
+    }
+
+    #[test]
+    fn memory_state_margin() {
+        let st = MemoryState::with_slot(0, None);
+        assert_eq!(st.margin(), MEMORY_MAX_UNLIMITED);
+        st.set_max(8192);
+        assert_eq!(st.margin(), 8192);
+        assert!(st.try_charge_one(4096, false));
+        assert_eq!(st.margin(), 4096);
+        assert!(st.try_charge_one(4096, false));
+        assert_eq!(st.margin(), 0);
+        // Force-charge past max still saturates margin at 0
+        assert!(st.try_charge_one(4096, true));
+        assert_eq!(st.margin(), 0);
     }
 }

@@ -11,7 +11,7 @@ use crate::net::inet6::af_inet6;
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
 use crate::net::socket::AF_UNSPEC;
-use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps, is_any_addr};
+use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps};
 use crate::net::tcp::cb::{Open, Out, TcpCb};
 use crate::net::tcp::output::Tuple;
 use crate::net::uapi::Family;
@@ -121,7 +121,10 @@ impl TcpSock {
         let snap = {
             let mut ad = self.addr.lock();
             ad.saddr = rt.saddr;
-            if is_any_addr(ad.rcv_saddr) {
+            // A socket with no source address takes the route's as its
+            // name too, also one bound to a multicast or broadcast
+            // address (Linux tcp_v4_connect: inet_bhash2_update_saddr)
+            if ad.rcv_saddr.is_any() || a.saddr.is_any() {
                 ad.rcv_saddr = rt.saddr;
             }
             ad.sport = t.lport;
@@ -158,7 +161,7 @@ impl TcpSock {
             mss: rt.mtu.saturating_sub(u32::from(target_ops.hdr_len())),
             gso: rt.gso,
         };
-        g.cb.connect_init(o, now_ms());
+        g.cb.connect_init(o, monotonic_ms());
         if let Some(r) = reuse {
             g.cb.tw_reuse(&r);
         }
@@ -181,7 +184,7 @@ impl TcpSock {
         }
         // The SYN is allocated with sk_allocation (Linux tcp_connect)
         out.gfp = Gfp::KERNEL;
-        g.cb.connect_send(fo, now_ms(), out);
+        g.cb.connect_send(fo, monotonic_ms(), out);
         out.gfp = Gfp::ATOMIC;
         false
     }
@@ -192,7 +195,7 @@ impl TcpSock {
     /// TCP_FASTOPEN_NO_COOKIE), else only with one
     pub(super) fn fastopen_cookie_check(&self, g: &mut Inner) -> cb::FoReq {
         let net = &self.sk.net;
-        let now = now_ms();
+        let now = monotonic_ms();
         let a = self.addr();
         let (mss, cookie) = metrics::cache_get(metrics::Key::of(net), a.saddr, a.daddr, now);
         let (pause, check) = fastopen::active_should_disable(net, now);
@@ -226,16 +229,7 @@ impl TcpSock {
         let a = self.addr();
         let net = &self.sk.net;
         let k = metrics::Key::of(net);
-        metrics::cache_set(
-            k,
-            a.saddr,
-            a.daddr,
-            f.mss,
-            f.cookie,
-            f.syn_lost,
-            f.try_exp,
-            now_ms(),
-        );
+        metrics::cache_set(k, a.saddr, a.daddr, f, monotonic_ms());
     }
 
     /// Linux tcp_fastopen_active_disable_ofo_check, as the connection
@@ -250,7 +244,7 @@ impl TcpSock {
         let net = &self.sk.net;
         if c.stats.data_segs_in == 0 {
             if c.ooo_fin_only() {
-                fastopen::active_disable(net, now_ms());
+                fastopen::active_disable(net, monotonic_ms());
             }
         } else if c.handshake.blackhole_check()
             && net.tcp.tfo_disable_times.load(Ordering::Relaxed) != 0
@@ -275,7 +269,6 @@ impl TcpSock {
         let tfo = self.sk.net.sysctl.tcp_fastopen.load(Ordering::Relaxed);
         let unspec = m
             .addr
-            .as_deref()
             .is_some_and(|a| af_inet::sa_family(a).is_ok_and(|f| f == AF_UNSPEC));
         if tfo & TFO_CLIENT_ENABLE == 0 || unspec {
             return (0, Err(KernelError::OperationNotSupported));
@@ -284,7 +277,7 @@ impl TcpSock {
             return (0, Err(KernelError::AlreadyInProgress));
         }
         g.fastopen_req = true;
-        let mut out = self.out();
+        let mut out = self.owner_out();
         let mut copied = 0;
         let r = if g.cb.handshake.is_deferred() {
             copied = self.syn_data(g, &mut out, m);
@@ -292,12 +285,9 @@ impl TcpSock {
         } else {
             match g.ss {
                 Ss::Unconnected if g.cb.state == TcpState::Closed => {
-                    let r = m
-                        .addr
-                        .as_deref()
-                        .map_or(Err(KernelError::InvalidArgument), |a| {
-                            self.parse_connect_addr(a)
-                        });
+                    let r = m.addr.map_or(Err(KernelError::InvalidArgument), |a| {
+                        self.parse_connect_addr(a)
+                    });
                     match r.and_then(|(d, p, sc, ops)| self.start_connect(g, d, p, sc, ops)) {
                         Ok(()) => {
                             copied = self.syn_data(g, &mut out, m);
@@ -343,7 +333,7 @@ impl TcpSock {
                 .unwrap_or(0);
         }
         out.gfp = Gfp::KERNEL;
-        g.cb.connect_send(Some(f), now_ms(), out);
+        g.cb.connect_send(Some(f), monotonic_ms(), out);
         out.gfp = Gfp::ATOMIC;
         copied
     }
@@ -426,7 +416,7 @@ impl TcpSock {
             return Ok(());
         }
         let e = self.sk.take_err().unwrap_or(KernelError::ConnectionAborted);
-        let mut out = self.out();
+        let mut out = self.owner_out();
         self.disconnect_locked(g, &mut out);
         self.finish(g, &mut out);
         self.reset_addrs();

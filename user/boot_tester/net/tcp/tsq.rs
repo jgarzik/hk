@@ -34,7 +34,7 @@ use crate::net::tcp::xfer::accept;
 use crate::proc::sysctl::write_file;
 
 const A: [u8; 4] = [10, 77, 9, 1];
-const B: [u8; 4] = [10, 77, 9, 2];
+pub(crate) const B: [u8; 4] = [10, 77, 9, 2];
 const PORT: u16 = 7790;
 const NLM_F_REPLACE: u16 = 0x100;
 const NUD_PERMANENT: u16 = 0x80;
@@ -207,6 +207,11 @@ impl Net {
             pid,
         };
         (!t.failed()).then_some(net)
+    }
+
+    /// A route to `dst/plen` through the peer
+    pub(crate) fn via(&mut self, dst: [u8; 4], plen: u8) -> i64 {
+        route(&mut self.nl, true, dst, plen, B, self.dev, NLM_F_CREATE).into()
     }
 
     /// The peer's turn

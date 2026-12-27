@@ -27,9 +27,10 @@
 //! Its address fields never change once it is listed; `flags` is an
 //! `AtomicU32` read locklessly (Linux READ_ONCE), and `label`,
 //! `rt_priority`, `proto`, and lifetimes live under the per-address leaf
-//! spin `RwLock` (`meta`), updated under RTNL. Order: RTNL -> address
+//! `SpinRwLock` (`meta`), updated under RTNL. Order: RTNL -> address
 //! lists -> FIB -> netlink socket queues (notifications).
 
+use crate::util::string::until_nul;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
@@ -47,6 +48,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
 use crate::util::error::KernelError;
+use crate::util::hash::hash_32;
 use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList, RcuUnlinked};
 
@@ -58,10 +60,10 @@ pub const IFA_F_PERMANENT: u32 = 0x80;
 /// Flags that only make sense for IPv6 (cleared on IPv4 addresses)
 const IPV6ONLY_FLAGS: u32 = 0x02 | 0x04 | 0x08 | 0x10 | 0x40 | 0x100 | 0x800;
 
-use crate::net::now_ms;
 use crate::net::uapi::{
     IFNAMSIZ, INFINITY_LIFE_TIME, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_UNIVERSE,
 };
+use crate::time::monotonic_ms;
 
 /// An address label (Linux ifa_label[IFNAMSIZ]): at most 15 bytes,
 /// NUL-padded, held inline
@@ -81,9 +83,8 @@ impl IfaLabel {
     }
 
     pub fn as_str(&self) -> &str {
-        let n = self.0.iter().position(|&c| c == 0).unwrap_or(IFNAMSIZ);
         // Built from a str cut on a character boundary
-        core::str::from_utf8(&self.0[..n]).unwrap_or("")
+        core::str::from_utf8(until_nul(&self.0)).unwrap_or("")
     }
 }
 
@@ -94,7 +95,7 @@ impl core::fmt::Debug for IfaLabel {
 }
 
 /// Mutable non-TX metadata of an [`InIfaddr`], updated under RTNL and read
-/// coherently under the per-address leaf spin `RwLock` (avoids 5-field
+/// coherently under the per-address leaf `SpinRwLock` (avoids 5-field
 /// lifetime tearing across `cacheinfo`, `next_event_ms`, and `dup`).
 #[derive(Clone, Copy)]
 struct IfaMeta {
@@ -123,7 +124,7 @@ pub struct InIfaddr {
     /// IFA_F_* flags (Linux ifa_flags, READ_ONCE by lock-free RCU readers)
     flags: AtomicU32,
     /// Label, prefix-route priority, originating protocol, and lifetime
-    /// timestamps (all read/written coherently under leaf spin `RwLock`).
+    /// timestamps (all read/written coherently under a leaf `SpinRwLock`).
     meta: crate::sync::SpinRwLock<IfaMeta>,
     /// The device it is on (Linux ifa_dev), set when inserted
     dev: Weak<NetDevice>,
@@ -144,7 +145,7 @@ crate::rcu_head!(InIfaddr, rcu);
 impl InIfaddr {
     /// A permanent address `local/prefixlen` labelled `label`
     pub fn new(local: Ipv4Addr, prefixlen: u8, label: &str) -> Self {
-        let now = now_ms();
+        let now = monotonic_ms();
         Self {
             local,
             address: local,
@@ -250,7 +251,7 @@ impl InIfaddr {
             f |= IFA_F_DEPRECATED;
         }
         self.set_flags(f);
-        let now = now_ms();
+        let now = monotonic_ms();
         m.tstamp_ms = now;
         if m.cstamp_ms == 0 {
             m.cstamp_ms = now;
@@ -275,7 +276,7 @@ impl InIfaddr {
                 (tstamp / 10) as u32,
             );
         }
-        let now = now_ms();
+        let now = monotonic_ms();
         let elapsed_s = (now.saturating_sub(tstamp) / 1000).min(u64::from(u32::MAX)) as u32;
         let pref = m.prefered_lft;
         let valid = m.valid_lft;
@@ -489,7 +490,7 @@ static INET_ADDR_LST: [RcuList<IfaHash>; IN4_ADDR_HSIZE] =
 fn inet_addr_hash(net_id: u64, addr: Ipv4Addr) -> usize {
     // The low 32 bits of `net_id` mix enough.
     let val = addr.0 ^ (net_id as u32);
-    (val.wrapping_mul(0x61C8_8647) >> (32 - IN4_ADDR_HSIZE_SHIFT)) as usize
+    hash_32(val, IN4_ADDR_HSIZE_SHIFT) as usize
 }
 
 fn hash_chain(ifa: &InIfaddr) -> &'static RcuList<IfaHash> {
@@ -672,7 +673,7 @@ pub fn inet_insert_ifa(
         fib::fib_sync_up(rtnl, net, dev);
     }
     addr_genid_bump(net);
-    if let Some(delay) = ifa.next_event_ms(now_ms()) {
+    if let Some(delay) = ifa.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check(delay);
     }
     Ok(())
@@ -850,7 +851,7 @@ pub fn inet_replace_ifa(
     }
     x.set_proto(new.proto());
     rtnetlink::notify_addr(net, dev, &x, rtnetlink::RTM_NEWADDR, nl);
-    if let Some(delay) = x.next_event_ms(now_ms()) {
+    if let Some(delay) = x.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check(delay);
     }
 }
@@ -1030,7 +1031,7 @@ fn lifetime_work() -> &'static Arc<IrqSpinlock<DelayedWork>> {
 
 /// Schedule `check_lifetimes` to run after at most `delay_ms` milliseconds.
 fn schedule_lifetime_check(delay_ms: u64) {
-    let now = now_ms();
+    let now = monotonic_ms();
     let target = now.saturating_add(delay_ms);
     let mut cur = NEXT_WAKE_MS.load(Ordering::Acquire);
     while target < cur {
@@ -1054,7 +1055,7 @@ fn check_lifetimes() {
     // Reset and re-arm under RTNL so concurrent inet_insert_ifa /
     // inet_replace_ifa calls cannot race NEXT_WAKE_MS against mod_delayed_work.
     NEXT_WAKE_MS.store(u64::MAX, Ordering::Release);
-    let now = now_ms();
+    let now = monotonic_ms();
     let mut next_delay: Option<u64> = None;
 
     for net in crate::net::netns::all_net_ns() {

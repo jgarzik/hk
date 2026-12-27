@@ -17,10 +17,11 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use super::cb::Foc;
+use super::cb::{FoCache, Foc};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::Spinlock;
+use crate::util::hash::hash_32;
 use crate::util::kalloc::with_gfp;
 
 /// Linux TCP_METRICS_RECLAIM_DEPTH
@@ -101,9 +102,7 @@ fn bucket(t: &Table, net: Key, daddr: IpAddr) -> &Spinlock<Vec<Entry>> {
             }
         }
     };
-    let h = w ^ net.mix;
-    let i = h.wrapping_mul(0x61C8_8647) >> (32 - t.log);
-    &t.buckets[i as usize]
+    &t.buckets[hash_32(w ^ net.mix, t.log) as usize]
 }
 
 fn norm(a: IpAddr) -> IpAddr {
@@ -165,17 +164,13 @@ fn flush_bucket(b: &Spinlock<Vec<Entry>>, gone: impl Fn(usize) -> bool) {
 /// Linux tcp_fastopen_cache_set: note the SYN-ACK's MSS and cookie
 /// (`cookie` None or empty: keep the old one, maybe switch option
 /// format, `try_exp`) and whether the SYN was lost, creating the block
-#[allow(clippy::too_many_arguments)]
-pub fn cache_set(
-    net: Key,
-    saddr: IpAddr,
-    daddr: IpAddr,
-    mss: u16,
-    cookie: Option<Foc>,
-    syn_lost: bool,
-    try_exp: u16,
-    now: u64,
-) {
+pub fn cache_set(net: Key, saddr: IpAddr, daddr: IpAddr, f: &FoCache, now: u64) {
+    let FoCache {
+        mss,
+        cookie,
+        syn_lost,
+        try_exp,
+    } = *f;
     let Some(t) = TABLE.get() else {
         return;
     };
@@ -212,7 +207,7 @@ pub fn cache_set(
             i
         }
         None => {
-            if with_gfp(Gfp::ATOMIC, || b.try_reserve(1)).is_err() {
+            if with_gfp(Gfp::ATOMIC, || crate::util::kmem::try_reserve(&mut *b, 1)).is_err() {
                 return;
             }
             b.push(fresh);
@@ -241,6 +236,15 @@ mod tests {
     use super::*;
     use crate::net::inet::ipv4::Ipv4Addr;
 
+    fn fo(mss: u16, cookie: Option<Foc>, try_exp: u16) -> FoCache {
+        FoCache {
+            mss,
+            cookie,
+            syn_lost: false,
+            try_exp,
+        }
+    }
+
     /// A cookie is kept per destination; an empty one leaves it; a
     /// failed request switches the option format (try_exp)
     #[test]
@@ -257,12 +261,12 @@ mod tests {
             ..Foc::default()
         };
         c.val[0] = 5;
-        cache_set(net, s, d, 1460, Some(c), false, 0, 0);
+        cache_set(net, s, d, &fo(1460, Some(c), 0), 0);
         assert_eq!(cache_get(net, s, d, 0), (1460, c));
-        cache_set(net, s, d, 0, None, false, 0, 0);
+        cache_set(net, s, d, &fo(0, None, 0), 0);
         assert_eq!(cache_get(net, s, d, 0), (1460, c));
         let d2 = IpAddr::V4(Ipv4Addr(0x0a00_0003));
-        cache_set(net, s, d2, 0, None, false, 1, 0);
+        cache_set(net, s, d2, &fo(0, None, 1), 0);
         assert!(cache_get(net, s, d2, 0).1.exp);
     }
 
@@ -276,7 +280,7 @@ mod tests {
             IpAddr::V4(Ipv4Addr(0x0a00_0901)),
         );
         for k in [gone, kept] {
-            cache_set(k, s, d, 1460, None, false, 0, 0);
+            cache_set(k, s, d, &fo(1460, None, 0), 0);
         }
         flush_bucket(bucket(TABLE.get().unwrap(), gone, d), |id| id == 901);
         assert_eq!(cache_get(gone, s, d, 0).0, 0);

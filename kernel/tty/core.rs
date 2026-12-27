@@ -122,8 +122,10 @@ pub struct Tty {
     pub(super) avail: n_tty::Avail,
     /// Bytes from the driver's interrupt handler.
     pub(super) flip: IrqSpinlock<flip::Flip>,
-    /// Per-port flip work item on `SYSTEM_WQ` (Linux `tty_bufhead.work`).
+    /// Per-port flip work item on `SYSTEM_UNBOUND_WQ` (Linux `tty_bufhead.work`).
     pub(super) flip_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
+    /// Hangup work item on `SYSTEM_WQ` (Linux `tty->hangup_work`).
+    pub(super) hangup_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
     /// Serializes feeding the flip buffer to the line discipline with
     /// input flushes (Linux `tty_bufhead.lock`, a mutex) and owns the
     /// `FLIP_SIZE` drain scratch buffer off the kernel stack.
@@ -160,7 +162,7 @@ pub struct Tty {
     /// That `SIGIO` is due from an interrupt handler: the flip work sends it.
     wakeup_due: AtomicBool,
     /// A carrier-loss (DCD drop) hangup is due from IRQ/modem status: the
-    /// flip work runs `hangup(false)` in thread context with no lock held
+    /// hangup work runs `hangup(false)` in thread context with no lock held
     /// (Linux `tty_hangup` via `system_wq`).
     hangup_due: AtomicBool,
     /// Open files and the port's opens (Linux `tty_lock`: `tty->count`,
@@ -270,6 +272,7 @@ impl Tty {
             avail: n_tty::Avail::with_icanon(icanon),
             flip: IrqSpinlock::new(flip),
             flip_work: spin::Once::new(),
+            hangup_work: spin::Once::new(),
             buf_lock: crate::sync::Mutex::new(drain),
             read_wait: WaitQueue::new(),
             write_wait: WaitQueue::new(),
@@ -521,14 +524,14 @@ impl Tty {
     }
 
     /// Carrier (DCD) dropped while `!CLOCAL`: defer `hangup(false)` to
-    /// `SYSTEM_WQ` via this port's flip work (Linux `uart_handle_dcd_change`
+    /// thread context via this tty's hangup work (Linux `uart_handle_dcd_change`
     /// -> `tty_hangup`). Safe from IRQ context; caller must hold no tty/port lock.
     pub fn carrier_lost(&self) {
         self.hangup_due.store(true, Ordering::Release);
         flip::kick_hangup(self);
     }
 
-    /// Flip work: execute a deferred carrier-loss hangup with no lock held.
+    /// Hangup work: execute a deferred carrier-loss hangup with no lock held.
     pub(crate) fn deferred_hangup(&self) {
         if self.hangup_due.swap(false, Ordering::AcqRel) {
             self.hangup(false);
@@ -571,9 +574,7 @@ impl Tty {
         self.hupping.load(Ordering::Acquire)
     }
 
-    // =========================================================================
     // Methods for ioctl support
-    // =========================================================================
 
     /// Get a copy of the termios structure.
     pub fn get_termios(&self) -> KTermios {
@@ -636,32 +637,6 @@ impl Tty {
             return Err(KernelError::InvalidArgument);
         }
         Ok(())
-    }
-
-    /// Change termios in place (used by unit tests). Under `ldata`, so
-    /// input, reads and polls see the old settings or the new ones with
-    /// the `ICANON` change applied, never half; readers and pollers are woken.
-    #[cfg(test)]
-    pub fn update_termios(&self, f: impl FnOnce(&mut KTermios)) {
-        let mut ld = n_tty::ldata(self);
-        let (canon, ixon_off) = {
-            let mut t = self.termios.lock();
-            let old = t.c_iflag;
-            f(&mut t);
-            (
-                t.c_lflag & super::termios::ICANON != 0,
-                old & IXON != 0 && t.c_iflag & IXON == 0,
-            )
-        };
-        ld.set_icanon(canon);
-        // Linux n_tty_set_termios: output stopped by STOP restarts once
-        // IXON is cleared (not output stopped by TCOOFF)
-        if ixon_off && !self.flow.lock().tco_stopped {
-            self.start_tty();
-            n_tty::process_echoes(self, &mut ld);
-        }
-        drop(ld);
-        self.read_wait.wake_all();
     }
 
     /// Get the window size.
@@ -1025,16 +1000,11 @@ impl Tty {
     }
 }
 
+/// The tty's side of its nodes' operations (`TtyCharNode` calls these
+/// with the tty a file was pointed at). It is not a char device by
+/// itself: its poll is [`Tty::poll`], which takes the tty borrowed from
+/// the file.
 impl CharDevice for Tty {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// `tty_fops` has `tty_poll`.
-    fn can_poll(&self) -> bool {
-        true
-    }
-
     /// A background reader gets `SIGTTIN` (Linux `job_control`); a hung up
     /// file reads end of file (Linux `hung_up_tty_read`).
     fn read(&self, file: &File, to: &mut IovDest<'_>) -> Result<usize, KernelError> {
@@ -1086,11 +1056,16 @@ impl CharDevice for Tty {
         }
         Some(self.tty_fasync(file, fd, on))
     }
+}
 
+impl Tty {
     /// Writable while the driver has room and little queued (Linux
     /// `n_tty_poll`); a hung up file is everything (Linux
     /// `hung_up_tty_poll`).
-    fn poll(&self, file: &File, pt: Option<&mut PollTable<'_>>) -> u16 {
+    ///
+    /// `self` is borrowed for `'f` from the file's `Redirect`, which holds
+    /// the tty: its queues live while the file does.
+    pub(super) fn poll<'f>(&'f self, file: &'f File, pt: Option<&mut PollTable<'f>>) -> u16 {
         if tty_hung_up_p(file) {
             return POLLIN | POLLOUT | POLLERR | POLLHUP | POLLRDNORM | POLLWRNORM;
         }
@@ -1099,14 +1074,22 @@ impl CharDevice for Tty {
             pt.poll_wait(&self.write_wait);
         }
         let mut mask = 0;
-        if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
-            mask |= POLLOUT | POLLWRNORM;
-        }
-        if n_tty::poll_in(self) {
+        // Input still in the port's buffer goes to the line discipline
+        // before the answer (Linux n_tty_poll: tty_buffer_flush_work)
+        if n_tty::poll_in(self) || {
+            flip::flush_work(self);
+            n_tty::poll_in(self)
+        } {
             mask |= POLLIN | POLLRDNORM;
         }
-        if self.other_closed() {
+        // The hangup and the output room are read after the wait for
+        // the buffer work, as Linux n_tty_poll reads them: a hangup that
+        // came meanwhile is reported, not a writable tty
+        if self.other_closed() || tty_hung_up_p(file) {
             mask |= POLLHUP;
+        }
+        if self.chars_in_buffer() < serial_core::WAKEUP_CHARS && self.write_room() > 0 {
+            mask |= POLLOUT | POLLWRNORM;
         }
         mask
     }

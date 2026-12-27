@@ -59,7 +59,7 @@ impl SuperOps for PseudoSuperOps {
         Ok({
             StatFs {
                 f_type: self.magic,
-                f_bsize: 4096,
+                f_bsize: crate::mm::PAGE_SIZE,
                 f_namelen: 255,
                 ..StatFs::default()
             }
@@ -130,7 +130,7 @@ fn pseudo_fill(sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
         0,
         0,
         0,
-        crate::time::TIMEKEEPER.current_time(),
+        crate::fs::inode::current_time(),
         Some(sb),
         &NULL_INODE_OPS,
     ))?;

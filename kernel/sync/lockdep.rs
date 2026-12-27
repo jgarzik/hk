@@ -127,6 +127,16 @@ pub fn irq_enter() {}
 #[inline(always)]
 pub fn irq_exit() {}
 
+/// A tracked spinlock that leaves interrupts alone was taken /
+/// released (no-ops without `lockdep`)
+#[cfg(not(feature = "lockdep"))]
+#[inline(always)]
+pub fn acquire(_id: usize, _class: Class, _at: Loc, _check: bool) {}
+
+#[cfg(not(feature = "lockdep"))]
+#[inline(always)]
+pub fn release(_id: usize) {}
+
 /// An `IrqSpinlock`/`IrqRwLock` was taken / released (no-ops without `lockdep`)
 #[cfg(not(feature = "lockdep"))]
 #[inline(always)]
@@ -177,11 +187,10 @@ pub fn rcu_unlock() {}
 pub fn might_alloc(size: usize, align: usize) {
     #[cfg(not(test))]
     {
-        use crate::arch::{CurrentArch, PerCpuOps};
         if crate::arch::preempt_count() == 0 && !crate::sync::irqs_disabled() {
             return;
         }
-        if CurrentArch::interrupt_depth() != 0
+        if crate::sync::in_interrupt()
             || crate::cpu::try_this_id().is_none()
             || crate::util::kalloc::named_gfp().is_some()
             || !crate::system_state::checks_apply()
@@ -206,6 +215,9 @@ mod imp {
     use super::{Class, Loc};
     use crate::sync::irqflags::{self, Raw};
     use crate::sync::qspinlock::QSpinLock;
+    use crate::util::bitmap;
+    use crate::util::hash::{GOLDEN_RATIO_64, hash_64};
+    use hk_abi::hash::{FNV1A_64_INIT, fnv1a_64};
 
     /// Held atomic locks per CPU
     const DEPTH: usize = 32;
@@ -213,10 +225,12 @@ mod imp {
     const SLEEP_DEPTH: usize = 24;
     /// Distinct lock classes tracked in the global graph
     const MAX_CLASSES: usize = 2048;
-    const CLASS_HT: usize = 4096;
+    const CLASS_HT_BITS: u32 = 12;
+    const CLASS_HT: usize = 1 << CLASS_HT_BITS;
     /// Distinct directed order edges tracked in the global graph
     const MAX_EDGES: usize = 8192;
-    const EDGE_HT: usize = 16384;
+    const EDGE_HT_BITS: u32 = 14;
+    const EDGE_HT: usize = 1 << EDGE_HT_BITS;
     /// Distinct deduped reports
     const REPORTS: usize = 256;
     /// Max hops printed for a transitive cycle
@@ -232,14 +246,11 @@ mod imp {
     const TAG_ORDER: u64 = 6;
 
     fn mix_tag(k: u64, tag: u64) -> u64 {
-        k.rotate_left(7) ^ tag.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        k.rotate_left(7) ^ tag.wrapping_mul(GOLDEN_RATIO_64)
     }
 
     fn loc_key(l: Loc) -> u64 {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for b in l.file().bytes() {
-            h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-        }
+        let h = fnv1a_64(FNV1A_64_INIT, l.file().as_bytes());
         h ^ (u64::from(l.line()) << 20) ^ u64::from(l.column())
     }
 
@@ -248,17 +259,14 @@ mod imp {
             Class::Kernel(l) => loc_key(l),
             Class::Module(k) => k ^ 0x4d4f_4455_4c45_0001u64,
             Class::Named(n, k) => {
-                let mut h = 0xcbf2_9ce4_8422_2325u64 ^ 0x4e41_4d45_4400_0002u64;
-                for b in n.bytes() {
-                    h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
-                }
+                let h = fnv1a_64(FNV1A_64_INIT ^ 0x4e41_4d45_4400_0002u64, n.as_bytes());
                 h.rotate_left(17) ^ k
             }
         };
         if subclass == 0 {
             base
         } else {
-            base.rotate_left(13) ^ u64::from(subclass).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            base.rotate_left(13) ^ u64::from(subclass).wrapping_mul(GOLDEN_RATIO_64)
         }
     }
 
@@ -526,7 +534,7 @@ mod imp {
         {
             use crate::arch::{CurrentArch, PerCpuOps};
             crate::cpu::try_this_id()?;
-            let p = CurrentArch::current_task_ptr() as *const crate::task::Task;
+            let p = CurrentArch::current_task_ptr();
             if p.is_null() {
                 return None;
             }
@@ -695,11 +703,11 @@ mod imp {
 
     fn edge_hash(u: u16, v: u16) -> usize {
         let w = (u64::from(u) << 16) | u64::from(v);
-        (w.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize & (EDGE_HT - 1)
+        hash_64(w, EDGE_HT_BITS) as usize
     }
 
     fn class_hash(k: u64) -> usize {
-        (k.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 52) as usize & (CLASS_HT - 1)
+        hash_64(k, CLASS_HT_BITS) as usize
     }
 
     impl Graph {
@@ -790,7 +798,7 @@ mod imp {
             let mut qh = 0usize;
             let mut qt = 0usize;
             let s = start as usize;
-            self.bfs_vis[s >> 6] |= 1u64 << (s & 63);
+            bitmap::set_bit(&mut self.bfs_vis, s);
             self.bfs_prev_edge[s] = NONE;
             self.bfs_prev_node[s] = NONE;
             self.bfs_q[qt] = start;
@@ -805,8 +813,7 @@ mod imp {
                         break;
                     };
                     let nxt = e.to as usize;
-                    if (self.bfs_vis[nxt >> 6] & (1u64 << (nxt & 63))) == 0 {
-                        self.bfs_vis[nxt >> 6] |= 1u64 << (nxt & 63);
+                    if !bitmap::test_and_set_bit(&mut self.bfs_vis, nxt) {
                         self.bfs_prev_edge[nxt] = eidx;
                         self.bfs_prev_node[nxt] = cur;
                         if e.to == target {
@@ -1224,7 +1231,6 @@ mod imp {
     /// attributed to the exact innermost atomic lock on the unified per-CPU
     /// stack, else RCU read-side, else `local_irq_save`.
     pub fn might_alloc(size: usize, align: usize) {
-        use crate::arch::{CurrentArch, PerCpuOps};
         let Some(c) = cpu() else {
             return;
         };
@@ -1234,7 +1240,7 @@ mod imp {
         if c.busy.get() || (depth == 0 && pc == 0 && !off) {
             return;
         }
-        if c.irq.get() != 0 || CurrentArch::interrupt_depth() != 0 {
+        if c.irq.get() != 0 || crate::sync::in_interrupt() {
             return;
         }
         if crate::util::kalloc::named_gfp().is_some()

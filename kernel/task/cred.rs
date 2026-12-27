@@ -23,9 +23,7 @@ use alloc::sync::Arc;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
 
-// =============================================================================
 // Uid / Gid newtypes
-// =============================================================================
 
 /// User ID newtype (Linux `kuid_t`).
 ///
@@ -137,9 +135,7 @@ impl fmt::Display for Gid {
     }
 }
 
-// =============================================================================
 // Cred, CredRcu, GroupInfo
-// =============================================================================
 
 /// Task credentials (Linux-compatible model)
 ///
@@ -339,9 +335,7 @@ impl Default for Cred {
     }
 }
 
-// =============================================================================
 // Linux-style prepare_creds / edit / commit_creds builder
-// =============================================================================
 
 /// Uniquely-owned mutable credential draft returned by [`prepare_creds`].
 ///
@@ -480,12 +474,12 @@ pub fn switch_cred_namespaces(t: &Task, new: &Arc<crate::ns::UserNamespace>) {
     drop(old);
 }
 
-// =============================================================================
 // Deduplicated UID/GID transition helpers (pure, unit-testable)
-// =============================================================================
 
-/// Apply selective `(ruid, euid, suid)` updates to `new` (with `fsuid`
-/// following `euid`) and run the Linux `cap_fix_setuid` transition.
+/// Apply selective `(ruid, euid, suid)` updates to `new` and run the
+/// Linux `cap_fix_setuid` transition; `fsuid` becomes the effective uid
+/// whether or not that was given (Linux __sys_setreuid,
+/// __sys_setresuid: `new->fsuid = new->euid`)
 fn apply_resuid(
     old: &Cred,
     new: &mut Cred,
@@ -498,27 +492,39 @@ fn apply_resuid(
     }
     if let Some(u) = euid {
         new.euid = u;
-        new.fsuid = u;
     }
     if let Some(u) = suid {
         new.suid = u;
     }
+    new.fsuid = new.euid;
     cap_fix_setuid(old, new);
 }
 
-/// Apply selective `(rgid, egid, sgid)` updates to `new` (with `fsgid`
-/// following `egid`).
+/// Apply selective `(rgid, egid, sgid)` updates to `new`; `fsgid`
+/// becomes the effective gid whether or not that was given (Linux
+/// __sys_setregid, __sys_setresgid)
 fn apply_resgid(new: &mut Cred, rgid: Option<Gid>, egid: Option<Gid>, sgid: Option<Gid>) {
     if let Some(g) = rgid {
         new.gid = g;
     }
     if let Some(g) = egid {
         new.egid = g;
-        new.fsgid = g;
     }
     if let Some(g) = sgid {
         new.sgid = g;
     }
+    new.fsgid = new.egid;
+}
+
+/// The call changes nothing: each id is absent or the one in place,
+/// the effective one also the filesystem one (Linux __sys_setresuid,
+/// __sys_setresgid: "check for no-op"), so fsuid is left as setfsuid
+/// set it
+fn res_noop<T: PartialEq + Copy>(given: [Option<T>; 3], cur: [T; 3], fs: T) -> bool {
+    let [r, e, s] = given;
+    r.is_none_or(|v| v == cur[0])
+        && e.is_none_or(|v| v == cur[1] && v == fs)
+        && s.is_none_or(|v| v == cur[2])
 }
 
 /// Validate and apply Linux `setuid(uid)` semantics onto `new`.
@@ -579,6 +585,9 @@ pub fn transition_setresuid(
     {
         return Err(KernelError::InvalidArgument);
     }
+    if res_noop([ruid, euid, suid], [old.uid, old.euid, old.suid], old.fsuid) {
+        return Ok(());
+    }
     let is_permitted = |v: Uid| v == old.uid || v == old.euid || v == old.suid;
     for target in [ruid, euid, suid].into_iter().flatten() {
         if !is_permitted(target) && !can_setuid() {
@@ -604,6 +613,9 @@ pub fn transition_setresgid(
         .any(|g| !g.is_valid())
     {
         return Err(KernelError::InvalidArgument);
+    }
+    if res_noop([rgid, egid, sgid], [old.gid, old.egid, old.sgid], old.fsgid) {
+        return Ok(());
     }
     let is_permitted = |v: Gid| v == old.gid || v == old.egid || v == old.sgid;
     for target in [rgid, egid, sgid].into_iter().flatten() {
@@ -740,9 +752,7 @@ pub fn transition_setfsgid(
     true
 }
 
-// =============================================================================
 // Capability syscalls (capget, capset)
-// =============================================================================
 
 /// Legacy 32-bit capability version
 pub const _LINUX_CAPABILITY_VERSION_1: u32 = 0x19980330;
@@ -828,7 +838,7 @@ pub fn sys_capget(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) ->
         return Err(KernelError::InvalidArgument);
     }
     if pid != 0 && pid != current_pid {
-        // Querying another process's capabilities is not yet implemented
+        // Only the caller's own capabilities can be read (BUGS.md)
         return Err(KernelError::NoProcess);
     }
 

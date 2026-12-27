@@ -1,12 +1,22 @@
-//! Sleeping locks (Linux kernel/locking): `Mutex` (struct mutex) and
-//! `RwSem` (struct rw_semaphore)
+//! Locking and synchronization (Linux kernel/locking, kernel/rcu,
+//! kernel/sched/wait.c); lock order and IRQ classes: `doc/LOCKING.md`
 //!
-//! A contended lock sleeps on a wait queue instead of spinning, so a
-//! holder may block (page locks, block I/O, user page faults). Rules:
-//! thread context only, never taken in IRQ context or while holding a
-//! spinlock (`might_sleep` checks the preempt count, which every spin
-//! lock raises); sleeping locks order above every spinlock. Before
-//! scheduling is enabled (early boot) a contended lock spins.
+//! Spinning locks (`spin`): `Spinlock`, `SpinRwLock` and their
+//! IRQ-disabling forms `IrqSpinlock`, `IrqRwLock`, over `qspinlock` and
+//! `qrwlock`. Sleeping locks: `Mutex` (struct mutex) and `RwSem`
+//! (struct rw_semaphore). Lockless readers: `SeqLock` / `SeqCount` and
+//! `rcu`. Waiting: `waitqueue` and `completion`. `locked_by`, `sole`
+//! and `racy` are cells whose access rule is a named lock, a single
+//! writer, or stated at each access; `lockdep` checks lock order and
+//! sleeping in atomic context at run time.
+//!
+//! A contended sleeping lock sleeps on a wait queue instead of
+//! spinning, so a holder may block (page locks, block I/O, user page
+//! faults). Rules: thread context only, never taken in IRQ context or
+//! while holding a spinlock (`might_sleep` checks the preempt count,
+//! which every spin lock raises); sleeping locks order above every
+//! spinlock. Before scheduling is enabled (early boot) a contended
+//! sleeping lock spins.
 
 pub mod completion;
 pub mod waitqueue;
@@ -24,7 +34,7 @@ mod seqlock;
 mod sole;
 pub mod spin;
 
-pub use irqflags::{irqs_disabled, local_irq_guard};
+pub use irqflags::{ParkedIrq, irqs_disabled, local_irq_guard};
 pub use locked_by::{
     InstanceCell, InstanceGuard, InstanceLock, InstanceRefMut, LockedBy, LockedByBoth,
     LockedByEither, LockedCell, UniqueOwner,
@@ -201,8 +211,7 @@ pub fn in_interrupt() -> bool {
 /// Spin lock held, interrupts off or in an interrupt handler: this
 /// context must not sleep (Linux preempt_count() != 0 || irqs_disabled())
 pub fn in_atomic() -> bool {
-    use crate::arch::{CurrentArch, PerCpuOps};
-    crate::arch::preempt_count() != 0 || irqs_disabled() || CurrentArch::interrupt_depth() != 0
+    crate::arch::preempt_count() != 0 || irqs_disabled() || in_interrupt()
 }
 
 /// A page allocation of 2^`order` pages whose GFP may sleep (direct

@@ -474,6 +474,8 @@ opts! {
 // SAFETY: numbers as in Linux include/uapi/linux/in6.h; each value is its bytes
 opts! {
     unsafe SOL_IPV6 {
+        IPV6_ADDRFORM = 1;
+        IPV6_CHECKSUM = 7;
         IPV6_UNICAST_HOPS = 16;
         IPV6_MULTICAST_IF = 17;
         IPV6_MULTICAST_HOPS = 18;
@@ -484,12 +486,17 @@ opts! {
         IPV6_MTU = 24;
         IPV6_RECVERR = 25;
         IPV6_V6ONLY = 26;
+        IPV6_HDRINCL = 36;
         IPV6_RECVPKTINFO = 49;
         IPV6_PKTINFO = 50;
         IPV6_RECVHOPLIMIT = 51;
         IPV6_HOPLIMIT = 52;
+        IPV6_DONTFRAG = 62;
         IPV6_RECVTCLASS = 66;
         IPV6_TCLASS = 67;
+        IPV6_MINHOPCOUNT = 73;
+        IPV6_TRANSPARENT = 75;
+        IPV6_UNICAST_IF = 76;
         IPV6_FREEBIND = 78;
     }
 }
@@ -541,6 +548,8 @@ opts! {
 opts! {
     unsafe SOL_RAW {
         ICMP_FILTER = 1;
+        // IPV6_CHECKSUM at the raw level (Linux rawv6_setsockopt)
+        RAW_IPV6_CHECKSUM = 7;
     }
 }
 

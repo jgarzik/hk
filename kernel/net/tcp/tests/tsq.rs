@@ -40,6 +40,10 @@ impl Link for Slow {
         Ok(())
     }
 
+    fn publish(&self, _e: crate::net::tcp::cb::Edges) {}
+
+    fn rx_flush(&self) {}
+
     fn queued(&self) -> usize {
         self.held.lock().iter().map(|s| s.truesize()).sum()
     }
@@ -160,4 +164,70 @@ fn no_retransmission_of_queued() {
     p.now = p.a.next_timer().unwrap();
     p.a.on_timer(p.now, &mut to(&d));
     assert_eq!((d.len(), p.a.stats.total_retrans), (1, 1));
+}
+
+/// A device that notes, for each segment, whether its sequence number
+/// lay within the edges published before it was sent
+#[derive(Default)]
+struct Watch {
+    edges: Spinlock<Option<crate::net::tcp::cb::Edges>>,
+    seen: Spinlock<Vec<bool>>,
+}
+
+impl Link for Watch {
+    fn queue_xmit(&self, skb: Box<SkBuff>, _confirm: &mut bool) -> Result<(), TxErr> {
+        let e = *self.edges.lock();
+        // The TCP header leads the skb
+        let seq = skb.view().bytes(4).map(u32::from_be_bytes).map(Seq::new);
+        self.seen.lock().push(
+            e.zip(seq)
+                .is_some_and(|(e, seq)| seq.between(e.snd_una, e.snd_max)),
+        );
+        Ok(())
+    }
+
+    fn publish(&self, e: crate::net::tcp::cb::Edges) {
+        *self.edges.lock() = Some(e);
+    }
+
+    fn rx_flush(&self) {}
+
+    fn queued(&self) -> usize {
+        0
+    }
+
+    fn queue_limit(&self) -> usize {
+        usize::MAX
+    }
+
+    fn throttle(&self) -> bool {
+        true
+    }
+}
+
+/// The owner publishes the window edges before each segment it sends,
+/// so an error that comes back for the segment at once finds its
+/// sequence number inside them (Linux tcp_v4_err reads snd_una and
+/// snd_nxt as the sender has them); a sender under the spin lock
+/// publishes at the end of its step
+#[test]
+fn owner_publishes_edges_before_each_segment() {
+    for owner in [true, false] {
+        let mut p = Pair::new(1000);
+        p.a.opts.nodelay = true;
+        let d = Arc::new(Watch::default());
+        let mut out = Out {
+            link: Some(d.clone()),
+            owner,
+            ..Out::default()
+        };
+        // More than a segment each time: several are sent in one step
+        for _ in 0..3 {
+            p.a.send(&pattern(1000));
+            p.a.output(p.now, &mut out);
+        }
+        let seen = d.seen.lock().clone();
+        assert!(seen.len() > 3, "{seen:?}");
+        assert!(seen.iter().all(|ok| *ok == owner), "{seen:?}");
+    }
 }

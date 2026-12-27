@@ -60,7 +60,8 @@ pub fn init_mount_tree() -> Result<MountRef, KernelError> {
 /// flags `mnt_flags`, which are set before the mount becomes visible
 /// (Linux do_new_mount_fc: vfs_create_mount, then do_add_mount; no
 /// window with weaker flags). The new mount is a child of the mount the
-/// mountpoint is in.
+/// mountpoint is in; a superblock already mounted on that point (the
+/// mountpoint is the root of a mount of it) is EBUSY.
 pub fn attach(
     sb: SbActive,
     mountpoint: Option<Path>,
@@ -78,6 +79,10 @@ pub fn attach(
         // Linux do_add_mount
         if !check_mnt(&l.at.mnt) {
             return Err(KernelError::InvalidArgument);
+        }
+        // "Refuse the same filesystem on the same mount point"
+        if Arc::ptr_eq(&l.at.mnt.sb, &mount.sb) && DentryRef::ptr_eq(&l.at.dentry, &l.at.mnt.root) {
+            return Err(KernelError::Busy);
         }
         graft(&mut l.ns, mount.clone(), &l.at)?;
     } else {
@@ -870,18 +875,51 @@ pub fn do_pivot_root(new: &Path, put_old: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// The paths one pass of [`chroot_fs_refs`] may replace before it puts
+/// them
+const CHROOT_BATCH: usize = 16;
+
 /// Every task whose root or cwd is `old` moves to `new` (Linux
-/// chroot_fs_refs)
+/// chroot_fs_refs): the mount tree has changed by now, so this cannot
+/// fail and allocates nothing. The task list is walked in place, a
+/// pass at a time; the paths a pass replaced are put after it, with no
+/// lock held (Linux counts them and calls path_put after
+/// tasklist_lock), and the walk starts over while a pass filled up: a
+/// context already moved no longer matches `old`.
 fn chroot_fs_refs(old: &Path, new: &Path) {
-    use crate::task::tasklist::{GlobalTaskTable, task_ref};
-    // Gathered with no allocation under TASKLIST
-    let tasks = GlobalTaskTable::collect_tasks(|_, t| Some(task_ref(t.task)));
-    for t in tasks {
-        let Some(fs) = crate::fs::get_task_fs(&t) else {
+    loop {
+        let mut gone = [const { None }; CHROOT_BATCH];
+        let full = chroot_pass(old, new, &mut gone);
+        drop(gone);
+        if !full {
+            return;
+        }
+    }
+}
+
+/// One pass of [`chroot_fs_refs`] under TASKLIST's read lock, each
+/// task's fs context under its alloc_lock (Linux: tasklist_lock,
+/// task_lock, fs->lock); the paths replaced go to `gone`. True if it
+/// stopped for want of room there.
+fn chroot_pass(old: &Path, new: &Path, gone: &mut [Option<Path>; CHROOT_BATCH]) -> bool {
+    let mut n = 0;
+    let table = crate::task::tasklist::TASKLIST.read();
+    for t in table.iter() {
+        // Room for a root and a cwd
+        if n + 2 > CHROOT_BATCH {
+            return true;
+        }
+        let g = t.task.task_lock();
+        let fs = g.fs().map(|f| &**f);
+        let Some(fs) = fs.or_else(|| crate::fs::fsstruct::kthread_fs_ref(t.task)) else {
             continue;
         };
-        fs.replace_refs(old, new);
+        for p in fs.replace_refs(old, new).into_iter().flatten() {
+            gone[n] = Some(p);
+            n += 1;
+        }
     }
+    false
 }
 
 /// Where a walk lands on `p` (Linux traverse_mounts): the root of the

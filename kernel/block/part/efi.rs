@@ -34,24 +34,15 @@ pub fn crc32(data: &[u8]) -> u32 {
 }
 
 /// Protective or hybrid MBR (Linux is_pmbr_valid): a 0xEE record
-/// starting at LBA 1; a pure protective one must cover the disk
-fn pmbr_valid(s: &[u8; 512], nr_sects: u64) -> bool {
+/// starting at LBA 1. Its size is not checked: Linux only logs one that
+/// is neither the disk's nor 0xFFFFFFFF, so an image copied to or grown
+/// on a larger disk keeps its partitions.
+fn pmbr_valid(s: &[u8; 512]) -> bool {
     if s[510] != 0x55 || s[511] != 0xaa {
         return false;
     }
     let rec = |i: usize| 0x1be + 16 * i;
-    let Some(g) = (0..4).find(|&i| s[rec(i) + 4] == PMBR_GPT && le32(s, rec(i) + 8) == Some(1))
-    else {
-        return false;
-    };
-    let hybrid = (0..4).any(|i| !matches!(s[rec(i) + 4], 0 | PMBR_GPT));
-    if hybrid {
-        return true;
-    }
-    let Some(sz) = le32(s, rec(g) + 12) else {
-        return false;
-    };
-    sz == 0xffff_ffff || sz == (nr_sects as u32).wrapping_sub(1)
+    (0..4).any(|i| s[rec(i) + 4] == PMBR_GPT && le32(s, rec(i) + 8) == Some(1))
 }
 
 /// The primary header, checked (Linux is_gpt_valid at LBA 1)
@@ -109,7 +100,7 @@ pub fn efi_partition(st: &mut Parsed, read: &mut ReadSector<'_>, nr_sects: u64) 
     let Some(mut mbr) = sector_buf() else {
         return false;
     };
-    if read(0, &mut mbr).is_err() || !pmbr_valid(&mbr, nr_sects) {
+    if read(0, &mut mbr).is_err() || !pmbr_valid(&mbr) {
         return false;
     }
     drop(mbr);
@@ -292,13 +283,20 @@ mod tests {
     }
 
     #[test]
-    fn protective_mbr_required_and_sized() {
+    fn protective_mbr_required_whatever_its_size() {
         let mut img = gpt(&[(2048, 100)]);
+        // A size that is not the disk's (an image moved to a larger
+        // disk) is accepted, as is the 32-bit maximum
         img.sector(0)[0x1be + 12..0x1be + 16].copy_from_slice(&1000u32.to_le_bytes());
-        // Neither GPT (pMBR size wrong) nor MBR (0xEE is left to GPT)
-        assert!(img.scan(NR, 16).is_empty());
+        assert_eq!(img.scan(NR, 16).len(), 1);
         img.sector(0)[0x1be + 12..0x1be + 16].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
         assert_eq!(img.scan(NR, 16).len(), 1);
+        // The 0xEE record must start at LBA 1
+        img.sector(0)[0x1be + 8..0x1be + 12].copy_from_slice(&2u32.to_le_bytes());
+        assert!(img.scan(NR, 16).is_empty());
+        // No 0xEE record: neither GPT nor (an empty table) MBR
+        img.sector(0)[0x1be..0x1be + 16].fill(0);
+        assert!(img.scan(NR, 16).is_empty());
     }
 
     #[test]

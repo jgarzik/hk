@@ -28,10 +28,16 @@
 //! gone (Linux io_wq_exit_start, io_wq_put_and_exit); SIGKILL (a group
 //! exit, exec's de_thread) ends them too.
 //!
-//! Locking: `Acct.q` and `IoWq.workers` are spin Spinlock leaves, thread
-//! context (no work is queued from an interrupt handler: completions go
-//! through the task context first); workers are started and woken after
-//! they are released. Work comes boxed (`Work::new`) and a worker's node
+//! IORING_OP_ASYNC_CANCEL finds a request here (`IoWq::cancel_work`,
+//! Linux io_wq_cancel_cb): queued, it ends unrun, ECANCELED; running,
+//! its worker is told and interrupted. Each worker keeps the request it
+//! runs (`IoWorker.cur`, Linux cur_work) for that.
+//!
+//! Locking: `Acct.q` and `IoWq.workers` are Spinlocks, thread context
+//! (no work is queued from an interrupt handler: completions go through
+//! the task context first), each with one leaf under it, a worker's
+//! `IoWorker.cur`; workers are started and woken after they are
+//! released. Work comes boxed (`Work::new`) and a worker's node
 //! is allocated when it is started (Linux create_io_worker), so nothing
 //! allocates under them.
 
@@ -40,6 +46,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
+use super::IoRing;
 use super::req::{IoReq, run_chain};
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
@@ -47,7 +54,7 @@ use crate::task::current::current;
 use crate::task::task_work::{TaskWork, WorkHead, task_work_run};
 use crate::task::tasklist::{TaskRef, task_ref};
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::{try_arc, try_box};
+use crate::util::kalloc::{try_arc, try_box_uninit};
 use crate::util::list::{ArcList, BoxList, Link};
 
 /// A worker idle this long exits, unless it is its pool's last (Linux
@@ -73,21 +80,85 @@ pub struct Work {
 
 crate::adapter!(WorkAdapter, Work, link);
 
+/// Room for a work item (Linux embeds io_wq_work in the request)
+pub struct WorkSlot(Box<core::mem::MaybeUninit<Work>>);
+
+impl WorkSlot {
+    /// The work item, for a queue
+    pub fn put(self, kind: WorkKind) -> Box<Work> {
+        Box::write(
+            self.0,
+            Work {
+                link: Link::new(),
+                kind,
+            },
+        )
+    }
+}
+
 impl Work {
-    /// Boxed for a queue: the only allocation, before any lock
-    pub fn new(kind: WorkKind) -> KernelResult<Box<Self>> {
-        try_box(Self {
-            link: Link::new(),
-            kind,
-        })
+    /// Room for one: the only allocation, before any lock, and before
+    /// its requests are given up. Without it they are still the
+    /// caller's to end, counted in flight until their CQEs are posted.
+    pub fn slot() -> KernelResult<WorkSlot> {
+        try_box_uninit().map(WorkSlot)
     }
 
-    /// Run it to its end
-    fn run(self) {
+    /// The request a cancel finds it by: its own, or a chain's first
+    /// (Linux queues a chain's head; its links hang off that)
+    fn head(&self) -> Option<&IoReq> {
+        match &self.kind {
+            WorkKind::Dio(r) => Some(r),
+            WorkKind::Req(o) => Some(o),
+            WorkKind::Chain(c) => c.first(),
+        }
+    }
+
+    /// Whether this work item belongs to the unbound io-wq pool.
+    fn unbound(&self) -> bool {
+        match &self.kind {
+            WorkKind::Dio(_) => false,
+            WorkKind::Req(o) => o.unbound(),
+            WorkKind::Chain(c) => c.iter().any(IoReq::unbound),
+        }
+    }
+
+    /// Run it to its end in the worker `w`; unrun (ECANCELED) if a
+    /// cancel found it there first (Linux io_wq_submit_work:
+    /// IO_WQ_WORK_CANCEL). Chains handle cancellation per link in
+    /// `run_chain` so `IOSQE_IO_HARDLINK` tails still execute.
+    fn run(self, w: &Running<'_>) {
         match self.kind {
-            WorkKind::Dio(r) => r.dio_issue_blocking(),
-            WorkKind::Req(o) => o.run(),
-            WorkKind::Chain(c) => run_chain(c),
+            WorkKind::Dio(r) => {
+                if w.canceled() {
+                    r.dio_cancel();
+                } else {
+                    r.dio_issue_blocking();
+                }
+            }
+            WorkKind::Req(o) => {
+                if w.canceled() {
+                    o.cancel();
+                } else {
+                    o.run(w);
+                }
+            }
+            WorkKind::Chain(c) => run_chain(c, w),
+        }
+    }
+
+    /// Unwrap the work payload without running or cancelling it.
+    pub(super) fn into_kind(self) -> WorkKind {
+        self.kind
+    }
+
+    /// Its requests hold their task again: a chain that was parked
+    /// behind an armed poll or timeout is queued
+    pub(super) fn count_tctx(&self) {
+        if let WorkKind::Chain(c) = &self.kind {
+            for r in c {
+                r.count_tctx();
+            }
         }
     }
 
@@ -103,6 +174,36 @@ impl Work {
             }
         }
     }
+}
+
+/// What a cancel looks for: a ring's requests with a user_data (Linux
+/// io_cancel_data, as io_cancel_req_match reads it by user_data)
+#[derive(Clone, Copy)]
+pub struct Target<'a> {
+    pub ring: &'a IoRing,
+    pub user_data: u64,
+}
+
+impl Target<'_> {
+    fn is(&self, ring: &IoRing, user_data: u64) -> bool {
+        core::ptr::eq(self.ring, ring) && self.user_data == user_data
+    }
+
+    fn is_req(&self, r: Option<&IoReq>) -> bool {
+        r.is_some_and(|r| self.is(&r.ring, r.user_data))
+    }
+}
+
+/// What a cancel found on an io-wq (Linux enum io_wq_cancel, counted
+/// for IORING_ASYNC_CANCEL_ALL)
+#[derive(Default)]
+pub struct Found {
+    /// Ended ECANCELED: queued work, unrun (IO_WQ_CANCEL_OK), and
+    /// requests interrupted in the wait Linux arms a poll for
+    pub ended: u32,
+    /// Running otherwise: told, and interrupted if they sleep
+    /// (IO_WQ_CANCEL_RUNNING)
+    pub running: u32,
 }
 
 /// One pool (Linux io_wq_acct)
@@ -183,13 +284,12 @@ impl IoWq {
         let spawn = try_arc(WorkHead::new())?;
         let owner = Arc::downgrade(&task_ref(&current()));
         let (o, s) = (owner.clone(), spawn.clone());
-        let retry = try_arc(crate::sync::IrqSpinlock::new(
-            crate::task::workqueue::DelayedWork::new(move || {
-                if let Some(t) = o.upgrade() {
-                    let _ = s.queue(&t);
-                }
-            }),
-        ))?;
+        let retry = crate::task::workqueue::DelayedWork::try_new(move || {
+            if let Some(t) = o.upgrade() {
+                let _ = s.queue(&t);
+            }
+        })
+        .and_then(|dw| try_arc(crate::sync::IrqSpinlock::new(dw)))?;
         let wq = try_arc(Self {
             accts: [Acct::new(), Acct::new()],
             owner,
@@ -211,7 +311,7 @@ impl IoWq {
     /// RLIMIT_NPROC)
     fn max(i: usize) -> u32 {
         if i == 0 {
-            4 * crate::cpu::nr_cpu_ids()
+            4 * crate::cpu::num_online_cpus()
         } else {
             let n = crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NPROC);
             u32::try_from(n).unwrap_or(u32::MAX).max(1)
@@ -283,15 +383,12 @@ impl IoWq {
                 }
                 q.workers += 1;
             }
-            let started = try_arc(IoWorker {
-                link: Link::new(),
-                task: spin::Once::new(),
-            })
-            .and_then(|worker| try_arc(WorkerArg { wq, i, worker }))
-            .and_then(|a| {
-                let a: Arc<dyn core::any::Any + Send + Sync> = a;
-                crate::task::fork::create_io_thread(worker, a)
-            });
+            let started = try_arc(IoWorker::new())
+                .and_then(|worker| try_arc(WorkerArg { wq, i, worker }))
+                .and_then(|a| {
+                    let a: Arc<dyn core::any::Any + Send + Sync> = a;
+                    crate::task::fork::create_io_thread(worker, a)
+                });
             if started.is_ok() {
                 self.retries.store(0, Ordering::Relaxed);
             }
@@ -327,15 +424,23 @@ impl IoWq {
     /// Execute all currently queued work items synchronously (host unit tests).
     #[cfg(test)]
     pub(super) fn drain_for_test(&self) {
+        let me = IoWorker::new();
         loop {
             let mut ran = false;
             for a in &self.accts {
-                while let Some(w) = a.q.lock().list.pop_front() {
+                loop {
+                    // Unlocked before the work runs: it may queue more
+                    let next = a.q.lock().list.pop_front();
+                    let Some(w) = next else {
+                        break;
+                    };
                     ran = true;
                     if self.exiting.load(Ordering::Acquire) {
                         (*w).cancel();
                     } else {
-                        (*w).run();
+                        drop(me.set(w.head()));
+                        (*w).run(&Running(&me));
+                        drop(me.set(None));
                     }
                 }
             }
@@ -361,6 +466,76 @@ impl IoWq {
             && !crate::signal::fatal_signal_pending()
             && !self.exiting.load(Ordering::Acquire)
             && self.retries.load(Ordering::Relaxed) < WORKER_INIT_LIMIT
+    }
+
+    /// Cancel `t`'s work (Linux io_wq_cancel_cb): the first found, or
+    /// (`all`) all of it. Queued work ends unrun, ECANCELED. A worker
+    /// that runs it is told and interrupted (TIF_NOTIFY_SIGNAL, as
+    /// Linux __io_wq_worker_cancel): a request in the wait Linux arms a
+    /// poll for ends ECANCELED, as that poll's cancel would end it;
+    /// any other ends as its operation does.
+    pub fn cancel_work(&self, t: Target<'_>, all: bool) -> Found {
+        let mut found = Found::default();
+        let mut gone = BoxList::new();
+        for a in &self.accts {
+            let mut q = a.q.lock();
+            if all {
+                q.list.move_if(&mut gone, |w| t.is_req(w.head()));
+            } else if gone.is_empty()
+                && let Some(w) = q.list.remove_first(|w| t.is_req(w.head()))
+            {
+                gone.push_back(w);
+            }
+        }
+        let mut requeue: BoxList<WorkAdapter> = BoxList::new();
+        while let Some(mut w) = gone.pop_front() {
+            found.ended += 1;
+            match &mut w.kind {
+                WorkKind::Chain(c)
+                    if c.len() > 1 && c[0].sqe_flags & super::abi::IOSQE_IO_HARDLINK != 0 =>
+                {
+                    let head = c.remove(0);
+                    head.cancel();
+                    requeue.push_back(w);
+                }
+                _ => (*w).cancel(),
+            }
+        }
+        if found.ended == 0 || all {
+            self.cancel_running(t, all, &mut found);
+        }
+        while let Some(w) = requeue.pop_front() {
+            let unbound = w.unbound();
+            self.queue(w, unbound);
+        }
+        found
+    }
+
+    /// Tell the workers that run `t`'s requests, one or (`all`) each
+    fn cancel_running(&self, t: Target<'_>, all: bool, found: &mut Found) {
+        // Woken after `workers` and `cur` are released
+        let mut wq = crate::task::sched::wake_q::WakeQ::new();
+        {
+            let workers = self.workers.lock();
+            for w in workers.iter() {
+                let mut c = w.cur.lock();
+                let Some(task) = w.task.get() else { continue };
+                if !c.tell(t, all) {
+                    continue;
+                }
+                task.set_tif(crate::task::tif::NOTIFY_SIGNAL);
+                wq.add_safe(task.clone());
+                if c.pollable {
+                    found.ended += 1;
+                } else {
+                    found.running += 1;
+                }
+                if !all {
+                    break;
+                }
+            }
+        }
+        wq.wake();
     }
 
     /// The owner exits or execs (Linux io_wq_exit_start, the cancel of
@@ -410,6 +585,99 @@ fn cancel_all(mut l: BoxList<WorkAdapter>) {
 struct IoWorker {
     link: Link,
     task: spin::Once<TaskRef>,
+    /// The request it runs (Linux io_worker.cur_work under its lock):
+    /// a spin leaf under `Acct.q` (it takes work) and `IoWq.workers`
+    /// (a cancel's walk)
+    cur: Spinlock<Cur>,
+}
+
+impl IoWorker {
+    fn new() -> Self {
+        Self {
+            link: Link::new(),
+            task: spin::Once::new(),
+            cur: Spinlock::new(Cur::default()),
+        }
+    }
+
+    /// It runs `req` now (None: nothing); what it ran, for the caller
+    /// to drop with no lock held (it holds a ring)
+    #[must_use]
+    fn set(&self, req: Option<&IoReq>) -> Cur {
+        let new = req.map_or_else(Cur::default, Cur::of);
+        core::mem::replace(&mut *self.cur.lock(), new)
+    }
+}
+
+/// The request a worker runs, as a cancel finds it
+#[derive(Default)]
+struct Cur {
+    /// Its ring and user_data; None between requests
+    req: Option<(Arc<IoRing>, u64)>,
+    /// It waits where Linux arms a poll (`IoReq::waits_pollable`): a
+    /// cancel that interrupts the wait ends it ECANCELED
+    pollable: bool,
+    /// A cancel found it (Linux IO_WQ_WORK_CANCEL)
+    canceled: bool,
+}
+
+impl Cur {
+    fn of(r: &IoReq) -> Self {
+        Self {
+            req: Some((r.ring.clone(), r.user_data)),
+            pollable: r.waits_pollable(),
+            canceled: false,
+        }
+    }
+
+    /// A cancel of `t` looks at it: true if it is `t`'s and is told
+    /// now. One told before is told again unless its end is settled:
+    /// the cancel counts each once (`all`, Linux's cancel sequence),
+    /// or it ends ECANCELED (the poll Linux would have removed is not
+    /// found a second time)
+    fn tell(&mut self, t: Target<'_>, all: bool) -> bool {
+        let mine = self.req.as_ref().is_some_and(|(r, ud)| t.is(r, *ud));
+        if !mine || (self.canceled && (all || self.pollable)) {
+            return false;
+        }
+        self.canceled = true;
+        true
+    }
+}
+
+/// A worker as the request it runs sees it
+pub struct Running<'a>(&'a IoWorker);
+
+impl Running<'_> {
+    /// The worker goes on to `req`, a chain's next member (Linux sets
+    /// cur_work for each linked request)
+    pub fn begin(&self, req: &IoReq) {
+        let old = self.0.set(Some(req));
+        // The interrupt of a cancel of the last one is not this one's
+        if old.canceled {
+            task_work_run();
+        }
+    }
+
+    /// Whether a cancel found the request it runs
+    pub fn canceled(&self) -> bool {
+        self.0.cur.lock().canceled
+    }
+
+    /// The result `v` of the request it runs, as its CQE has it:
+    /// ECANCELED for a wait that a cancel interrupted where Linux would
+    /// have cancelled the request's poll
+    pub fn result(&self, v: i32) -> i32 {
+        let c = self.0.cur.lock();
+        let intr = [KernelError::Interrupted, KernelError::RestartSys]
+            .into_iter()
+            .any(|e| v == e.to_errno_neg());
+        if c.canceled && c.pollable && intr {
+            KernelError::Canceled.to_errno_neg()
+        } else {
+            v
+        }
+    }
 }
 
 crate::adapter!(WorkerLink, IoWorker, link);
@@ -431,7 +699,7 @@ fn worker(arg: Arc<dyn core::any::Any + Send + Sync>) {
     let me = &arg.worker;
     me.task.call_once(|| task_ref(&current()));
     wq.workers.lock().push_back(me.clone());
-    let decremented = work_loop(wq, i);
+    let decremented = work_loop(wq, i, me);
     let gone = {
         let mut l = wq.workers.lock();
         // SAFETY: only this worker links its node, on this list, above
@@ -457,7 +725,7 @@ fn worker(arg: Arc<dyn core::any::Any + Send + Sync>) {
 }
 
 /// Returns `true` if `q.workers` was already decremented under `a.q.lock()`.
-fn work_loop(wq: &IoWq, i: usize) -> bool {
+fn work_loop(wq: &IoWq, i: usize, me: &IoWorker) -> bool {
     let a = &wq.accts[i];
     loop {
         // An interrupt at cancel arrives as a callback flag: consumed here
@@ -465,9 +733,19 @@ fn work_loop(wq: &IoWq, i: usize) -> bool {
         if crate::signal::fatal_signal_pending() || wq.exiting.load(Ordering::Acquire) {
             return false;
         }
-        let w = a.q.lock().list.pop_front();
+        // A cancel finds the work on the queue or, from the same
+        // instant, as this worker's (Linux io_worker_handle_work sets
+        // next_work under acct->lock)
+        let (w, old) = {
+            let mut q = a.q.lock();
+            let w = q.list.pop_front();
+            let old = w.as_ref().map(|w| me.set(w.head()));
+            (w, old)
+        };
+        drop(old);
         if let Some(w) = w {
-            (*w).run();
+            (*w).run(&Running(me));
+            drop(me.set(None));
             continue;
         }
         a.q.lock().idle += 1;

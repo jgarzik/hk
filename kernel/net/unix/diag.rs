@@ -125,7 +125,7 @@ impl UnixSock {
     fn bound_inode(&self) -> Option<(u64, u32)> {
         let p = self.path.lock().clone()?;
         let i = p.dentry.get_inode()?;
-        Some((i.ino, i.superblock().map_or(0, |sb| sb.dev())))
+        Some((i.ino, i.superblock().map_or(0, |sb| sb.dev().encode())))
     }
 
     /// Linux sk_diag_show_rqlen: a listener's queue and its limit, else
@@ -173,16 +173,13 @@ impl UnixTable {
             let mut b = Batch::<Arc<UnixSock>>::default();
             let mut n = 0;
             let mut passed = pos.num;
-            for (num, e) in bucket.lock().iter().enumerate().skip(pos.num) {
+            for (num, s) in bucket.lock().iter().enumerate().skip(pos.num) {
                 passed = num + 1;
-                let s = e.get();
                 if s.ino() == 0 || states & 1 << s.state() == 0 {
                     continue;
                 }
-                if let Some(s) = e.upgrade() {
-                    b[n] = Some((num, s));
-                    n += 1;
-                }
+                b[n] = Some((num, s.arc()));
+                n += 1;
                 if n == BATCH {
                     break;
                 }
@@ -202,7 +199,7 @@ impl UnixTable {
     pub(crate) fn by_ino(&self, ino: u64) -> Option<Arc<UnixSock>> {
         self.buckets.iter().find_map(|b| {
             let b = b.lock();
-            b.iter().find(|e| e.get().ino() == ino)?.upgrade()
+            b.iter().find(|s| s.ino() == ino).map(UnixSock::arc)
         })
     }
 }

@@ -95,7 +95,11 @@ pub fn dev_change_flags(
 /// Store the flags userspace may change, open or close the device for
 /// IFF_UP, count the administrator's IFF_PROMISC and IFF_ALLMULTI (Linux
 /// __dev_change_flags); everything else is ignored. Nothing is announced.
-pub(crate) fn change_flags(rtnl: &RtnlGuard, dev: &NetDevice, new: u32) -> Result<(), KernelError> {
+pub(crate) fn change_flags(
+    rtnl: &RtnlGuard,
+    dev: &Arc<NetDevice>,
+    new: u32,
+) -> Result<(), KernelError> {
     dev.set_flags(new);
     let r = match (dev.is_up(), new & flags::IFF_UP != 0) {
         (false, true) => dev.open(),
@@ -146,15 +150,8 @@ pub enum NetdevEvent {
     ChangeFeatures,
 }
 
-/// One statically registered netdev lifecycle subscriber.
-struct NetdevSubscriber {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "inspected by unit tests and diagnostics")
-    )]
-    name: &'static str,
-    notify: fn(&RtnlGuard, &NetNamespace, &Arc<NetDevice>, NetdevEvent),
-}
+/// A netdev lifecycle subscriber (Linux notifier_block.notifier_call)
+type NetdevNotify = fn(&RtnlGuard, &NetNamespace, &Arc<NetDevice>, NetdevEvent);
 
 /// Single static ordered subscriber list (Linux `netdev_chain`, without heap
 /// allocation or dynamic registration).
@@ -168,43 +165,16 @@ struct NetdevSubscriber {
 /// 4. `packet` updates AF_PACKET hooks and bindings.
 /// 5. `fib_rules` attaches/detaches IPv4 + IPv6 policy routing rules by ifname.
 /// 6. `rtnetlink` announces link updates after internal state has settled.
-static SUBSCRIBERS: &[NetdevSubscriber] = &[
-    NetdevSubscriber {
-        name: "inet_dev",
-        notify: inet_dev_event,
-    },
-    NetdevSubscriber {
-        name: "inet6_dev",
-        notify: inet6_dev_event,
-    },
-    NetdevSubscriber {
-        name: "arp",
-        notify: arp_event,
-    },
-    NetdevSubscriber {
-        name: "ndisc",
-        notify: ndisc_event,
-    },
-    NetdevSubscriber {
-        name: "fib4",
-        notify: fib4_event,
-    },
-    NetdevSubscriber {
-        name: "nexthop",
-        notify: nexthop_event,
-    },
-    NetdevSubscriber {
-        name: "packet",
-        notify: packet_event,
-    },
-    NetdevSubscriber {
-        name: "fib_rules",
-        notify: fib_rules_event,
-    },
-    NetdevSubscriber {
-        name: "rtnetlink",
-        notify: rtnetlink_event,
-    },
+static SUBSCRIBERS: &[NetdevNotify] = &[
+    inet_dev_event,
+    inet6_dev_event,
+    arp_event,
+    ndisc_event,
+    fib4_event,
+    nexthop_event,
+    packet_event,
+    fib_rules_event,
+    rtnetlink_event,
 ];
 
 /// Dispatch `event` for `dev` in `net` to every subscriber in [`SUBSCRIBERS`]
@@ -215,8 +185,8 @@ pub fn call_netdevice_notifiers(
     dev: &Arc<NetDevice>,
     event: NetdevEvent,
 ) {
-    for sub in SUBSCRIBERS {
-        (sub.notify)(rtnl, net, dev, event);
+    for notify in SUBSCRIBERS {
+        notify(rtnl, net, dev, event);
     }
 }
 
@@ -255,6 +225,7 @@ fn inet6_dev_event(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>, e
     match event {
         NetdevEvent::Register => {
             dev.in6_dev().init(net, dev.mtu(), &dev.name());
+            crate::net::inet6::ndisc::ra_init(dev);
             crate::net::inet6::rtnetlink::notify_netconf6_new(net, dev);
         }
         NetdevEvent::Up => crate::net::inet6::ifaddr::inet6dev_up(rtnl, net, dev),
@@ -593,13 +564,13 @@ fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
     if let Some(dev) = take_free(list) {
         return dev;
     }
-    let mut rebroadcast = now_ms();
+    let mut rebroadcast = monotonic_ms();
     let mut warning = rebroadcast;
     let mut wait = 0;
     loop {
-        if now_ms().saturating_sub(rebroadcast) > REBROADCAST_MS {
+        if monotonic_ms().saturating_sub(rebroadcast) > REBROADCAST_MS {
             rebroadcast_unregister(list);
-            rebroadcast = now_ms();
+            rebroadcast = monotonic_ms();
         }
         crate::sync::rcu::rcu_barrier();
         if wait == 0 {
@@ -613,7 +584,7 @@ fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
         }
         let timeout =
             u64::from(UNREGISTER_TIMEOUT_SECS.load(core::sync::atomic::Ordering::Relaxed)) * 1000;
-        if now_ms().saturating_sub(warning) > timeout {
+        if monotonic_ms().saturating_sub(warning) > timeout {
             for_each_todo(list, |dev| {
                 crate::printkln!(
                     "unregister_netdevice: waiting for {} to become free. Usage count = {}",
@@ -621,7 +592,7 @@ fn netdev_wait_allrefs_any(list: &mut ArcList<TodoList>) -> Arc<NetDevice> {
                     Arc::strong_count(dev) - 1
                 );
             });
-            warning = now_ms();
+            warning = monotonic_ms();
         }
     }
 }
@@ -662,7 +633,7 @@ fn for_each_todo(list: &mut ArcList<TodoList>, mut f: impl FnMut(&Arc<NetDevice>
     }
 }
 
-use crate::net::now_ms;
+use crate::time::monotonic_ms;
 
 /// Unregister the devices of a namespace whose last active reference
 /// went (Linux cleanup_net -> default_device_exit_batch, loopback last;
@@ -881,10 +852,6 @@ mod tests {
         fn xmit(&self, _skb: Box<SkBuff>) -> Result<(), KernelError> {
             Ok(())
         }
-
-        fn mac_address(&self) -> [u8; 6] {
-            [0; 6]
-        }
     }
 
     fn dev(name: &str) -> Arc<NetDevice> {
@@ -940,11 +907,7 @@ mod tests {
             Ok(())
         }
 
-        fn mac_address(&self) -> [u8; 6] {
-            [0; 6]
-        }
-
-        fn open(&self, dev: &NetDevice) -> Result<(), KernelError> {
+        fn open(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
             assert!(dev.netif_running());
             self.opens_left
                 .try_update(Relaxed, Relaxed, |n| n.checked_sub(1))
@@ -952,7 +915,7 @@ mod tests {
                 .map_err(|_| KernelError::Io)
         }
 
-        fn stop(&self, dev: &NetDevice) -> Result<(), KernelError> {
+        fn stop(&self, dev: &Arc<NetDevice>) -> Result<(), KernelError> {
             assert!(!dev.netif_running());
             self.stops.fetch_add(1, Relaxed);
             Ok(())
@@ -1003,10 +966,6 @@ mod tests {
             Ok(())
         }
 
-        fn mac_address(&self) -> [u8; 6] {
-            [0; 6]
-        }
-
         fn set_rx_mode(&self, mode: &crate::net::core::dev_addr::RxMode<'_>) {
             let add = if mode.promisc { 1 } else { 0x100 };
             self.0.fetch_add(add, core::sync::atomic::Ordering::Relaxed);
@@ -1055,7 +1014,7 @@ mod tests {
     }
 
     /// Toggling `IFF_NOARP` on an up device must flush BOTH the IPv4 ARP table
-    /// and the IPv6 Neighbour Discovery table (audit #8 / net #7).
+    /// and the IPv6 Neighbour Discovery table.
     #[test]
     fn noarp_toggle_flushes_both_arp_and_nd() {
         use crate::net::core::neigh::{key4, key6, nud, upd};
@@ -1125,7 +1084,7 @@ mod tests {
 
     /// Moving a device between network namespaces must emit BOTH IPv4 and IPv6
     /// netconf notifications (`RTM_DELNETCONF` in old_net, `RTM_NEWNETCONF` in
-    /// target; audit #8 / net #7).
+    /// target).
     #[test]
     fn netns_move_emits_ipv4_and_ipv6_netconf() {
         use crate::net::inet::netconf::{RTM_DELNETCONF, RTM_NEWNETCONF, RTNLGRP_IPV4_NETCONF};
@@ -1176,22 +1135,6 @@ mod tests {
         use crate::net::inet6::ifaddr::if_flags;
         use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
         use crate::net::inet6::ndisc::ndisc_init_for_test;
-
-        let names: alloc::vec::Vec<&str> = SUBSCRIBERS.iter().map(|s| s.name).collect();
-        assert_eq!(
-            names,
-            [
-                "inet_dev",
-                "inet6_dev",
-                "arp",
-                "ndisc",
-                "fib4",
-                "nexthop",
-                "packet",
-                "fib_rules",
-                "rtnetlink",
-            ]
-        );
 
         crate::time::timer::init_cpu(0);
         crate::net::netns::net_ns_init();

@@ -107,12 +107,6 @@ impl<R: RcuRef> Slots<R> {
         self.s.len()
     }
 
-    /// Whether it has none
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.s.is_empty()
-    }
-
     /// A reference to what slot `i` holds (Linux __fget_files_rcu's
     /// load, file_ref_get and recheck of the slot): `Raced` when the
     /// target was going or the slot changed meanwhile
@@ -189,11 +183,6 @@ impl<R: RcuRef> SlotsOwner<R> {
 
     pub fn len(&self) -> usize {
         self.0.len()
-    }
-
-    #[expect(dead_code, reason = "paired with len()")]
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 
     /// Slot `i` holds a reference

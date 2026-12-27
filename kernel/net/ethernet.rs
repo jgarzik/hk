@@ -5,15 +5,6 @@ use crate::net::skb::SkBuff;
 
 pub const ETH_ALEN: usize = 6;
 pub const ETH_HLEN: usize = 14;
-/// Minimum Ethernet frame size without FCS.
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const ETH_ZLEN: usize = 60;
-/// Standard Ethernet payload MTU.
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const ETH_DATA_LEN: usize = 1500;
-/// Maximum Ethernet frame size without FCS.
-#[expect(dead_code, reason = "Linux uapi constant")]
-pub const ETH_FRAME_LEN: usize = 1514;
 pub const ETH_BROADCAST: [u8; 6] = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

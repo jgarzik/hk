@@ -23,9 +23,7 @@ use crate::task::current::{current, with_current_cred};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-// =============================================================================
 // Resource Limit Constants (Linux ABI)
-// =============================================================================
 
 /// CPU time limit (seconds)
 pub const RLIMIT_CPU: u32 = 0;
@@ -60,9 +58,7 @@ pub const RLIM_NLIMITS: usize = 16;
 /// Unlimited resource value
 pub const RLIM_INFINITY: u64 = !0u64;
 
-// =============================================================================
 // RLimit Structure
-// =============================================================================
 
 /// Single resource limit (matches Linux struct rlimit64)
 ///
@@ -101,9 +97,7 @@ impl Default for RLimit {
     }
 }
 
-// =============================================================================
 // Default Limits
-// =============================================================================
 
 /// Linux INIT_RLIMITS, before fork_init sizes RLIMIT_NPROC and
 /// RLIMIT_SIGPENDING (`init_rlimits`)
@@ -155,22 +149,18 @@ pub fn init_rlimits() -> [RLimit; RLIM_NLIMITS] {
     r
 }
 
-// =============================================================================
 // Task Accessor Functions
-// =============================================================================
 
-/// Task `t`'s resource limit
-///
-/// Returns the RLimit for the specified resource, or None if the task
-/// is reaped or the resource doesn't exist.
+/// Task `t`'s limit for `resource`: None for a kernel thread (it has
+/// no signal struct) or an unknown resource
 pub fn get_task_rlimit(t: &Task, resource: u32) -> Option<RLimit> {
     let signal = get_task_signal_struct(t)?;
     signal.get_rlimit(resource)
 }
 
 /// Set task `t`'s resource limit (`SignalStruct::set_rlimit`: EINVAL,
-/// EPERM for an unprivileged raise of the hard limit; ESRCH once it is
-/// reaped); the limit it replaced, read in the same hold as the store
+/// EPERM for an unprivileged raise of the hard limit; ESRCH for a
+/// kernel thread); the limit it replaced, read in the same hold as the store
 pub fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLimit> {
     let signal = get_task_signal_struct(t).ok_or(KernelError::NoProcess)?;
     let old = signal.set_rlimit(resource, new)?;
@@ -181,26 +171,18 @@ pub fn set_task_rlimit(t: &Task, resource: u32, new: RLimit) -> KernelResult<RLi
     Ok(old)
 }
 
-/// Convenience function: get soft limit for current task
-///
-/// Returns RLIM_INFINITY if the task or resource doesn't exist.
+/// The current task's soft limit for `resource`: RLIM_INFINITY for a
+/// kernel thread or an unknown resource
 pub fn rlimit(resource: u32) -> u64 {
     get_task_rlimit(&current(), resource)
         .map(|r| r.rlim_cur)
         .unwrap_or(RLIM_INFINITY)
 }
 
-// =============================================================================
 // Syscall Implementations
-// =============================================================================
 
-/// sys_getrlimit - get resource limits
-///
-/// Syscall number: 97 (x86_64), 163 (aarch64)
-///
-/// Arguments:
-/// - resource: Which resource limit to get (RLIMIT_*)
-/// - rlim_ptr: Pointer to user-space rlimit structure to fill
+/// sys_getrlimit - the caller's limit for `resource` (RLIMIT_*), stored
+/// at `rlim_ptr`
 pub fn sys_getrlimit(resource: u32, rlim_ptr: UserPtr<RLimit>) -> KernelResult<()> {
     if resource as usize >= RLIM_NLIMITS {
         return Err(KernelError::InvalidArgument);
@@ -213,13 +195,8 @@ pub fn sys_getrlimit(resource: u32, rlim_ptr: UserPtr<RLimit>) -> KernelResult<(
     Ok(rlim_ptr.write(&rlim)?)
 }
 
-/// sys_setrlimit - set resource limits
-///
-/// Syscall number: 160 (x86_64), 164 (aarch64)
-///
-/// Arguments:
-/// - resource: Which resource limit to set (RLIMIT_*)
-/// - rlim_ptr: Pointer to user-space rlimit structure with new limits
+/// sys_setrlimit - set the caller's limit for `resource` (RLIMIT_*)
+/// from the `struct rlimit` at `rlim_ptr`
 pub fn sys_setrlimit(resource: u32, rlim_ptr: UserPtr<RLimit>) -> KernelResult<()> {
     // Linux sys_setrlimit: copied in first (EFAULT), then do_prlimit
     let new_rlim = rlim_ptr.read()?;
@@ -244,18 +221,9 @@ fn check(resource: u32, new: &RLimit) -> KernelResult<()> {
     Ok(())
 }
 
-/// sys_prlimit64 - get/set resource limits (can target other processes)
-///
-/// Syscall number: 302 (x86_64), 261 (aarch64)
-///
-/// This is the modern, preferred interface for rlimits. It combines
-/// getrlimit and setrlimit into one call and can operate on other processes.
-///
-/// Arguments:
-/// - pid: Target process ID (0 = current process)
-/// - resource: Which resource limit (RLIMIT_*)
-/// - new_rlim_ptr: Pointer to new limits (NULL to only get)
-/// - old_rlim_ptr: Pointer to store old limits (NULL to only set)
+/// sys_prlimit64 - get and/or set a resource limit of process `pid`
+/// (0: the caller): the new limit is read from `new_rlim_ptr` and the
+/// old one stored at `old_rlim_ptr`, each if not NULL
 pub fn sys_prlimit64(
     pid: i32,
     resource: u32,

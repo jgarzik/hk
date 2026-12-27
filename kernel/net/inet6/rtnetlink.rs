@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::device::NetDevice;
+use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, IFA_F_PERMANENT};
 use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, Fib6Entry, IP6_RT_PRIO_USER};
 use crate::net::inet6::ifaddr::{IFA_F_NODAD, Inet6Ifaddr, inet6_del_ifa, inet6_insert_ifa};
@@ -50,6 +51,7 @@ const RTA_GATEWAY: u16 = 5;
 const RTA_PRIORITY: u16 = 6;
 const RTA_PREFSRC: u16 = 7;
 const RTA_METRICS: u16 = 8;
+const RTA_CACHEINFO: u16 = 12;
 const RTA_TABLE: u16 = 15;
 const RTA_MARK: u16 = 16;
 const RTA_MAX: u16 = 30;
@@ -176,7 +178,8 @@ pub fn newaddr6(
     } else {
         (INFINITY_LIFE_TIME, INFINITY_LIFE_TIME)
     };
-    if pref_lft > valid_lft {
+    // Linux inet6_rtm_newaddr: an address valid for no time is none
+    if valid_lft == 0 || pref_lft > valid_lft {
         return Err(KernelError::InvalidArgument);
     }
 
@@ -191,6 +194,14 @@ pub fn newaddr6(
         if h.flags & NLM_F_REPLACE == 0 {
             return Err(KernelError::AlreadyExists);
         }
+        // Linux inet6_addr_modify
+        let old = existing.flags();
+        let had = old & IFA_F_PERMANENT != 0 && old & IFA_F_NOPREFIXROUTE == 0;
+        if flags & IFA_F_NOPREFIXROUTE != 0 {
+            existing.set_flag(IFA_F_NOPREFIXROUTE);
+        } else {
+            existing.clear_flag(IFA_F_NOPREFIXROUTE);
+        }
         existing.set_lifetime(pref_lft, valid_lft);
         if let Some(rp) = rt_prio_opt {
             existing.set_rt_priority(rp);
@@ -198,6 +209,7 @@ pub fn newaddr6(
         if let Some(pr) = proto_opt {
             existing.set_proto(pr);
         }
+        net.fib6.mod_ifaddr(&rtnl, &dev, &existing, had);
         drop(rtnl);
         notify_addr6(net, &dev, &existing, RTM_NEWADDR, nl);
         return Ok(());
@@ -238,6 +250,22 @@ pub fn deladdr6(sk: &NlSock, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), 
     Ok(())
 }
 
+/// A route's `struct rta_cacheinfo` (Linux rt6_fill_node,
+/// rtnl_put_cacheinfo): of its eight words only the third, rta_expires,
+/// is set, to the time a route that expires has left in clock ticks
+/// (USER_HZ), negative once it is past
+fn cacheinfo6(e: &Fib6Entry) -> [u8; 32] {
+    let mut ci = [0u8; 32];
+    let at = e.expires();
+    if at != 0 {
+        let now = crate::time::monotonic_ms();
+        let ticks = i32::try_from(at.abs_diff(now) / 10).unwrap_or(i32::MAX);
+        let left = if at >= now { ticks } else { -ticks };
+        ci[8..12].copy_from_slice(&left.to_ne_bytes());
+    }
+    ci
+}
+
 /// Serialize one IPv6 FIB entry as `RTM_NEWROUTE`/`RTM_DELROUTE`.
 pub fn fill_route6(
     nb: &mut NlBuf<'_>,
@@ -275,10 +303,11 @@ pub fn fill_route6(
             nb.put_u32(RTA_OIF, d.ifindex())?;
         }
         nb.put_u32(RTA_PRIORITY, e.metric)?;
-        if e.mtu != 0 || e.hoplimit != 0 {
+        nb.put(RTA_CACHEINFO, &cacheinfo6(e))?;
+        if e.mtu() != 0 || e.hoplimit != 0 {
             let nest = nb.nest_start(RTA_METRICS)?;
-            if e.mtu != 0 {
-                nb.put_u32(RTAX_MTU, e.mtu)?;
+            if e.mtu() != 0 {
+                nb.put_u32(RTAX_MTU, e.mtu())?;
             }
             if e.hoplimit != 0 {
                 nb.put_u32(RTAX_HOPLIMIT, u32::from(e.hoplimit))?;
@@ -300,7 +329,7 @@ pub fn fill_route6(
 }
 
 fn notify_route6(net: &NetNamespace, e: &Fib6Entry, ty: u16, nl: NlInfo) {
-    let cap = msg_size(12) + 8 * attr_size(16);
+    let cap = msg_size(12) + 8 * attr_size(16) + attr_size(32);
     let Ok(mut buf) = nlmsg_new(cap) else {
         return;
     };
@@ -467,7 +496,7 @@ pub fn getroute6(sk: &NlSock, h: &Hdr, p: &[u8]) -> Result<Vec<u8>, KernelError>
         hoplimit: rt.hoplimit,
         ..Fib6Config::default()
     });
-    let cap = msg_size(12) + 8 * attr_size(16);
+    let cap = msg_size(12) + 8 * attr_size(16) + attr_size(32);
     let mut buf = nlmsg_new(cap)?;
     let mut nb = NlBuf::new(&mut buf, cap);
     fill_route6(&mut nb, &e, RTM_NEWROUTE, 0, h.seq, sk.portid())?;

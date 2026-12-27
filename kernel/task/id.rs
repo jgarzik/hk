@@ -14,8 +14,8 @@ use super::cred::{
     transition_setreuid, transition_setuid,
 };
 use super::current::{
-    current_egid, current_euid, current_fsgid, current_fsuid, current_gid, current_uid,
-    with_current_cred,
+    current_cred_arc, current_egid, current_euid, current_fsgid, current_fsuid, current_gid,
+    current_uid, with_current_cred,
 };
 use super::{CAP_SETGID, CAP_SETUID, NGROUPS_MAX, capable, set_cred_ucounts};
 use crate::uaccess::UserPtr;
@@ -213,27 +213,36 @@ pub fn sys_setfsgid(gid: u32) -> i64 {
 
 /// getgroups(size, list) (Linux `kernel/groups.c`): the supplementary
 /// groups; size 0 asks for the count only, a smaller nonzero size is
-/// EINVAL
+/// EINVAL. The list is copied out of the credentials a piece at a time
+/// (Linux groups_to_user): nothing is allocated.
 pub fn sys_getgroups(size: i32, list: UserPtr<u32>) -> KernelResult<i64> {
     if size < 0 {
         return Err(KernelError::InvalidArgument);
     }
-    let (count, bytes) = with_current_cred(|cred| {
-        let groups = cred.groups.as_slice();
-        if size == 0 {
-            return Ok((groups.len(), None));
-        }
-        if (size as usize) < groups.len() {
-            return Err(KernelError::InvalidArgument);
-        }
-        let bytes: alloc::vec::Vec<u8> =
-            groups.iter().flat_map(|g| g.raw().to_ne_bytes()).collect();
-        Ok((groups.len(), Some(bytes)))
-    })?;
-    if let Some(bytes) = bytes {
-        crate::uaccess::copy_to_user(list.addr(), &bytes)?;
+    // A reference of its own: user memory is written with no borrow of
+    // the task's credentials held
+    let cred = current_cred_arc();
+    let groups = cred.groups.as_slice();
+    if size == 0 {
+        return Ok(groups.len() as i64);
     }
-    Ok(count as i64)
+    if (size as usize) < groups.len() {
+        return Err(KernelError::InvalidArgument);
+    }
+    const CHUNK: usize = 64;
+    let mut buf = [0u8; CHUNK * 4];
+    for (i, part) in groups.chunks(CHUNK).enumerate() {
+        let bytes = &mut buf[..part.len() * 4];
+        for (b, g) in bytes.as_chunks_mut::<4>().0.iter_mut().zip(part) {
+            *b = g.raw().to_ne_bytes();
+        }
+        let at = list
+            .offset(i * CHUNK)
+            .ok_or(KernelError::BadAddress)?
+            .addr();
+        crate::uaccess::copy_to_user(at, bytes)?;
+    }
+    Ok(groups.len() as i64)
 }
 
 /// setgroups(size, list) (Linux `kernel/groups.c`): replace the
@@ -290,7 +299,7 @@ mod tests {
         .expect("Task::alloc")
     }
 
-    /// Finding #8: `setuid(-1)` and `setgid(-1)` must return `EINVAL` even for
+    /// `setuid(-1)` and `setgid(-1)` must return `EINVAL` even for
     /// a privileged (root) caller, while `setre*`/`setres*`/`setfs*` keep
     /// `-1` as their "leave unchanged / query" sentinel.
     #[test]

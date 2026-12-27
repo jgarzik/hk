@@ -16,7 +16,7 @@
 //! signals under it (Linux __isig under termios_rwsem). Its read, line
 //! and commit heads are published in `Tty.avail` (atomics), so poll and
 //! a reader's wait condition test for input without it (Linux
-//! input_available_p): a poll may run under a spin lock.
+//! input_available_p): the condition runs with the task state set.
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -470,15 +470,18 @@ pub fn lookahead_flow_ctrl(tty: &Tty, bytes: &[u8]) {
 
 /// A START or STOP character under IXON (Linux
 /// n_tty_receive_char_flow_ctrl): output restarts (pending echo goes
-/// out) or stops; true if `c` was one (consumed, done ahead if `la`)
+/// out) or stops; true if `c` was one (consumed, done ahead if `la`).
+/// A START or STOP set to 0 is disabled (_POSIX_VDISABLE; Linux clears
+/// __DISABLED_CHAR from the char_map), so NUL is never one.
 fn flow_ctrl(tty: &Tty, ld: &mut NTtyData, t: &KTermios, c: u8, la: bool) -> bool {
-    if c != t.c_cc[VSTART] && c != t.c_cc[VSTOP] {
+    let is = |i: usize| t.c_cc[i] != 0 && t.c_cc[i] == c;
+    if !is(VSTART) && !is(VSTOP) {
         return false;
     }
     if la {
         return true;
     }
-    if c == t.c_cc[VSTART] {
+    if is(VSTART) {
         tty.start_tty();
         process_echoes(tty, ld);
     } else {
@@ -659,10 +662,16 @@ fn canon_char(ld: &mut NTtyData, t: &KTermios, c: u8) {
         } else {
             while erase(ld, t) {}
         }
+    } else if c == b'\n' {
+        if t.c_lflag & (ECHO | ECHONL) != 0 {
+            echo_char(ld, c, t);
+        }
+        ld.commit_line(c);
     } else if is(VEOF) {
         ld.commit_line(EOF_MARK);
-    } else if c == b'\n' || is(VEOL) || is(VEOL2) {
-        if t.c_lflag & (ECHO | ECHONL) != 0 {
+    } else if is(VEOL) || (is(VEOL2) && t.c_lflag & IEXTEN != 0) {
+        // ECHONL is for the newline alone
+        if t.c_lflag & ECHO != 0 {
             echo_char(ld, c, t);
         }
         ld.commit_line(c);
@@ -751,7 +760,15 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
     let ready = || tty.avail.ready(1) || hung() || tty.other_closed();
     let mut n = 0;
     loop {
-        if let Some(g) = copy_out(tty, to) {
+        // With nothing to read, what the port's buffer still holds goes
+        // to the line discipline first (Linux n_tty_read:
+        // tty_buffer_flush_work before it decides to return or wait),
+        // so a read right after the peer's write finds it
+        let got = copy_out(tty, to).or_else(|| {
+            super::flip::flush_work(tty);
+            copy_out(tty, to)
+        });
+        if let Some(g) = got {
             n += g.n;
             // Room was made: input held in the flip buffer may go on
             // (Linux n_tty_kick_worker)
@@ -817,8 +834,7 @@ pub fn read(tty: &Tty, file: &File, to: &mut IovDest<'_>) -> Result<usize, Kerne
 }
 
 /// Input a poll reports (Linux input_available_p for poll): a line, or
-/// VMIN bytes when VTIME is 0; takes no sleeping lock (a poll may run
-/// under a spin lock)
+/// VMIN bytes when VTIME is 0; lock-free
 pub fn poll_in(tty: &Tty) -> bool {
     let t = tty.get_termios();
     let min = if t.c_cc[VTIME] == 0 {
@@ -1093,6 +1109,13 @@ mod tests {
         fn console_write(&self, _data: &[u8]) {}
     }
 
+    /// Change termios through `Tty::set_termios`
+    fn update_termios(tty: &Tty, f: impl FnOnce(&mut crate::tty::termios::KTermios)) {
+        let mut t = tty.get_termios();
+        f(&mut t);
+        tty.set_termios(t);
+    }
+
     const XON: u8 = 0x11;
     const XOFF: u8 = 0x13;
 
@@ -1113,7 +1136,7 @@ mod tests {
         let stopped = || flow.stopped.load(Ordering::Relaxed);
         let queued = || ldata(&ftty).cnt();
 
-        ftty.update_termios(|t| t.c_lflag &= !(ICANON | ECHO | ISIG));
+        update_termios(&ftty, |t| t.c_lflag &= !(ICANON | ECHO | ISIG));
         assert_eq!(receive_buf(&ftty, &[XOFF]), 1);
         assert!(stopped());
         assert_eq!(queued(), 0);
@@ -1123,7 +1146,7 @@ mod tests {
         assert!(!stopped());
         assert_eq!(queued(), 1);
         // IXANY
-        ftty.update_termios(|t| t.c_iflag |= IXANY);
+        update_termios(&ftty, |t| t.c_iflag |= IXANY);
         receive_buf(&ftty, &[XOFF]);
         assert!(stopped());
         receive_buf(&ftty, b"b");
@@ -1139,11 +1162,11 @@ mod tests {
         // IXON cleared while stopped: output restarts
         receive_buf(&ftty, &[XOFF]);
         assert!(stopped());
-        ftty.update_termios(|t| t.c_iflag &= !(IXON | IXANY));
+        update_termios(&ftty, |t| t.c_iflag &= !(IXON | IXANY));
         assert!(!stopped());
         receive_buf(&ftty, &[XOFF]);
         assert!(!stopped(), "STOP acted on without IXON");
-        ftty.update_termios(|t| t.c_iflag |= IXON);
+        update_termios(&ftty, |t| t.c_iflag |= IXON);
         // Done ahead: not again when it comes in
         lookahead_flow_ctrl(&ftty, &[XOFF]);
         assert!(stopped());
@@ -1154,7 +1177,7 @@ mod tests {
         assert_eq!(queued(), n);
         // IXOFF
         ftty.flush_input();
-        ftty.update_termios(|t| t.c_iflag |= IXOFF);
+        update_termios(&ftty, |t| t.c_iflag |= IXOFF);
         let fill = [b'x'; READ_BUF_SIZE - TTY_THRESHOLD_THROTTLE];
         receive_buf(&ftty, &fill);
         assert!(flow.xchars.lock().unwrap().is_empty());
@@ -1168,10 +1191,10 @@ mod tests {
         assert_eq!(&*flow.xchars.lock().unwrap(), &[XOFF, XON]);
         // ISIG without NOFLSH flushes queued output (Linux isig:
         // tty_driver_flush_buffer); with NOFLSH it does not
-        ftty.update_termios(|t| t.c_lflag |= ISIG | NOFLSH);
+        update_termios(&ftty, |t| t.c_lflag |= ISIG | NOFLSH);
         receive_buf(&ftty, &[0x03]);
         assert!(!flow.flushed.load(Ordering::Relaxed));
-        ftty.update_termios(|t| t.c_lflag &= !NOFLSH);
+        update_termios(&ftty, |t| t.c_lflag &= !NOFLSH);
         receive_buf(&ftty, &[0x03]);
         assert!(flow.flushed.load(Ordering::Relaxed), "ISIG kept output");
     }

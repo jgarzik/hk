@@ -25,6 +25,7 @@ use crate::base::{Class, DevNode, Device, DeviceInfo, device_create};
 use crate::sync::IrqSpinlock;
 use crate::sync::Mutex;
 use crate::time::timer::ArcTimer;
+use crate::util::bitmap::Bitmap;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -33,98 +34,6 @@ use self::codes::{
     INPUT_KEYMAP_BY_INDEX, INPUT_PROP_CNT, InputAbsInfo, InputId, InputKeymapEntry, KEY_CNT,
     KEY_MAX, LED_CNT, MSC_CNT, REL_CNT, REP_DELAY, REP_PERIOD, SND_CNT, SW_CNT, SYN_REPORT,
 };
-
-// =============================================================================
-// Fixed-size u64-word bitset (Linux `unsigned long[]` bitmaps, zero alloc)
-// =============================================================================
-
-/// Fixed-size bitmap matching Linux `BITS_TO_LONGS` 64-bit little-endian layout.
-#[derive(Clone, Copy)]
-pub struct Bitmap<const WORDS: usize> {
-    pub words: [u64; WORDS],
-}
-
-impl<const WORDS: usize> Bitmap<WORDS> {
-    pub const fn new() -> Self {
-        Self { words: [0; WORDS] }
-    }
-
-    pub const fn all_ones() -> Self {
-        Self {
-            words: [u64::MAX; WORDS],
-        }
-    }
-
-    #[inline]
-    pub fn set(&mut self, bit: usize) {
-        if bit < WORDS * 64 {
-            self.words[bit / 64] |= 1u64 << (bit % 64);
-        }
-    }
-
-    #[inline]
-    pub fn clear(&mut self, bit: usize) {
-        if bit < WORDS * 64 {
-            self.words[bit / 64] &= !(1u64 << (bit % 64));
-        }
-    }
-
-    #[inline]
-    pub fn change(&mut self, bit: usize, val: bool) {
-        if val {
-            self.set(bit);
-        } else {
-            self.clear(bit);
-        }
-    }
-
-    #[inline]
-    pub fn test(&self, bit: usize) -> bool {
-        if bit < WORDS * 64 {
-            (self.words[bit / 64] & (1u64 << (bit % 64))) != 0
-        } else {
-            false
-        }
-    }
-
-    /// True if any bit in `start..end` is set.
-    pub fn any_in_range(&self, start: usize, end: usize) -> bool {
-        let end = end.min(WORDS * 64);
-        for b in start..end {
-            if self.test(b) {
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Copy raw little-endian bytes up to `max_bytes` (for `EVIOCGBIT`/`EVIOCGKEY` etc.).
-    pub fn copy_bytes(&self, dst: &mut [u8], max_bit_cnt: usize) -> usize {
-        let valid_bytes = max_bit_cnt.div_ceil(8).min(WORDS * 8);
-        let n = dst.len().min(valid_bytes);
-        for (i, slot) in dst.iter_mut().take(n).enumerate() {
-            let w = self.words[i / 8];
-            *slot = ((w >> ((i % 8) * 8)) & 0xff) as u8;
-        }
-        n
-    }
-
-    /// Load bitmap from little-endian byte slice (for `EVIOCSMASK`); bits beyond
-    /// `src.len()*8` are cleared, matching Linux `evdev_set_mask`.
-    pub fn load_bytes(&mut self, src: &[u8]) {
-        self.words = [0; WORDS];
-        let n = src.len().min(WORDS * 8);
-        for (i, &b) in src.iter().take(n).enumerate() {
-            self.words[i / 8] |= u64::from(b) << ((i % 8) * 8);
-        }
-    }
-}
-
-impl<const WORDS: usize> Default for Bitmap<WORDS> {
-    fn default() -> Self {
-        Self::new()
-    }
-}
 
 pub const EV_WORDS: usize = EV_CNT.div_ceil(64);
 pub const KEY_WORDS: usize = KEY_CNT.div_ceil(64);
@@ -632,9 +541,7 @@ pub fn input_inject_event(handle: &InputHandle, type_: u16, code: u16, value: i3
     apply_repeat_timer(dev, arm_delay_ms, stop_timer);
 }
 
-// =============================================================================
 // Handle registration, open/close, and grab
-// =============================================================================
 
 /// Attach `handle` to its `InputDev` (Linux `input_register_handle`).
 pub fn input_register_handle(handle: &Arc<InputHandle>) -> Result<(), KernelError> {
@@ -748,9 +655,7 @@ pub fn input_release_device(handle: &Arc<InputHandle>) {
     drop(old);
 }
 
-// =============================================================================
 // Global registry & `/sys/class/input`
-// =============================================================================
 
 /// Write a `u16` as 4 uppercase hex digits without `core::fmt::Arguments` stack overhead.
 fn push_hex4_upper(s: &mut String, v: u16) {
@@ -992,11 +897,11 @@ fn input_class_uevent(d: &Device, env: &mut Vec<Vec<u8>>) {
 struct InputClassOps;
 
 impl crate::base::ClassOps for InputClassOps {
-    fn devnode(&self, dev: &Device) -> Option<DevNode> {
+    fn devnode(&self, dev: &Arc<Device>) -> Option<DevNode> {
         input_devnode(dev)
     }
 
-    fn uevent(&self, dev: &Device, env: &mut Vec<Vec<u8>>) {
+    fn uevent(&self, dev: &Arc<Device>, env: &mut Vec<Vec<u8>>) {
         input_class_uevent(dev, env);
     }
 }
@@ -1034,8 +939,8 @@ fn add_sysfs_line(dir: &Arc<crate::fs::filesystems::kernfs::KNode>, file: &[u8],
         file,
         0o444,
         crate::fs::filesystems::kernfs::show(move |out| {
-            out.bytes(val.as_bytes());
-            out.bytes(b"\n");
+            let _ = out.write_bytes(val.as_bytes());
+            let _ = out.write_bytes(b"\n");
         }),
     );
 }

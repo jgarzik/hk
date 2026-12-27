@@ -19,7 +19,7 @@ pub const ELF_ARCH: u16 = crate::util::elf::EM_X86_64;
 pub const MINSIGSTKSZ: usize = 2048;
 
 /// The RELATIVE relocation type (Linux R_X86_64_RELATIVE)
-pub const R_RELATIVE: u32 = crate::util::elf::R_X86_64_RELATIVE;
+pub const R_RELATIVE: u32 = 8;
 
 /// The syscalls seccomp strict mode allows: read, write, exit,
 /// exit_group, rt_sigreturn (Linux __NR_seccomp_*; an int, like the

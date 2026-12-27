@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt list-machines gate check-stress unsafe-stats check-dup check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt fmt-check list-machines gate check-stress unsafe-stats unsafe-check check-dup check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -75,6 +75,7 @@ help:
 	@echo "  make clippy-arm - Run clippy linter (aarch64)"
 	@echo "  make fmt      - Format code"
 	@echo "  make unsafe-stats - unsafe use and SAFETY coverage per directory"
+	@echo "  make unsafe-check - the same, failing on a missing SAFETY comment or a static mut"
 	@echo "  make check-dup - Cross-file Rust code duplication report"
 	@echo ""
 	@echo "  make clean    - Remove all build artifacts"
@@ -181,14 +182,16 @@ test:
 
 # Host unit tests built for arm64 (on an x86-64 host they run under
 # qemu-user: packages qemu-user, qemu-user-binfmt, libc6-dev-arm64-cross)
-# (QEMU_CPU, meant for qemu-system, would also steer qemu-user)
-test-arm:
-	cd abi && env -u QEMU_CPU CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-	QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
-	cargo test --target aarch64-unknown-linux-gnu
-	cd kernel && env -u QEMU_CPU CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-	QEMU_LD_PREFIX=/usr/aarch64-linux-gnu \
-	cargo test -p hk-kernel --target aarch64-unknown-linux-gnu
+# (QEMU_CPU, meant for qemu-system, would also steer qemu-user). The
+# arm64 kernel embeds the arm64 initramfs (arch/aarch64/mod.rs)
+TEST_ARM_ENV := env -u QEMU_CPU CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+	QEMU_LD_PREFIX=/usr/aarch64-linux-gnu
+TEST_ARM_TARGET := --target aarch64-unknown-linux-gnu
+
+test-arm: user-arm
+	cd abi && $(TEST_ARM_ENV) cargo test $(TEST_ARM_TARGET)
+	cd kernel && $(TEST_ARM_ENV) cargo test -p hk-kernel $(TEST_ARM_TARGET)
+	cd modules && $(TEST_ARM_ENV) cargo test --lib $(TEST_ARM_TARGET)
 
 # QEMU boot test timeout in seconds (TCG on CI hosts without KVM is slow)
 # Bounds hangs only; the full suite takes ~1 min locally, longer on CI
@@ -425,9 +428,13 @@ gate:
 check-stress:
 	@tools/stress.sh
 
-# unsafe use per kernel directory (doc/UNSAFE.md)
+# unsafe use per source directory (doc/UNSAFE.md)
 unsafe-stats:
-	@tools/unsafe-stats.sh
+	@tools/unsafe-stats.py
+
+# the gate's and CI's rule: full SAFETY coverage, no `static mut`
+unsafe-check:
+	@tools/unsafe-stats.py --check
 
 # cross-file Rust code duplication report (tools/check-dup.py)
 check-dup:

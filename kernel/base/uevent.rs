@@ -5,6 +5,7 @@
 //! event (`kobject_synth_uevent`).
 
 use alloc::format;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -51,7 +52,7 @@ impl Action {
 
 /// Send `action` for `dev` with extra variables `ext` (Linux
 /// kobject_uevent_env); devices with neither bus nor class send none
-pub fn uevent_env(dev: &Device, action: Action, ext: &[Vec<u8>]) {
+pub fn uevent_env(dev: &Arc<Device>, action: Action, ext: &[Vec<u8>]) {
     let Some(subsystem) = dev.subsystem() else {
         return;
     };
@@ -76,22 +77,39 @@ fn send(
     own: Vec<Vec<u8>>,
     ns: u64,
 ) {
-    let mut env: Vec<Vec<u8>> = Vec::new();
-    env.push([b"ACTION=", action.name()].concat());
-    env.push([b"DEVPATH=", devpath].concat());
-    env.push([b"SUBSYSTEM=", subsystem].concat());
-    env.extend(ext.iter().cloned());
-    env.extend(own);
-    if action == Action::Unbind {
-        env.retain(|v| !v.starts_with(b"MODALIAS="));
-    }
     let seq = UEVENT_SEQNUM.fetch_add(1, Ordering::AcqRel) + 1;
-    env.push(format!("SEQNUM={}", seq).into_bytes());
-    let mut msg = [action.name(), b"@", devpath, b"\0"].concat();
-    for v in &env {
+    let mut msg = Vec::new();
+    msg.extend_from_slice(action.name());
+    msg.push(b'@');
+    msg.extend_from_slice(devpath);
+    msg.push(0);
+    let push_kv = |m: &mut Vec<u8>, k: &[u8], v: &[u8]| {
+        m.extend_from_slice(k);
+        m.extend_from_slice(v);
+        m.push(0);
+    };
+    push_kv(&mut msg, b"ACTION=", action.name());
+    push_kv(&mut msg, b"DEVPATH=", devpath);
+    push_kv(&mut msg, b"SUBSYSTEM=", subsystem);
+    for v in ext.iter().chain(own.iter()) {
+        if action == Action::Unbind && v.starts_with(b"MODALIAS=") {
+            continue;
+        }
         msg.extend_from_slice(v);
         msg.push(0);
     }
+    let mut seq_buf = [0u8; 20];
+    let mut n = seq;
+    let mut i = seq_buf.len();
+    loop {
+        i -= 1;
+        seq_buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    push_kv(&mut msg, b"SEQNUM=", &seq_buf[i..]);
     crate::net::netns::for_each_net(|net| {
         if ns == 0 || net.id == ns {
             netlink::broadcast(
@@ -106,7 +124,7 @@ fn send(
 }
 
 /// Linux kobject_uevent
-pub fn uevent(dev: &Device, action: Action) {
+pub fn uevent(dev: &Arc<Device>, action: Action) {
     uevent_env(dev, action, &[]);
 }
 
@@ -230,7 +248,7 @@ fn synth_parse(buf: &[u8]) -> Result<(Action, Vec<Vec<u8>>), KernelError> {
 
 /// Linux kobject_synth_uevent: "action[ UUID[ KEY=VALUE...]]", a
 /// trailing newline or NUL ignored; EINVAL if malformed
-pub fn synth_uevent(dev: &Device, buf: &[u8]) -> Result<(), KernelError> {
+pub fn synth_uevent(dev: &Arc<Device>, buf: &[u8]) -> Result<(), KernelError> {
     let (action, ext) = synth_parse(buf)?;
     uevent_env(dev, action, &ext);
     Ok(())

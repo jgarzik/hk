@@ -12,6 +12,7 @@ use crate::sync::rcu::RcuHead;
 use crate::sync::{Spinlock, SpinlockGuard};
 use crate::util::kalloc::{try_box, try_box_uninit};
 use crate::util::list;
+use crate::util::refcount;
 use ::core::sync::atomic::{AtomicI64, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::RwSem;
@@ -31,6 +32,13 @@ pub type Gid = u32;
 
 /// Re-export Timespec from time module
 pub use crate::time::Timespec;
+
+/// The time an inode timestamp is set to now (Linux current_time(inode):
+/// the wall clock; hk superblocks have no timestamp granularity to
+/// truncate to, so no inode is taken)
+pub fn current_time() -> Timespec {
+    crate::time::realtime_ts()
+}
 
 /// Unique inode identifier within a filesystem
 pub type InodeId = u64;
@@ -391,14 +399,8 @@ pub trait InodeOps: Send + Sync {
     /// Rename a file or directory
     ///
     /// Moves the entry named `old_name` from `old_dir` to `new_dir` with name `new_name`.
-    /// If `new_name` already exists in `new_dir`, it is replaced (unless flags prevent it).
-    ///
-    /// # Arguments
-    /// * `old_dir` - Source directory inode
-    /// * `old_name` - Name of entry to rename
-    /// * `new_dir` - Destination directory inode
-    /// * `new_name` - New name for the entry
-    /// * `flags` - RENAME_* flags (NOREPLACE, EXCHANGE, etc.)
+    /// If `new_name` already exists in `new_dir`, it is replaced (unless
+    /// `flags`, RENAME_*, prevent it).
     fn rename(
         &self,
         old_dir: &Inode,
@@ -455,32 +457,19 @@ pub trait InodeOps: Send + Sync {
         generic_fillattr(inode)
     }
 
-    // =========================================================================
     // Extended attribute operations
-    // =========================================================================
 
-    /// Get an extended attribute value
+    /// Get the value of extended attribute `name` (e.g. "user.foo")
     ///
-    /// # Arguments
-    /// * `inode` - The inode to get the attribute from
-    /// * `name` - The attribute name (e.g., "user.foo")
-    /// * `value` - Buffer to store the attribute value (empty to query size)
-    ///
-    /// # Returns
-    /// The size of the attribute value on success.
-    /// If `value` is empty, returns the size that would be needed.
+    /// Returns the size of the value; an empty `value` asks for the
+    /// size alone.
     fn getxattr(&self, inode: &Inode, name: &[u8], value: &mut [u8]) -> Result<usize, KernelError> {
         let _ = (inode, name, value);
         Err(KernelError::OperationNotSupported)
     }
 
-    /// Set an extended attribute value
-    ///
-    /// # Arguments
-    /// * `inode` - The inode to set the attribute on
-    /// * `name` - The attribute name (e.g., "user.foo")
-    /// * `value` - The attribute value
-    /// * `flags` - XATTR_CREATE (fail if exists) or XATTR_REPLACE (fail if not exists)
+    /// Set an extended attribute value; `flags`: XATTR_CREATE (fail if
+    /// it exists) or XATTR_REPLACE (fail if it does not)
     fn setxattr(
         &self,
         inode: &Inode,
@@ -492,25 +481,16 @@ pub trait InodeOps: Send + Sync {
         Err(KernelError::OperationNotSupported)
     }
 
-    /// List extended attribute names
+    /// List extended attribute names into `list`, each NUL-terminated
     ///
-    /// # Arguments
-    /// * `inode` - The inode to list attributes from
-    /// * `list` - Buffer to store null-separated attribute names (empty to query size)
-    ///
-    /// # Returns
-    /// The total size of all attribute names (including null terminators).
-    /// If `list` is empty, returns the size that would be needed.
+    /// Returns the size of all the names with their terminators; an
+    /// empty `list` asks for the size alone.
     fn listxattr(&self, inode: &Inode, list: &mut [u8]) -> Result<usize, KernelError> {
         let _ = (inode, list);
         Err(KernelError::OperationNotSupported)
     }
 
     /// Remove an extended attribute
-    ///
-    /// # Arguments
-    /// * `inode` - The inode to remove the attribute from
-    /// * `name` - The attribute name to remove
     fn removexattr(&self, inode: &Inode, name: &[u8]) -> Result<(), KernelError> {
         let _ = (inode, name);
         Err(KernelError::OperationNotSupported)
@@ -708,8 +688,7 @@ impl InodeRef {
 impl Clone for InodeRef {
     /// ihold: the caller's reference keeps the count above zero
     fn clone(&self) -> Self {
-        let n = self.i_count.fetch_add(1, Ordering::Relaxed);
-        debug_assert!(n >= 1, "inode: ihold of a dead inode");
+        refcount::inc(&self.i_count);
         Self(self.0)
     }
 }
@@ -730,36 +709,6 @@ impl Drop for InodeRef {
     }
 }
 
-/// Put one unless it is the last (Linux atomic_add_unless(c, -1, 1)):
-/// false if the count is one
-fn put_unless_last(c: &AtomicU32) -> bool {
-    let mut n = c.load(Ordering::Relaxed);
-    loop {
-        debug_assert!(n >= 1, "inode: iput of a dead inode");
-        if n == 1 {
-            return false;
-        }
-        // Release: every access through this reference before it goes
-        match c.compare_exchange_weak(n, n - 1, Ordering::Release, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(v) => n = v,
-        }
-    }
-}
-
-/// Take one unless none is left (Linux atomic_add_unless(c, 1, 0))
-fn get_unless_zero(c: &AtomicU32) -> bool {
-    let mut n = c.load(Ordering::Relaxed);
-    while n != 0 {
-        // Acquire: what the holders did before (Linux: a full fence)
-        match c.compare_exchange_weak(n, n + 1, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return true,
-            Err(v) => n = v,
-        }
-    }
-    false
-}
-
 /// Put a reference to the inode at `p` (Linux iput): one that is not
 /// the last only counts down; the last is dropped under `i_lock`, where
 /// a racing [`Inode::igrab`] takes its own, and evicts the inode
@@ -776,12 +725,13 @@ unsafe fn iput(p: NonNull<Inode>) {
         i.state() & (I_FREEING | I_WILL_FREE) == 0,
         "inode: iput of a freed inode"
     );
-    if put_unless_last(&i.i_count) {
+    // Linux atomic_add_unless(&i_count, -1, 1)
+    if refcount::dec_not_one(&i.i_count) {
         return;
     }
     let l = i.i_lock.lock();
-    // AcqRel: every other holder's accesses before the teardown
-    if i.i_count.fetch_sub(1, Ordering::AcqRel) != 1 {
+    // Every other holder's accesses come before the teardown
+    if !refcount::dec_and_test(&i.i_count) {
         return;
     }
     // SAFETY: the count reached zero under `i_lock`, held: the last put
@@ -1022,8 +972,8 @@ pub struct Inode {
     ctime: InodeTime,
 
     /// Its superblock (Linux i_sb), None for an inode of none: a
-    /// passive reference (`Arc`, which keeps only the memory; the
-    /// filesystem runs on its active references), valid for the
+    /// reference to its memory (`Arc`; the filesystem runs on its
+    /// active references), valid for the
     /// inode's whole life with the superblock's fields and its
     /// filesystem's data, as Linux's plain pointer: the shutdown evicts
     /// every inode before ->put_super and poisons any left
@@ -1218,7 +1168,8 @@ impl Inode {
     /// count above zero is taken lock-free: those bits are set only
     /// once it reached zero, under `i_lock`, which the slow path takes.
     pub fn igrab(&self) -> Option<InodeRef> {
-        if !get_unless_zero(&self.i_count) {
+        // Linux atomic_add_unless(&i_count, 1, 0)
+        if !refcount::inc_not_zero(&self.i_count) {
             let _l = self.i_lock.lock();
             if self.state() & (I_FREEING | I_WILL_FREE) != 0 {
                 return None;
@@ -1282,13 +1233,16 @@ impl Inode {
     }
 
     /// What a new inode starts with (Linux new_inode's caller filling
-    /// in i_mode, i_uid, ...), for [`Inode::alloc`]
-    ///
-    /// # Arguments
-    /// * `mtime` - Modification time (atime and ctime are initialized to same value)
-    // The inode itself is built in place by `alloc` (it is too large to
-    // pass by value)
-    #[expect(clippy::too_many_arguments, clippy::new_ret_no_self)]
+    /// in i_mode, i_uid, ...), for [`Inode::alloc`]; atime and ctime
+    /// start as `mtime`
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the fields Linux's callers of new_inode set one by one"
+    )]
+    #[expect(
+        clippy::new_ret_no_self,
+        reason = "an inode is too large to pass by value: `alloc` builds it in place from this"
+    )]
     pub fn new(
         ino: InodeId,
         mode: InodeMode,
@@ -1315,11 +1269,10 @@ impl Inode {
     }
 
     /// A new device inode's start, for [`Inode::alloc`]
-    ///
-    /// # Arguments
-    /// * `rdev` - Device ID (major/minor numbers)
-    /// * `mtime` - Modification time
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "`Inode::new`'s fields with the device number (Linux init_special_inode)"
+    )]
     pub fn new_device(
         ino: InodeId,
         mode: InodeMode,
@@ -1346,9 +1299,7 @@ impl Inode {
         let blkbits = init
             .sb
             .as_ref()
-            .map_or(crate::mm::alloc::page::PAGE_SHIFT as u8, |s| {
-                s.s_blocksize_bits()
-            });
+            .map_or(crate::mm::PAGE_SHIFT as u8, |s| s.s_blocksize_bits());
         let p = Box::into_raw(try_box_uninit::<Self>()?).cast::<Self>();
         // SAFETY: `p` is the new block, unshared and not yet initialized
         unsafe { Self::init_at(p, init, blkbits) };
@@ -1504,12 +1455,6 @@ impl Inode {
         self.iflag(iflags::S_APPEND)
     }
 
-    /// Mark an inode append-only (`S_APPEND`)
-    #[cfg_attr(not(test), expect(dead_code, reason = "S_APPEND setter for chattr/+a"))]
-    pub fn set_append(&self, on: bool) {
-        self.set_iflag(iflags::S_APPEND, on);
-    }
-
     /// Mark a removed directory dead (caller holds its i_rwsem)
     pub fn set_dead(&self) {
         self.set_iflag(iflags::S_DEAD, true);
@@ -1636,7 +1581,7 @@ impl Inode {
     /// Callers normally hold `i_rwsem` (else a reader may see a mix of
     /// two updates, as on Linux).
     pub fn touch_mc(&self) {
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = current_time();
         self.ctime.set(now);
         self.mtime.set(now);
     }
@@ -1645,7 +1590,7 @@ impl Inode {
     /// become the current time through its filesystem (->update_time),
     /// unless they are that already (inode_needs_update_time)
     pub fn file_update_time(&self) {
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = current_time();
         let same = |t: Timespec| (t.sec, t.nsec) == (now.sec, now.nsec);
         if same(self.mtime()) && same(self.ctime()) {
             return;
@@ -1689,7 +1634,7 @@ impl Inode {
         {
             return None;
         }
-        let now = crate::time::TIMEKEEPER.current_time();
+        let now = current_time();
         let atime = self.atime();
         let stale = |t: Timespec| (t.sec, t.nsec) >= (atime.sec, atime.nsec);
         let relatime_ok = stale(self.mtime())
@@ -1706,7 +1651,7 @@ impl Inode {
     /// Callers normally hold `i_rwsem` (else a reader may see a mix of
     /// two updates, as on Linux).
     pub fn touch_c(&self) {
-        self.ctime.set(crate::time::TIMEKEEPER.current_time());
+        self.ctime.set(current_time());
     }
 
     /// Its superblock (Linux inode->i_sb), borrowed: live with its
@@ -1864,9 +1809,7 @@ impl Inode {
         }
     }
 
-    // ========================================================================
     // Directory locking (Linux i_rwsem pattern)
-    // ========================================================================
 
     /// Take i_rwsem for writing (Linux inode_lock): directory changes,
     /// truncate, attribute changes; held until the guard drops. For two
@@ -2157,7 +2100,7 @@ pub fn notify_change(inode: &InodeRef, attr: &Iattr) -> Result<(), KernelError> 
                 || local.mtime.is_some()
                 || local.kill_suid
                 || local.kill_sgid));
-    let now = needs_now.then(|| crate::time::TIMEKEEPER.current_time());
+    let now = needs_now.then(current_time);
 
     if local.touch
         && let Some(t) = now
@@ -2981,7 +2924,7 @@ mod tests {
         i.set_swapfile(false);
 
         // S_APPEND refuses mode/uid/gid/size/explicit-times/touch with EPERM
-        i.set_append(true);
+        i.set_iflag(iflags::S_APPEND, true);
         assert_eq!(
             setattr_prepare_as(
                 &owner,
@@ -3020,8 +2963,6 @@ mod tests {
     /// Verify `notify_change`: SUID/SGID clearing on chown & truncate, and
     /// atomic multi-field `Iattr` (including no partial updates on failure).
     #[test]
-    // notify_change reads current task credentials (unavailable in aarch64 EL0 host tests)
-    #[cfg_attr(target_arch = "aarch64", ignore)]
     fn notify_change_suid_sgid_and_multi_field() {
         let i = Inode::alloc(Inode::new(
             11,
@@ -3121,7 +3062,7 @@ mod tests {
         assert_eq!(i.get_size(), 16);
     }
 
-    /// Verify unified single `InodeOps::lookup` returning `Found` for positive,
+    /// Verify `InodeOps::lookup` returning `Found` for positive,
     /// negative (`d_time`), automount-flagged, and ENOENT lookups.
     #[test]
     fn unified_lookup_positive_negative_and_flags() {

@@ -18,15 +18,12 @@ pub mod si_code {
     /// Sent by the kernel
     pub const SI_KERNEL: i32 = 0x80;
     /// Sent by sigqueue
-    #[cfg_attr(not(test), expect(dead_code, reason = "Linux uapi constant"))]
+    #[cfg(test)]
     pub const SI_QUEUE: i32 = -1;
     /// Sent by timer expiration
     pub const SI_TIMER: i32 = -2;
     /// Sent by a message queue state change
     pub const SI_MESGQ: i32 = -3;
-    /// Sent by AIO completion
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const SI_ASYNCIO: i32 = -4;
     /// Sent by queued SIGIO
     pub const SI_SIGIO: i32 = -5;
     /// Sent by tkill/tgkill
@@ -44,8 +41,6 @@ pub mod si_code {
     /// SIGFPE codes
     #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_INTDIV: i32 = 1;
-    #[expect(dead_code, reason = "Linux uapi constant")]
-    pub const FPE_INTOVF: i32 = 2;
     #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]
     pub const FPE_FLTDIV: i32 = 3;
     #[cfg_attr(target_arch = "aarch64", expect(dead_code, reason = "x86-64 only"))]

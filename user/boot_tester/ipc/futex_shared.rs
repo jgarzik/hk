@@ -5,6 +5,8 @@
 //!   on the first is woken through the second.
 //! - FUTEX_SHARED_MOVED: a shared anonymous page mremap'd to another
 //!   address in a child; a wake at the parent's address finds it.
+//! - FUTEX_WAKE_ZERO: a wake of zero waiters still wakes one (Linux
+//!   futex_wake counts after it wakes).
 //! - FUTEX_PRIVATE_SPLIT: after fork, the same address in private memory
 //!   is a different futex in each process.
 //! - FUTEX_CTID_SHARED: clear_child_tid wakes a shared (non-PRIVATE)
@@ -40,6 +42,7 @@ const ETIMEDOUT: i64 = -110;
 pub fn run_tests() {
     shared_alias();
     shared_moved();
+    wake_zero();
     private_split();
     ctid_shared();
     robust_pending();
@@ -179,6 +182,39 @@ fn shared_moved() {
         woke == 1 && waited == pid && st & 0x7f == 0 && code == 0,
         if woke != 1 { woke } else { i64::from(code) },
     );
+}
+
+fn wake_zero() {
+    const NAME: &[u8] = b"FUTEX_WAKE_ZERO";
+    let w = match map(MAP_SHARED | MAP_ANONYMOUS, -1) {
+        Ok(w) => w,
+        Err(e) => return verdict(NAME, false, e),
+    };
+    let pid = sys_fork();
+    if pid == 0 {
+        let r = wait_shared(w.word(0), 3000);
+        sys_exit(if r == 0 { 0 } else { 1 })
+    }
+    if pid < 0 {
+        return verdict(NAME, false, pid);
+    }
+    // Retried for up to 2 s while the waiter may not be asleep yet
+    let mut woke = 0;
+    for _ in 0..200 {
+        woke = sys_futex(w.word(0), FUTEX_WAKE, 0, None, None, 0);
+        if woke != 0 {
+            break;
+        }
+        sleep_ms(10);
+    }
+    // A waiter the zero count left asleep goes now
+    if woke == 0 {
+        sys_futex(w.word(0), FUTEX_WAKE, 1, None, None, 0);
+    }
+    let mut st = 0i32;
+    let waited = sys_wait4(pid, Some(&mut st), 0, None);
+    w.unmap();
+    verdict(NAME, woke == 1 && waited == pid && st == 0, woke);
 }
 
 fn private_split() {

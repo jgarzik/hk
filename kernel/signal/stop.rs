@@ -493,6 +493,17 @@ pub fn exit_participate() {
     drop(gone);
 }
 
+/// Process `t`'s group stop is complete (Linux signal->flags &
+/// SIGNAL_STOP_STOPPED, as has_stopped_jobs reads it), under TASKLIST
+/// (`table`) and its siglock
+pub fn group_stopped(t: &Task, table: &crate::task::tasklist::GlobalTaskTable) -> bool {
+    let Some(s) = t.cpu_group() else {
+        return false;
+    };
+    super::lock_sighand_in(t, table)
+        .is_some_and(|sg| s.jobctl(&sg).flags & flags::STOP_STOPPED != 0)
+}
+
 /// The wait report of group `s`'s completed stop (Linux
 /// wait_task_stopped without ptrace), under its table's siglock `sg`:
 /// its signal, taken unless `wnowait`; None if there is none to report

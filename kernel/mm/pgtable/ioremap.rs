@@ -20,11 +20,11 @@ use crate::arch::paging::{VMALLOC_START, phys_to_virt_table};
 use crate::arch::{CurrentArch, IoremapOps};
 use crate::mm::pgtable::swapper::{self, idx, swapper_phys};
 use crate::mm::pgtable::tlb::flush_tlb_kernel_range;
+use crate::mm::{PAGE_MASK, PAGE_SIZE, page_align_down};
 use crate::sync::Spinlock;
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 use crate::util::scope::ScopeGuard;
-
-const PAGE_SIZE: u64 = 4096;
 
 /// ioremap window: the first 1GB of the vmalloc area, whose top-level
 /// entry exists from boot (so every address space sees the tables added
@@ -89,28 +89,16 @@ impl<const W: usize> Alloc<W> {
         let hint = self.next_free;
         let p = self
             .find_free_range(hint, Self::PAGES, n)
-            .or_else(|| (hint > 0).then(|| self.find_free_range(0, hint, n))?)?;
-        for q in p..p + n {
-            self.set(q, true);
-        }
+            .or_else(|| self.find_free_range(0, hint, n))?;
+        bitmap::set(&mut self.bitmap, p, n);
         self.next_free = (p + n) % Self::PAGES;
         Some(p)
     }
 
     /// A run of `count` free pages within [start, end)
     fn find_free_range(&self, start: usize, end: usize, count: usize) -> Option<usize> {
-        let mut run = 0;
-        for page in start..end {
-            if self.is_free(page) {
-                run += 1;
-                if run >= count {
-                    return Some(page + 1 - count);
-                }
-            } else {
-                run = 0;
-            }
-        }
-        None
+        let p = bitmap::find_next_zero_area(&self.bitmap, end, start, count);
+        (p + count <= end).then_some(p)
     }
 
     /// Free `n` pages at `p` (pages past the end are ignored)
@@ -118,23 +106,8 @@ impl<const W: usize> Alloc<W> {
         if p >= Self::PAGES {
             return;
         }
-        for q in p..(p + n).min(Self::PAGES) {
-            self.set(q, false);
-        }
+        bitmap::clear(&mut self.bitmap, p, n.min(Self::PAGES - p));
         self.next_free = self.next_free.min(p);
-    }
-
-    fn is_free(&self, page: usize) -> bool {
-        self.bitmap[page / 64] & (1 << (page % 64)) == 0
-    }
-
-    fn set(&mut self, page: usize, used: bool) {
-        let (w, b) = (page / 64, 1u64 << (page % 64));
-        if used {
-            self.bitmap[w] |= b;
-        } else {
-            self.bitmap[w] &= !b;
-        }
     }
 }
 
@@ -202,8 +175,8 @@ unsafe fn ioremap_prot(phys_addr: u64, size: u64, prot: u64) -> Result<*mut u8, 
     phys_addr
         .checked_add(size)
         .ok_or(KernelError::InvalidArgument)?;
-    let offset = phys_addr & (PAGE_SIZE - 1);
-    let aligned_phys = phys_addr & !(PAGE_SIZE - 1);
+    let offset = phys_addr & !PAGE_MASK;
+    let aligned_phys = page_align_down(phys_addr);
     let aligned_size = size
         .checked_add(offset)
         .and_then(|n| n.checked_next_multiple_of(PAGE_SIZE))
@@ -287,8 +260,8 @@ pub unsafe fn iounmap(virt_addr: *mut u8, size: u64) {
     if CurrentArch::in_io_window(virt) || !(IOREMAP_BASE..IOREMAP_END).contains(&virt) {
         return;
     }
-    let offset = virt & (PAGE_SIZE - 1);
-    let aligned_virt = virt & !(PAGE_SIZE - 1);
+    let offset = virt & !PAGE_MASK;
+    let aligned_virt = page_align_down(virt);
     let aligned_size = (size + offset).next_multiple_of(PAGE_SIZE);
     let num_pages = (aligned_size / PAGE_SIZE) as usize;
     // Unmap, then flush every CPU before the range can be reused

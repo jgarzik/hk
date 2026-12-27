@@ -33,7 +33,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use super::vmalloc::VmArea;
 use crate::arch::paging::VMSTACK_START;
+use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
+use crate::util::bitmap;
 
 /// Kernel stack size (Linux THREAD_SIZE on x86-64 and arm64)
 pub const THREAD_SIZE: usize = 16 * 1024;
@@ -49,7 +51,6 @@ const NR_SLOTS: usize = 8192;
 /// lazy_max_pages)
 const DIRTY_MAX: usize = 64;
 
-const PAGE_SIZE: u64 = 4096;
 const WORDS: usize = NR_SLOTS / 64;
 
 /// Pages of one stack
@@ -98,8 +99,8 @@ impl Slots {
 
     /// Free `slot`: dirty until the next flush
     fn put(&mut self, slot: usize) {
-        self.used[slot / 64] &= !(1 << (slot % 64));
-        self.dirty[slot / 64] |= 1 << (slot % 64);
+        bitmap::clear_bit(&mut self.used, slot);
+        bitmap::set_bit(&mut self.dirty, slot);
         self.nr_dirty += 1;
     }
 
@@ -281,7 +282,7 @@ pub fn alloc() -> Option<VmStack> {
         }
     }
     // SAFETY: the pages just mapped
-    unsafe { core::ptr::write_bytes(base as *mut u8, 0, THREAD_SIZE) };
+    unsafe { core::ptr::write_bytes(crate::util::addr::vmalloc::<u8>(base), 0, THREAD_SIZE) };
     // INVARIANT: the slot's stack pages, all mapped, ours alone
     Some(VmStack(area))
 }

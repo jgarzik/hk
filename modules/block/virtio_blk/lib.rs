@@ -21,6 +21,7 @@ use core::mem::offset_of;
 use core::sync::atomic::{AtomicU8, AtomicU32, Ordering};
 
 #[cfg(not(test))]
+use hk_mod::abi::PAGE_SIZE;
 use hk_mod::dev::DeviceRef;
 #[cfg(not(test))]
 use hk_mod::dma::{DmaAddr, DmaDirection, DmaMapping, DmaRing, dma_max_mapping_size, phys_to_virt};
@@ -36,7 +37,7 @@ use hk_mod::gendisk::{
 #[cfg(not(test))]
 use hk_mod::sync::{Ida, ModuleOwner, SleepMutex, SpinLock};
 #[cfg(not(test))]
-use hk_mod::{group_cpus_first_cpu, modparam_u32, nr_cpu_ids, printkln, try_arc, try_vec};
+use hk_mod::{group_cpus_first_cpu, modparam_u32, num_online_cpus, printkln, try_arc, try_vec};
 #[cfg(not(test))]
 use hk_virtio_abi::{
     Desc, HkVirtioId, Sg, VIRTIO_DEV_ANY_ID, VirtioDevRef, VirtioDriverOps, VirtioDriverReg,
@@ -75,7 +76,6 @@ const T_FLUSH: u32 = 4;
 const S_OK: u8 = 0;
 const S_UNSUPP: u8 = 2;
 
-const PAGE: u32 = 4096;
 const VD_MINORS: u16 = 16;
 const MAX_SEGS: u32 = 4096 / 16 - 2;
 const INLINE_SEGS: usize = 4;
@@ -595,7 +595,12 @@ mod driver {
     fn read_limits(vdev: &VirtioDevRef, ring: u16) -> ModResult<HkQueueLimits> {
         let f = |b| vdev.has_feature(b);
         let lbs = match vdev.read_config(|d| d.cfg32(cfg::BLK_SIZE)) {
-            n if f(blk_feature::BLK_SIZE) && (512..=PAGE).contains(&n) && n.is_power_of_two() => n,
+            n if f(blk_feature::BLK_SIZE)
+                && (512..=PAGE_SIZE as u32).contains(&n)
+                && n.is_power_of_two() =>
+            {
+                n
+            }
             _ => 512,
         };
         let pbs = if f(blk_feature::TOPOLOGY) {
@@ -627,7 +632,7 @@ mod driver {
         } else {
             u32::MAX
         };
-        if size_max < PAGE {
+        if size_max < PAGE_SIZE as u32 {
             return Err(EINVAL);
         }
         // Linux virtio_max_dma_size
@@ -636,7 +641,7 @@ mod driver {
         let lbs_sectors = lbs >> SECTOR_SHIFT;
         Ok(HkQueueLimits {
             logical_block_size: lbs,
-            physical_block_size: pbs.min(PAGE),
+            physical_block_size: pbs.min(PAGE_SIZE as u32),
             max_hw_sectors: u32::MAX / lbs_sectors * lbs_sectors,
             max_sectors: BLK_DEF_MAX_SECTORS_CAP / lbs_sectors * lbs_sectors,
             max_segments: seg_max,
@@ -660,7 +665,7 @@ mod driver {
         if n == 0 {
             return Err(EINVAL);
         }
-        let cpus = u16::try_from(nr_cpu_ids()).unwrap_or(u16::MAX);
+        let cpus = u16::try_from(num_online_cpus()).unwrap_or(u16::MAX);
         match n.min(vdev.num_queues()).min(cpus) {
             0 => Err(ENOENT),
             n => Ok(n),
@@ -668,7 +673,7 @@ mod driver {
     }
 
     fn alloc_vectors(vdev: &VirtioDevRef, nq: u16) -> ModResult<()> {
-        let n = nr_cpu_ids();
+        let n = num_online_cpus();
         let mut cpus = Vec::new();
         cpus.try_reserve_exact(usize::from(nq))
             .map_err(|_| ENOMEM)?;

@@ -31,6 +31,7 @@ use alloc::vec::Vec;
 
 use super::insn::*;
 use super::interp::{self, BPF_CMPXCHG, BPF_FETCH, BPF_MEMSX, BPF_XCHG};
+use crate::util::bitmap;
 use crate::util::error::KernelError;
 
 /// Most instructions processed over all paths (Linux
@@ -263,13 +264,12 @@ impl State {
     }
 
     fn written(&self, at: usize, size: usize) -> bool {
-        (at..at + size).all(|b| self.init[b / 64] & (1 << (b % 64)) != 0)
+        let end = at + size;
+        bitmap::find_next_zero_bit(&self.init, end, at) == end
     }
 
     fn mark(&mut self, at: usize, size: usize) {
-        for b in at..at + size {
-            self.init[b / 64] |= 1 << (b % 64);
-        }
+        bitmap::set(&mut self.init, at, size);
     }
 
     fn has_spill(&self, at: usize, size: usize) -> bool {
@@ -282,10 +282,7 @@ impl State {
     fn clobber_spill(&mut self, at: usize, size: usize) {
         for slot in (at / 8)..=((at + size - 1) / 8) {
             if self.spill[slot].take().is_some() {
-                let base = slot * 8;
-                for b in base..base + 8 {
-                    self.init[b / 64] &= !(1u64 << (b % 64));
-                }
+                bitmap::clear(&mut self.init, slot * 8, 8);
             }
         }
     }
@@ -327,9 +324,7 @@ fn acces<T>() -> Result<T, KernelError> {
     Err(KernelError::PermissionDenied)
 }
 
-// ============================================================================
 // Pass 1: shape
-// ============================================================================
 
 /// A well-formed ALU instruction
 fn alu_ok(insn: &BpfInsn) -> bool {
@@ -511,9 +506,7 @@ fn check_cfg(insns: &[BpfInsn], kind: &Kind, maps: &[MapMeta]) -> Result<Vec<boo
     Ok(target)
 }
 
-// ============================================================================
 // Pass 2: values
-// ============================================================================
 
 struct Checker<'a> {
     insns: &'a [BpfInsn],
@@ -523,7 +516,10 @@ struct Checker<'a> {
     target: Vec<bool>,
     /// Checked states at each jump target (boxed so `prune` never copies 752 B
     /// `State` onto the 16 KiB kernel stack)
-    #[expect(clippy::vec_box)]
+    #[expect(
+        clippy::vec_box,
+        reason = "a state is too large to move through the kernel stack"
+    )]
     seen: BTreeMap<usize, Vec<Box<State>>>,
     stored: usize,
     depth: usize,
@@ -1025,12 +1021,6 @@ fn offset(r: Region, o: i32, c: i64) -> Result<Val, KernelError> {
     } else {
         acces()
     }
-}
-
-/// Check `insns` for a program of `kind` without map references (Linux bpf_check)
-#[cfg(test)]
-pub fn verify(insns: &[BpfInsn], kind: &Kind, max: usize) -> Result<Verified, KernelError> {
-    verify_with_maps(insns, kind, &[], max)
 }
 
 /// Check `insns` for a program of `kind` referencing `maps` (Linux bpf_check)

@@ -28,6 +28,7 @@ use crate::net::uapi::RT_SCOPE_LINK;
 use crate::net::uapi::RouteType;
 use crate::sync::rcu::RcuHead;
 use crate::util::error::KernelError;
+use crate::util::hash::hash_64;
 use crate::util::rcuhlist::{HNode, RcuHList};
 
 /// An output route (Linux struct rtable), for the call that looked it
@@ -513,11 +514,11 @@ pub struct Learned {
 #[derive(Default)]
 pub struct NhExceptions(spin::Once<Box<[FnheChain]>>);
 
-/// Linux fnhe_hashfun: the destination, keyed by a boot secret
+/// Linux fnhe_hashfun: SipHash of the destination under the boot
+/// secret, so a sender cannot pick destinations that share a chain
 fn fnhe_hashfun(daddr: Ipv4Addr) -> usize {
-    static KEY: spin::Once<u32> = spin::Once::new();
-    let k = *KEY.call_once(crate::random::get_random_u32);
-    ((daddr.0 ^ k).wrapping_mul(0x61C8_8647) >> (32 - FNHE_HASH_SHIFT)) as usize
+    let hval = super::port::secure_hash(0x666e_6865, &[u64::from(daddr.0)]);
+    hash_64(hval, FNHE_HASH_SHIFT) as usize
 }
 
 impl NhExceptions {
@@ -533,11 +534,10 @@ impl NhExceptions {
             return Some(h);
         }
         let h = crate::util::kalloc::with_gfp(Gfp::ATOMIC, || {
-            let mut v = alloc::vec::Vec::new();
-            v.try_reserve_exact(FNHE_HASH_SIZE).ok()?;
-            v.extend((0..FNHE_HASH_SIZE).map(|_| FnheChain::new()));
-            Some(v.into_boxed_slice())
-        })?;
+            crate::util::kmem::try_vec_with(FNHE_HASH_SIZE, FnheChain::new)
+        })
+        .ok()?
+        .into_boxed_slice();
         // Writers hold FNHE_LOCK: no other call_once races this one
         Some(self.0.call_once(|| h))
     }
@@ -547,7 +547,7 @@ impl NhExceptions {
     /// older generation reset (rt_bind_exception)
     pub fn find(&self, daddr: Ipv4Addr, genid: u32) -> Option<Learned> {
         let chain = self.chain(daddr)?;
-        let now = crate::net::now_ms();
+        let now = crate::time::monotonic_ms();
         {
             let g = crate::sync::rcu::read_lock();
             let e = chain.iter(&g).find(|e| e.daddr == daddr)?;
@@ -645,7 +645,7 @@ impl NhExceptions {
     /// under the lock, the oldest of a chain past its (randomized)
     /// depth removed first. No memory: nothing is learned.
     fn update(&self, daddr: Ipv4Addr, new: Learned, expires: u64, genid: u32) {
-        let now = crate::net::now_ms();
+        let now = crate::time::monotonic_ms();
         let mut o = FNHE_LOCK.lock();
         let Some(chains) = self.chains(&o) else {
             return;
@@ -730,7 +730,7 @@ pub fn update_pmtu(net: &NetNamespace, rt: &Rtable, mtu: u32) {
             locked,
         }),
     };
-    let expires = crate::net::now_ms() + PMTU_EXPIRES;
+    let expires = crate::time::monotonic_ms() + PMTU_EXPIRES;
     let genid = fnhe_genid(net);
     if let Some(fi) = &rt.fi
         && fi.nh_count() > 1
@@ -801,7 +801,7 @@ pub fn do_redirect(net: &NetNamespace, rt: &Rtable, key: &FlowKey, e: &IcmpErr<'
             gw: Some(gw),
             pmtu: None,
         };
-        let expires = crate::net::now_ms() + GC_TIMEOUT;
+        let expires = crate::time::monotonic_ms() + GC_TIMEOUT;
         nh.exceptions
             .update(key.daddr, new, expires, fnhe_genid(net));
     }
@@ -873,7 +873,7 @@ mod tests {
     fn redirected_exception() {
         let nh = NhExceptions::default();
         let (d, gw) = (ip(192, 0, 2, 1), ip(192, 0, 2, 254));
-        let later = crate::net::now_ms() + 60_000;
+        let later = crate::time::monotonic_ms() + 60_000;
         let to = Learned {
             gw: Some(gw),
             pmtu: None,
@@ -900,7 +900,7 @@ mod tests {
         let nh = NhExceptions::default();
         // No exceptions yet
         nh.update_mtu(1400, 1500);
-        let later = crate::net::now_ms() + 60_000;
+        let later = crate::time::monotonic_ms() + 60_000;
         let (a, b, c) = (ip(192, 0, 2, 1), ip(192, 0, 2, 2), ip(192, 0, 2, 3));
         let locked = Pmtu {
             mtu: 552,
@@ -927,7 +927,7 @@ mod tests {
         let nh = NhExceptions::default();
         let d = ip(192, 0, 2, 1);
         assert_eq!(found(&nh, d, 0), None);
-        let later = crate::net::now_ms() + 60_000;
+        let later = crate::time::monotonic_ms() + 60_000;
         nh.update(d, pm(m(1400)), later, 0);
         assert_eq!(found(&nh, d, 0), Some(m(1400)));
         nh.update(d, pm(m(1300)), later, 0);
@@ -958,7 +958,7 @@ mod tests {
     fn exception_generations() {
         let nh = NhExceptions::default();
         let d = ip(198, 51, 100, 9);
-        let later = crate::net::now_ms() + 60_000;
+        let later = crate::time::monotonic_ms() + 60_000;
         nh.update(d, pm(m(1280)), later, 4);
         assert_eq!(found(&nh, d, 4), Some(m(1280)));
         assert_eq!(found(&nh, d, 5), None);

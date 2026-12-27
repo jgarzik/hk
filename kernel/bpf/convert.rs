@@ -10,11 +10,11 @@
 //! M[k] in the stack word at -(4k + 4). A and X start at 0 (`mov32`, so
 //! the verifier sees them written).
 //!
-//! What a classic program reads from outside goes through the same
-//! `classic::Env` its interpreter uses: seccomp_data words are context
-//! loads; packet bytes, the packet length and ancillary values are calls
-//! to internal helpers (`helper::*`, not callable from bpf(2)) that
-//! return -1 when a load is out of range, which ends the program with 0.
+//! What a classic program reads from outside: seccomp_data words are
+//! context loads; packet bytes, the packet length and ancillary values
+//! are calls to internal helpers (`helper::*`, not callable from bpf(2))
+//! that return -1 when a load is out of range, which ends the program
+//! with 0.
 //! The unit tests check the results with the verifier.
 //!
 //! No locks: pure functions over the caller's data.
