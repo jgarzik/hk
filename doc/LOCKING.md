@@ -6324,8 +6324,8 @@ keep: no access ever reaches an unmapped register.
 
 #### Block Device Subsystem
 
-**Location:** `block/` (`bio.rs`, `request.rs`, `queue.rs`, `flush.rs`, `gendisk.rs`,
-`bdev.rs`, `blk_mq.rs`, `plug.rs`, `dio.rs`, `genhd.rs`,
+**Location:** `block/` (`bio.rs`, `request.rs`, `queue.rs`, `flush.rs`, `genhd.rs`,
+`bdev.rs`, `blk_mq.rs`, `plug.rs`, `dio.rs`,
 `part/`), `modules/block/virtio_blk/lib.rs`, `fs/pageio/blkdev_ops.rs`,
 `fs/filesystems/ramfs/devtmpfs.rs`, `sync/completion.rs`
 
@@ -7349,7 +7349,7 @@ this is the interrupt-safety invariant:
 | Driver queue locks (e1000 / e1000e / r8169 / virtio-net `rx`, `tx`) | modules/net/ | `SpinLock` | Rings: NAPI poll, xmit, open/stop |
 | `Softnet.backlog` | net/core/dev.rs | `SkbQueue` (its `Spinlock`) | `netif_rx` (lo), softnet |
 | `MAJORS`, `BrdDevice.pages` | block/, modules/block/brd/ | sleeping `sync::Mutex` / `SleepMutex` | Block majors, RAM disk pages (3.10) |
-| `Disk.open_mutex` | block/gendisk.rs | sleeping `sync::Mutex` | Block device open/release, partition scans |
+| `Disk.open_mutex` | block/genhd.rs | sleeping `sync::Mutex` | Block device open/release, partition scans |
 | Sleeping locks (`sync::Mutex`, `RwSem`) | sync/ | sleeping | Never in IRQ or atomic context (`might_sleep`) |
 
 With `make check LOCKDEP=1` (1.5) every tracked spin lock taken in an

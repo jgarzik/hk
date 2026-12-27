@@ -578,7 +578,7 @@ tpacket_rcv and packet_recvmsg's PACKET_AUXDATA).
 ## O_DIRECT gaps
 
 **Location**: `fs/pageio/blkdev_ops.rs`, `block/dio.rs`,
-`block/{bdev,bio,queue,gendisk,flush,request}.rs`, `modules/fs/vfat/`
+`block/{bdev,bio,queue,genhd,flush,request}.rs`, `modules/fs/vfat/`
 
 - Block-device and vfat O_DIRECT from kernel virtual memory (a kernel
   `IovDest` or `IovSource`) is not pinned (`get_pages`: EOPNOTSUPP)
@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **gfx, block: near-empty and mis-split files** (C5). `gfx/dumb.rs`
-  holds only `DumbBuffer`; `gfx/mod.rs` holds framebuffer types
-  (`PixelFormat`, `FramebufferInfo`, `Color`) that belong in
-  `gfx/fb.rs`; `block/gendisk.rs` and `block/genhd.rs` both map to Linux
-  genhd.c, and partition scan and rescan live in `genhd.rs` instead of
-  `block/part/` (Linux block/partitions/core.c). Fold, merge and move.
 - **module: ABI glue is grouped inconsistently** (C5). fs and block glue
   sit at `module/` top level (`blk_exports.rs`, `fs_exports.rs`,
   `fs_bridge.rs`) and driver glue under `module/drv_exports/`, whose

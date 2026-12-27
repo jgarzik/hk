@@ -1,33 +1,290 @@
-//! Disk registration, partitions and naming (Linux block/genhd.c,
-//! block/partitions/core.c)
+//! Generic disk (`Disk` / Linux `struct gendisk`), block major registry,
+//! disk registration and naming (Linux `block/genhd.c`, `include/linux/blkdev.h`).
 //!
 //! `add_disk` registers the whole-disk block device as a block-class
-//! device (its sysfs directory, /sys/block link, devtmpfs node and
-//! uevent) and scans the partition table, each partition a device below
-//! the disk; `rescan` (BLKRRPART) replaces the partitions;
-//! `/proc/partitions` lists every block device. Partition scans and
-//! rescans run under the disk's `open_mutex`.
+//! device (its sysfs directory, `/sys/block` link, devtmpfs node and
+//! uevent) and delegates partition table scanning to `block::part`;
+//! `/proc/partitions` lists every block device.
+//!
+//! ## Locking (doc/LOCKING.md 3.10, Block Device Subsystem)
+//!
+//! - `MAJORS` (sleeping `sync::Mutex`, Linux `major_names_lock`): block major numbers.
+//! - `Disk.open_mutex` (sleeping `sync::Mutex`, Linux `disk->open_mutex`):
+//!   serializes opens, releases and partition rescans and owns the
+//!   disk's `part_tbl`; I/O, the inode cache and devtmpfs node updates
+//!   happen under it.
 
-use crate::fs::seq_file::SeqBuf;
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use spin::Once;
 
 use crate::base::uevent::{Action, uevent_env};
 use crate::base::{Class, ClassOps, ClassReg, Device, DeviceInfo, device_create};
+pub use crate::fs::chardev::{DevId, DevMajor, DevMinor};
 use crate::fs::filesystems::kernfs::{self, KNode};
+use crate::fs::seq_file::SeqBuf;
+use crate::mm::cache::writeback::{BdiWriteback, bdi_register, bdi_unregister};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{box_nofail, try_arc};
 
-use super::bdev::{BlockDevice, Medium, bdev_add, bdev_del, bdev_rw_bytes, for_each_bdev};
-use super::bio::BioOp;
-use super::gendisk::{Disk, OpenState, disk_release};
+use super::bdev::{BdevOpen, BlockDevice, Medium, bdev_add, bdev_del, for_each_bdev};
 use super::part;
-use super::queue::WriteCache;
+use super::queue::{RequestQueue, WriteCache};
+
+// Major numbers (Linux register_blkdev)
+
+/// Highest major handed out dynamically (Linux searches 254 down to 1)
+const DYN_MAJOR_MAX: DevMajor = 254;
+
+/// Block majors in use (Linux major_names, under the major_names_lock
+/// mutex)
+static MAJORS: crate::sync::Mutex<BTreeMap<DevMajor, alloc::borrow::Cow<'static, str>>> =
+    crate::sync::Mutex::new(BTreeMap::new());
+
+/// Register block major `major` with an owned or static name (for loadable `.ko` modules).
+pub fn register_blkdev_dyn(
+    major: DevMajor,
+    name: alloc::borrow::Cow<'static, str>,
+) -> Result<DevMajor, KernelError> {
+    let mut m = MAJORS.lock();
+    let major = if major == 0 {
+        (1..=DYN_MAJOR_MAX)
+            .rev()
+            .find(|n| !m.contains_key(n))
+            .ok_or(KernelError::Busy)?
+    } else if m.get(&major).is_some_and(|n| n.as_ref() != name.as_ref()) {
+        return Err(KernelError::Busy);
+    } else {
+        major
+    };
+    m.entry(major).or_insert(name);
+    Ok(major)
+}
+
+/// Unregister block major `major` previously registered under `name`
+/// (Linux `unregister_blkdev`).
+pub fn unregister_blkdev(major: DevMajor, name: &str) {
+    let mut m = MAJORS.lock();
+    if m.get(&major).is_some_and(|n| n.as_ref() == name) {
+        m.remove(&major);
+    }
+}
+
+// Disks
+
+/// What a disk's `open_mutex` guards beyond serializing opens,
+/// releases and rescans
+pub(super) struct OpenState {
+    /// Partitions currently open (Linux open_partitions)
+    pub(super) open_partitions: u32,
+    /// Total opens across whole disk and partitions (pins `Disk.owner`)
+    pub(super) total_openers: usize,
+    /// Module reference held while `total_openers > 0`
+    pub(super) mod_ref: Option<crate::module::ModuleRef>,
+    /// Per-partition opener counts indexed by `partno` (Linux `bd_openers`),
+    /// exclusively accessed under `Disk.open_mutex`.
+    pub(super) part_openers: Box<[u32]>,
+    /// Its block devices by partition number, the whole disk at 0, one
+    /// slot per minor (Linux disk->part_tbl); each holds a reference
+    pub(super) part_tbl: Box<[Option<Arc<BlockDevice>>]>,
+}
+
+/// A disk's CHS geometry and a block device's first sector (Linux
+/// struct hd_geometry, HDIO_GETGEO)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HdGeometry {
+    pub heads: u8,
+    pub sectors: u8,
+    pub cylinders: u16,
+    pub start: u64,
+}
+
+/// Linux `struct hd_geometry` (64-bit LP64 user layout: 16 bytes, explicit pad)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UserHdGeometry {
+    pub heads: u8,
+    pub sectors: u8,
+    pub cylinders: u16,
+    pub _pad: u32,
+    pub start: u64,
+}
+crate::pod!(UserHdGeometry {
+    heads,
+    sectors,
+    cylinders,
+    _pad,
+    start
+});
+const _: () = assert!(core::mem::size_of::<UserHdGeometry>() == 16);
+
+impl HdGeometry {
+    /// Convert into the 64-bit Linux `struct hd_geometry` user ABI layout
+    pub fn to_user(self) -> UserHdGeometry {
+        UserHdGeometry {
+            heads: self.heads,
+            sectors: self.sectors,
+            cylinders: self.cylinders,
+            _pad: 0,
+            start: self.start,
+        }
+    }
+}
+
+/// A driver's HDIO_GETGEO (Linux block_device_operations.getgeo): fills
+/// in the geometry, `start` already set and the driver's to override
+pub type GetGeo = fn(&Disk, &mut HdGeometry) -> Result<(), KernelError>;
+
+/// A driver's custom block device ioctl handler (Linux
+/// `block_device_operations.ioctl`, e.g. `sd_ioctl` for `SG_IO`).
+pub type DiskIoctl = fn(&Disk, BdevOpen, u32, u64) -> Result<i64, KernelError>;
+
+/// A removable disk's check at the first open (Linux sd_open's
+/// disk_check_media_change and sd_revalidate_disk): the size in sectors
+/// of a medium that is not the last one seen; ENOMEDIUM without one
+pub type CheckMedia = fn(&Disk) -> Result<Option<Medium>, KernelError>;
+
+/// Next disk sequence number (Linux diskseq: an atomic64 counter; only
+/// uniqueness matters)
+static DISKSEQ: AtomicU64 = AtomicU64::new(1);
+
+/// A disk (Linux struct gendisk)
+pub struct Disk {
+    pub major: DevMajor,
+    pub first_minor: DevMinor,
+    /// Minors reserved: 1 + the most partitions (1 = no partitions)
+    pub minors: u16,
+    pub name: String,
+    /// Size in sectors: changes only with a removable disk's medium, at
+    /// its first open under `open_mutex`, when nothing else uses the
+    /// disk; a lone value, read lock-free (Linux part0's bd_nr_sectors)
+    capacity: AtomicU64,
+    /// Write-protected by the device, fixed before the disk is added
+    /// (Linux GD_READ_ONLY)
+    ro: bool,
+    /// The whole disk's BLKROSET flag (Linux BD_READ_ONLY of part0,
+    /// which get_disk_ro tests for every partition); here, so a
+    /// partition's write checks it without the part table
+    pub(super) part0_ro: AtomicBool,
+    pub queue: RequestQueue,
+    pub bdi: Arc<BdiWriteback>,
+    /// Opens, releases and rescans (Linux open_mutex), and the state
+    /// they share
+    pub(super) open_mutex: crate::sync::Mutex<OpenState>,
+    /// Its devices' exclusive claims (Linux bd_holder, bd_holders,
+    /// bd_claiming), under `claim::BDEV_LOCK`
+    pub(super) claims: super::claim::DiskClaims,
+    /// Sequence number, unique for the boot: a new one with each medium
+    /// (Linux diskseq), as lock-free as `capacity`
+    seq: AtomicU64,
+    /// Driver state freed with the disk, after its last reference
+    /// (Linux private_data with fops->free_disk: a driver's disk index)
+    pub private: spin::Once<Box<dyn core::any::Any + Send + Sync>>,
+    /// The driver's HDIO_GETGEO, set before the disk is added; none:
+    /// ENOTTY (Linux fops->getgeo)
+    pub getgeo: spin::Once<GetGeo>,
+    /// The driver's custom ioctl handler, set before the disk is added;
+    /// none: ENOTTY (Linux fops->ioctl)
+    pub ioctl: spin::Once<DiskIoctl>,
+    /// A removable disk's check for another medium, set before the disk
+    /// is added; none: not removable (Linux GENHD_FL_REMOVABLE)
+    pub check_media: spin::Once<CheckMedia>,
+    /// Owning loadable module (Linux `fops->owner`), pinned while any opener
+    /// holds the whole disk or a partition.
+    pub owner: spin::Once<Arc<crate::module::Module>>,
+}
+
+impl Disk {
+    pub fn new(
+        major: DevMajor,
+        first_minor: DevMinor,
+        minors: u16,
+        name: String,
+        capacity: u64,
+        queue: RequestQueue,
+        ro: bool,
+    ) -> Result<Arc<Self>, KernelError> {
+        // Linux __add_disk: each of the disk's minors is one of a dev_t
+        // (EINVAL), so its partitions' numbers are too
+        let last = u32::from(minors.max(1)) - 1;
+        let dev = DevId::try_new(major, first_minor).ok_or(KernelError::InvalidArgument)?;
+        first_minor
+            .checked_add(last)
+            .and_then(|m| DevId::try_new(major, m))
+            .ok_or(KernelError::InvalidArgument)?;
+        let slots = usize::from(minors.max(1));
+        let part_tbl = crate::util::kmem::try_vec(slots, None)?;
+        let part_openers = crate::util::kmem::try_vec(slots, 0u32)?;
+        let claims = super::claim::Claims::new(usize::from(minors))?;
+        let bdi = bdi_register(dev);
+        let wb = bdi.clone();
+        try_arc(Self {
+            major,
+            first_minor,
+            minors,
+            name,
+            capacity: AtomicU64::new(capacity),
+            ro,
+            part0_ro: AtomicBool::new(false),
+            queue,
+            bdi,
+            open_mutex: crate::sync::Mutex::new(OpenState {
+                open_partitions: 0,
+                total_openers: 0,
+                mod_ref: None,
+                part_openers: part_openers.into_boxed_slice(),
+                part_tbl: part_tbl.into_boxed_slice(),
+            }),
+            claims: crate::sync::LockedBy::new(claims),
+            seq: AtomicU64::new(DISKSEQ.fetch_add(1, Ordering::Relaxed)),
+            private: spin::Once::new(),
+            getgeo: spin::Once::new(),
+            ioctl: spin::Once::new(),
+            check_media: spin::Once::new(),
+            owner: spin::Once::new(),
+        })
+        .inspect_err(|_| bdi_unregister(&wb))
+    }
+
+    /// Capacity in sectors
+    pub fn capacity(&self) -> u64 {
+        self.capacity.load(Ordering::Relaxed)
+    }
+
+    /// Its sequence number (Linux diskseq)
+    pub fn seq(&self) -> u64 {
+        self.seq.load(Ordering::Relaxed)
+    }
+
+    /// Medium `m` is in the disk (Linux set_capacity, inc_diskseq,
+    /// sd_set_flush_flag), under `open_mutex`
+    pub(super) fn set_medium(&self, m: Medium) {
+        self.capacity.store(m.sectors, Ordering::Relaxed);
+        self.queue.set_cache(m.cache);
+        let seq = DISKSEQ.fetch_add(1, Ordering::Relaxed);
+        self.seq.store(seq, Ordering::Relaxed);
+    }
+
+    /// Read-only, by the device or BLKROSET on the whole disk (Linux
+    /// get_disk_ro)
+    pub fn ro(&self) -> bool {
+        self.ro || self.part0_ro.load(Ordering::Relaxed)
+    }
+
+    /// Its block devices, whole disk first (its `part_tbl`, under
+    /// `open_mutex`)
+    pub fn bdevs(&self) -> Vec<Arc<BlockDevice>> {
+        let st = self.open_mutex.lock();
+        st.part_tbl.iter().flatten().cloned().collect()
+    }
+}
 
 /// Name of disk `index` with `prefix`: vda..vdz, vdaa.. (Linux
 /// sd_format_disk_name)
@@ -45,16 +302,6 @@ pub fn disk_name(prefix: &str, mut index: u32) -> String {
     let mut n = String::from(prefix);
     n.push_str(core::str::from_utf8(&s).unwrap_or(""));
     n
-}
-
-/// Name of partition `partno` of `disk`: vda1, but nvme0n1p1 after a
-/// digit (Linux bdevname/disk_name)
-pub fn part_name(disk: &str, partno: u16) -> String {
-    if disk.ends_with(|c: char| c.is_ascii_digit()) {
-        format!("{}p{}", disk, partno)
-    } else {
-        format!("{}{}", disk, partno)
-    }
 }
 
 struct BlockClassOps;
@@ -226,7 +473,7 @@ fn part_attrs(dev: &Arc<Device>) -> Result<(), KernelError> {
 
 /// The block-class device of `b` below `parent` (Linux device_add of
 /// the disk's or partition's struct device)
-fn bdev_device_add(b: &Arc<BlockDevice>, parent: Option<&Arc<Device>>) {
+pub(super) fn bdev_device_add(b: &Arc<BlockDevice>, parent: Option<&Arc<Device>>) {
     let disk = b.partno == 0;
     let r = device_create(DeviceInfo {
         parent,
@@ -288,42 +535,15 @@ pub fn add_disk(
         bdev_add(&mut st, &whole)?;
         bdev_device_add(&whole, parent);
         if disk.minors > 1 {
-            scan_partitions(&mut st, &whole);
+            part::scan_partitions(&mut st, &whole);
         }
     }
     Ok(whole)
 }
 
-/// Read the partition table and add a block device per partition
-/// (Linux blk_add_partitions), under `open_mutex` (`st`)
-fn scan_partitions(st: &mut OpenState, whole: &BlockDevice) {
-    let parent = whole.kdev.get().and_then(|d| d.upgrade());
-    let disk = &whole.disk;
-    let mut rd = |s: u64, b: &mut [u8; 512]| bdev_rw_bytes(whole, BioOp::Read, s << 9, b);
-    let parts = part::scan(&mut rd, whole.nr_sects(), disk.minors as usize);
-    for (no, p) in parts {
-        // A partition that cannot be had is skipped (Linux
-        // blk_add_partition)
-        let Ok(b) = BlockDevice::new_with_meta(
-            disk.clone(),
-            no,
-            p.start,
-            p.size,
-            part_name(&disk.name, no),
-            p.volname,
-        )
-        .and_then(try_arc) else {
-            continue;
-        };
-        if bdev_add(st, &b).is_ok() {
-            bdev_device_add(&b, parent.as_ref());
-        }
-    }
-}
-
 /// Remove the block devices with `partno >= from`, partitions before
 /// their disk, under `open_mutex` (`st`)
-fn drop_bdevs(st: &mut OpenState, from: u16) {
+pub(super) fn drop_bdevs(st: &mut OpenState, from: u16) {
     let n = u16::try_from(st.part_tbl.len()).unwrap_or(u16::MAX);
     for no in (from..n).rev() {
         if let Some(b) = bdev_del(st, no) {
@@ -368,47 +588,12 @@ pub(super) fn check_media(st: &mut OpenState, disk: &Disk) -> Result<(), KernelE
     disk.set_medium(medium);
     whole.bd_inode.set_size(sectors << super::bio::SECTOR_SHIFT);
     if sectors != 0 && disk.minors > 1 {
-        scan_partitions(st, &whole);
+        part::scan_partitions(st, &whole);
     }
     if let Some(d) = whole.kdev.get().and_then(|d| d.upgrade()) {
         uevent_env(&d, Action::Change, &[b"DISK_MEDIA_CHANGE=1".to_vec()]);
     }
     r
-}
-
-/// BLKRRPART: re-read the partition table (Linux disk_scan_partitions):
-/// EINVAL on a partition or a disk without partitions, EBUSY while a
-/// partition is in use or another holder claims the disk. The disk is
-/// claimed for the scan unless the caller's file (`excl`, opened
-/// O_EXCL) already has it, so no exclusive opener races it.
-pub fn rescan(bdev: &BlockDevice, excl: bool) -> Result<(), KernelError> {
-    let disk = &bdev.disk;
-    if bdev.partno != 0 || disk.minors <= 1 {
-        return Err(KernelError::InvalidArgument);
-    }
-    // Linux holder disk_scan_partitions
-    let holder = rescan as fn(&BlockDevice, bool) -> Result<(), KernelError> as usize;
-    if !excl {
-        crate::block::claim::prepare(bdev, holder)?;
-    }
-    let r = rescan_locked(bdev);
-    if !excl {
-        crate::block::claim::abort(bdev, holder);
-    }
-    r
-}
-
-/// `rescan` under `open_mutex`
-fn rescan_locked(bdev: &BlockDevice) -> Result<(), KernelError> {
-    let mut st = bdev.disk.open_mutex.lock();
-    // A partition is open: a file, a mounted filesystem or active swap
-    // (each opens the device, as in Linux)
-    if st.open_partitions != 0 {
-        return Err(KernelError::Busy);
-    }
-    drop_bdevs(&mut st, 1);
-    scan_partitions(&mut st, bdev);
-    Ok(())
 }
 
 /// Unregister a disk and its partitions (Linux del_gendisk): new I/O
@@ -440,7 +625,7 @@ pub fn del_gendisk(disk: &Arc<Disk>) {
     // Started requests complete before the bdi goes (Linux freezes the
     // queue before tearing the disk down)
     disk.queue.drain();
-    disk_release(disk);
+    bdi_unregister(&disk.bdi);
 }
 
 /// /proc/partitions (Linux show_partition): every block device with a
@@ -479,7 +664,21 @@ mod tests {
         assert_eq!(disk_name("sd", 26), "sdaa");
         assert_eq!(disk_name("sd", 27), "sdab");
         assert_eq!(disk_name("sd", 26 + 26 * 26), "sdaaa");
-        assert_eq!(part_name("vda", 3), "vda3");
-        assert_eq!(part_name("nvme0n1", 1), "nvme0n1p1");
+    }
+
+    /// struct hd_geometry: heads, sectors, cylinders, padding, start
+    #[test]
+    fn hd_geometry_layout() {
+        let g = HdGeometry {
+            heads: 16,
+            sectors: 63,
+            cylinders: 0x0102,
+            start: 198656,
+        };
+        let u = g.to_user();
+        let b = crate::util::pod::IntoBytes::as_bytes(&u);
+        assert_eq!(b[..4], [16, 63, 0x02, 0x01]);
+        assert_eq!(b[4..8], [0; 4]);
+        assert_eq!(b[8..], 198656u64.to_le_bytes());
     }
 }

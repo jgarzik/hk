@@ -29,8 +29,8 @@ use crate::block::bdev::{
 };
 use crate::block::bio::SECTOR_SHIFT;
 use crate::block::claim::Holder;
-use crate::block::gendisk::HdGeometry;
-use crate::block::genhd;
+use crate::block::genhd::HdGeometry;
+use crate::block::part;
 use crate::fs::inode::{Inode, InodeMode, InodeRef, Timespec};
 use crate::mm::PAGE_SIZE;
 use crate::mm::cache::filemap::{self, Aops};
@@ -631,7 +631,7 @@ fn blkdev_ioctl(file: &File, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         ioc::BLKBSZSET => bszset(f, arg),
         ioc::BLKRRPART => {
             need_admin()?;
-            genhd::rescan(b, f.excl).map(|()| 0)
+            part::rescan(b, f.excl).map(|()| 0)
         }
         // Write the cache back and drop its clean pages (Linux
         // blkdev_flushbuf: sync_blockdev, invalidate_bdev)

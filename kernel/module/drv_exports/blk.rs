@@ -1,5 +1,5 @@
-//! GenDisk, Bio, and blk-mq (`block/gendisk.rs`, `block/bio.rs`, `block/queue.rs`,
-//! `block/bdev.rs`, `block/genhd.rs`, `block/blk_mq.rs`) exports for loadable `.ko` modules.
+//! GenDisk, Bio, and blk-mq (`block/genhd.rs`, `block/bio.rs`, `block/queue.rs`,
+//! `block/bdev.rs`, `block/blk_mq.rs`) exports for loadable `.ko` modules.
 
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -9,8 +9,7 @@ use alloc::sync::Arc;
 use crate::block::bdev::{BdevOpen, BlockDevice, Medium};
 use crate::block::bio::{Bio, BioFlags, BioOp, bio_endio};
 use crate::block::blk_mq::{BlkMq, MqOps, Queued};
-use crate::block::gendisk::{self, Disk, HdGeometry};
-use crate::block::genhd::{add_disk, del_gendisk, disk_name};
+use crate::block::genhd::{self, Disk, HdGeometry, add_disk, del_gendisk, disk_name};
 use crate::block::queue::{BlockDriver, QueueLimits, RequestQueue, WriteCache};
 use crate::block::request::{Request, RequestList};
 use crate::export_symbol;
@@ -23,7 +22,7 @@ use super::{
     DropCtx, copy_str_out, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw,
 };
 
-// GenDisk / Bio (`block/gendisk.rs`, `block/bio.rs`, `block/genhd.rs`)
+// GenDisk / Bio (`block/genhd.rs`, `block/bio.rs`)
 
 /// Register a block major number (`register_blkdev`). Returns the positive major
 /// on success or negative errno.
@@ -37,7 +36,7 @@ pub unsafe extern "C" fn hk_register_blkdev(major: u16, name: *const u8, name_le
         Ok(s) => String::from(s),
         Err(e) => return e.to_errno_neg(),
     };
-    match gendisk::register_blkdev_dyn(major, Cow::Owned(n)) {
+    match genhd::register_blkdev_dyn(major, Cow::Owned(n)) {
         Ok(m) => i32::from(m),
         Err(e) => e.to_errno_neg(),
     }
@@ -678,7 +677,7 @@ export_symbol!(hk_bio_endio);
 pub unsafe extern "C" fn hk_unregister_blkdev(major: u16, name: *const u8, name_len: usize) {
     // SAFETY: caller contract.
     if let Ok(n) = unsafe { str_from_raw(name, name_len) } {
-        gendisk::unregister_blkdev(major, n);
+        genhd::unregister_blkdev(major, n);
     }
 }
 export_symbol!(hk_unregister_blkdev);

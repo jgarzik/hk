@@ -36,7 +36,7 @@ use crate::util::error::KernelError;
 
 use super::bio::{Bio, BioEndIo, BioOp, BioRefCb, SECTOR_SHIFT, SECTOR_SIZE, bio_io_error};
 use super::claim::{self, Holder};
-use super::gendisk::{Disk, OpenState};
+use super::genhd::{Disk, OpenState};
 use crate::mm::PAGE_SIZE;
 
 /// Largest soft block size (Linux BLK_MAX_BLOCK_SIZE: 64K since 6.15
