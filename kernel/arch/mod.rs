@@ -869,7 +869,7 @@ impl PerCpuCommon {
 
     /// Whether this CPU has completed bring-up.
     #[inline]
-    pub fn is_online(&self) -> bool {
+    fn is_online(&self) -> bool {
         self.is_online.load(core::sync::atomic::Ordering::Acquire)
     }
 
@@ -885,7 +885,7 @@ impl PerCpuCommon {
     /// `p` is null or a task that stays allocated until this CPU's
     /// `curr` is next set: `current()` on that CPU dereferences it.
     #[inline]
-    pub unsafe fn set_curr(&self, p: *const crate::task::Task) {
+    unsafe fn set_curr(&self, p: *const crate::task::Task) {
         self.curr
             .store(p.cast_mut(), core::sync::atomic::Ordering::Relaxed);
     }

@@ -339,7 +339,7 @@ impl<'a> Node<'a> {
     }
 
     /// Iterate over properties of this node
-    pub fn properties(&self) -> PropertyIter<'a> {
+    fn properties(&self) -> PropertyIter<'a> {
         // Skip BEGIN_NODE token and name (including null terminator and padding)
         let name_start = self.offset + 4;
         let mut name_end = name_start;
@@ -452,7 +452,7 @@ impl<'a> Property<'a> {
 }
 
 /// Iterator over properties
-pub struct PropertyIter<'a> {
+struct PropertyIter<'a> {
     data: &'a [u8],
     info: FdtInfo,
     offset: usize,

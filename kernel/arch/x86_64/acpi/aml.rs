@@ -18,23 +18,23 @@ pub const ZERO_OP: u8 = 0x00;
 pub const ONE_OP: u8 = 0x01;
 pub const NAME_OP: u8 = 0x08;
 pub const BYTE_PREFIX: u8 = 0x0a;
-pub const WORD_PREFIX: u8 = 0x0b;
+const WORD_PREFIX: u8 = 0x0b;
 pub const DWORD_PREFIX: u8 = 0x0c;
 pub const STRING_PREFIX: u8 = 0x0d;
-pub const QWORD_PREFIX: u8 = 0x0e;
+const QWORD_PREFIX: u8 = 0x0e;
 pub const SCOPE_OP: u8 = 0x10;
 pub const BUFFER_OP: u8 = 0x11;
 pub const PACKAGE_OP: u8 = 0x12;
 pub const VAR_PACKAGE_OP: u8 = 0x13;
 pub const METHOD_OP: u8 = 0x14;
-pub const DUAL_NAME_PREFIX: u8 = 0x2e;
-pub const MULTI_NAME_PREFIX: u8 = 0x2f;
+const DUAL_NAME_PREFIX: u8 = 0x2e;
+const MULTI_NAME_PREFIX: u8 = 0x2f;
 pub const EXT_OP_PREFIX: u8 = 0x5b;
 pub const EXT_DEVICE_OP: u8 = 0x82;
-pub const ROOT_CHAR: u8 = b'\\';
-pub const PARENT_PREFIX_CHAR: u8 = b'^';
+const ROOT_CHAR: u8 = b'\\';
+const PARENT_PREFIX_CHAR: u8 = b'^';
 pub const RETURN_OP: u8 = 0xa4;
-pub const ONES_OP: u8 = 0xff;
+const ONES_OP: u8 = 0xff;
 
 /// Decoded AML `NameString`: carries the final 4-byte ACPI `NameSeg` (e.g.
 /// `*b"_PRT"`, `*b"LNKA"`).
@@ -49,17 +49,17 @@ pub struct NameRef {
 }
 
 /// True if `b` is a valid leading character of an ACPI `NameSeg` (`A-Z`, `_`).
-pub const fn is_lead_name_char(b: u8) -> bool {
+const fn is_lead_name_char(b: u8) -> bool {
     b.is_ascii_uppercase() || b == b'_'
 }
 
 /// True if `b` is a valid character of an ACPI `NameSeg` (`A-Z`, `0-9`, `_`).
-pub const fn is_name_char(b: u8) -> bool {
+const fn is_name_char(b: u8) -> bool {
     b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'
 }
 
 /// Parse a 4-byte ACPI `NameSeg` at the start of `b` and advance `b`.
-pub fn name_seg(b: &mut &[u8]) -> Option<[u8; 4]> {
+fn name_seg(b: &mut &[u8]) -> Option<[u8; 4]> {
     let seg: [u8; 4] = b.get(..4)?.try_into().ok()?;
     if !is_lead_name_char(seg[0]) || !seg[1..].iter().all(|&c| is_name_char(c)) {
         return None;
@@ -120,7 +120,7 @@ pub fn name_string(b: &mut &[u8]) -> Option<NameRef> {
 }
 
 /// Decode AML `PkgLength`: `(total_length_including_pkg_len_bytes, pkg_len_header_bytes)`.
-pub fn pkg_length(b: &[u8]) -> Option<(usize, usize)> {
+fn pkg_length(b: &[u8]) -> Option<(usize, usize)> {
     let lead = *b.first()?;
     let extra = (lead >> 6) as usize;
     if extra == 0 {

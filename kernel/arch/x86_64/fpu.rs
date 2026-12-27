@@ -26,7 +26,7 @@ use crate::sync::BootOnce;
 use super::cpu::cpuid;
 
 /// Bytes reserved for one save area (XSAVE x87|SSE|AVX needs 832)
-pub const FPU_AREA_SIZE: usize = 1024;
+const FPU_AREA_SIZE: usize = 1024;
 
 /// XCR0 feature bits
 const XFEATURE_X87: u64 = 1 << 0;
@@ -49,10 +49,10 @@ pub const XSAVE_HDR_SIZE: usize = 64;
 /// Linux signal-frame magic numbers (arch/x86/include/uapi/asm/sigcontext.h)
 pub const FP_XSTATE_MAGIC1: u32 = 0x4650_5853;
 pub const FP_XSTATE_MAGIC2: u32 = 0x4650_5845;
-pub const FP_XSTATE_MAGIC2_SIZE: usize = 4;
+const FP_XSTATE_MAGIC2_SIZE: usize = 4;
 
 /// Initial MXCSR (all exceptions masked, round to nearest)
-pub const MXCSR_DEFAULT: u32 = 0x1f80;
+const MXCSR_DEFAULT: u32 = 0x1f80;
 /// Initial x87 control word
 const FCW_DEFAULT: u16 = 0x037f;
 

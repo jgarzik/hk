@@ -158,7 +158,7 @@ mod fcr {
 /// claims them) or a range `request_port` claimed, until
 /// `release_port` gives it back. No other address is ever stored, so
 /// no register access leaves the range.
-pub struct SerialTty {
+struct SerialTty {
     /// I/O port base of its registers (Linux uport->iobase as far as
     /// the driver claimed it), [`NO_PORT`] while it has none (a port
     /// of unknown type, a move in progress). A word read with no lock
@@ -228,7 +228,7 @@ impl SerialTty {
     }
 
     /// Initialize the UART hardware for `baud_rate` (such as 115200)
-    pub fn init_hardware(&self, baud_rate: u32) {
+    fn init_hardware(&self, baud_rate: u32) {
         // Calculate divisor: 115200 base clock / baud_rate
         let divisor = 115200 / baud_rate;
 

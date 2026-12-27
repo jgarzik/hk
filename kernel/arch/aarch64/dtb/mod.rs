@@ -365,7 +365,7 @@ pub struct StdoutPl011<'a> {
 /// Resolve DT `/chosen/stdout-path` (stripping optional `:options` and
 /// following `/aliases` if not starting with `/`) into a PL011 console
 /// descriptor with its CPU-translated `reg` base address.
-pub fn parse_stdout_pl011<'a>(dt: &DeviceTree<'a>) -> Option<StdoutPl011<'a>> {
+fn parse_stdout_pl011<'a>(dt: &DeviceTree<'a>) -> Option<StdoutPl011<'a>> {
     let raw = dt.chosen_stdout_path()?;
     let (path_or_alias, opts) = match raw.find(':') {
         Some(pos) => (&raw[..pos], Some(&raw[pos + 1..])),
@@ -775,7 +775,7 @@ pub struct ItsDtInfo {
 
 /// Extract the first enabled `"arm,gic-v3-its"` node and optional PCI
 /// `msi-map` from `dt`.
-pub fn parse_gic_its_from_dt(dt: &DeviceTree<'_>) -> Option<ItsDtInfo> {
+fn parse_gic_its_from_dt(dt: &DeviceTree<'_>) -> Option<ItsDtInfo> {
     let its = dt
         .find_compatible("arm,gic-v3-its")
         .into_iter()

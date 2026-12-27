@@ -269,7 +269,7 @@ pub fn load_user_gs_null() {
 // User Thread-Local Storage (FS base register)
 
 /// MSR address for FS base register (user TLS on x86_64)
-pub const MSR_FS_BASE: u32 = 0xC0000100;
+const MSR_FS_BASE: u32 = 0xC0000100;
 
 /// A user FS/GS base must lie below `TASK_SIZE_MAX` (Linux
 /// `do_arch_prctl_64`, `putreg`)

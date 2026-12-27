@@ -184,7 +184,7 @@ impl IoApicState {
 static IOAPIC_LOCK: IrqSpinlock<IoApicState> = IrqSpinlock::new(IoApicState::new());
 
 /// Decode ACPI MADT ISO flags into `(active_low, level_triggered)`.
-pub fn decode_iso_flags(flags: u16, default_low: bool, default_level: bool) -> (bool, bool) {
+fn decode_iso_flags(flags: u16, default_low: bool, default_level: bool) -> (bool, bool) {
     let active_low = match flags & ISO_POL_MASK {
         ISO_POL_HIGH => false,
         ISO_POL_LOW => true,
@@ -199,7 +199,7 @@ pub fn decode_iso_flags(flags: u16, default_low: bool, default_level: bool) -> (
 }
 
 /// Encode a 64-bit I/O APIC redirection table entry `(lo, hi)`.
-pub const fn encode_redir(
+const fn encode_redir(
     vector: u8,
     dest_apic_id: u8,
     active_low: bool,

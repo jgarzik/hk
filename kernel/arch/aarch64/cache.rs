@@ -99,7 +99,7 @@ pub fn cache_clean_range(addr: *const u8, len: usize) {
 /// because IVAC can cause data loss if there are dirty cache lines.
 /// This is safer and handles the case where the buffer wasn't properly
 /// flushed before DMA started.
-pub fn cache_invalidate_range(addr: *const u8, len: usize) {
+fn cache_invalidate_range(addr: *const u8, len: usize) {
     if len == 0 {
         return;
     }
@@ -186,7 +186,7 @@ pub fn clean_inval_pou(addr: *const u8, len: usize) {
 /// Clean and invalidate a range of memory
 ///
 /// Use for bidirectional DMA buffers.
-pub fn cache_flush_range(addr: *const u8, len: usize) {
+fn cache_flush_range(addr: *const u8, len: usize) {
     // CIVAC does both clean and invalidate
     cache_invalidate_range(addr, len);
 }

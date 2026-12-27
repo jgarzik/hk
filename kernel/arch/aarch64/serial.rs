@@ -237,7 +237,7 @@ impl Pl011 {
     }
 
     /// Write a single byte, waiting if necessary
-    pub fn write_byte(&self, byte: u8) {
+    fn write_byte(&self, byte: u8) {
         if self.regs.get().is_none() {
             return;
         }
@@ -284,7 +284,7 @@ impl Pl011 {
     }
 
     /// Write a string
-    pub fn write_str(&self, s: &str) {
+    fn write_str(&self, s: &str) {
         for byte in s.bytes() {
             if byte == b'\n' {
                 self.write_byte(b'\r');

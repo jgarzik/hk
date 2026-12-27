@@ -54,15 +54,15 @@ pub struct ResetReg {
 }
 
 /// PM1 control: SCI_EN (ACPI mode)
-pub const SCI_EN: u16 = 1 << 0;
+const SCI_EN: u16 = 1 << 0;
 /// PM1 control: SLP_TYP field shift (3 bits)
-pub const SLP_TYP_SHIFT: u16 = 10;
+const SLP_TYP_SHIFT: u16 = 10;
 /// PM1 control: SLP_TYP field
 const SLP_TYP: u16 = 7 << SLP_TYP_SHIFT;
 /// PM1 control: SLP_EN
-pub const SLP_EN: u16 = 1 << 13;
+const SLP_EN: u16 = 1 << 13;
 /// PM1 status: WAK_STS
-pub const WAK_STS: u16 = 1 << 15;
+const WAK_STS: u16 = 1 << 15;
 /// PM1 status: every fixed event status bit (ACPICA
 /// ACPI_BITMASK_ALL_FIXED_STATUS)
 const ALL_FIXED_STATUS: u16 = 0xc731;

@@ -118,13 +118,13 @@ impl ThreadStruct {
 
     /// Saved user TLS register (`TPIDR_EL0`).
     #[inline]
-    pub fn tp_value(&self) -> u64 {
+    fn tp_value(&self) -> u64 {
         self.tp_value.load(Ordering::Relaxed)
     }
 
     /// Update saved user TLS register (`TPIDR_EL0`).
     #[inline]
-    pub fn set_tp_value(&self, val: u64) {
+    fn set_tp_value(&self, val: u64) {
         self.tp_value.store(val, Ordering::Relaxed);
     }
 

@@ -119,7 +119,7 @@ unsafe fn set_tpidr_el1(addr: u64) {
 
 /// Read the `TPIDR_EL1` register
 #[inline]
-pub fn read_tpidr_el1() -> u64 {
+fn read_tpidr_el1() -> u64 {
     let val: u64;
     // SAFETY: reading `tpidr_el1` is a pure per-CPU register read at EL1.
     unsafe {

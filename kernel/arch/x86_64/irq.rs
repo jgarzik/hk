@@ -38,7 +38,7 @@ use crate::util::cpumask::NR_CPUS;
 /// MSI device vectors (below are PIC 0x20-0x2f, timer 0x40, and IOAPIC
 /// 0x50-0x7f; above are IPIs and APIC error/spurious vectors)
 pub const FIRST_DEV_VECTOR: u8 = ioapic::FIRST_IOAPIC_VECTOR + NR_GSI as u8;
-pub const LAST_DEV_VECTOR: u8 = 0xef;
+const LAST_DEV_VECTOR: u8 = 0xef;
 const NR_DEV_VECTORS: usize = (LAST_DEV_VECTOR - FIRST_DEV_VECTOR) as usize + 1;
 const WORDS: usize = NR_DEV_VECTORS.div_ceil(64);
 /// Legacy PIC line count (fallback when no IOAPIC is present)

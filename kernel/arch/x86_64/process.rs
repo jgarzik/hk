@@ -157,13 +157,13 @@ impl ThreadStruct {
 
     /// Emulated I/O privilege level (0-3)
     #[inline]
-    pub fn iopl_emul(&self) -> u8 {
+    fn iopl_emul(&self) -> u8 {
         self.iopl_emul.load(Ordering::Relaxed)
     }
 
     /// Set emulated I/O privilege level (0-3)
     #[inline]
-    pub fn set_iopl_emul(&self, level: u8) {
+    fn set_iopl_emul(&self, level: u8) {
         self.iopl_emul.store(level, Ordering::Relaxed);
     }
 

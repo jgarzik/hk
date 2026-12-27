@@ -58,7 +58,7 @@ const GITS_BASER: usize = 0x0100;
 const GITS_BASER_COUNT: usize = 8;
 
 /// GICv3 ITS translation-frame doorbell register offset from ITS base.
-pub const GITS_TRANSLATER: u64 = 0x1_0040;
+const GITS_TRANSLATER: u64 = 0x1_0040;
 
 /// GITS_CTLR bits.
 const GITS_CTLR_ENABLED: u32 = 1 << 0;
@@ -114,12 +114,12 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 /// Encoded 32-byte ITS command packet (4 little-endian 64-bit words).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ItsCmd(pub [u64; 4]);
+struct ItsCmd([u64; 4]);
 
 impl ItsCmd {
     /// `MAPC`: map collection `icid` to redistributor target `rd_base_field`
     /// (bits `[51:16]` already positioned in place).
-    pub const fn mapc(icid: u16, rd_base_field: u64) -> Self {
+    const fn mapc(icid: u16, rd_base_field: u64) -> Self {
         Self([
             CMD_MAPC,
             0,
@@ -130,7 +130,7 @@ impl ItsCmd {
 
     /// `MAPD`: map `dev_id` to an Interrupt Translation Table at `itt_phys`
     /// (256-byte aligned) with `size_bits = event_id_bits - 1`.
-    pub const fn mapd(dev_id: u32, size_bits: u8, itt_phys: u64) -> Self {
+    const fn mapd(dev_id: u32, size_bits: u8, itt_phys: u64) -> Self {
         Self([
             CMD_MAPD | ((dev_id as u64) << 32),
             (size_bits as u64) & 0x1f,
@@ -141,7 +141,7 @@ impl ItsCmd {
 
     /// `MAPTI`: map `(dev_id, event_id)` to physical LPI `lpi_intid` and
     /// collection `icid`.
-    pub const fn mapti(dev_id: u32, event_id: u32, lpi_intid: u32, icid: u16) -> Self {
+    const fn mapti(dev_id: u32, event_id: u32, lpi_intid: u32, icid: u16) -> Self {
         Self([
             CMD_MAPTI | ((dev_id as u64) << 32),
             (event_id as u64) | ((lpi_intid as u64) << 32),
@@ -151,17 +151,17 @@ impl ItsCmd {
     }
 
     /// `DISCARD`: unmap `(dev_id, event_id)`.
-    pub const fn discard(dev_id: u32, event_id: u32) -> Self {
+    const fn discard(dev_id: u32, event_id: u32) -> Self {
         Self([CMD_DISCARD | ((dev_id as u64) << 32), event_id as u64, 0, 0])
     }
 
     /// `INV`: invalidate cached LPI configuration for `(dev_id, event_id)`.
-    pub const fn inv(dev_id: u32, event_id: u32) -> Self {
+    const fn inv(dev_id: u32, event_id: u32) -> Self {
         Self([CMD_INV | ((dev_id as u64) << 32), event_id as u64, 0, 0])
     }
 
     /// `INVALL`: invalidate all cached LPI configurations for collection `icid`.
-    pub const fn invall(icid: u16) -> Self {
+    const fn invall(icid: u16) -> Self {
         Self([CMD_INVALL, 0, icid as u64, 0])
     }
 
@@ -174,7 +174,7 @@ impl ItsCmd {
 /// Compute `RDbase` field (bits `[51:16]`) for `MAPC`/`SYNC` from `pta`
 /// (`GITS_TYPER.PTA`), the redistributor's physical base address, and
 /// `GICR_TYPER`.
-pub const fn compute_rd_target(pta: bool, gicr_phys: u64, gicr_typer: u64) -> u64 {
+const fn compute_rd_target(pta: bool, gicr_phys: u64, gicr_typer: u64) -> u64 {
     if pta {
         gicr_phys & 0x000f_ffff_ffff_0000
     } else {
@@ -185,7 +185,7 @@ pub const fn compute_rd_target(pta: bool, gicr_phys: u64, gicr_typer: u64) -> u6
 
 /// Compute `MAPD` `Size` field (`event_id_bits - 1`) for a 4 KiB ITT page given
 /// hardware `itt_entry_size` in bytes.
-pub const fn itt_size_bits(itt_entry_size: usize) -> (u8, usize) {
+const fn itt_size_bits(itt_entry_size: usize) -> (u8, usize) {
     let esz = if itt_entry_size == 0 {
         8
     } else {
@@ -208,7 +208,7 @@ pub const fn itt_size_bits(itt_entry_size: usize) -> (u8, usize) {
 }
 
 /// Translate a PCI Requester ID using the DTB `msi-map` tuple.
-pub const fn translate_dev_id(info: &ItsDtInfo, rid: u32) -> Option<u32> {
+const fn translate_dev_id(info: &ItsDtInfo, rid: u32) -> Option<u32> {
     let Some(off) = rid.checked_sub(info.rid_base) else {
         return None;
     };

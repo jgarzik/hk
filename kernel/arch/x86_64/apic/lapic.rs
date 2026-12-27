@@ -303,7 +303,7 @@ impl LocalApic {
     /// event device: `set_next_event` re-arms it): `initial_count` counts
     /// down at the bus clock over `divider` (a TIMER_DIV_* constant), then
     /// interrupt `vector` fires
-    pub fn start_timer_oneshot(&self, vector: u8, initial_count: u32, divider: u32) {
+    fn start_timer_oneshot(&self, vector: u8, initial_count: u32, divider: u32) {
         // Set divider
         self.write(LAPIC_TIMER_DIV, divider);
 
@@ -315,7 +315,7 @@ impl LocalApic {
     }
 
     /// Get the current timer count
-    pub fn timer_current(&self) -> u32 {
+    fn timer_current(&self) -> u32 {
         self.read(LAPIC_TIMER_CURRENT)
     }
 
@@ -344,7 +344,7 @@ impl LocalApic {
     /// each end and the rate is their ratio, so a stall in between
     /// stretches both alike. Panics if the timer does not count: the
     /// tick has no other source.
-    pub fn calibrate_timer(&self) -> u32 {
+    fn calibrate_timer(&self) -> u32 {
         const CALIBRATION_MS: u32 = 10;
         self.write(LAPIC_TIMER_DIV, TIMER_DIV_16);
         // Masked: it only counts

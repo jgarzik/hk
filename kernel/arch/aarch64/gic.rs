@@ -28,7 +28,7 @@ const IRQ_TYPE_SENSE_MASK: u32 = 0xf;
 
 /// The first SPI's INTID, and the end of the SPIs'
 const SPI_BASE: u32 = 32;
-pub const SPI_END: u32 = 1020;
+const SPI_END: u32 = 1020;
 
 /// A device's interrupt as the device tree names it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

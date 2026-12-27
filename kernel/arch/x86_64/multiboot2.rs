@@ -10,19 +10,19 @@ use crate::util::string::until_nul;
 use crate::arch::phys_to_virt;
 
 /// Tag types
-pub const TAG_END: u32 = 0;
-pub const TAG_CMDLINE: u32 = 1;
-pub const TAG_MODULE: u32 = 3;
-pub const TAG_MEMORY_MAP: u32 = 6;
-pub const TAG_FRAMEBUFFER: u32 = 8;
-pub const TAG_ACPI_OLD: u32 = 14;
-pub const TAG_ACPI_NEW: u32 = 15;
+const TAG_END: u32 = 0;
+const TAG_CMDLINE: u32 = 1;
+const TAG_MODULE: u32 = 3;
+const TAG_MEMORY_MAP: u32 = 6;
+const TAG_FRAMEBUFFER: u32 = 8;
+const TAG_ACPI_OLD: u32 = 14;
+const TAG_ACPI_NEW: u32 = 15;
 
 /// Memory types
 pub const MEMORY_AVAILABLE: u32 = 1;
 
 /// Framebuffer type: direct RGB (the only one supported)
-pub const FRAMEBUFFER_TYPE_RGB: u8 = 1;
+const FRAMEBUFFER_TYPE_RGB: u8 = 1;
 
 /// Physical address of the info structure (0: none)
 static INFO_PHYS: BootOnce<u64> = BootOnce::new();

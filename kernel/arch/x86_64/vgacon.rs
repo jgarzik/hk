@@ -32,8 +32,8 @@ const VGA_FONT_MAP_BYTES: usize = 0x8000;
 const VGA_FONT_WIDTH: u32 = 8;
 
 /// Standard VGA text dimensions.
-pub const VGA_WIDTH: usize = 80;
-pub const VGA_HEIGHT: usize = 25;
+const VGA_WIDTH: usize = 80;
+const VGA_HEIGHT: usize = 25;
 const VGA_MAP_BYTES: usize = 0x8000;
 #[cfg(test)]
 const VGA_BUFFER_BYTES: usize = VGA_WIDTH * VGA_HEIGHT * 2;

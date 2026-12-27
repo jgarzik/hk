@@ -63,7 +63,7 @@ crate::pod!(SigContext {
 });
 
 /// Size of `sigcontext.__reserved`
-pub const RESERVED_SIZE: usize = 4096;
+const RESERVED_SIZE: usize = 4096;
 
 // User Context (ucontext_t)
 
@@ -113,7 +113,7 @@ pub struct RtSigFrame {
 crate::pod!(RtSigFrame { info, uc });
 
 /// Offset of `uc.uc_mcontext.__reserved` in the frame
-pub const RESERVED_OFFSET: usize = core::mem::size_of::<RtSigFrame>();
+const RESERVED_OFFSET: usize = core::mem::size_of::<RtSigFrame>();
 
 // Layouts match Linux (arch/arm64/include/uapi/asm/{sigcontext,ucontext}.h,
 // asm-generic siginfo) and every byte is a named field: the frame is
@@ -168,9 +168,9 @@ struct EsrContext {
 crate::pod!(EsrContext { head, esr });
 
 /// fpsimd_context magic
-pub const FPSIMD_MAGIC: u32 = 0x4650_8001;
+const FPSIMD_MAGIC: u32 = 0x4650_8001;
 /// esr_context magic
-pub const ESR_MAGIC: u32 = 0x4553_5201;
+const ESR_MAGIC: u32 = 0x4553_5201;
 
 const FPSIMD_SIZE: usize = core::mem::size_of::<FpsimdContext>();
 const _: () = assert!(FPSIMD_SIZE == 528);
@@ -178,7 +178,7 @@ const _: () = assert!(FPSIMD_SIZE == 528);
 // Constants
 
 /// Signal frame alignment (Linux: 16)
-pub const SIGNAL_FRAME_ALIGN: u64 = 16;
+const SIGNAL_FRAME_ALIGN: u64 = 16;
 
 /// Full signal frame size (header + __reserved)
 pub const fn signal_frame_size() -> usize {

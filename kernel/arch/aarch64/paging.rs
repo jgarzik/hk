@@ -127,9 +127,9 @@ pub const SH_INNER: u64 = 0b11 << 8;
 
 /// Access Permission bits [7:6] (AP[2:1])
 pub const AP_EL1_RW: u64 = 0b00 << 6;
-pub const AP_EL0_RW: u64 = 0b01 << 6;
+const AP_EL0_RW: u64 = 0b01 << 6;
 pub const AP_EL1_RO: u64 = 0b10 << 6;
-pub const AP_EL0_RO: u64 = 0b11 << 6;
+const AP_EL0_RO: u64 = 0b11 << 6;
 
 /// AP[2]: read-only at every level
 const AP_RDONLY: u64 = 1 << 7;
@@ -146,14 +146,14 @@ pub const PXN: u64 = 1 << 53;
 pub const UXN: u64 = 1 << 54;
 
 /// Not global (bit 11): tagged with the ASID of the address space
-pub const NG: u64 = 1 << 11;
+const NG: u64 = 1 << 11;
 
 /// COW (Copy-on-Write) flag — OS software bit 55
 pub const PAGE_COW: u64 = 1 << 55;
 
 /// Software bit of a PROT_NONE entry (Linux `PTE_PROT_NONE`): invalid to the
 /// MMU so every access faults, while preserving its frame.
-pub const PTE_PROTNONE: u64 = 1 << 58;
+const PTE_PROTNONE: u64 = 1 << 58;
 
 /// Leaf attributes for `flags` (Linux `PAGE_*`): a user page is never
 /// executable at EL1 (`PXN`), a kernel page never at EL0 (`UXN`).

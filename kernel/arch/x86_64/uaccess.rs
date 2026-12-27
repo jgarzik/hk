@@ -347,13 +347,13 @@ fn smap_enabled() -> bool {
 }
 
 /// Check if CPU supports SMAP
-pub fn cpu_has_smap() -> bool {
+fn cpu_has_smap() -> bool {
     let (_, ebx, _, _) = cpuid(7, 0);
     ebx & CPUID_SMAP != 0
 }
 
 /// Check if CPU supports SMEP
-pub fn cpu_has_smep() -> bool {
+fn cpu_has_smep() -> bool {
     let (_, ebx, _, _) = cpuid(7, 0);
     ebx & CPUID_SMEP != 0
 }

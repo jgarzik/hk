@@ -37,7 +37,7 @@ static PNP_DEVICES: Spinlock<Vec<PnpDevice>> = Spinlock::new(Vec::new());
 
 /// Decode a compressed 32-bit ACPI EISA ID (ACPI 6.5 Section 6.1.5) into its
 /// canonical 7-character ASCII form (e.g. `0x0105_D041` -> `"PNP0501"`).
-pub fn decode_eisa_id(raw: u32) -> Option<String> {
+fn decode_eisa_id(raw: u32) -> Option<String> {
     let b = raw.to_le_bytes();
     // Bit 7 of byte 0 is reserved (must be 0 for valid EISA ID).
     if b[0] & 0x80 != 0 {
