@@ -111,11 +111,9 @@ impl ParsedFirmware {
                 return Err(FwError::BadChecksum);
             }
             let ver_raw = &data[4..4 + RTL_VER_SIZE];
-            let ver_end = ver_raw
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(ver_raw.len());
-            let version = String::from(core::str::from_utf8(&ver_raw[..ver_end]).unwrap_or(""));
+            let version = String::from(
+                core::str::from_utf8(hk_mod::string::until_nul(ver_raw)).unwrap_or(""),
+            );
 
             let start = u32::from_le_bytes([data[36], data[37], data[38], data[39]]) as usize;
             let count = u32::from_le_bytes([data[40], data[41], data[42], data[43]]) as usize;

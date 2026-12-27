@@ -1597,14 +1597,6 @@ layout (file splits and moves), C6 redesign.
     bitmap (`task/fdbits.rs`; fs/file.c open_fds), and `MQ_NEXT_ID`
     (`ipc/mqueue.rs`), which numbers inodes (get_next_ino) and names
     nothing.
-- **modules: NUL scans are written per driver** (C3). The kernel reads
-  and fills NUL-terminated fields through `util/string.rs` (`strnlen`,
-  `until_nul`, `cstr`, `strscpy_pad`), which a module cannot reach:
-  `modules/input/virtio_input/lib.rs`, `modules/net/r8169/fw.rs`,
-  `modules/scsi/scsi/sysfs.rs` and `modules/usb/core/devio.rs` open-code
-  the scan. One definition for both sides must live in `hk-abi`
-  (re-exported by `hk_mod` as `pod` is): move the four functions there
-  and convert the drivers.
 - **modules: user-written numbers are parsed with `str::parse`** (C3).
   The kernel parses them with `util/kstrtox.rs`, which a module cannot
   reach: `modules/fs/vfat/lib.rs` (mount options), `modules/hk_mod/lib.rs`

@@ -6,6 +6,8 @@
 //! dependency from `modules/` on `hk-kernel`:
 //!
 //! - `pod`: plain-old-data (`FromBytes`, `IntoBytes`, `Pod`, `pod!`)
+//! - `string`: NUL-terminated fixed-buffer string helpers (`strnlen`, `until_nul`,
+//!   `cstr`, `strscpy_pad`, `isspace`, `skip_spaces`, `strim`)
 //! - `module`: ELF module loader descriptors (`KernelSymbol`, `ModVersionInfo`,
 //!   `ThisModule`, `MODULE_NAME_LEN`)
 //! - `hash`: the lockdep class-key string hash (`fnv1a_64`)
@@ -22,4 +24,5 @@ pub mod fs;
 pub mod hash;
 pub mod module;
 pub mod pod;
+pub mod string;
 pub mod syms;

@@ -7,17 +7,13 @@ use core::sync::atomic::Ordering;
 
 use hk_mod::dev::DeviceRef;
 use hk_mod::err::{EINVAL, EIO, ENODEV, ModResult};
+use hk_mod::string::until_nul;
 
 use crate::bus::{sdev_from_device, shost_from_device};
 use crate::device::scsi_remove_device;
 use crate::parse_scan_args;
 use crate::scan::{probe_inquiry, scsi_scan_host_selected};
 use crate::state::{ScsiDeviceState, ScsiHostState};
-
-fn c_prefix(slice: &[u8]) -> &[u8] {
-    let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    &slice[..end]
-}
 
 pub(crate) fn shost_attrs(dev: &DeviceRef) -> ModResult<()> {
     let shost = shost_from_device(dev).ok_or(ENODEV)?;
@@ -93,9 +89,9 @@ pub(crate) fn sdev_attrs(dev: &DeviceRef) -> ModResult<()> {
     let sdev = sdev_from_device(dev).ok_or(ENODEV)?;
     let dev_type = sdev.dev_type;
     let scsi_level = sdev.scsi_level;
-    let vendor: Vec<u8> = hk_mod::try_to_vec(c_prefix(&sdev.inquiry[8..16]))?;
-    let model: Vec<u8> = hk_mod::try_to_vec(c_prefix(&sdev.inquiry[16..32]))?;
-    let rev: Vec<u8> = hk_mod::try_to_vec(c_prefix(&sdev.inquiry[32..36]))?;
+    let vendor: Vec<u8> = hk_mod::try_to_vec(until_nul(&sdev.inquiry[8..16]))?;
+    let model: Vec<u8> = hk_mod::try_to_vec(until_nul(&sdev.inquiry[16..32]))?;
+    let rev: Vec<u8> = hk_mod::try_to_vec(until_nul(&sdev.inquiry[32..36]))?;
 
     dev.create_file_show("type", 0o444, move |o| {
         let _ = writeln!(o, "{dev_type}");
