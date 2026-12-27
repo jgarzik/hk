@@ -20,7 +20,7 @@ use hk_syscall::{
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
-const PAGE: usize = 4096;
+use crate::helpers::PAGE_USIZE as PAGE;
 const PAGES: usize = 16;
 const LEN: usize = PAGES * PAGE;
 /// Read into all but the last 512 bytes of each page: the rest is the

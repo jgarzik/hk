@@ -41,7 +41,7 @@ use hk_syscall::{
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
-const PAGE: usize = 4096;
+use crate::helpers::PAGE_USIZE as PAGE;
 const MIB: u64 = 1 << 20;
 /// vda3's AIO write area
 const WR: u64 = 12 * MIB;

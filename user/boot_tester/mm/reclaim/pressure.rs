@@ -41,7 +41,7 @@ use hk_syscall::{
     sys_mount, sys_open, sys_pipe2, sys_read, sys_rmdir, sys_wait4, sys_write,
 };
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const MIB: u64 = 1024 * 1024;
 const SIGKILL: i32 = 9;
 

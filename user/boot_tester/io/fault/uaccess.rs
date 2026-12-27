@@ -23,7 +23,7 @@ use hk_syscall::{
 };
 
 const EFAULT: i64 = -14;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 
 pub fn run_tests() {
     let Some(bad) = Hole::new() else {

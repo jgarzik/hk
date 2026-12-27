@@ -29,7 +29,7 @@ const EBUSY: i64 = -16;
 const EINVAL: i64 = -22;
 const EPERM: i64 = -1;
 const CAP_SYS_RESOURCE: u32 = 24;
-const PAGE: usize = 4096;
+use crate::helpers::PAGE_USIZE as PAGE;
 const MAX: &CStr = c"/proc/sys/fs/pipe-max-size";
 const SOFT: &CStr = c"/proc/sys/fs/pipe-user-pages-soft";
 const HARD: &CStr = c"/proc/sys/fs/pipe-user-pages-hard";

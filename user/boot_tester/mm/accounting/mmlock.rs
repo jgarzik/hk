@@ -25,7 +25,7 @@ use hk_syscall::{
     sys_times, sys_unlink, sys_wait4, sys_write,
 };
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const RW: u32 = PROT_READ | PROT_WRITE;
 const SIGKILL: u32 = 9;
 const SIGSEGV: i32 = 11;

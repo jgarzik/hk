@@ -420,7 +420,7 @@ fn creat() -> i64 {
     fd
 }
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 
 /// Three pages of private anonymous memory: the address, or the error
 fn mmap() -> i64 {

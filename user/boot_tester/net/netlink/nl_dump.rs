@@ -25,7 +25,7 @@ const MSG_TRUNC: i32 = 0x20;
 const MSG_DONTWAIT: i32 = 0x40;
 const NLM_F_DUMP_INTR: u16 = 0x10;
 const EAGAIN: i64 = -11;
-const PAGE: usize = 4096;
+use crate::helpers::PAGE_USIZE as PAGE;
 /// Entries made: several parts of a page
 const COUNT: usize = 400;
 

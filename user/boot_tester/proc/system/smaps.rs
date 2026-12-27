@@ -20,7 +20,7 @@ use hk_syscall::Anon;
 use hk_syscall::Space;
 use hk_syscall::*;
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const ESRCH: i64 = 3;
 
 /// kB on the line "`key`:  <n> kB" of `text`

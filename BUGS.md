@@ -1546,8 +1546,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C3 shared helpers
-- **boot_tester: page size is redefined per suite** (C3). The
-  `user/boot_tester` suites each define `PAGE`; give `helpers` one.
 - **time: no irq_work; `scheduler_tick` polls other subsystems' flags**
   (C3). `scheduler_tick` (`task/sched/core.rs`) calls `kmsg::tick`,
   `console::tick` and `fbcon::tick`, which poll pending flags on every

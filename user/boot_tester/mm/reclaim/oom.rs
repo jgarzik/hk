@@ -68,7 +68,7 @@ const ENOMEM: i64 = -12;
 const EAGAIN: i64 = -11;
 const SIGKILL: i32 = 9;
 const WNOHANG: i32 = 1;
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const MB: u64 = 1 << 20;
 
 pub fn run_tests() {

@@ -15,6 +15,11 @@ pub use environment::*;
 pub use output::*;
 pub use setup::*;
 
+/// Architecture page size (4 KiB on x86-64 and aarch64)
+pub const PAGE: u64 = 4096;
+/// Architecture page size as `usize`
+pub const PAGE_USIZE: usize = PAGE as usize;
+
 /// Read all of `path` into `buf`; bytes read or
 /// a negative errno
 pub fn read_file(path: &CStr, buf: &mut [u8]) -> i64 {

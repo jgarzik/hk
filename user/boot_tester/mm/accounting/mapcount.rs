@@ -13,7 +13,7 @@ use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, O_WRONLY, PROT_NONE, PROT_READ, sys_close, sys_open, sys_write,
 };
 
-const PAGE: u64 = 4096;
+use crate::helpers::PAGE;
 const ENOMEM: i64 = -12;
 const EAGAIN: i64 = -11;
 const PATH: &CStr = c"/proc/sys/vm/max_map_count";
