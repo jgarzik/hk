@@ -176,7 +176,7 @@ impl FragTable {
         let Some(q) = FRAG4_CACHE.find_or_create(&self.dir, net, &key, high, timeout_ms, || {
             // Linux `ip4_frag_init`: look up the source's peer when `max_dist` is set.
             let peer = if net.sysctl.frag_max_dist.load(Ordering::Relaxed) > 0 {
-                net.peers.get(key.saddr)
+                net.peers.get(crate::net::uapi::IpAddr::V4(key.saddr))
             } else {
                 None
             };

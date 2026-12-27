@@ -126,11 +126,8 @@ pub struct NetNamespace {
     /// Remote addresses' long-lived state (Linux net->ipv4.peers)
     pub peers: crate::net::inet::peer::InetPeerBase,
 
-    /// ICMP rate-limit state
+    /// ICMP / ICMPv6 global rate-limit state
     pub icmp: crate::net::inet::icmp::IcmpRate,
-
-    /// ICMPv6 rate-limit state
-    pub icmp6: crate::net::inet6::icmpv6::Icmpv6Rate,
 
     /// Ping sockets by echo identifier
     pub ping: crate::net::inet::ping::PingNet,
@@ -365,7 +362,6 @@ impl NetNamespace {
             frags6: Default::default(),
             peers: Default::default(),
             icmp: Default::default(),
-            icmp6: Default::default(),
             ping: Default::default(),
             unix: Default::default(),
             packet: Default::default(),

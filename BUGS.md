@@ -1560,12 +1560,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: ICMPv6 has a private rate limiter** (C4). `Icmpv6Rate`
-  (`net/inet6/icmpv6.rs`) has a hard-coded rate, a non-atomic update
-  that concurrent CPUs can both pass, and ignores the icmp sysctls and
-  per-peer limits of IPv4 (`icmp::Global`; `net/inet/peer.rs`, keyed by
-  `Ipv4Addr`). Linux: icmpv6_global_allow, icmpv6_xrlim_allow. Key
-  `peer.rs` by `IpAddr`, call the shared limiters, delete `Icmpv6Rate`.
 - **net: IPv6 bind validation is copied into each protocol** (C4). IPv4
   shares `af_inet::bind_check`; the IPv6 scope-id, device,
   `ipv6_chk_addr` and privileged-port checks are written out in the

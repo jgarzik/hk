@@ -121,10 +121,22 @@ pub fn unreach_err(code: u8) -> (crate::util::error::KernelError, bool) {
 
 /// Global rate-limit credit (Linux net->ipv4.icmp_global_credit and _stamp),
 /// in ms.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Global {
     credit: AtomicI64,
-    stamp: AtomicU64,
+    /// Last refill timestamp in ms; starts at `-1000` so an error right after
+    /// boot (`now < 20` ms) still gets a full initial refill (matching Linux's
+    /// non-zero `INITIAL_JIFFIES`).
+    stamp: AtomicI64,
+}
+
+impl Default for Global {
+    fn default() -> Self {
+        Self {
+            credit: AtomicI64::new(0),
+            stamp: AtomicI64::new(-1000),
+        }
+    }
 }
 
 impl Global {
@@ -135,18 +147,19 @@ impl Global {
         if self.credit.load(Ordering::Relaxed) > 0 {
             return true;
         }
+        let now_i = now as i64;
         let old = self.stamp.load(Ordering::Relaxed);
-        let delta = now.saturating_sub(old).min(1000);
+        let delta = now_i.saturating_sub(old).clamp(0, 1000);
         if delta < 20 {
             return false;
         }
-        let incr = per_sec.max(0) * delta as i64 / 1000;
+        let incr = per_sec.max(0) * delta / 1000;
         if incr == 0 {
             return false;
         }
         if self
             .stamp
-            .compare_exchange(old, now, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(old, now_i, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
             let _ = self
@@ -173,14 +186,14 @@ pub struct IcmpRate {
 }
 
 impl IcmpRate {
-    fn global_allow(&self, net: &NetNamespace, now: u64) -> bool {
+    pub(crate) fn global_allow(&self, net: &NetNamespace, now: u64) -> bool {
         let s = &net.sysctl;
         let per_sec = i64::from(s.icmp_msgs_per_sec.load(Ordering::Relaxed));
         let burst = i64::from(s.icmp_msgs_burst.load(Ordering::Relaxed));
         self.global.allow(now, per_sec, burst)
     }
 
-    fn consume(&self) {
+    pub(crate) fn consume(&self) {
         let c = i64::from(crate::random::get_random_u32() % 3);
         self.global.consume(c);
     }
@@ -231,7 +244,7 @@ fn xrlim_allow(
         && !rt.dev.is_loopback()
         && net
             .peers
-            .get(daddr)
+            .get(crate::net::uapi::IpAddr::V4(daddr))
             .is_some_and(|p| !p.xrlim_allow(now, timeout))
     {
         net.mib.icmp.inc(ICMP_MIB_RATELIMITHOST);
@@ -855,6 +868,10 @@ mod tests {
         // Disabled rate
         let g = Global::default();
         assert!(!g.allow(10_000, 0, 50));
+        // Right after boot (t = 0) gets initial burst refill
+        let g = Global::default();
+        assert!(g.allow(0, 1000, 50));
+        assert_eq!(credit(&g), 50);
     }
 
     #[test]

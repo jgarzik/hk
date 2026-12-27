@@ -45,6 +45,8 @@ pub struct NetSysctl {
     pub icmp_echo_ignore_bcast: AtomicU8,
     /// icmp_ratelimit in ms
     pub icmp_ratelimit: AtomicI32,
+    /// net.ipv6.icmp.ratelimit in ms (Linux 6.8 default: 1000)
+    pub icmp6_ratelimit: AtomicI32,
     pub icmp_ratemask: AtomicI32,
     pub icmp_msgs_per_sec: AtomicI32,
     pub icmp_msgs_burst: AtomicI32,
@@ -166,6 +168,7 @@ impl Default for NetSysctl {
             icmp_echo_ignore_all: AtomicU8::new(0),
             icmp_echo_ignore_bcast: AtomicU8::new(1),
             icmp_ratelimit: AtomicI32::new(1000),
+            icmp6_ratelimit: AtomicI32::new(1000),
             icmp_ratemask: AtomicI32::new(0x1818),
             icmp_msgs_per_sec: AtomicI32::new(10_000),
             icmp_msgs_burst: AtomicI32::new(10_000),
@@ -1437,6 +1440,14 @@ pub static CTLS: &[NetCtl] = &[
         global: false,
         show: |n| get_i32(n, |s| &s.unix_max_dgram_qlen),
         store: |n, v| set_int(n, |s| &s.unix_max_dgram_qlen, v, 0, INT_MAX),
+        text: None,
+    },
+    NetCtl {
+        path: "net/ipv6/icmp/ratelimit",
+        mode: 0o644,
+        global: false,
+        show: |n| get_i32(n, |s| &s.icmp6_ratelimit),
+        store: |n, v| set_int(n, |s| &s.icmp6_ratelimit, v, 0, INT_MAX),
         text: None,
     },
     NetCtl {

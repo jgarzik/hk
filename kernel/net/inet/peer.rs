@@ -1,9 +1,9 @@
-//! Long-lived IPv4 peer state (Linux net/ipv4/inetpeer.c)
+//! Long-lived IPv4/IPv6 peer state (Linux net/ipv4/inetpeer.c)
 //!
 //! One [`InetPeer`] per remote address a namespace has heard from
 //! (Linux struct inet_peer in net->ipv4.peers): the IP identifier
 //! counter of fragments received from it (`rid`, for ipfrag_max_dist)
-//! and the rate limits of ICMP errors and redirects sent to it. Peers are
+//! and the rate limits of ICMP/ICMPv6 errors and redirects sent to it. Peers are
 //! created on demand and collected once unreferenced and old enough (Linux
 //! inet_peer_gc: a time to live falling from 10 to 2 minutes as the table
 //! nears its threshold, 0 past it).
@@ -24,6 +24,7 @@ use core::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::uapi::IpAddr;
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
@@ -59,11 +60,25 @@ pub enum RedirectLimit {
 
 /// Where a peer is in the tree: by SipHash under a key made at boot,
 /// then by address (Linux inetpeer_entry_cmp)
-type Key = (u64, Ipv4Addr);
+type Key = (u64, IpAddr);
+
+const EMPTY_KEY: Key = (0, IpAddr::V4(Ipv4Addr(0)));
 
 /// Linux inetpeer_addr_hash
-fn key(addr: Ipv4Addr) -> Key {
-    let h = crate::net::inet::port::secure_hash(0x696e_6574_7065_6572, &[u64::from(addr.0)]);
+fn key(addr: IpAddr) -> Key {
+    const SEED: u64 = 0x696e_6574_7065_6572;
+    let h = match addr {
+        IpAddr::V4(a) => crate::net::inet::port::secure_hash(SEED, &[u64::from(a.0)]),
+        IpAddr::V6(a) => {
+            let lo = u64::from_ne_bytes([
+                a.0[0], a.0[1], a.0[2], a.0[3], a.0[4], a.0[5], a.0[6], a.0[7],
+            ]);
+            let hi = u64::from_ne_bytes([
+                a.0[8], a.0[9], a.0[10], a.0[11], a.0[12], a.0[13], a.0[14], a.0[15],
+            ]);
+            crate::net::inet::port::secure_hash(SEED, &[lo, hi])
+        }
+    };
     (h, addr)
 }
 
@@ -209,13 +224,13 @@ impl GcStack {
 impl InetPeerBase {
     /// The peer of `addr`, made if there is none (Linux inet_getpeer
     /// with a reference); None without memory
-    pub fn get(&self, addr: Ipv4Addr) -> Option<Arc<InetPeer>> {
+    pub fn get(&self, addr: IpAddr) -> Option<Arc<InetPeer>> {
         self.get_at(addr, crate::time::monotonic_ms(), threshold())
     }
 
     /// [`get`](Self::get) at `now` (ms) with collector threshold
     /// `thresh`
-    fn get_at(&self, addr: Ipv4Addr, now: u64, thresh: usize) -> Option<Arc<InetPeer>> {
+    fn get_at(&self, addr: IpAddr, now: u64, thresh: usize) -> Option<Arc<InetPeer>> {
         let k = key(addr);
         if let Some(p) = self.tree.lock().get(&k) {
             p.dtime.store(now, Relaxed);
@@ -226,7 +241,7 @@ impl InetPeerBase {
         let p = try_arc_gfp(InetPeer::new(now), Gfp::ATOMIC).ok()?;
         let mut t = self.tree.lock();
         let mut gc = GcStack {
-            keys: [(0, Ipv4Addr(0)); PEER_MAX_GC],
+            keys: [EMPTY_KEY; PEER_MAX_GC],
             n: 0,
         };
         let found = t
@@ -264,7 +279,7 @@ impl InetPeerBase {
                 age >= ttl && Arc::strong_count(p) == 1
             })
         };
-        let mut keys = [(0, Ipv4Addr(0)); PEER_MAX_GC];
+        let mut keys = [EMPTY_KEY; PEER_MAX_GC];
         let mut n = 0;
         for k in gc.keys[..gc.n].iter().filter(|k| dead(k)) {
             keys[n] = *k;
@@ -290,7 +305,7 @@ mod tests {
         let thresh = 64;
         for i in 0..20_000u32 {
             let now = u64::from(i) * MAXTTL;
-            drop(b.get_at(Ipv4Addr(i), now, thresh));
+            drop(b.get_at(IpAddr::V4(Ipv4Addr(i)), now, thresh));
         }
         let n = b.tree.lock().len();
         assert!(n <= 2 * thresh, "{n} peers");
@@ -303,20 +318,41 @@ mod tests {
     fn neighbours_do_not_evict() {
         let b = InetPeerBase::default();
         let thresh = 1024;
-        let victim = Ipv4Addr(0xc000_0280);
+        let victim = IpAddr::V4(Ipv4Addr(0xc000_0280));
         for i in 0..thresh as u32 {
-            drop(b.get_at(Ipv4Addr(0x0a00_0000 + i * 0x3_0001), 0, usize::MAX));
+            drop(b.get_at(
+                IpAddr::V4(Ipv4Addr(0x0a00_0000 + i * 0x3_0001)),
+                0,
+                usize::MAX,
+            ));
         }
         let spent = b.get_at(victim, 0, usize::MAX).unwrap();
         while spent.xrlim_allow(0, 1000) {}
         drop(spent);
         for i in 1..9 {
-            drop(b.get_at(Ipv4Addr(victim.0 - i), 1, thresh));
-            drop(b.get_at(Ipv4Addr(victim.0 + i), 1, thresh));
+            drop(b.get_at(IpAddr::V4(Ipv4Addr(0xc000_0280 - i)), 1, thresh));
+            drop(b.get_at(IpAddr::V4(Ipv4Addr(0xc000_0280 + i)), 1, thresh));
         }
         assert!(b.tree.lock().get(&key(victim)).is_some());
         // Nor is its credit back
         assert!(!b.get_at(victim, 1, thresh).unwrap().xrlim_allow(1, 1000));
+    }
+
+    /// IPv6 peers share the same tree, hashing, and burst limit as IPv4 peers
+    #[test]
+    fn ipv6_peers_and_burst() {
+        use crate::net::inet6::ipv6::Ipv6Addr;
+
+        let b = InetPeerBase::default();
+        let a = IpAddr::V6(Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]));
+        let c = IpAddr::V6(Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]));
+        let pa = b.get_at(a, 10_000, 64).unwrap();
+        let pc = b.get_at(c, 10_000, 64).unwrap();
+        assert!(!Arc::ptr_eq(&pa, &pc));
+        assert!(Arc::ptr_eq(&pa, &b.get_at(a, 10_001, 64).unwrap()));
+        let sent = (0..10).filter(|_| pa.xrlim_allow(10_000, 1000)).count();
+        assert_eq!(sent as u64, XRLIM_BURST);
+        assert!(pc.xrlim_allow(10_000, 1000));
     }
 
     #[test]
