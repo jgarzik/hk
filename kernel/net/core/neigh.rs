@@ -1281,9 +1281,8 @@ impl NeighTable {
         let now = monotonic_ms();
         let (mut shrunk, mut loops) = (0usize, 0);
         let mut timed_out = false;
-        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        let mut notes = DelNotes::new();
         loop {
-            let mut n_notes = 0usize;
             {
                 let mut o = TBL_LOCK.lock();
                 let g = rcu::read_lock();
@@ -1297,12 +1296,11 @@ impl NeighTable {
                     }
                     let mut i = n.inner.lock();
                     if i.st.forced_gc(now) {
-                        notes[n_notes] = Some(self.unlink(&mut o, nht, &n, &mut i));
-                        n_notes += 1;
+                        notes.push(self.unlink(&mut o, nht, &n, &mut i));
                         shrunk += 1;
                     }
                     drop(i);
-                    if shrunk as i64 >= max_clean || n_notes == notes.len() {
+                    if shrunk as i64 >= max_clean || notes.is_full() {
                         break;
                     }
                     loops += 1;
@@ -1315,15 +1313,11 @@ impl NeighTable {
                     }
                 }
             }
-            for slot in &mut notes[..n_notes] {
-                if let Some((dev, info)) = slot.take() {
-                    notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
-                }
-            }
+            let flushed = notes.flush();
             if timed_out {
                 return shrunk;
             }
-            if shrunk as i64 >= max_clean || n_notes < notes.len() {
+            if shrunk as i64 >= max_clean || flushed < DelNotes::CAP {
                 break;
             }
             if crate::time::monotonic_ns() > tmax {
@@ -1339,18 +1333,17 @@ impl NeighTable {
     /// one chain per lock hold; then run again in BASE_REACHABLE/2
     fn periodic_work(&'static self) {
         let now = monotonic_ms();
-        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        let mut notes = DelNotes::new();
         let mut o = TBL_LOCK.lock();
         if self.len() >= self.gc_thresh(0) {
             let mut b = 0;
             loop {
-                let mut n_notes = 0usize;
                 let mut done = false;
                 {
                     let g = rcu::read_lock();
                     let nht = self.nht.read(&g);
                     if let Some(head) = nht.heads.get(b) {
-                        while n_notes < notes.len() {
+                        while !notes.is_full() {
                             let Some(n) = self.stale(&o, head, now) else {
                                 break;
                             };
@@ -1360,8 +1353,7 @@ impl NeighTable {
                             if !self.unused(&o, &n, 1) || !i.st.stale_gc(&p, now) {
                                 break;
                             }
-                            notes[n_notes] = Some(self.unlink(&mut o, nht, &n, &mut i));
-                            n_notes += 1;
+                            notes.push(self.unlink(&mut o, nht, &n, &mut i));
                         }
                     } else {
                         done = true;
@@ -1373,13 +1365,9 @@ impl NeighTable {
                 // Drop `o` before emitting netlink notifications and between
                 // chains even if the hash grows meanwhile (Linux cond_resched).
                 drop(o);
-                for slot in &mut notes[..n_notes] {
-                    if let Some((dev, info)) = slot.take() {
-                        notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
-                    }
-                }
+                let flushed = notes.flush();
                 o = TBL_LOCK.lock();
-                if n_notes < notes.len() {
+                if flushed < DelNotes::CAP {
                     b += 1;
                 }
             }
@@ -1666,19 +1654,18 @@ impl NeighTable {
     /// ones if `skip_perm` (Linux neigh_flush_dev)
     fn flush_entries(&self, dev: &NetDevice, skip_perm: bool) {
         let mut drop_q: SkbHead<Box<SkBuff>> = SkbHead::new();
-        let mut notes: [Option<(Arc<NetDevice>, NeighInfo)>; 8] = [const { None }; 8];
+        let mut notes = DelNotes::new();
         let mut remaining = {
             let o = TBL_LOCK.lock();
             (self.ops.dev_list)(dev).access(&o).len()
         };
         while remaining > 0 {
-            let mut n_notes = 0usize;
             {
                 let mut o = TBL_LOCK.lock();
                 let g = rcu::read_lock();
                 let nht = self.nht.read(&g);
                 // Each entry once: one that stays goes to the list's end
-                while remaining > 0 && n_notes < notes.len() {
+                while remaining > 0 && !notes.is_full() {
                     remaining -= 1;
                     let Some(n) = (self.ops.dev_list)(dev).access(&o).front() else {
                         remaining = 0;
@@ -1693,16 +1680,11 @@ impl NeighTable {
                         drop(l.remove(&n));
                         l.push_back(n);
                     } else {
-                        notes[n_notes] = Some(self.flush_one(&mut o, nht, &n, &mut drop_q));
-                        n_notes += 1;
+                        notes.push(self.flush_one(&mut o, nht, &n, &mut drop_q));
                     }
                 }
             }
-            for slot in &mut notes[..n_notes] {
-                if let Some((d, info)) = slot.take() {
-                    notify_dev(&d, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
-                }
-            }
+            notes.flush();
         }
         drop(drop_q);
     }
@@ -1895,6 +1877,44 @@ impl Neighbour {
     /// Protocol address as IPv6 (all 16 key bytes)
     pub fn key6(&self) -> crate::net::Ipv6Addr {
         crate::net::Ipv6Addr::from_bytes(self.key)
+    }
+}
+
+/// Fixed-size batch of deleted-neighbour notifications collected under
+/// `TBL_LOCK` and emitted after releasing it.
+struct DelNotes {
+    slots: [Option<(Arc<NetDevice>, NeighInfo)>; Self::CAP],
+    len: usize,
+}
+
+impl DelNotes {
+    const CAP: usize = 8;
+
+    const fn new() -> Self {
+        Self {
+            slots: [const { None }; Self::CAP],
+            len: 0,
+        }
+    }
+
+    fn is_full(&self) -> bool {
+        self.len == Self::CAP
+    }
+
+    fn push(&mut self, note: (Arc<NetDevice>, NeighInfo)) {
+        self.slots[self.len] = Some(note);
+        self.len += 1;
+    }
+
+    fn flush(&mut self) -> usize {
+        let n = self.len;
+        for slot in &mut self.slots[..n] {
+            if let Some((dev, info)) = slot.take() {
+                notify_dev(&dev, &info, crate::net::core::neigh_nl::RTM_DELNEIGH, 0);
+            }
+        }
+        self.len = 0;
+        n
     }
 }
 

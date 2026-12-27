@@ -1618,12 +1618,6 @@ layout (file splits and moves), C6 redesign.
   (`net/rtnl.rs`) builds `RtnlGuard(None)` as proof. Linux creates
   init_net at a fixed boot step (net_ns_init). Create it in a boot step
   under a real RTNL hold; delete the forged guard.
-- **net: hand-copied twins in neigh, rtnetlink and `ProtoOps`** (C4).
-  `forced_gc`, `periodic_work` and `flush_entries` (`net/core/neigh.rs`)
-  each collect notes under the lock and notify after; rtnetlink
-  `lookup_doit`/`lookup_dumpit` are twins followed by `.expect`;
-  `ProtoOps` pairs `set_peek_off` with `has_set_peek_off` and
-  `getsockopt` with `getsockopt_in`. One helper or method each.
 - **net: device naming is split and `create_veth` has its own
   allocator** (C4). `resolve_new_name` (`net/netlink/rtnetlink/link.rs`)
   rebuilds Linux dev_prep_valid_name from `dev_alloc_name` and

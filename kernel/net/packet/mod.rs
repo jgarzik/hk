@@ -736,18 +736,11 @@ impl ProtoOps for PacketSock {
         opts::set(self, level, opt, v)
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<OptOut, KernelError>> {
         if self.spkt() && level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
-        opts::get(self, level, opt, None)
-    }
-
-    fn getsockopt_in(&self, level: i32, opt: i32, v: OptIn) -> Option<Result<OptOut, KernelError>> {
-        if self.spkt() && level != SOL_SOCKET {
-            return Some(Err(KernelError::OperationNotSupported));
-        }
-        opts::get(self, level, opt, Some(v))
+        opts::get(self, level, opt, v)
     }
 
     /// Linux packet_snd

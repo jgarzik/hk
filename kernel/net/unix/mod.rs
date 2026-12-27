@@ -1228,7 +1228,7 @@ impl ProtoOps for UnixSock {
 
     /// Linux: no proto getsockopt (EOPNOTSUPP), SO_PEERCRED and
     /// SO_PEERGROUPS from the connection
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         if level != SOL_SOCKET {
             return Some(Err(KernelError::OperationNotSupported));
         }
@@ -1279,14 +1279,12 @@ impl ProtoOps for UnixSock {
     }
 
     /// Linux unix_set_peek_off: serialize with readers under `iolock`
-    fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
-        let _g = self.iolock.lock();
-        self.sk.set_peek_off(val);
-        Some(Ok(()))
-    }
-
-    fn has_set_peek_off(&self) -> bool {
-        true
+    fn peek_off(&self, set: Option<i32>) -> Result<i32, KernelError> {
+        if let Some(val) = set {
+            let _g = self.iolock.lock();
+            self.sk.set_peek_off(val);
+        }
+        Ok(self.sk.peek_off.load(Ordering::Relaxed))
     }
 
     /// Only stream sockets raise SIGPIPE (Linux unix_stream_sendmsg;

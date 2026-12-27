@@ -388,41 +388,27 @@ pub(crate) static RTNL_HANDLERS: &[RtnlHandler] = &[
     ),
 ];
 
-/// Look up a `doit` handler for `(family, msg_type)`, falling back to
-/// `AF_UNSPEC` unless marked [`RTNL_FLAG_EXACT_FAMILY`].
-pub(crate) fn lookup_doit(family: u16, msg_type: u16) -> Option<&'static RtnlHandler> {
-    if let Some(h) = RTNL_HANDLERS
-        .iter()
-        .find(|h| h.family == family && h.msg_type == msg_type && h.doit.is_some())
-    {
-        return Some(h);
+/// Look up a handler for `(family, msg_type)` matching `pick`, falling back
+/// to `AF_UNSPEC` unless marked [`RTNL_FLAG_EXACT_FAMILY`].
+pub(crate) fn lookup_handler<F: Copy>(
+    family: u16,
+    msg_type: u16,
+    pick: impl Fn(&RtnlHandler) -> Option<F>,
+) -> Option<(&'static RtnlHandler, F)> {
+    if let Some(found) = RTNL_HANDLERS.iter().find_map(|h| {
+        (h.family == family && h.msg_type == msg_type)
+            .then(|| pick(h).map(|f| (h, f)))
+            .flatten()
+    }) {
+        return Some(found);
     }
     if family != AF_UNSPEC {
-        return RTNL_HANDLERS.iter().find(|h| {
-            h.family == AF_UNSPEC
+        return RTNL_HANDLERS.iter().find_map(|h| {
+            (h.family == AF_UNSPEC
                 && h.msg_type == msg_type
-                && h.doit.is_some()
-                && (h.flags & RTNL_FLAG_EXACT_FAMILY == 0)
-        });
-    }
-    None
-}
-
-/// Look up a `dumpit` handler for `(family, msg_type)`, falling back to
-/// `AF_UNSPEC` unless marked [`RTNL_FLAG_EXACT_FAMILY`].
-pub(crate) fn lookup_dumpit(family: u16, msg_type: u16) -> Option<&'static RtnlHandler> {
-    if let Some(h) = RTNL_HANDLERS
-        .iter()
-        .find(|h| h.family == family && h.msg_type == msg_type && h.dumpit.is_some())
-    {
-        return Some(h);
-    }
-    if family != AF_UNSPEC {
-        return RTNL_HANDLERS.iter().find(|h| {
-            h.family == AF_UNSPEC
-                && h.msg_type == msg_type
-                && h.dumpit.is_some()
-                && (h.flags & RTNL_FLAG_EXACT_FAMILY == 0)
+                && (h.flags & RTNL_FLAG_EXACT_FAMILY == 0))
+                .then(|| pick(h).map(|f| (h, f)))
+                .flatten()
         });
     }
     None
@@ -460,7 +446,7 @@ fn rcv_msg(
         return Err(KernelError::NotPermitted);
     }
     if kind == KIND_GET && h.flags & NLM_F_DUMP != 0 {
-        let Some(entry) = lookup_dumpit(u16::from(family), h.ty) else {
+        let Some((entry, dumpit)) = lookup_handler(u16::from(family), h.ty, |h| h.dumpit) else {
             crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
             return Err(KernelError::OperationNotSupported);
         };
@@ -469,13 +455,12 @@ fn rcv_msg(
         {
             return Err(KernelError::NotPermitted);
         }
-        let dumpit = entry.dumpit.expect("lookup_dumpit returned None dumpit");
         let start = dumpit(sk, h, family, p)?;
         let cb = RtDump::new(start.cursor, start.flags, h.seq, sk.portid());
         sk.dump_start(try_box(cb)?, h.seq)?;
         return Ok(true);
     }
-    let Some(entry) = lookup_doit(u16::from(family), h.ty) else {
+    let Some((entry, doit)) = lookup_handler(u16::from(family), h.ty, |h| h.doit) else {
         crate::trace::compat::netlink(NETLINK_ROUTE, h.ty);
         return Err(KernelError::OperationNotSupported);
     };
@@ -489,7 +474,6 @@ fn rcv_msg(
         seq: h.seq,
         report: h.flags & NLM_F_ECHO != 0,
     };
-    let doit = entry.doit.expect("lookup_doit returned None doit");
     doit(sk, h, p, nl, ext)?;
     Ok(false)
 }
@@ -786,6 +770,9 @@ mod tests {
 
     #[test]
     fn rtnl_handlers_dispatch_v4_v6_and_fallback() {
+        let doit = |fam, ty| lookup_handler(fam, ty, |h| h.doit);
+        let dumpit = |fam, ty| lookup_handler(fam, ty, |h| h.dumpit);
+
         // AF_INET vs AF_INET6 have distinct doit and dumpit handlers for ADDR/ROUTE/NETCONF.
         for ty in [
             RTM_NEWADDR,
@@ -795,37 +782,36 @@ mod tests {
             RTM_GETROUTE,
             RTM_GETNETCONF,
         ] {
-            let h4 = lookup_doit(AF_INET, ty).expect("AF_INET doit");
-            let h6 = lookup_doit(AF_INET6, ty).expect("AF_INET6 doit");
+            let (h4, f4) = doit(AF_INET, ty).expect("AF_INET doit");
+            let (h6, f6) = doit(AF_INET6, ty).expect("AF_INET6 doit");
             assert_eq!(h4.family, AF_INET);
             assert_eq!(h6.family, AF_INET6);
             assert_ne!(
-                h4.doit.unwrap() as usize,
-                h6.doit.unwrap() as usize,
+                f4 as usize, f6 as usize,
                 "AF_INET and AF_INET6 should route to distinct doit handlers for {ty}"
             );
             // Unknown family must not fall back for family-specific doits.
-            assert!(lookup_doit(99, ty).is_none());
+            assert!(doit(99, ty).is_none());
         }
 
         // GETADDR and GETRULE are dump-only.
         for ty in [RTM_GETADDR, RTM_GETRULE] {
-            assert!(lookup_doit(AF_INET, ty).is_none());
-            assert!(lookup_doit(AF_INET6, ty).is_none());
-            assert!(lookup_doit(AF_UNSPEC, ty).is_none());
-            assert!(lookup_dumpit(AF_INET, ty).is_some());
-            assert!(lookup_dumpit(AF_INET6, ty).is_some());
-            assert!(lookup_dumpit(AF_UNSPEC, ty).is_some());
-            assert!(lookup_dumpit(99, ty).is_some());
+            assert!(doit(AF_INET, ty).is_none());
+            assert!(doit(AF_INET6, ty).is_none());
+            assert!(doit(AF_UNSPEC, ty).is_none());
+            assert!(dumpit(AF_INET, ty).is_some());
+            assert!(dumpit(AF_INET6, ty).is_some());
+            assert!(dumpit(AF_UNSPEC, ty).is_some());
+            assert!(dumpit(99, ty).is_some());
         }
 
         // RTM_GETNETCONF dump supports AF_INET, AF_INET6, and exact AF_UNSPEC,
         // but rejects unknown families and AF_UNSPEC doit.
-        assert!(lookup_doit(AF_UNSPEC, RTM_GETNETCONF).is_none());
-        assert!(lookup_dumpit(AF_UNSPEC, RTM_GETNETCONF).is_some());
-        assert!(lookup_dumpit(AF_INET, RTM_GETNETCONF).is_some());
-        assert!(lookup_dumpit(AF_INET6, RTM_GETNETCONF).is_some());
-        assert!(lookup_dumpit(99, RTM_GETNETCONF).is_none());
+        assert!(doit(AF_UNSPEC, RTM_GETNETCONF).is_none());
+        assert!(dumpit(AF_UNSPEC, RTM_GETNETCONF).is_some());
+        assert!(dumpit(AF_INET, RTM_GETNETCONF).is_some());
+        assert!(dumpit(AF_INET6, RTM_GETNETCONF).is_some());
+        assert!(dumpit(99, RTM_GETNETCONF).is_none());
 
         // Links and nexthops use AF_UNSPEC fallback for any family.
         for ty in [
@@ -837,15 +823,12 @@ mod tests {
             RTM_DELNEXTHOP,
             RTM_GETNEXTHOP,
         ] {
-            assert_eq!(lookup_doit(AF_INET, ty).unwrap().family, AF_UNSPEC);
-            assert_eq!(lookup_doit(AF_INET6, ty).unwrap().family, AF_UNSPEC);
+            assert_eq!(doit(AF_INET, ty).unwrap().0.family, AF_UNSPEC);
+            assert_eq!(doit(AF_INET6, ty).unwrap().0.family, AF_UNSPEC);
         }
+        assert_eq!(dumpit(AF_INET, RTM_GETLINK).unwrap().0.family, AF_UNSPEC);
         assert_eq!(
-            lookup_dumpit(AF_INET, RTM_GETLINK).unwrap().family,
-            AF_UNSPEC
-        );
-        assert_eq!(
-            lookup_dumpit(AF_INET6, RTM_GETNEXTHOP).unwrap().family,
+            dumpit(AF_INET6, RTM_GETNEXTHOP).unwrap().0.family,
             AF_UNSPEC
         );
     }

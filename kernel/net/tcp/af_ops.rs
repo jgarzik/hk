@@ -1392,11 +1392,14 @@ mod tests {
         // The child inherited the listener's options
         assert_eq!(child.sk.mark.load(Ordering::Relaxed), 0x42);
         assert!(matches!(
-            child.getsockopt(PROTO_TCP, TCP_NODELAY).unwrap().unwrap(),
+            child
+                .getsockopt(PROTO_TCP, TCP_NODELAY, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(1)
         ));
         if let OptOut::Bytes(ca) = child
-            .getsockopt(PROTO_TCP, TCP_CONGESTION)
+            .getsockopt(PROTO_TCP, TCP_CONGESTION, OptIn::default())
             .unwrap()
             .unwrap()
         {
@@ -1407,10 +1410,18 @@ mod tests {
 
         // `IPV6_MAPPED` handles BOTH `SOL_IPV6` and `SOL_IP` getsockopt/setsockopt.
         assert!(matches!(
-            child.getsockopt(SOL_IPV6, IPV6_V6ONLY).unwrap().unwrap(),
+            child
+                .getsockopt(SOL_IPV6, IPV6_V6ONLY, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(0)
         ));
-        assert!(child.getsockopt(SOL_IP, af_inet::IP_TTL).unwrap().is_ok());
+        assert!(
+            child
+                .getsockopt(SOL_IP, af_inet::IP_TTL, OptIn::default())
+                .unwrap()
+                .is_ok()
+        );
 
         child_dyn.release();
         cli4.release();
@@ -1570,20 +1581,28 @@ mod tests {
         // Every pre-connect option must remain intact on the same `TcpSock`.
         assert_eq!(cli.sk.mark.load(Ordering::Relaxed), 0x1337);
         assert!(matches!(
-            cli.getsockopt(PROTO_TCP, TCP_NODELAY).unwrap().unwrap(),
+            cli.getsockopt(PROTO_TCP, TCP_NODELAY, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(1)
         ));
-        if let OptOut::Bytes(ca) = cli.getsockopt(PROTO_TCP, TCP_CONGESTION).unwrap().unwrap() {
+        if let OptOut::Bytes(ca) = cli
+            .getsockopt(PROTO_TCP, TCP_CONGESTION, OptIn::default())
+            .unwrap()
+            .unwrap()
+        {
             assert!(ca.starts_with(b"reno\0"), "expected reno, got {ca:?}");
         } else {
             panic!("expected TCP_CONGESTION bytes");
         }
         assert!(matches!(
-            cli.getsockopt(SOL_IP, af_inet::IP_TTL).unwrap().unwrap(),
+            cli.getsockopt(SOL_IP, af_inet::IP_TTL, OptIn::default())
+                .unwrap()
+                .unwrap(),
             OptOut::Int(42)
         ));
         assert!(matches!(
-            cli.getsockopt(SOL_IPV6, af_inet6::IPV6_TCLASS)
+            cli.getsockopt(SOL_IPV6, af_inet6::IPV6_TCLASS, OptIn::default())
                 .unwrap()
                 .unwrap(),
             OptOut::Int(0x28)

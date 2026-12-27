@@ -844,7 +844,7 @@ impl ProtoOps for TcpSock {
         }
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         match level {
             SOL_SOCKET if opt == SO_ERROR => Some(Ok(OptOut::Int(self.so_error()))),
             SOL_SOCKET => None,
@@ -867,14 +867,12 @@ impl ProtoOps for TcpSock {
     }
 
     /// SO_PEEK_OFF (Linux tcp_set_peek_off under lock_sock)
-    fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
-        let _g = self.lock_sock();
-        self.sk.set_peek_off(val);
-        Some(Ok(()))
-    }
-
-    fn has_set_peek_off(&self) -> bool {
-        true
+    fn peek_off(&self, set: Option<i32>) -> Result<i32, KernelError> {
+        if let Some(val) = set {
+            let _g = self.lock_sock();
+            self.sk.set_peek_off(val);
+        }
+        Ok(self.sk.peek_off.load(Ordering::Relaxed))
     }
 
     fn set_incoming_cpu(&self, val: i32) {

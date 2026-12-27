@@ -1012,7 +1012,7 @@ impl ProtoOps for RawSock {
         }
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         if level == SOL_SOCKET {
             return None;
         }

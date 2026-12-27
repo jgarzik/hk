@@ -1973,7 +1973,7 @@ impl ProtoOps for UdpSock {
         }
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         match level {
             SOL_SOCKET => None,
             SOL_UDP => Some(self.udp_getsockopt(opt)),
@@ -2076,10 +2076,12 @@ impl ProtoOps for UdpSock {
     }
 
     /// Linux `sk_set_peek_off` via `udp_set_peek_off`
-    fn set_peek_off(&self, val: i32) -> Option<Result<(), KernelError>> {
-        let _g = self.op.lock();
-        self.sk.set_peek_off(val);
-        Some(Ok(()))
+    fn peek_off(&self, set: Option<i32>) -> Result<i32, KernelError> {
+        if let Some(val) = set {
+            let _g = self.op.lock();
+            self.sk.set_peek_off(val);
+        }
+        Ok(self.sk.peek_off.load(Ordering::Relaxed))
     }
 
     fn set_incoming_cpu(&self, val: i32) {
@@ -2089,10 +2091,6 @@ impl ProtoOps for UdpSock {
         }
         self.reuse
             .set_incoming_cpu(self, val, &sock_reuseport::lock());
-    }
-
-    fn has_set_peek_off(&self) -> bool {
-        true
     }
 }
 

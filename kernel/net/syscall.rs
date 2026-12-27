@@ -269,7 +269,7 @@ pub fn sys_getsockopt(
         ptr: val.addr(),
         len: len as usize,
     };
-    let res = match s.getsockopt_in(level, opt, v) {
+    let res = match s.getsockopt(level, opt, v) {
         Some(r) => r,
         None if level == SOL_SOCKET => sock_getsockopt(&*s, opt),
         None => Err(KernelError::NoProtocolOption),

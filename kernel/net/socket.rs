@@ -53,8 +53,8 @@ pub const SHUT_RD: i32 = 0;
 pub const SHUT_WR: i32 = 1;
 pub const SHUT_RDWR: i32 = 2;
 
-/// A user option buffer (setsockopt)
-#[derive(Clone, Copy, Debug)]
+/// A user option buffer (setsockopt / getsockopt)
+#[derive(Clone, Copy, Debug, Default)]
 pub struct OptIn {
     pub ptr: u64,
     pub len: usize,
@@ -153,19 +153,12 @@ pub trait ProtoOps: Send + Sync {
     fn setsockopt(&self, _level: i32, _opt: i32, _v: OptIn) -> Option<Result<(), KernelError>> {
         None
     }
-    fn getsockopt(&self, _level: i32, _opt: i32) -> Option<Result<OptOut, KernelError>> {
+    /// Options of levels other than SOL_SOCKET (and SOL_SOCKET options
+    /// the protocol overrides: return `None` to use the generic code).
+    /// `v` is the caller's option buffer (read as input by options such
+    /// as PACKET_HDRLEN; Linux passes optval to getsockopt).
+    fn getsockopt(&self, _level: i32, _opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         None
-    }
-    /// getsockopt with the caller's buffer `v` (its length, read as
-    /// input by options such as PACKET_HDRLEN; Linux passes optval to
-    /// getsockopt). Default: `getsockopt`.
-    fn getsockopt_in(
-        &self,
-        level: i32,
-        opt: i32,
-        _v: OptIn,
-    ) -> Option<Result<OptOut, KernelError>> {
-        self.getsockopt(level, opt)
     }
     /// mmap of the socket file (Linux proto_ops->mmap; sock_no_mmap's
     /// ENODEV by default).
@@ -189,19 +182,15 @@ pub trait ProtoOps: Send + Sync {
     fn sigpipe(&self) -> bool {
         true
     }
-    /// SO_PEEK_OFF write (Linux proto_ops.set_peek_off); None: the
-    /// protocol has none, and SO_PEEK_OFF is EOPNOTSUPP both ways
-    fn set_peek_off(&self, _val: i32) -> Option<Result<(), KernelError>> {
-        None
+    /// SO_PEEK_OFF get (`set == None`) or set (`set == Some(val)`),
+    /// returning the offset (Linux proto_ops.set_peek_off; default:
+    /// EOPNOTSUPP both ways)
+    fn peek_off(&self, _set: Option<i32>) -> Result<i32, KernelError> {
+        Err(KernelError::OperationNotSupported)
     }
     /// SO_INCOMING_CPU write (Linux reuseport_update_incoming_cpu)
     fn set_incoming_cpu(&self, val: i32) {
         self.sk().set_incoming_cpu(val);
-    }
-    /// The protocol has a `set_peek_off` (Linux: proto_ops.set_peek_off
-    /// is not NULL), so getsockopt(SO_PEEK_OFF) reads `Sock.peek_off`
-    fn has_set_peek_off(&self) -> bool {
-        false
     }
 }
 

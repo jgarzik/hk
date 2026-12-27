@@ -1192,9 +1192,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         }
         // Linux sock_setsockopt: the protocol's set_peek_off
         SO_PEEK_OFF => {
-            return s
-                .set_peek_off(val)
-                .unwrap_or(Err(KernelError::OperationNotSupported));
+            return s.peek_off(Some(val)).map(|_| ());
         }
         // One state in two units (Linux sock_set_timestamp); switching
         // either off ends both atomically in one CAS.
@@ -1335,8 +1333,7 @@ pub fn sock_getsockopt(s: &dyn ProtoOps, opt: i32) -> Result<OptOut, KernelError
             int(i32::from(!sk.flag(sf::NO_RIGHTS)))
         }
         // Linux sock_getsockopt: only with a set_peek_off
-        SO_PEEK_OFF if s.has_set_peek_off() => int(sk.peek_off.load(Ordering::Relaxed)),
-        SO_PEEK_OFF => Err(KernelError::OperationNotSupported),
+        SO_PEEK_OFF => s.peek_off(None).map(OptOut::Int),
         SO_LOCK_FILTER => int(i32::from(sk.filter_locked())),
         SO_COOKIE => Ok(OptOut::Bytes(
             sk.ino.load(Ordering::Acquire).to_ne_bytes().to_vec(),

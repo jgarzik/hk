@@ -184,7 +184,7 @@ impl ProtoOps for NlSock {
         }
     }
 
-    fn getsockopt(&self, level: i32, opt: i32) -> Option<Result<OptOut, KernelError>> {
+    fn getsockopt(&self, level: i32, opt: i32, _v: OptIn) -> Option<Result<OptOut, KernelError>> {
         match level {
             SOL_SOCKET => None,
             SOL_NETLINK => Some(self.get_nl_opt(opt)),
