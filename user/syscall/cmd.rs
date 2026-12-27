@@ -265,6 +265,7 @@ pub mod sem {
             IPC_RMID = 0 => Int;
             IPC_SET = 1 => In<Semid64Ds>;
             IPC_STAT = 2 => Out<Semid64Ds>;
+            GETPID = 11 => Int;
             GETVAL = 12 => Int;
             GETNCNT = 14 => Int;
             GETZCNT = 15 => Int;

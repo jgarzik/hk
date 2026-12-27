@@ -129,7 +129,8 @@ struct SemQueue {
     link: Link,
     /// The sleeping task (alive while the entry is queued)
     sleeper: *const Task,
-    /// Thread-group id recorded as sempid when it completes
+    /// Global thread-group id recorded as sempid when it completes
+    /// (translated to the reader's PID namespace on GETPID)
     pid: i32,
     /// Operations to perform
     sops: Vec<Sembuf>,
@@ -208,7 +209,8 @@ unsafe fn complete(q: *const SemQueue, r: KernelResult<()>, wq: &mut WakeQ) {
 /// One semaphore's state (Linux struct sem)
 struct PerSem {
     val: i32,
-    /// Last modifier (sempid)
+    /// Last modifier's global tgid (translated to the reader's PID namespace
+    /// on GETPID, matching msg/shm)
     pid: i32,
     /// Last semop on it (Linux sem_otime; IPC_STAT reports the latest)
     otime: i64,
@@ -943,7 +945,7 @@ pub fn sys_semtimedop(
     } else {
         None
     };
-    let pid = crate::task::pid::vnr(current_pid()) as i32;
+    let pid = current_pid() as i32;
     let mut wq = WakeQ::new();
     let mut l = sem_array.lock_for(&sops);
     if sem_array.perm.is_deleted() {
@@ -1154,9 +1156,13 @@ fn semctl_get_single(
     let sem = semctl_lookup(ns, semid, IPC_PERM_READ)?;
     let idx = semctl_index(&sem, semnum)?;
     let mut l = sem.lock_valid()?;
+    if cmd == GETPID {
+        let pid = l.sem(idx).pid;
+        drop(l);
+        return Ok(crate::task::pid::vnr(pid as u64) as i32);
+    }
     Ok(match cmd {
         GETVAL => l.sem(idx).val,
-        GETPID => l.sem(idx).pid,
         GETNCNT | GETZCNT => count_semcnt(&mut l, idx, cmd == GETZCNT) as i32,
         _ => unreachable!(),
     })
@@ -1178,7 +1184,7 @@ fn semctl_setval(ns: &super::IpcNamespace, semid: i32, semnum: i32, val: i32) ->
     l.clear_adj(Some(idx));
     let s = l.sem(idx);
     s.val = val;
-    s.pid = crate::task::pid::vnr(current_pid()) as i32;
+    s.pid = current_pid() as i32;
     sem.perm().touch_ctime();
     sem.unlock_and_wake(l, None);
     Ok(0)
@@ -1210,7 +1216,7 @@ fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64) -> KernelResult
     if vals.iter().any(|&v| v > SEMVMX) {
         return Err(KernelError::Range);
     }
-    let pid = crate::task::pid::vnr(current_pid()) as i32;
+    let pid = current_pid() as i32;
     let mut l = sem.lock_valid()?;
     l.clear_adj(None);
     for (i, &v) in vals.iter().enumerate() {
@@ -1403,7 +1409,7 @@ pub fn exit_sem(t: &Task) {
     if ulp.refcnt.fetch_sub(1, Ordering::AcqRel) != 1 {
         return;
     }
-    let pid = crate::task::pid::vnr(current_pid()) as i32;
+    let pid = current_pid() as i32;
     loop {
         let (first, semid, sma) = match ulp.list_proc.lock().front() {
             Some(un) => (core::ptr::from_ref(un), un.semid(), un.sma.upgrade()),

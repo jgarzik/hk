@@ -1972,16 +1972,6 @@ layout (file splits and moves), C6 redesign.
   per-tracer list (ptrace_link) and exit_ptrace tests list_empty. Keep a
   per-tracer list or count, maintained by `set_tracer` under TASKLIST's
   write lock.
-- **ipc: sempid is stored translated; msg and shm translate at read**
-  (C4). `sys_semtimedop`, `semctl_setval`, `semctl_setall` and
-  `exit_sem` (`ipc/sem.rs`) store `pid::vnr` of the caller in
-  `PerSem.pid`, and GETPID (`semctl_get_single`) returns it as is, so a
-  reader in another pid namespace sees the writer's number;
-  `fill_msqid64_ds` and `fill_shmid64_ds` keep the global pid and
-  translate when read, as Linux does with struct pid (ipc_update_pid;
-  GETPID: pid_vnr). Store the global tgid in `PerSem.pid` and
-  `SemQueue.pid`; translate in `semctl_get_single`.
-
 ### C5 layout
 
 - **net: shared cmsg and error-queue helpers live in protocol modules**
