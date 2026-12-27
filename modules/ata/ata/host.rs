@@ -614,3 +614,5 @@ pub unsafe extern "C" fn hk_ata_host_unregister(host: *mut HkAtaHost) {
     drop(handle);
 }
 hk_mod::export_symbol!(hk_ata_host_unregister);
+
+hk_ata_abi::ata_syms!(@verify_exports(self));

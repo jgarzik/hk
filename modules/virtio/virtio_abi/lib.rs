@@ -199,69 +199,97 @@ pub struct HkVirtioDriverOps {
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
-#[cfg(not(test))]
-unsafe extern "C" {
-    pub fn hk_virtio_register_device(
-        parent: *const HkDevice,
-        device_id: u32,
-        vendor_id: u32,
-        ops: *const HkVirtioTransportOps,
-        err_out: *mut i32,
-    ) -> *mut HkVirtioDev;
-    pub fn hk_virtio_unregister_device(vdev: *mut HkVirtioDev);
-    pub fn hk_virtio_register_driver(
-        name: *const u8,
-        name_len: usize,
-        mod_name: *const u8,
-        mod_name_len: usize,
-        ids: *const HkVirtioId,
-        id_count: usize,
-        owner: *const hk_mod::drv_abi::HkModWeak,
-        ops: *const HkVirtioDriverOps,
-        err_out: *mut i32,
-    ) -> *mut HkVirtioDrv;
-    pub fn hk_virtio_unregister_driver(drv: *mut HkVirtioDrv);
+#[doc(hidden)]
+pub use hk_mod as __hk_mod;
 
-    pub fn hk_virtio_dev_get(vdev: *const HkVirtioDev) -> *mut HkVirtioDev;
-    pub fn hk_virtio_dev_put(vdev: *mut HkVirtioDev);
-    pub fn hk_virtio_dev_id(vdev: *const HkVirtioDev) -> u32;
-    pub fn hk_virtio_dev_vendor(vdev: *const HkVirtioDev) -> u32;
-    pub fn hk_virtio_dev_bus_id(vdev: *const HkVirtioDev, buf: *mut u8, cap: usize) -> usize;
-    pub fn hk_virtio_dev_dma_mask(vdev: *const HkVirtioDev) -> u64;
-    pub fn hk_virtio_dev_features(vdev: *const HkVirtioDev) -> u64;
-    pub fn hk_virtio_dev_status(vdev: *const HkVirtioDev) -> u8;
-    pub fn hk_virtio_dev_reset(vdev: *const HkVirtioDev) -> i32;
-    pub fn hk_virtio_dev_ready(vdev: *const HkVirtioDev);
-    pub fn hk_virtio_dev_num_queues(vdev: *const HkVirtioDev) -> u16;
-    pub fn hk_virtio_dev_config_generation(vdev: *const HkVirtioDev) -> u8;
-    pub fn hk_virtio_dev_cfg_read(vdev: *const HkVirtioDev, off: u32, buf: *mut u8, len: usize);
-    pub fn hk_virtio_dev_cfg_write(vdev: *const HkVirtioDev, off: u32, buf: *const u8, len: usize);
-    pub fn hk_virtio_dev_alloc_vectors(
-        vdev: *const HkVirtioDev,
-        cpus: *const u32,
-        nr_cpus: usize,
-        msix_out: *mut bool,
-    ) -> i32;
-    pub fn hk_virtio_dev_msix(vdev: *const HkVirtioDev) -> bool;
-    pub fn hk_virtio_dev_setup_vq(
-        vdev: *const HkVirtioDev,
-        index: u16,
-        cb: bool,
-        out: *mut HkVirtqueueInfo,
-    ) -> i32;
-    pub fn hk_virtio_dev_del_vqs(
-        vdev: *const HkVirtioDev,
-        mems: *const HkVqMem,
-        count: usize,
-    ) -> i32;
-    pub fn hk_virtio_dev_request_irq(
-        vdev: *const HkVirtioDev,
-        ops: *const HkVirtioIrqOps,
-        irq_out: *mut u32,
-    ) -> i32;
-    pub fn hk_virtio_dev_free_irq(vdev: *const HkVirtioDev);
-    pub fn hk_virtio_dev_irqs(vdev: *const HkVirtioDev) -> u64;
+/// Single-source C-ABI symbol table exported by `virtio.ko` (`__ksymtab`).
+#[macro_export]
+macro_rules! virtio_syms {
+    ($($mode:tt)+) => {
+        $crate::__hk_mod::__hk_abi::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_virtio_register_device(
+                parent: *const $crate::__hk_mod::drv_abi::HkDevice,
+                device_id: u32,
+                vendor_id: u32,
+                ops: *const $crate::HkVirtioTransportOps,
+                err_out: *mut i32,
+            ) -> *mut $crate::HkVirtioDev;
+            unsafe fn hk_virtio_unregister_device(vdev: *mut $crate::HkVirtioDev);
+            unsafe fn hk_virtio_register_driver(
+                name: *const u8,
+                name_len: usize,
+                mod_name: *const u8,
+                mod_name_len: usize,
+                ids: *const $crate::HkVirtioId,
+                id_count: usize,
+                owner: *const $crate::__hk_mod::drv_abi::HkModWeak,
+                ops: *const $crate::HkVirtioDriverOps,
+                err_out: *mut i32,
+            ) -> *mut $crate::HkVirtioDrv;
+            unsafe fn hk_virtio_unregister_driver(drv: *mut $crate::HkVirtioDrv);
+
+            unsafe fn hk_virtio_dev_get(
+                vdev: *const $crate::HkVirtioDev,
+            ) -> *mut $crate::HkVirtioDev;
+            unsafe fn hk_virtio_dev_put(vdev: *mut $crate::HkVirtioDev);
+            unsafe fn hk_virtio_dev_id(vdev: *const $crate::HkVirtioDev) -> u32;
+            unsafe fn hk_virtio_dev_vendor(vdev: *const $crate::HkVirtioDev) -> u32;
+            unsafe fn hk_virtio_dev_bus_id(
+                vdev: *const $crate::HkVirtioDev,
+                buf: *mut u8,
+                cap: usize,
+            ) -> usize;
+            unsafe fn hk_virtio_dev_dma_mask(vdev: *const $crate::HkVirtioDev) -> u64;
+            unsafe fn hk_virtio_dev_features(vdev: *const $crate::HkVirtioDev) -> u64;
+            unsafe fn hk_virtio_dev_status(vdev: *const $crate::HkVirtioDev) -> u8;
+            unsafe fn hk_virtio_dev_reset(vdev: *const $crate::HkVirtioDev) -> i32;
+            unsafe fn hk_virtio_dev_ready(vdev: *const $crate::HkVirtioDev);
+            unsafe fn hk_virtio_dev_num_queues(vdev: *const $crate::HkVirtioDev) -> u16;
+            unsafe fn hk_virtio_dev_config_generation(vdev: *const $crate::HkVirtioDev) -> u8;
+            unsafe fn hk_virtio_dev_cfg_read(
+                vdev: *const $crate::HkVirtioDev,
+                off: u32,
+                buf: *mut u8,
+                len: usize,
+            );
+            unsafe fn hk_virtio_dev_cfg_write(
+                vdev: *const $crate::HkVirtioDev,
+                off: u32,
+                buf: *const u8,
+                len: usize,
+            );
+            unsafe fn hk_virtio_dev_alloc_vectors(
+                vdev: *const $crate::HkVirtioDev,
+                cpus: *const u32,
+                nr_cpus: usize,
+                msix_out: *mut bool,
+            ) -> i32;
+            unsafe fn hk_virtio_dev_msix(vdev: *const $crate::HkVirtioDev) -> bool;
+            unsafe fn hk_virtio_dev_setup_vq(
+                vdev: *const $crate::HkVirtioDev,
+                index: u16,
+                cb: bool,
+                out: *mut $crate::HkVirtqueueInfo,
+            ) -> i32;
+            unsafe fn hk_virtio_dev_del_vqs(
+                vdev: *const $crate::HkVirtioDev,
+                mems: *const $crate::HkVqMem,
+                count: usize,
+            ) -> i32;
+            unsafe fn hk_virtio_dev_request_irq(
+                vdev: *const $crate::HkVirtioDev,
+                ops: *const $crate::HkVirtioIrqOps,
+                irq_out: *mut u32,
+            ) -> i32;
+            unsafe fn hk_virtio_dev_free_irq(vdev: *const $crate::HkVirtioDev);
+            unsafe fn hk_virtio_dev_irqs(vdev: *const $crate::HkVirtioDev) -> u64;
+        }
+    };
 }
+
+#[cfg(not(test))]
+virtio_syms!(@extern_imports);
 
 // ============================================================================
 // Safe Rust client wrappers for virtio device drivers (virtio_blk, virtio_net)

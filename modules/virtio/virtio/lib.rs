@@ -898,6 +898,8 @@ pub unsafe extern "C" fn hk_virtio_dev_irqs(vdev: *const HkVirtioDev) -> u64 {
     .unwrap_or(0)
 }
 
+hk_virtio_abi::virtio_syms!(@verify_exports(crate));
+
 #[cfg(not(test))]
 mod ksym {
     use super::*;

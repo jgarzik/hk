@@ -1759,6 +1759,8 @@ pub mod ko {
     }
     hk_mod::export_symbol!(hk_usb_urb_actual_length);
 
+    hk_usb_abi::usb_syms!(@verify_exports(self));
+
     // ========================================================================
     // Module lifecycle (`mod_init` / `mod_exit`)
     // ========================================================================
