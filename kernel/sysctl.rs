@@ -472,6 +472,7 @@ pub fn read(e: &Entry) -> Result<Vec<u8>, KernelError> {
 pub fn tables() -> &'static [&'static [Ctl]] {
     static TABLES: &[&[Ctl]] = &[
         crate::mm::alloc::frame_alloc::VM_CTLS,
+        crate::mm::reclaim::vmscan::VMSCAN_CTLS,
         crate::mm::cache::writeback::WB_CTLS,
         crate::mm::MM_CTLS,
         crate::mm::cache::memfd::MEMFD_CTLS,

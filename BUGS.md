@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **mm: vm.swappiness is registered in `mm/alloc/frame_alloc.rs`** (C5).
-  `VM_CTLS` (`mm/alloc/frame_alloc.rs`) registers vm/swappiness through
-  pub `vmscan::swappiness`/`set_swappiness`, which exist for that table;
-  other vm sysctls sit with their owners (`WB_CTLS`, `MEMFD_CTLS`,
-  `MM_CTLS`). Move the entry into a vmscan-owned table; make the
-  accessors private.
 - **task: `task/mod.rs` is a grab bag beyond `Task`** (C5). It holds
   uapi modules (`clone_flags`, `wait_options`, `prctl_ops`, `dumpable`,
   `pf`, `tif`), the SCHED_* constants and policy helpers, `Fd`,

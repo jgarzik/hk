@@ -360,29 +360,17 @@ pub struct MemoryStats {
     pub free_bytes: u64,
 }
 
-/// /proc/sys/vm files of the page allocator and reclaim subsystem
-pub static VM_CTLS: &[crate::sysctl::Ctl] = &[
-    crate::sysctl::Ctl::ints(
-        "vm/min_free_kbytes",
-        0o644,
-        || alloc::vec![crate::FRAME_ALLOCATOR.min_free_kbytes() as i64],
-        |v| {
-            crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
-            crate::FRAME_ALLOCATOR.set_min_free_kbytes(v[0] as usize);
-            Ok(())
-        },
-    ),
-    crate::sysctl::Ctl::ints(
-        "vm/swappiness",
-        0o644,
-        || alloc::vec![crate::mm::reclaim::vmscan::swappiness() as i64],
-        |v| {
-            crate::sysctl::range(v[0], 0, 200)?;
-            crate::mm::reclaim::vmscan::set_swappiness(v[0] as u64);
-            Ok(())
-        },
-    ),
-];
+/// /proc/sys/vm files of the page allocator
+pub static VM_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::ints(
+    "vm/min_free_kbytes",
+    0o644,
+    || alloc::vec![crate::FRAME_ALLOCATOR.min_free_kbytes() as i64],
+    |v| {
+        crate::sysctl::range(v[0], 0, i64::from(i32::MAX))?;
+        crate::FRAME_ALLOCATOR.set_min_free_kbytes(v[0] as usize);
+        Ok(())
+    },
+)];
 
 #[cfg(test)]
 mod tests {

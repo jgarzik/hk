@@ -53,14 +53,26 @@ pub const DEF_PRIORITY: usize = 12;
 static SWAPPINESS: AtomicU64 = AtomicU64::new(60);
 
 /// Current `vm.swappiness` setting
-pub fn swappiness() -> u64 {
+fn swappiness() -> u64 {
     SWAPPINESS.load(Ordering::Relaxed)
 }
 
 /// Update `vm.swappiness` (0..=200)
-pub fn set_swappiness(v: u64) {
+fn set_swappiness(v: u64) {
     SWAPPINESS.store(v.min(200), Ordering::Relaxed);
 }
+
+/// /proc/sys/vm files of page reclaim
+pub static VMSCAN_CTLS: &[crate::sysctl::Ctl] = &[crate::sysctl::Ctl::ints(
+    "vm/swappiness",
+    0o644,
+    || alloc::vec![swappiness() as i64],
+    |v| {
+        crate::sysctl::range(v[0], 0, 200)?;
+        set_swappiness(v[0] as u64);
+        Ok(())
+    },
+)];
 
 /// Unified outcome of attempting to reclaim one isolated folio
 /// (Linux `shrink_folio_list`)
