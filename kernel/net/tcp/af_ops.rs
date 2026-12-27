@@ -198,7 +198,7 @@ pub trait TcpAfOps: Send + Sync {
 }
 
 /// Extract an IPv4 address from `IpAddr::V4` or IPv4-mapped `IpAddr::V6(::ffff:a.b.c.d)`.
-pub(crate) fn as_v4_or_mapped(a: IpAddr) -> Option<Ipv4Addr> {
+fn as_v4_or_mapped(a: IpAddr) -> Option<Ipv4Addr> {
     match a {
         IpAddr::V4(v4) => Some(v4),
         IpAddr::V6(v6) => v6.to_ipv4_mapped(),
@@ -225,7 +225,7 @@ pub static IPV6_MAPPED: Ipv6Mapped = Ipv6Mapped;
 
 /// Save echoed IPv4 options from an incoming TCP segment (Linux
 /// `tcp_v4_save_options`): None if no options or echoing fails.
-pub(crate) fn save_ip_opts_v4(net: &NetNamespace, skb: &SkBuff) -> Option<IpOptions> {
+fn save_ip_opts_v4(net: &NetNamespace, skb: &SkBuff) -> Option<IpOptions> {
     let opt = skb.v4().map(|m| m.opt).filter(|o| o.optlen != 0)?;
     let iph = skb.network_view()?.head();
     let o = crate::net::inet::options::echo(iph, &opt, &|a| net.fib.addr_type(a)).ok()?;
@@ -234,7 +234,7 @@ pub(crate) fn save_ip_opts_v4(net: &NetNamespace, skb: &SkBuff) -> Option<IpOpti
 
 /// The largest skb IPv4 TCP gives `dev` (Linux `sk_setup_caps`): always of
 /// many segments, which the stack cuts up for a device that cannot.
-pub(crate) fn gso_max_v4(dev: &crate::net::NetDevice) -> cb::GsoMax {
+fn gso_max_v4(dev: &crate::net::NetDevice) -> cb::GsoMax {
     use crate::net::core::device::gso::{GSO_IPV4_MAX_SIZE_I, GSO_LEGACY_MAX_SIZE, GSO_MAX_SEGS_I};
     /// Linux MAX_TCP_HEADER (L1_CACHE_ALIGN(128 + MAX_HEADER))
     const MAX_TCP_HEADER: u32 = 320;
@@ -247,7 +247,7 @@ pub(crate) fn gso_max_v4(dev: &crate::net::NetDevice) -> cb::GsoMax {
 }
 
 /// Route and send an IPv4 TCP `skb` (its TCP header already on) to `t`.
-pub(crate) fn send_v4(
+fn send_v4(
     net: &NetNamespace,
     t: &Tuple,
     skb: Box<SkBuff>,
@@ -280,7 +280,7 @@ pub(crate) fn send_v4(
 
 /// Transmit a header-only IPv4 segment `seg` on `t`, allocated `GFP_ATOMIC`
 /// (Linux `tcp_v4_send_reset`'s `ip_send_unicast_reply`).
-pub(crate) fn xmit_v4(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif: u32) {
+fn xmit_v4(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif: u32) {
     if let Some(skb) = output::build(seg, t, Gfp::ATOMIC) {
         let _ = send_v4(net, t, skb, p, oif);
     }
@@ -288,7 +288,7 @@ pub(crate) fn xmit_v4(net: &NetNamespace, t: &Tuple, seg: &Seg, p: IpParams, oif
 
 /// RFC 6528 initial sequence number for IPv4: keyed hash of the tuple plus a
 /// 64 ns clock (Linux `secure_tcp_seq`).
-pub(crate) fn isn_v4(t: &Tuple) -> Seq {
+fn isn_v4(t: &Tuple) -> Seq {
     let t = t.canonical();
     let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let w = [
@@ -301,7 +301,7 @@ pub(crate) fn isn_v4(t: &Tuple) -> Seq {
 
 /// Timestamp offset of an IPv4 connection (Linux `secure_tcp_seq_and_ts_off`:
 /// keyed hash of the four-tuple, RFC 7323 7.1).
-pub(crate) fn ts_off_v4(t: &Tuple) -> u32 {
+fn ts_off_v4(t: &Tuple) -> u32 {
     let t = t.canonical();
     let (laddr, raddr) = t.v4_addrs().unwrap_or_default();
     let w = [
@@ -312,7 +312,7 @@ pub(crate) fn ts_off_v4(t: &Tuple) -> u32 {
 }
 
 /// Route an IPv4 socket from `saddr:sport` to `daddr:dport`.
-pub(crate) fn route_v4(
+fn route_v4(
     sk: &TcpSock,
     (saddr, sport): (Ipv4Addr, u16),
     (daddr, dport): (Ipv4Addr, u16),
@@ -327,11 +327,7 @@ pub(crate) fn route_v4(
 
 /// Transmit an IPv4 TCP segment on `sk` (shared by `IPV4_SPECIFIC` and
 /// `IPV6_MAPPED`).
-pub(crate) fn queue_xmit_v4(
-    sk: &TcpSock,
-    mut skb: Box<SkBuff>,
-    confirm: &mut bool,
-) -> Result<(), TxErr> {
+fn queue_xmit_v4(sk: &TcpSock, mut skb: Box<SkBuff>, confirm: &mut bool) -> Result<(), TxErr> {
     let t = sk.cur_tuple().ok_or(TxErr::Failed)?;
     let (_, raddr) = t.v4_addrs().ok_or(TxErr::Failed)?;
     // Linux __ip_queue_xmit: ip_select_ident_segs(gso_segs)
@@ -558,7 +554,7 @@ impl TcpAfOps for Ipv4Specific {
 /// the tuple (Linux: the flowi6 fields `inet6_csk_xmit` and
 /// `tcp_v6_send_response` fill, with `ip6_xmit`'s tclass and hop limit)
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Tx6 {
+struct Tx6 {
     pub oif: u32,
     /// None: the route's hop limit
     pub hops: Option<u8>,
@@ -569,12 +565,7 @@ pub(crate) struct Tx6 {
 
 /// Route and transmit an IPv6 TCP `skb` (its TCP header and checksum already
 /// written) to `t`.
-pub(crate) fn send_v6(
-    net: &NetNamespace,
-    t: &Tuple,
-    skb: Box<SkBuff>,
-    x: &Tx6,
-) -> Result<(), SendErr> {
+fn send_v6(net: &NetNamespace, t: &Tuple, skb: Box<SkBuff>, x: &Tx6) -> Result<(), SendErr> {
     let t = t.canonical();
     let Some((laddr, raddr)) = t.v6_addrs() else {
         return Err(SendErr::NoRoute);
@@ -612,7 +603,7 @@ pub(crate) fn send_v6(
 }
 
 /// Transmit a header-only IPv6 segment `seg` on `t`, allocated `GFP_ATOMIC`.
-pub(crate) fn xmit_v6(net: &NetNamespace, t: &Tuple, seg: &Seg, x: &Tx6) {
+fn xmit_v6(net: &NetNamespace, t: &Tuple, seg: &Seg, x: &Tx6) {
     if let Some(skb) = output::build(seg, t, Gfp::ATOMIC) {
         let _ = send_v6(net, t, skb, x);
     }
@@ -637,14 +628,14 @@ fn v6_tuple_words(t: &Tuple) -> [u64; 5] {
 }
 
 /// RFC 6528 initial sequence number for IPv6 (Linux `secure_tcpv6_seq`).
-pub(crate) fn isn_v6(t: &Tuple) -> Seq {
+fn isn_v6(t: &Tuple) -> Seq {
     let w = v6_tuple_words(t);
     let h = crate::net::inet::port::secure_hash(0x7463_7036_7365, &w) as u32;
     Seq::new(h.wrapping_add((crate::time::monotonic_ns() >> 6) as u32))
 }
 
 /// RFC 7323 timestamp offset for an IPv6 connection (Linux `secure_tcpv6_ts_off`).
-pub(crate) fn ts_off_v6(t: &Tuple) -> u32 {
+fn ts_off_v6(t: &Tuple) -> u32 {
     let w = v6_tuple_words(t);
     crate::net::inet::port::secure_hash(0x7463_7036_7473, &w) as u32
 }

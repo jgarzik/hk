@@ -1645,7 +1645,7 @@ impl TcpCb {
         self.send_with_gfp(pf, max, Gfp::KERNEL, fill)
     }
 
-    pub fn send_with_gfp(
+    fn send_with_gfp(
         &mut self,
         pf: &mut PageFrag,
         max: usize,
@@ -1972,7 +1972,7 @@ impl TcpCb {
     /// (sk_eat_skb), and the window may open: a window update goes out
     /// when it grew enough (Linux tcp_cleanup_rbuf). Returns the bytes
     /// stored, Err if a fault stored none.
-    pub fn recv_with(
+    fn recv_with(
         &mut self,
         skip: usize,
         max: usize,
@@ -2416,7 +2416,7 @@ impl TcpCb {
     }
 
     /// Cancel every timer
-    pub(super) fn stop_timers(&mut self) {
+    fn stop_timers(&mut self) {
         self.live.tmr.set(None);
         self.live.wait_at.set(None);
         // Linux inet_csk_clear_xmit_timers: no ACK is owed any more

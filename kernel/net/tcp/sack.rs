@@ -79,7 +79,7 @@ impl Dsack {
 }
 
 /// Linux tcp_sack_extend: grow `sp` over [`seq`, `end`) if they touch
-pub(super) fn sack_extend(sp: &mut (Seq, Seq), seq: Seq, end: Seq) -> bool {
+fn sack_extend(sp: &mut (Seq, Seq), seq: Seq, end: Seq) -> bool {
     if seq.before_eq(sp.1) && sp.0.before_eq(end) {
         if seq.before(sp.0) {
             sp.0 = seq;
@@ -104,7 +104,7 @@ impl TcpCb {
     }
 
     /// Count a D-SACK started for [`seq`, ..) (Linux tcp_dsack_set's MIB)
-    pub(super) fn dsack_count(&self, seq: Seq) {
+    fn dsack_count(&self, seq: Seq) {
         self.net_stat(if seq.before(self.rcv_nxt) {
             LINUX_MIB_TCPDSACKOLDSENT
         } else {

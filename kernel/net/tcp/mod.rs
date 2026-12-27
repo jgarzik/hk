@@ -60,7 +60,7 @@ pub mod ack;
 pub mod af_ops;
 pub mod buf;
 pub mod cb;
-pub mod collapse;
+mod collapse;
 pub mod cong;
 mod connect;
 pub mod cubic;

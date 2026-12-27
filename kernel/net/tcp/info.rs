@@ -22,7 +22,7 @@ const OPT_SACK: u8 = 2;
 const OPT_WSCALE: u8 = 4;
 use super::cong::INFINITE_SSTHRESH;
 /// sizeof(struct tcp_info)
-pub const INFO_LEN: usize = 280;
+const INFO_LEN: usize = 280;
 
 /// Linux secs_to_retrans with TCP_TIMEOUT_INIT and TCP_RTO_MAX (s)
 pub fn secs_to_retrans(secs: i32) -> u8 {

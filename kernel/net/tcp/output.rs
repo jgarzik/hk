@@ -570,7 +570,7 @@ impl TcpCb {
     /// only when `ack_check` (Linux tcp_ack_snd_check after
     /// tcp_data_snd_check). Err if a segment was stopped by something
     /// other than the windows: it stays at the send queue's head
-    pub(super) fn xmit_inner(
+    fn xmit_inner(
         &mut self,
         now: u64,
         push: Push,
@@ -1292,7 +1292,7 @@ impl TcpCb {
     /// Something to send and nothing in flight, yet nothing went out
     /// (zero window, a partial segment held by cork/Nagle, or no
     /// memory): arm the probe timer (Linux tcp_check_probe_timer)
-    pub(super) fn check_persist(&mut self, now: u64) {
+    fn check_persist(&mut self, now: u64) {
         if self.may_send()
             && self.send_head()
             && self.snd_una == self.snd_max
@@ -1561,7 +1561,7 @@ pub fn build(h: &Seg, t: &Tuple, gfp: Gfp) -> Option<Box<SkBuff>> {
 }
 
 /// Complete an IPv6 TCP segment header (ports and IPv6 pseudo-header checksum).
-pub fn finish_hdr6(
+fn finish_hdr6(
     skb: &mut SkBuff,
     laddr: crate::net::Ipv6Addr,
     lport: u16,

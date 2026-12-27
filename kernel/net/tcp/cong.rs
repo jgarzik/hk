@@ -102,7 +102,7 @@ impl CongOps for Reno {
 }
 
 /// Linux tcp_reno_cong_avoid
-pub fn reno_cong_avoid(tp: &mut TcpCb, _ack: Seq, mut acked: u32) {
+fn reno_cong_avoid(tp: &mut TcpCb, _ack: Seq, mut acked: u32) {
     let c = &mut tp.cong;
     if !c.cwnd_limited() {
         return;
@@ -118,7 +118,7 @@ pub fn reno_cong_avoid(tp: &mut TcpCb, _ack: Seq, mut acked: u32) {
 }
 
 /// Linux tcp_reno_ssthresh: half the window, at least 2
-pub fn reno_ssthresh(tp: &mut TcpCb) -> u32 {
+fn reno_ssthresh(tp: &mut TcpCb) -> u32 {
     (tp.cong.snd_cwnd() >> 1).max(2)
 }
 
@@ -532,7 +532,7 @@ impl TcpCb {
     /// Sending again after `delta` ms with nothing in flight (Linux
     /// tcp_cwnd_restart): halve per RTO idle, not below the initial
     /// window
-    pub(super) fn cwnd_restart(&mut self, delta: u64) {
+    fn cwnd_restart(&mut self, delta: u64) {
         let rto = self.rto_cur();
         let mut cwnd = self.cong.snd_cwnd();
         let restart = INIT_CWND.min(cwnd);

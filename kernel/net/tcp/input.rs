@@ -400,7 +400,7 @@ impl TcpCb {
 
     /// Linux __tcp_fast_path_on: predict segments with our header
     /// length, ACK alone and the window field `wnd`
-    pub(super) fn fast_path_on(&mut self, wnd: u32) {
+    fn fast_path_on(&mut self, wnd: u32) {
         self.pred_flags = ((self.tcp_header_len() / 4) << 28) | (u32::from(flags::ACK) << 16) | wnd;
     }
 

@@ -136,7 +136,7 @@ pub fn enter_pressure() -> bool {
 
 /// Linux tcp_leave_memory_pressure: how long it lasted (ms), for the
 /// one caller that ended it
-pub fn leave_pressure() -> Option<u64> {
+fn leave_pressure() -> Option<u64> {
     if PRESSURE.load(Ordering::Relaxed) == 0 {
         return None;
     }
@@ -162,7 +162,7 @@ pub fn orphans() -> usize {
 /// Linux tcp_too_many_orphans: the cached orphan count, doubled
 /// `shift` times for a connection that looks dead, past
 /// tcp_max_orphans
-pub fn too_many_orphans(shift: u32) -> bool {
+fn too_many_orphans(shift: u32) -> bool {
     let n = ORPHAN_CACHE.load(Ordering::Relaxed) as i64;
     (n << shift) > i64::from(MAX_ORPHANS.load(Ordering::Relaxed))
 }

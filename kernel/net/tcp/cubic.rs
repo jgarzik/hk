@@ -175,7 +175,7 @@ impl Bictcp {
 
     /// cubictcp_recalc_ssthresh: the epoch ends; Wmax with fast
     /// convergence
-    pub fn recalc_ssthresh(&mut self, cwnd: u32) -> u32 {
+    fn recalc_ssthresh(&mut self, cwnd: u32) -> u32 {
         self.epoch_start = 0;
         if cwnd < self.last_max_cwnd && FAST_CONVERGENCE {
             self.last_max_cwnd = cwnd.wrapping_mul(BETA_SCALE + BETA) / (2 * BETA_SCALE);
@@ -187,7 +187,7 @@ impl Bictcp {
 
     /// cubictcp_cwnd_event_tx_start: idle for `delta` jiffies up to
     /// `now`: the epoch shifts to keep cwnd on the curve
-    pub fn tx_start(&mut self, delta: i32, now: u32) {
+    fn tx_start(&mut self, delta: i32, now: u32) {
         if self.epoch_start != 0 && delta > 0 {
             self.epoch_start = self.epoch_start.wrapping_add(delta as u32);
             if (now.wrapping_sub(self.epoch_start) as i32) < 0 {
@@ -204,7 +204,7 @@ fn fls64(a: u64) -> u32 {
 
 /// Cube root by table lookup and one Newton-Raphson step (Linux
 /// cubic_root; average error about 0.195%)
-pub fn cubic_root(a: u64) -> u32 {
+fn cubic_root(a: u64) -> u32 {
     // cbrt(x) MSB values for x MSB values in [0..63]: v = cbrt(x << 18)
     // - 1, cbrt(x) = (v[x] + 10) >> 6 (Willy Tarreau)
     const V: [u8; 64] = [

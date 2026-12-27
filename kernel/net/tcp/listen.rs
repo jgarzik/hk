@@ -77,7 +77,7 @@ impl TcpSock {
 
     /// Effective output interface for a passive-open request/child on `t`
     /// received on `iif` (`SO_BINDTODEVICE`, else `iif` for link-local IPv6).
-    pub(super) fn listen_oif(&self, t: &Tuple, iif: u32) -> u32 {
+    fn listen_oif(&self, t: &Tuple, iif: u32) -> u32 {
         let bif = self.oif();
         if bif != 0 {
             bif
@@ -215,12 +215,7 @@ impl TcpSock {
     /// that, whether a backup key matched (TCPFastOpenPassiveAltKey),
     /// and the primary key's cookie (Linux valid_foc), which the
     /// SYN-ACK carries unless a child made with the primary key answers
-    pub(super) fn try_fastopen(
-        &self,
-        s: &SegIn,
-        t: &Tuple,
-        opts: &cb::Opts,
-    ) -> (bool, bool, Option<cb::Foc>) {
+    fn try_fastopen(&self, s: &SegIn, t: &Tuple, opts: &cb::Opts) -> (bool, bool, Option<cb::Foc>) {
         let net = &self.sk.net;
         if s.foc.is_some_and(|f| f.len == 0) {
             net.mib.net.inc(LINUX_MIB_TCPFASTOPENCOOKIEREQD);
@@ -265,7 +260,7 @@ impl TcpSock {
 
     /// Linux tcp_fastopen_queue_check: TCP_FASTOPEN set and fewer Fast
     /// Open children than it allows (else TCPFastOpenListenOverflow)
-    pub(super) fn fastopen_room(&self) -> bool {
+    fn fastopen_room(&self) -> bool {
         let max = self.live.fastopen.get();
         if max == 0 {
             return false;
@@ -378,7 +373,7 @@ impl TcpSock {
     /// Linux tcp_syn_flood_action: the SYN queue is full (or
     /// tcp_syncookies is 2); true if a cookie answers. The first time,
     /// a warning (not with tcp_syncookies 2; net_info_ratelimited)
-    pub(super) fn syn_flood_action(&self, syncookies: u8) -> bool {
+    fn syn_flood_action(&self, syncookies: u8) -> bool {
         let want = syncookies != 0;
         let (mib, msg) = if want {
             (LINUX_MIB_TCPREQQFULLDOCOOKIES, "Sending cookies")
@@ -405,7 +400,7 @@ impl TcpSock {
     /// tcp_conn_request with want_cookie: cookie_init_sequence, counting
     /// SyncookiesSent and noting the overflow, then tcp_v4_send_synack
     /// with TCP_SYNACK_COOKIE)
-    pub(super) fn cookie_synack(&self, s: &SegIn, rq: &Ireq, lc: &ListenCfg, now: u64) {
+    fn cookie_synack(&self, s: &SegIn, rq: &Ireq, lc: &ListenCfg, now: u64) {
         let Ireq {
             t,
             af_ops,

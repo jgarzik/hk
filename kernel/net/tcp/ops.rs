@@ -38,11 +38,7 @@ use crate::util::list::OwnedList;
 use super::*;
 
 /// Linux tcp_recvmsg
-pub(super) fn tcp_recvmsg(
-    s: &TcpSock,
-    m: &mut RecvMsg<'_>,
-    flags: i32,
-) -> Result<usize, KernelError> {
+fn tcp_recvmsg(s: &TcpSock, m: &mut RecvMsg<'_>, flags: i32) -> Result<usize, KernelError> {
     if flags & MSG_ERRQUEUE != 0 {
         return s.af_ops().recv_error(s, m);
     }
@@ -58,7 +54,7 @@ pub(super) fn tcp_recvmsg(
 /// (MSG_TRUNC: count or drop them), applying what consuming them sends
 /// (window updates); SO_PEEK_OFF moves past what was peeked, back over
 /// what was taken (Linux tcp_recvmsg_locked: sk_peek_offset_fwd/bwd)
-pub(super) fn recv_some(
+fn recv_some(
     s: &TcpSock,
     g: &mut Guard<'_>,
     m: &mut RecvMsg<'_>,
@@ -107,7 +103,7 @@ pub(super) fn recv_some(
 /// memory as the owner; wait for data with the socket released
 /// (sk_wait_data); the end conditions are tested owned, with everything
 /// that arrived before them processed. Supports MSG_OOB and SO_OOBINLINE.
-pub(super) fn recvmsg_locked(
+fn recvmsg_locked(
     s: &TcpSock,
     g: &mut Guard<'_>,
     m: &mut RecvMsg<'_>,
@@ -180,7 +176,7 @@ pub(super) fn recvmsg_locked(
 /// bytes (Linux tcp_recvmsg_locked's tail): false to return them, an
 /// error to return instead, true to look again after processing the
 /// backlog or after waiting for data with the socket released
-pub(super) fn recv_wait(
+fn recv_wait(
     s: &TcpSock,
     g: &mut Guard<'_>,
     timeo: &mut u64,
@@ -238,11 +234,7 @@ pub(super) fn recv_wait(
 
 /// sk_stream_wait_connect: wait while the handshake runs, the socket
 /// released while asleep
-pub(super) fn wait_connected(
-    s: &TcpSock,
-    g: &mut Guard<'_>,
-    timeo: &mut u64,
-) -> Result<(), KernelError> {
+fn wait_connected(s: &TcpSock, g: &mut Guard<'_>, timeo: &mut u64) -> Result<(), KernelError> {
     loop {
         if let Some(e) = s.sk.take_err() {
             return Err(e);
@@ -274,11 +266,7 @@ pub(super) fn wait_connected(
 /// One memory wait of a sender (Linux sk_stream_wait_memory with
 /// vm_wait set), the socket released while asleep: EAGAIN without time
 /// left, the signal errno of the whole send timeout if interrupted
-pub(super) fn wait_memory(
-    s: &TcpSock,
-    g: &mut Guard<'_>,
-    timeo: &mut u64,
-) -> Result<(), KernelError> {
+fn wait_memory(s: &TcpSock, g: &mut Guard<'_>, timeo: &mut u64) -> Result<(), KernelError> {
     use crate::net::core::sock::TIMEO_FOREVER;
     s.sk.send_nospace(*timeo);
     // SOCK_NOSPACE, whether it waits or not
@@ -316,11 +304,7 @@ pub(super) fn wait_memory(
 
 /// Linux sk_stream_wait_memory: wait for room in the send buffer, the
 /// socket released while asleep
-pub(super) fn wait_space(
-    s: &TcpSock,
-    g: &mut Guard<'_>,
-    timeo: &mut u64,
-) -> Result<(), KernelError> {
+fn wait_space(s: &TcpSock, g: &mut Guard<'_>, timeo: &mut u64) -> Result<(), KernelError> {
     s.sk.send_nospace(*timeo);
     s.live.nospace.store(true, Ordering::Release);
     let t = *timeo;
@@ -340,11 +324,7 @@ pub(super) fn wait_space(
 }
 
 /// Linux tcp_sendmsg
-pub(super) fn tcp_sendmsg(
-    s: &TcpSock,
-    m: &mut SendMsg<'_>,
-    flags: i32,
-) -> Result<usize, KernelError> {
+fn tcp_sendmsg(s: &TcpSock, m: &mut SendMsg<'_>, flags: i32) -> Result<usize, KernelError> {
     let mut g = s.lock_sock();
     let r = sendmsg_locked(s, &mut g, m, flags);
     drop(g);
@@ -358,7 +338,7 @@ pub(super) fn tcp_sendmsg(
 /// whether none were for want of TCP memory while the send buffer had
 /// room (Linux sk_stream_memory_free at the failed charge); Err if the
 /// connection cannot send or the copy faulted first
-pub(super) fn send_some(
+fn send_some(
     s: &TcpSock,
     g: &mut Guard<'_>,
     m: &mut SendMsg<'_>,
@@ -403,7 +383,7 @@ pub(super) fn send_some(
 /// Linux tcp_sendmsg_locked: queue everything (blocking) or what fits
 /// (non-blocking) as the owner, waiting for the handshake and for room
 /// with the socket released
-pub(super) fn sendmsg_locked(
+fn sendmsg_locked(
     s: &TcpSock,
     g: &mut Guard<'_>,
     m: &mut SendMsg<'_>,
@@ -967,7 +947,7 @@ impl TcpSock {
     }
 
     /// IPPROTO_TCP setsockopt (Linux do_tcp_setsockopt)
-    pub(super) fn set_tcp_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
+    fn set_tcp_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         if opt == TCP_CONGESTION {
             return self.set_congestion(v);
         }
@@ -1058,7 +1038,7 @@ impl TcpSock {
 
     /// TCP_FASTOPEN_KEY: a primary key, or a primary and a backup
     /// (Linux tcp_fastopen_reset_cipher on the socket)
-    pub(super) fn set_fastopen_key(&self, v: OptIn) -> Result<(), KernelError> {
+    fn set_fastopen_key(&self, v: OptIn) -> Result<(), KernelError> {
         if v.len != fastopen::KEY_LEN && v.len != fastopen::KEY_BUF_LEN {
             return Err(KernelError::InvalidArgument);
         }
@@ -1075,7 +1055,7 @@ impl TcpSock {
     /// (Linux tcp_set_congestion_control: the current one is no change;
     /// ENOENT when none matches, EPERM for a restricted one without
     /// CAP_NET_ADMIN)
-    pub(super) fn set_congestion(&self, v: OptIn) -> Result<(), KernelError> {
+    fn set_congestion(&self, v: OptIn) -> Result<(), KernelError> {
         if v.len < 1 {
             return Err(KernelError::InvalidArgument);
         }
@@ -1096,7 +1076,7 @@ impl TcpSock {
     }
 
     /// IPPROTO_TCP getsockopt (Linux do_tcp_getsockopt)
-    pub(super) fn get_tcp_opt(&self, opt: i32) -> Result<OptOut, KernelError> {
+    fn get_tcp_opt(&self, opt: i32) -> Result<OptOut, KernelError> {
         let g = self.lock_sock();
         let o = &g.cb.opts;
         let v = match opt {

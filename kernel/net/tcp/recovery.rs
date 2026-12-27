@@ -113,8 +113,8 @@ impl Default for Rack {
 }
 
 /// net.ipv4.tcp_recovery bits (Linux TCP_RACK_*)
-pub const RACK_STATIC_REO_WND: u8 = 2;
-pub const RACK_NO_DUPTHRESH: u8 = 4;
+const RACK_STATIC_REO_WND: u8 = 2;
+const RACK_NO_DUPTHRESH: u8 = 4;
 /// Recoveries a widened reordering window persists for (Linux
 /// TCP_RACK_RECOVERY_THRESH)
 const RACK_RECOVERY_THRESH: u8 = 16;
@@ -164,7 +164,7 @@ impl TcpCb {
     }
 
     /// Linux tcp_left_out
-    pub(super) fn left_out(&self) -> u32 {
+    fn left_out(&self) -> u32 {
         self.sacked_out + self.lost_out
     }
 
@@ -322,7 +322,7 @@ impl TcpCb {
 
     /// Linux tcp_rack_skb_timeout: us left before the skb sent at `sent`
     /// (us) counts as lost
-    pub(super) fn rack_skb_timeout(&self, sent: u64, reo_wnd: u64) -> i64 {
+    fn rack_skb_timeout(&self, sent: u64, reo_wnd: u64) -> i64 {
         (sent + self.rack.rtt_us + reo_wnd) as i64 - self.tcp_mstamp as i64
     }
 
@@ -448,7 +448,7 @@ impl TcpCb {
     }
 
     /// Linux tcp_any_retrans_done
-    pub(super) fn any_retrans_done(&self) -> bool {
+    fn any_retrans_done(&self) -> bool {
         self.retrans_out != 0
             || self
                 .rtx
@@ -631,7 +631,7 @@ impl TcpCb {
     /// over the round trip while the flight exceeds ssthresh, then send
     /// as much as was delivered (slow start towards ssthresh when
     /// SND.UNA advanced with no new loss)
-    pub(super) fn cwnd_reduction(&mut self, newly_acked_sacked: u32, newly_lost: u32, flg: u32) {
+    fn cwnd_reduction(&mut self, newly_acked_sacked: u32, newly_lost: u32, flg: u32) {
         if newly_acked_sacked == 0 || self.prior_cwnd == 0 {
             return;
         }
@@ -690,7 +690,7 @@ impl TcpCb {
     }
 
     /// Linux tcp_enter_recovery
-    pub(super) fn enter_recovery(&mut self) {
+    fn enter_recovery(&mut self) {
         self.retrans_stamp_cleanup();
         self.net_stat(if self.is_reno() {
             LINUX_MIB_TCPRENORECOVERY
@@ -993,7 +993,7 @@ impl TcpCb {
 
     /// Linux tcp_rto_delta_us: how far in the future the RTO of the
     /// head's last transmission is (us)
-    pub(super) fn rto_delta_us(&self) -> i64 {
+    fn rto_delta_us(&self) -> i64 {
         let sent = self.rtx.first().map_or(self.tcp_mstamp, skb_mstamp_us);
         (self.rto_cur() * 1000) as i64 - self.tcp_mstamp.saturating_sub(sent) as i64
     }

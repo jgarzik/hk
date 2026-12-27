@@ -155,7 +155,7 @@ impl TcpCb {
 
     /// Linux __tcp_adjust_rcv_ssthresh: no SO_RESERVE_MEM, nothing
     /// reserved to keep it up
-    pub(super) fn adjust_rcv_ssthresh_to(&mut self, v: u32) {
+    fn adjust_rcv_ssthresh_to(&mut self, v: u32) {
         self.rcv_ssthresh = self.rcv_ssthresh.min(v);
     }
 
@@ -171,7 +171,7 @@ impl TcpCb {
     /// within `window_clamp`), which then bounds the clamp; stored as
     /// the window offered from RCV.WUP (Linux tp->rcv_wnd), which
     /// `rcv_ssthresh` starts at
-    pub(super) fn select_initial_window(&mut self, space: i64, mss: u32, wscale_ok: bool) {
+    fn select_initial_window(&mut self, space: i64, mss: u32, wscale_ok: bool) {
         let w = initial_window(space, mss, wscale_ok, self.window_clamp, self.cfg.rmem_max);
         self.set_initial_window(w.rcv_wnd, w.wscale, w.clamp);
     }
