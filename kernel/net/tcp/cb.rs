@@ -39,7 +39,7 @@ use core::sync::atomic::AtomicBool;
 use super::ack::Dack;
 use super::cong::Cong;
 use super::handshake::HandshakeState;
-use super::mem;
+use super::mem::{self, MemKind};
 use super::netns::TcpNet;
 use super::ofo::{Ooo, data_end};
 use super::recovery::{CaState, Rack};
@@ -186,13 +186,6 @@ pub const OOW_RATELIMIT: u64 = 500;
 /// Linux TCP_PAWS_WRAP (INT_MAX / USEC_PER_SEC s): TS.Recent older
 /// than this (ms) is not trusted
 pub const PAWS_WRAP: u64 = (i32::MAX as u64 / 1_000_000) * 1000;
-
-/// Which queue a charge is for (Linux SK_MEM_SEND / SK_MEM_RECV)
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MemKind {
-    Send,
-    Recv,
-}
 
 /// Per-namespace knobs a connection uses (sysctls, read at creation)
 #[derive(Clone, Copy, Debug)]
@@ -1084,7 +1077,7 @@ pub struct TcpCb {
     /// Counters (TCP_INFO)
     pub(super) stats: Stats,
     /// Quanta held in the global TCP memory; counts the socket too
-    held: mem::Held,
+    pub(super) held: mem::Held,
     /// The namespace's MIBs, counted in as Linux counts in
     /// sock_net(sk)->mib (None: not counted, unit tests)
     pub mib: Option<Arc<NetMib>>,
@@ -2405,213 +2398,6 @@ impl TcpCb {
         if cond {
             self.net_stat(f);
         }
-    }
-
-    /// Window currently offered (Linux tcp_receive_window)
-    pub fn rcv_wnd(&self) -> u32 {
-        if self.rcv_adv.before(self.rcv_nxt) {
-            0
-        } else {
-            self.rcv_adv.distance(self.rcv_nxt)
-        }
-    }
-
-    /// The window left of the furthest edge ever offered (Linux
-    /// tcp_max_receive_window)
-    pub(super) fn max_rcv_wnd(&self) -> u32 {
-        self.rcv_mwnd_seq.diff(self.rcv_nxt).max(0) as u32
-    }
-
-    /// Window we would offer now (Linux __tcp_select_window): the free
-    /// space up to `rcv_ssthresh`, within the clamp; below half the
-    /// clamped space, receiver SWS avoidance (zero below an MSS
-    /// estimate or 1/16 of the buffer's window); without scaling in
-    /// multiples of the MSS estimate, with scaling rounded up to the
-    /// scale unit
-    pub(super) fn window_now(&mut self) -> u32 {
-        let mut mss = i64::from(self.dack.rcv_mss);
-        let mut free = self.space();
-        let allowed = i64::from(self.full_space());
-        let full = i64::from(self.window_clamp).min(allowed);
-        if mss > full {
-            mss = full;
-            if mss <= 0 {
-                return 0;
-            }
-        }
-        let unit = 1i64 << self.rcv_wscale;
-        if free < full >> 1 {
-            self.live.quick.set(0);
-            if mem::under_pressure() {
-                self.adjust_rcv_ssthresh();
-            }
-            free &= !(unit - 1);
-            if free < allowed >> 4 || free < mss {
-                return 0;
-            }
-        }
-        free = free.min(i64::from(self.rcv_ssthresh));
-        if self.rcv_wscale != 0 {
-            return ((free + unit - 1) & !(unit - 1)) as u32;
-        }
-        // Linux's window is an int: free - mss, negative while free is
-        // below the MSS estimate, compares signed
-        let window = i64::from(self.rcv_wnd_adv() as i32);
-        if window <= free - mss || window > free {
-            (free - free % mss) as u32
-        } else if mss == full && free > window + (full >> 1) {
-            free as u32
-        } else {
-            window as u32
-        }
-    }
-
-    /// Window field for a segment (Linux tcp_select_window): the offered
-    /// right edge moves left only when memory ran out (a scaled window
-    /// rounds up to its unit); records Last.ACK.sent
-    pub(super) fn select_window(&mut self) -> u16 {
-        // Data dropped for memory (Linux ICSK_ACK_NOMEM): a zero window,
-        // recorded, so the reader's progress opens it again
-        // (cleanup_rbuf); what the peer sent within the window offered
-        // before stays acceptable (`rcv_mwnd_seq`)
-        if self.ack_nomem {
-            self.pred_flags = 0;
-            self.rcv_adv = self.rcv_nxt;
-            self.rcv_wup = self.rcv_nxt;
-            return 0;
-        }
-        let unit = 1u32 << self.rcv_wscale;
-        let old = self.rcv_wnd_adv();
-        let cur = self.rcv_wnd();
-        let mut w = self.window_now();
-        if w < cur {
-            // Never shrink: a zero window wanted is not offered yet
-            self.net_stat_if(w == 0, LINUX_MIB_TCPWANTZEROWINDOWADV);
-            w = cur.div_ceil(unit) * unit;
-        }
-        let w = w.min(MAX_WINDOW << self.rcv_wscale);
-        self.rcv_adv = self.rcv_nxt + w;
-        self.rcv_wup = self.rcv_nxt;
-        if self.rcv_adv.after(self.rcv_mwnd_seq) {
-            self.rcv_mwnd_seq = self.rcv_adv;
-        }
-        let field = (w >> self.rcv_wscale) as u16;
-        if field == 0 {
-            // Linux: a zero window turns header prediction off
-            self.pred_flags = 0;
-            self.net_stat_if(old != 0, LINUX_MIB_TCPTOZEROWINDOWADV);
-        } else if old == 0 {
-            self.net_stat(LINUX_MIB_TCPFROMZEROWINDOWADV);
-        }
-        field
-    }
-
-    /// Window field of a SYN or SYN-ACK: the initial window, never
-    /// scaled (RFC 7323 2.2; Linux min(rcv_wnd, 65535))
-    pub(super) fn syn_window(&mut self) -> u16 {
-        self.rcv_wnd_adv().min(MAX_WINDOW) as u16
-    }
-
-    /// The peer's window field of `s` in bytes
-    pub(super) fn seg_wnd(&self, s: &SegIn) -> u32 {
-        if s.has(flags::SYN) {
-            u32::from(s.wnd)
-        } else {
-            u32::from(s.wnd) << self.snd_wscale
-        }
-    }
-
-    /// Truesize in the queues (Linux sk_wmem_queued + sk_rmem_alloc)
-    fn mem_used(&self) -> usize {
-        self.wmem_queued + self.rmem_alloc()
-    }
-
-    /// `size` more bytes fit in the memory already held (Linux: an
-    /// skb's truesize within sk_forward_alloc, header prediction's test)
-    pub(super) fn rmem_fits(&self, size: usize) -> bool {
-        mem::quanta(self.mem_used() + size) <= self.held.get()
-    }
-
-    /// Cover `size` more bytes before queueing them (Linux
-    /// sk_wmem_schedule / sk_rmem_schedule): what the held quanta lack
-    /// is added to the global count first, then checked, and taken back
-    /// on failure (__sk_mem_raise_allocated), so racing connections
-    /// never all pass one check
-    pub(super) fn mem_schedule(&mut self, size: usize, kind: MemKind) -> bool {
-        let need = mem::quanta(self.mem_used() + size);
-        if need <= self.held.get() {
-            return true;
-        }
-        let amt = need - self.held.get();
-        mem::add(amt);
-        if self.mem_raise(mem::allocated(), size, kind) {
-            self.held.set(need);
-            return true;
-        }
-        mem::sub(amt);
-        false
-    }
-
-    /// May the total, `allocated` with this charge in it, stand (Linux
-    /// __sk_mem_raise_allocated)? Under tcp_mem[0] always, leaving
-    /// pressure; past [1] pressure starts; past [2] never, except a
-    /// sender filling its own buffer (suppress_allocation for
-    /// SOCK_STREAM: it cannot wait for memory it is not using). Between,
-    /// when not under pressure, or for a connection under its
-    /// tcp_rmem[0] / tcp_wmem[0] floor or using less than an even share
-    /// of [2]. A sender refused has its buffer moderated
-    /// (sk_stream_moderate_sndbuf).
-    fn mem_raise(&mut self, allocated: usize, size: usize, kind: MemKind) -> bool {
-        if allocated <= mem::limit(0) {
-            if let Some(ms) = mem::leave_pressure() {
-                self.net_add(LINUX_MIB_TCPMEMORYPRESSURESCHRONO, ms);
-            }
-            return true;
-        }
-        if allocated > mem::limit(1) && mem::enter_pressure() {
-            self.net_stat(LINUX_MIB_TCPMEMORYPRESSURES);
-        }
-        if allocated <= mem::limit(2) {
-            let floor = match kind {
-                MemKind::Recv => self.rmem_alloc() < self.cfg.rmem_min as usize,
-                MemKind::Send => self.wmem_queued < self.cfg.wmem_min as usize,
-            };
-            if floor {
-                return true;
-            }
-            if !mem::under_pressure() || mem::limit(2) > mem::sockets() * self.held.get() {
-                return true;
-            }
-        }
-        // suppress_allocation
-        if kind != MemKind::Send {
-            return false;
-        }
-        self.moderate_sndbuf();
-        self.wmem_queued + size >= self.sndbuf as usize
-    }
-
-    /// Charge `size` more bytes without a limit (Linux
-    /// sk_forced_mem_schedule)
-    pub(super) fn mem_force(&mut self, size: usize) {
-        let need = mem::quanta(self.mem_used() + size);
-        if need > self.held.get() {
-            mem::add(need - self.held.get());
-            self.held.set(need);
-        }
-    }
-
-    /// Settle the held quanta on the queues (Linux sk_mem_uncharge +
-    /// sk_mem_reclaim; up only for a charge already granted or forced,
-    /// sk_forced_mem_schedule)
-    pub(super) fn mem_settle(&mut self) {
-        let now = mem::quanta(self.mem_used());
-        if now >= self.held.get() {
-            mem::add(now - self.held.get());
-        } else {
-            mem::sub(self.held.get() - now);
-        }
-        self.held.set(now);
     }
 
     /// Earliest deadline the caller must call `on_timer` at

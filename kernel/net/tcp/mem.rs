@@ -17,7 +17,9 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
+use super::cb::TcpCb;
 use crate::net::core::proto_mem::ProtoMem;
+use crate::net::mib::{LINUX_MIB_TCPMEMORYPRESSURES, LINUX_MIB_TCPMEMORYPRESSURESCHRONO};
 use crate::time::timer::TimerList;
 use crate::util::error::KernelError;
 
@@ -259,6 +261,108 @@ pub fn sysctl_show() -> Vec<i64> {
 /// negative values are EINVAL)
 pub fn sysctl_store(v: &[i64]) -> Result<(), KernelError> {
     MEM.sysctl_store(v)
+}
+
+/// Which queue a charge is for (Linux SK_MEM_SEND / SK_MEM_RECV)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MemKind {
+    Send,
+    Recv,
+}
+
+impl TcpCb {
+    /// Truesize in the queues (Linux sk_wmem_queued + sk_rmem_alloc)
+    pub(super) fn mem_used(&self) -> usize {
+        self.wmem_queued + self.rmem_alloc()
+    }
+
+    /// `size` more bytes fit in the memory already held (Linux: an
+    /// skb's truesize within sk_forward_alloc, header prediction's test)
+    pub(super) fn rmem_fits(&self, size: usize) -> bool {
+        quanta(self.mem_used() + size) <= self.held.get()
+    }
+
+    /// Cover `size` more bytes before queueing them (Linux
+    /// sk_wmem_schedule / sk_rmem_schedule): what the held quanta lack
+    /// is added to the global count first, then checked, and taken back
+    /// on failure (__sk_mem_raise_allocated), so racing connections
+    /// never all pass one check
+    pub(super) fn mem_schedule(&mut self, size: usize, kind: MemKind) -> bool {
+        let need = quanta(self.mem_used() + size);
+        if need <= self.held.get() {
+            return true;
+        }
+        let amt = need - self.held.get();
+        add(amt);
+        if self.mem_raise(allocated(), size, kind) {
+            self.held.set(need);
+            return true;
+        }
+        sub(amt);
+        false
+    }
+
+    /// May the total, `allocated` with this charge in it, stand (Linux
+    /// __sk_mem_raise_allocated)? Under tcp_mem[0] always, leaving
+    /// pressure; past [1] pressure starts; past [2] never, except a
+    /// sender filling its own buffer (suppress_allocation for
+    /// SOCK_STREAM: it cannot wait for memory it is not using). Between,
+    /// when not under pressure, or for a connection under its
+    /// tcp_rmem[0] / tcp_wmem[0] floor or using less than an even share
+    /// of [2]. A sender refused has its buffer moderated
+    /// (sk_stream_moderate_sndbuf).
+    fn mem_raise(&mut self, cur_allocated: usize, size: usize, kind: MemKind) -> bool {
+        if cur_allocated <= limit(0) {
+            if let Some(ms) = leave_pressure() {
+                self.net_add(LINUX_MIB_TCPMEMORYPRESSURESCHRONO, ms);
+            }
+            return true;
+        }
+        if cur_allocated > limit(1) && enter_pressure() {
+            self.net_stat(LINUX_MIB_TCPMEMORYPRESSURES);
+        }
+        if cur_allocated <= limit(2) {
+            let floor = match kind {
+                MemKind::Recv => self.rmem_alloc() < self.cfg.rmem_min as usize,
+                MemKind::Send => self.wmem_queued < self.cfg.wmem_min as usize,
+            };
+            if floor {
+                return true;
+            }
+            if !under_pressure() || limit(2) > sockets() * self.held.get() {
+                return true;
+            }
+        }
+        // suppress_allocation
+        if kind != MemKind::Send {
+            return false;
+        }
+        self.moderate_sndbuf();
+        self.wmem_queued + size >= self.sndbuf as usize
+    }
+
+    /// Charge `size` more bytes without a limit (Linux
+    /// sk_forced_mem_schedule)
+    pub(super) fn mem_force(&mut self, size: usize) {
+        let need = quanta(self.mem_used() + size);
+        if need > self.held.get() {
+            add(need - self.held.get());
+            self.held.set(need);
+        }
+    }
+
+    /// Settle the held quanta on the queues (Linux sk_mem_uncharge +
+    /// sk_mem_reclaim; up only for a charge already granted or forced,
+    /// sk_forced_mem_schedule)
+    pub(super) fn mem_settle(&mut self) {
+        let now = quanta(self.mem_used());
+        if now >= self.held.get() {
+            add(now - self.held.get());
+        } else {
+            sub(self.held.get() - now);
+        }
+        self.held.set(now);
+    }
 }
 
 #[cfg(test)]

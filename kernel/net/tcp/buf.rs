@@ -13,8 +13,11 @@
 //! segments with little overhead raise towards `window_clamp`
 //! (tcp_grow_window); memory pressure pulls it back.
 
-use super::cb::{MAX_WINDOW, MAX_WSCALE, Seq, TcpCb};
+use super::cb::{MAX_WINDOW, MAX_WSCALE, SegIn, Seq, TcpCb, flags};
 use super::mem;
+use crate::net::mib::{
+    LINUX_MIB_TCPFROMZEROWINDOWADV, LINUX_MIB_TCPTOZEROWINDOWADV, LINUX_MIB_TCPWANTZEROWINDOWADV,
+};
 use crate::util::error::KernelError;
 
 /// `TcpCb.userlocks` bits (Linux SOCK_SNDBUF_LOCK, SOCK_RCVBUF_LOCK)
@@ -556,5 +559,119 @@ impl TcpCb {
     /// TCP_INFO tcpi_rcv_ssthresh
     pub(super) fn rcv_ssthresh(&self) -> u32 {
         self.rcv_ssthresh
+    }
+
+    /// Window currently offered (Linux tcp_receive_window)
+    pub fn rcv_wnd(&self) -> u32 {
+        if self.rcv_adv.before(self.rcv_nxt) {
+            0
+        } else {
+            self.rcv_adv.distance(self.rcv_nxt)
+        }
+    }
+
+    /// The window left of the furthest edge ever offered (Linux
+    /// tcp_max_receive_window)
+    pub(super) fn max_rcv_wnd(&self) -> u32 {
+        self.rcv_mwnd_seq.diff(self.rcv_nxt).max(0) as u32
+    }
+
+    /// Window we would offer now (Linux __tcp_select_window): the free
+    /// space up to `rcv_ssthresh`, within the clamp; below half the
+    /// clamped space, receiver SWS avoidance (zero below an MSS
+    /// estimate or 1/16 of the buffer's window); without scaling in
+    /// multiples of the MSS estimate, with scaling rounded up to the
+    /// scale unit
+    pub(super) fn window_now(&mut self) -> u32 {
+        let mut mss = i64::from(self.dack.rcv_mss);
+        let mut free = self.space();
+        let allowed = i64::from(self.full_space());
+        let full = i64::from(self.window_clamp).min(allowed);
+        if mss > full {
+            mss = full;
+            if mss <= 0 {
+                return 0;
+            }
+        }
+        let unit = 1i64 << self.rcv_wscale;
+        if free < full >> 1 {
+            self.live.quick.set(0);
+            if mem::under_pressure() {
+                self.adjust_rcv_ssthresh();
+            }
+            free &= !(unit - 1);
+            if free < allowed >> 4 || free < mss {
+                return 0;
+            }
+        }
+        free = free.min(i64::from(self.rcv_ssthresh));
+        if self.rcv_wscale != 0 {
+            return ((free + unit - 1) & !(unit - 1)) as u32;
+        }
+        // Linux's window is an int: free - mss, negative while free is
+        // below the MSS estimate, compares signed
+        let window = i64::from(self.rcv_wnd_adv() as i32);
+        if window <= free - mss || window > free {
+            (free - free % mss) as u32
+        } else if mss == full && free > window + (full >> 1) {
+            free as u32
+        } else {
+            window as u32
+        }
+    }
+
+    /// Window field for a segment (Linux tcp_select_window): the offered
+    /// right edge moves left only when memory ran out (a scaled window
+    /// rounds up to its unit); records Last.ACK.sent
+    pub(super) fn select_window(&mut self) -> u16 {
+        // Data dropped for memory (Linux ICSK_ACK_NOMEM): a zero window,
+        // recorded, so the reader's progress opens it again
+        // (cleanup_rbuf); what the peer sent within the window offered
+        // before stays acceptable (`rcv_mwnd_seq`)
+        if self.ack_nomem {
+            self.pred_flags = 0;
+            self.rcv_adv = self.rcv_nxt;
+            self.rcv_wup = self.rcv_nxt;
+            return 0;
+        }
+        let unit = 1u32 << self.rcv_wscale;
+        let old = self.rcv_wnd_adv();
+        let cur = self.rcv_wnd();
+        let mut w = self.window_now();
+        if w < cur {
+            // Never shrink: a zero window wanted is not offered yet
+            self.net_stat_if(w == 0, LINUX_MIB_TCPWANTZEROWINDOWADV);
+            w = cur.div_ceil(unit) * unit;
+        }
+        let w = w.min(MAX_WINDOW << self.rcv_wscale);
+        self.rcv_adv = self.rcv_nxt + w;
+        self.rcv_wup = self.rcv_nxt;
+        if self.rcv_adv.after(self.rcv_mwnd_seq) {
+            self.rcv_mwnd_seq = self.rcv_adv;
+        }
+        let field = (w >> self.rcv_wscale) as u16;
+        if field == 0 {
+            // Linux: a zero window turns header prediction off
+            self.pred_flags = 0;
+            self.net_stat_if(old != 0, LINUX_MIB_TCPTOZEROWINDOWADV);
+        } else if old == 0 {
+            self.net_stat(LINUX_MIB_TCPFROMZEROWINDOWADV);
+        }
+        field
+    }
+
+    /// Window field of a SYN or SYN-ACK: the initial window, never
+    /// scaled (RFC 7323 2.2; Linux min(rcv_wnd, 65535))
+    pub(super) fn syn_window(&mut self) -> u16 {
+        self.rcv_wnd_adv().min(MAX_WINDOW) as u16
+    }
+
+    /// The peer's window field of `s` in bytes
+    pub(super) fn seg_wnd(&self, s: &SegIn) -> u32 {
+        if s.has(flags::SYN) {
+            u32::from(s.wnd)
+        } else {
+            u32::from(s.wnd) << self.snd_wscale
+        }
     }
 }

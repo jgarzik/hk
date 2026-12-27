@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **net: `net/tcp/cb.rs` mixes many topics** (C5). It holds `TcpCb`,
-  config and segment types, the `Out`/`Link` transmit plumbing, the
-  handshake state machine (`HandshakeState`), the out-of-order queue
-  (`Ooo`), send/recv/close, window selection and memory scheduling,
-  though `buf.rs`, `mem.rs` and `output.rs` exist. Split by topic, code
-  unchanged: `handshake.rs`, `ofo.rs`.
 - **net: the `net/core` split is partial** (C5). `net/core/` claims
   Linux net/core, yet `device.rs`, `rtnl.rs`, `netns.rs`, `skb.rs`,
   `sock.rs`, `wmem.rs`, `dgram.rs`, `gso.rs`, `csum.rs`, `sysctl.rs` and
