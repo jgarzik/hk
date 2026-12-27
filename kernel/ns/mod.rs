@@ -28,7 +28,7 @@ pub mod common;
 pub mod inum;
 pub mod listns;
 pub mod pid;
-pub mod setns;
+mod setns;
 pub mod tree;
 pub mod user;
 pub mod uts;

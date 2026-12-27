@@ -24,7 +24,7 @@ use super::CgroupSubsysState;
 use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Sentinel value for unlimited pids
-pub const PIDS_MAX_UNLIMITED: u64 = u64::MAX;
+const PIDS_MAX_UNLIMITED: u64 = u64::MAX;
 
 /// Per-cgroup pids state
 pub struct PidsState {
@@ -108,7 +108,7 @@ impl PidsState {
     /// A fork was refused by this level's limit (Linux pids_event,
     /// default hierarchy without pids_localevents): counted locally
     /// here, and hierarchically here and in every ancestor but the root
-    pub fn record_max_event(&self) {
+    fn record_max_event(&self) {
         self.events_local_max.fetch_add(1, Ordering::Relaxed);
         let mut p = self;
         while let Some(parent) = p.parent.as_deref() {
@@ -133,7 +133,7 @@ impl PidsState {
     }
 
     /// Get events count
-    pub fn events_max_count(&self) -> u64 {
+    fn events_max_count(&self) -> u64 {
         self.events_max.load(Ordering::Relaxed)
     }
 }

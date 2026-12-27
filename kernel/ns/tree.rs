@@ -368,7 +368,7 @@ pub fn lookup_at(tree: Tree, id: u64) -> Option<NsRef> {
 /// be handed out, counted (a list walk skipping what Linux
 /// ns_get_unless_inactive refuses); with `previous`, the last one
 /// before it
-pub fn adjoined(tree: Tree, id: u64, previous: bool) -> Option<NsRef> {
+fn adjoined(tree: Tree, id: u64, previous: bool) -> Option<NsRef> {
     adjoined_by(tree, id, previous, Strong::get)
 }
 

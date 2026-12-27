@@ -36,10 +36,10 @@ use crate::util::kstrtox::kstrtoint;
 use crate::util::string::{strim, until_nul};
 
 /// Cgroup2 superblock magic (Linux `CGROUP2_SUPER_MAGIC`)
-pub const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
+const CGROUP2_SUPER_MAGIC: u64 = 0x63677270;
 
 /// Cgroup2 hierarchy mount flags (Linux `CGRP_ROOT_*`)
-pub mod cgrp_flags {
+mod cgrp_flags {
     pub const NS_DELEGATE: u32 = 1 << 0;
     pub const FAVOR_DYNMODS: u32 = 1 << 1;
     pub const MEMORY_LOCAL_EVENTS: u32 = 1 << 2;
@@ -105,7 +105,7 @@ pub fn cgroup_from_fd(fd: i32) -> Result<Arc<Cgroup>, KernelError> {
 
 /// Built-in cgroup2 control file types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CgroupControlFileType {
+enum CgroupControlFileType {
     /// `cgroup.procs` - list/migrate processes (TGIDs)
     Procs,
     /// `cgroup.controllers` - available controllers
@@ -122,7 +122,7 @@ pub enum CgroupControlFileType {
 
 impl CgroupControlFileType {
     /// Filename for this control file type
-    pub fn filename(&self) -> &'static str {
+    fn filename(&self) -> &'static str {
         match self {
             Self::Procs => "cgroup.procs",
             Self::Controllers => "cgroup.controllers",
@@ -313,7 +313,7 @@ pub(crate) fn populate_subsys_files(
 
 /// Remove the kernfs files for `controller` from `cg.kn()` (Linux
 /// `cgroup_addrm_files(..., is_add = false)`).
-pub(crate) fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
+fn clear_subsys_files(cg: &Cgroup, controller: ControllerType) {
     let ops = CGROUP_ROOT.get_controller(controller);
     let dir = cg.kn();
     for cf in ops.control_files() {
@@ -686,7 +686,7 @@ fn format_cgroup_options(flags: u32, out: &mut Vec<u8>) {
 }
 
 /// Cgroupfs super ops
-pub struct CgroupfsSuperOps;
+struct CgroupfsSuperOps;
 
 impl SuperOps for CgroupfsSuperOps {
     fn statfs(&self, _sb: &SuperBlock) -> Result<StatFs, KernelError> {
@@ -721,7 +721,7 @@ impl SuperOps for CgroupfsSuperOps {
 }
 
 /// Static cgroupfs super ops
-pub static CGROUPFS_SUPER_OPS: CgroupfsSuperOps = CgroupfsSuperOps;
+static CGROUPFS_SUPER_OPS: CgroupfsSuperOps = CgroupfsSuperOps;
 
 /// Mount cgroup2 (Linux `cgroup_get_tree` -> `kernfs_get_tree`): one shared
 /// `SuperBlock` keyed on `CGROUP_ROOT.kernfs_root()`, filled if new; each mount

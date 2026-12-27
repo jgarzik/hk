@@ -29,16 +29,16 @@ use super::CgroupSubsysState;
 use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 
 /// Default CPU weight
-pub const CPU_WEIGHT_DEFAULT: u64 = 100;
+const CPU_WEIGHT_DEFAULT: u64 = 100;
 /// Minimum CPU weight
-pub const CPU_WEIGHT_MIN: u64 = 1;
+const CPU_WEIGHT_MIN: u64 = 1;
 /// Maximum CPU weight
-pub const CPU_WEIGHT_MAX: u64 = 10000;
+const CPU_WEIGHT_MAX: u64 = 10000;
 
 /// Unlimited quota (no bandwidth limit)
-pub const CPU_QUOTA_UNLIMITED: u64 = u64::MAX;
+const CPU_QUOTA_UNLIMITED: u64 = u64::MAX;
 /// Default period (100ms in microseconds)
-pub const CPU_PERIOD_DEFAULT: u64 = 100_000;
+const CPU_PERIOD_DEFAULT: u64 = 100_000;
 /// Linux min_bw_quota_period_us / max_bw_quota_period_us (1 ms, 1 s)
 const CPU_PERIOD_MIN: u64 = 1_000;
 const CPU_PERIOD_MAX: u64 = 1_000_000;
@@ -60,7 +60,7 @@ struct CpuBw {
 /// Per-cgroup CPU state: the interface values under one lock, so a
 /// cpu.max write never tears against a read (thread context only; no
 /// bandwidth is enforced yet, see BUGS "cgroup controller application")
-pub struct CpuState {
+struct CpuState {
     bw: crate::sync::Spinlock<CpuBw>,
 }
 
@@ -77,17 +77,17 @@ impl CpuState {
     }
 
     /// Get weight
-    pub fn weight(&self) -> u64 {
+    fn weight(&self) -> u64 {
         self.bw.lock().weight
     }
 
     /// Set weight
-    pub fn set_weight(&self, weight: u64) {
+    fn set_weight(&self, weight: u64) {
         self.bw.lock().weight = weight.clamp(CPU_WEIGHT_MIN, CPU_WEIGHT_MAX);
     }
 
     /// cpu.max: (quota, period), read together
-    pub fn max(&self) -> (u64, u64) {
+    fn max(&self) -> (u64, u64) {
         let b = *self.bw.lock();
         (b.quota, b.period)
     }
@@ -96,7 +96,7 @@ impl CpuState {
     /// Linux tg_set_bandwidth's bounds, checked in the same hold as the
     /// store (the kept period is the one in it): a period from 1 ms to
     /// 1 s, a quota ("max" aside) from 1 ms to MAX_BW, else EINVAL
-    pub fn set_max(&self, quota: u64, period: Option<u64>) -> Result<(), KernelError> {
+    fn set_max(&self, quota: u64, period: Option<u64>) -> Result<(), KernelError> {
         let mut b = self.bw.lock();
         let p = period.unwrap_or(b.period);
         if !(CPU_PERIOD_MIN..=CPU_PERIOD_MAX).contains(&p)

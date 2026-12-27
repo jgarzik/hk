@@ -36,12 +36,12 @@ use alloc::vec::Vec;
 use crate::task::current;
 
 /// The uid an id with no mapping shows as (Linux overflowuid)
-pub const OVERFLOWUID: u32 = 65534;
+const OVERFLOWUID: u32 = 65534;
 /// The gid an id with no mapping shows as (Linux overflowgid)
-pub const OVERFLOWGID: u32 = 65534;
+const OVERFLOWGID: u32 = 65534;
 
 /// Maximum user namespace nesting level (same as Linux)
-pub const MAX_USER_NS_LEVEL: u32 = 32;
+const MAX_USER_NS_LEVEL: u32 = 32;
 
 /// UID/GID mapping extent
 ///
@@ -81,7 +81,7 @@ impl UidGidMap {
     /// Create an identity map (for init namespace)
     ///
     /// Maps all IDs to themselves (0→0, 1→1, etc.)
-    pub fn new_identity() -> Self {
+    fn new_identity() -> Self {
         let map = Self::default();
         // Set identity mapping covering all possible IDs
         let _ = map.set_mapping(alloc::vec![UidGidExtent {
@@ -95,7 +95,7 @@ impl UidGidMap {
     /// Map a contiguous range `[id, id + count)` from this namespace down to
     /// kernel IDs (Linux `map_id_range_down`): requires a single extent covering
     /// the entire range.
-    pub fn map_id_range_down(&self, id: u32, count: u32) -> Option<u32> {
+    fn map_id_range_down(&self, id: u32, count: u32) -> Option<u32> {
         if count == 0 {
             return None;
         }
@@ -114,7 +114,7 @@ impl UidGidMap {
     /// Map an ID of this namespace to its kernel ID (Linux map_id_down)
     ///
     /// Returns None if the ID is not mapped.
-    pub fn map_id_down(&self, id: u32) -> Option<u32> {
+    fn map_id_down(&self, id: u32) -> Option<u32> {
         let inner = self.inner.read();
         for ext in inner.extents.iter() {
             if id >= ext.first && id < ext.first.saturating_add(ext.count) {
@@ -127,7 +127,7 @@ impl UidGidMap {
     /// Map a kernel ID to this namespace's ID (Linux map_id_up)
     ///
     /// Returns None if the ID is not mapped.
-    pub fn map_id_up(&self, id: u32) -> Option<u32> {
+    fn map_id_up(&self, id: u32) -> Option<u32> {
         let inner = self.inner.read();
         for ext in inner.extents.iter() {
             if id >= ext.lower_first && id < ext.lower_first.saturating_add(ext.count) {
@@ -171,7 +171,7 @@ impl UidGidMap {
     /// (`"%10u %10u %10u\n"` per extent), projecting `lower_first` through
     /// `project_lower` (Linux `uid_m_show`/`gid_m_show`). Pre-reserves outside
     /// the spin lock so no allocation occurs under `inner.read()`.
-    pub fn format_map_with(&self, project_lower: impl Fn(u32) -> u32) -> Vec<u8> {
+    fn format_map_with(&self, project_lower: impl Fn(u32) -> u32) -> Vec<u8> {
         let mut copy: Vec<UidGidExtent> = Vec::new();
         loop {
             let n = self.inner.read().extents.len();

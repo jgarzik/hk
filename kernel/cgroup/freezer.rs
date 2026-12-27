@@ -25,7 +25,7 @@ use super::subsys::{CgroupSubsysOps, ControlFile, CssPrivate};
 /// CGROUP_MUTEX); no task is stopped by it yet (BUGS "cgroup
 /// controller application")
 #[derive(Default)]
-pub struct FreezerState;
+struct FreezerState;
 
 impl CssPrivate for FreezerState {
     fn as_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {

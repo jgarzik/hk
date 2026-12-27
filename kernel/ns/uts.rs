@@ -27,10 +27,10 @@ use crate::util::pod::FromBytes;
 /// Maximum string length for UTS fields (not including NUL terminator)
 ///
 /// Linux defines this as 64 in `<linux/utsname.h>`
-pub const __NEW_UTS_LEN: usize = 64;
+const __NEW_UTS_LEN: usize = 64;
 
 /// Size of each UTS field buffer (includes NUL terminator)
-pub const UTS_FIELD_SIZE: usize = __NEW_UTS_LEN + 1;
+const UTS_FIELD_SIZE: usize = __NEW_UTS_LEN + 1;
 
 /// UTS name structure (Linux ABI compatible)
 ///
@@ -97,7 +97,7 @@ pub struct UtsNamespace {
 /// initscripts (e.g. `mountdevsubfs.sh` mounting `/dev/pts`) and Linux
 /// userland branch on `uname -s == Linux`. hk identifies itself in
 /// [`UTS_RELEASE`].
-pub const UTS_SYSNAME: &str = "Linux";
+const UTS_SYSNAME: &str = "Linux";
 
 /// Linux-form kernel release string returned by uname(2) and /proc/version
 pub const UTS_RELEASE: &str = "6.12.0-hk";

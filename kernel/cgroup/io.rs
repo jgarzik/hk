@@ -51,7 +51,7 @@ impl IoMax {
 /// it). No IO is throttled or accounted yet (BUGS "cgroup controller
 /// application"); when it is, the token bucket lives under the queue's
 /// lock, as Linux blk-throttle under queue_lock.
-pub struct IoState {
+struct IoState {
     /// The devices with limits, by device (an entry without limits is
     /// removed)
     devices: Spinlock<RbTree<DevId, IoMax>>,
@@ -87,7 +87,7 @@ impl IoState {
     /// The devices with limits, in device order: the copy is sized
     /// before the lock is taken, and made again if the map grew
     /// meanwhile; ENOMEM
-    pub fn limits(&self) -> Result<Vec<(DevId, IoMax)>, KernelError> {
+    fn limits(&self) -> Result<Vec<(DevId, IoMax)>, KernelError> {
         let mut n = self.devices.lock().len();
         loop {
             let mut v = Vec::new();
@@ -106,7 +106,7 @@ impl IoState {
     /// then tg_set_limit): a device with none yet needs a node, made
     /// with the lock dropped and the lookup repeated; the node of a
     /// device left without limits is freed after the unlock. ENOMEM.
-    pub fn set_limits(&self, dev: DevId, set: IoMaxSet) -> Result<(), KernelError> {
+    fn set_limits(&self, dev: DevId, set: IoMaxSet) -> Result<(), KernelError> {
         let mut spare = None;
         loop {
             let mut devices = self.devices.lock();
