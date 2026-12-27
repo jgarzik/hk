@@ -97,42 +97,42 @@ pub struct InitUserConfig {
 }
 
 /// Clone configuration for do_clone
-pub struct CloneConfig {
+struct CloneConfig {
     /// Clone flags (CLONE_VM, CLONE_THREAD, etc.)
-    pub flags: u64,
+    flags: u64,
     /// Child's user stack top (required for CLONE_VM, 0: the parent's)
-    pub child_stack: u64,
+    child_stack: u64,
     /// User address to store parent TID (CLONE_PARENT_SETTID)
-    pub parent_tidptr: u64,
+    parent_tidptr: u64,
     /// User address to store child TID (CLONE_CHILD_SETTID/CLEARTID)
-    pub child_tidptr: u64,
+    child_tidptr: u64,
     /// TLS pointer for child (CLONE_SETTLS)
-    pub tls: u64,
+    tls: u64,
     /// User address to store pidfd (CLONE_PIDFD)
-    pub pidfd_ptr: u64,
+    pidfd_ptr: u64,
     /// Exit signal for child (SIGCHLD for fork; a thread's is
     /// ExitSignal::THREAD whatever this says)
-    pub exit_signal: crate::signal::ExitSignal,
+    exit_signal: crate::signal::ExitSignal,
     /// Cgroup file descriptor (CLONE_INTO_CGROUP, clone3 only)
-    pub cgroup_fd: i32,
+    cgroup_fd: i32,
     /// clone3 set_tid: the child's number in the innermost
     /// `set_tid_size` levels of its pid namespace, its own first
-    pub set_tid: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize],
-    pub set_tid_size: usize,
+    set_tid: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize],
+    set_tid_size: usize,
     /// An io thread (`create_io_thread`): the child runs this in the
     /// kernel instead of returning to user mode
-    pub io_thread: Option<crate::task::IoThreadFn>,
+    io_thread: Option<crate::task::IoThreadFn>,
 }
 
 impl CloneConfig {
     /// No set_tid
-    pub const NO_SET_TID: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize] =
+    const NO_SET_TID: [u32; crate::ns::pid::MAX_PID_NS_LEVEL as usize] =
         [0; crate::ns::pid::MAX_PID_NS_LEVEL as usize];
 }
 
 /// Typed specification for [`copy_process`], unifying idle task, kernel
 /// thread, usermode helper, boot init, and `fork`/`clone`/`clone3` creation.
-pub enum CopySpec<'a> {
+enum CopySpec<'a> {
     /// Per-CPU idle thread (`swapper`, TID 0, outside `TASKLIST`).
     Idle { cpu: u32, entry: usize },
     /// Kernel thread (`PF_KTHREAD`, bound to `cpu`, created asleep).
@@ -207,7 +207,7 @@ pub(crate) enum PublishMode<'a> {
 /// automatically unwinds EVERY acquired resource in reverse-acquisition order
 /// (Linux `copy_process` `bad_fork_*` unwinding without manual rollback
 /// ladders).
-pub(crate) struct UnpublishedTask {
+struct UnpublishedTask {
     task: Option<TaskRef>,
     pid: Option<crate::task::pid::NewPid>,
     nproc: Option<NprocCharge>,
@@ -224,7 +224,7 @@ pub(crate) struct UnpublishedTask {
 
 impl UnpublishedTask {
     /// Wrap a newly allocated, unshared [`TaskRef`].
-    pub(crate) fn new(task: TaskRef) -> Self {
+    fn new(task: TaskRef) -> Self {
         Self {
             task: Some(task),
             pid: None,
@@ -242,19 +242,19 @@ impl UnpublishedTask {
     }
 
     /// Borrow the unpublished task.
-    pub(crate) fn task(&self) -> &TaskRef {
+    fn task(&self) -> &TaskRef {
         self.task.as_ref().expect("UnpublishedTask: missing task")
     }
 
     /// Exclusive access to the unpublished, unshared task.
-    pub(crate) fn task_mut(&mut self) -> &mut Task {
+    fn task_mut(&mut self) -> &mut Task {
         Arc::get_mut(self.task.as_mut().expect("UnpublishedTask: missing task"))
             .expect("UnpublishedTask: unlisted task is unshared")
     }
 
     /// Allocate and attach a kernel stack (`VmStack`); freed automatically
     /// when `self` drops unpublished.
-    pub(crate) fn alloc_stack(&mut self) -> KernelResult<u64> {
+    fn alloc_stack(&mut self) -> KernelResult<u64> {
         let stack = crate::mm::alloc::vmstack::alloc().ok_or(KernelError::OutOfMemory)?;
         let top = stack.top();
         let t = self.task_mut();
@@ -265,7 +265,7 @@ impl UnpublishedTask {
 
     /// Assign an allocated `Pid` to the unpublished task and arm `NewPid`
     /// rollback until publication.
-    pub(crate) fn assign_pid(&mut self, pid: Arc<crate::task::pid::Pid>, is_thread: bool) {
+    fn assign_pid(&mut self, pid: Arc<crate::task::pid::Pid>, is_thread: bool) {
         let tid = Tid::from(pid.nr());
         let new_pid = crate::task::pid::NewPid::new(&pid);
         let t = self.task_mut();
@@ -279,44 +279,44 @@ impl UnpublishedTask {
     }
 
     /// Record an already-acquired `NprocCharge`.
-    pub(crate) fn set_nproc(&mut self, nproc: NprocCharge) {
+    fn set_nproc(&mut self, nproc: NprocCharge) {
         self.nproc = Some(nproc);
     }
 
     /// Acquire and track a `Ucount::Nproc` charge for `ucounts`.
-    pub(crate) fn charge_nproc(&mut self, ucounts: crate::task::UcountsRef) {
+    fn charge_nproc(&mut self, ucounts: crate::task::UcountsRef) {
         self.nproc = Some(NprocCharge::new(ucounts));
     }
 
     /// Track a fork signal delay node (unlinked on drop if unpublished).
-    pub(crate) fn set_delay(&mut self, delay: crate::signal::ForkDelay) {
+    fn set_delay(&mut self, delay: crate::signal::ForkDelay) {
         self.delay = Some(delay);
     }
 
     /// Track a pending descriptor table (installed after publication).
-    pub(crate) fn set_files(&mut self, files: Arc<crate::task::fdtable::Files>) {
+    fn set_files(&mut self, files: Arc<crate::task::fdtable::Files>) {
         self.files = Some(files);
     }
 
     /// Track a pending filesystem context (shared `users` decremented on drop
     /// if unpublished).
-    pub(crate) fn set_fs(&mut self, fs: crate::fs::fsstruct::ForkFs) {
+    fn set_fs(&mut self, fs: crate::fs::fsstruct::ForkFs) {
         self.fs = Some(fs);
     }
 
     /// Borrow the pending `FsStruct`, if any.
-    pub(crate) fn fs_ref(&self) -> Option<&crate::fs::FsStruct> {
+    fn fs_ref(&self) -> Option<&crate::fs::FsStruct> {
         self.fs.as_ref().map(|f| f.as_fs())
     }
 
     /// Track pending signal objects (`Fork` or `Fresh`).
-    pub(crate) fn set_signal(&mut self, signal: PendingSignal) {
+    fn set_signal(&mut self, signal: PendingSignal) {
         self.signal = Some(signal);
     }
 
     /// Mark the pending fork `SignalStruct` as `SIGNAL_UNKILLABLE` (namespace
     /// init).
-    pub(crate) fn set_signal_unkillable(&self) {
+    fn set_signal_unkillable(&self) {
         match &self.signal {
             Some(PendingSignal::Fork { signal, .. }) => signal.set_unkillable(),
             Some(PendingSignal::Fresh { signal, .. }) => signal.set_unkillable(),
@@ -325,33 +325,29 @@ impl UnpublishedTask {
     }
 
     /// Track a pending namespace proxy (installed after publication).
-    pub(crate) fn set_nsproxy(&mut self, ns: Arc<crate::ns::NsProxy>) {
+    fn set_nsproxy(&mut self, ns: Arc<crate::ns::NsProxy>) {
         self.nsproxy = Some(ns);
     }
 
     /// Borrow the pending namespace proxy, if any.
-    pub(crate) fn nsproxy_ref(&self) -> Option<&Arc<crate::ns::NsProxy>> {
+    fn nsproxy_ref(&self) -> Option<&Arc<crate::ns::NsProxy>> {
         self.nsproxy.as_ref()
     }
 
     /// Track a pending I/O context (installed after publication).
-    pub(crate) fn set_io_context(&mut self, io: Arc<crate::block::ioprio::IoContext>) {
+    fn set_io_context(&mut self, io: Arc<crate::block::ioprio::IoContext>) {
         self.io_context = Some(io);
     }
 
     /// Track a reserved `CLONE_PIDFD` slot and file (released on drop if
     /// unpublished).
-    pub(crate) fn set_pidfd(
-        &mut self,
-        fd: crate::task::fdtable::UnusedFd,
-        file: crate::fs::FileRef,
-    ) {
+    fn set_pidfd(&mut self, fd: crate::task::fdtable::UnusedFd, file: crate::fs::FileRef) {
         self.pidfd = Some((fd, file));
     }
 
     /// Track cgroup admission and controller charges (cancelled on drop if
     /// unpublished).
-    pub(crate) fn set_cgroup(&mut self, cg: crate::cgroup::ForkCg) {
+    fn set_cgroup(&mut self, cg: crate::cgroup::ForkCg) {
         self.cgroup = Some(cg);
     }
 
@@ -362,7 +358,7 @@ impl UnpublishedTask {
     /// If any pre-publication check fails (e.g. dead PID namespace or pending
     /// fatal signal on the forking parent), returns `Err` and `Drop` unwinds
     /// every acquired resource cleanly.
-    pub(crate) fn publish(mut self, mode: PublishMode<'_>) -> KernelResult<TaskRef> {
+    fn publish(mut self, mode: PublishMode<'_>) -> KernelResult<TaskRef> {
         if let PublishMode::Idle { cpu } = mode {
             let task = self.task.take().expect("UnpublishedTask: missing task");
             set_idle(cpu, &task);
@@ -1221,7 +1217,7 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
 /// Every acquired resource is tracked inside an [`UnpublishedTask`] guard; any
 /// error at any stage unwinds automatically on drop without manual rollback
 /// ladders.
-pub fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
+fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
     use crate::task::clone_flags::CLONE_THREAD;
 
     validate_copy_spec(&spec)?;
@@ -1314,7 +1310,7 @@ pub fn spawn_init_user(config: InitUserConfig) -> KernelResult<TaskRef> {
 /// CLONE_PARENT_SETTID, then woken; with CLONE_VFORK the caller waits
 /// until the child execs or exits. Returns the child's pid as the
 /// caller numbers it (the child returns 0 when scheduled).
-pub fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
+fn do_clone(config: CloneConfig) -> KernelResult<Tid> {
     use crate::task::clone_flags::*;
     use crate::task::ptrace::{self, PTRACE_EVENT_CLONE, PTRACE_EVENT_FORK, PTRACE_EVENT_VFORK};
 
@@ -1704,9 +1700,9 @@ crate::pod!(CloneArgs {
 });
 
 /// Size of clone_args version 0 (flags through tls)
-pub const CLONE_ARGS_SIZE_VER0: usize = 64;
+const CLONE_ARGS_SIZE_VER0: usize = 64;
 /// Size of clone_args version 2 (adds cgroup)
-pub const CLONE_ARGS_SIZE_VER2: usize = 88;
+const CLONE_ARGS_SIZE_VER2: usize = 88;
 
 /// Signal mask for exit signal
 const CSIGNAL: u64 = 0x000000ff;

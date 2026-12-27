@@ -2,8 +2,8 @@
 //!
 //! Mirrors Linux `kernel/cred.c`:
 //! - [`Uid`] and [`Gid`] distinct `#[repr(transparent)]` newtypes
-//! - [`Cred`], [`CredRcu`], and [`GroupInfo`]
-//! - Single [`prepare_creds`] / edit / [`commit_creds`] builder lifecycle
+//! - [`Cred`], [`CredRcu`], [`TaskCred`], [`CredOverride`], [`CredGuard`], and [`GroupInfo`]
+//! - Single [`prepare_creds`] / edit / [`commit_creds`] and [`override_creds`] lifecycles
 //! - Pure credential transition helpers shared by `set*uid` / `set*gid`
 //! - `capget` and `capset` syscalls
 

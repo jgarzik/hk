@@ -1,6 +1,7 @@
-//! Page lock (`PageGuard`), uniquely-owned frames (`OwnedFrame`), refcounted
-//! folios (`Folio`, `FolioLock`, `LockedFolio`), and direct-map page-content
-//! helpers (`clear_page`, `copy_page`, racy volatile copies)
+//! Page wait hash table (`page_wait_queue`), page lock (`PageGuard`),
+//! uniquely-owned frames (`OwnedFrame`), refcounted folios (`Folio`,
+//! `FolioLock`, `LockedFolio`), and direct-map page-content helpers
+//! (`clear_page`, `copy_page`, racy volatile copies)
 //! (Linux `include/linux/pagemap.h`, `mm/filemap.c`, `arch/*/lib/copy_page*`).
 
 use super::sparse::phys_to_page;

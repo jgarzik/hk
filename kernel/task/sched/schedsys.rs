@@ -2,7 +2,7 @@
 //! sched_getscheduler, sched_setscheduler, sched_getparam,
 //! sched_setparam, sched_getaffinity, sched_setaffinity,
 //! sched_get_priority_max, sched_get_priority_min,
-//! sched_rr_get_interval and getcpu
+//! sched_rr_get_interval, sched_yield and getcpu
 
 use super::core::SchedAttr;
 use super::entity::SchedParam;

@@ -57,6 +57,7 @@ pub use sig::{
 };
 #[cfg(test)]
 pub use sig::{SIGRTMIN, SIGTERM, SIGUSR1};
+pub use siginfo::{SigFields, SigInfo, UserSigInfo, si_code};
 
 use crate::task::{Task, Tid};
 use crate::util::error::KernelError;
@@ -187,8 +188,6 @@ pub mod sa_flags {
 }
 
 // Signal information (siginfo)
-
-pub use siginfo::{SigFields, SigInfo, UserSigInfo, si_code};
 
 /// A thread's last fault's arch details, which every signal frame's
 /// sigcontext reports, not siginfo (Linux thread.trap_nr, error_code

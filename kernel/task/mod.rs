@@ -28,7 +28,7 @@ pub mod rusage;
 pub mod sched;
 pub mod task_work;
 pub mod tasklist;
-pub mod uapi;
+mod uapi;
 pub mod ucount;
 pub mod umh;
 pub mod unshare;

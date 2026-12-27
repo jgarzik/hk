@@ -5686,7 +5686,7 @@ complete_signal(&g, ..);                  // thread choice, wakeup
 `with_task_signal_state` recomputes the task's TIF_SIGPENDING after every
 access (the one record of it: no copy in `TaskSignalState`), so it means
 "a signal is deliverable under the current mask"; interruptible sleeps
-test it via `waitqueue::signal_pending()` and return `-ERESTARTSYS`/
+test it via `signal::signal_pending()` and return `-ERESTARTSYS`/
 `-ERESTARTNOHAND`.
 
 **Syscall exit** (`entry::syscall_exit_to_user_mode`, Linux

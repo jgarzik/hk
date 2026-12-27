@@ -30,16 +30,16 @@ pub enum KthreadClass {
 }
 
 /// Priority "which" values for getpriority/setpriority syscalls
-pub const PRIO_PROCESS: i32 = 0;
+pub(super) const PRIO_PROCESS: i32 = 0;
 /// Get/set priority for all processes in a process group
-pub const PRIO_PGRP: i32 = 1;
+pub(super) const PRIO_PGRP: i32 = 1;
 /// Get/set priority for all processes owned by a user
-pub const PRIO_USER: i32 = 2;
+pub(super) const PRIO_USER: i32 = 2;
 
 /// Minimum nice value (highest priority)
-pub const PRIO_MIN: i32 = -20;
+pub(super) const PRIO_MIN: i32 = -20;
 /// Maximum nice value (lowest priority)
-pub const PRIO_MAX: i32 = 19;
+pub(super) const PRIO_MAX: i32 = 19;
 
 // Linux scheduling policy constants (from include/uapi/linux/sched.h)
 
@@ -61,7 +61,7 @@ pub const SCHED_DEADLINE: i32 = 6;
 pub const SCHED_RESET_ON_FORK: i32 = 0x40000000;
 
 /// Maximum real-time priority (for SCHED_FIFO/RR; the minimum is 1)
-pub const MAX_RT_PRIO: i32 = 99;
+pub(super) const MAX_RT_PRIO: i32 = 99;
 
 /// sched_param structure for sched_setparam/sched_getparam
 /// Matches Linux struct sched_param layout
@@ -80,7 +80,7 @@ pub fn is_rt_policy(policy: i32) -> bool {
 }
 
 /// Check if a scheduling policy is valid
-pub fn is_valid_policy(policy: i32) -> bool {
+pub(super) fn is_valid_policy(policy: i32) -> bool {
     let p = policy & !SCHED_RESET_ON_FORK;
     matches!(
         p,

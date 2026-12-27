@@ -265,7 +265,7 @@ pub(super) fn nproc_over(u: &Ucounts) -> bool {
 /// A pending RLIMIT_NPROC charge for a task being created (Linux
 /// copy_creds' inc_rlimit_ucounts): uncharged on drop unless `keep`
 /// hands it to the created task
-pub(crate) struct NprocCharge {
+pub(super) struct NprocCharge {
     pub(super) ucounts: UcountsRef,
     armed: bool,
 }

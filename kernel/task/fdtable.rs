@@ -128,6 +128,7 @@ impl From<Fd> for i64 {
         i64::from(fd.0)
     }
 }
+
 /// One descriptor table (Linux struct fdtable): `max_fds` slots, fixed
 /// when it is allocated, and three bitmaps: `open` (bit `fd` set while
 /// `fd` is reserved or holds a file), `cloexec`, and `full` (bit `w` set

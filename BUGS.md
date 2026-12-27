@@ -1200,7 +1200,7 @@ last page and bss of each segment (copied).
 ## Deferred file release gaps
 
 **Location**: `fs/file.rs` (`FileRef`, `fput`), `task/task_work.rs`,
-`sync/waitqueue.rs` (`signal_pending_run_work`)
+`signal/send.rs` (`signal_pending_run_work`)
 
 - Queued releases run inside futex and nanosleep sleeps when
   TIF_NOTIFY_SIGNAL is set (`signal_pending_run_work` runs task_work
