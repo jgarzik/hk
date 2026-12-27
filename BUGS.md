@@ -1545,26 +1545,6 @@ correctness, C2 hygiene (dead code, lint suppressions, stray cfg,
 comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
-### C1 correctness
-- **util, sched: the other intrusive containers narrow their link
-  pointers** (C1). `util::list` projects an item's link from the item
-  pointer and hands the listed pointer back on unlink
-  (`doc/UNSAFE.md` rule 7); these still store a link pointer made
-  from a `&Link` (or `&HNode`, `&NullsLink`, `&RbNode`) and step back
-  from it to the item, or turn a `&Item` back into the owning pointer:
-  `util/rculist.rs` (`lk`; `Entry::get`'s
-  `Arc::increment_strong_count`), `util/rcuhlist.rs` (`np`;
-  `del_init` and `remove_first`'s `Arc::from_raw`),
-  `util/hlist_nulls.rs` (`link`; `del_rcu`'s `Arc::from_raw`;
-  `arc_ref`), `util/hlist_bl.rs` (`link`; `del`'s `P::from_raw`) and
-  `util/rbtree.rs` (`RbAdapter::node`). The run queue does the same
-  with tasks: `Rq::enqueue_at` (`task/sched/core.rs`) queues a pointer
-  made from `&Task`, while the reference the queue owns
-  (`attach_asleep`, `wake_up_new_task`: `Arc::into_raw`, the pointer
-  dropped) is taken back from `rq.curr` by `Arc::from_raw`. Give each
-  adapter the raw projection `util::list::Adapter::link_ptr` has, have
-  each unlink return the stored pointer, and queue the pointer the run
-  queue's reference came from.
 ### C3 shared helpers
 - **boot_tester: page size is redefined per suite** (C3). The
   `user/boot_tester` suites each define `PAGE`; give `helpers` one.
@@ -2113,14 +2093,6 @@ layout (file splits and moves), C6 redesign.
   translate when read, as Linux does with struct pid (ipc_update_pid;
   GETPID: pid_vnr). Store the global tgid in `PerSem.pid` and
   `SemQueue.pid`; translate in `semctl_get_single`.
-- **util: `RcuList::replace` leaves the replaced entry looking listed**
-  (C4). `RcuList::unlink` (`util/rculist.rs`) poisons the removed link's
-  `prev` (`unhash`) so writers see it gone at once; `replace` relinks
-  the neighbours only, and the old entry's `Link::is_listed` stays true
-  until its grace-period reset, which would mislead a caller that gates
-  the unsafe `remove` on it. Linux list_replace_rcu ends with
-  `old->prev = LIST_POISON2`. Unhash in `replace`; add a host test.
-  `net/inet/fib.rs` is the caller.
 
 ### C5 layout
 

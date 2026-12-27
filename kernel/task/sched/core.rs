@@ -231,24 +231,28 @@ impl CpuRunQueue {
         r
     }
 
-    /// Put `p` (runnable, neither running nor queued) on its class's
-    /// list (Linux enqueue_task)
-    fn enqueue(&mut self, p: &Task) {
+    /// Put `p` (runnable, neither running nor queued, carrying the scheduler's
+    /// `Arc::into_raw` provenance) on its class's list (Linux enqueue_task)
+    fn enqueue(&mut self, p: *const Task) {
         self.enqueue_at(p, false);
     }
 
     /// `enqueue` at the head of its level (`head`) or the tail
-    fn enqueue_at(&mut self, p: &Task, head: bool) {
-        // SAFETY: the rq owns a reference to `p`; it is on no list
-        unsafe { self.queue().push(p, p.se.class(), p.se.rt_priority(), head) };
+    fn enqueue_at(&mut self, p: *const Task, head: bool) {
+        // SAFETY: the rq owns the `Arc::into_raw` reference `p`; it is on no list
+        let t = unsafe { &*p };
+        // SAFETY: as above; `p` keeps the scheduler's `Arc::into_raw` provenance
+        unsafe { self.queue().push(p, t.se.class(), t.se.rt_priority(), head) };
     }
 
     /// Put the task switched away from back: an rt task preempted
     /// before its slice ran out keeps the head of its level (Linux
     /// put_prev_task_rt), anything else goes to the tail
-    fn enqueue_prev(&mut self, p: &Task, preempted: bool) {
-        let expired = self.take_requeue_tail(p);
-        self.enqueue_at(p, preempted && p.se.class() == Class::Rt && !expired);
+    fn enqueue_prev(&mut self, p: *const Task, preempted: bool) {
+        // SAFETY: the rq owns the `Arc::into_raw` reference `p`
+        let t = unsafe { &*p };
+        let expired = self.take_requeue_tail(t);
+        self.enqueue_at(p, preempted && t.se.class() == Class::Rt && !expired);
     }
 
     /// Whether preempted `p` goes to the tail (its slice ran out),
@@ -257,10 +261,11 @@ impl CpuRunQueue {
         self.with_ent(p, |e| core::mem::take(&mut e.requeue_tail))
     }
 
-    /// Take queued `p` off its list (Linux dequeue_task)
-    fn dequeue(&mut self, p: &Task) {
+    /// Take queued `p` off its list (Linux dequeue_task), returning the
+    /// stored `Arc::into_raw` pointer
+    fn dequeue(&mut self, p: &Task) -> *const Task {
         // SAFETY: queued, so on its class's list of this run queue
-        unsafe { self.queue().remove(p, p.se.class(), p.se.rt_priority()) };
+        unsafe { self.queue().remove(p, p.se.class(), p.se.rt_priority()) }
     }
 
     /// Make `p` runnable (Linux ttwu_do_activate): Running, and queued
@@ -278,7 +283,7 @@ impl CpuRunQueue {
             self.place_fair(p, false);
             p.se.set_on_rq(true);
             self.add_nr(1);
-            self.enqueue(p);
+            self.enqueue(p.se.rq_ref());
             self.check_preempt(p);
         }
     }
@@ -364,8 +369,10 @@ impl CpuRunQueue {
     /// EEVDF's pick among the queued fair tasks, taken off their list
     fn pick_fair(&mut self) -> Option<*const Task> {
         let t = super::fair::pick(self.fair_tasks(false).map(|t| self.fair_ent(t)))?;
-        // SAFETY: on the fair list (just found there)
-        unsafe { self.queue().remove(t, Class::Fair, 0) };
+        // SAFETY: on the fair list (just found there); capture the stored
+        // `Arc::into_raw` pointer returned by `remove` rather than the
+        // `&Task`-derived pointer from `fair::pick`.
+        let t = unsafe { self.queue().remove(&*t, Class::Fair, 0) };
         // SAFETY: as above
         let v = self.ent(unsafe { &*t }).vruntime;
         self.min_vruntime = self.min_vruntime.max(v.min(self.fair_avg(false)));
@@ -627,14 +634,27 @@ pub(in crate::task) fn set_idle(cpu: u32, idle: &TaskRef) {
     rq.queue = Some(q);
     rq.cpu = cpu;
     // The run queue's reference, kept for good
-    rq.idle = Arc::into_raw(idle.clone());
+    let raw = Arc::into_raw(idle.clone());
+    idle.se.set_rq_ref(raw);
+    rq.idle = raw;
 }
 
 /// Give `p`'s run queue its reference to a task created asleep: it
 /// runs once woken (`try_to_wake_up`)
 pub(in crate::task) fn attach_asleep(p: &TaskRef) {
     p.se.set_state(SleepState::Uninterruptible as u8);
-    let _ = Arc::into_raw(p.clone());
+    p.se.set_rq_ref(Arc::into_raw(p.clone()));
+}
+
+/// Balance [`attach_asleep`] for a host-test task that is never scheduled.
+#[cfg(test)]
+pub(in crate::task) fn detach_asleep(p: &Task) {
+    let raw = p.se.take_rq_ref();
+    if !raw.is_null() {
+        // SAFETY: `raw` was stored by `attach_asleep`'s `Arc::into_raw` and
+        // this test task was never scheduled onto a run queue.
+        drop(unsafe { Arc::from_raw(raw) });
+    }
 }
 
 /// Install boot-time init (`PID 1`) as `cpu`'s currently running task.
@@ -655,10 +675,12 @@ pub(in crate::task) fn install_boot_init_task(cpu: u32, task: &TaskRef) {
     let mut rq = sched.lock.lock();
     rq.add_nr(1);
     task.started.store(true, Ordering::Release);
-    rq.curr = Arc::into_raw(task.clone());
+    let raw = Arc::into_raw(task.clone());
+    task.se.set_rq_ref(raw);
+    rq.curr = raw;
     // SAFETY: the reference the run queue took just above, kept while
     // the task is its `curr`
-    unsafe { CurrentArch::set_current_task_ptr(rq.curr) };
+    unsafe { CurrentArch::set_current_task_ptr(raw) };
 }
 
 /// Start a new task: the scheduler takes its reference and queues it
@@ -669,12 +691,13 @@ pub(in crate::task) fn wake_up_new_task(p: &TaskRef) {
     let _pi = p.pi_lock.lock();
     set_task_cpu(p, select_task_rq(p, Placement::Fork));
     let mut rq = get_percpu_sched(p.cpu()).lock.lock();
-    let _ = Arc::into_raw(p.clone());
+    let raw = Arc::into_raw(p.clone());
+    p.se.set_rq_ref(raw);
     p.se.set_state(RUNNING);
     rq.place_fair(p, true);
     p.se.set_on_rq(true);
     rq.add_nr(1);
-    rq.enqueue(p);
+    rq.enqueue(raw);
     rq.check_preempt(p);
 }
 
@@ -763,8 +786,12 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     me.se.set_on_rq(false);
     rq.add_nr(-1);
     let stack = me.se.stack.take();
-    // SAFETY: the run queue's reference to the running task
-    let task = Some(unsafe { Arc::from_raw(rq.curr) });
+    let prev = rq.curr;
+    let rq_ref = me.se.take_rq_ref();
+    debug_assert!(core::ptr::eq(rq_ref, prev));
+    // SAFETY: `prev` is the run queue's `Arc::into_raw` reference to the
+    // running task
+    let task = Some(unsafe { Arc::from_raw(prev) });
     rq.dead = Some(DeadTask {
         stack,
         mm: dead_mm,
@@ -777,10 +804,9 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // SAFETY: interrupts off (the rq lock), the switch to `next`, a task
     // of this run queue (alive while it holds it, not running), follows
     unsafe { crate::arch::thread_switch(&*next) };
-    // SAFETY: a task of this run queue, alive while it holds it
-    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, unsafe { &*next });
+    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, next);
     rq.curr = next;
-    rq.prev = &raw const *me;
+    rq.prev = prev;
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
 
@@ -809,7 +835,12 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
 /// changes its address space meanwhile (only the task itself does, or
 /// its creator before it first runs), and the run queue's reference
 /// keeps it alive until it has switched away for good.
-fn make_current(rq: &mut CpuRunQueue, t: &Task) -> (u64, *const crate::mm::Mm, (u64, u64)) {
+fn make_current(
+    rq: &mut CpuRunQueue,
+    next: *const Task,
+) -> (u64, *const crate::mm::Mm, (u64, u64)) {
+    // SAFETY: `next` is a live task owned by this run queue
+    let t = unsafe { &*next };
     // Running: its owner fields are its own from now on (owner_check;
     // covers kernel threads and every other way a task first runs)
     if !t.started.load(Ordering::Relaxed) {
@@ -840,8 +871,8 @@ fn make_current(rq: &mut CpuRunQueue, t: &Task) -> (u64, *const crate::mm::Mm, (
     }
     // SAFETY: the task this CPU switches to: its run queue's `curr`,
     // whose reference is dropped only after the switch away from it
-    // (`finish_task_switch`)
-    unsafe { CurrentArch::set_current_task_ptr(core::ptr::from_ref::<Task>(t)) };
+    // (`finish_task_switch`); `next` retains `Arc::into_raw` provenance
+    unsafe { CurrentArch::set_current_task_ptr(next) };
     // Linux prepare_task
     t.se.set_on_cpu(true);
     // Its runtime counts from now (Linux set_next_entity, set_next_task_*)
@@ -902,9 +933,10 @@ fn context_switch_locked(
     // SAFETY: interrupts off (the rq lock), the switch to `n` (not
     // running) follows
     unsafe { crate::arch::thread_switch(n) };
-    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, n);
+    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, next);
+    let prev_ptr = rq.curr;
     rq.curr = next;
-    rq.prev = prev;
+    rq.prev = prev_ptr;
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
 
@@ -1425,7 +1457,7 @@ fn sched_balance_rq(this: u32) {
         set_task_cpu(p, this);
         dst.place_fair(p, false);
         dst.add_nr(1);
-        dst.enqueue(p);
+        dst.enqueue(t);
         dst.check_preempt(p);
     }
 }
@@ -1476,14 +1508,14 @@ fn migration_cpu_stop(m: &Migration<'_>) {
 /// run queue holds its pi_lock or found it on that list.
 fn move_queued_task(mut rq: crate::sync::IrqSpinlockGuard<'_, CpuRunQueue>, p: &Task, dest: u32) {
     rq.save_lag(p);
-    rq.dequeue(p);
+    let raw = rq.dequeue(p);
     rq.add_nr(-1);
     set_task_cpu(p, dest);
     drop(rq);
     let mut d = get_percpu_sched(dest).lock.lock();
     d.place_fair(p, false);
     d.add_nr(1);
-    d.enqueue(p);
+    d.enqueue(raw);
     d.check_preempt(p);
 }
 
@@ -1800,7 +1832,8 @@ fn yield_cpu(preempted: bool) -> bool {
     };
     let me = current();
     let mut rq = sched.lock.lock();
-    if rq.curr.is_null() {
+    let curr = rq.curr;
+    if curr.is_null() {
         // No scheduler here yet: nothing to switch to
         me.clear_tif(crate::task::tif::NEED_RESCHED);
         return false;
@@ -1813,13 +1846,13 @@ fn yield_cpu(preempted: bool) -> bool {
         if me.se.class() == Class::Fair && !preempted {
             rq.with_ent(&me, |e| super::fair::yield_task(&me.se, e));
         }
-        rq.enqueue_prev(&me, preempted);
+        rq.enqueue_prev(curr, preempted);
     }
     let next = rq.pick_next();
     // Picked: the request is served, under the lock it is made under
     // (Linux __schedule: clear_tsk_need_resched after pick_next_task)
     me.clear_tif(crate::task::tif::NEED_RESCHED);
-    if core::ptr::eq(next, &raw const *me) {
+    if core::ptr::eq(next, curr) {
         return false;
     }
     context_switch_locked(sched, rq, &me, next);
@@ -2025,19 +2058,19 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
     if old == Class::Rt && p.se.class() == Class::Rt && old_prio == new_prio {
         return;
     }
-    if queued {
+    let raw = queued.then(|| {
         // SAFETY: queued on the list of its old class and priority
-        unsafe { rq.queue().remove(p, old, old_rt) };
-    }
+        unsafe { rq.queue().remove(p, old, old_rt) }
+    });
     // Into the fair class: placed at the average (Linux switched_to_fair)
     if old != Class::Fair && p.se.class() == Class::Fair {
         rq.with_ent(p, |e| e.vlag = 0);
         rq.place_fair(p, false);
     }
-    if queued {
+    if let Some(raw) = raw {
         // Lowered: the head of its new level, else the tail (Linux
         // __sched_setscheduler ENQUEUE_HEAD)
-        rq.enqueue_at(p, old_prio < new_prio);
+        rq.enqueue_at(raw, old_prio < new_prio);
         rq.check_preempt(p);
     } else if running {
         // Its CPU's rank follows now: it may run on without a switch
@@ -2066,8 +2099,7 @@ pub fn try_schedule() {
     // SAFETY: interrupts off (the rq lock), the switch to `next`, a task
     // of this run queue (alive while it holds it, not running), follows
     unsafe { crate::arch::thread_switch(&*next) };
-    // SAFETY: a task of this run queue, alive while it holds it
-    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, unsafe { &*next });
+    let (next_kstack, next_mm, (next_tls, next_gs)) = make_current(&mut rq, next);
     rq.curr = next;
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);

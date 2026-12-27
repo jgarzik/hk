@@ -164,13 +164,16 @@ declared in `unsafe extern` blocks and only their addresses are used
   not the counts beside it. A callback that hands out such a handle
   takes `&Arc<T>` (`BusOps`, `ClassOps`, `NetDeviceOps`), which also
   shows that the value is in an `Arc`.
-- An intrusive list keeps the pointer it was given
-  (`util::list::List`): an item's link is projected from the item
-  pointer with no reference formed (`Adapter::link_ptr`, `&raw const
-  (*item).field`), so stepping back from a stored link
-  (`Adapter::item`) gives that pointer again, and an unlink hands it
-  back (`List::remove`). What becomes an owning pointer again
-  (`ListPtr::from_raw`, `Arc::increment_strong_count`) is the list's
+- Every intrusive container (`util::list`, `util::rculist`,
+  `util::rcuhlist`, `util::hlist_nulls`, `util::hlist_bl`,
+  `util::rbtree`) and the scheduler run queue (`task::sched`) keeps the
+  owning pointer it was given: an item's link or node is projected from
+  the item pointer with no reference formed (`Adapter::link_ptr`,
+  `HAdapter::node_ptr`, `NullsAdapter::link_ptr`, `RbAdapter::node_ptr`,
+  `&raw const (*item).field`), so stepping back from a stored link gives
+  that pointer again, and unlinking hands the stored pointer back. What
+  becomes an owning pointer again (`ListPtr::from_raw`, `Arc::from_raw`,
+  `Arc::increment_strong_count`) is the container's or run queue's stored
   pointer, never one made from the `&Item` that named the entry.
 
 ### 8. Device memory

@@ -1617,9 +1617,7 @@ mod tests {
         assert!(crate::task::pid::find_pid(ns, nr).is_none());
 
         // Balance `attach_asleep`'s `Arc::into_raw(task.clone())` reference.
-        // SAFETY: `PublishMode::Umh` called `attach_asleep`, which leaked one
-        // `Arc` count for the run queue; this test task is never scheduled.
-        drop(unsafe { Arc::from_raw(Arc::as_ptr(&task)) });
+        crate::task::sched::detach_asleep(&task);
         drop(task);
     }
 
@@ -1742,10 +1740,8 @@ mod tests {
                     let removed = TASKLIST.write().remove(self.tid);
                     drop(removed);
                     self.ucounts.dec(Ucount::Nproc, 1);
-                    // SAFETY: `PublishMode::Umh` called `attach_asleep`, which
-                    // leaked one `Arc` count for the run queue; this test task
-                    // is never scheduled.
-                    drop(unsafe { Arc::from_raw(Arc::as_ptr(&p)) });
+                    // Balance `attach_asleep`'s `Arc::into_raw` reference.
+                    crate::task::sched::detach_asleep(&p);
                     drop(p);
                 }
             }

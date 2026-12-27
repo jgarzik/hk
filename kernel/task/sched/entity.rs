@@ -7,7 +7,8 @@
 //! change in interrupt context.
 
 use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use core::ptr::null_mut;
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::LockedCell;
 use crate::util::bitmap;
@@ -176,6 +177,11 @@ pub struct SchedEntity {
     sum_exec_runtime: AtomicU64,
     /// Its place in a priority list (under the rq lock)
     pub link: Link,
+    /// The scheduler's `Arc::into_raw` pointer for this task (set once when
+    /// attached to the scheduler, cleared on teardown in `do_task_dead`), so
+    /// re-enqueueing from `&Task` after sleep queues the original owning
+    /// pointer rather than narrowing `&Task`.
+    rq_ref: AtomicPtr<crate::task::Task>,
     /// Saved kernel context while switched out (under the rq lock)
     ctx: UnsafeCell<TaskContext>,
     /// The kernel stack it owns, freed after its last switch away (none
@@ -184,8 +190,11 @@ pub struct SchedEntity {
 }
 
 // SAFETY: `ctx` (the UnsafeCell) is only touched under the rq lock of the
-// task's CPU; `rq` is Sync itself, every other field is atomic
+// task's CPU; `rq` is Sync itself, `rq_ref` is an atomic pointer to the
+// owning `Arc<Task>`, and every other field is atomic
 unsafe impl Sync for SchedEntity {}
+// SAFETY: as above; `rq_ref` points to this `Task`'s own `Arc` allocation
+unsafe impl Send for SchedEntity {}
 
 impl SchedEntity {
     /// A SCHED_NORMAL nice 0 entity in sleep state `state`
@@ -199,11 +208,35 @@ impl SchedEntity {
             rq: LockedCell::new(SeRq::new()),
             sum_exec_runtime: AtomicU64::new(0),
             link: Link::new(),
+            rq_ref: AtomicPtr::new(null_mut()),
             ctx: UnsafeCell::new(
                 <crate::arch::CurrentArch as crate::arch::ContextOps>::ZERO_CONTEXT,
             ),
             stack: crate::mm::alloc::vmstack::StackSlot::empty(),
         }
+    }
+
+    /// Record the scheduler's `Arc::into_raw` pointer for this task once at
+    /// attach time (`set_idle`, `attach_asleep`, `install_boot_init_task`,
+    /// `wake_up_new_task`).
+    #[inline]
+    pub(super) fn set_rq_ref(&self, p: *const crate::task::Task) {
+        let prev = self.rq_ref.swap(p.cast_mut(), Ordering::Release);
+        debug_assert!(prev.is_null(), "sched: rq_ref set twice");
+    }
+
+    /// The scheduler's `Arc::into_raw` pointer for this task.
+    #[inline]
+    pub(super) fn rq_ref(&self) -> *const crate::task::Task {
+        let p = self.rq_ref.load(Ordering::Acquire).cast_const();
+        debug_assert!(!p.is_null(), "sched: rq_ref not set");
+        p
+    }
+
+    /// Take and clear the scheduler's `Arc::into_raw` pointer on teardown.
+    #[inline]
+    pub(super) fn take_rq_ref(&self) -> *const crate::task::Task {
+        self.rq_ref.swap(null_mut(), Ordering::AcqRel).cast_const()
     }
 
     /// The sleep state (`SleepState` as u8)
@@ -377,17 +410,18 @@ impl<A: Adapter> PrioQueue<A> {
         bitmap::set_bit(&mut self.bitmap, p);
     }
 
-    /// Remove `item`, queued at `prio`
+    /// Remove `item`, queued at `prio`, returning the stored item pointer
     ///
     /// # Safety
     /// `item` is on the list of `prio`.
-    pub unsafe fn remove(&mut self, item: *const A::Item, prio: u8) {
+    pub unsafe fn remove(&mut self, item: &A::Item, prio: u8) -> *const A::Item {
         let p = prio as usize;
         // SAFETY: see above
-        unsafe { self.lists[p].remove(item) };
+        let raw = unsafe { self.lists[p].remove(item) };
         if self.lists[p].is_empty() {
             bitmap::clear_bit(&mut self.bitmap, p);
         }
+        raw
     }
 
     /// Remove and return the first task of the highest priority
@@ -444,22 +478,19 @@ impl<A: Adapter> ClassQueues<A> {
         }
     }
 
-    /// Remove `item`, queued as `class` (rt: at `rt_prio`)
+    /// Remove `item`, queued as `class` (rt: at `rt_prio`), returning the
+    /// stored item pointer
     ///
     /// # Safety
     /// `item` is on that list.
-    pub unsafe fn remove(&mut self, item: *const A::Item, class: Class, rt_prio: u8) {
+    pub unsafe fn remove(&mut self, item: &A::Item, class: Class, rt_prio: u8) -> *const A::Item {
         // SAFETY: see above
         unsafe {
             match class {
-                Class::Stop => {
-                    self.stop.remove(item);
-                }
+                Class::Stop => self.stop.remove(item),
                 Class::Rt => self.rt.remove(item, rt_prio),
-                Class::Fair => {
-                    self.fair.remove(item);
-                }
-                Class::Idle => {}
+                Class::Fair => self.fair.remove(item),
+                Class::Idle => unreachable!("the idle task is never queued"),
             }
         }
     }
@@ -504,8 +535,7 @@ impl<A: Adapter> ClassQueues<A> {
                 && let Some(item) = cur.current_ptr()
             {
                 if f(item) {
-                    let _ = cur.remove_current();
-                    out[n] = item;
+                    out[n] = cur.remove_current().expect("current");
                     n += 1;
                 } else {
                     cur.move_next();
@@ -535,8 +565,7 @@ impl<A: Adapter> ClassQueues<A> {
                 break;
             }
             if f(item) {
-                let _ = cur.remove_current();
-                out[n] = item;
+                out[n] = cur.remove_current().expect("current");
                 n += 1;
             } else {
                 cur.move_next();
@@ -573,7 +602,8 @@ mod tests {
             q.push(&b, 200);
             q.push(&c, 10);
             q.push(&d, 0);
-            q.remove(&c, 10);
+            let removed = q.remove(&c, 10);
+            assert_eq!(removed, core::ptr::from_ref(&c));
         }
         let got: alloc::vec::Vec<u32> = core::iter::from_fn(|| {
             // SAFETY: popped item points to a live stack node `a..=d`.
