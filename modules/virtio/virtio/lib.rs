@@ -939,7 +939,7 @@ impl Drop for VirtioMod {
 }
 
 fn virtio_init() -> ModResult<VirtioMod> {
-    let owner = hk_mod::sync::ModuleOwner::capture();
+    let owner = hk_mod::sync::ModuleOwner::capture()?;
     let ida = Ida::try_new()?;
     let bus = Bus::register("virtio", Some(&owner), VirtioBus)?;
     let g = try_box(VirtioGlobals { bus, ida })?;

@@ -526,18 +526,21 @@ impl NetCtl {
             NetHandler::Ints { store, .. } => store(n, v),
             NetHandler::Text { .. } => Err(KernelError::InvalidArgument),
             NetHandler::U8 { field, lo, hi } => {
-                range(v[0], i64::from(*lo), i64::from(*hi))?;
-                field(&n.sysctl).store(v[0] as u8, Ordering::Relaxed);
+                let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+                range(x, i64::from(*lo), i64::from(*hi))?;
+                field(&n.sysctl).store(x as u8, Ordering::Relaxed);
                 Ok(())
             }
             NetHandler::I32 { field, lo, hi } => {
-                range(v[0], i64::from(*lo), i64::from(*hi))?;
-                field(&n.sysctl).store(v[0] as i32, Ordering::Relaxed);
+                let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+                range(x, i64::from(*lo), i64::from(*hi))?;
+                field(&n.sysctl).store(x as i32, Ordering::Relaxed);
                 Ok(())
             }
             NetHandler::U32 { field, lo, hi } => {
-                range(v[0], i64::from(*lo), i64::from(*hi))?;
-                field(&n.sysctl).store(v[0] as u32, Ordering::Relaxed);
+                let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+                range(x, i64::from(*lo), i64::from(*hi))?;
+                field(&n.sysctl).store(x as u32, Ordering::Relaxed);
                 Ok(())
             }
             NetHandler::U64 { field, lo, hi } => {

@@ -734,7 +734,7 @@ mod ko {
     }
 
     fn ftdi_init() -> ModResult<FtdiMod> {
-        let owner = ModuleOwner::capture();
+        let owner = ModuleOwner::capture()?;
         let port = IrqSpinlock::try_new(
             PortState {
                 out: None,

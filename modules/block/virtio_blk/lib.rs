@@ -492,6 +492,7 @@ mod driver {
         major: u16,
         ida: Ida,
         poll_queues: AtomicU32,
+        owner: ModuleOwner,
     }
 
     impl Drop for VbGlobals {
@@ -836,7 +837,6 @@ mod driver {
             let wc = vdev.has_feature(blk_feature::FLUSH);
             let ro = vdev.has_feature(blk_feature::RO);
             let dname = disk_name("vd", i);
-            let owner = ModuleOwner::capture();
             let cfg = DiskConfig {
                 major: g.major,
                 first_minor: i as u16 * VD_MINORS,
@@ -851,7 +851,7 @@ mod driver {
                 },
                 read_only: ro,
                 parent: Some(dev_ref),
-                owner: Some(&owner),
+                owner: Some(&g.owner),
             };
             let disk_reg = match DiskRegistration::add_mq_with_ops(
                 &cfg,
@@ -896,6 +896,7 @@ mod driver {
     }
 
     fn virtio_blk_init() -> ModResult<VirtioDriverReg> {
+        let owner = ModuleOwner::capture()?;
         let major = register_blkdev(0, "virtblk")?;
         let ida = match Ida::try_new() {
             Ok(i) => i,
@@ -910,18 +911,20 @@ mod driver {
             major,
             ida,
             poll_queues: AtomicU32::new(poll_queues),
+            owner,
         })?;
         static IDS: [HkVirtioId; 1] = [HkVirtioId {
             device: id::BLOCK,
             vendor: VIRTIO_DEV_ANY_ID,
         }];
-        let owner = hk_mod::sync::ModuleOwner::capture();
         VirtioDriverReg::register(
             "virtio_blk",
             "virtio_blk",
             &IDS,
-            Some(&owner),
-            VirtioBlkDriver { globals },
+            Some(&globals.owner),
+            VirtioBlkDriver {
+                globals: Arc::clone(&globals),
+            },
         )
     }
 

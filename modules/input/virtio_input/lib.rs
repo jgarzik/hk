@@ -634,7 +634,7 @@ mod driver {
     }];
 
     fn virtio_input_init() -> ModResult<VirtioDriverReg> {
-        let owner = hk_mod::sync::ModuleOwner::capture();
+        let owner = hk_mod::sync::ModuleOwner::capture()?;
         VirtioDriverReg::register(
             "virtio_input",
             "virtio_input",

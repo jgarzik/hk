@@ -845,7 +845,7 @@ mod driver {
             PciId::device(VENDOR_INTEL, dev_id::PCH_SPT_I219_LM4),
             PciId::device(VENDOR_INTEL, dev_id::PCH_SPT_I219_V4),
         ];
-        let owner = hk_mod::sync::ModuleOwner::capture();
+        let owner = hk_mod::sync::ModuleOwner::capture()?;
         PciDriver::register("e1000e", Some("e1000e"), &IDS, Some(&owner), E1000eDriver)
     }
 

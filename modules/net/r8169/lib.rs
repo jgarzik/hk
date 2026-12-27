@@ -765,7 +765,7 @@ mod driver {
             PciId::device(VENDOR_AT, DEVICE_AT_C107),
             PciId::device(VENDOR_USR, DEVICE_USR_0116),
         ];
-        let owner = hk_mod::sync::ModuleOwner::capture();
+        let owner = hk_mod::sync::ModuleOwner::capture()?;
         PciDriver::register("r8169", Some("r8169"), &IDS, Some(&owner), R8169Driver)
     }
 

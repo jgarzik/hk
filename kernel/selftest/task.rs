@@ -64,6 +64,7 @@ pub(super) fn delayed_work() -> TestResult {
         return Err(("mod_delayed_idle", 0));
     }
     if !SYSTEM_WQ.mod_delayed_work(&mw, 0) {
+        SYSTEM_WQ.cancel_delayed_work(&mw);
         return Err(("mod_delayed_timed", 0));
     }
     let left = EVENT_WQ.wait_event_timeout(|| MOD_RUNS.load(Ordering::Acquire) != 0, 200);

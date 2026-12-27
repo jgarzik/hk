@@ -1780,7 +1780,7 @@ pub mod ko {
     }
 
     fn usbcore_init() -> ModResult<UsbCoreMod> {
-        let owner = ModuleOwner::capture();
+        let owner = ModuleOwner::capture()?;
         let bh_wq = Workqueue::try_new("usb_bh", HK_WQ_HIGHPRI)?;
         let hub_wq = Workqueue::try_new("usb_hub_wq", 0)?;
         let bus_ida = try_arc(Ida::try_new()?)?;

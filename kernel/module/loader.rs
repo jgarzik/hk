@@ -337,7 +337,7 @@ fn rollback_coming_module(m: &Arc<Module>) {
     }
     drop(lock);
     m.refcnt_wq
-        .wait_event(|| m.refcnt.load(Ordering::Acquire) == 0);
+        .wait_event(|| m.refcnt.load(Ordering::SeqCst) == 0);
     crate::sync::rcu::synchronize();
 }
 

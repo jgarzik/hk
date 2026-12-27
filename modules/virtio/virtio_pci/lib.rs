@@ -879,7 +879,7 @@ impl PciDriverOps for VirtioPciDriver {
 #[cfg(not(test))]
 fn virtio_pci_init() -> ModResult<PciDriver> {
     static IDS: [PciId; 1] = [PciId::vendor(VENDOR_VIRTIO)];
-    let owner = hk_mod::sync::ModuleOwner::capture();
+    let owner = hk_mod::sync::ModuleOwner::capture()?;
     PciDriver::register(
         "virtio-pci",
         Some("virtio_pci"),

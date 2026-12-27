@@ -993,7 +993,7 @@ mod driver {
             device: id::NET,
             vendor: VIRTIO_DEV_ANY_ID,
         }];
-        let owner = hk_mod::sync::ModuleOwner::capture();
+        let owner = hk_mod::sync::ModuleOwner::capture()?;
         VirtioDriverReg::register(
             "virtio_net",
             "virtio_net",

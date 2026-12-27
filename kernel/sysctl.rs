@@ -319,22 +319,28 @@ impl CtlHandle for &'static Ctl {
             CtlHandler::Ints { store, .. } => store(v),
             CtlHandler::Text { .. } => Err(KernelError::InvalidArgument),
             CtlHandler::AtomicU8 { val, lo, hi } => {
-                range(v[0], i64::from(*lo), i64::from(*hi))?;
-                val.store(v[0] as u8, Ordering::Relaxed);
+                let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+                range(x, i64::from(*lo), i64::from(*hi))?;
+                val.store(x as u8, Ordering::Relaxed);
                 Ok(())
             }
             CtlHandler::AtomicU32 { val, lo, hi } => {
-                range(v[0], i64::from(*lo), i64::from(*hi))?;
-                val.store(v[0] as u32, Ordering::Relaxed);
+                let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+                range(x, i64::from(*lo), i64::from(*hi))?;
+                val.store(x as u32, Ordering::Relaxed);
                 Ok(())
             }
             CtlHandler::AtomicI32 { val, lo, hi } => {
-                range(v[0], i64::from(*lo), i64::from(*hi))?;
-                val.store(v[0] as i32, Ordering::Relaxed);
+                let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+                range(x, i64::from(*lo), i64::from(*hi))?;
+                val.store(x as i32, Ordering::Relaxed);
                 Ok(())
             }
             CtlHandler::AtomicU64 { val, lo, hi } => {
-                let n = u64::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
+                let n = v
+                    .first()
+                    .and_then(|&x| u64::try_from(x).ok())
+                    .ok_or(KernelError::InvalidArgument)?;
                 if n < *lo || n > *hi {
                     return Err(KernelError::InvalidArgument);
                 }
@@ -342,12 +348,16 @@ impl CtlHandle for &'static Ctl {
                 Ok(())
             }
             CtlHandler::AtomicI64 { val, lo, hi } => {
-                range(v[0], *lo, *hi)?;
-                val.store(v[0], Ordering::Relaxed);
+                let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+                range(x, *lo, *hi)?;
+                val.store(x, Ordering::Relaxed);
                 Ok(())
             }
             CtlHandler::AtomicUsize { val, lo, hi } => {
-                let n = usize::try_from(v[0]).map_err(|_| KernelError::InvalidArgument)?;
+                let n = v
+                    .first()
+                    .and_then(|&x| usize::try_from(x).ok())
+                    .ok_or(KernelError::InvalidArgument)?;
                 if n < *lo || n > *hi {
                     return Err(KernelError::InvalidArgument);
                 }

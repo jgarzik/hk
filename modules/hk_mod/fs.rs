@@ -273,7 +273,7 @@ impl FsHandle {
     /// Register a filesystem implementing [`FileSystem`], capturing the
     /// currently initializing module as owner.
     pub fn register<F: FileSystem>() -> ModResult<Self> {
-        let owner = crate::sync::ModuleOwner::capture();
+        let owner = crate::sync::ModuleOwner::capture()?;
         Self::register_with_owner::<F>(Some(&owner))
     }
 

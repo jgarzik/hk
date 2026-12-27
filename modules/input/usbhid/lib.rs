@@ -508,7 +508,7 @@ mod ko {
     )];
 
     fn usbhid_init() -> ModResult<UsbDriverReg> {
-        let owner = hk_mod::sync::ModuleOwner::capture();
+        let owner = hk_mod::sync::ModuleOwner::capture()?;
         UsbDriverReg::register("usbhid", Some("usbhid"), &IDS, Some(&owner), UsbHidDriver)
     }
 

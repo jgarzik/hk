@@ -750,7 +750,7 @@ mod ko {
     }
 
     struct UsbStorageDriver {
-        owner: ModuleOwner,
+        owner: Arc<ModuleOwner>,
     }
 
     impl UsbDriverOps for UsbStorageDriver {
@@ -799,14 +799,14 @@ mod ko {
     }
 
     fn usb_storage_init() -> ModResult<UsbStorageMod> {
-        let owner = ModuleOwner::capture();
+        let owner = try_arc(ModuleOwner::capture()?)?;
         let drv = UsbDriverReg::register(
             "usb-storage",
             Some("usb_storage"),
             &STORAGE_IDS,
             Some(&owner),
             UsbStorageDriver {
-                owner: ModuleOwner::capture(),
+                owner: Arc::clone(&owner),
             },
         )?;
         Ok(UsbStorageMod { drv: Some(drv) })

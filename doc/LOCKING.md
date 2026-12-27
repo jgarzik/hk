@@ -1689,7 +1689,7 @@ old group and session `Pid` are handed back too and dropped after
 TASKLIST (Linux ksys_setsid's pids[] and free_pids; the link's own old
 reference goes through `put_rcu` in the section); a group's `Pid` is looked up by number
 (`find_pgrp`, under RCU) before TASKLIST is taken. Group 0, where
-init starts, is `INIT_STRUCT_PID` (Linux init_struct_pid, never
+init starts, is `init_struct_pid()` (Linux init_struct_pid, never
 hashed). kill(-pgrp), kill(0), tty ISIG, F_SETOWN and PRIO_PGRP /
 IOPRIO_WHO_PGRP walk a group's list, never the whole task list; the
 signal senders (`kill_pgrp_info`, `send_sigio`) walk it under one
