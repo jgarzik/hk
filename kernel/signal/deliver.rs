@@ -451,7 +451,7 @@ pub fn set_user_sigmask(
 
 /// Put back the mask a syscall replaced, if it did (Linux
 /// restore_saved_sigmask): lock-free when TIF_RESTORE_SIGMASK is clear
-pub fn restore_saved_sigmask() {
+fn restore_saved_sigmask() {
     let me = crate::task::current::current();
     if me.test_and_clear_tif(crate::task::tif::RESTORE_SIGMASK) {
         with_task_signal_state(&me, |state| state.blocked = state.saved_sigmask);

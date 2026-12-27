@@ -25,11 +25,11 @@ use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
 /// SIG_BLOCK - Add signals to blocked mask
-pub const SIG_BLOCK: i32 = 0;
+const SIG_BLOCK: i32 = 0;
 /// SIG_UNBLOCK - Remove signals from blocked mask
-pub const SIG_UNBLOCK: i32 = 1;
+const SIG_UNBLOCK: i32 = 1;
 /// SIG_SETMASK - Set blocked mask
-pub const SIG_SETMASK: i32 = 2;
+const SIG_SETMASK: i32 = 2;
 
 /// User-space sigaction structure (x86_64 Linux ABI)
 ///

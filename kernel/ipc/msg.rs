@@ -30,14 +30,14 @@ use crate::util::error::{KernelError, KernelResult};
 // Message Queue Constants
 
 /// Don't truncate message if too big
-pub const MSG_NOERROR: i32 = 0o10000;
+const MSG_NOERROR: i32 = 0o10000;
 /// Receive any message except specified type
-pub const MSG_EXCEPT: i32 = 0o20000;
+const MSG_EXCEPT: i32 = 0o20000;
 
 /// msgctl commands
-pub const MSG_STAT: i32 = 11;
-pub const MSG_INFO: i32 = 12;
-pub const MSG_STAT_ANY: i32 = 13;
+const MSG_STAT: i32 = 11;
+const MSG_INFO: i32 = 12;
+const MSG_STAT_ANY: i32 = 13;
 
 /// Linux `MSGSSZ` (message segment size, legacy info field)
 const MSGSSZ: i32 = 16;
@@ -48,17 +48,17 @@ const MSGSEG: u16 = u16::MAX;
 /// `IPC_INFO` / `MSG_INFO`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct MsgInfo {
-    pub msgpool: i32,
-    pub msgmap: i32,
-    pub msgmax: i32,
-    pub msgmnb: i32,
-    pub msgmni: i32,
-    pub msgssz: i32,
-    pub msgtql: i32,
-    pub msgseg: u16,
+struct MsgInfo {
+    msgpool: i32,
+    msgmap: i32,
+    msgmax: i32,
+    msgmnb: i32,
+    msgmni: i32,
+    msgssz: i32,
+    msgtql: i32,
+    msgseg: u16,
     /// Explicit trailing padding (struct alignment is 4; implicit in C ABI)
-    pub __pad: u16,
+    __pad: u16,
 }
 crate::pod!(MsgInfo {
     msgpool,
@@ -76,12 +76,12 @@ const _: () = assert!(core::mem::size_of::<MsgInfo>() == 32);
 // Message Structures
 
 /// A single message (Linux struct msg_msg), on its queue's list
-pub struct MsgMsg {
+struct MsgMsg {
     link: Link,
     /// Message type (must be > 0)
-    pub mtype: i64,
+    mtype: i64,
     /// Message data
-    pub mtext: Vec<u8>,
+    mtext: Vec<u8>,
 }
 
 crate::adapter!(MsgA, MsgMsg, link);
@@ -243,7 +243,7 @@ impl MsgQueue {
 
     /// Fill msqid64_ds structure for IPC_STAT: one snapshot under `q` -> `perm.lock`
     /// (Linux msgctl_stat)
-    pub fn fill_msqid64_ds(&self, ds: &mut Msqid64Ds) {
+    fn fill_msqid64_ds(&self, ds: &mut Msqid64Ds) {
         let q = self.q.lock();
         ds.msg_ctime = self.perm.fill_ipc64_perm(&mut ds.msg_perm);
         ds.msg_stime = q.stime;

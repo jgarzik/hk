@@ -256,9 +256,9 @@ pub fn segv_code(addr: u64) -> i32 {
 // Signal Handler
 
 /// Special handler value: default action
-pub const SIG_DFL: u64 = 0;
+const SIG_DFL: u64 = 0;
 /// Special handler value: ignore signal
-pub const SIG_IGN: u64 = 1;
+const SIG_IGN: u64 = 1;
 
 /// Signal disposition
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

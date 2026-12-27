@@ -131,7 +131,7 @@ pub fn clear_pending(s: &mut TaskSignalState, mask: u32) {
 
 /// End JOBCTL_TRAPPING, waking an attach waiting for it (Linux
 /// task_clear_jobctl_trapping: wake_up_bit)
-pub fn clear_trapping(s: &mut TaskSignalState) {
+fn clear_trapping(s: &mut TaskSignalState) {
     if s.jobctl & TRAPPING != 0 {
         s.jobctl &= !TRAPPING;
         trapping_wq(s).wake_all();
@@ -167,7 +167,7 @@ fn participate(g: &mut Group<'_>, s: &mut TaskSignalState) -> bool {
 /// interruptible sleep; a fatal one also ends a job-control or ptrace
 /// stop (unless its tracer's request holds that) and wakes a killable
 /// sleep
-pub fn signal_wake_up(t: &Task, s: &mut TaskSignalState, fatal: bool) {
+fn signal_wake_up(t: &Task, s: &mut TaskSignalState, fatal: bool) {
     t.set_sigpending(true);
     let mode = if fatal && !s.frozen() {
         s.jobctl &= !STOPPED;
@@ -369,7 +369,7 @@ pub fn do_signal_stop(signr: Option<Signal>) -> bool {
 /// A ptrace trap for a job-control event (Linux do_jobctl_trap): a
 /// seized tracee stops with PTRACE_EVENT_STOP (SIGTRAP once the stop is
 /// over), another as for the stop signal
-pub fn do_jobctl_trap() {
+fn do_jobctl_trap() {
     use crate::task::ptrace::{PT_SEIZED, PTRACE_EVENT_STOP};
     let me = crate::task::current::current();
     let Some(sig_struct) = me.signal().cloned() else {

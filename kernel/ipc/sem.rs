@@ -36,22 +36,22 @@ use crate::util::error::{KernelError, KernelResult};
 // Semaphore Constants
 
 /// Undo operation on exit
-pub const SEM_UNDO: i16 = 0x1000;
+const SEM_UNDO: i16 = 0x1000;
 
 /// semctl commands
-pub const GETPID: i32 = 11;
-pub const GETVAL: i32 = 12;
-pub const GETALL: i32 = 13;
-pub const GETNCNT: i32 = 14;
-pub const GETZCNT: i32 = 15;
-pub const SETVAL: i32 = 16;
-pub const SETALL: i32 = 17;
-pub const SEM_STAT: i32 = 18;
-pub const SEM_INFO: i32 = 19;
-pub const SEM_STAT_ANY: i32 = 20;
+const GETPID: i32 = 11;
+const GETVAL: i32 = 12;
+const GETALL: i32 = 13;
+const GETNCNT: i32 = 14;
+const GETZCNT: i32 = 15;
+const SETVAL: i32 = 16;
+const SETALL: i32 = 17;
+const SEM_STAT: i32 = 18;
+const SEM_INFO: i32 = 19;
+const SEM_STAT_ANY: i32 = 20;
 
 /// Maximum semaphore value
-pub const SEMVMX: i32 = 32767;
+const SEMVMX: i32 = 32767;
 /// Legacy `SEMUSZ` (`sizeof(struct sem_undo)` in Linux uapi)
 const SEMUSZ: i32 = 20;
 
@@ -59,17 +59,17 @@ const SEMUSZ: i32 = 20;
 /// `IPC_INFO` / `SEM_INFO`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SemInfo {
-    pub semmap: i32,
-    pub semmni: i32,
-    pub semmns: i32,
-    pub semmnu: i32,
-    pub semmsl: i32,
-    pub semopm: i32,
-    pub semume: i32,
-    pub semusz: i32,
-    pub semvmx: i32,
-    pub semaem: i32,
+struct SemInfo {
+    semmap: i32,
+    semmni: i32,
+    semmns: i32,
+    semmnu: i32,
+    semmsl: i32,
+    semopm: i32,
+    semume: i32,
+    semusz: i32,
+    semvmx: i32,
+    semaem: i32,
 }
 crate::pod!(SemInfo {
     semmap,
@@ -1256,7 +1256,7 @@ fn semctl_setall(ns: &super::IpcNamespace, semid: i32, arg: u64, cred: &Cred) ->
 /// on the array's (`list_id`, under `SemArray.global`): both links are
 /// set and cleared together, under both locks (find_alloc_undo, freeary,
 /// exit_sem), each list holding one reference.
-pub struct SemUndo {
+struct SemUndo {
     list_proc: Link,
     list_id: Link,
     /// The undo list it is on (Linux un->ulp); a list freed without

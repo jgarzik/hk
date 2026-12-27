@@ -58,19 +58,19 @@ use crate::util::error::{KernelError, KernelResult};
 // Constants (Linux ABI compatible)
 
 /// Maximum message priority (priorities are 0 to MQ_PRIO_MAX-1)
-pub const MQ_PRIO_MAX: u32 = 32768;
+const MQ_PRIO_MAX: u32 = 32768;
 
 /// Default maximum number of messages in queue
-pub const DFLT_MSGMAX: i64 = 10;
+const DFLT_MSGMAX: i64 = 10;
 
 /// Default maximum message size
-pub const DFLT_MSGSIZEMAX: i64 = 8192;
+const DFLT_MSGSIZEMAX: i64 = 8192;
 
 /// Hard limit on max messages
-pub const HARD_MSGMAX: i64 = 65536;
+const HARD_MSGMAX: i64 = 65536;
 
 /// Hard limit on message size (16MB)
-pub const HARD_MSGSIZEMAX: i64 = 16 * 1024 * 1024;
+const HARD_MSGSIZEMAX: i64 = 16 * 1024 * 1024;
 
 /// Maximum queue name length
 pub const NAME_MAX: usize = 255;
@@ -230,7 +230,7 @@ impl MqNotify {
 }
 
 /// Message queue
-pub struct MqQueue {
+struct MqQueue {
     maxmsg: i64,
     msgsize: i64,
     messages: Spinlock<MsgTree>,
@@ -483,13 +483,13 @@ fn mesgq_info(sig: Signal, value: u64, owner: &crate::task::pid::Pid) -> crate::
 }
 
 /// A message queue descriptor's private data
-pub struct MqFile {
+struct MqFile {
     queue: Arc<MqQueue>,
     access_mode: i32,
 }
 
 /// File operations for message queue
-pub struct MqFileOps;
+struct MqFileOps;
 
 static MQ_FOPS: MqFileOps = MqFileOps;
 

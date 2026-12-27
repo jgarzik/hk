@@ -92,7 +92,7 @@ impl KernIpcPerm {
 
     /// The owner may change the object (IPC_SET, IPC_RMID): its uid, its
     /// creator, or CAP_SYS_ADMIN (Linux ipcctl_obtain_check)
-    pub fn is_owner(inner: &KernIpcPermMutable, perm_cuid: u32, cred: &Cred) -> bool {
+    fn is_owner(inner: &KernIpcPermMutable, perm_cuid: u32, cred: &Cred) -> bool {
         let uid = cred.euid.raw();
         uid == inner.uid
             || uid == perm_cuid
@@ -108,7 +108,7 @@ impl KernIpcPerm {
 
     /// Update owner UID, GID, low 9 permission bits (preserving high flags
     /// such as `SHM_DEST`), and `ctime` (Linux `ipc_update_perm`).
-    pub fn update_perm_at(&self, uid: Uid, gid: Gid, mode: u16, now: i64) {
+    fn update_perm_at(&self, uid: Uid, gid: Gid, mode: u16, now: i64) {
         let mut inner = self.lock.lock();
         inner.uid = uid.raw();
         inner.gid = gid.raw();
@@ -128,7 +128,7 @@ impl KernIpcPerm {
 
     /// Mark as deleted (acquires `self.lock`; callers already holding
     /// `self.lock` must set `p.deleted = true` directly).
-    pub fn mark_deleted(&self) {
+    fn mark_deleted(&self) {
         self.lock.lock().deleted = true;
     }
 
@@ -404,7 +404,7 @@ impl<T: IpcObject> IpcIds<T> {
     }
 
     /// Look up object by key
-    pub fn find_by_key(&self, key: i32) -> Option<Arc<T>> {
+    fn find_by_key(&self, key: i32) -> Option<Arc<T>> {
         if key == IPC_PRIVATE {
             return None;
         }
@@ -484,7 +484,7 @@ impl<T: IpcObject> IpcIds<T> {
 
     /// The object at table index `idx` and its id (SHM_STAT; Linux
     /// ipc_obtain_object_idr)
-    pub fn find_by_idx(&self, idx: i32) -> Option<(Arc<T>, i32)> {
+    fn find_by_idx(&self, idx: i32) -> Option<(Arc<T>, i32)> {
         let idx = u32::try_from(idx).ok().filter(|&i| i < IPCMNI)?;
         let inner = self.inner.read();
         let obj = inner.get(idx)?;
@@ -493,7 +493,7 @@ impl<T: IpcObject> IpcIds<T> {
     }
 
     /// The highest index in use, -1 if none (Linux ipc_get_maxidx)
-    pub fn max_idx(&self) -> i32 {
+    fn max_idx(&self) -> i32 {
         self.inner
             .read()
             .ipcs_idr

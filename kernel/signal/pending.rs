@@ -281,7 +281,7 @@ impl SigPending {
     /// (Linux flush_sigqueue_mask): returned to be dropped after the
     /// lock is released
     #[cfg(test)]
-    pub fn flush_mask(&mut self, mask: &SigSet) -> SigPending {
+    fn flush_mask(&mut self, mask: &SigSet) -> SigPending {
         let mut gone = SigPending::new();
         gone.signal = self.signal.intersect(mask);
         self.signal = self.signal.subtract(mask);

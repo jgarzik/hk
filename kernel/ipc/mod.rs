@@ -27,7 +27,7 @@
 //!
 //! - Linux kernel ipc/util.c, ipc/shm.c, ipc/sem.c, ipc/msg.c
 
-pub mod mqueue;
+mod mqueue;
 pub mod msg;
 pub mod sem;
 pub mod shm;

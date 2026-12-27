@@ -43,27 +43,27 @@ use crate::util::error::{KernelError, KernelResult};
 // Shared Memory Constants
 
 /// Read-only attach
-pub const SHM_RDONLY: i32 = 0o10000;
+const SHM_RDONLY: i32 = 0o10000;
 /// Round attach address to SHMLBA
-pub const SHM_RND: i32 = 0o20000;
+const SHM_RND: i32 = 0o20000;
 /// Take over region on attach
-pub const SHM_REMAP: i32 = 0o40000;
+const SHM_REMAP: i32 = 0o40000;
 
 /// Lock segment in memory
-pub const SHM_LOCK: i32 = 11;
+const SHM_LOCK: i32 = 11;
 /// Unlock segment
-pub const SHM_UNLOCK: i32 = 12;
+const SHM_UNLOCK: i32 = 12;
 /// Get stats by index
-pub const SHM_STAT: i32 = 13;
+const SHM_STAT: i32 = 13;
 /// Get info
-pub const SHM_INFO: i32 = 14;
+const SHM_INFO: i32 = 14;
 /// SHM_STAT without the read permission check
-pub const SHM_STAT_ANY: i32 = 15;
+const SHM_STAT_ANY: i32 = 15;
 /// Removed, destroyed at its last detach (mode bit)
-pub const SHM_DEST: u16 = 0o1000;
+const SHM_DEST: u16 = 0o1000;
 
 /// Minimum segment size
-pub const SHMMIN: usize = 1;
+const SHMMIN: usize = 1;
 
 // Shared Memory Segment
 
@@ -137,7 +137,7 @@ impl ShmidKernel {
 
     /// Fill shmid64_ds structure for IPC_STAT: coherent snapshot under `state`
     /// -> `perm.lock` so multi-field readers never observe torn state.
-    pub fn fill_shmid64_ds(&self, ds: &mut Shmid64Ds) {
+    fn fill_shmid64_ds(&self, ds: &mut Shmid64Ds) {
         let st = self.state.lock();
         ds.shm_ctime = self.perm.fill_ipc64_perm(&mut ds.shm_perm);
         ds.shm_segsz = self.segsz;
@@ -620,7 +620,7 @@ fn shmctl_in(
 /// shminfo64 (Linux IPC_INFO): limits, then four unused words
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct ShmInfo64 {
+struct ShmInfo64 {
     shmmax: u64,
     shmmin: u64,
     shmmni: u64,
@@ -640,7 +640,7 @@ crate::pod!(ShmInfo64 {
 /// struct shm_info (Linux SHM_INFO)
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct ShmInfo {
+struct ShmInfo {
     used_ids: i32,
     pad: u32,
     shm_tot: u64,
