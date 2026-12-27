@@ -27,7 +27,6 @@ use crate::fs::superblock::{
     SuperBlockData, SuperOps, get_tree_bdev, kill_block_super, register_fs, unregister_fs,
 };
 use crate::mm::cache::filemap::{self, AddressSpace, Aops};
-use crate::sync::Spinlock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 use crate::util::list::ArcList;
@@ -40,7 +39,7 @@ use super::fs_abi::{
     HkInodeAttr, HkSb, HkStatFs, HkTimespec,
 };
 use super::fs_dio;
-use super::loader::{Module, ModuleRef, try_module_get};
+use super::loader::Module;
 use super::{errno_to_err, errno_to_result};
 
 fn ts_to_hk(ts: Timespec) -> HkTimespec {
@@ -157,16 +156,13 @@ pub(crate) fn inode_into_raw(inode: InodeRef) -> *mut HkInode {
     InodeRef::into_raw(inode).cast_mut().cast::<HkInode>()
 }
 
-/// Per-superblock wrapper holding the module's opaque `s_fs_info` pointer, its
-/// drop callback, and the `ModuleRef` pinning the `.ko` module until unmount!
+/// Per-superblock wrapper holding the module's opaque `s_fs_info` pointer and
+/// its drop callback. (The owning `.ko` module is pinned by `SuperBlock._owner`
+/// in `alloc_super`, matching Linux `get_filesystem`/`put_filesystem`.)
 pub(crate) struct ModuleSbData {
-    pub(crate) fs: Arc<ModuleFs>,
     pub(crate) sb: Weak<SuperBlock>,
     /// Set once during `fill_super`, read lock-free on every VFS op.
     data: spin::Once<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
-    /// Pins the owning `.ko` module so `delete_module` returns `EWOULDBLOCK`
-    /// while any superblock of this filesystem is mounted.
-    _mod_ref: Option<ModuleRef>,
 }
 
 // SAFETY: module filesystem data pointer is shared across threads under the
@@ -284,9 +280,9 @@ pub(crate) fn mod_sb_data(sb: &SuperBlock) -> Option<&ModuleSbData> {
     unsafe { sb.fs_info_ref::<ModuleSbData>() }
 }
 
-/// Extract `&ModuleFs` from a superblock.
+/// Extract `&ModuleFs` from a superblock's registered [`FileSystemType`].
 fn fs_of_sb(sb: &SuperBlock) -> Option<&ModuleFs> {
-    mod_sb_data(sb).map(|d| &*d.fs)
+    sb.fs_type.mod_fs.as_deref()
 }
 
 /// Extract `&ModuleFs` from an inode.
@@ -295,20 +291,16 @@ fn fs_of_inode(inode: &Inode) -> Option<&ModuleFs> {
     fs_of_sb(sb)
 }
 
-/// Registry of active `ModuleFs` instances (matched by `FileSystemType` pointer in `mount`).
-static MOD_FS_LIST: Spinlock<Vec<Arc<ModuleFs>>> = Spinlock::new(Vec::new());
-
-/// Kernel adapter for one registered `.ko` filesystem.
+/// Kernel adapter for one registered `.ko` filesystem, hung directly off
+/// [`FileSystemType::mod_fs`].
 pub(crate) struct ModuleFs {
     pub(crate) ops: HkFsOps,
-    owner: Option<Arc<Module>>,
-    fs_type: Arc<FileSystemType>,
     has_d_ops: bool,
 }
 
 /// Opaque registration handle returned to `hk_register_fs` / `hk_unregister_fs`.
 pub(crate) struct ModFsReg {
-    mfs: Arc<ModuleFs>,
+    fs_type: Arc<FileSystemType>,
 }
 
 // SAFETY: `HkFsOps` contains immutable static code pointers inside a pinned `.ko`
@@ -1312,32 +1304,15 @@ impl FileOps for ModFileOps {
 // Registration & mount trampoline
 
 fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
-    // Acquire the module reference while holding `MOD_FS_LIST.lock()` so a
-    // concurrent `unregister_mod_fs` cannot drop `ModuleFs` before
-    // `try_module_get` pins the owning module.
-    let (fs, mut mod_ref_opt): (Arc<ModuleFs>, Option<ModuleRef>) = {
-        let list = MOD_FS_LIST.lock();
-        let fs = list
-            .iter()
-            .find(|m| core::ptr::eq(Arc::as_ptr(&m.fs_type), &raw const *fc.fs_type))
-            .cloned()
-            .ok_or(KernelError::NoDevice)?;
-        let mod_ref = match &fs.owner {
-            Some(m) => Some(try_module_get(m).ok_or(KernelError::NoDevice)?),
-            None => None,
-        };
-        (fs, mod_ref)
-    };
+    let fs = fc.fs_type.mod_fs.as_deref().ok_or(KernelError::NoDevice)?;
     let s_op = fs.s_ops();
     get_tree_bdev(fc, s_op, |sb| {
         if fs.has_d_ops {
             sb.set_d_op(&MOD_DENTRY_OPS);
         }
         let sb_data = try_arc(ModuleSbData {
-            fs: fs.clone(),
             sb: Arc::downgrade(sb),
             data: spin::Once::new(),
-            _mod_ref: mod_ref_opt.take(),
         })?;
         sb.set_fs_info(FsInfo::new(sb_data)?);
         let rc = (fs.ops.fill_super)(
@@ -1375,52 +1350,24 @@ pub(crate) fn register_mod_fs(
         || ops.d_ops.d_compare.is_some()
         || ops.d_ops.d_revalidate.is_some();
 
+    let mfs = try_box(ModuleFs { ops, has_d_ops })?;
     let fs_type = try_arc(FileSystemType {
         name: Cow::Owned(name_buf),
         fs_flags: ops.fs_flags,
         mount: mod_fs_mount,
         kill_sb: kill_block_super,
-        owner: owner.clone(),
+        owner,
+        mod_fs: Some(mfs),
         fs_supers: FsSupers::new(ArcList::new()),
     })?;
-    let mfs = try_arc(ModuleFs {
-        ops,
-        owner,
-        fs_type: fs_type.clone(),
-        has_d_ops,
-    })?;
 
-    crate::util::kmem::grow_locked(
-        || MOD_FS_LIST.lock(),
-        |g| &mut **g,
-        |mut list| {
-            list.push(mfs.clone());
-        },
-    )?;
+    let ft_handle = FsType::Dyn(fs_type.clone());
+    register_fs(ft_handle.clone())?;
 
-    let ft_handle = FsType::Dyn(fs_type);
-    if let Err(e) = register_fs(ft_handle.clone()) {
-        let removed = {
-            let mut list = MOD_FS_LIST.lock();
-            list.iter()
-                .position(|p| Arc::ptr_eq(p, &mfs))
-                .map(|pos| list.remove(pos))
-        };
-        drop(removed);
-        return Err(e);
-    }
-
-    match try_box(ModFsReg { mfs: mfs.clone() }) {
+    match try_box(ModFsReg { fs_type }) {
         Ok(reg) => Ok(Box::into_raw(reg)),
         Err(e) => {
             let _ = unregister_fs(&ft_handle);
-            let removed = {
-                let mut list = MOD_FS_LIST.lock();
-                list.iter()
-                    .position(|p| Arc::ptr_eq(p, &mfs))
-                    .map(|pos| list.remove(pos))
-            };
-            drop(removed);
             Err(e)
         }
     }
@@ -1437,14 +1384,5 @@ pub(crate) unsafe fn unregister_mod_fs(handle: *mut ModFsReg) -> Result<(), Kern
     }
     // SAFETY: `handle` came from `Box::into_raw` in `register_mod_fs`.
     let reg = unsafe { Box::from_raw(handle) };
-    let res = unregister_fs(&FsType::Dyn(reg.mfs.fs_type.clone()));
-    let removed = {
-        let mut list = MOD_FS_LIST.lock();
-        list.iter()
-            .position(|p| Arc::ptr_eq(p, &reg.mfs))
-            .map(|pos| list.remove(pos))
-    };
-    drop(removed);
-    drop(reg);
-    res
+    unregister_fs(&FsType::Dyn(reg.fs_type))
 }

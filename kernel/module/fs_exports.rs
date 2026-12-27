@@ -280,7 +280,9 @@ pub unsafe extern "C" fn hk_inode_new(
     let Ok(rdev) = u32::try_from(rdev) else {
         return core::ptr::null_mut();
     };
-    let fs = &msd.fs;
+    let Some(fs) = sb_r.fs_type.mod_fs.as_deref() else {
+        return core::ptr::null_mut();
+    };
     let inode_mode = InodeMode(mode);
     let mut init = Inode::new(
         ino,

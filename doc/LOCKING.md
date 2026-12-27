@@ -779,7 +779,6 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     to currently-initializing module, taken outside MODULE_MUTEX;
     consulted only by `hk_this_module_weak()` and `modparam_get()`
     during `init()`);
-    MOD_FS_LIST (spin leaf, registered module filesystems),
     ModuleSbData.data (spin::Once, lock-free after fill_super),
     PostWrite.{job, work} (IrqSpinlock, async O_DIRECT completion in
     module/fs_dio.rs); MODPROBE_PATH (spin leaf); UmhWork.args (spin

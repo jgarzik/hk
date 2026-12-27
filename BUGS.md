@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **module: module filesystems have a registry beside the VFS one**
-  (C4). `MOD_FS_LIST` (`module/fs_bridge.rs`) is scanned at mount and
-  `ModuleSbData` pins the module again, though `find_filesystem`
-  (`fs/superblock.rs`) finds the type and pins its owner through
-  `FsTypeRef` (Linux get_fs_type). Hang the module's ops table off the
-  registered type; delete `MOD_FS_LIST` and its `doc/LOCKING.md` entry.
 - **module: loader duplicates privilege checks and busy-waits** (C4).
   CAP_SYS_MODULE and modules_disabled are checked in `module/syscall.rs`
   and again in `module/loader.rs`; module state is `u8` constants; a

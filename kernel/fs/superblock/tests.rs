@@ -435,3 +435,29 @@ fn shutdown_unlists_with_memory_held() {
     assert!(mem.super_flags(SB_DEAD));
     assert!(!mem.s_list.is_linked() && !mem.s_instances.is_linked());
 }
+
+#[test]
+fn dyn_fs_type_registers_looks_up_and_unregisters() {
+    let ft = Arc::new(FileSystemType {
+        name: Cow::Borrowed("sbtest_dyn_mod"),
+        fs_flags: 0,
+        mount: t7_mount,
+        kill_sb: kill_anon_super,
+        owner: None,
+        mod_fs: None,
+        fs_supers: FsSupers::new(ArcList::new()),
+    });
+    let handle = FsType::Dyn(ft);
+    assert!(find_filesystem("sbtest_dyn_mod").is_none());
+    register_fs(handle.clone()).expect("register dyn fs");
+    assert_eq!(register_fs(handle.clone()).err(), Some(KernelError::Busy));
+    let found = find_filesystem("sbtest_dyn_mod").expect("find dyn fs");
+    assert!(found.as_type().ptr_eq(&handle));
+    drop(found);
+    unregister_fs(&handle).expect("unregister dyn fs");
+    assert!(find_filesystem("sbtest_dyn_mod").is_none());
+    assert_eq!(
+        unregister_fs(&handle).err(),
+        Some(KernelError::InvalidArgument)
+    );
+}

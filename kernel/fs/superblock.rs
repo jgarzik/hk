@@ -313,6 +313,9 @@ pub struct FileSystemType {
     /// built-in filesystems; Linux `file_system_type.owner`).
     pub owner: Option<Arc<crate::module::Module>>,
 
+    /// Loadable filesystem bridge ops table (`None` for built-in filesystems).
+    pub(crate) mod_fs: Option<alloc::boxed::Box<crate::module::fs_bridge::ModuleFs>>,
+
     /// Its superblocks (Linux fs_supers, the sbs' s_instances, under
     /// sb_lock): `FsSupers::new(ArcList::new())`
     pub fs_supers: FsSupers,
@@ -332,6 +335,7 @@ impl FileSystemType {
             mount,
             kill_sb,
             owner: None,
+            mod_fs: None,
             fs_supers: FsSupers::new(ArcList::new()),
         }
     }
@@ -916,13 +920,19 @@ fn grab_super(sb: Arc<SuperBlock>) -> Option<SbLocked> {
 
 /// A new superblock (Linux alloc_super): not listed, with SB_* flags
 /// `sb_flags`, one active reference and s_umount held for writing
-/// (leaked: no one else can reach it yet, so it is free)
+/// (leaked: no one else can reach it yet, so it is free). Pins the
+/// filesystem type's owning module (Linux `get_filesystem` in `sget_fc`)
+/// until this `SuperBlock`'s last `Arc` drops.
 fn alloc_super(
     fs_type: FsType,
     s_op: &'static dyn SuperOps,
     sb_flags: u32,
 ) -> Result<Arc<SuperBlock>, KernelError> {
-    let sb = try_arc(SuperBlock::init(fs_type, s_op, sb_flags))?;
+    let owner = match &fs_type.owner {
+        Some(m) => Some(crate::module::try_module_get(m).ok_or(KernelError::NoDevice)?),
+        None => None,
+    };
+    let sb = try_arc(SuperBlock::init(fs_type, s_op, sb_flags, owner))?;
     sb.s_umount.write().leak();
     Ok(sb)
 }
@@ -1193,6 +1203,11 @@ pub struct SuperBlock {
     /// Writeback errors of its files, reported once to each open file by
     /// syncfs (Linux s_wb_err)
     pub s_wb_err: crate::util::errseq::ErrSeq,
+    /// Pins the owning loadable module (`fs_type.owner`) for the lifetime of
+    /// this superblock (Linux `get_filesystem`/`put_filesystem`). Declared
+    /// last so `s_fs_info`, `s_bdev_file`, and `s_inodes` always tear down
+    /// before releasing the module reference.
+    _owner: Option<crate::module::ModuleRef>,
 }
 
 /// A superblock's `s_wb_err` stays a valid atomic after the value is
@@ -1241,7 +1256,12 @@ impl SuperBlock {
 
     /// A superblock's fields, before `alloc_super` puts it in its `Arc`
     /// (Linux alloc_super's initialisation): one active reference
-    fn init(fs_type: FsType, s_op: &'static dyn SuperOps, flags: u32) -> Self {
+    fn init(
+        fs_type: FsType,
+        s_op: &'static dyn SuperOps,
+        flags: u32,
+        owner: Option<crate::module::ModuleRef>,
+    ) -> Self {
         Self {
             fs_type,
             s_list: Link::new(),
@@ -1267,6 +1287,7 @@ impl SuperBlock {
             s_vfs_rename_mutex: sync::Mutex::new(()),
             s_wb_err: crate::util::errseq::ErrSeq::new(),
             s_umount: sync::RwSem::new(()),
+            _owner: owner,
         }
     }
 
