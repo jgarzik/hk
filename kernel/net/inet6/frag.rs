@@ -12,8 +12,8 @@
 //!   RFC 3168 ECN bits),
 //! - ICMPv6 Time Exceeded (code 1: Fragment Reassembly Time Exceeded) expiry
 //!   callback (`ip6_expire`),
-//! - SipHash-keyed, randomly perturbed 32-bit fragment ID generation
-//!   ([`ipv6_select_ident`]).
+//! - Non-zero CSPRNG 32-bit fragment ID generation ([`ipv6_select_ident`],
+//!   Linux `__ipv6_select_ident`).
 //!
 //! ## Locking (thread context only; see `doc/LOCKING.md`)
 //!
@@ -25,7 +25,7 @@
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Relaxed};
+use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
@@ -129,48 +129,15 @@ pub fn net_exit(net: &NetNamespace) {
     FRAG6_CACHE.net_exit(&net.frags6.dir, net);
 }
 
-/// IPv6 fragment identification buckets (Linux `ip_idents` / `ip_tstamps`).
-const IDENTS6: usize = 2048;
-static IP6_IDENTS: [AtomicU32; IDENTS6] = [const { AtomicU32::new(0) }; IDENTS6];
-static IP6_TSTAMPS: [AtomicU32; IDENTS6] = [const { AtomicU32::new(0) }; IDENTS6];
-
-/// Select a 32-bit IPv6 fragment identification for `(saddr, daddr)` in `net`
-/// (Linux `__ipv6_select_ident` / `ip_idents_reserve`, RFC 7739).
-///
-/// Computes SipHash-2-4 over `(daddr, saddr)` under the namespace's CSPRNG
-/// `ip_id_key` to choose a bucket and 32-bit flow offset, then advances the
-/// bucket counter by a CSPRNG-perturbed step so IDs are unpredictable across
-/// destinations and non-sequential even for rapid consecutive packets to the
-/// same destination.
-pub fn ipv6_select_ident(net: &NetNamespace, daddr: Ipv6Addr, saddr: Ipv6Addr) -> u32 {
-    let d = daddr.words_be();
-    let s = saddr.words_be();
-    let h = crate::util::siphash::siphash(
-        net.ip_id_key,
-        &[
-            (u64::from(d[0]) << 32) | u64::from(d[1]),
-            (u64::from(d[2]) << 32) | u64::from(d[3]),
-            (u64::from(s[0]) << 32) | u64::from(s[1]),
-            (u64::from(s[2]) << 32) | u64::from(s[3]),
-        ],
-    );
-    let b = (h as usize) & (IDENTS6 - 1);
-    let now = crate::time::monotonic_ms() as u32;
-    let old = IP6_TSTAMPS[b].load(Relaxed);
-    let delta = if old != now
-        && IP6_TSTAMPS[b]
-            .compare_exchange(old, now, Relaxed, Relaxed)
-            .is_ok()
-    {
-        crate::random::get_random_u32() % now.wrapping_sub(old).max(1)
-    } else {
-        // Small random stride even within a single tick so rapid back-to-back
-        // fragmented packets are non-sequential while preserving >16M period.
-        crate::random::get_random_u32() & 0xff
-    };
-    let step = 1u32.wrapping_add(delta);
-    let seq = IP6_IDENTS[b].fetch_add(step, Relaxed).wrapping_add(step);
-    ((h >> 32) as u32).wrapping_add(seq)
+/// Select a non-zero random 32-bit IPv6 fragment identification
+/// (Linux `__ipv6_select_ident`: `get_random_u32_above(0)`).
+pub fn ipv6_select_ident() -> u32 {
+    loop {
+        let id = crate::random::get_random_u32();
+        if id != 0 {
+            return id;
+        }
+    }
 }
 
 /// Reassembly result returned to `ipv6_rcv` / `ip6_local_deliver`.
@@ -641,7 +608,7 @@ mod tests {
         }
 
         // 1. Out-of-order reassembly (last, first, middle).
-        let id1 = ipv6_select_ident(&net, dst, src);
+        let id1 = ipv6_select_ident();
         let frags = fragment_ipv6(
             Frag6Params {
                 saddr: src,
@@ -684,7 +651,7 @@ mod tests {
         assert_eq!(net.frags6.usage(), (0, 0));
 
         // 2. In-order reassembly.
-        let id2 = ipv6_select_ident(&net, dst, src);
+        let id2 = ipv6_select_ident();
         let frags2 = fragment_ipv6(
             Frag6Params {
                 saddr: src,
@@ -982,33 +949,16 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_select_ident_is_non_sequential_and_siphash_derived() {
-        test_init();
-        let net = NetNamespace::create(&crate::ns::INIT_USER_NS).unwrap();
-        let src = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
-        let dst_a = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 2]);
-        let dst_b = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 3]);
-
-        let ids: Vec<u32> = (0..16)
-            .map(|_| ipv6_select_ident(&net, dst_a, src))
-            .collect();
-        // Never the old trivial 1, 2, 3, ... sequence.
+    fn ipv6_select_ident_is_nonzero_and_random() {
+        let ids: Vec<u32> = (0..16).map(|_| ipv6_select_ident()).collect();
+        assert!(ids.iter().all(|&id| id != 0), "ident must be non-zero");
         assert_ne!(&ids[..4], &[1, 2, 3, 4]);
-        // Distinct consecutive IDs.
         for w in ids.windows(2) {
             assert_ne!(w[0], w[1], "consecutive IDs collided");
         }
-        // Not purely +1 sequential.
         assert!(
             ids.windows(2).any(|w| w[1].wrapping_sub(w[0]) != 1),
             "IDs were strictly sequential (+1): {ids:?}"
         );
-        // Different destinations yield different SipHash-derived offsets.
-        let id_a = ipv6_select_ident(&net, dst_a, src);
-        let id_b = ipv6_select_ident(&net, dst_b, src);
-        assert_ne!(id_a, id_b);
-        assert!(id_a.abs_diff(id_b) > 256);
-
-        net_exit(&net);
     }
 }

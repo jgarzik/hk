@@ -995,7 +995,7 @@ pub fn ip6_output(
                 tclass,
                 flow_label,
                 mtu: rt.mtu,
-                frag_id: ipv6_select_ident(net, rt.daddr, rt.saddr),
+                frag_id: ipv6_select_ident(),
             },
             &payload,
         )?;

@@ -1597,11 +1597,6 @@ layout (file splits and moves), C6 redesign.
   reaches into `tcp::mem::rsv` for net.core.mem_pcpu_rsv. Linux: struct
   proto with sk_memory_allocated_add/sub. One `ProtoMem` type
   instantiated per protocol; the reserve knob moves to net core.
-- **net: IPv6 fragment ident keeps IPv4's bucket generator** (C4).
-  `ipv6_select_ident` (`net/inet6/frag.rs`) keeps the `IP6_IDENTS` and
-  `IP6_TSTAMPS` tables and a variant of `idents_reserve`; Linux
-  __ipv6_select_ident is one non-zero random draw, which the doc cites
-  wrongly. Replace the body, delete the tables, fix the doc.
 - **net: `ip6_output` copies the payload to fragment** (C4).
   `ip6_output` (`net/inet6/ipv6.rs`) copies the whole payload into a
   `Vec` before `fragment_ipv6`; IPv4's fragment and Linux ip6_fragment
