@@ -7,6 +7,7 @@ pub mod fault;
 pub mod gup;
 pub mod huge_page;
 pub mod madvise;
+pub mod map;
 pub mod memory;
 pub mod mempolicy;
 pub mod mincore;
