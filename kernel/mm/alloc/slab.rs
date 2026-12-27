@@ -693,9 +693,9 @@ pub static KERNEL_PAGES: KernelPages = KernelPages;
 
 // kmalloc
 
-/// Define the kmalloc size table, per-class caches, and maximum cache size
-/// from one size list (Linux kmalloc caches: powers of two plus 96 and 192,
-/// up to 8KB; larger allocations take pages directly).
+/// Define the kmalloc size table and per-class caches from one size list
+/// (Linux kmalloc caches: powers of two plus 96 and 192, up to 8KB; larger
+/// allocations take pages directly).
 macro_rules! define_kmalloc_caches {
     ($($n:literal),+ $(,)?) => {
         const SIZES: &[usize] = &[$($n),+];
