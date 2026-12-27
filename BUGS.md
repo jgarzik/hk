@@ -1544,11 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **mm: `mm/mod.rs` is a grab bag** (C5). The module root holds
-  `memalloc_scope`, mmap hint checks, the `MM_CTLS` sysctl, `VmaMap`
-  with its iterators and `VmaCursor`, `Mm`/`MmRef`/`MMLIST`, `dup_mm`
-  and tests (Linux mm/vma.c, mmap.c, mm_types.h). Pure moves: `VmaMap`
-  to `mm/vma/map.rs`; `Mm`, `MmRef` and `dup_mm` to `mm/mm_types.rs`.
 - **mm: `mm/alloc/page.rs` mixes many concerns** (C5). It holds `Page`
   and `PageFlags`, the typed views, the page lock (`PageGuard`,
   `lock_page`), the `OwnedFrame`/`Folio`/`LockedFolio` handles,

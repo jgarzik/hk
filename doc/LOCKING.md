@@ -2184,7 +2184,7 @@ pub struct Zone {
 
 #### Address Spaces (Mm: mm_users / mm_count, mmap_lock)
 
-**Location:** `mm/mod.rs` (`Mm`, `MmRef`), `mm/vma/memory.rs`
+**Location:** `mm/mm_types.rs` (`Mm`, `MmRef`), `mm/vma/memory.rs`
 (`exit_mmap`), `task/exit.rs` (`exit_current`), `task/exec.rs`
 (`exec_replace_image`), `task/fork.rs` (`do_clone`)
 
@@ -2550,7 +2550,7 @@ pub struct Zone {
   `Disk.open_mutex`, sync, page-cache invalidate; a swap file's iput)
   sleeps, so it runs only there (`SwapInfo` drop asserts
   might_sleep).
-- `MMLIST` (`Spinlock` leaf, mm/mod.rs; Linux init_mm.mmlist under
+- `MMLIST` (`Spinlock` leaf, mm/mm_types.rs; Linux init_mm.mmlist under
   mmlist_lock): an `OwnedList` of the address spaces that may hold
   swap entries, one `Arc<Mm>` each. An mm is linked the first time it
   gets one, under the PTE lock (reclaim's `try_to_unmap`, fork's copy

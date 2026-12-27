@@ -227,9 +227,9 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 
 ## Address space lifetime (both arches)
 
-An address space is an `Mm` (Linux mm_struct, `mm/mod.rs`): its
-top-level table (x86 PML4, arm64 TTBR0 L0) and its `VmaMap`, which stores
-VMAs in an ordered tree with preallocated nodes (`RbTree<u64, Arc<Vma>>`)
+An address space is an `Mm` (Linux mm_struct, `mm/mm_types.rs`): its
+top-level table (x86 PML4, arm64 TTBR0 L0) and its `VmaMap` (`mm/vma/map.rs`),
+which stores VMAs in an ordered tree with preallocated nodes (`RbTree<u64, Arc<Vma>>`)
 with typed `VmFlags`/`Prot`
 bitflags and private metadata behind `Vma.core` (`mm/vma/mod.rs`). Locking
 and the reference rules are in `doc/LOCKING.md` (Address Spaces).
