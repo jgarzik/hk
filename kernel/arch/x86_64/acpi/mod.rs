@@ -11,13 +11,29 @@
 //! above the identity-mapped region. We use ioremap to map tables before
 //! accessing them.
 
-use crate::arch::PowerInfo;
-use crate::hw::acpi::aml::{self, SleepType};
-use crate::hw::acpi::hw::{PmRegs, ResetReg, Space};
+pub mod aml;
+pub mod crs;
+pub mod hw;
+pub mod pnp;
+pub mod prt;
+
+use self::aml::SleepType;
+use self::hw::{PmRegs, ResetReg, Space};
 use crate::mm::PAGE_SHIFT;
 use crate::mm::pgtable::ioremap::{ioremap, iounmap};
 use crate::util::error::KernelError;
 use alloc::vec::Vec;
+
+/// ACPI fixed-hardware power state extracted from the FADT and DSDT/SSDTs.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PowerInfo {
+    /// The FADT's power management register blocks
+    pub pm: PmRegs,
+    /// SLP_TYP values for S5 (soft-off), from \_S5 in the DSDT/SSDTs
+    pub s5: SleepType,
+    /// The FADT reset register, if the firmware offers one
+    pub reset: Option<ResetReg>,
+}
 
 /// RSDP signature "RSD PTR "
 const RSDP_SIGNATURE: &[u8; 8] = b"RSD PTR ";
@@ -210,12 +226,12 @@ pub fn parse_acpi() -> Result<AcpiInfo, KernelError> {
         info.power_info = Some(power);
         let aml_tables = collect_aml_tables(dsdt_phys, sdt_phys, is_xsdt);
         let slices: Vec<&[u8]> = aml_tables.iter().map(Vec::as_slice).collect();
-        prt_entries = crate::hw::acpi::prt::parse_prt(&slices);
-        pnp_devices = crate::hw::acpi::pnp::parse_pnp(&slices);
+        prt_entries = prt::parse_prt(&slices);
+        pnp_devices = pnp::parse_pnp(&slices);
     }
 
     super::ioapic::record_acpi_tables(&info.ioapics, &info.isos, prt_entries);
-    crate::hw::acpi::pnp::record_devices(pnp_devices);
+    pnp::record_devices(pnp_devices);
 
     Ok(info)
 }

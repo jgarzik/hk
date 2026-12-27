@@ -1400,22 +1400,6 @@ pub trait KmapOps: IoremapOps {
 /// (Linux MPIDR_HWID_BITMASK: 40 bits)
 pub type HwCpuId = u64;
 
-/// Power management information from ACPI/device tree
-/// Fields are x86-specific (ACPI); ARM uses PSCI instead
-#[derive(Debug, Clone, Copy, Default)]
-#[cfg_attr(
-    target_arch = "aarch64",
-    expect(dead_code, reason = "ACPI power state: read on x86-64 only")
-)]
-pub struct PowerInfo {
-    /// The FADT's power management register blocks
-    pub pm: crate::hw::acpi::hw::PmRegs,
-    /// SLP_TYP values for S5 (soft-off), from \_S5 in the DSDT/SSDTs
-    pub s5: crate::hw::acpi::aml::SleepType,
-    /// The FADT reset register, if the firmware offers one
-    pub reset: Option<crate::hw::acpi::hw::ResetReg>,
-}
-
 /// What boot needs to know of the machine, whichever firmware
 /// description it came from: each arch fills it from its own (x86-64
 /// `acpi::AcpiInfo`, arm64 `dtb::DtInfo`)
@@ -1424,8 +1408,6 @@ pub struct PlatformInfo {
     /// Every usable CPU, in the order they come up (Linux
     /// cpu_possible_mask); the boot CPU may be anywhere or missing
     pub cpus: Vec<HwCpuId>,
-    /// Power management info (if available, x86-specific)
-    pub power_info: Option<PowerInfo>,
 }
 
 /// Platform hardware discovery, from ACPI (x86-64) or the device tree
@@ -1495,10 +1477,6 @@ pub trait TimekeeperOps {
 /// Provides interface for system power state transitions
 /// (shutdown, reboot, sleep).
 pub trait PowerOps {
-    /// Initialize power management from the platform's ACPI or device
-    /// tree description
-    fn power_init(info: &PowerInfo);
-
     /// Take the power management hardware from the firmware (Linux
     /// acpi_enable_subsystem: ACPI mode on x86), once timekeeping runs
     fn power_enable() {}

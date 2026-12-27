@@ -1,7 +1,7 @@
 //! x86-64 power management via ACPI
 //!
 //! Power-off enters ACPI S5 through the FADT's fixed hardware
-//! (`crate::hw::acpi::hw`); reboot tries the FADT reset register, the
+//! (`super::acpi::hw`); reboot tries the FADT reset register, the
 //! keyboard controller and port 0xCF9. Works on real hardware and on
 //! QEMU.
 //!
@@ -10,10 +10,10 @@
 
 use core::arch::asm;
 
+use super::acpi::PowerInfo;
+use super::acpi::aml::SleepType;
+use super::acpi::hw::{self, PmRegs, PortIo, ResetReg, Space};
 use super::io::{self, PortRange};
-use crate::arch::PowerInfo;
-use crate::hw::acpi::aml::SleepType;
-use crate::hw::acpi::hw::{self, PmRegs, PortIo, ResetReg, Space};
 use crate::hw::mmio::IoMem;
 use crate::printkln;
 use crate::time::delay::Monotonic;
@@ -36,7 +36,7 @@ enum Reset {
 
 static POWER: spin::Once<Power> = spin::Once::new();
 
-/// The CPU's I/O ports, for the ACPI fixed hardware: `hw::acpi::hw`
+/// The CPU's I/O ports, for the ACPI fixed hardware: `acpi::hw`
 /// is given it with `POWER`'s register blocks only, which are the
 /// FADT's
 struct Ports;

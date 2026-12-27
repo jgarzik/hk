@@ -188,10 +188,6 @@ fn boot_platform_smp() {
     let bsp_missing = !platform.cpus.contains(&me);
     crate::cpu::setup_areas((platform.cpus.len() + usize::from(bsp_missing)) as u32);
 
-    if let Some(power_info) = &platform.power_info {
-        CurrentArch::power_init(power_info);
-    }
-
     CurrentArch::irq_init();
 
     let online = CurrentArch::smp_init(&platform);

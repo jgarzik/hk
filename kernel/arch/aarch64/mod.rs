@@ -42,7 +42,7 @@ use core::arch::asm;
 
 use crate::arch::{
     Arch, ArchBusOps, ContextOps, CpuOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps,
-    PlatformInfo, PlatformOps, PowerInfo, PowerOps, SchedArch, SmpOps, TimekeeperOps, UserModeOps,
+    PlatformInfo, PlatformOps, PowerOps, SchedArch, SmpOps, TimekeeperOps, UserModeOps,
 };
 
 /// AArch64 trap frame for saving/restoring CPU state on exception entry
@@ -247,11 +247,7 @@ impl PlatformOps for Aarch64Arch {
 
     fn platform_info() -> Option<PlatformInfo> {
         let dt = dtb::parse_dtb();
-        Some(PlatformInfo {
-            cpus: dt.cpus,
-            // PSCI, not ACPI power ports
-            power_info: None,
-        })
+        Some(PlatformInfo { cpus: dt.cpus })
     }
 
     fn current_hw_cpu_id() -> HwCpuId {
@@ -314,11 +310,7 @@ impl TimekeeperOps for Aarch64Arch {
 
 // PowerOps trait implementation
 
-impl PowerOps for Aarch64Arch {
-    fn power_init(_info: &PowerInfo) {
-        // PSCI doesn't need explicit init
-    }
-}
+impl PowerOps for Aarch64Arch {}
 
 // ArchBusOps trait implementation
 

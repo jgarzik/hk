@@ -252,8 +252,8 @@ pub fn record_devices(devs: Vec<PnpDevice>) {
 
 #[cfg(test)]
 mod tests {
+    use super::crs::{IoResource, IrqResource, MemResource};
     use super::*;
-    use crate::hw::acpi::crs::{IoResource, IrqResource, MemResource};
 
     fn wrap_device(name: &[u8; 4], inner: &[u8]) -> Vec<u8> {
         let mut body = Vec::new();

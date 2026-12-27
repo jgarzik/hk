@@ -209,7 +209,7 @@ impl SchedArch for X86_64Arch {
 
 use crate::arch::{
     ArchBusOps, EarlyConOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps, PlatformInfo,
-    PlatformOps, PowerInfo, PowerOps, SmpOps, TimekeeperOps,
+    PlatformOps, PowerOps, SmpOps, TimekeeperOps,
 };
 
 impl HaltOps for X86_64Arch {
@@ -287,6 +287,9 @@ impl PlatformOps for X86_64Arch {
     fn platform_info() -> Option<PlatformInfo> {
         let info = acpi::parse_acpi().ok()?;
         LAPIC_BASE.set(info.lapic_base);
+        if let Some(ref p) = info.power_info {
+            power::init(p);
+        }
         Some(PlatformInfo {
             cpus: info
                 .cpus
@@ -294,7 +297,6 @@ impl PlatformOps for X86_64Arch {
                 .filter(|c| c.enabled)
                 .map(|c| HwCpuId::from(c.apic_id))
                 .collect(),
-            power_info: info.power_info,
         })
     }
 
@@ -344,10 +346,6 @@ impl TimekeeperOps for X86_64Arch {
 }
 
 impl PowerOps for X86_64Arch {
-    fn power_init(info: &PowerInfo) {
-        power::init(info);
-    }
-
     fn power_enable() {
         power::enable();
     }

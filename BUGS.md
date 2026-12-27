@@ -1429,7 +1429,7 @@ skips its `/proc/self/mem` writes when the open fails.
 
 ## ACPI power management gaps
 
-**Location**: `hw/acpi/`, `arch/x86_64/{acpi,power}.rs`
+**Location**: `arch/x86_64/acpi/`, `arch/x86_64/power.rs`
 
 hk has no AML interpreter: `\_S5` is found by a byte scan of the DSDT
 and SSDTs for a plain `Name (_S5, Package ...)`: one returned by a
