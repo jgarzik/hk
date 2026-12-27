@@ -254,7 +254,7 @@ fn read_new(e: SwapEntry) -> Result<LockedFolio, VmFault> {
 /// EINTR if a signal is pending while slots are still in use.
 pub fn try_to_unuse(si: &Arc<SwapInfo>) -> Result<(), KernelError> {
     while si.inuse.load(Ordering::Acquire) != 0 {
-        if crate::sync::waitqueue::signal_pending() {
+        if crate::signal::signal_pending() {
             return Err(KernelError::Interrupted);
         }
         crate::mm::cache::shmem::unuse_shmem(si.swap_type)?;
@@ -277,7 +277,7 @@ fn unuse_mms(ty: u8) -> Result<(), KernelError> {
     let mut cur = l.front();
     let mut prev = None;
     while let Some(mm) = cur {
-        if crate::sync::waitqueue::signal_pending() {
+        if crate::signal::signal_pending() {
             break;
         }
         let Some(user) = crate::mm::mmget_not_zero(&mm) else {

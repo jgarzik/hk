@@ -45,7 +45,7 @@ fn read_zero(to: &mut IovDest<'_>) -> Result<usize, KernelError> {
     let mut done = 0;
     while !to.is_empty() {
         if done > 0 {
-            if crate::sync::waitqueue::signal_pending() {
+            if crate::signal::signal_pending() {
                 break;
             }
             crate::task::sched::cond_resched();

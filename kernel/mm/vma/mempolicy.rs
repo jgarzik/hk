@@ -862,7 +862,7 @@ const MOVE_PAGES_CHUNK: u64 = 1024;
 fn move_pages_resched(i: u64) -> KernelResult<()> {
     if i > 0 && i.is_multiple_of(MOVE_PAGES_CHUNK) {
         crate::task::sched::cond_resched();
-        if crate::sync::waitqueue::signal_pending() {
+        if crate::signal::signal_pending() {
             return Err(KernelError::RestartSys);
         }
     }

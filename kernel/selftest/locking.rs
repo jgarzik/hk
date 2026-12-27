@@ -4,7 +4,8 @@
 //! [`TestResult`] instead of panicking on boot.
 
 use super::TestResult;
-use crate::sync::waitqueue::{WaitQueue, page_wait_queue};
+use crate::mm::alloc::folio::page_wait_queue;
+use crate::sync::waitqueue::WaitQueue;
 
 /// Verify `preempt_disable`/`preempt_enable` and `IrqSpinlock` `preempt_count`
 /// tracking across architectures.

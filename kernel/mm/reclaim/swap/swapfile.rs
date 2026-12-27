@@ -754,7 +754,7 @@ pub fn swapcache_clear(e: SwapEntry) {
 /// has not put its page there yet: `read_swap_page` waits on this
 pub fn swap_wait(e: SwapEntry) -> &'static crate::sync::waitqueue::WaitQueue {
     // Hashed like the page wait table (Linux folio_waitqueue)
-    crate::sync::waitqueue::page_wait_queue(e.raw() << PAGE_SHIFT)
+    crate::mm::alloc::folio::page_wait_queue(e.raw() << PAGE_SHIFT)
 }
 
 /// SWAP_HAS_CACHE is set on `e`

@@ -42,7 +42,7 @@ fn poll_finish<T: crate::util::pod::IntoBytes>(
 /// `Ok(0)` at the deadline (Linux do_poll's order).
 fn poll_sleep(deadline: Deadline, error: Option<KernelError>) -> Option<KernelResult<usize>> {
     use crate::task::sched::{SleepState, set_current_state};
-    let stop = if crate::sync::waitqueue::signal_pending() {
+    let stop = if crate::signal::signal_pending() {
         Some(KernelError::RestartNoHand)
     } else {
         error

@@ -453,7 +453,7 @@ fn wait_for_signal() {
     use crate::task::sched::{SleepState, schedule, set_current_state};
     loop {
         set_current_state(SleepState::Interruptible);
-        if crate::sync::waitqueue::signal_pending() {
+        if crate::signal::signal_pending() {
             break;
         }
         schedule();

@@ -1018,7 +1018,8 @@ pub fn sys_wait4(
     let pid = wait_target(pid).ok_or(KernelError::NoChild)?;
 
     use super::sched::{SleepState, schedule};
-    use crate::sync::waitqueue::{WaitEntry, signal_pending};
+    use crate::signal::signal_pending;
+    use crate::sync::waitqueue::WaitEntry;
 
     // Sleep on the group's wait_chldexit until a matching child is
     // reportable (Linux do_wait)
@@ -1188,7 +1189,8 @@ pub fn sys_waitid(
     use super::wait_options::{
         __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
     };
-    use crate::sync::waitqueue::{WaitEntry, signal_pending};
+    use crate::signal::signal_pending;
+    use crate::sync::waitqueue::WaitEntry;
 
     const VALID_OPTIONS: i32 =
         WNOHANG | WNOWAIT | WEXITED | WSTOPPED | WCONTINUED | __WNOTHREAD | __WCLONE | __WALL;

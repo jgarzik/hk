@@ -5082,9 +5082,9 @@ wq.wake_poll(POLLIN | POLLRDNORM);                       // Linux wake_up_poll
   `Pipe.inner` and read without it (Linux pipe_readable /
   pipe_writable).
 
-**Page Locking (Linux folio_wait_table Pattern):**
+**Page Locking (Linux folio_wait_table Pattern, `mm/alloc/folio.rs`):**
 
-`PAGE_WAIT_TABLE: [WaitQueue; 256]` is hashed by page frame. `lock_page`
+`PAGE_WAIT_TABLE: [WaitQueue; 256]` (in `mm/alloc/folio.rs`) is hashed by page frame. `lock_page`
 sleeps with `wait_event(|| !locked)` and retries its CAS; `unlock` and end of
 writeback use `wake_all` (the bucket is shared by unrelated pages, so a
 single wakeup could be consumed by the wrong waiter). **Early Boot

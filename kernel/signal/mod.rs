@@ -47,8 +47,8 @@ pub use send::{
     KillSig, PidType, SendInfo, do_group_exit, end_exec, fatal_signal_pending, kill_all_info,
     kill_own_pgrp, kill_pgrp, kill_pgrp_in, kill_pgrp_info, kill_pgrp_pid, kill_pid_info,
     kill_pid_info_type, lock_task_sighand, proc_target, send_group_sig_info, send_group_signal,
-    send_sig_info, send_sig_info_in, send_signal, start_exec_and_zap, task_fatal_pending,
-    task_live, zap_new_thread,
+    send_sig_info, send_sig_info_in, send_signal, signal_pending, signal_pending_run_work,
+    signal_pending_state, start_exec_and_zap, task_fatal_pending, task_live, zap_new_thread,
 };
 pub use sig::{
     ExitSignal, NSIG, SIGALRM, SIGBUS, SIGCHLD, SIGCONT, SIGFPE, SIGHUP, SIGILL, SIGINT, SIGIO,

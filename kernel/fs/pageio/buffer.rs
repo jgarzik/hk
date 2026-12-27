@@ -59,11 +59,11 @@ use crate::block::bio::{Bio, BioOp, SECTOR_SHIFT, bio_io_error};
 use crate::fs::inode::Inode;
 use crate::fs::superblock::SuperBlock;
 use crate::mm::PhysAddr;
-use crate::mm::alloc::folio::{FolioLock, LockedFolio, zero_frame_racy};
+use crate::mm::alloc::folio::{FolioLock, LockedFolio, page_wait_queue, zero_frame_racy};
 use crate::mm::cache::filemap::{self, AddressSpace};
 use crate::mm::{PAGE_SIZE, offset_in_page};
 use crate::sync::IrqSpinlock;
-use crate::sync::waitqueue::{page_wait_queue, var_waitqueue};
+use crate::sync::waitqueue::var_waitqueue;
 use crate::util::error::KernelError;
 
 // State bits (Linux enum bh_state_bits)

@@ -118,7 +118,7 @@ pub const TIOCSLCKTRMIOS: u32 = 0x5457;
 /// pending signal ends the call with EINTR
 fn drain(tty: &Tty) -> Result<(), KernelError> {
     tty.wait_until_sent(0);
-    if crate::sync::waitqueue::signal_pending() {
+    if crate::signal::signal_pending() {
         return Err(KernelError::Interrupted);
     }
     Ok(())

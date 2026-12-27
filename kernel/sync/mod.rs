@@ -53,7 +53,7 @@ pub use spin::{IrqRwLock, IrqSpinlock, IrqSpinlockGuard, SpinRwLock, Spinlock, S
 /// What the sleeping locks take from the scheduler
 #[cfg(not(test))]
 mod sched {
-    pub use crate::sync::waitqueue::signal_pending_state;
+    pub use crate::signal::signal_pending_state;
     use crate::task::Task;
     pub use crate::task::sched::wake_q::WakeQ;
     pub use crate::task::sched::{get_ticks, schedule, set_current_state};

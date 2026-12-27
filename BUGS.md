@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **sync: `sync/waitqueue.rs` hosts the page wait table and signal
-  checks** (C5). `PAGE_WAIT_TABLE` with `page_wait_queue` serves mm and
-  fs only (Linux folio_wait_table in mm/filemap.c); `signal_pending`,
-  `signal_pending_run_work` and `signal_pending_state` belong with
-  `fatal_signal_pending` in `signal/send.rs` (Linux sched/signal.h).
-  Move both out.
 - **arch: single-arch device code is split between `hw/`, `dt/` and
   `arch/`** (C5). ACPI is split between `hw/acpi/` and
   `arch/x86_64/acpi.rs`, device tree between a near-empty `dt/` and

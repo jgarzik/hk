@@ -6,6 +6,30 @@
 use super::sparse::phys_to_page;
 use crate::mm::addr::PhysAddr;
 use crate::mm::{PAGE_MASK, PAGE_SHIFT};
+use crate::sync::waitqueue::WaitQueue;
+use crate::util::hash::hash_64;
+
+// Page Wait Table (Linux folio_wait_table in mm/filemap.c)
+
+/// Number of buckets in the page wait hash table
+const PAGE_WAIT_TABLE_BITS: u32 = 8;
+const PAGE_WAIT_TABLE_SIZE: usize = 1 << PAGE_WAIT_TABLE_BITS;
+
+/// Global page wait hash table
+///
+/// Like Linux's `folio_wait_table`, this provides a fixed number of wait queues
+/// for page locking. Pages hash to a bucket to find their wait queue.
+/// This is more memory-efficient than per-page wait queues.
+static PAGE_WAIT_TABLE: [WaitQueue; PAGE_WAIT_TABLE_SIZE] =
+    [const { WaitQueue::new() }; PAGE_WAIT_TABLE_SIZE];
+
+/// Get the wait queue for a page address
+///
+/// The bucket is the address's hash (Linux folio_waitqueue: hash_ptr of
+/// the folio).
+pub fn page_wait_queue(page_addr: u64) -> &'static WaitQueue {
+    &PAGE_WAIT_TABLE[hash_64(page_addr, PAGE_WAIT_TABLE_BITS) as usize]
+}
 
 // Page lock (Linux folio_lock: PageFlags::LOCKED, hashed wait queues)
 
@@ -20,7 +44,7 @@ fn lock_page(phys: PhysAddr) {
         return;
     };
     while !pg.try_lock() {
-        crate::sync::waitqueue::page_wait_queue(phys.as_u64()).wait_event(|| !pg.is_locked());
+        page_wait_queue(phys.as_u64()).wait_event(|| !pg.is_locked());
     }
 }
 
@@ -33,14 +57,14 @@ pub fn wait_on_page_locked(phys: PhysAddr) {
     let Some(pg) = phys_to_page(phys) else {
         return;
     };
-    crate::sync::waitqueue::page_wait_queue(phys.as_u64()).wait_event(|| !pg.is_locked());
+    page_wait_queue(phys.as_u64()).wait_event(|| !pg.is_locked());
 }
 
 /// Unlock the page at `phys` and wake its waiters (Linux `folio_unlock`)
 pub fn unlock_page(phys: PhysAddr) {
     if let Some(pg) = phys_to_page(phys) {
         pg.unlock();
-        crate::sync::waitqueue::page_wait_queue(phys.as_u64()).wake_all();
+        page_wait_queue(phys.as_u64()).wake_all();
     }
 }
 

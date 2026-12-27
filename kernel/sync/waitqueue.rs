@@ -83,6 +83,7 @@ use core::marker::{PhantomData, PhantomPinned};
 use core::pin::Pin;
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::signal::signal_pending_state;
 use crate::sync::IrqSpinlock;
 use crate::task::sched::{
     MAX_SCHEDULE_TIMEOUT, SleepState, WakeMode, schedule_timeout, set_current_state, try_to_wake_up,
@@ -90,7 +91,7 @@ use crate::task::sched::{
 use crate::task::tasklist::Wakee;
 use crate::time::hrtimer::HrClock;
 use crate::util::error::KernelError;
-use crate::util::hash::{hash_64, hash_long};
+use crate::util::hash::hash_long;
 use crate::util::list::{Link, List};
 
 /// Woken one at a time (Linux WQ_FLAG_EXCLUSIVE): appended, and a
@@ -297,41 +298,6 @@ fn default_wake(e: &WaitEntry<'_>, mode: WakeMode, _key: usize) -> WakeOutcome {
 pub struct WaitQueue {
     /// Waiters: non-exclusive ones first, exclusive ones FIFO
     head: IrqSpinlock<List<EntryAdapter>>,
-}
-
-/// True if the current task has a deliverable signal pending, or
-/// callbacks to run (TIF_NOTIFY_SIGNAL: the sleep ends, the syscall
-/// restarts after them; Linux signal_pending)
-pub fn signal_pending() -> bool {
-    use crate::task::tif;
-    crate::task::current::current().has_tif(tif::SIGPENDING | tif::NOTIFY_SIGNAL)
-}
-
-/// A deliverable signal is pending; callbacks queued on the task alone
-/// (TIF_NOTIFY_SIGNAL) run here and the sleep goes on (call with the
-/// task's state set for the sleep: it is Running on return, and the
-/// caller's loop sets it again). For sleeps whose interruption is
-/// reported as EINTR only for a signal (sigtimedwait), or taken up again
-/// with the same deadline anyway (futex and nanosleep timeouts).
-pub fn signal_pending_run_work() -> bool {
-    use crate::task::tif;
-    let me = crate::task::current::current();
-    if me.has_tif(tif::NOTIFY_SIGNAL) && !me.sigpending() {
-        crate::task::sched::set_current_state(crate::task::sched::SleepState::Running);
-        crate::task::task_work::task_work_run();
-    }
-    me.sigpending()
-}
-
-/// A pending signal ends a sleep in `state`: any signal an
-/// interruptible one, SIGKILL a killable one (Linux
-/// signal_pending_state)
-pub fn signal_pending_state(state: SleepState) -> bool {
-    match state {
-        SleepState::Interruptible => signal_pending(),
-        SleepState::Killable => crate::signal::fatal_signal_pending(),
-        _ => false,
-    }
 }
 
 impl WaitQueue {
@@ -787,28 +753,6 @@ impl Drop for WaitQueue {
             unsafe { (*p).wq.store(core::ptr::null_mut(), Ordering::Release) };
         }
     }
-}
-
-// Page Wait Table (Linux folio_wait_table pattern)
-
-/// Number of buckets in the page wait hash table
-const PAGE_WAIT_TABLE_BITS: u32 = 8;
-const PAGE_WAIT_TABLE_SIZE: usize = 1 << PAGE_WAIT_TABLE_BITS;
-
-/// Global page wait hash table
-///
-/// Like Linux's `folio_wait_table`, this provides a fixed number of wait queues
-/// for page locking. Pages hash to a bucket to find their wait queue.
-/// This is more memory-efficient than per-page wait queues.
-static PAGE_WAIT_TABLE: [WaitQueue; PAGE_WAIT_TABLE_SIZE] =
-    [const { WaitQueue::new() }; PAGE_WAIT_TABLE_SIZE];
-
-/// Get the wait queue for a page address
-///
-/// The bucket is the address's hash (Linux folio_waitqueue: hash_ptr of
-/// the folio).
-pub fn page_wait_queue(page_addr: u64) -> &'static WaitQueue {
-    &PAGE_WAIT_TABLE[hash_64(page_addr, PAGE_WAIT_TABLE_BITS) as usize]
 }
 
 /// Shared wait queues for waiting on a variable's value (Linux

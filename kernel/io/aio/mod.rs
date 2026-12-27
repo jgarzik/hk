@@ -461,7 +461,7 @@ fn do_getevents(
 pub fn sys_io_getevents(ctx_id: u64, min: i64, nr: i64, events: u64, ts: u64) -> KernelResult<i64> {
     let dl = deadline(ts)?;
     let n = do_getevents(ctx_id, min, nr, events, dl)?;
-    if n == 0 && crate::sync::waitqueue::signal_pending() {
+    if n == 0 && crate::signal::signal_pending() {
         return Err(KernelError::Interrupted);
     }
     Ok(n as i64)
@@ -487,7 +487,7 @@ pub fn sys_io_pgetevents(
     };
     crate::signal::set_user_sigmask(sig.sigmask, sig.sigsetsize)?;
     let r = do_getevents(ctx_id, min, nr, events, dl);
-    let interrupted = crate::sync::waitqueue::signal_pending();
+    let interrupted = crate::signal::signal_pending();
     crate::signal::restore_saved_sigmask_unless(interrupted);
     match r {
         Ok(0) | Err(KernelError::RestartSys) if interrupted => Err(KernelError::RestartNoHand),
