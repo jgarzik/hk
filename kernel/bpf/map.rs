@@ -570,13 +570,14 @@ impl BpfMapOps for BpfHashMap {
 
 // BPF Array Map
 
-/// Array map implementation
+/// Array map implementation (Linux `bpf_array`)
 ///
 /// Entries are accessed by u32 index (stored in key). The array is
-/// pre-allocated to max_entries size, with each entry zero-initialized.
+/// pre-allocated as one contiguous zero-initialized buffer of
+/// `max_entries * value_size` bytes under a single `IrqSpinlock`.
 pub struct BpfArrayMap {
-    /// The array data - each entry is protected by its own lock
-    data: Vec<IrqSpinlock<Vec<u8>>>,
+    /// Flat contiguous value area (`max_entries * value_size` bytes)
+    data: IrqSpinlock<Vec<u8>>,
     /// Value size in bytes
     value_size: u32,
     /// Number of entries (key is always u32)
@@ -586,9 +587,7 @@ pub struct BpfArrayMap {
 impl BpfArrayMap {
     /// Preallocated byte footprint of an array map with these dimensions.
     fn charge_bytes(value_size: u32, max_entries: u32) -> u64 {
-        let entry = core::mem::size_of::<IrqSpinlock<Vec<u8>>>() as u64
-            + u64::from(value_size).next_power_of_two().max(16);
-        u64::from(max_entries).saturating_mul(entry)
+        u64::from(max_entries).saturating_mul(u64::from(value_size))
     }
 
     /// Create a new array map
@@ -602,21 +601,23 @@ impl BpfArrayMap {
             return Err(KernelError::InvalidArgument);
         }
 
-        let mut data = Vec::new();
-        data.try_reserve_exact(max_entries as usize)
-            .map_err(|_| KernelError::OutOfMemory)?;
-        for _ in 0..max_entries {
-            data.push(IrqSpinlock::new(crate::util::kmem::try_vec(
-                value_size as usize,
-                0u8,
-            )?));
-        }
+        let total = (max_entries as usize)
+            .checked_mul(value_size as usize)
+            .ok_or(KernelError::OutOfMemory)?;
+        let buf = crate::util::kmem::try_vec(total, 0u8)?;
 
         try_arc(Self {
-            data,
+            data: IrqSpinlock::new(buf),
             value_size,
             max_entries,
         })
+    }
+
+    /// Byte range of slot `index` inside `self.data` (caller validated `index < self.max_entries`).
+    #[inline]
+    fn slot_range(&self, index: u32) -> core::ops::Range<usize> {
+        let start = index as usize * self.value_size as usize;
+        start..start + self.value_size as usize
     }
 
     /// Convert key bytes to index
@@ -634,11 +635,12 @@ impl BpfMapOps for BpfArrayMap {
         let Some(index) = self.key_to_index(key) else {
             return false;
         };
-        let v = self.data[index as usize].lock();
-        if out.len() != v.len() {
+        if out.len() != self.value_size as usize {
             return false;
         }
-        out.copy_from_slice(&v);
+        let range = self.slot_range(index);
+        let buf = self.data.lock();
+        out.copy_from_slice(&buf[range]);
         true
     }
 
@@ -653,8 +655,9 @@ impl BpfMapOps for BpfArrayMap {
         if slot >= self.max_entries || end > self.value_size as usize {
             return false;
         }
-        let v = self.data[slot as usize].lock();
-        out.copy_from_slice(&v[off..end]);
+        let base = slot as usize * self.value_size as usize;
+        let buf = self.data.lock();
+        out.copy_from_slice(&buf[base + off..base + end]);
         true
     }
 
@@ -665,8 +668,9 @@ impl BpfMapOps for BpfArrayMap {
         if slot >= self.max_entries || end > self.value_size as usize {
             return false;
         }
-        let mut v = self.data[slot as usize].lock();
-        v[off..end].copy_from_slice(data);
+        let base = slot as usize * self.value_size as usize;
+        let mut buf = self.data.lock();
+        buf[base + off..base + end].copy_from_slice(data);
         true
     }
 
@@ -678,8 +682,9 @@ impl BpfMapOps for BpfArrayMap {
         if end > self.value_size as usize {
             return None;
         }
-        let mut v = self.data[slot as usize].lock();
-        Some(apply_slot_atomic(&mut v[off..end], op))
+        let base = slot as usize * self.value_size as usize;
+        let mut buf = self.data.lock();
+        Some(apply_slot_atomic(&mut buf[base + off..base + end], op))
     }
 
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result<(), KernelError> {
@@ -695,8 +700,9 @@ impl BpfMapOps for BpfArrayMap {
             return Err(KernelError::AlreadyExists);
         }
 
-        let mut entry = self.data[index as usize].lock();
-        entry.copy_from_slice(value);
+        let range = self.slot_range(index);
+        let mut buf = self.data.lock();
+        buf[range].copy_from_slice(value);
         Ok(())
     }
 
@@ -1002,6 +1008,14 @@ mod tests {
         let mut out = [0u8; 8];
         assert!(map.lookup(&key, &mut out));
         assert_eq!(out, value);
+
+        // Adjacent slots stay isolated in the flat buffer
+        let mut neighbor = [0xffu8; 8];
+        assert!(map.lookup(&4u32.to_ne_bytes(), &mut neighbor));
+        assert_eq!(neighbor, [0u8; 8]);
+        assert!(map.lookup(&6u32.to_ne_bytes(), &mut neighbor));
+        assert_eq!(neighbor, [0u8; 8]);
+        assert_eq!(BpfArrayMap::charge_bytes(8, 10), 80);
 
         // Linux array_map_delete_elem returns EINVAL
         assert_eq!(map.delete(&key), Err(KernelError::InvalidArgument));

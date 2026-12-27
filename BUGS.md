@@ -1815,12 +1815,6 @@ layout (file splits and moves), C6 redesign.
   failed init spins on `yield_now` until the refcount drops;
   `proc_modules` returns empty on ENOMEM. Check once (Linux
   may_init_module), use an enum, wait on a waitqueue, propagate ENOMEM.
-- **bpf: `BpfArrayMap` allocates a lock and a heap block per element**
-  (C4). `BpfArrayMap.data` (`bpf/map.rs`) is
-  `Vec<IrqSpinlock<Vec<u8>>>`, so overhead scales with max_entries
-  whatever the value size. Linux array_map_alloc uses one flat value
-  area. One contiguous buffer with plain element copies, or a small
-  striped lock set; update `doc/LOCKING.md`.
 - **seccomp: every filtered syscall takes the shared siglock** (C4).
   `secure_computing_in` (`seccomp/check.rs`) calls `lock_task_sighand`
   and clones the filter `Arc` per syscall, so all threads of a sandboxed
