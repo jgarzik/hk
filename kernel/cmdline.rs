@@ -189,7 +189,7 @@ static EARLYCON_EFIFB: AtomicBool = AtomicBool::new(false);
 static KEEP_BOOTCON: AtomicBool = AtomicBool::new(false);
 
 /// Longest command line kept (Linux COMMAND_LINE_SIZE on x86)
-const COMMAND_LINE_SIZE: usize = 2048;
+pub(crate) const COMMAND_LINE_SIZE: usize = 2048;
 
 /// Static command-line backing buffer initialized once at early boot without
 /// placing a 2048 B array on the boot stack.

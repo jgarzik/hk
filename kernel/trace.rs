@@ -131,19 +131,20 @@ crate::percpu! {
 static TP_PRINTK: AtomicBool = AtomicBool::new(false);
 
 /// Comma-separated `trace_event=` specifications collected during
-/// `cmdline::parse_cmdline` (Linux `bootup_event_buf`). Fixed inline buffer
-/// under a spin leaf so early boot does no heap allocation and never nests
-/// with `EVENT_MUTEX`.
-#[derive(Clone, Copy)]
+/// `cmdline::parse_cmdline` (Linux `bootup_event_buf`). Sized to
+/// `COMMAND_LINE_SIZE` under a spin leaf so early boot does no heap
+/// allocation, never truncates real command lines, and never nests with
+/// `EVENT_MUTEX`. Intentionally not `Copy`/`Clone` so callers cannot put a
+/// 2 KiB stack copy on the 16 KiB kernel stack.
 struct BootEventBuf {
-    buf: [u8; 256],
+    buf: [u8; crate::cmdline::COMMAND_LINE_SIZE],
     len: usize,
 }
 
 impl BootEventBuf {
     const fn new() -> Self {
         Self {
-            buf: [0; 256],
+            buf: [0; crate::cmdline::COMMAND_LINE_SIZE],
             len: 0,
         }
     }
@@ -152,6 +153,11 @@ impl BootEventBuf {
         for spec in list.split(',').filter(|s| !s.is_empty()) {
             let need = spec.len() + usize::from(self.len > 0);
             if self.len + need > self.buf.len() {
+                crate::printkln!(
+                    "WARN: trace: trace_event= buffer full ({} bytes), dropping '{}'",
+                    self.buf.len(),
+                    spec
+                );
                 break;
             }
             if self.len > 0 {
@@ -163,6 +169,7 @@ impl BootEventBuf {
         }
     }
 
+    #[cfg(test)]
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
     }
@@ -195,9 +202,22 @@ pub fn setup_trace_event(val: Option<&str>) {
     }
 }
 
-/// Snapshot the boot-time `trace_event=` buffer without holding any other lock.
-fn snapshot_boot_events() -> BootEventBuf {
-    *BOOT_EVENTS.lock()
+/// Snapshot the boot-time `trace_event=` buffer onto the heap without placing
+/// a `COMMAND_LINE_SIZE` copy on the 16 KiB kernel stack and without
+/// allocating under `BOOT_EVENTS`.
+fn snapshot_boot_events() -> Result<Option<Vec<u8>>, KernelError> {
+    loop {
+        let len = BOOT_EVENTS.lock().len;
+        if len == 0 {
+            return Ok(None);
+        }
+        let mut out = try_vec(len, 0u8)?;
+        let guard = BOOT_EVENTS.lock();
+        if guard.len == len {
+            out.copy_from_slice(&guard.buf[..len]);
+            return Ok(Some(out));
+        }
+    }
 }
 
 /// Events dropped for lack of a ring
@@ -416,7 +436,7 @@ pub fn register_system(sys: &'static StaticTraceSystem) {
 fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
     // Snapshot boot-time `trace_event=` specs before locking `EVENT_MUTEX`
     // so `BOOT_EVENTS` stays an isolated spin leaf.
-    let boot_events = snapshot_boot_events();
+    let boot_events = snapshot_boot_events()?;
     let mut systems = EVENT_MUTEX.lock();
     systems
         .try_reserve(1)
@@ -443,8 +463,12 @@ fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
     };
     let sys_ref = sys.clone();
     systems.push(RegisteredSystem { sys, dir });
-    for spec in boot_events.as_str().split(',').filter(|s| !s.is_empty()) {
-        let _ = set_clr(&[&*sys_ref], spec, true);
+    if let Some(ref raw) = boot_events
+        && let Ok(list) = core::str::from_utf8(raw)
+    {
+        for spec in list.split(',').filter(|s| !s.is_empty()) {
+            let _ = set_clr(&[&*sys_ref], spec, true);
+        }
     }
     Ok(())
 }
@@ -1004,5 +1028,15 @@ mod tests {
         buf.push_list("net");
         assert!(!buf.is_empty());
         assert_eq!(buf.as_str(), "compat,sched:sched_switch,net");
+
+        // Entries past the old 256-byte limit must be retained up to
+        // COMMAND_LINE_SIZE (2048 bytes).
+        let mut big = BootEventBuf::new();
+        for i in 0..40 {
+            let entry = alloc::format!("subsys{i:02}:event_name_{i:02}");
+            big.push_list(&entry);
+        }
+        assert!(big.len > 512 && big.len <= crate::cmdline::COMMAND_LINE_SIZE);
+        assert!(big.as_str().contains("subsys39:event_name_39"));
     }
 }
