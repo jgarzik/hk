@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **fs: procfs and autofs files each merge several Linux files** (C5).
-  `fs/filesystems/proc/mod.rs` mixes procfs core with the version,
-  cpuinfo, meminfo, stat and ioports generators; `pid.rs` is Linux
-  base.c, fd.c and namespaces.c; `fs/filesystems/autofs/mod.rs` holds
-  waitq, root, expire, dev-ioctl and superblock code as a one-file
-  directory. Split each along the Linux files.
 - **mm: `mm/mod.rs` is a grab bag** (C5). The module root holds
   `memalloc_scope`, mmap hint checks, the `MM_CTLS` sysctl, `VmaMap`
   with its iterators and `VmaCursor`, `Mm`/`MmRef`/`MMLIST`, `dup_mm`
