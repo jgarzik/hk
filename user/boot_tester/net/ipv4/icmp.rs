@@ -88,8 +88,10 @@ pub fn recv_err(fd: i32, buf: &mut [u8]) -> (i64, i32, Option<Ee>, [u8; 4], u16)
 /// send or receive fail with ECONNREFUSED (once); SO_ERROR reports it
 fn test_refused_connected() {
     let mut t = T::new(b"ICMP_REFUSED_CONNECTED");
+    // Bind the sender before reserving a closed port so random ephemeral
+    // port selection on Linux cannot assign the sender the closed port itself.
+    let (c, _) = udp_lo();
     let p = closed_port();
-    let c = udp();
     t.eq(b"connect", connect(c, LO, p), 0);
     t.eq(b"send 1", send(c, b"a", 0), 1);
     t.eq(b"send 2", send(c, b"b", 0), ECONNREFUSED);
@@ -109,8 +111,8 @@ fn test_refused_connected() {
 /// Unconnected UDP ignores port unreachable without IP_RECVERR
 fn test_refused_unconnected() {
     let mut t = T::new(b"ICMP_REFUSED_UNCONNECTED");
-    let p = closed_port();
     let (fd, _) = udp_lo();
+    let p = closed_port();
     t.eq(b"send 1", send_to(fd, b"a", LO, p, 0), 1);
     t.eq(b"send 2", send_to(fd, b"b", LO, p, 0), 1);
     t.eq(b"SO_ERROR", i64::from(getint(fd, SO_ERROR).1), 0);
@@ -122,8 +124,10 @@ fn test_refused_unconnected() {
 /// destination; POLLERR until it is read; reading it clears SO_ERROR
 fn test_recverr() {
     let mut t = T::new(b"ICMP_RECVERR");
-    let p = closed_port();
+    // Bind `fd` before allocating the closed port so `udp_lo()` cannot draw
+    // `p` itself (a self-send yields POLLIN instead of an ICMP Port Unreachable).
     let (fd, _) = udp_lo();
+    let p = closed_port();
     t.eq(b"IP_RECVERR", setint(fd, IP_RECVERR, 1), 0);
     t.eq(b"sendto", send_to(fd, b"hello", LO, p, 0), 5);
     let (_, rev) = poll1(fd, 0, 1000);
