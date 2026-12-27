@@ -440,10 +440,15 @@ pub(super) fn flush_count_timeouts_locked(ring: &IoRing, cq: &mut Cq) -> bool {
     any_tail
 }
 
-/// Cancel one (`all == false`) or all (`all == true`) armed [`TimeoutArm`]s on
-/// `ring` whose `user_data == target`, posting `-ECANCELED` for each one
-/// cancelled and cancelling their `HrTimer`s cleanly outside `IoRing.cq`.
-pub fn cancel_timeouts(ring: &IoRing, target: u64, all: bool) -> i32 {
+/// Shared cancellation core for [`cancel_timeouts`] and
+/// [`cancel_tctx_timeouts`]: removes matching armed timeouts under `IoRing.cq`,
+/// posts `-ECANCELED`, wakes CQ waiters, and synchronously cancels their
+/// `HrTimer`s + dispatches any linked tail strictly outside `IoRing.cq`.
+fn cancel_timeouts_matching(
+    ring: &IoRing,
+    mut pred: impl FnMut(&TimeoutArm, i32) -> bool,
+    respect_hardlink: bool,
+) -> i32 {
     reap_done_timeouts(ring);
     let mut cancelled = 0i32;
     let mut removed = ArcList::<TimeoutAdapter>::new();
@@ -451,12 +456,12 @@ pub fn cancel_timeouts(ring: &IoRing, target: u64, all: bool) -> i32 {
         let mut cq = ring.cq.lock();
         let mut keep = ArcList::<TimeoutAdapter>::new();
         while let Some(arm) = cq.timeouts.pop_front() {
-            if arm.user_data == target && (all || cancelled == 0) {
+            if pred(&arm, cancelled) {
                 if !arm.done.swap(true, Ordering::AcqRel) {
                     let _ = arm.timer.try_cancel();
                     if arm.has_tail {
-                        arm.tail_continue
-                            .store(arm.sqe_flags & IOSQE_IO_HARDLINK != 0, Ordering::Release);
+                        let cont = respect_hardlink && (arm.sqe_flags & IOSQE_IO_HARDLINK != 0);
+                        arm.tail_continue.store(cont, Ordering::Release);
                     }
                     let ud = arm.user_data;
                     removed.push_back(arm);
@@ -483,61 +488,37 @@ pub fn cancel_timeouts(ring: &IoRing, target: u64, all: bool) -> i32 {
     while let Some(arm) = removed.pop_front() {
         arm.timer.cancel_sync();
         if let Some(tail) = arm.tail.lock().take() {
-            tail.dispatch(arm.tail_continue.load(Ordering::Acquire));
+            let cont = respect_hardlink && arm.tail_continue.load(Ordering::Acquire);
+            tail.dispatch(cont);
         }
         drop(arm);
     }
     cancelled
 }
 
+/// Cancel one (`all == false`) or all (`all == true`) armed [`TimeoutArm`]s on
+/// `ring` whose `user_data == target`, posting `-ECANCELED` for each one
+/// cancelled and cancelling their `HrTimer`s cleanly outside `IoRing.cq`.
+pub fn cancel_timeouts(ring: &IoRing, target: u64, all: bool) -> i32 {
+    cancel_timeouts_matching(
+        ring,
+        |arm, cancelled| arm.user_data == target && (all || cancelled == 0),
+        true,
+    )
+}
+
 /// Cancel every armed [`TimeoutArm`] on `ring` submitted by `owner` (called on
 /// task exit/exec via `Tctx::cancel`).
 pub fn cancel_tctx_timeouts(ring: &IoRing, owner: &Tctx, all: bool) {
-    reap_done_timeouts(ring);
-    let mut cancelled = 0u32;
-    let mut removed = ArcList::<TimeoutAdapter>::new();
-    {
-        let mut cq = ring.cq.lock();
-        let mut keep = ArcList::<TimeoutAdapter>::new();
-        while let Some(arm) = cq.timeouts.pop_front() {
-            let mine = arm.owner_tctx.strong_count() > 0
+    let _ = cancel_timeouts_matching(
+        ring,
+        |arm, _| {
+            arm.owner_tctx.strong_count() > 0
                 && core::ptr::eq(arm.owner_tctx.as_ptr(), owner)
-                && (all || arm.tracked);
-            if mine {
-                if !arm.done.swap(true, Ordering::AcqRel) {
-                    let _ = arm.timer.try_cancel();
-                    if arm.has_tail {
-                        arm.tail_continue.store(false, Ordering::Release);
-                    }
-                    let ud = arm.user_data;
-                    removed.push_back(arm);
-                    ring.post_cqe_locked(
-                        &mut cq,
-                        ud,
-                        KernelError::Canceled.to_errno_neg(),
-                        0,
-                        false,
-                    );
-                    cancelled += 1;
-                } else {
-                    removed.push_back(arm);
-                }
-            } else {
-                keep.push_back(arm);
-            }
-        }
-        cq.timeouts = keep;
-    }
-    if cancelled > 0 {
-        ring.cq_wake();
-    }
-    while let Some(arm) = removed.pop_front() {
-        arm.timer.cancel_sync();
-        if let Some(tail) = arm.tail.lock().take() {
-            tail.dispatch(false);
-        }
-        drop(arm);
-    }
+                && (all || arm.tracked)
+        },
+        false,
+    );
 }
 
 /// Reap completed/expired [`TimeoutArm`]s in thread context (running

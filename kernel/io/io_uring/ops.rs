@@ -394,34 +394,54 @@ pub fn prep_send(
     })
 }
 
-pub fn issue_send(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
+/// Shared issue scaffold for `SEND`, `RECV`, `SENDMSG`, and `RECVMSG`:
+/// validates `IOSQE_BUFFER_SELECT` (when enabled), honors `IOSQE_ASYNC` and
+/// `IssueFlags::NONBLOCK` (`MSG_DONTWAIT` + `WouldBlock` → `NeedAsync`), and
+/// formats the byte count into a CQE result.
+fn issue_net_sr(
+    req: IoReq,
+    issue_flags: IssueFlags,
+    check_buf_select: bool,
+    op: impl FnOnce(&FileRef, &OpData, i32) -> KernelResult<usize>,
+) -> IssueResult {
+    if check_buf_select && req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
+        let Some(file) = req.file.as_ref() else {
+            return done(Err(KernelError::BadFd));
+        };
+        if crate::net::socket::sock_of(file).is_none() {
+            return done(Err(KernelError::NotSocket));
+        }
+        return done(Err(KernelError::NoBufferSpace));
+    }
+    let nonblock = issue_flags.contains(IssueFlags::NONBLOCK);
+    if nonblock && req.sqe_flags & IOSQE_ASYNC != 0 {
         return IssueResult::NeedAsync(req);
     }
-    let OpData::Send { buf, len, flags } = req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
     let Some(file) = req.file.as_ref() else {
         return done(Err(KernelError::BadFd));
     };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let r = crate::net::syscall::sendto_file(
-        file,
-        UserPtr::new(buf),
-        len,
-        flags as i32 | extra,
-        UserPtr::new(0),
-        0,
-    )
-    .map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
+    let extra = if nonblock { MSG_DONTWAIT } else { 0 };
+    let r = op(file, &req.data, extra).map(cqe_count);
+    if nonblock && r == Err(KernelError::WouldBlock) {
         return IssueResult::NeedAsync(req);
     }
     done(r)
+}
+
+pub fn issue_send(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
+    issue_net_sr(req, issue_flags, false, |file, data, extra| {
+        let &OpData::Send { buf, len, flags } = data else {
+            return Err(KernelError::InvalidArgument);
+        };
+        crate::net::syscall::sendto_file(
+            file,
+            UserPtr::new(buf),
+            len,
+            flags as i32 | extra,
+            UserPtr::new(0),
+            0,
+        )
+    })
 }
 
 pub fn prep_recv(
@@ -442,42 +462,19 @@ pub fn prep_recv(
 }
 
 pub fn issue_recv(req: IoReq, issue_flags: IssueFlags, _held: Option<&mut Submit>) -> IssueResult {
-    if req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
-        let Some(file) = req.file.as_ref() else {
-            return done(Err(KernelError::BadFd));
+    issue_net_sr(req, issue_flags, true, |file, data, extra| {
+        let &OpData::Recv { buf, len, flags } = data else {
+            return Err(KernelError::InvalidArgument);
         };
-        if crate::net::socket::sock_of(file).is_none() {
-            return done(Err(KernelError::NotSocket));
-        }
-        return done(Err(KernelError::NoBufferSpace));
-    }
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
-        return IssueResult::NeedAsync(req);
-    }
-    let OpData::Recv { buf, len, flags } = req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
-    let Some(file) = req.file.as_ref() else {
-        return done(Err(KernelError::BadFd));
-    };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let r = crate::net::syscall::recvfrom_file(
-        file,
-        UserPtr::new(buf),
-        len,
-        flags as i32 | extra,
-        UserPtr::new(0),
-        UserPtr::new(0),
-    )
-    .map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
-        return IssueResult::NeedAsync(req);
-    }
-    done(r)
+        crate::net::syscall::recvfrom_file(
+            file,
+            UserPtr::new(buf),
+            len,
+            flags as i32 | extra,
+            UserPtr::new(0),
+            UserPtr::new(0),
+        )
+    })
 }
 
 pub fn prep_sendmsg(
@@ -501,25 +498,12 @@ pub fn issue_sendmsg(
     issue_flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
-        return IssueResult::NeedAsync(req);
-    }
-    let OpData::SendMsg { k, flags } = &req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
-    let Some(file) = req.file.as_ref() else {
-        return done(Err(KernelError::BadFd));
-    };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let r = crate::net::syscall::sendmsg_file(file, k, *flags as i32 | extra).map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
-        return IssueResult::NeedAsync(req);
-    }
-    done(r)
+    issue_net_sr(req, issue_flags, false, |file, data, extra| {
+        let OpData::SendMsg { k, flags } = data else {
+            return Err(KernelError::InvalidArgument);
+        };
+        crate::net::syscall::sendmsg_file(file, k, *flags as i32 | extra)
+    })
 }
 
 pub fn prep_recvmsg(
@@ -549,35 +533,12 @@ pub fn issue_recvmsg(
     issue_flags: IssueFlags,
     _held: Option<&mut Submit>,
 ) -> IssueResult {
-    if req.sqe_flags & super::abi::IOSQE_BUFFER_SELECT != 0 {
-        let Some(file) = req.file.as_ref() else {
-            return done(Err(KernelError::BadFd));
+    issue_net_sr(req, issue_flags, true, |file, data, extra| {
+        let OpData::RecvMsg { k, msg, flags } = data else {
+            return Err(KernelError::InvalidArgument);
         };
-        if crate::net::socket::sock_of(file).is_none() {
-            return done(Err(KernelError::NotSocket));
-        }
-        return done(Err(KernelError::NoBufferSpace));
-    }
-    if issue_flags.contains(IssueFlags::NONBLOCK) && req.sqe_flags & IOSQE_ASYNC != 0 {
-        return IssueResult::NeedAsync(req);
-    }
-    let OpData::RecvMsg { k, msg, flags } = &req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
-    let Some(file) = req.file.as_ref() else {
-        return done(Err(KernelError::BadFd));
-    };
-    let extra = if issue_flags.contains(IssueFlags::NONBLOCK) {
-        MSG_DONTWAIT
-    } else {
-        0
-    };
-    let umsg = UserPtr::new(*msg);
-    let r = crate::net::syscall::recvmsg_file(file, k, umsg, *flags as i32 | extra).map(cqe_count);
-    if issue_flags.contains(IssueFlags::NONBLOCK) && r == Err(KernelError::WouldBlock) {
-        return IssueResult::NeedAsync(req);
-    }
-    done(r)
+        crate::net::syscall::recvmsg_file(file, k, UserPtr::new(*msg), *flags as i32 | extra)
+    })
 }
 
 pub fn prep_shutdown(

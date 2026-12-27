@@ -255,27 +255,46 @@ impl PollArm {
         }
     }
 
-    /// Disarm this `PollArm` (unlinking all `PollReg`s) and return `true` if
-    /// this caller won completion arbitration and should post `-ECANCELED`.
-    fn disarm_for_cancel(&self) -> bool {
-        let mut regs_guard = self.regs.lock();
+    /// Unlink all wait-queue registrations under `regs_guard` and return them
+    /// so the caller drops every `PollReg` strictly after releasing
+    /// `PollArm.regs` (Linux `io_poll_remove_entries`).
+    fn unlink_regs(regs_guard: &mut Vec<PollReg>) -> Vec<PollReg> {
+        for reg in regs_guard.iter() {
+            reg.unlink();
+        }
+        core::mem::take(regs_guard)
+    }
+
+    /// Complete (and optionally mark cancelled) and disarm this `PollArm`
+    /// using an already-held `PollArm.regs` guard, returning `true` iff this
+    /// caller won completion arbitration.
+    fn disarm_with_guard(
+        &self,
+        mut regs_guard: crate::sync::MutexGuard<'_, Vec<PollReg>>,
+        mark_cancelled: bool,
+    ) -> bool {
         let won = {
             let mut st = self.st.lock();
             if st.completed {
                 false
             } else {
                 st.completed = true;
-                st.cancelled = true;
+                if mark_cancelled {
+                    st.cancelled = true;
+                }
                 true
             }
         };
-        for reg in regs_guard.iter() {
-            reg.unlink();
-        }
-        let dropped = core::mem::take(&mut *regs_guard);
+        let dropped = Self::unlink_regs(&mut regs_guard);
         drop(regs_guard);
         drop(dropped);
         won
+    }
+
+    /// Disarm this `PollArm` (unlinking all `PollReg`s) and return `true` if
+    /// this caller won completion arbitration and should post `-ECANCELED`.
+    fn disarm(&self, mark_cancelled: bool) -> bool {
+        self.disarm_with_guard(self.regs.lock(), mark_cancelled)
     }
 
     /// Whether its task exits or is gone: nobody is left to take the
@@ -288,7 +307,7 @@ impl PollArm {
     /// End it ECANCELED unless it has ended, its link chain failed with
     /// it or (`cont`) going on; true if this ended it
     fn cancel(&self, ring: &IoRing, cont: bool) -> bool {
-        if !self.disarm_for_cancel() {
+        if !self.disarm(true) {
             return false;
         }
         ring.post_cqe(self.user_data, KernelError::Canceled.to_errno_neg(), 0);
@@ -355,10 +374,7 @@ pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
     };
 
     if finish_single {
-        for reg in regs_guard.iter() {
-            reg.unlink();
-        }
-        let dropped = core::mem::take(&mut *regs_guard);
+        let dropped = PollArm::unlink_regs(&mut regs_guard);
         if let Some(ring) = arm.ring.upgrade() {
             let mut polls = ring.polls.lock();
             if let Some(idx) = polls.iter().position(|p| Arc::ptr_eq(p, arm)) {
@@ -523,26 +539,14 @@ pub(super) fn issue_poll_add_with_tail(
     drop(target_ring);
 
     if let Some(e) = sink_err {
-        arm.st.lock().completed = true;
-        for reg in regs_guard.iter() {
-            reg.unlink();
-        }
-        let dropped = core::mem::take(&mut *regs_guard);
-        drop(regs_guard);
-        drop(dropped);
+        let _ = arm.disarm_with_guard(regs_guard, false);
         return done(Err(e));
     }
 
     // Immediate readiness for single-shot, or multishot on a file with no wait
     // queue (e.g., regular file that is always ready): disarm and finish inline.
     if (ready != 0 && !multishot) || regs_guard.is_empty() {
-        arm.st.lock().completed = true;
-        for reg in regs_guard.iter() {
-            reg.unlink();
-        }
-        let dropped = core::mem::take(&mut *regs_guard);
-        drop(regs_guard);
-        drop(dropped);
+        let _ = arm.disarm_with_guard(regs_guard, false);
         return IssueResult::Done(ready as i32);
     }
 
@@ -557,13 +561,7 @@ pub(super) fn issue_poll_add_with_tail(
             Err((e, mut back)) => {
                 back.reverse();
                 *tail_rev = back;
-                arm.st.lock().completed = true;
-                for reg in regs_guard.iter() {
-                    reg.unlink();
-                }
-                let dropped = core::mem::take(&mut *regs_guard);
-                drop(regs_guard);
-                drop(dropped);
+                let _ = arm.disarm_with_guard(regs_guard, false);
                 return done(Err(e));
             }
         }
@@ -590,13 +588,7 @@ pub(super) fn issue_poll_add_with_tail(
         }
     };
     if let Err(e) = push_res {
-        arm.st.lock().completed = true;
-        for reg in regs_guard.iter() {
-            reg.unlink();
-        }
-        let dropped = core::mem::take(&mut *regs_guard);
-        drop(regs_guard);
-        drop(dropped);
+        let _ = arm.disarm_with_guard(regs_guard, false);
         if let Some(tail) = arm.tail.lock().take() {
             tail.restore(tail_rev, flags.contains(IssueFlags::WORKER));
         }
@@ -706,7 +698,7 @@ pub fn teardown_polls(ring: &IoRing) {
         core::mem::replace(&mut *polls, KVec::new())
     };
     for arm in pending.into_vec() {
-        let _ = arm.disarm_for_cancel();
+        let _ = arm.disarm(true);
         drop(arm.tail.lock().take());
         arm.release_inflight(ring);
     }

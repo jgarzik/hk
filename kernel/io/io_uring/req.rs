@@ -792,31 +792,51 @@ impl Drop for IoReq {
 /// `IOSQE_IO_HARDLINK` is set. If a member arms asynchronously (`POLL_ADD` or
 /// `TIMEOUT`), it takes ownership of the remaining tail and this function
 /// returns immediately.
-pub fn run_chain(mut c: Vec<IoReq>, w: &iowq::Running<'_>) {
-    c.reverse();
+/// Shared reversed-stack linked-chain driver used by both inline submission
+/// (`IoRing::chain_inline`) and async worker execution (`run_chain`).
+pub(super) fn drive_chain(
+    mut stack: Vec<IoReq>,
+    mut before: impl FnMut(&IoReq),
+    mut run: impl FnMut(IoReq, &mut Vec<IoReq>) -> LinkedOutcome,
+) {
+    stack.reverse();
     let mut failed = false;
-    let mut first = true;
-    while let Some(req) = c.pop() {
-        // The first is the worker's since it took the chain
-        if !core::mem::take(&mut first) {
-            w.begin(&req);
-        }
+    while let Some(req) = stack.pop() {
+        before(&req);
         if failed {
             req.cancel();
             continue;
         }
-        if w.canceled() {
-            let hard = req.sqe_flags & IOSQE_IO_HARDLINK != 0;
-            req.cancel();
-            if !hard {
-                failed = true;
-            }
-            continue;
-        }
-        match req.run_linked(None, Some(w), &mut c) {
+        match run(req, &mut stack) {
             LinkedOutcome::Continue => {}
             LinkedOutcome::Failed => failed = true,
             LinkedOutcome::Armed => break,
         }
     }
+}
+
+/// Run a linked chain on an `io-wq` worker thread (Linux `io_wq_submit_work`).
+pub fn run_chain(c: Vec<IoReq>, w: &iowq::Running<'_>) {
+    let mut first = true;
+    drive_chain(
+        c,
+        |req| {
+            // The first is the worker's since it took the chain
+            if !core::mem::take(&mut first) {
+                w.begin(req);
+            }
+        },
+        |req, stack| {
+            if w.canceled() {
+                let hard = req.sqe_flags & IOSQE_IO_HARDLINK != 0;
+                req.cancel();
+                return if hard {
+                    LinkedOutcome::Continue
+                } else {
+                    LinkedOutcome::Failed
+                };
+            }
+            req.run_linked(None, Some(w), stack)
+        },
+    );
 }

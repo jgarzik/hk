@@ -53,7 +53,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::*;
 use opdef::OpFlags;
-use req::{IoReq, IssueFlags, IssueResult, LinkedOutcome};
+use req::{IoReq, IssueFlags, IssueResult};
 use rings::Rings;
 use timeout::TimeoutAdapter;
 
@@ -635,30 +635,21 @@ impl IoRing {
     /// asynchronously (`POLL_ADD` or `TIMEOUT`), it takes ownership of the
     /// remaining tail and this function returns immediately.
     fn chain_inline(self: &Arc<Self>, sg: &mut SubmitGuard<'_>, reqs: KVec<IoReq>) {
-        let mut stack = reqs.into_vec();
-        stack.reverse();
-        let mut failed = false;
-        while let Some(req) = stack.pop() {
-            crate::task::sched::cond_resched();
-            if failed {
-                req.cancel();
-                continue;
-            }
-            let blocking = opdef::op_def(req.opcode).is_some_and(|d| {
-                d.flags
-                    .intersects(OpFlags::NEEDS_ASYNC_WQ | OpFlags::SUPPORTS_NOWAIT)
-            });
-            let outcome = if blocking {
-                sg.unlocked(|| req.run_linked(None, None, &mut stack))
-            } else {
-                req.run_linked(Some(sg.get()), None, &mut stack)
-            };
-            match outcome {
-                LinkedOutcome::Continue => {}
-                LinkedOutcome::Failed => failed = true,
-                LinkedOutcome::Armed => break,
-            }
-        }
+        req::drive_chain(
+            reqs.into_vec(),
+            |_| crate::task::sched::cond_resched(),
+            |req, stack| {
+                let blocking = opdef::op_def(req.opcode).is_some_and(|d| {
+                    d.flags
+                        .intersects(OpFlags::NEEDS_ASYNC_WQ | OpFlags::SUPPORTS_NOWAIT)
+                });
+                if blocking {
+                    sg.unlocked(|| req.run_linked(None, None, stack))
+                } else {
+                    req.run_linked(Some(sg.get()), None, stack)
+                }
+            },
+        );
     }
 
     /// A chain one of whose members failed `prep` (Linux `io_fail_links`):

@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **io: copied sequences inside io_uring** (C4). Poll disarm repeats in
-  `issue_poll_add_with_tail`, `disarm_for_cancel` and
-  `poll_complete_work`; `cancel_timeouts` and `cancel_tctx_timeouts`
-  differ in predicate; `chain_inline` and `run_chain` duplicate the
-  chain loop; the net issue paths share a scaffold. Extract
-  `PollArm::disarm` (Linux io_poll_remove_entries); one helper each.
 - **io: io_uring walks whole lists per CQE under the CQ lock** (C4).
   `flush_count_timeouts_locked` (`io/io_uring/timeout.rs`) rebuilds the
   whole timeout list on every non-timeout CQE, IRQs off; `IoRing.polls`
