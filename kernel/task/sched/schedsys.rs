@@ -13,6 +13,14 @@ use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
+/// sys_sched_yield - yield the processor
+///
+/// Causes the calling thread to relinquish the CPU. The thread is moved
+/// to the end of the queue for its priority and a new thread gets to run.
+pub fn sys_sched_yield() {
+    super::yield_now();
+}
+
 /// sys_getcpu - the CPU the calling thread runs on and that CPU's NUMA
 /// node, each stored if its pointer is not NULL (EFAULT if a store
 /// fails). No lock: the CPU number is this CPU's own, as Linux reads

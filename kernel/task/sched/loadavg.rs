@@ -92,7 +92,7 @@ fn proc_loadavg(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> {
         c.0,
         c.1,
         super::core::nr_running_all(),
-        crate::task::current::task_count(),
+        crate::task::tasklist::task_count(),
         last_pid()
     );
     Ok(())

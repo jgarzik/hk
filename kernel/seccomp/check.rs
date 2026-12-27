@@ -138,7 +138,7 @@ fn secure_computing_in(regs: &crate::arch::UserFrame, nr: u64, recheck: bool) ->
         Verdict::KillProcess => kill(crate::signal::SIGSYS, false),
         // Linux __secure_computing_strict: do_exit(SIGKILL), the thread
         // alone even if it is the last
-        Verdict::Strict => crate::task::proc::do_exit(i32::from(crate::signal::SIGKILL)),
+        Verdict::Strict => crate::task::exit::do_exit(i32::from(crate::signal::SIGKILL)),
     }
 }
 
@@ -186,7 +186,7 @@ fn kill(sig: crate::signal::Signal, thread: bool) -> ! {
     let me = crate::task::current::current();
     let others = me.signal().is_some_and(|s| s.live() > 1);
     if thread && others {
-        crate::task::proc::do_exit(sig.into())
+        crate::task::exit::do_exit(sig.into())
     }
     crate::signal::do_group_exit(sig.into())
 }

@@ -1,8 +1,9 @@
 //! Resource usage, system info, and process CPU-time syscalls (`sysinfo`,
 //! `times`, `getrusage`)
 
-use crate::task::current::{current, current_pid, task_count};
+use crate::task::current::{current, current_pid};
 use crate::task::sched::{cputime, get_ticks};
+use crate::task::tasklist::task_count;
 use crate::task::tasklist::{GlobalTaskTable, TASKLIST};
 use crate::task::{Pid, Task};
 use crate::time::uapi::LinuxTimeval;

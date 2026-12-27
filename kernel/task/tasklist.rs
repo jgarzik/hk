@@ -928,3 +928,12 @@ pub fn get_pid_task(pid: &crate::task::pid::Pid) -> Option<TaskRef> {
     let g = crate::sync::rcu::read_lock();
     pid.task(&g).map(task_ref)
 }
+
+/// Get the total number of tasks in the system
+///
+/// This counts all tasks including zombies, used by sysinfo syscall.
+/// Acquires TASKLIST lock briefly.
+pub fn task_count() -> usize {
+    let table = TASKLIST.read();
+    table.len()
+}

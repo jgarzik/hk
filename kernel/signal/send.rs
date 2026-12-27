@@ -1067,7 +1067,7 @@ pub(super) fn group_dying(me: &Task) -> bool {
 /// takes its status, one ended by another thread's exec exits with 0
 pub fn do_group_exit(status: i32) -> ! {
     let code = group_exit_code(status);
-    crate::task::proc::do_exit(code)
+    crate::task::exit::do_exit(code)
 }
 
 /// [`do_group_exit`]'s status, the exit started and the other threads

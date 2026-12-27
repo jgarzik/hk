@@ -22,7 +22,6 @@ pub mod pid;
 pub mod pidfd;
 pub mod pidns;
 pub mod prctl;
-pub mod proc;
 pub mod process_vm;
 pub mod ptrace;
 mod ptrace_regs;

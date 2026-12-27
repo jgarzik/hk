@@ -139,7 +139,7 @@ pub fn reboot_pid_ns(cmd: u32) -> Option<crate::util::error::KernelError> {
     if let Some(r) = reaper {
         let _ = crate::signal::send_sig_info(&r, SIGKILL, SendInfo::Kernel);
     }
-    crate::task::proc::do_exit(0)
+    crate::task::exit::do_exit(0)
 }
 
 /// The live tasks numbered in `ns` but those of process `pid` (Linux:

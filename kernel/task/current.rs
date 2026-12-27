@@ -5,7 +5,6 @@ use alloc::sync::Arc;
 
 use crate::arch::CurrentArch;
 use crate::arch::PerCpuOps;
-use crate::task::tasklist::TASKLIST;
 use crate::task::{Cred, Gid, Pid, Task, Tid, UcountsRef, Uid};
 
 /// The boot task (Linux init_task): current on each CPU until it first
@@ -380,15 +379,6 @@ pub fn current_fs() -> Option<alloc::sync::Arc<crate::fs::FsStruct>> {
 /// is
 pub fn current_cwd() -> Option<crate::fs::Path> {
     current_fs().map(|fs| fs.get_pwd())
-}
-
-/// Get the total number of tasks in the system
-///
-/// This counts all tasks including zombies, used by sysinfo syscall.
-/// Acquires TASKLIST lock briefly.
-pub fn task_count() -> usize {
-    let table = TASKLIST.read();
-    table.len()
 }
 
 // Personality accessors

@@ -13,6 +13,7 @@ use super::ucount::NprocCharge;
 use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, SchedArch};
 use crate::printkln;
 use crate::task::{Cred, Pid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Tid};
+use crate::uaccess::UserPtr;
 use crate::util::cpumask::CpuSet;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -1492,7 +1493,7 @@ extern "C" fn io_thread_entry() -> ! {
     if let Some((f, arg)) = work {
         f(arg);
     }
-    crate::task::proc::do_exit(0)
+    super::exit::do_exit(0)
 }
 
 /// "iou-wrk-<tid>" (Linux io_wq_worker: "iou-wrk-%d"), cut to 15 bytes
@@ -1517,6 +1518,300 @@ fn io_thread_name(out: &mut [u8; 16], tid: Tid) {
         out[n] = digits[k];
         n += 1;
     }
+}
+
+/// sys_clone - create a new thread or process
+///
+/// `child_stack` is the child's stack pointer (0: the caller's own
+/// value). `parent_tidptr` takes the child's tid
+/// (CLONE_PARENT_SETTID) or its pidfd (CLONE_PIDFD). `arg3` and `arg4`
+/// are the child tid pointer (CLONE_CHILD_SETTID, CLONE_CHILD_CLEARTID)
+/// and the TLS value (CLONE_SETTLS), in the architecture's order
+/// (`CLONE_BACKWARDS`).
+///
+/// The child gets a copy of the caller's user registers (its pt_regs)
+/// and returns 0; the caller gets the child's tid.
+pub fn sys_clone(
+    flags: u64,
+    child_stack: u64,
+    parent_tidptr: UserPtr<i32>,
+    arg3: u64,
+    arg4: u64,
+) -> KernelResult<i64> {
+    let (child_tidptr, tls): (UserPtr<i32>, u64) = if crate::arch::CLONE_BACKWARDS {
+        (UserPtr::new(arg4), arg3)
+    } else {
+        (UserPtr::new(arg3), arg4)
+    };
+    // Legacy clone() only takes the low 32 flag bits (kernel/fork.c:
+    // lower_32_bits(clone_flags)); higher flags such as CLONE_CLEAR_SIGHAND
+    // are only reachable through clone3().
+    let flags = flags & 0xffff_ffff;
+
+    // exit_signal: the low 8 bits of flags (CSIGNAL), as given (Linux
+    // kernel_clone checks no legacy clone's)
+    let exit_signal = crate::signal::ExitSignal::csignal(flags as u8);
+
+    // CLONE_PIDFD stores the pidfd at parent_tid (Linux sys_clone: one
+    // pointer for both), so CLONE_PARENT_SETTID with it is EINVAL
+    // (kernel_clone)
+    use super::clone_flags::{CLONE_PARENT_SETTID, CLONE_PIDFD};
+    let pidfd_ptr = if flags & CLONE_PIDFD != 0 {
+        if flags & CLONE_PARENT_SETTID != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        parent_tidptr.addr()
+    } else {
+        0
+    };
+
+    clone(CloneConfig {
+        flags: flags & !0xff, // Remove signal bits from flags
+        child_stack,
+        parent_tidptr: parent_tidptr.addr(),
+        child_tidptr: child_tidptr.addr(),
+        tls,
+        pidfd_ptr,
+        exit_signal,
+        cgroup_fd: -1, // CLONE_INTO_CGROUP only supported via clone3
+        set_tid: CloneConfig::NO_SET_TID,
+        set_tid_size: 0,
+        io_thread: None,
+    })
+}
+
+/// Create the task described by `config` (do_clone with the global
+/// frame allocator): the child's tid
+fn clone(config: CloneConfig) -> KernelResult<i64> {
+    Ok(do_clone(config)? as i64)
+}
+
+/// sys_fork - create a new process with a copy of the caller's address
+/// space. Returns the child's pid to the caller, 0 in the child.
+pub fn sys_fork() -> KernelResult<i64> {
+    // fork() is clone() with no CLONE_* flags and child_stack = 0 (inherit parent stack)
+    clone(CloneConfig {
+        flags: 0,       // No sharing flags = fork semantics
+        child_stack: 0, // 0 = inherit parent's stack pointer
+        parent_tidptr: 0,
+        child_tidptr: 0,
+        tls: 0,
+        pidfd_ptr: 0,
+        exit_signal: crate::signal::ExitSignal::SIGCHLD, // fork sends SIGCHLD on exit
+        cgroup_fd: -1,
+        set_tid: CloneConfig::NO_SET_TID,
+        set_tid_size: 0,
+        io_thread: None,
+    })
+}
+
+/// sys_vfork - create a child process and block until it exec()s or _exit()s
+///
+/// vfork() is similar to fork() but:
+/// 1. The child shares the parent's address space (CLONE_VM)
+/// 2. The parent is suspended until the child calls exec() or _exit()
+///
+/// The user-space contract (not a Rust one):
+/// The child MUST NOT:
+/// - Return from the function containing vfork()
+/// - Modify any data except the vfork() return value
+/// - Call exit() (only _exit() is safe)
+///
+/// Returns the child's pid to the caller once the child has exec'd or
+/// exited, 0 in the child.
+pub fn sys_vfork() -> KernelResult<i64> {
+    use super::clone_flags::{CLONE_VFORK, CLONE_VM};
+
+    // vfork() = clone(CLONE_VM | CLONE_VFORK, parent_stack)
+    // Child shares address space and parent blocks until child exec()s or _exit()s
+    clone(CloneConfig {
+        flags: CLONE_VM | CLONE_VFORK,
+        child_stack: current_pt_regs().sp(), // the parent's (CLONE_VM needs one)
+        parent_tidptr: 0,
+        child_tidptr: 0,
+        tls: 0,
+        pidfd_ptr: 0,
+        exit_signal: crate::signal::ExitSignal::SIGCHLD, // vfork sends SIGCHLD on exit
+        cgroup_fd: -1,
+        set_tid: CloneConfig::NO_SET_TID,
+        set_tid_size: 0,
+        io_thread: None,
+    })
+}
+
+/// sys_set_tid_address - Set pointer for thread ID clearing on exit
+///
+/// Sets the `clear_child_tid` address for the calling thread. When the thread
+/// exits:
+/// 1. The kernel writes 0 to this address
+/// 2. The kernel performs futex(FUTEX_WAKE, 1) on this address
+///
+/// This mechanism is used by pthread libraries to implement thread joining.
+/// The thread library stores a futex here and the parent waits on it.
+///
+/// Returns the caller's thread ID.
+pub fn sys_set_tid_address(tidptr: UserPtr<i32>) -> i64 {
+    let me = current();
+    me.with_private_mut(|p| p.clear_child_tid = tidptr.addr());
+    me.tid() as i64
+}
+
+// clone3 syscall - Modern extensible process/thread creation
+
+/// clone_args structure for clone3 syscall (matches Linux struct clone_args)
+///
+/// The structure is versioned by size, allowing future extensions.
+/// Fields are 64-bit aligned as required by Linux ABI.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CloneArgs {
+    /// Clone flags (CLONE_* constants, except CSIGNAL bits)
+    pub flags: u64,
+    /// File descriptor for pidfd (CLONE_PIDFD)
+    pub pidfd: u64,
+    /// Address to store child TID in child's memory (CLONE_CHILD_SETTID)
+    pub child_tid: u64,
+    /// Address to store child TID in parent's memory (CLONE_PARENT_SETTID)
+    pub parent_tid: u64,
+    /// Exit signal for child (replaces low bits of clone() flags)
+    pub exit_signal: u64,
+    /// Lowest address of the stack (stack grows down on x86/arm)
+    pub stack: u64,
+    /// Size of the stack in bytes
+    pub stack_size: u64,
+    /// TLS pointer for child (CLONE_SETTLS)
+    pub tls: u64,
+    /// The child's pid in each innermost level (an array of pid_t)
+    pub set_tid: u64,
+    /// Size of set_tid array
+    pub set_tid_size: u64,
+    /// The cgroup's directory fd (CLONE_INTO_CGROUP)
+    pub cgroup: u64,
+}
+
+crate::pod!(CloneArgs {
+    flags,
+    pidfd,
+    child_tid,
+    parent_tid,
+    exit_signal,
+    stack,
+    stack_size,
+    tls,
+    set_tid,
+    set_tid_size,
+    cgroup,
+});
+
+/// Size of clone_args version 0 (flags through tls)
+pub const CLONE_ARGS_SIZE_VER0: usize = 64;
+/// Size of clone_args version 2 (adds cgroup)
+pub const CLONE_ARGS_SIZE_VER2: usize = 88;
+
+/// Signal mask for exit signal
+const CSIGNAL: u64 = 0x000000ff;
+
+/// sys_clone3 - create a new process or thread from a `struct
+/// clone_args` of `size` bytes (versioned by its size). Returns the
+/// child's pid or tid to the caller, 0 in the child.
+pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
+    use crate::uaccess::copy_struct_from_user;
+
+    // Linux clone3: more than a page is E2BIG, less than VER0 EINVAL
+    if size > crate::mm::PAGE_SIZE {
+        return Err(KernelError::ArgListTooLong);
+    }
+    if size < CLONE_ARGS_SIZE_VER0 as u64 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // A larger struct than this kernel's must be zero past it (E2BIG)
+    let args = match copy_struct_from_user::<CloneArgs>(uargs.addr(), size as usize) {
+        Ok(a) => a,
+        Err(None) => return Err(KernelError::ArgListTooLong),
+        Err(Some(_)) => return Err(KernelError::BadAddress),
+    };
+
+    // Validate clone3-specific constraints
+
+    // exit_signal: CSIGNAL bits only, then a signal or 0 (Linux
+    // copy_clone_args_from_user, clone3_args_valid: valid_signal)
+    if (args.exit_signal & !CSIGNAL) != 0 || args.exit_signal > u64::from(crate::signal::NSIG) {
+        return Err(KernelError::InvalidArgument);
+    }
+    // 0..=NSIG: fits the CSIGNAL byte
+    let exit_signal = crate::signal::ExitSignal::csignal(args.exit_signal as u8);
+
+    // CLONE_INTO_CGROUP requires cgroup fd and VER2 size
+    let cgroup_fd = if (args.flags & super::clone_flags::CLONE_INTO_CGROUP) != 0 {
+        if size < CLONE_ARGS_SIZE_VER2 as u64 {
+            return Err(KernelError::InvalidArgument);
+        }
+        args.cgroup as i32
+    } else {
+        -1
+    };
+
+    // set_tid: at most MAX_PID_NS_LEVEL numbers, a pointer exactly
+    // when a size (EINVAL), copied in now (EFAULT); checked against the
+    // child's namespace at clone (Linux copy_clone_args_from_user)
+    let size_ok = args.set_tid_size <= u64::from(crate::ns::pid::MAX_PID_NS_LEVEL);
+    if !size_ok || (args.set_tid == 0) != (args.set_tid_size == 0) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let n = args.set_tid_size as usize;
+    let mut set_tid = CloneConfig::NO_SET_TID;
+    if n > 0 {
+        let mut b = [0u8; 4 * crate::ns::pid::MAX_PID_NS_LEVEL as usize];
+        crate::uaccess::copy_from_user(&mut b[..n * 4], args.set_tid, n * 4)?;
+        for (t, c) in set_tid.iter_mut().zip(b[..n * 4].as_chunks::<4>().0) {
+            *t = u32::from_ne_bytes(*c);
+        }
+    }
+
+    // Validate stack - if stack is provided, stack_size must also be provided
+    if args.stack != 0 && args.stack_size == 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    if args.stack == 0 && args.stack_size != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // The pidfd and the parent's tid cannot share one place (Linux
+    // kernel_clone)
+    let both = super::clone_flags::CLONE_PIDFD | super::clone_flags::CLONE_PARENT_SETTID;
+    if args.flags & both == both && args.pidfd == args.parent_tid {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // CLONE_THREAD or CLONE_PARENT cannot have exit_signal
+    let clone_thread = super::clone_flags::CLONE_THREAD;
+    let clone_parent = super::clone_flags::CLONE_PARENT;
+    if (args.flags & (clone_thread | clone_parent)) != 0 && args.exit_signal != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    // Calculate actual child stack pointer
+    // clone3 provides stack base and size; we need to compute the stack top
+    let child_stack = if args.stack != 0 {
+        // Stack grows down, so stack top = stack + stack_size
+        args.stack.wrapping_add(args.stack_size)
+    } else {
+        0 // Inherit parent stack (for fork-like behavior)
+    };
+
+    clone(CloneConfig {
+        flags: args.flags,
+        child_stack,
+        parent_tidptr: args.parent_tid,
+        child_tidptr: args.child_tid,
+        tls: args.tls,
+        pidfd_ptr: args.pidfd,
+        exit_signal,
+        cgroup_fd,
+        set_tid,
+        set_tid_size: n,
+        io_thread: None,
+    })
 }
 
 #[cfg(test)]
