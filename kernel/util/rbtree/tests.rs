@@ -496,3 +496,18 @@ fn intrusive_replace_linked_panics() {
     t.insert_by(Arc::new(it(2, 2, &live)), less);
     t.cursor_back_mut().replace_current(i);
 }
+
+#[test]
+fn rb_adapter_node_ptr_roundtrip() {
+    let live = Rc::new(());
+    let b = Box::new(it(42, 7, &live));
+    let p = Box::into_raw(b);
+    // SAFETY: `p` came from `Box::into_raw` and points to a live `It`
+    let np = unsafe { ItA::node_ptr(p) };
+    // SAFETY: `np` came from `ItA::node_ptr(p)`
+    let back = unsafe { ItA::item(np) };
+    assert_eq!(back, p.cast_const());
+    // SAFETY: `p` came from `Box::into_raw` above
+    drop(unsafe { Box::from_raw(p) });
+    assert_eq!(Rc::strong_count(&live), 1);
+}

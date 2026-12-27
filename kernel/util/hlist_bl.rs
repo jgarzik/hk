@@ -162,10 +162,6 @@ impl<A: Adapter, P: RefPtr<Target = A::Item>> BlGuard<'_, A, P> {
             .store(l.map_addr(|a| a | LOCK), Ordering::Release);
     }
 
-    fn link(item: &A::Item) -> *mut Link {
-        core::ptr::from_ref(A::link(item)).cast_mut()
-    }
-
     /// The link after `l` in the chain
     fn next(l: *mut Link) -> *mut Link {
         // SAFETY: `l` is a link of this bucket, whose items are live
@@ -173,12 +169,12 @@ impl<A: Adapter, P: RefPtr<Target = A::Item>> BlGuard<'_, A, P> {
         unsafe { (*l).next() }
     }
 
-    /// `item`'s link if it is in this bucket
+    /// `item`'s stored link pointer if it is in this bucket
     fn find_link(&self, item: &A::Item) -> Option<*mut Link> {
-        let want = Self::link(item);
+        let want = core::ptr::from_ref(A::link(item));
         let mut l = self.first();
         while !l.is_null() {
-            if l == want {
+            if core::ptr::eq(l, want) {
                 return Some(l);
             }
             l = Self::next(l);
@@ -190,7 +186,12 @@ impl<A: Adapter, P: RefPtr<Target = A::Item>> BlGuard<'_, A, P> {
     /// its link is on a list
     pub fn add_head(&mut self, item: P) {
         assert!(A::link(&item).claim_hash(), "hlist_bl: item already linked");
-        let l = Self::link(&item);
+        // INVARIANT: `l` heads the chain, its item's reference kept by
+        // the bucket (`into_raw`), projected via `link_ptr` so the stored
+        // link keeps `P::into_raw` provenance.
+        let raw = P::into_raw(item);
+        // SAFETY: `raw` came from `P::into_raw` and points to a live `A::Item`
+        let l = unsafe { A::link_ptr(raw) }.cast_mut();
         let f = self.first();
         // SAFETY: `l` was claimed for this insert just now and `f` is
         // this bucket's first link (or null), both live, the lock held.
@@ -202,9 +203,6 @@ impl<A: Adapter, P: RefPtr<Target = A::Item>> BlGuard<'_, A, P> {
                 f.set_prev(l);
             }
         }
-        // INVARIANT: `l` heads the chain, its item's reference kept by
-        // the bucket (`into_raw`)
-        let _ = P::into_raw(item);
         self.set_first(l);
     }
 
@@ -227,9 +225,9 @@ impl<A: Adapter, P: RefPtr<Target = A::Item>> BlGuard<'_, A, P> {
             // reader standing on it (hlist_bl_del_init_rcu)
             (*l).unhash();
         }
-        // SAFETY: hashed by `add_head`'s `into_raw`, whose reference the
-        // bucket held until now
-        Some(unsafe { P::from_raw(core::ptr::from_ref(item)) })
+        // SAFETY: `l` is the stored link from `add_head`'s `P::into_raw`,
+        // whose reference the bucket held until now
+        Some(unsafe { P::from_raw(A::item(l)) })
     }
 
     /// The first entry for which `pred` holds, as a new reference: one

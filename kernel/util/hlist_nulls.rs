@@ -126,10 +126,19 @@ impl NullsLink {
 /// Maps a table's items to their [`NullsLink`] and back
 ///
 /// # Safety
-/// `link` and `item` must be inverse: `item(link(x)) == x`.
+/// `link`, `link_ptr`, and `item` name the same field:
+/// `item(link_ptr(x)) == x`, and `link_ptr` and `item` only offset the
+/// pointer they are given (no reference is formed), so each result reaches
+/// what its argument reached.
 pub unsafe trait NullsAdapter {
     type Item;
     fn link(item: &Self::Item) -> &NullsLink;
+    /// The link of the item at `item`: what a bucket stores, so the pointer
+    /// [`NullsAdapter::item`] steps back to is the one it was given
+    ///
+    /// # Safety
+    /// `item` points to a live `Item`.
+    unsafe fn link_ptr(item: *const Self::Item) -> *const NullsLink;
     /// # Safety
     /// `link` is the link of a live `Item`.
     unsafe fn item(link: *const NullsLink) -> *const Self::Item;
@@ -148,6 +157,10 @@ macro_rules! nulls_adapter {
             type Item = $t;
             fn link(item: &$t) -> &$crate::util::hlist_nulls::NullsLink {
                 &item.$($field).+
+            }
+            unsafe fn link_ptr(item: *const $t) -> *const $crate::util::hlist_nulls::NullsLink {
+                // SAFETY: the caller passes a live item; a place projection, no reference
+                unsafe { &raw const (*item).$($field).+ }
             }
             unsafe fn item(link: *const $crate::util::hlist_nulls::NullsLink) -> *const $t {
                 // SAFETY: the caller passes a link inside a live item
@@ -295,8 +308,11 @@ pub struct NullsGuard<'a, A: NullsAdapter> {
 }
 
 impl<A: NullsAdapter> NullsGuard<'_, A> {
-    fn link(item: &A::Item) -> *mut NullsLink {
-        core::ptr::from_ref(A::link(item)).cast_mut()
+    /// # Safety
+    /// `item` points to a live `A::Item`.
+    unsafe fn link_ptr(item: *const A::Item) -> *mut NullsLink {
+        // SAFETY: caller guarantees `item` points to a live `A::Item`
+        unsafe { A::link_ptr(item) }.cast_mut()
     }
 
     /// The link after `l`
@@ -322,25 +338,32 @@ impl<A: NullsAdapter> NullsGuard<'_, A> {
     /// or in another bucket: a reader standing on it walks on into this
     /// chain and ends at this bucket's nulls value.
     pub fn add_head_rcu(&mut self, item: Arc<A::Item>) {
-        let n = A::link(&item);
-        assert!(n.claim(), "hlist_nulls: item already hashed");
+        assert!(A::link(&item).claim(), "hlist_nulls: item already hashed");
         let h = &self.head.first;
         let first = h.load(Relaxed);
-        // A reader standing on `n` (it was in a chain) sees `first`
-        // initialized
-        n.next.store(first, Release);
-        // INVARIANT: claimed above; it heads the chain once published
-        n.pprev.store(HEAD, Relaxed);
-        n.bucket.store(self.id(), Relaxed);
-        let next = core::ptr::from_ref(&n.next).cast_mut();
-        let n = core::ptr::from_ref(n).cast_mut();
-        // INVARIANT: the bucket keeps the item's reference
-        let _ = Arc::into_raw(item);
-        h.store(n, Release);
-        if !is_a_nulls(first) {
-            // SAFETY: the old first link of this bucket, live, the lock
-            // held; `n`'s `next` now points at it
-            unsafe { (*first).pprev.store(next, Relaxed) };
+        let id = self.id();
+        // INVARIANT: the bucket keeps the item's reference; project the link
+        // from the raw pointer so stored pointers retain `Arc::into_raw`
+        // provenance.
+        let raw = Arc::into_raw(item);
+        // SAFETY: `raw` came from `Arc::into_raw` and its link was just claimed
+        let n = unsafe { Self::link_ptr(raw) };
+        // SAFETY: `n` was claimed for this insert and belongs exclusively to
+        // this writer under the bucket's lock
+        unsafe {
+            // A reader standing on `n` (it was in a chain) sees `first`
+            // initialized
+            (*n).next.store(first, Release);
+            // INVARIANT: claimed above; it heads the chain once published
+            (*n).pprev.store(HEAD, Relaxed);
+            (*n).bucket.store(id, Relaxed);
+            let next = (&raw const (*n).next).cast_mut();
+            h.store(n, Release);
+            if !is_a_nulls(first) {
+                // SAFETY: the old first link of this bucket, live, the lock
+                // held; `n`'s `next` now points at it
+                (*first).pprev.store(next, Relaxed);
+            }
         }
     }
 
@@ -356,18 +379,23 @@ impl<A: NullsAdapter> NullsGuard<'_, A> {
         if id == 0 || l.bucket.load(Relaxed) != id {
             return None;
         }
-        let n = Self::link(item);
-        // SAFETY: `n` is a link of this bucket (its `bucket` says so):
+        // Recover the bucket's stored `*mut NullsLink` before overwriting
+        // `first`/`*pprev` so `Arc::from_raw` receives its original provenance.
+        // SAFETY: `l` is a link of this bucket (its `bucket` says so):
         // `pprev` is `HEAD` or a live link's `next`, `next` a live link
         // or the nulls marker, the lock held (type invariant)
-        unsafe {
-            let next = (*n).next.load(Relaxed);
-            let pprev = (*n).pprev.load(Relaxed);
-            if pprev == HEAD {
+        let n = unsafe {
+            let next = l.next.load(Relaxed);
+            let pprev = l.pprev.load(Relaxed);
+            let n = if pprev == HEAD {
+                let cur = self.head.first.load(Relaxed);
                 self.head.first.store(next, Release);
+                cur
             } else {
+                let cur = (*pprev).load(Relaxed);
                 (*pprev).store(next, Release);
-            }
+                cur
+            };
             if !is_a_nulls(next) {
                 (*next).pprev.store(pprev, Relaxed);
             }
@@ -375,10 +403,11 @@ impl<A: NullsAdapter> NullsGuard<'_, A> {
             // next insert's claim
             (*n).bucket.store(0, Relaxed);
             (*n).pprev.store(null_mut(), Release);
-        }
-        // SAFETY: hashed by `add_head_rcu`'s `into_raw`, whose reference
-        // the bucket held until now
-        let a = unsafe { Arc::from_raw(core::ptr::from_ref(item)) };
+            n
+        };
+        // SAFETY: `n` is the stored link from `add_head_rcu`'s `Arc::into_raw`,
+        // whose reference the bucket held until now
+        let a = unsafe { Arc::from_raw(A::item(n)) };
         Some(NullsUnlinked(Some(a), PhantomData))
     }
 
@@ -389,10 +418,12 @@ impl<A: NullsAdapter> NullsGuard<'_, A> {
         while !is_a_nulls(l) {
             // SAFETY: a link of this bucket, inside a live item (type
             // invariant), the lock held
-            let item = unsafe { &*A::item(l) };
-            if pred(item) {
-                // SAFETY: hashed, so the bucket holds a reference
-                return Some(unsafe { arc_ref(item) });
+            let ptr = unsafe { A::item(l) };
+            // SAFETY: live while hashed, and the lock is held
+            if pred(unsafe { &*ptr }) {
+                // SAFETY: hashed, so the bucket holds a reference and `ptr`
+                // retains `Arc::into_raw` provenance
+                return Some(unsafe { arc_ref(ptr) });
             }
             l = Self::next(l);
         }
@@ -403,12 +434,13 @@ impl<A: NullsAdapter> NullsGuard<'_, A> {
 /// A new reference to an entry
 ///
 /// # Safety
-/// `it` is in an `Arc` that stays referenced meanwhile: an entry of a
-/// [`NullsHead`] reached under its lock, or under a read guard (the
-/// bucket's reference outlives the guard: type invariant).
-unsafe fn arc_ref<T>(it: &T) -> Arc<T> {
-    let p = core::ptr::from_ref::<T>(it);
-    // SAFETY: the caller's reference keeps the Arc alive
+/// `p` came from `Arc::into_raw` (preserving the allocation's provenance) and
+/// stays referenced meanwhile: an entry of a [`NullsHead`] reached under its
+/// lock, or under a read guard (the bucket's reference outlives the guard:
+/// type invariant).
+unsafe fn arc_ref<T>(p: *const T) -> Arc<T> {
+    // SAFETY: the caller's reference keeps the Arc alive and `p` carries its
+    // `Arc::into_raw` provenance
     unsafe {
         Arc::increment_strong_count(p);
         Arc::from_raw(p)
@@ -418,9 +450,15 @@ unsafe fn arc_ref<T>(it: &T) -> Arc<T> {
 /// An entry reached under a read guard: the item, and a reference to
 /// it taken safely ([`NullsRef::arc`])
 pub struct NullsRef<'a, A: NullsAdapter> {
-    item: &'a A::Item,
+    ptr: *const A::Item,
+    _lt: PhantomData<&'a A::Item>,
     _a: PhantomData<fn() -> A>,
 }
+
+// SAFETY: `NullsRef` acts as a shared borrow `&'a A::Item` (plus `Arc` inc)
+unsafe impl<A: NullsAdapter> Send for NullsRef<'_, A> where A::Item: Sync {}
+// SAFETY: as above
+unsafe impl<A: NullsAdapter> Sync for NullsRef<'_, A> where A::Item: Sync {}
 
 impl<A: NullsAdapter> Clone for NullsRef<'_, A> {
     fn clone(&self) -> Self {
@@ -433,7 +471,8 @@ impl<A: NullsAdapter> Copy for NullsRef<'_, A> {}
 impl<'a, A: NullsAdapter> NullsRef<'a, A> {
     /// The item, for the guard's lifetime
     pub fn get(&self) -> &'a A::Item {
-        self.item
+        // SAFETY: `ptr` points to an item kept alive for `'a`
+        unsafe { &*self.ptr }
     }
 
     /// A new reference to the item (Linux refcount_inc_not_zero after
@@ -441,15 +480,16 @@ impl<'a, A: NullsAdapter> NullsRef<'a, A> {
     /// or by a `NullsUnlinked` until a grace period after the guard)
     pub fn arc(&self) -> Arc<A::Item> {
         // SAFETY: reached from a bucket under the read guard `'a`
-        // borrows (NullsHead::iter_rcu): referenced until it ends
-        unsafe { arc_ref(self.item) }
+        // borrows (NullsHead::iter_rcu): referenced until it ends and `ptr`
+        // retains the bucket's `Arc::into_raw` provenance
+        unsafe { arc_ref(self.ptr) }
     }
 }
 
 impl<A: NullsAdapter> core::ops::Deref for NullsRef<'_, A> {
     type Target = A::Item;
     fn deref(&self) -> &A::Item {
-        self.item
+        self.get()
     }
 }
 
@@ -480,11 +520,12 @@ impl<'a, A: NullsAdapter> Iterator for NullsIter<'a, A> {
         // SAFETY: a link reached from a bucket under the guard: its item
         // stays allocated until a grace period after it was unhashed
         // (NullsHead invariant)
-        let item = unsafe { &*A::item(self.cur) };
+        let ptr = unsafe { A::item(self.cur) };
         // SAFETY: as above (an unhashed link keeps its `next`)
         self.cur = unsafe { (*self.cur).next.load(Acquire) };
         Some(NullsRef {
-            item,
+            ptr,
+            _lt: PhantomData,
             _a: PhantomData,
         })
     }

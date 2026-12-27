@@ -443,12 +443,18 @@ impl<K, M> FragQueue<K, M> {
 /// Intrusive hash adapter for [`FragQueue<K, M>`].
 pub struct FragHash<K, M>(PhantomData<fn() -> (K, M)>);
 
-// SAFETY: `link` and `item` are exact inverses via `core::mem::offset_of!`.
+// SAFETY: `link`, `link_ptr`, and `item` name `FragQueue::link` via `offset_of!`.
 unsafe impl<K, M> NullsAdapter for FragHash<K, M> {
     type Item = FragQueue<K, M>;
 
     fn link(item: &Self::Item) -> &NullsLink {
         &item.link
+    }
+
+    unsafe fn link_ptr(item: *const Self::Item) -> *const NullsLink {
+        // SAFETY: caller guarantees `item` points to a live `FragQueue<K, M>`;
+        // a place projection, no reference
+        unsafe { &raw const (*item).link }
     }
 
     unsafe fn item(link: *const NullsLink) -> *const Self::Item {

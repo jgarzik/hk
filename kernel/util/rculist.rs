@@ -41,9 +41,14 @@ struct Ends {
 // SAFETY: the tail is a link of the list, used only under `ends`
 unsafe impl Send for Ends {}
 
-/// The link of `item` through adapter `A`
-fn lk<A: Adapter>(item: &A::Item) -> *mut Link {
-    core::ptr::from_ref::<Link>(A::link(item)).cast_mut()
+/// The link of the item at `item` through adapter `A`, projected without
+/// forming a reference so the stored pointer keeps the item's provenance
+///
+/// # Safety
+/// `item` points to a live `A::Item`.
+unsafe fn lk<A: Adapter>(item: *const A::Item) -> *mut Link {
+    // SAFETY: caller guarantees `item` points to a live `A::Item`
+    unsafe { A::link_ptr(item) }.cast_mut()
 }
 
 /// An RCU list of entries owned through `P` (Linux list_head with the
@@ -91,21 +96,23 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
         }
     }
 
-    /// Claim `item`'s link for an insert; panics if it is on a list, or
-    /// still in a grace period after leaving one
-    fn claim(item: &P) -> *mut Link {
-        assert!(A::link(item).claim(), "RcuList: item already linked");
-        lk::<A>(item)
+    /// Claim `item`'s link and consume its owning pointer for an insert;
+    /// panics if it is on a list, or still in a grace period after leaving one
+    fn claim(item: P) -> *mut Link {
+        assert!(A::link(&item).claim(), "RcuList: item already linked");
+        let p = P::into_raw(item);
+        // SAFETY: `p` came from `P::into_raw` and points to a live `A::Item`
+        unsafe { lk::<A>(p) }
     }
 
-    /// Link the claimed `l` between `prev` and `next` (null: the head,
-    /// the tail) and keep `item`'s pointer
+    /// Link the claimed `l` (whose `P::into_raw` ownership was already taken
+    /// by `claim`) between `prev` and `next` (null: the head, the tail)
     ///
     /// # Safety
-    /// `l` is the claimed link of `item`; `prev` and `next` are adjacent
-    /// links of this list (or null at its ends), whose `ends` is held as
-    /// `e`.
-    unsafe fn link(&self, e: &mut Ends, item: P, l: *mut Link, prev: *mut Link, next: *mut Link) {
+    /// `l` is the claimed link of an owning `P::into_raw` pointer; `prev` and
+    /// `next` are adjacent links of this list (or null at its ends), whose
+    /// `ends` is held as `e`.
+    unsafe fn link(&self, e: &mut Ends, l: *mut Link, prev: *mut Link, next: *mut Link) {
         // SAFETY: the caller: `l` is claimed for this insert and its
         // neighbours are links of this list, changed only under `ends`
         unsafe {
@@ -122,9 +129,25 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
             }
         }
         // INVARIANT: linked between its neighbours, holding the into_raw
-        // pointer
+        // pointer from `claim`
         e.len += 1;
-        let _ = P::into_raw(item);
+    }
+
+    /// The stored link pointer in this list for `l` (preserving the
+    /// `P::into_raw` provenance stored when the item was inserted)
+    ///
+    /// # Safety
+    /// `l` is the link of an item currently on this list, whose `ends` is
+    /// held as `_e`.
+    unsafe fn listed(&self, _e: &Ends, l: *mut Link) -> *mut Link {
+        // SAFETY: `l` and its predecessor (if any) are links of this list
+        // while `ends` is held
+        unsafe {
+            match (*l).prev().as_ref() {
+                Some(p) => p.next(),
+                None => self.head.load(Relaxed),
+            }
+        }
     }
 
     /// The first link whose item `f` accepts, or null (`ends` held)
@@ -144,11 +167,11 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
     /// Append `item` (Linux list_add_tail_rcu); panics if its link is
     /// on a list, or still in a grace period after leaving one
     pub fn push_back(&self, item: P) {
-        let l = Self::claim(&item);
+        let l = Self::claim(item);
         let mut e = self.ends.lock();
         let tail = e.tail;
         // SAFETY: claimed; the tail is the last link of this list
-        unsafe { self.link(&mut e, item, l, tail, null_mut()) };
+        unsafe { self.link(&mut e, l, tail, null_mut()) };
     }
 
     /// Insert `item` before the first entry `f` accepts, at the tail if
@@ -156,7 +179,7 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
     /// runs under the writers' lock, so the position cannot go stale;
     /// `f` must not allocate.
     pub fn insert_before(&self, item: P, f: impl FnMut(&A::Item) -> bool) {
-        let l = Self::claim(&item);
+        let l = Self::claim(item);
         let mut e = self.ends.lock();
         let next = self.find_link(&e, f);
         let prev = if next.is_null() {
@@ -166,14 +189,14 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
             unsafe { (*next).prev() }
         };
         // SAFETY: claimed; `prev` and `next` are adjacent links of it
-        unsafe { self.link(&mut e, item, l, prev, next) };
+        unsafe { self.link(&mut e, l, prev, next) };
     }
 
     /// Insert `item` after the last entry `f` accepts, at the head if
     /// none does (Linux list_add_rcu(new, &pos->list)); `f` runs under
     /// the writers' lock, as in `insert_before`
     pub fn insert_after(&self, item: P, mut f: impl FnMut(&A::Item) -> bool) {
-        let l = Self::claim(&item);
+        let l = Self::claim(item);
         let mut e = self.ends.lock();
         let mut prev = null_mut();
         let mut cur = self.head.load(Relaxed);
@@ -192,7 +215,7 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
             unsafe { (*prev).next() }
         };
         // SAFETY: claimed; `prev` and `next` are adjacent links of it
-        unsafe { self.link(&mut e, item, l, prev, next) };
+        unsafe { self.link(&mut e, l, prev, next) };
     }
 
     /// Put `new` in the place of the first entry `f` accepts (Linux
@@ -205,14 +228,19 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
         if old.is_null() {
             return Err(new);
         }
-        let l = Self::claim(&new);
+        let l = Self::claim(new);
         // SAFETY: `old` is a link of this list, its neighbours too
         let (prev, next) = unsafe { ((*old).prev(), (*old).next()) };
         // INVARIANT: `old` leaves as `new` takes its place; it keeps its
         // `next` for readers standing on it
         e.len -= 1;
         // SAFETY: claimed; `prev` and `next` were `old`'s neighbours
-        unsafe { self.link(&mut e, new, l, prev, next) };
+        unsafe { self.link(&mut e, l, prev, next) };
+        // Poison `old->prev` so writers see it removed at once (Linux
+        // list_replace_rcu: `old->prev = LIST_POISON2`) while keeping `next`
+        // for readers standing on `old`.
+        // SAFETY: `old` is unlinked from its neighbours, `ends` held
+        unsafe { (*old).unhash() };
         // SAFETY: the pointer the list took with into_raw
         let p = unsafe { P::from_raw(A::item(old)) };
         Ok(RcuUnlinked(Some(p), PhantomData))
@@ -265,8 +293,11 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> RcuList<A, P> {
     /// `item` is on this list.
     pub unsafe fn remove(&self, item: &A::Item) -> RcuUnlinked<A, P> {
         let mut e = self.ends.lock();
-        // SAFETY: on this list (the caller), `ends` held
-        unsafe { self.unlink(&mut e, lk::<A>(item)) }
+        // SAFETY: on this list (the caller), `ends` held; recover the stored
+        // link pointer so `unlink` hands `P::from_raw` its original provenance
+        let cur = unsafe { self.listed(&e, lk::<A>(core::ptr::from_ref(item))) };
+        // SAFETY: `cur` is the stored link of `item` on this list, `ends` held
+        unsafe { self.unlink(&mut e, cur) }
     }
 
     /// Unlink `cur`, keeping its `next` for readers on it
@@ -408,9 +439,18 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> Iterator for Drain<'_, A, P> {
 /// pointer, then a refcount_inc), allocating nothing
 ///
 /// # Invariants
-/// The item holds the list's `Arc::into_raw` reference, or did until
-/// a grace period that cannot end during `'a`.
-pub struct RcuRef<'a, T>(&'a T);
+/// `ptr` came from the container's `Arc::into_raw` pointer (not narrowed
+/// through `&T`), and the item holds that reference, or did until a grace
+/// period that cannot end during `'a`.
+pub struct RcuRef<'a, T> {
+    ptr: *const T,
+    _lt: PhantomData<&'a T>,
+}
+
+// SAFETY: `RcuRef` acts as a shared borrow `&'a T` (plus `Arc` refcount inc)
+unsafe impl<T: Sync> Send for RcuRef<'_, T> {}
+// SAFETY: as above
+unsafe impl<T: Sync> Sync for RcuRef<'_, T> {}
 
 impl<T> Clone for RcuRef<'_, T> {
     fn clone(&self) -> Self {
@@ -423,7 +463,8 @@ impl<T> Copy for RcuRef<'_, T> {}
 impl<T> core::ops::Deref for RcuRef<'_, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        self.0
+        // SAFETY: `ptr` points to an item kept alive for `'a` (type invariant)
+        unsafe { &*self.ptr }
     }
 }
 
@@ -431,27 +472,30 @@ impl<'a, T> RcuRef<'a, T> {
     /// An entry an RCU walk of a list or chain of `Arc`s reached
     ///
     /// # Safety
-    /// `item` is an `Arc` allocation holding the list's `into_raw`
-    /// reference, or held it until a grace period that cannot end
-    /// during `'a` (the walk's guard, or its writers' lock, is held).
-    pub(crate) unsafe fn new(item: &'a T) -> Self {
+    /// `ptr` came from `Arc::into_raw` (preserving the allocation's provenance)
+    /// and holds the list's reference, or held it until a grace period that
+    /// cannot end during `'a` (the walk's guard, or its writers' lock, is held).
+    pub(crate) unsafe fn new(ptr: *const T) -> Self {
         // INVARIANT: the caller's
-        Self(item)
+        Self {
+            ptr,
+            _lt: PhantomData,
+        }
     }
 
     /// The item, for the walk's lifetime
     pub fn item(self) -> &'a T {
-        self.0
+        // SAFETY: `ptr` points to an item kept alive for `'a` (type invariant)
+        unsafe { &*self.ptr }
     }
 
     /// A reference of its own to the item
     pub fn get(self) -> Arc<T> {
-        let p = core::ptr::from_ref::<T>(self.0);
-        // SAFETY: the list's `Arc::into_raw` reference keeps the
-        // allocation alive meanwhile (type invariant)
+        // SAFETY: `ptr` carries the list's `Arc::into_raw` provenance and that
+        // reference keeps the allocation alive meanwhile (type invariant)
         unsafe {
-            Arc::increment_strong_count(p);
-            Arc::from_raw(p)
+            Arc::increment_strong_count(self.ptr);
+            Arc::from_raw(self.ptr)
         }
     }
 }
@@ -462,9 +506,9 @@ pub struct RcuRefIter<'a, A: Adapter>(RcuIter<'a, A>);
 impl<'a, A: Adapter> Iterator for RcuRefIter<'a, A> {
     type Item = RcuRef<'a, A::Item>;
     fn next(&mut self) -> Option<Self::Item> {
-        // INVARIANT: an entry of an `Arc` list reached under its guard
-        // (or its writers' lock)
-        self.0.next().map(RcuRef)
+        // SAFETY: an entry of an `Arc` list reached under its guard (or its
+        // writers' lock), stepped directly from the stored `Arc::into_raw` link
+        self.0.next_ptr().map(|p| unsafe { RcuRef::new(p) })
     }
 }
 
@@ -480,18 +524,27 @@ pub struct RcuIter<'a, A: Adapter> {
     _l: PhantomData<&'a A::Item>,
 }
 
-impl<'a, A: Adapter> Iterator for RcuIter<'a, A> {
-    type Item = &'a A::Item;
-    fn next(&mut self) -> Option<&'a A::Item> {
+impl<A: Adapter> RcuIter<'_, A> {
+    /// Advance to the next link and return the raw item pointer derived from
+    /// the stored link without forming `&A::Item`.
+    fn next_ptr(&mut self) -> Option<*const A::Item> {
         if self.cur.is_null() {
             return None;
         }
         // SAFETY: a link reached from the list under the guard: its item
         // stays allocated until a grace period after it was unlinked
-        let item = unsafe { &*A::item(self.cur) };
+        let ptr = unsafe { A::item(self.cur) };
         // SAFETY: as above (an unlinked link keeps its `next`)
         self.cur = unsafe { (*self.cur).next_rcu() };
-        Some(item)
+        Some(ptr)
+    }
+}
+
+impl<'a, A: Adapter> Iterator for RcuIter<'a, A> {
+    type Item = &'a A::Item;
+    fn next(&mut self) -> Option<&'a A::Item> {
+        // SAFETY: item stays allocated for the guard's lifetime `'a`
+        self.next_ptr().map(|p| unsafe { &*p })
     }
 }
 
@@ -530,7 +583,7 @@ where
             let a = unsafe { Arc::from_raw(p.cast::<A::Item>()) };
             // SAFETY: no reader stands on the link any more (the grace
             // period) and no list has it
-            unsafe { (*lk::<A>(&a)).reset() };
+            unsafe { A::link(&a).reset() };
             drop(a);
         }
         let Some(a) = self.0.take() else { return };
@@ -560,8 +613,8 @@ where
             // SAFETY: no reader stands on either link any more (the
             // grace period) and no list has them
             unsafe {
-                (*lk::<A>(&a)).reset();
-                (*lk::<B>(&a)).reset();
+                A::link(&a).reset();
+                B::link(&a).reset();
             }
             drop(a);
         }
@@ -584,7 +637,7 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> Drop for RcuUnlinked<A, P> {
             crate::sync::rcu::synchronize();
             // SAFETY: no reader stands on the link any more (the grace
             // period) and no list has it
-            unsafe { (*lk::<A>(&p)).reset() };
+            unsafe { A::link(&p).reset() };
             drop(p);
         }
     }
@@ -794,6 +847,29 @@ mod tests {
         // The tail is the replacement
         l.push_back(item(40));
         assert_eq!(values(&l), [1, 20, 30, 40]);
+    }
+
+    #[test]
+    fn replace_unhashes_old_entry() {
+        let l = RcuList::<ItemLink>::new();
+        let a = item(1);
+        let b = item(2);
+        l.push_back(a.clone());
+        l.push_back(b.clone());
+        assert!(a.link.is_listed());
+        let old = l.replace(item(10), |i| i.v == 1).ok().unwrap();
+        // Linux list_replace_rcu poisons old->prev immediately while keeping
+        // old->next for RCU readers until grace-period reset.
+        assert!(!a.link.is_listed());
+        assert!(a.link.is_linked());
+        drop(old);
+        assert!(!a.link.is_linked());
+        // Direct remove(&item) recovers the stored link pointer cleanly.
+        // SAFETY: `b` is on `l`.
+        let rem = unsafe { l.remove(&b) };
+        assert!(!b.link.is_listed());
+        drop(rem);
+        assert!(!b.link.is_linked());
     }
 
     #[test]
