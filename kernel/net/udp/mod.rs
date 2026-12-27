@@ -2419,97 +2419,101 @@ fn csum(saddr: Ipv4Addr, daddr: Ipv4Addr, pkt: View<'_>) -> u16 {
 
 /// `/proc/net/udp` (Linux `udp4_seq_show`): every bound `AF_INET` socket of
 /// `net` walked under RCU in `UDP_TABLE`.
-pub fn proc_net_udp(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_udp(
+    net: &NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
     use core::fmt::Write;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        m.setwidth(127);
-        let _ = write!(
-            m,
-            "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        m.pad('\n');
-        let raw = |a: Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
-        let g = crate::sync::rcu::read_lock();
-        for (i, slot) in table::hash_slots().iter().enumerate() {
-            for e in slot.head.iter_rcu(&g) {
-                let s = e.get();
-                if s.sk.net.id != net.id || s.family != Family::Inet {
-                    continue;
-                }
-                let a = s.addr();
-                let st = if s.connected.load(Ordering::Acquire) {
-                    1
-                } else {
-                    7
-                };
-                m.setwidth(127);
-                let _ = write!(
-                    m,
-                    "{:5}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
-                    i,
-                    raw(a.rcv_saddr.as_v4().unwrap_or_default()),
-                    a.sport,
-                    raw(a.daddr.as_v4().unwrap_or_default()),
-                    a.dport,
-                    st,
-                    0,
-                    s.rxq.rmem(),
-                    0,
-                    0,
-                    0,
-                    s.sk.cred.euid,
-                    0,
-                    s.sk.ino.load(Ordering::Relaxed),
-                    2,
-                    0,
-                    s.sk.drops.load(Ordering::Relaxed)
-                );
-                m.pad('\n');
+    m.setwidth(127);
+    let _ = write!(
+        m,
+        "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    );
+    m.pad('\n');
+    let raw = |a: Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
+    let g = crate::sync::rcu::read_lock();
+    for (i, slot) in table::hash_slots().iter().enumerate() {
+        for e in slot.head.iter_rcu(&g) {
+            let s = e.get();
+            if s.sk.net.id != net.id || s.family != Family::Inet {
+                continue;
             }
+            let a = s.addr();
+            let st = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            m.setwidth(127);
+            let _ = write!(
+                m,
+                "{:5}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
+                i,
+                raw(a.rcv_saddr.as_v4().unwrap_or_default()),
+                a.sport,
+                raw(a.daddr.as_v4().unwrap_or_default()),
+                a.dport,
+                st,
+                0,
+                s.rxq.rmem(),
+                0,
+                0,
+                0,
+                s.sk.cred.euid,
+                0,
+                s.sk.ino.load(Ordering::Relaxed),
+                2,
+                0,
+                s.sk.drops.load(Ordering::Relaxed)
+            );
+            m.pad('\n');
         }
-    })
+    }
+    Ok(())
 }
 
 /// `/proc/net/udp6` (Linux `udp6_seq_show`): every bound `AF_INET6` socket of
 /// `net` walked under RCU in `UDP_TABLE`.
-pub fn proc_net_udp6(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_udp6(
+    net: &NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
     use core::fmt::Write;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        let g = crate::sync::rcu::read_lock();
-        for (i, slot) in table::hash_slots().iter().enumerate() {
-            for e in slot.head.iter_rcu(&g) {
-                let s = e.get();
-                if s.sk.net.id != net.id || s.family != Family::Inet6 {
-                    continue;
-                }
-                let a = s.addr();
-                let st: u8 = if s.connected.load(Ordering::Acquire) {
-                    1
-                } else {
-                    7
-                };
-                let _ = write!(m, "{i:>4}: ");
-                crate::net::inet6::proc::write_proc_sock_addr6(m, a.rcv_saddr.to_v6_mapped());
-                let _ = write!(m, ":{:04X} ", a.sport);
-                crate::net::inet6::proc::write_proc_sock_addr6(m, a.daddr.to_v6_mapped());
-                let _ = writeln!(
-                    m,
-                    ":{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 {}",
-                    a.dport,
-                    st,
-                    0u32,
-                    s.rxq.rmem(),
-                    s.sk.cred.euid,
-                    s.sk.ino.load(Ordering::Relaxed),
-                    s.sk.drops.load(Ordering::Relaxed),
-                );
+    let _ = writeln!(
+        m,
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    );
+    let g = crate::sync::rcu::read_lock();
+    for (i, slot) in table::hash_slots().iter().enumerate() {
+        for e in slot.head.iter_rcu(&g) {
+            let s = e.get();
+            if s.sk.net.id != net.id || s.family != Family::Inet6 {
+                continue;
             }
+            let a = s.addr();
+            let st: u8 = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            let _ = write!(m, "{i:>4}: ");
+            crate::net::inet6::proc::write_proc_sock_addr6(m, a.rcv_saddr.to_v6_mapped());
+            let _ = write!(m, ":{:04X} ", a.sport);
+            crate::net::inet6::proc::write_proc_sock_addr6(m, a.daddr.to_v6_mapped());
+            let _ = writeln!(
+                m,
+                ":{:04X} {:02X} {:08X}:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 {}",
+                a.dport,
+                st,
+                0u32,
+                s.rxq.rmem(),
+                s.sk.cred.euid,
+                s.sk.ino.load(Ordering::Relaxed),
+                s.sk.drops.load(Ordering::Relaxed),
+            );
         }
-    })
+    }
+    Ok(())
 }
 
 /// As `inet_diag` shows a UDP socket (Linux `inet_sk_diag_fill`, `udp_diag_get_info`).
@@ -2842,8 +2846,14 @@ mod tests {
         assert_eq!(sa.port, 5555);
 
         // /proc/net/udp6 shows `dual`; /proc/net/udp does not.
-        let p4 = alloc::string::String::from_utf8(proc_net_udp(&net)).unwrap();
-        let p6 = alloc::string::String::from_utf8(proc_net_udp6(&net)).unwrap();
+        let p4 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| proc_net_udp(&net, m)).unwrap(),
+        )
+        .unwrap();
+        let p6 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| proc_net_udp6(&net, m)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(p4.lines().count(), 1);
         assert_eq!(p6.lines().count(), 2);
 

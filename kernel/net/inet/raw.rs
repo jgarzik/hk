@@ -1140,95 +1140,99 @@ fn inuse_mib(family: Family) -> usize {
 /// raw network-order hex, state ESTABLISHED (1) when connected, else
 /// CLOSE (7); the pointer column 0 (kptr_restrict); generated under
 /// RCU into a buffer that never grows.
-pub fn proc_net_raw(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_raw(
+    net: &NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
     use core::fmt::Write;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        let raw = |a: Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
-        let g = crate::sync::rcu::read_lock();
-        for (i, head) in RAW_TABLE.hash.iter().enumerate() {
-            for s in head
-                .iter(&g)
-                .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet)
-            {
-                let a = s.inet.get();
-                let st = if s.connected.load(Ordering::Acquire) {
-                    1
-                } else {
-                    7
-                };
-                let _ = writeln!(
-                    m,
-                    "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
-                    i,
-                    raw(a.rcv_saddr),
-                    s.num,
-                    raw(a.daddr),
-                    0,
-                    st,
-                    0,
-                    s.rxq.rmem(),
-                    0,
-                    0,
-                    0,
-                    s.sk.cred.euid,
-                    0,
-                    s.sk.ino.load(Ordering::Relaxed),
-                    2,
-                    0,
-                    s.sk.drops.load(Ordering::Relaxed)
-                );
-            }
+    let _ = writeln!(
+        m,
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    );
+    let raw = |a: Ipv4Addr| u32::from_ne_bytes(a.to_be_bytes());
+    let g = crate::sync::rcu::read_lock();
+    for (i, head) in RAW_TABLE.hash.iter().enumerate() {
+        for s in head
+            .iter(&g)
+            .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet)
+        {
+            let a = s.inet.get();
+            let st = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            let _ = writeln!(
+                m,
+                "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
+                i,
+                raw(a.rcv_saddr),
+                s.num,
+                raw(a.daddr),
+                0,
+                st,
+                0,
+                s.rxq.rmem(),
+                0,
+                0,
+                0,
+                s.sk.cred.euid,
+                0,
+                s.sk.ino.load(Ordering::Relaxed),
+                2,
+                0,
+                s.sk.drops.load(Ordering::Relaxed)
+            );
         }
-    })
+    }
+    Ok(())
 }
 
 /// `/proc/net/raw6` of `net` (Linux `raw6_seq_show`), generated under
 /// RCU from `RAW_TABLE`.
-pub fn proc_net_raw6(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_raw6(
+    net: &NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
     use core::fmt::Write;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(
-            m,
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
-        );
-        let g = crate::sync::rcu::read_lock();
-        for (i, head) in RAW_TABLE.hash.iter().enumerate() {
-            for s in head
-                .iter(&g)
-                .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet6)
-            {
-                let Some(Raw6 { state, .. }) = &s.v6 else {
-                    continue;
-                };
-                let (laddr, raddr) = {
-                    let st = state.lock();
-                    (st.laddr, st.raddr)
-                };
-                let st_num: u8 = if s.connected.load(Ordering::Acquire) {
-                    1
-                } else {
-                    7
-                };
-                let _ = write!(m, "{i:>4}: ");
-                crate::net::inet6::proc::write_proc_sock_addr6(m, laddr);
-                let _ = write!(m, ":{:04X} ", s.num);
-                crate::net::inet6::proc::write_proc_sock_addr6(m, raddr);
-                let _ = writeln!(
-                    m,
-                    ":0000 {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 {}",
-                    st_num,
-                    s.rxq.rmem(),
-                    s.sk.cred.euid,
-                    s.sk.ino.load(Ordering::Relaxed),
-                    s.sk.drops.load(Ordering::Relaxed),
-                );
-            }
+    let _ = writeln!(
+        m,
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops"
+    );
+    let g = crate::sync::rcu::read_lock();
+    for (i, head) in RAW_TABLE.hash.iter().enumerate() {
+        for s in head
+            .iter(&g)
+            .filter(|s| s.sk.net.id == net.id && s.family == Family::Inet6)
+        {
+            let Some(Raw6 { state, .. }) = &s.v6 else {
+                continue;
+            };
+            let (laddr, raddr) = {
+                let st = state.lock();
+                (st.laddr, st.raddr)
+            };
+            let st_num: u8 = if s.connected.load(Ordering::Acquire) {
+                1
+            } else {
+                7
+            };
+            let _ = write!(m, "{i:>4}: ");
+            crate::net::inet6::proc::write_proc_sock_addr6(m, laddr);
+            let _ = write!(m, ":{:04X} ", s.num);
+            crate::net::inet6::proc::write_proc_sock_addr6(m, raddr);
+            let _ = writeln!(
+                m,
+                ":0000 {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 {}",
+                st_num,
+                s.rxq.rmem(),
+                s.sk.cred.euid,
+                s.sk.ino.load(Ordering::Relaxed),
+                s.sk.drops.load(Ordering::Relaxed),
+            );
         }
-    })
+    }
+    Ok(())
 }
 
 /// As `inet_diag` shows an IPv4 raw socket (Linux `inet_sk_diag_fill`,
@@ -1736,8 +1740,14 @@ mod tests {
         assert!(!v6_b.rxq.readable());
 
         // /proc/net/raw shows only net_a's V4 socket; /proc/net/raw6 shows only net_a's V6 socket.
-        let proc4 = alloc::string::String::from_utf8(proc_net_raw(&net_a)).unwrap();
-        let proc6 = alloc::string::String::from_utf8(proc_net_raw6(&net_a)).unwrap();
+        let proc4 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| proc_net_raw(&net_a, m)).unwrap(),
+        )
+        .unwrap();
+        let proc6 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| proc_net_raw6(&net_a, m)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(proc4.lines().count(), 2);
         assert_eq!(proc6.lines().count(), 2);
         assert!(proc4.contains(":00FD"));

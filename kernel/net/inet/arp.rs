@@ -12,7 +12,6 @@
 use crate::mm::alloc::page_alloc::Gfp;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 use core::fmt::Write;
 
 use crate::net::NetNamespace;
@@ -500,20 +499,22 @@ const ATF_PUBL: u32 = 0x08;
 /// `/proc/net/arp` (Linux arp_seq_show; NOARP entries are hidden):
 /// `net`'s entries, then its proxy entries, walked under RCU into a
 /// fixed buffer (Linux neigh_seq_start's rcu_read_lock)
-pub fn proc_net_arp(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = m.write_str(
-            "IP address       HW type     Flags       HW address            Mask     Device\n",
-        );
-        let g = crate::sync::rcu::read_lock();
-        for n in arp_tbl().iter_rcu(&g).filter(|n| n.dev.net_is(net)) {
-            arp_format_neigh_entry(m, n);
-        }
-        let pn = arp_tbl().phash.iter(&g, net).map(|(_, n)| n);
-        for n in pn {
-            arp_format_pneigh_entry(m, n);
-        }
-    })
+pub fn proc_net_arp(
+    net: &crate::net::NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), crate::fs::KernelError> {
+    let _ = m.write_str(
+        "IP address       HW type     Flags       HW address            Mask     Device\n",
+    );
+    let g = crate::sync::rcu::read_lock();
+    for n in arp_tbl().iter_rcu(&g).filter(|n| n.dev.net_is(net)) {
+        arp_format_neigh_entry(m, n);
+    }
+    let pn = arp_tbl().phash.iter(&g, net).map(|(_, n)| n);
+    for n in pn {
+        arp_format_pneigh_entry(m, n);
+    }
+    Ok(())
 }
 
 /// A proxy entry's line (Linux arp_format_pneigh_entry)

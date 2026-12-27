@@ -464,29 +464,31 @@ pub fn tap(t: &Tap<'_>) {
 
 /// `/proc/net/packet` (Linux packet_seq_show; socket addresses
 /// hidden), generated under RCU into a buffer that never grows
-pub fn proc_net_packet(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = m.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
-        let g = crate::sync::rcu::read_lock();
-        for s in net.packet.sklist.iter_ref(&g) {
-            let (num, ifindex) = s.bound();
-            // The walk's own reference not counted
-            let refs = Arc::strong_count(&s.get()) - 1;
-            let _ = writeln!(
-                m,
-                "{:016x} {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}",
-                0,
-                refs,
-                s.sk.stype,
-                num,
-                ifindex,
-                u8::from(num != 0),
-                s.rxq.rmem(),
-                s.sk.cred.fsuid,
-                s.sk.ino.load(Ordering::Acquire),
-            );
-        }
-    })
+pub fn proc_net_packet(
+    net: &crate::net::NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), crate::fs::KernelError> {
+    let _ = m.write_str("sk               RefCnt Type Proto  Iface R Rmem   User   Inode\n");
+    let g = crate::sync::rcu::read_lock();
+    for s in net.packet.sklist.iter_ref(&g) {
+        let (num, ifindex) = s.bound();
+        // The walk's own reference not counted
+        let refs = Arc::strong_count(&s.get()) - 1;
+        let _ = writeln!(
+            m,
+            "{:016x} {:<6} {:<4} {:04x}   {:<5} {:1} {:<6} {:<6} {:<6}",
+            0,
+            refs,
+            s.sk.stype,
+            num,
+            ifindex,
+            u8::from(num != 0),
+            s.rxq.rmem(),
+            s.sk.cred.fsuid,
+            s.sk.ino.load(Ordering::Acquire),
+        );
+    }
+    Ok(())
 }
 
 #[cfg(test)]

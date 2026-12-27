@@ -20,13 +20,13 @@ use crate::fs::inode::{
     FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, current_time,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::seq_file::SeqFile;
+use crate::fs::seq_file::{SeqBuf, SeqFile, try_generate};
 use crate::net::{NetNamespace, NetRef};
 use crate::task::tasklist::TaskRef;
 use crate::util::kalloc::try_arc;
 
 /// A `/proc/<pid>/net` file's content generator for a network namespace.
-pub type NetGen = fn(&NetNamespace) -> Vec<u8>;
+pub type NetGen = fn(&NetNamespace, &mut SeqBuf) -> Result<(), KernelError>;
 
 /// The files of a `/proc/<pid>/net` directory (read-only).
 const NET_FILES: [(&str, NetGen); 21] = [
@@ -222,8 +222,9 @@ impl FileOps for NetFileFops {
         let open = file
             .private_arc::<NetOpen>()
             .ok_or(KernelError::NoDeviceOrAddress)?;
-        open.seq
-            .read_iter(file, to, at, rw, || Ok(generator(&open.net)))
+        open.seq.read_iter(file, to, at, rw, || {
+            try_generate(|m| generator(&open.net, m))
+        })
     }
 
     fn write_iter(

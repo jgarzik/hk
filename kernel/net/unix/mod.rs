@@ -1343,11 +1343,13 @@ fn proc_line(m: &mut SeqBuf, s: &UnixSock, refs: usize) {
 }
 
 /// `/proc/net/unix` of `net` (Linux unix_seq_show)
-pub fn proc_net_unix(net: &crate::net::NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = m.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
-        net.unix.show(m);
-    })
+pub fn proc_net_unix(
+    net: &crate::net::NetNamespace,
+    m: &mut crate::fs::seq_file::SeqBuf,
+) -> Result<(), KernelError> {
+    let _ = m.write_str("Num       RefCount Protocol Flags    Type St Inode Path\n");
+    net.unix.show(m);
+    Ok(())
 }
 
 /// `n` as five lower-case hex digits (Linux "%05x"), into `out`

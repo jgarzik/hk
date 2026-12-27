@@ -20,7 +20,7 @@ use crate::fs::inode::{
     FileType, Found, Iattr, Inode, InodeMode, InodeOps, InodeRef, Link, current_time,
 };
 use crate::fs::iov_iter::{IovDest, IovSource};
-use crate::fs::seq_file::{SeqFile, copy_slice_at};
+use crate::fs::seq_file::{SeqBuf, SeqFile, copy_slice_at};
 use crate::io::poll::{DEFAULT_POLLMASK, POLLERR, POLLIN, POLLPRI, POLLRDNORM, PollTable};
 use crate::ns::PidNamespace;
 use crate::task::Cred;
@@ -129,8 +129,8 @@ impl PidEntry {
 
 // Concrete PidFileOps and PidLinkOps Implementations
 
-/// World-readable generated per-process file (`fn(&TaskRef) -> Vec<u8>`).
-struct PidPubOps(fn(&TaskRef) -> Vec<u8>);
+/// World-readable generated per-process file (`fn(&TaskRef, &mut SeqBuf) -> Result<(), KernelError>`).
+struct PidPubOps(fn(&TaskRef, &mut SeqBuf) -> Result<(), KernelError>);
 
 impl PidFileOps for PidPubOps {
     fn open(&self, file: &File, _pid: &ProcPid) -> Result<(), KernelError> {
@@ -150,13 +150,13 @@ impl PidFileOps for PidPubOps {
         let sf = file.private_arc::<SeqFile>().ok_or(KernelError::Io)?;
         sf.read_iter(file, to, at, rw, || {
             let t = pid.task().ok_or(KernelError::NoProcess)?;
-            Ok((self.0)(&t))
+            crate::fs::seq_file::try_generate(|m| (self.0)(&t, m))
         })
     }
 }
 
 /// Generated per-process file whose PIDs are formatted in the mount's PID namespace.
-struct PidNsOps(fn(&TaskRef, &PidNamespace) -> Vec<u8>);
+struct PidNsOps(fn(&TaskRef, &PidNamespace, &mut SeqBuf) -> Result<(), KernelError>);
 
 impl PidFileOps for PidNsOps {
     fn open(&self, file: &File, _pid: &ProcPid) -> Result<(), KernelError> {
@@ -179,7 +179,7 @@ impl PidFileOps for PidNsOps {
             let ns = file
                 .get_inode()
                 .map_or_else(|| crate::ns::INIT_PID_NS.clone(), |i| opts::pid_ns(&i));
-            Ok((self.0)(&t, &ns))
+            crate::fs::seq_file::try_generate(|m| (self.0)(&t, &ns, m))
         })
     }
 }
@@ -1754,16 +1754,18 @@ fn ns_file(pid: ProcPid, ns_type: NamespaceType) -> Result<crate::fs::Path, Kern
     crate::fs::filesystems::pseudo::nsfs::ns_get_path(task_ns(&pid, ns_type)?)
 }
 
-fn gen_oom_score(t: &TaskRef) -> Vec<u8> {
+fn gen_oom_score(t: &TaskRef, m: &mut SeqBuf) -> Result<(), KernelError> {
+    use core::fmt::Write;
     let score = crate::mm::reclaim::oom_kill::proc_oom_score(t);
-    alloc::format!("{score}\n").into_bytes()
+    let _ = writeln!(m, "{score}");
+    Ok(())
 }
 
-fn gen_cgroup_content(t: &TaskRef) -> Vec<u8> {
-    let mut output = Vec::from(b"0::".as_slice());
-    output.extend_from_slice(&get_task_cgroup_path(t));
-    output.push(b'\n');
-    output
+fn gen_cgroup_content(t: &TaskRef, m: &mut SeqBuf) -> Result<(), KernelError> {
+    let _ = m.write_bytes(b"0::");
+    let _ = m.write_bytes(&get_task_cgroup_path(t));
+    let _ = m.write_bytes(b"\n");
+    Ok(())
 }
 
 fn get_task_cgroup_path(t: &TaskRef) -> Vec<u8> {

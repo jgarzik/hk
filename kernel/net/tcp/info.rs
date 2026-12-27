@@ -12,7 +12,7 @@ use core::fmt::Write;
 use core::sync::atomic::Ordering;
 
 use super::cb::{Live, RTO_INIT, RTO_MAX, TcpCb, TcpState, Tmr};
-use crate::fs::filesystems::proc::seq::{self, SeqBuf};
+use crate::fs::filesystems::proc::seq::SeqBuf;
 use crate::net::uapi::Family;
 use crate::time::monotonic_ms;
 
@@ -339,46 +339,48 @@ fn req_line(m: &mut SeqBuf, i: usize, r: &super::reqsk::ReqSock) {
 /// `/proc/net/tcp` of `net`: IPv4 (`Family::Inet`) listeners, then
 /// connections, requests and TIME_WAIT entries (the hash walk); a line
 /// takes no socket lock (`sock_line`), a request's its leaf
-pub fn proc_net_tcp(net: &crate::net::NetNamespace) -> Vec<u8> {
-    seq::generate(|m| {
-        m.setwidth(TMPSZ - 1);
-        let _ = m.write_str(
-            "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
-        );
-        m.pad('\n');
-        let now = monotonic_ms();
-        let i = core::cell::Cell::new(0);
-        let next = || {
-            let n = i.get();
-            i.set(n + 1);
-            n
-        };
-        let g = crate::sync::rcu::read_lock();
-        let m = core::cell::RefCell::new(m);
-        net.tcp.walk_rcu(
-            &g,
-            |s| {
-                if s.sk_family == Family::Inet {
-                    sock_line(&mut m.borrow_mut(), next(), s, now);
-                }
-            },
-            |s| {
-                if s.sk_family == Family::Inet {
-                    sock_line(&mut m.borrow_mut(), next(), s, now);
-                }
-            },
-            |t| {
-                if t.sk_family == Family::Inet {
-                    tw_line(&mut m.borrow_mut(), next(), t, now);
-                }
-            },
-            |r| {
-                if r.sk_family() == Family::Inet {
-                    req_line(&mut m.borrow_mut(), next(), r);
-                }
-            },
-        );
-    })
+pub fn proc_net_tcp(
+    net: &crate::net::NetNamespace,
+    m: &mut SeqBuf,
+) -> Result<(), crate::fs::KernelError> {
+    m.setwidth(TMPSZ - 1);
+    let _ = m.write_str(
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+    );
+    m.pad('\n');
+    let now = monotonic_ms();
+    let i = core::cell::Cell::new(0);
+    let next = || {
+        let n = i.get();
+        i.set(n + 1);
+        n
+    };
+    let g = crate::sync::rcu::read_lock();
+    let m = core::cell::RefCell::new(m);
+    net.tcp.walk_rcu(
+        &g,
+        |s| {
+            if s.sk_family == Family::Inet {
+                sock_line(&mut m.borrow_mut(), next(), s, now);
+            }
+        },
+        |s| {
+            if s.sk_family == Family::Inet {
+                sock_line(&mut m.borrow_mut(), next(), s, now);
+            }
+        },
+        |t| {
+            if t.sk_family == Family::Inet {
+                tw_line(&mut m.borrow_mut(), next(), t, now);
+            }
+        },
+        |r| {
+            if r.sk_family() == Family::Inet {
+                req_line(&mut m.borrow_mut(), next(), r);
+            }
+        },
+    );
+    Ok(())
 }
 
 /// Write an IPv6 address in Linux `/proc/net/tcp6` order:
@@ -491,45 +493,47 @@ fn req_line6(m: &mut SeqBuf, i: usize, r: &super::reqsk::ReqSock) {
 
 /// `/proc/net/tcp6` of `net`: IPv6 (`Family::Inet6`) listeners, then
 /// connections, requests, and TIME_WAIT entries (Linux `tcp6_seq_show`).
-pub fn proc_net_tcp6(net: &crate::net::NetNamespace) -> Vec<u8> {
-    seq::generate(|m| {
-        let _ = m.write_str(
-            "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
-        );
-        let _ = m.write_char('\n');
-        let now = monotonic_ms();
-        let i = core::cell::Cell::new(0);
-        let next = || {
-            let n = i.get();
-            i.set(n + 1);
-            n
-        };
-        let g = crate::sync::rcu::read_lock();
-        let m = core::cell::RefCell::new(m);
-        net.tcp.walk_rcu(
-            &g,
-            |s| {
-                if s.sk_family == Family::Inet6 {
-                    sock_line6(&mut m.borrow_mut(), next(), s, now);
-                }
-            },
-            |s| {
-                if s.sk_family == Family::Inet6 {
-                    sock_line6(&mut m.borrow_mut(), next(), s, now);
-                }
-            },
-            |t| {
-                if t.sk_family == Family::Inet6 {
-                    tw_line6(&mut m.borrow_mut(), next(), t, now);
-                }
-            },
-            |r| {
-                if r.sk_family() == Family::Inet6 {
-                    req_line6(&mut m.borrow_mut(), next(), r);
-                }
-            },
-        );
-    })
+pub fn proc_net_tcp6(
+    net: &crate::net::NetNamespace,
+    m: &mut SeqBuf,
+) -> Result<(), crate::fs::KernelError> {
+    let _ = m.write_str(
+        "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode",
+    );
+    let _ = m.write_char('\n');
+    let now = monotonic_ms();
+    let i = core::cell::Cell::new(0);
+    let next = || {
+        let n = i.get();
+        i.set(n + 1);
+        n
+    };
+    let g = crate::sync::rcu::read_lock();
+    let m = core::cell::RefCell::new(m);
+    net.tcp.walk_rcu(
+        &g,
+        |s| {
+            if s.sk_family == Family::Inet6 {
+                sock_line6(&mut m.borrow_mut(), next(), s, now);
+            }
+        },
+        |s| {
+            if s.sk_family == Family::Inet6 {
+                sock_line6(&mut m.borrow_mut(), next(), s, now);
+            }
+        },
+        |t| {
+            if t.sk_family == Family::Inet6 {
+                tw_line6(&mut m.borrow_mut(), next(), t, now);
+            }
+        },
+        |r| {
+            if r.sk_family() == Family::Inet6 {
+                req_line6(&mut m.borrow_mut(), next(), r);
+            }
+        },
+    );
+    Ok(())
 }
 
 #[cfg(test)]

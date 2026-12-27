@@ -1270,8 +1270,11 @@ mod tests {
         assert_eq!(tw.substate(), TcpState::TimeWait);
 
         // `/proc/net/tcp6` must list the TIME_WAIT entry (state 06).
-        let proc6 = alloc::string::String::from_utf8(crate::net::tcp::info::proc_net_tcp6(&net))
-            .expect("utf8");
+        let proc6 = alloc::string::String::from_utf8(
+            crate::fs::seq_file::try_generate(|m| crate::net::tcp::info::proc_net_tcp6(&net, m))
+                .expect("seq"),
+        )
+        .expect("utf8");
         assert!(
             proc6.contains(" 06 "),
             "expected TIME_WAIT state 06 in /proc/net/tcp6:\n{proc6}"

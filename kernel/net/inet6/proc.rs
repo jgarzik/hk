@@ -1,14 +1,15 @@
 //! `/proc/net` IPv6 files (Linux `net/ipv6/addrconf.c`, `route.c`,
 //! `tcp_ipv6.c`, `udp.c`, `raw.c`, `proc.c`).
 
-use alloc::vec::Vec;
 use core::fmt::Write;
 
+use crate::fs::KernelError;
+use crate::fs::seq_file::SeqBuf;
 use crate::net::NetNamespace;
 use crate::net::inet6::ipv6::{Ipv6Addr, addr_type};
 use crate::net::mib::*;
 
-fn write_hex32(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, a: Ipv6Addr) {
+fn write_hex32(m: &mut SeqBuf, a: Ipv6Addr) {
     for b in a.octets() {
         let _ = write!(m, "{b:02x}");
     }
@@ -16,10 +17,7 @@ fn write_hex32(m: &mut crate::fs::filesystems::proc::seq::SeqBuf, a: Ipv6Addr) {
 
 /// Format an IPv6 address in `/proc/net/{tcp6,udp6,raw6}` order:
 /// 4 host-order `u32` words printed as `%08X` (Linux `get_tcp6_sock`).
-pub(crate) fn write_proc_sock_addr6(
-    m: &mut crate::fs::filesystems::proc::seq::SeqBuf,
-    a: Ipv6Addr,
-) {
+pub(crate) fn write_proc_sock_addr6(m: &mut SeqBuf, a: Ipv6Addr) {
     for chunk in a.octets().as_chunks::<4>().0 {
         let w = u32::from_ne_bytes(*chunk);
         let _ = write!(m, "{w:08X}");
@@ -28,139 +26,135 @@ pub(crate) fn write_proc_sock_addr6(
 
 /// `/proc/net/if_inet6` (Linux `if6_seq_show`):
 /// `%032x %02x %02x %02x %02x %8s\n`
-pub fn proc_net_if_inet6(net: &NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let g = crate::sync::rcu::read_lock();
-        for dev in net.devices_rcu(&g) {
-            let ifidx = dev.ifindex();
-            let name = dev.name();
-            for ifa in dev.in6_dev().addrs_rcu(&g) {
-                let ty = ifa.addr.addr_type();
-                let scope_byte: u8 = if ty & addr_type::LOOPBACK != 0 {
-                    0x10
-                } else if ty & addr_type::LINKLOCAL != 0 {
-                    0x20
-                } else if ty & addr_type::SITELOCAL != 0 {
-                    0x40
-                } else {
-                    0x00
-                };
-                write_hex32(m, ifa.addr);
-                let _ = writeln!(
-                    m,
-                    " {:02x} {:02x} {:02x} {:02x} {:>8}",
-                    ifidx,
-                    ifa.prefixlen,
-                    scope_byte,
-                    (ifa.flags() & 0xff) as u8,
-                    name
-                );
-            }
+pub fn proc_net_if_inet6(net: &NetNamespace, m: &mut SeqBuf) -> Result<(), KernelError> {
+    let g = crate::sync::rcu::read_lock();
+    for dev in net.devices_rcu(&g) {
+        let ifidx = dev.ifindex();
+        let name = dev.name();
+        for ifa in dev.in6_dev().addrs_rcu(&g) {
+            let ty = ifa.addr.addr_type();
+            let scope_byte: u8 = if ty & addr_type::LOOPBACK != 0 {
+                0x10
+            } else if ty & addr_type::LINKLOCAL != 0 {
+                0x20
+            } else if ty & addr_type::SITELOCAL != 0 {
+                0x40
+            } else {
+                0x00
+            };
+            write_hex32(m, ifa.addr);
+            let _ = writeln!(
+                m,
+                " {:02x} {:02x} {:02x} {:02x} {:>8}",
+                ifidx,
+                ifa.prefixlen,
+                scope_byte,
+                (ifa.flags() & 0xff) as u8,
+                name
+            );
         }
-    })
+    }
+    Ok(())
 }
 
 /// `/proc/net/ipv6_route` (Linux `rt6_info_route_seq_show`).
-pub fn proc_net_ipv6_route(net: &NetNamespace) -> Vec<u8> {
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let g = crate::sync::rcu::read_lock();
-        for tbl in net.fib6.tables(&g) {
-            for e in tbl.entries(&g) {
-                if e.is_dead() {
-                    continue;
-                }
-                write_hex32(m, e.dst);
-                let _ = write!(m, " {:02x} ", e.dst_len);
-                write_hex32(m, e.src);
-                let _ = write!(m, " {:02x} ", e.src_len);
-                write_hex32(m, e.gateway.unwrap_or(Ipv6Addr::UNSPECIFIED));
-                let dev_name = e.dev.as_ref().map(|d| d.name());
-                let _ = writeln!(
-                    m,
-                    " {:08x} {:08x} {:08x} {:08x} {:>8}",
-                    e.metric,
-                    1u32,
-                    0u32,
-                    e.flags(),
-                    dev_name.as_deref().unwrap_or("")
-                );
+pub fn proc_net_ipv6_route(net: &NetNamespace, m: &mut SeqBuf) -> Result<(), KernelError> {
+    let g = crate::sync::rcu::read_lock();
+    for tbl in net.fib6.tables(&g) {
+        for e in tbl.entries(&g) {
+            if e.is_dead() {
+                continue;
             }
+            write_hex32(m, e.dst);
+            let _ = write!(m, " {:02x} ", e.dst_len);
+            write_hex32(m, e.src);
+            let _ = write!(m, " {:02x} ", e.src_len);
+            write_hex32(m, e.gateway.unwrap_or(Ipv6Addr::UNSPECIFIED));
+            let dev_name = e.dev.as_ref().map(|d| d.name());
+            let _ = writeln!(
+                m,
+                " {:08x} {:08x} {:08x} {:08x} {:>8}",
+                e.metric,
+                1u32,
+                0u32,
+                e.flags(),
+                dev_name.as_deref().unwrap_or("")
+            );
         }
-    })
+    }
+    Ok(())
 }
 
 /// `/proc/net/snmp6` (Linux `snmp6_seq_show`).
-pub fn proc_net_snmp6(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_snmp6(net: &NetNamespace, m: &mut SeqBuf) -> Result<(), KernelError> {
     let mib = &net.mib;
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let rows: [(&str, u64); 24] = [
-            ("Ip6InReceives", mib.ip6.fold(IPSTATS_MIB_INPKTS)),
-            ("Ip6InHdrErrors", mib.ip6.fold(IPSTATS_MIB_INHDRERRORS)),
-            ("Ip6InNoRoutes", mib.ip6.fold(IPSTATS_MIB_INNOROUTES)),
-            ("Ip6InAddrErrors", mib.ip6.fold(IPSTATS_MIB_INADDRERRORS)),
-            (
-                "Ip6InUnknownProtos",
-                mib.ip6.fold(IPSTATS_MIB_INUNKNOWNPROTOS),
-            ),
-            (
-                "Ip6InTruncatedPkts",
-                mib.ip6.fold(IPSTATS_MIB_INTRUNCATEDPKTS),
-            ),
-            ("Ip6InDiscards", mib.ip6.fold(IPSTATS_MIB_INDISCARDS)),
-            ("Ip6InDelivers", mib.ip6.fold(IPSTATS_MIB_INDELIVERS)),
-            (
-                "Ip6OutForwDatagrams",
-                mib.ip6.fold(IPSTATS_MIB_OUTFORWDATAGRAMS),
-            ),
-            ("Ip6OutRequests", mib.ip6.fold(IPSTATS_MIB_OUTPKTS)),
-            ("Ip6OutDiscards", mib.ip6.fold(IPSTATS_MIB_OUTDISCARDS)),
-            ("Ip6OutNoRoutes", mib.ip6.fold(IPSTATS_MIB_OUTNOROUTES)),
-            ("Ip6ReasmReqds", mib.ip6.fold(IPSTATS_MIB_REASMREQDS)),
-            ("Ip6ReasmOKs", mib.ip6.fold(IPSTATS_MIB_REASMOKS)),
-            ("Ip6ReasmFails", mib.ip6.fold(IPSTATS_MIB_REASMFAILS)),
-            ("Ip6FragOKs", mib.ip6.fold(IPSTATS_MIB_FRAGOKS)),
-            ("Ip6FragFails", mib.ip6.fold(IPSTATS_MIB_FRAGFAILS)),
-            ("Ip6FragCreates", mib.ip6.fold(IPSTATS_MIB_FRAGCREATES)),
-            ("Ip6InOctets", mib.ip6.fold(IPSTATS_MIB_INOCTETS)),
-            ("Ip6OutOctets", mib.ip6.fold(IPSTATS_MIB_OUTOCTETS)),
-            ("Icmp6InMsgs", mib.icmp6.fold(ICMP6_MIB_INMSGS)),
-            ("Icmp6InErrors", mib.icmp6.fold(ICMP6_MIB_INERRORS)),
-            ("Icmp6OutMsgs", mib.icmp6.fold(ICMP6_MIB_OUTMSGS)),
-            ("Udp6InDatagrams", mib.udp6.fold(UDP_MIB_INDATAGRAMS)),
-        ];
-        for (name, val) in rows {
-            let _ = writeln!(m, "{name:<32}\t{val}");
-        }
-        let _ = writeln!(
-            m,
-            "{:<32}\t{}",
-            "Udp6NoPorts",
-            mib.udp6.fold(UDP_MIB_NOPORTS)
-        );
-        let _ = writeln!(
-            m,
-            "{:<32}\t{}",
-            "Udp6InErrors",
-            mib.udp6.fold(UDP_MIB_INERRORS)
-        );
-        let _ = writeln!(
-            m,
-            "{:<32}\t{}",
-            "Udp6OutDatagrams",
-            mib.udp6.fold(UDP_MIB_OUTDATAGRAMS)
-        );
-    })
+    let rows: [(&str, u64); 24] = [
+        ("Ip6InReceives", mib.ip6.fold(IPSTATS_MIB_INPKTS)),
+        ("Ip6InHdrErrors", mib.ip6.fold(IPSTATS_MIB_INHDRERRORS)),
+        ("Ip6InNoRoutes", mib.ip6.fold(IPSTATS_MIB_INNOROUTES)),
+        ("Ip6InAddrErrors", mib.ip6.fold(IPSTATS_MIB_INADDRERRORS)),
+        (
+            "Ip6InUnknownProtos",
+            mib.ip6.fold(IPSTATS_MIB_INUNKNOWNPROTOS),
+        ),
+        (
+            "Ip6InTruncatedPkts",
+            mib.ip6.fold(IPSTATS_MIB_INTRUNCATEDPKTS),
+        ),
+        ("Ip6InDiscards", mib.ip6.fold(IPSTATS_MIB_INDISCARDS)),
+        ("Ip6InDelivers", mib.ip6.fold(IPSTATS_MIB_INDELIVERS)),
+        (
+            "Ip6OutForwDatagrams",
+            mib.ip6.fold(IPSTATS_MIB_OUTFORWDATAGRAMS),
+        ),
+        ("Ip6OutRequests", mib.ip6.fold(IPSTATS_MIB_OUTPKTS)),
+        ("Ip6OutDiscards", mib.ip6.fold(IPSTATS_MIB_OUTDISCARDS)),
+        ("Ip6OutNoRoutes", mib.ip6.fold(IPSTATS_MIB_OUTNOROUTES)),
+        ("Ip6ReasmReqds", mib.ip6.fold(IPSTATS_MIB_REASMREQDS)),
+        ("Ip6ReasmOKs", mib.ip6.fold(IPSTATS_MIB_REASMOKS)),
+        ("Ip6ReasmFails", mib.ip6.fold(IPSTATS_MIB_REASMFAILS)),
+        ("Ip6FragOKs", mib.ip6.fold(IPSTATS_MIB_FRAGOKS)),
+        ("Ip6FragFails", mib.ip6.fold(IPSTATS_MIB_FRAGFAILS)),
+        ("Ip6FragCreates", mib.ip6.fold(IPSTATS_MIB_FRAGCREATES)),
+        ("Ip6InOctets", mib.ip6.fold(IPSTATS_MIB_INOCTETS)),
+        ("Ip6OutOctets", mib.ip6.fold(IPSTATS_MIB_OUTOCTETS)),
+        ("Icmp6InMsgs", mib.icmp6.fold(ICMP6_MIB_INMSGS)),
+        ("Icmp6InErrors", mib.icmp6.fold(ICMP6_MIB_INERRORS)),
+        ("Icmp6OutMsgs", mib.icmp6.fold(ICMP6_MIB_OUTMSGS)),
+        ("Udp6InDatagrams", mib.udp6.fold(UDP_MIB_INDATAGRAMS)),
+    ];
+    for (name, val) in rows {
+        let _ = writeln!(m, "{name:<32}\t{val}");
+    }
+    let _ = writeln!(
+        m,
+        "{:<32}\t{}",
+        "Udp6NoPorts",
+        mib.udp6.fold(UDP_MIB_NOPORTS)
+    );
+    let _ = writeln!(
+        m,
+        "{:<32}\t{}",
+        "Udp6InErrors",
+        mib.udp6.fold(UDP_MIB_INERRORS)
+    );
+    let _ = writeln!(
+        m,
+        "{:<32}\t{}",
+        "Udp6OutDatagrams",
+        mib.udp6.fold(UDP_MIB_OUTDATAGRAMS)
+    );
+    Ok(())
 }
 
 /// `/proc/net/sockstat6` (Linux `sockstat6_seq_show`).
-pub fn proc_net_sockstat6(net: &NetNamespace) -> Vec<u8> {
+pub fn proc_net_sockstat6(net: &NetNamespace, m: &mut SeqBuf) -> Result<(), KernelError> {
     let mib = &net.mib;
     let (frags6, frag6_mem) = net.frags6.usage();
-    crate::fs::filesystems::proc::seq::generate(|m| {
-        let _ = writeln!(m, "TCP6: inuse {}", mib.inuse_get(INUSE_TCP6));
-        let _ = writeln!(m, "UDP6: inuse {}", mib.inuse_get(INUSE_UDP6));
-        let _ = writeln!(m, "UDPLITE6: inuse 0");
-        let _ = writeln!(m, "RAW6: inuse {}", mib.inuse_get(INUSE_RAW6));
-        let _ = writeln!(m, "FRAG6: inuse {} memory {}", frags6, frag6_mem);
-    })
+    let _ = writeln!(m, "TCP6: inuse {}", mib.inuse_get(INUSE_TCP6));
+    let _ = writeln!(m, "UDP6: inuse {}", mib.inuse_get(INUSE_UDP6));
+    let _ = writeln!(m, "UDPLITE6: inuse 0");
+    let _ = writeln!(m, "RAW6: inuse {}", mib.inuse_get(INUSE_RAW6));
+    let _ = writeln!(m, "FRAG6: inuse {} memory {}", frags6, frag6_mem);
+    Ok(())
 }
