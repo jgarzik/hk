@@ -226,7 +226,11 @@ pub fn run_tests() {
     report_r(b"PTY_LEADER_EXIT", test_leader_exit());
     report_r(b"PTY_NTTY_VDISABLE", test_ntty_vdisable());
     report_r(b"PTY_NB_READ", test_nb_read());
-    report_r(b"PTY_URING_POLL", test_uring_poll());
+    // Run in an isolated child so Linux's async io_ring_exit_work (TWA_SIGNAL)
+    // does not interrupt subsequent non-restarting waits on PID 1.
+    crate::harness::isolated(b"PTY_URING_POLL", || {
+        report_r(b"PTY_URING_POLL", test_uring_poll());
+    });
 }
 
 static HUPS: AtomicU32 = AtomicU32::new(0);

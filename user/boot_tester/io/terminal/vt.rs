@@ -2292,7 +2292,12 @@ pub fn run_tests() {
     report_r(b"VT_NODES", test_vt_nodes());
     report_r(b"VT_IOCTLS", test_vt_ioctls_p1());
     report_r(b"VT_ESC", test_vt_esc());
-    report_r(b"VT_SWITCH", test_vt_switch());
+    // Run in an isolated child with no io_uring state: Linux ends
+    // VT_WAITACTIVE and VT_WAITEVENT with EINTR (not ERESTARTSYS) when
+    // task work fires on the waiting task.
+    crate::harness::isolated(b"VT_SWITCH", || {
+        report_r(b"VT_SWITCH", test_vt_switch());
+    });
     report_r(b"VT_P8", test_vt_p8());
     report_r(b"SIMPLEDRM", test_simpledrm());
     report_r(b"VIRTIO_GPU", test_virtio_gpu());
