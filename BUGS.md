@@ -905,7 +905,7 @@ PTRACE_SET_SYSCALL_INFO is unknown (EIO).
 
 ## NETLINK_ROUTE / SIOC* subset gaps
 
-**Location**: `net/netlink/rtnetlink/`, `net/core/neigh_nl.rs`, `net/devioctl.rs`
+**Location**: `net/netlink/rtnetlink/`, `net/core/neigh_nl.rs`, `net/core/devioctl.rs`, `net/inet/devioctl.rs`
 
 Neighbours: nda_cacheinfo.ndm_refcnt is always 0.
 Routing rules (`net/core/fib_rules.rs`): output lookups and `ip route get`

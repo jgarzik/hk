@@ -7,7 +7,6 @@
 //! `net::core::fib_rules`.)
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
@@ -43,9 +42,9 @@ use crate::net::uapi::{
 use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 
-pub use crate::net::uapi::AF_INET6;
-pub const RTNLGRP_IPV6_IFADDR: u32 = 9;
-pub const RTNLGRP_IPV6_ROUTE: u32 = 11;
+use crate::net::uapi::AF_INET6;
+const RTNLGRP_IPV6_IFADDR: u32 = 9;
+const RTNLGRP_IPV6_ROUTE: u32 = 11;
 pub const RTNLGRP_IPV6_NETCONF: u32 = 25;
 
 // RTAX_*
@@ -93,7 +92,7 @@ pub fn init() {
             RTM_DELADDR,
             Some(CAP_NET_ADMIN),
             RTNL_FLAG_NONE,
-            Some(do_deladdr6),
+            Some(deladdr6),
             None,
         ),
         rtnl_handler(
@@ -117,7 +116,7 @@ pub fn init() {
             RTM_DELROUTE,
             Some(CAP_NET_ADMIN),
             RTNL_FLAG_NONE,
-            Some(do_delroute6),
+            Some(delroute6),
             None,
         ),
         rtnl_handler(
@@ -125,7 +124,7 @@ pub fn init() {
             RTM_GETROUTE,
             None,
             RTNL_FLAG_NONE,
-            Some(do_getroute6),
+            Some(getroute6),
             Some(dump_start_route6),
         ),
         rtnl_handler(
@@ -133,52 +132,10 @@ pub fn init() {
             RTM_GETNETCONF,
             None,
             RTNL_FLAG_NONE,
-            Some(do_getnetconf6),
+            Some(getnetconf6),
             Some(dump_start_netconf6),
         ),
     ]);
-}
-
-fn do_deladdr6(
-    sk: &NlSock,
-    _h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
-    deladdr6(sk, p, nl, ext)
-}
-
-fn do_delroute6(
-    sk: &NlSock,
-    _h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
-    delroute6(sk, p, nl, ext)
-}
-
-fn do_getroute6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    _nl: NlInfo,
-    _ext: &ExtAck,
-) -> Result<(), KernelError> {
-    reply(sk, getroute6(sk, h, p)?);
-    Ok(())
-}
-
-fn do_getnetconf6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    _nl: NlInfo,
-    _ext: &ExtAck,
-) -> Result<(), KernelError> {
-    reply(sk, getnetconf6(sk.net(), p, h.seq, sk.portid())?);
-    Ok(())
 }
 
 struct Addr6Cursor {
@@ -411,7 +368,7 @@ fn dump_start_netconf6(
 }
 
 /// Serialize one IPv6 address as an `RTM_NEWADDR`/`RTM_DELADDR` message.
-pub fn fill_addr6(
+fn fill_addr6(
     nb: &mut NlBuf<'_>,
     dev: &NetDevice,
     ifa: &Inet6Ifaddr,
@@ -473,13 +430,7 @@ pub fn notify_addr6(net: &NetNamespace, dev: &NetDevice, ifa: &Inet6Ifaddr, ty: 
 }
 
 /// `RTM_NEWADDR` (`AF_INET6`).
-pub fn newaddr6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    _ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn newaddr6(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
     if p.len() < 8 {
         return Err(KernelError::InvalidArgument);
     }
@@ -566,7 +517,7 @@ pub fn newaddr6(
 }
 
 /// `RTM_DELADDR` (`AF_INET6`).
-pub fn deladdr6(sk: &NlSock, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
+fn deladdr6(sk: &NlSock, _h: &Hdr, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
     if p.len() < 8 {
         return Err(KernelError::InvalidArgument);
     }
@@ -603,7 +554,7 @@ fn cacheinfo6(e: &Fib6Entry) -> [u8; 32] {
 }
 
 /// Serialize one IPv6 FIB entry as `RTM_NEWROUTE`/`RTM_DELROUTE`.
-pub fn fill_route6(
+fn fill_route6(
     nb: &mut NlBuf<'_>,
     e: &Fib6Entry,
     ty: u16,
@@ -736,13 +687,7 @@ fn parse_route6_cfg(net: &NetNamespace, p: &[u8]) -> Result<Fib6Config, KernelEr
 }
 
 /// `RTM_NEWROUTE` (`AF_INET6`).
-pub fn newroute6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    _ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn newroute6(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
     let rtnl = rtnl::lock();
     let net = sk.net();
     let mut cfg = parse_route6_cfg(net, p)?;
@@ -781,7 +726,13 @@ pub fn newroute6(
 }
 
 /// `RTM_DELROUTE` (`AF_INET6`).
-pub fn delroute6(sk: &NlSock, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(), KernelError> {
+fn delroute6(
+    sk: &NlSock,
+    _h: &Hdr,
+    p: &[u8],
+    nl: NlInfo,
+    _ext: &ExtAck,
+) -> Result<(), KernelError> {
     let rtnl = rtnl::lock();
     let net = sk.net();
     let mut cfg = parse_route6_cfg(net, p)?;
@@ -795,7 +746,13 @@ pub fn delroute6(sk: &NlSock, p: &[u8], nl: NlInfo, _ext: &ExtAck) -> Result<(),
 }
 
 /// `RTM_GETROUTE` single-destination lookup (`ip -6 route get <dst>`).
-pub fn getroute6(sk: &NlSock, h: &Hdr, p: &[u8]) -> Result<Vec<u8>, KernelError> {
+fn getroute6(
+    sk: &NlSock,
+    h: &Hdr,
+    p: &[u8],
+    _nl: NlInfo,
+    _ext: &ExtAck,
+) -> Result<(), KernelError> {
     if p.len() < 12 {
         return Err(KernelError::InvalidArgument);
     }
@@ -836,11 +793,12 @@ pub fn getroute6(sk: &NlSock, h: &Hdr, p: &[u8]) -> Result<Vec<u8>, KernelError>
     let mut buf = nlmsg_new(cap)?;
     let mut nb = NlBuf::new(&mut buf, cap);
     fill_route6(&mut nb, &e, RTM_NEWROUTE, 0, h.seq, sk.portid())?;
-    Ok(buf)
+    reply(sk, buf);
+    Ok(())
 }
 
 /// Serialize one `RTM_NEWNETCONF` (`AF_INET6`) message.
-pub fn fill_netconf6(
+fn fill_netconf6(
     nb: &mut NlBuf<'_>,
     ifindex: i32,
     cnf: &devconf::DevConf6,
@@ -927,15 +885,19 @@ pub fn notify_netconf6_del(net: &NetNamespace, dev: &NetDevice) {
 }
 
 /// `RTM_GETNETCONF` single-entry get (`AF_INET6`).
-pub fn getnetconf6(
-    net: &NetNamespace,
+fn getnetconf6(
+    sk: &NlSock,
+    h: &Hdr,
     p: &[u8],
-    seq: u32,
-    pid: u32,
-) -> Result<Vec<u8>, KernelError> {
+    _nl: NlInfo,
+    _ext: &ExtAck,
+) -> Result<(), KernelError> {
     if p.len() < 4 {
         return Err(KernelError::InvalidArgument);
     }
+    let net = sk.net();
+    let seq = h.seq;
+    let pid = sk.portid();
     let a = Attrs::parse(&p[4..], 8)?;
     let ifindex = a
         .u32(NETCONFA_IFINDEX)?
@@ -956,11 +918,12 @@ pub fn getnetconf6(
         }
         _ => return Err(KernelError::InvalidArgument),
     }
-    Ok(buf)
+    reply(sk, buf);
+    Ok(())
 }
 
 /// Validate `IFLA_AF_SPEC` -> `AF_INET6` attributes in `RTM_NEWLINK`/`RTM_SETLINK`.
-pub fn validate_link_af6(b: &[u8]) -> Result<(), KernelError> {
+fn validate_link_af6(b: &[u8]) -> Result<(), KernelError> {
     let a = Attrs::parse(b, 12)?;
     if let Some(m) = a.u8(IFLA_INET6_ADDR_GEN_MODE)?
         && m > 3
@@ -971,7 +934,7 @@ pub fn validate_link_af6(b: &[u8]) -> Result<(), KernelError> {
 }
 
 /// Apply `IFLA_AF_SPEC` -> `AF_INET6` attributes (`IFLA_INET6_ADDR_GEN_MODE`, `IFLA_INET6_CONF`).
-pub fn set_link_af6(dev: &NetDevice, b: &[u8]) -> Result<(), KernelError> {
+fn set_link_af6(dev: &NetDevice, b: &[u8]) -> Result<(), KernelError> {
     let a = Attrs::parse(b, 12)?;
     if let Some(m) = a.u8(IFLA_INET6_ADDR_GEN_MODE)? {
         dev.in6_dev().cnf.set(ci::ADDR_GEN_MODE, i32::from(m));

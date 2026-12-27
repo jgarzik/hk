@@ -110,12 +110,17 @@ pub(crate) fn register_builtin_notifiers() {
 }
 
 /// Register core and per-family NETLINK_ROUTE handlers and `IFLA_AF_SPEC`
-/// callbacks in deterministic order (`AF_INET` before `AF_INET6`).
+/// callbacks in deterministic order (`AF_INET` before `AF_INET6`; idempotent
+/// and serialized via `spin::Once` so parallel host tests cannot interleave
+/// family slot ordering).
 pub(crate) fn register_builtin_rtnl() {
-    netlink::rtnetlink::init();
-    inet::rtnetlink::init();
-    inet::nexthop_nl::init();
-    inet6::rtnetlink::init();
+    static REGISTERED: spin::Once<()> = spin::Once::new();
+    REGISTERED.call_once(|| {
+        netlink::rtnetlink::init();
+        inet::rtnetlink::init();
+        inet::nexthop_nl::init();
+        inet6::rtnetlink::init();
+    });
 }
 
 /// Initialize the network subsystem

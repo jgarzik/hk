@@ -62,7 +62,7 @@ fn read_zero(to: &mut IovDest<'_>) -> Result<usize, KernelError> {
 }
 
 /// Zero character device - returns zeros on read, discards writes
-pub struct ZeroCharDevice;
+struct ZeroCharDevice;
 
 impl CharDevice for ZeroCharDevice {
     fn positional(&self) -> bool {
@@ -103,7 +103,7 @@ impl CharDevice for ZeroCharDevice {
 
 /// /dev/full (Linux drivers/char/mem.c): reads zeros, every write fails
 /// with ENOSPC
-pub struct FullCharDevice;
+struct FullCharDevice;
 
 impl CharDevice for FullCharDevice {
     fn positional(&self) -> bool {
@@ -132,7 +132,7 @@ impl CharDevice for FullCharDevice {
 /// /dev/random and /dev/urandom (Linux random_fops/urandom_fops): reads
 /// come from the CRNG, which is ready from boot, so neither blocks (as
 /// on Linux once the CRNG is initialized); writes are mixed into it
-pub struct RandomCharDevice(&'static str);
+struct RandomCharDevice(&'static str);
 
 impl CharDevice for RandomCharDevice {
     /// random_fops has random_poll, urandom_fops none

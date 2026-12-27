@@ -66,15 +66,15 @@ pub enum Which {
 /// What a message is about: the settings (none if they are gone), by the
 /// index they go by
 #[derive(Clone, Copy)]
-pub struct About<'a> {
-    pub ifindex: i32,
-    pub cnf: Option<&'a DevConf>,
-    pub which: Which,
+struct About<'a> {
+    ifindex: i32,
+    cnf: Option<&'a DevConf>,
+    which: Which,
 }
 
 /// A message about `c` in `nb` (Linux inet_netconf_fill_devconf);
 /// EMSGSIZE, nothing left behind, if it does not fit
-pub fn fill(
+fn fill(
     nb: &mut NlBuf<'_>,
     c: About<'_>,
     ty: u16,
@@ -139,7 +139,7 @@ pub fn notify_del(net: &NetNamespace, dev: &NetDevice) {
 }
 
 /// The answer to a single RTM_GETNETCONF (Linux inet_netconf_get_devconf)
-pub fn get(
+fn get(
     net: &NetNamespace,
     p: &[u8],
     strict: bool,
@@ -189,7 +189,7 @@ fn get_req<'a>(p: &'a [u8], strict: bool, ext: &'a ExtAck) -> Result<Attrs<'a>, 
 }
 
 /// Strict check of a dump request (Linux inet_netconf_dump_devconf)
-pub fn dump_req(p: &[u8]) -> Result<(), &'static str> {
+fn dump_req(p: &[u8]) -> Result<(), &'static str> {
     if p.is_empty() {
         return Err("ipv4: Invalid header for netconf dump request");
     }

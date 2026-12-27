@@ -557,12 +557,14 @@ impl NetCtl {
 }
 
 /// A device's registration of its per-device sysctl tables (Linux the
-/// ctl_table_headers devinet_sysctl_register and neigh_sysctl_register
-/// make for it): its directories' name, and whether it was taken back
-/// (Linux header->unregistering). A device registers as it registers
-/// (inetdev_init), unregisters as it is unregistered
-/// (inetdev_destroy), and does both on a rename (NETDEV_CHANGENAME):
-/// `InDevice::sysctl_register` / `sysctl_unregister`.
+/// ctl_table_headers devinet_sysctl_register, addrconf_sysctl_register,
+/// and neigh_sysctl_register make for it): its directories' name, and
+/// whether it was taken back (Linux header->unregistering). A device
+/// registers as it registers, unregisters as it is unregistered, and
+/// does both on a rename (`NETDEV_CHANGENAME`) via
+/// `InDevice::sysctl_register` / `sysctl_unregister` (IPv4) and
+/// `Inet6Dev::sysctl_register` / `sysctl_unregister` (IPv6, bound via
+/// `DevDir::dev_reg`).
 pub struct DevSysctl {
     pub name: String,
     unregistering: AtomicBool,
