@@ -136,7 +136,7 @@ pub struct IoRing {
     ring_pages: u64,
     submit: Mutex<Submit>,
     /// Armed `IORING_OP_POLL_ADD` requests (`PollReg`-backed), hashed by
-    /// `user_data` (`PollArm.regs` -> `polls`).
+    /// `user_data` (`PollPayload.regs` -> `polls`).
     polls: Mutex<poll::PollHash>,
     /// Completion ring, overflow queue, and armed `HrTimer` timeouts
     pub(super) cq: IrqSpinlock<Cq>,
@@ -149,7 +149,7 @@ pub struct IoRing {
     /// that returns EBADR
     dropped: AtomicBool,
     /// Pollers of the ring fd (Linux poll_wq). Stored in its own `Arc` so
-    /// another (or the same) `IoRing`'s `PollArm` can register on it via
+    /// another (or the same) `IoRing`'s armed poll can register on it via
     /// `PollOwner::Object` without holding a strong `FileRef` / `Arc<IoRing>`
     /// reference cycle.
     pub(super) wq: Arc<WaitQueue>,
@@ -704,9 +704,9 @@ impl IoRing {
             self.post_cqe(user_data, e.to_errno_neg(), 0);
             return None;
         }
-        if let Some(r) = Arc::get_mut(&mut req) {
-            r.set_wq(wq);
-        }
+        Arc::get_mut(&mut req)
+            .expect("deferred IoReq uniquely owned")
+            .set_wq(wq);
         self.defer.lock().push_back(req);
         self.flush_defer();
         None
@@ -769,17 +769,12 @@ impl IoRing {
             };
             let drain = req.is_drain();
             let wq = IoReq::take_wq(&mut req);
-            if req.tctx().is_some_and(|t| t.in_cancel()) {
-                drop(wq);
+            let Some(wq) = wq.filter(|_| !req.tctx().is_some_and(|t| t.in_cancel())) else {
                 self.fail_deferred(req);
                 first = drain;
                 continue;
-            }
-            if let Some(wq) = wq {
-                self.queue_iowq(req, &wq);
-            } else {
-                self.fail_deferred(req);
-            }
+            };
+            self.queue_iowq(req, &wq);
             if drain {
                 return;
             }
@@ -841,9 +836,9 @@ impl IoRing {
 
     /// Post a CQE while `self.cq` is already held (IRQ-safe). When `bump_seq`
     /// is true (non-timeout CQEs), increments `cq.cq_seq` and completes any
-    /// count-based `TimeoutArm`s whose threshold was reached. Returns `true`
-    /// if a completed count-based timeout has a linked chain tail awaiting
-    /// `schedule_timeout_tail_work()` after unlocking `self.cq`.
+    /// count-based timeout `ArmedReq`s whose threshold was reached. Returns
+    /// `true` if a completed count-based timeout has a linked chain tail
+    /// awaiting `schedule_timeout_tail_work()` after unlocking `self.cq`.
     pub(super) fn post_cqe_locked(
         &self,
         cq: &mut Cq,

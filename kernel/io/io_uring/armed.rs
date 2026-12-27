@@ -122,10 +122,19 @@ bitflags::bitflags! {
 pub(super) fn cancel_armed(ring: &IoRing, m: CancelMatch<'_>, targets: CancelTargets) -> i32 {
     let mut n = 0i32;
     if targets.contains(CancelTargets::POLLS) {
-        let mut removed = super::poll::take_for_cancel(ring, m);
-        while let Some(arm) = removed.pop_front() {
-            if super::poll::finish_cancel(&arm, ring, m.respect_hardlink() && arm.is_hardlink()) {
-                n += 1;
+        loop {
+            let mut removed = super::poll::take_for_cancel(ring, m);
+            if removed.is_empty() {
+                break;
+            }
+            while let Some(arm) = removed.pop_front() {
+                if super::poll::finish_cancel(&arm, ring, m.respect_hardlink() && arm.is_hardlink())
+                {
+                    n += 1;
+                }
+            }
+            if !m.stop_after_first() || n > 0 {
+                break;
             }
         }
     }

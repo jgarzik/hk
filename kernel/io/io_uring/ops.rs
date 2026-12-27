@@ -585,7 +585,7 @@ pub fn issue_shutdown(
     done(crate::net::syscall::shutdown_file(file, how).map(|()| 0))
 }
 
-// ASYNC_CANCEL (cancels real armed PollArms and TimeoutArms)
+// ASYNC_CANCEL (cancels queued io-wq work and armed poll/timeout requests)
 
 /// The cancel flags (Linux `io_async_cancel_prep`). Requests are matched
 /// by `user_data` alone here: `IORING_ASYNC_CANCEL_{FD,ANY,FD_FIXED,OP}`

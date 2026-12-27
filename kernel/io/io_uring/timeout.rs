@@ -248,7 +248,7 @@ pub fn issue_timeout(req: Arc<IoReq>, flags: IssueFlags, held: Option<&mut Submi
 
 /// `IORING_OP_TIMEOUT` issue with an optional linked-chain tail (`tail`). If
 /// the timer arms asynchronously, `tail` is transferred onto the
-/// [`TimeoutArm`] and dispatched in thread context on expiry/count/cancel.
+/// [`ArmedReq`] and dispatched in thread context on expiry/count/cancel.
 pub(super) fn issue_timeout_with_tail(
     req: Arc<IoReq>,
     flags: IssueFlags,
@@ -486,7 +486,7 @@ pub(super) fn cancel_matching(ring: &IoRing, m: CancelMatch<'_>) -> i32 {
     while let Some(arm) = removed.pop_front() {
         let p = arm.timeout_payload();
         p.timer.cancel_sync();
-        arm.dispatch_tail(respect_hardlink && p.tail_continue.load(Ordering::Acquire));
+        arm.dispatch_tail(p.tail_continue.load(Ordering::Acquire));
         drop(arm);
     }
     cancelled

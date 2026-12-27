@@ -384,6 +384,11 @@ impl PollPayload {
     fn is_scheduled(&self) -> bool {
         self.st.lock().work_st.is_scheduled()
     }
+
+    #[cfg(test)]
+    pub(super) fn mark_completed_for_test(&self) {
+        self.st.lock().completed = true;
+    }
 }
 
 /// End an armed poll `ECANCELED` unless it has already ended, failing or
@@ -399,15 +404,30 @@ pub(super) fn finish_cancel(arm: &ArmedReq, ring: &IoRing, cont: bool) -> bool {
 }
 
 /// Thread-context completion work for an armed poll [`ArmedReq`]: re-polls the
-/// file, disarms on single-shot completion, removes from `IoRing.polls`, and
-/// posts the CQE with the exact readiness mask.
+/// file, disarms on single-shot completion (or orphan task exit), removes from
+/// `IoRing.polls`, and posts the CQE with the exact readiness mask.
 pub(super) fn poll_complete_work(arm: &Arc<ArmedReq>) {
-    if arm.is_orphan() {
-        return end_orphan(arm);
-    }
     let p = arm.poll_payload();
     let mut regs_guard = p.regs.lock();
     if p.st.lock().completed {
+        return;
+    }
+    // Check orphan status under `p.regs` so this cannot race `arm_poll_on_ring`
+    // and leave a completed zombie `ArmedReq` linked in `ring.polls`
+    // (Linux `io_poll_check_events`: `tw.cancel`, lock order `regs` -> `polls`).
+    if arm.is_orphan() {
+        let removed = arm.ring().and_then(|ring| ring.polls.lock().remove(arm));
+        let won = p.disarm_with_guard(regs_guard, true);
+        drop(removed);
+        if won {
+            if let Some(ring) = arm.ring() {
+                arm.post_cqe_canceled(&ring);
+                arm.dispatch_tail(false);
+                arm.release_inflight(&ring);
+            } else {
+                arm.drop_tail();
+            }
+        }
         return;
     }
 
@@ -470,17 +490,6 @@ pub(super) fn poll_complete_work(arm: &Arc<ArmedReq>) {
     }
 }
 
-/// The event of a poll whose task exits or is gone: ECANCELED, and it
-/// is off the ring (Linux io_poll_check_events: tw.cancel)
-fn end_orphan(arm: &Arc<ArmedReq>) {
-    let Some(ring) = arm.ring() else {
-        return;
-    };
-    let removed = ring.polls.lock().remove(arm);
-    drop(removed);
-    finish_cancel(arm, &ring, false);
-}
-
 /// `IORING_OP_POLL_ADD` prep: validate flags and compute masked events
 /// (always including `POLLERR | POLLHUP`, Linux `io_poll_add_prep`).
 pub fn prep_poll_add(
@@ -505,7 +514,7 @@ pub fn prep_poll_add(
 
 /// `IORING_OP_POLL_ADD` issue: check immediate readiness while registering on
 /// the file's wait queues via [`PollReg`]. Ready single-shot polls complete
-/// immediately; otherwise the [`PollArm`] stays armed on `IoRing.polls`.
+/// immediately; otherwise the [`ArmedReq`] stays armed on `IoRing.polls`.
 pub fn issue_poll_add(
     req: Arc<IoReq>,
     flags: IssueFlags,
@@ -598,6 +607,7 @@ fn arm_poll_on_ring(
     regs_guard: crate::sync::MutexGuard<'_, Vec<PollReg>>,
     flags: IssueFlags,
     tail: &mut Option<Arc<IoReq>>,
+    initial_cqe: Option<u32>,
 ) -> KernelResult<()> {
     let p = arm.poll_payload();
     // Transfer any remaining linked chain onto this armed poll BEFORE
@@ -638,6 +648,14 @@ fn arm_poll_on_ring(
             t.restore(tail, flags.contains(IssueFlags::WORKER));
         }
         return Err(e);
+    }
+
+    // Post an immediately-ready multishot `IORING_CQE_F_MORE` CQE while still
+    // holding `regs_guard` (after releasing `ring.polls`) so a racing cancel
+    // or teardown cannot post a terminal `-ECANCELED` ahead of `MORE`.
+    if let Some(ready) = initial_cqe {
+        req.ring
+            .post_cqe(req.user_data, ready as i32, IORING_CQE_F_MORE);
     }
 
     drop(regs_guard);
@@ -684,14 +702,11 @@ pub(super) fn issue_poll_add_with_tail(
         return IssueResult::Done(ready as i32);
     }
 
-    if let Err(e) = arm_poll_on_ring(&req, &arm, regs_guard, flags, tail) {
+    let initial_cqe = (ready != 0 && multishot).then_some(ready);
+    if let Err(e) = arm_poll_on_ring(&req, &arm, regs_guard, flags, tail, initial_cqe) {
         return done(Err(e));
     }
 
-    if ready != 0 && multishot {
-        req.ring
-            .post_cqe(req.user_data, ready as i32, IORING_CQE_F_MORE);
-    }
     IssueResult::Queued
 }
 

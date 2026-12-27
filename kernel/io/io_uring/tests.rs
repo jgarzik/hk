@@ -294,13 +294,13 @@ fn poll_add_arms_wakes_with_mask_and_cancels() {
         "PollReg must be linked on file WaitQueue"
     );
 
-    // Non-matching wake (POLLOUT) must be ignored and keep PollArm armed.
+    // Non-matching wake (POLLOUT) must be ignored and keep armed poll registered.
     assert_eq!(mock.wq.wake_poll(u32::from(POLLOUT)), 0);
     ring.drain_poll_work();
     assert!(ring.rings.test_pop_cqe().is_none());
     assert_eq!(ring.polls.lock().len(), 1);
 
-    // Matching wake (POLLIN) marks file ready, wakes PollArm, auto-unlinks via
+    // Matching wake (POLLIN) marks file ready, wakes armed poll, auto-unlinks via
     // PollWakeAction::Remove, and delivers exact readiness mask CQE!
     mock.ready.store(POLLIN | POLLHUP, Ordering::Release);
     assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
@@ -452,7 +452,7 @@ fn timeout_arms_hrtimer_expires_counts_and_cancels() {
         "armed timeout has no CQE yet"
     );
 
-    let arm = timeout::front_timeout_for_test(&ring).expect("TimeoutArm must be armed");
+    let arm = timeout::front_timeout_for_test(&ring).expect("timeout ArmedReq must be armed");
     assert!(arm.timer_pending(), "real HrTimer must be pending");
     arm.fire_for_test();
     assert!(!arm.timer_pending());
@@ -945,7 +945,10 @@ fn poll_add_on_ring_fd_does_not_leak_ring() {
 
         task_cancel(false);
     }
-    assert!(mock.wq.is_empty(), "task exit must disarm task's PollArm");
+    assert!(
+        mock.wq.is_empty(),
+        "task exit must disarm task's armed poll"
+    );
     assert!(shared.polls.lock().is_empty());
     assert_eq!(shared.inflight.load(Ordering::Acquire), 0);
     let mut cqes = alloc::vec![];
@@ -1382,7 +1385,7 @@ fn timeout_etime_success_posts_etime_not_zero() {
         timeout::issue_timeout(req_armed, IssueFlags::NONBLOCK, None),
         IssueResult::Queued
     ));
-    let arm = timeout::front_timeout_for_test(&ring).expect("TimeoutArm must be armed");
+    let arm = timeout::front_timeout_for_test(&ring).expect("timeout ArmedReq must be armed");
     arm.fire_for_test();
     drop(arm);
     timeout::reap_done_timeouts(&ring);
@@ -2310,4 +2313,284 @@ fn armed_req_shared_lifecycle_hardlink_and_cqe_skip() {
         "ETIME_SUCCESS + CQE_SKIP_SUCCESS timeout must skip -ETIME CQE"
     );
     assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+}
+
+/// Regression tests for review findings:
+/// 1. Orphan `poll_complete_work` runs under `PollPayload.regs` and removes
+///    the `ArmedReq` from `IoRing.polls` without leaving a zombie entry.
+/// 2. Single cancel (`all == false`) skips an already-completed duplicate
+///    `user_data` poll and cancels the live second poll.
+/// 3. Single `ASYNC_CANCEL` stops after cancelling an armed poll and leaves a
+///    same-`user_data` armed timeout intact.
+/// 4. `cancel_tctx_deferred` and `fail_deferred` (`-EFAULT` on exited task)
+///    continue flushing subsequent deferred requests without stranding them.
+#[test]
+fn review_regression_orphan_dup_cancel_and_defer_flush() {
+    let canceled = KernelError::Canceled.to_errno_neg();
+    let efault = KernelError::BadAddress.to_errno_neg();
+
+    // 1. Orphan `poll_complete_work` removes from `ring.polls` cleanly.
+    {
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+        let owner_task = make_test_task();
+        {
+            let _cur = crate::task::current::set_test_current(owner_task.clone());
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                flags: IOSQE_FIXED_FILE,
+                fd: 0,
+                op_flags: u32::from(POLLIN),
+                user_data: 0x4101,
+                ..Default::default()
+            });
+            assert_eq!(ring.submit(1), 1);
+            assert_eq!(ring.polls.lock().len(), 1);
+        }
+        // Drop the owner task so `arm.is_orphan()` is true, then wake.
+        drop(owner_task);
+        let _other = crate::task::current::set_test_current(make_test_task());
+        mock.ready.store(POLLIN, Ordering::Release);
+        assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+        ring.drain_poll_work();
+        assert!(
+            ring.polls.lock().is_empty(),
+            "orphan poll must leave ring.polls"
+        );
+        assert!(mock.wq.is_empty());
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+        let c = ring.rings.test_pop_cqe().expect("orphan canceled CQE");
+        assert_eq!((c.user_data, c.res), (0x4101, canceled));
+    }
+
+    // 2. Single cancel skips a racing already-completed duplicate poll and
+    //    cancels the second live poll (instead of returning -ENOENT).
+    {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+        for _ in 0..2 {
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                flags: IOSQE_FIXED_FILE,
+                fd: 0,
+                op_flags: u32::from(POLLIN),
+                user_data: 0x4201,
+                ..Default::default()
+            });
+        }
+        assert_eq!(ring.submit(2), 2);
+        assert_eq!(ring.polls.lock().len(), 2);
+
+        // Simulate poll #1 having just set `completed = true` under `regs`
+        // before removing itself from `ring.polls`.
+        let mut first_list = ring.polls.lock().take_by_user_data(0x4201, false);
+        let first = first_list.pop_front().unwrap();
+        first.poll_payload().mark_completed_for_test();
+        first.release_inflight(&ring);
+        // Re-insert poll #1 at front so single-cancel sees it first.
+        let mut second_list = ring.polls.lock().take_by_user_data(0x4201, false);
+        let second = second_list.pop_front().unwrap();
+        {
+            let mut polls = ring.polls.lock();
+            polls.insert(first);
+            polls.insert(second);
+        }
+
+        let n = armed::cancel_armed(
+            &ring,
+            armed::CancelMatch::UserData {
+                ring: &ring,
+                user_data: 0x4201,
+                all: false,
+            },
+            armed::CancelTargets::POLLS,
+        );
+        assert_eq!(
+            n, 1,
+            "single cancel must skip completed #1 and cancel live #2"
+        );
+        assert!(ring.polls.lock().is_empty());
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+        let c = ring.rings.test_pop_cqe().expect("live poll canceled CQE");
+        assert_eq!((c.user_data, c.res), (0x4201, canceled));
+        assert!(ring.rings.test_pop_cqe().is_none());
+    }
+
+    // 3. Single `ASYNC_CANCEL` stops after cancelling an armed poll and leaves
+    //    a same-`user_data` armed timeout armed.
+    {
+        let _cur = crate::task::current::set_test_current(make_test_task());
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: IOSQE_FIXED_FILE,
+            fd: 0,
+            op_flags: u32::from(POLLIN),
+            user_data: 0x4301,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(1), 1);
+        let treq = IoReq::from_data_for_test(
+            &ring,
+            0x4301,
+            IORING_OP_TIMEOUT,
+            0,
+            None,
+            req::OpData::Timeout(req::TimeoutPrep {
+                clock: HrClock::Monotonic,
+                deadline: u64::MAX / 2,
+                count: 0,
+                etime_success: false,
+            }),
+        );
+        assert!(matches!(
+            timeout::issue_timeout(treq, IssueFlags::NONBLOCK, None),
+            IssueResult::Queued
+        ));
+        ring.rings.test_push_sqe(IoUringSqe {
+            opcode: IORING_OP_ASYNC_CANCEL,
+            addr: 0x4301,
+            user_data: 0x4302,
+            ..Default::default()
+        });
+        assert_eq!(ring.submit(1), 1);
+        assert!(ring.polls.lock().is_empty());
+        assert_eq!(
+            ring.cq.lock().timeouts.len(),
+            1,
+            "single ASYNC_CANCEL must stop after cancelling poll"
+        );
+        let c1 = ring.rings.test_pop_cqe().unwrap();
+        let c2 = ring.rings.test_pop_cqe().unwrap();
+        assert_eq!((c1.user_data, c1.res), (0x4301, canceled));
+        assert_eq!((c2.user_data, c2.res), (0x4302, 0));
+    }
+
+    // 4. `fail_deferred` (`-EFAULT` for exited task's deferred drain) continues
+    //    flushing the live task's deferred request behind it.
+    {
+        let ring = IoRing::new_for_test(8, 16);
+        let mock = Arc::new(MockPollFile {
+            wq: WaitQueue::new(),
+            ready: AtomicU16::new(0),
+            fsync_calls: AtomicUsize::new(0),
+        });
+        let file = make_mock_file(
+            InodeMode::fifo(0o600),
+            flags::O_RDWR,
+            &MOCK_POLL_FOPS,
+            mock.clone(),
+        );
+        ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
+
+        let task_a = make_test_task();
+        let task_b = make_test_task();
+
+        // Task B arms a poll so subsequent requests defer.
+        {
+            let _cur = crate::task::current::set_test_current(task_b.clone());
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_POLL_ADD,
+                flags: IOSQE_FIXED_FILE,
+                fd: 0,
+                op_flags: u32::from(POLLIN),
+                user_data: 0x4401,
+                ..Default::default()
+            });
+            assert_eq!(ring.submit(1), 1);
+        }
+        // Task A submits a deferred DRAIN NOP; then Task B submits a deferred NOP behind it.
+        {
+            let _cur = crate::task::current::set_test_current(task_a.clone());
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_DRAIN,
+                user_data: 0x4402,
+                ..Default::default()
+            });
+            assert_eq!(ring.submit(1), 1);
+        }
+        {
+            let _cur = crate::task::current::set_test_current(task_b.clone());
+            ring.rings.test_push_sqe(IoUringSqe {
+                opcode: IORING_OP_NOP,
+                user_data: 0x4403,
+                ..Default::default()
+            });
+            assert_eq!(ring.submit(1), 1);
+        }
+        assert_eq!(ring.defer.lock().len(), 2);
+
+        // Task A exits (`Scope::Thread` cancel leaves non-ring-holding deferred req
+        // in `ring.defer`, but marks Task A's tctx `in_cancel = true`).
+        {
+            let _cur = crate::task::current::set_test_current(task_a.clone());
+            // Use `cancel_tctx_deferred` with `all = false` (Thread scope) then
+            // trigger `task_cancel` (or drop after marking in_cancel via task_cancel
+            // on a ring not yet cancelled). Actually calling `task_cancel(false)`
+            // with `all = true` would cancel 0x4402 directly; instead verify
+            // `cancel_tctx_deferred(all=false)` leaves it while `in_cancel` triggers
+            // `fail_deferred` -> `-EFAULT` and flushes 0x4403!
+            let ta_tctx = task_a.io_uring.get().unwrap();
+            ring.cancel_tctx_deferred(armed::CancelMatch::Task {
+                owner: ta_tctx,
+                all: false,
+            });
+            assert_eq!(ring.defer.lock().len(), 2);
+            ta_tctx.mark_in_cancel_for_test();
+        }
+
+        // Complete Task B's poll -> `flush_defer` fails 0x4402 with `-EFAULT`
+        // AND continues the loop to queue and complete 0x4403 with `0`!
+        {
+            let _cur = crate::task::current::set_test_current(task_b.clone());
+            mock.ready.store(POLLIN, Ordering::Release);
+            assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+            ring.drain_poll_work();
+            task_b.io_uring.get().unwrap().drain_iowq_for_test();
+        }
+        let c1 = ring.rings.test_pop_cqe().expect("poll CQE");
+        let c2 = ring.rings.test_pop_cqe().expect("exited drain CQE");
+        let c3 = ring.rings.test_pop_cqe().expect("live follower CQE");
+        assert_eq!((c1.user_data, c1.res), (0x4401, i32::from(POLLIN)));
+        assert_eq!((c2.user_data, c2.res), (0x4402, efault));
+        assert_eq!((c3.user_data, c3.res), (0x4403, 0));
+        assert!(ring.defer.lock().is_empty());
+        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
+    }
 }

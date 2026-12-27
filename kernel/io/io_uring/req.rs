@@ -57,8 +57,8 @@ bitflags::bitflags! {
     }
 }
 
-/// Remaining members of a link chain transferred onto an armed `PollArm` or
-/// `TimeoutArm`. Holds the head `Arc<IoReq>` (with its embedded `wq_link`) and
+/// Remaining members of a link chain transferred onto an armed `ArmedReq`.
+/// Holds the head `Arc<IoReq>` (with its embedded `wq_link`) and
 /// the submitter's `IoWq` captured at arming time so completion dispatches or
 /// cancels the tail with zero allocation and runs user-context ops safely on
 /// `io-wq`.
@@ -195,7 +195,7 @@ pub enum IssueResult {
     /// Request completed synchronously with CQE `res` (negative errno on error).
     Done(i32),
     /// Request is now armed or queued asynchronously (async `O_DIRECT`,
-    /// `PollArm`, `TimeoutArm`) and will post its own CQE on completion.
+    /// armed poll, or armed timeout) and will post its own CQE on completion.
     Queued,
     /// Nonblocking issue could not complete immediately (or `IOSQE_ASYNC` was
     /// requested); caller should punt the request to `io-wq`.
@@ -494,6 +494,11 @@ impl IoReq {
     /// Take the stored `IoWq` when popping from `IoRing.defer`.
     #[inline]
     pub(super) fn take_wq(req: &mut Arc<Self>) -> Option<Arc<IoWq>> {
+        debug_assert_eq!(
+            Arc::strong_count(req),
+            1,
+            "deferred IoReq must be uniquely owned"
+        );
         Arc::get_mut(req).and_then(|r| r.wq.take())
     }
 
@@ -534,6 +539,11 @@ impl IoReq {
     /// Detach and return the next linked request from a uniquely-owned `Arc<IoReq>`.
     #[inline]
     pub(super) fn take_next(req: &mut Arc<Self>) -> Option<Arc<Self>> {
+        debug_assert_eq!(
+            Arc::strong_count(req),
+            1,
+            "linked IoReq must be uniquely owned"
+        );
         Arc::get_mut(req).and_then(|r| r.next.take())
     }
 

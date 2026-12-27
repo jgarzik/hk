@@ -277,6 +277,12 @@ impl Tctx {
         }
     }
 
+    /// Mark this `Tctx` as cancelling without cancelling rings (host unit tests).
+    #[cfg(test)]
+    pub(super) fn mark_in_cancel_for_test(&self) {
+        let _ = self.io_wq.cancel_start();
+    }
+
     /// End what `scope` ends, then finish requests until none of the
     /// task's is in flight, polling its IOPOLL rings meanwhile (the
     /// task goes on after an exec)
