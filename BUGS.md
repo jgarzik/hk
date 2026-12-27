@@ -1618,11 +1618,6 @@ layout (file splits and moves), C6 redesign.
   beside `NlBuf` with `nlmsg_new` (preallocated, EMSGSIZE). Its users:
   `net/ethtool/netlink.rs`, the RTM_NEWLINK fill in `rtnetlink/link.rs`,
   `fill_rt` in `rtnetlink/route.rs`. Convert them; delete `Msg`.
-- **net: `NetDevice::tso_max` is keyed on the driver kind string** (C4).
-  It tests `ARPHRD_LOOPBACK` or `link_kind == Some("veth")`
-  (`net/device.rs`); Linux drivers set tso_max_size themselves
-  (netif_set_tso_max_size). Store the limits in `NetDevice`; loopback
-  and veth set theirs at setup.
 - **net: neighbour tables share one global `TBL_LOCK`** (C4). ARP and ND
   share `TBL_LOCK` (`net/core/neigh.rs`; Linux tbl->lock per table) with
   no justification; `neigh.rs` docs and the order diagrams of

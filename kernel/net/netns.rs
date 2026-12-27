@@ -650,6 +650,10 @@ impl NetDeviceOps for LoopbackOps {
     fn set_mac(&self, mac: &[u8; 6]) -> Result<(), KernelError> {
         crate::net::vdev::eth_mac_addr(mac)
     }
+
+    fn tso_max_size(&self) -> u32 {
+        crate::net::device::gso::GSO_MAX_SIZE
+    }
 }
 
 // Global Init Network Namespace

@@ -187,6 +187,18 @@ pub trait NetDeviceOps: Send + Sync {
     fn ethtool_set(&self, _set: &crate::net::ethtool::set::EthtoolSet) -> Result<(), KernelError> {
         Err(KernelError::OperationNotSupported)
     }
+
+    /// Largest TSO frame this device takes (Linux `dev->tso_max_size`,
+    /// `netif_set_tso_max_size`).
+    fn tso_max_size(&self) -> u32 {
+        gso::TSO_LEGACY_MAX_SIZE
+    }
+
+    /// Most TSO segments this device takes (Linux `dev->tso_max_segs`,
+    /// `netif_set_tso_max_segs`).
+    fn tso_max_segs(&self) -> u32 {
+        gso::TSO_MAX_SEGS
+    }
 }
 
 /// Network device statistics, per CPU (Linux pcpu_sw_netstats summed by
@@ -432,6 +444,9 @@ pub struct NetDevice {
     /// gro_max_size, gso_ipv4_max_size, gro_ipv4_max_size): set under
     /// RTNL, read without it
     gso: [AtomicU32; gso::N],
+    /// Driver TSO limits captured at setup (Linux `tso_max_size`, `tso_max_segs`)
+    tso_max_size: u32,
+    tso_max_segs: u32,
 
     /// Promiscuity and allmulti users: AF_PACKET memberships and the
     /// administrator's flag (Linux dev->promiscuity / allmulti); changed
@@ -500,6 +515,8 @@ impl NetDevice {
     fn init(name: String, mac: [u8; 6], link: LinkInfo, ops: Arc<dyn NetDeviceOps>) -> Self {
         let mtu = ops.mtu();
         let max_mtu = ops.max_mtu();
+        let tso_max_size = ops.tso_max_size();
+        let tso_max_segs = ops.tso_max_segs();
         let features =
             crate::net::core::features::DevFeatures::new(ops.features(), ops.fixed_features());
         let link_kind = ops.link_kind();
@@ -543,6 +560,8 @@ impl NetDevice {
                 AtomicU32::new(gso::GSO_LEGACY_MAX_SIZE),
                 AtomicU32::new(gso::GRO_LEGACY_MAX_SIZE),
             ],
+            tso_max_size,
+            tso_max_segs,
             promiscuity: AtomicU32::new(0),
             allmulti: AtomicU32::new(0),
             hw_addrs: crate::sync::Mutex::new(HwAddrs::default()),
@@ -806,14 +825,9 @@ impl NetDevice {
     }
 
     /// Largest TSO frame and segments the device takes (Linux
-    /// tso_max_size, tso_max_segs: GSO_MAX_SIZE for lo and veth, others
-    /// the legacy default)
+    /// `tso_max_size`, `tso_max_segs`).
     pub fn tso_max(&self) -> (u32, u32) {
-        if self.link.dev_type == ARPHRD_LOOPBACK || self.link_kind == Some("veth") {
-            (gso::GSO_MAX_SIZE, gso::TSO_MAX_SEGS)
-        } else {
-            (gso::TSO_LEGACY_MAX_SIZE, gso::TSO_MAX_SEGS)
-        }
+        (self.tso_max_size, self.tso_max_segs)
     }
 
     pub fn name(&self) -> Arc<str> {

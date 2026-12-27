@@ -290,6 +290,10 @@ impl NetDeviceOps for VethOps {
             _ => Err(KernelError::OperationNotSupported),
         }
     }
+
+    fn tso_max_size(&self) -> u32 {
+        crate::net::device::gso::GSO_MAX_SIZE
+    }
 }
 
 /// Construct a connected, unregistered `veth` pair `(primary, peer)`. Both
