@@ -3,7 +3,81 @@
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-use crate::task::prctl_ops::{
+/// prctl operation codes
+pub mod prctl_ops {
+    /// Set parent death signal
+    pub const PR_SET_PDEATHSIG: i32 = 1;
+    /// Get parent death signal
+    pub const PR_GET_PDEATHSIG: i32 = 2;
+    /// Get dumpable flag
+    pub const PR_GET_DUMPABLE: i32 = 3;
+    /// Set dumpable flag
+    pub const PR_SET_DUMPABLE: i32 = 4;
+    /// Get keep capabilities flag
+    pub const PR_GET_KEEPCAPS: i32 = 7;
+    /// Set keep capabilities flag
+    pub const PR_SET_KEEPCAPS: i32 = 8;
+    /// Set process name (comm)
+    pub const PR_SET_NAME: i32 = 15;
+    /// Get process name (comm)
+    pub const PR_GET_NAME: i32 = 16;
+    /// Get seccomp mode
+    pub const PR_GET_SECCOMP: i32 = 21;
+    /// Set seccomp mode
+    pub const PR_SET_SECCOMP: i32 = 22;
+    /// Check if capability is in bounding set
+    pub const PR_CAPBSET_READ: i32 = 23;
+    /// Drop capability from bounding set
+    pub const PR_CAPBSET_DROP: i32 = 24;
+    /// Get TSC (timestamp counter) mode (x86-64 only)
+    pub const PR_GET_TSC: i32 = 25;
+    /// Set TSC mode (x86-64 only)
+    pub const PR_SET_TSC: i32 = 26;
+    /// Get capability securebits
+    pub const PR_GET_SECUREBITS: i32 = 27;
+    /// Set capability securebits
+    pub const PR_SET_SECUREBITS: i32 = 28;
+    /// Set timer slack value (nanoseconds)
+    pub const PR_SET_TIMERSLACK: i32 = 29;
+    /// Get timer slack value (nanoseconds)
+    pub const PR_GET_TIMERSLACK: i32 = 30;
+    /// Set child subreaper flag
+    pub const PR_SET_CHILD_SUBREAPER: i32 = 36;
+    /// Get child subreaper flag
+    pub const PR_GET_CHILD_SUBREAPER: i32 = 37;
+    /// Disable privilege escalation via setuid/setgid (irreversible)
+    pub const PR_SET_NO_NEW_PRIVS: i32 = 38;
+    /// Get no_new_privs flag
+    pub const PR_GET_NO_NEW_PRIVS: i32 = 39;
+    /// Disable transparent huge pages for this process
+    pub const PR_SET_THP_DISABLE: i32 = 41;
+    /// Get THP disable flag
+    pub const PR_GET_THP_DISABLE: i32 = 42;
+    /// Manipulate ambient capability set
+    pub const PR_CAP_AMBIENT: i32 = 47;
+    /// Check if capability is in ambient set
+    pub const PR_CAP_AMBIENT_IS_SET: u64 = 1;
+    /// Raise capability in ambient set
+    pub const PR_CAP_AMBIENT_RAISE: u64 = 2;
+    /// Lower capability in ambient set
+    pub const PR_CAP_AMBIENT_LOWER: u64 = 3;
+    /// Clear all ambient capabilities
+    pub const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4;
+    /// Mark the task an I/O flusher (PF_MEMALLOC_NOIO | PF_LOCAL_THROTTLE)
+    pub const PR_SET_IO_FLUSHER: i32 = 57;
+    /// Get the I/O flusher mark
+    pub const PR_GET_IO_FLUSHER: i32 = 58;
+
+    /// TSC mode: allow RDTSC instruction
+    pub const PR_TSC_ENABLE: i32 = 1;
+    /// TSC mode: SIGSEGV on RDTSC instruction
+    pub const PR_TSC_SIGSEGV: i32 = 2;
+}
+
+/// Default timer slack in nanoseconds (Linux TASK_TIMER_SLACK: 50 us)
+pub(super) const DEFAULT_TIMER_SLACK_NS: u64 = 50_000;
+
+use prctl_ops::{
     PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, PR_CAP_AMBIENT_IS_SET, PR_CAP_AMBIENT_LOWER,
     PR_CAP_AMBIENT_RAISE, PR_CAPBSET_DROP, PR_CAPBSET_READ, PR_GET_CHILD_SUBREAPER,
     PR_GET_DUMPABLE, PR_GET_IO_FLUSHER, PR_GET_KEEPCAPS, PR_GET_NAME, PR_GET_NO_NEW_PRIVS,
@@ -79,7 +153,7 @@ pub fn sys_prctl(option: i32, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> Ker
         }
         PR_SET_TIMERSLACK => {
             let slack = if arg2 == 0 {
-                super::DEFAULT_TIMER_SLACK_NS
+                DEFAULT_TIMER_SLACK_NS
             } else {
                 arg2
             };
