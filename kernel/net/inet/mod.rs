@@ -6,6 +6,7 @@
 pub mod af_inet;
 pub mod arp;
 pub mod devconf;
+pub mod devioctl;
 pub mod fib;
 pub mod fib_rules;
 pub mod forward;

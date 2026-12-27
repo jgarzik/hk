@@ -92,6 +92,7 @@ pub fn start_threads() {
 /// Initialize the network subsystem
 pub fn init() {
     core::dev::net_dev_init();
+    inet::devioctl::init();
     netlink::init();
     core::link_watch::init();
     core::netns::net_ns_init();

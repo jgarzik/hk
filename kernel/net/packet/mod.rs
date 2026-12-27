@@ -712,13 +712,21 @@ impl ProtoOps for PacketSock {
         ring::mmap(self, req.len)
     }
 
-    /// SIOCINQ: length of the next frame; SIOCOUTQ: bytes of frames in
-    /// flight
+    /// `SIOCINQ` / `SIOCOUTQ`, then IPv4 address/route ioctls (Linux
+    /// `packet_ioctl` hands `SIOC[GS]IFADDR` etc. to `inet_ioctl`; link
+    /// ioctls return `NotTty` so `sock_ioctl` falls through to `devioctl`).
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
             SIOCINQ => self.rxq.inq(),
             SIOCOUTQ => self.sk.wmem(),
-            _ => return Err(KernelError::NotTty),
+            _ => {
+                return crate::net::core::devioctl::family_ioctl(
+                    &self.sk.net,
+                    crate::net::uapi::AF_INET,
+                    cmd,
+                    arg,
+                );
+            }
         };
         crate::uaccess::ioctl_read(arg, || Ok(v as i32))
     }
