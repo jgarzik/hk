@@ -1,0 +1,16 @@
+[package]
+name = "hk-modtest-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared C-ABI types and symbol table for hk_modtest_dep.ko -> hk_modtest.ko"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

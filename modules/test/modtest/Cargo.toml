@@ -12,6 +12,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 hk-mod = { path = "../../hk_mod" }
+hk-modtest-abi = { path = "../modtest_abi" }
 
 [lints]
 workspace = true

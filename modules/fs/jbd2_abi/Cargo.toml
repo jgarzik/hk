@@ -1,0 +1,16 @@
+[package]
+name = "hk-jbd2-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared C-ABI declarations for jbd2.ko exports consumed by ext4.ko"
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

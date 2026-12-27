@@ -2,9 +2,11 @@
 resolver = "2"
 members = [
     "hk_mod",
+    "test/modtest_abi",
     "test/modtest_dep",
     "test/modtest",
     "fs/vfat",
+    "fs/jbd2_abi",
     "fs/jbd2",
     "fs/ext4",
     "block/brd",

@@ -1544,19 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C4 consolidation within one subsystem
 
-- **modules: one module's imports from another are declared by hand**
-  (C4). The `unsafe extern "C"` blocks of `modules/ata/ata_abi`,
-  `modules/scsi/scsi_abi`, `modules/usb/usb_abi`,
-  `modules/virtio/virtio_abi`, `modules/fs/ext4/jbd2_ffi.rs` and
-  `modules/test/modtest` repeat the signatures of functions the
-  exporting module defines; nothing compares the two, and the loader's
-  CRC (`tools/genmodcrc.py`) is computed from the definition alone, so a
-  declaration that drifts is a call with the wrong arguments. The
-  kernel's exports have the answer: one table per group in `abi/syms.rs`
-  (`__hk_syms_expand`), expanded to the imports (`@extern_imports`) and
-  to a type assertion against each definition (`@verify_exports`). Give
-  each of these ABI crates such a table and have its exporting module
-  verify against it.
 - **mm: host-test seams come in different styles** (C4). vmscan
   abstracts the kernel behind `ReclaimOps`; `mm/memcontrol.rs`,
   `mm/reclaim/oom_kill.rs`, `mm/alloc/pgdat.rs` and

@@ -11,6 +11,7 @@ path = "lib.rs"
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
+hk-jbd2-abi = { path = "../jbd2_abi" }
 hk-mod = { path = "../../hk_mod" }
 
 [lints]

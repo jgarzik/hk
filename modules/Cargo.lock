@@ -21,6 +21,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-jbd2-abi"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod"
 version = "0.7.0"
 dependencies = [
@@ -78,6 +85,7 @@ dependencies = [
 name = "hk-mod-ext4"
 version = "0.7.0"
 dependencies = [
+ "hk-jbd2-abi",
  "hk-mod",
 ]
 
@@ -93,6 +101,7 @@ dependencies = [
 name = "hk-mod-jbd2"
 version = "0.7.0"
 dependencies = [
+ "hk-jbd2-abi",
  "hk-mod",
 ]
 
@@ -225,6 +234,14 @@ name = "hk-modtest"
 version = "0.7.0"
 dependencies = [
  "hk-mod",
+ "hk-modtest-abi",
+]
+
+[[package]]
+name = "hk-modtest-abi"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
 ]
 
 [[package]]
@@ -232,6 +249,7 @@ name = "hk-modtest-dep"
 version = "0.7.0"
 dependencies = [
  "hk-mod",
+ "hk-modtest-abi",
 ]
 
 [[package]]
