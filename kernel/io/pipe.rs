@@ -1451,8 +1451,3 @@ fn create_pipe_path() -> Result<crate::fs::Path, KernelError> {
     ))?;
     PIPEFS.path("", inode)
 }
-
-// FD flags
-
-/// File descriptor flag: close on exec
-pub const FD_CLOEXEC: u32 = 1;

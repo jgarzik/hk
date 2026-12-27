@@ -13,18 +13,12 @@ use crate::uaccess::{UserPtr, access_ok};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::FromBytes;
 
-/// Linux clock IDs
-pub const CLOCK_REALTIME: i32 = 0;
-pub const CLOCK_MONOTONIC: i32 = 1;
-pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
-pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
-pub const CLOCK_MONOTONIC_RAW: i32 = 4;
-pub const CLOCK_REALTIME_COARSE: i32 = 5;
-pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
-pub const CLOCK_BOOTTIME: i32 = 7;
-pub const CLOCK_REALTIME_ALARM: i32 = 8;
-pub const CLOCK_BOOTTIME_ALARM: i32 = 9;
-pub const CLOCK_TAI: i32 = 11;
+/// Linux clock IDs (re-exported from `time::uapi`).
+pub use crate::time::uapi::{
+    CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_MONOTONIC_COARSE,
+    CLOCK_MONOTONIC_RAW, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME, CLOCK_REALTIME_ALARM,
+    CLOCK_REALTIME_COARSE, CLOCK_TAI, CLOCK_THREAD_CPUTIME_ID, TIMER_ABSTIME,
+};
 
 /// CPU clock kinds (Linux CPUCLOCK_PROF/VIRT/SCHED): user+system,
 /// user only, scheduler runtime
@@ -232,9 +226,6 @@ fn cpu_nanosleep(
     }
 }
 
-/// TIMER_ABSTIME flag for clock_nanosleep
-pub const TIMER_ABSTIME: i32 = 1;
-
 /// Linux timezone structure for gettimeofday (deprecated, usually ignored)
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -413,7 +404,7 @@ pub fn sys_settimeofday(tv: UserPtr<LinuxTimeval>, tz: UserPtr<Timezone>) -> Ker
 
 // Timerfd syscalls
 
-use crate::io::pipe::FD_CLOEXEC;
+use crate::fs::uapi::FD_CLOEXEC;
 use crate::time::timerfd::{create_timerfd, get_timerfd, tfd_flags, tfd_timer_flags};
 
 /// fd flags for a new descriptor: close-on-exec if `on`

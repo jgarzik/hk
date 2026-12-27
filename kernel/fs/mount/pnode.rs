@@ -1249,10 +1249,7 @@ pub fn optional_fields(ns: &NsTree, m: &Mount, root: &Path) -> Vec<u8> {
 /// `(mnt_propagation, mnt_peer_group, mnt_master, propagate_from)`.
 /// `mnt_propagation` uses Linux `MS_SHARED | MS_SLAVE | MS_PRIVATE | MS_UNBINDABLE`.
 pub fn propagation_info(ns: &NsTree, m: &Mount, root: &Path) -> (u64, u64, u64, u64) {
-    const MS_UNBINDABLE: u64 = 1 << 17;
-    const MS_PRIVATE: u64 = 1 << 18;
-    const MS_SLAVE: u64 = 1 << 19;
-    const MS_SHARED: u64 = 1 << 20;
+    use crate::fs::uapi::{MS_PRIVATE, MS_SHARED, MS_SLAVE, MS_UNBINDABLE};
 
     let l = m.prop.access(ns);
     let mut prop = 0u64;

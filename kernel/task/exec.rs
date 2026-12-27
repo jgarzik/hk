@@ -1570,7 +1570,7 @@ pub fn sys_execveat(
         && crate::fs::syscall::current_fd_table()
             .lock()
             .get_fd_flags(super::Fd::from_raw(dirfd))
-            & crate::io::pipe::FD_CLOEXEC
+            & crate::fs::uapi::FD_CLOEXEC
             != 0;
     let mut open = |_: &[u8]| exec_lookup(dirfd, &path, flags).and_then(crate::fs::open_exec);
     let nr = current::current_pt_regs().syscall_nr();

@@ -21,6 +21,22 @@ pub const USEC_PER_SEC: i64 = 1_000_000;
 /// Nanoseconds per microsecond.
 pub const NSEC_PER_USEC: i64 = 1_000;
 
+/// Linux POSIX clock IDs (`CLOCK_*`, `include/uapi/linux/time.h`).
+pub const CLOCK_REALTIME: i32 = 0;
+pub const CLOCK_MONOTONIC: i32 = 1;
+pub const CLOCK_PROCESS_CPUTIME_ID: i32 = 2;
+pub const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+pub const CLOCK_MONOTONIC_RAW: i32 = 4;
+pub const CLOCK_REALTIME_COARSE: i32 = 5;
+pub const CLOCK_MONOTONIC_COARSE: i32 = 6;
+pub const CLOCK_BOOTTIME: i32 = 7;
+pub const CLOCK_REALTIME_ALARM: i32 = 8;
+pub const CLOCK_BOOTTIME_ALARM: i32 = 9;
+pub const CLOCK_TAI: i32 = 11;
+
+/// `TIMER_ABSTIME` flag for `clock_nanosleep` / `timer_settime`.
+pub const TIMER_ABSTIME: i32 = 1;
+
 // LinuxTimespec (struct timespec / struct __kernel_timespec)
 
 /// Linux `struct timespec` / `struct __kernel_timespec` (64-bit ABI).

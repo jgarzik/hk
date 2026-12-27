@@ -1029,8 +1029,7 @@ pub fn sys_futex_waitv(
 
     // The clock is read only with a timeout (Linux sys_futex_waitv:
     // futex2_setup_timeout); the timeout is absolute
-    const CLOCK_REALTIME: i32 = 0;
-    const CLOCK_MONOTONIC: i32 = 1;
+    use crate::time::uapi::{CLOCK_MONOTONIC, CLOCK_REALTIME};
     let timed = !timeout_ptr.is_null();
     if timed && clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC {
         return Err(KernelError::InvalidArgument);

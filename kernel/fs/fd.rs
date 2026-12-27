@@ -267,7 +267,8 @@ pub fn sys_pipe(pipefd: UserPtr<[i32; 2]>) -> KernelResult<()> {
 /// mode).
 pub fn sys_pipe2(pipefd: UserPtr<[i32; 2]>, flags: u32) -> KernelResult<()> {
     use crate::fs::file::flags::{O_CLOEXEC, O_DIRECT, O_NONBLOCK};
-    use crate::io::pipe::{FD_CLOEXEC, create_pipe};
+    use crate::fs::uapi::FD_CLOEXEC;
+    use crate::io::pipe::create_pipe;
 
     // Linux do_pipe2 (no O_NOTIFICATION_PIPE: no watch queues)
     const VALID_FLAGS: u32 = O_CLOEXEC | O_NONBLOCK | O_DIRECT;

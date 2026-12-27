@@ -110,6 +110,8 @@ pub mod wait_options {
     pub const WNOHANG: i32 = 1;
     /// Also return if a child has stopped
     pub const WUNTRACED: i32 = 2;
+    /// Also return if a child has stopped (POSIX alias for `WUNTRACED`, used by `waitid`)
+    pub const WSTOPPED: i32 = 2;
     /// Also return if a stopped child has continued
     pub const WCONTINUED: i32 = 8;
 
@@ -451,11 +453,8 @@ impl From<Fd> for i64 {
     }
 }
 
-/// Close-on-exec flag for file descriptors
-///
-/// When set on a file descriptor, the descriptor will be automatically
-/// closed when the process calls execve().
-pub const FD_CLOEXEC: u32 = 1;
+/// Close-on-exec flag for file descriptors (re-exported from `fs::uapi`).
+pub use crate::fs::uapi::FD_CLOEXEC;
 
 /// Task flags (Linux PF_*, `Task.flags`): set by the task itself (or
 /// its creator before it runs), read lock-free by anyone

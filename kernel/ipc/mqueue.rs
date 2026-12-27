@@ -46,7 +46,7 @@ use crate::fs::file::{File, FileOps, RwFlags, flags};
 use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS, Timespec as InodeTimespec};
 use crate::fs::io::{fd_install, fget};
 use crate::fs::iov_iter::IovDest;
-use crate::io::pipe::FD_CLOEXEC;
+use crate::fs::uapi::FD_CLOEXEC;
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
 use crate::sync::Spinlock;

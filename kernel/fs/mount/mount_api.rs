@@ -112,10 +112,7 @@ const MOUNT_ATTR_FSMOUNT_VALID: u64 = MOUNT_ATTR_RDONLY
     | MOUNT_ATTR_NODIRATIME
     | MOUNT_ATTR_NOSYMFOLLOW;
 
-const MS_UNBINDABLE: u64 = 1 << 17;
-const MS_PRIVATE: u64 = 1 << 18;
-const MS_SLAVE: u64 = 1 << 19;
-const MS_SHARED: u64 = 1 << 20;
+use crate::fs::uapi::{MS_PRIVATE, MS_SHARED, MS_SLAVE, MS_UNBINDABLE};
 
 const MOUNT_ATTR_SIZE_VER0: usize = 32;
 const MNT_ID_REQ_SIZE_VER0: usize = 24;

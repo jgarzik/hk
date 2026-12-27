@@ -60,7 +60,7 @@ use timeout::TimeoutAdapter;
 use crate::fs::FileRef;
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, flags};
-use crate::io::pipe::FD_CLOEXEC;
+use crate::fs::uapi::FD_CLOEXEC;
 use crate::io::poll::{POLLHUP, POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::sync::waitqueue::WaitQueue;

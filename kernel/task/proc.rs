@@ -175,19 +175,11 @@ pub fn sys_wait4(
     options: i32,
     rusage: UserPtr<Rusage>,
 ) -> KernelResult<i64> {
-    use super::wait_options::WNOHANG;
+    use super::wait_options::{__WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WNOHANG, WUNTRACED};
     let pid = i64::from(pid);
 
     // Linux kernel_wait4: WEXITED/WNOWAIT and the like are waitid-only
-    const WUNTRACED: i32 = 2;
-    const WCONTINUED: i32 = 8;
-    const WNOTHREAD: i32 = 0x2000_0000;
-    let valid = WNOHANG
-        | WUNTRACED
-        | WCONTINUED
-        | WNOTHREAD
-        | super::wait_options::__WCLONE
-        | super::wait_options::__WALL;
+    let valid = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WCLONE | __WALL;
     if options & !valid != 0 {
         return Err(KernelError::InvalidArgument);
     }
@@ -377,7 +369,7 @@ pub fn sys_waitid(
 ) -> KernelResult<i64> {
     use super::sched::{SleepState, schedule};
     use super::wait_options::{
-        __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WUNTRACED as WSTOPPED,
+        __WALL, __WCLONE, __WNOTHREAD, WCONTINUED, WEXITED, WNOHANG, WNOWAIT, WSTOPPED,
     };
     use crate::sync::waitqueue::{WaitEntry, signal_pending};
 

@@ -220,10 +220,7 @@ pub fn sys_unlinkat(dirfd: i32, pathname_ptr: UserPtr<u8>, flags: i32) -> Kernel
 
 // rename, renameat, renameat2 syscalls
 
-/// renameat2 flags (Linux include/uapi/linux/fs.h)
-pub const RENAME_NOREPLACE: u32 = 1 << 0;
-pub const RENAME_EXCHANGE: u32 = 1 << 1;
-pub const RENAME_WHITEOUT: u32 = 1 << 2;
+pub use crate::fs::uapi::{RENAME_EXCHANGE, RENAME_NOREPLACE, RENAME_WHITEOUT};
 
 /// Flag check of renameat2, before anything else (Linux
 /// filename_renameat2): unknown flags, and EXCHANGE with NOREPLACE or

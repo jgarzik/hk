@@ -307,9 +307,7 @@ impl Xattrs {
     }
 }
 
-/// setxattr flags (Linux XATTR_CREATE, XATTR_REPLACE)
-const XATTR_CREATE: u32 = 0x1;
-const XATTR_REPLACE: u32 = 0x2;
+use crate::fs::uapi::{RENAME_EXCHANGE, RENAME_NOREPLACE, XATTR_CREATE, XATTR_REPLACE};
 
 /// Space a user.* attribute takes from its file system (Linux
 /// simple_xattr_space: 40 + size + name length)
@@ -505,8 +503,6 @@ impl RamfsInodeOps {
         new_name: &[u8],
         flags: u32,
     ) -> Result<(), KernelError> {
-        const RENAME_NOREPLACE: u32 = 1;
-        const RENAME_EXCHANGE: u32 = 2;
         let noreplace = flags & RENAME_NOREPLACE != 0;
         let exchange = flags & RENAME_EXCHANGE != 0;
         // Get old directory's data
@@ -671,9 +667,6 @@ impl RamfsInodeOps {
         new_name: &[u8],
         flags: u32,
     ) -> Result<(), KernelError> {
-        const RENAME_NOREPLACE: u32 = 1;
-        const RENAME_EXCHANGE: u32 = 2;
-
         let noreplace = flags & RENAME_NOREPLACE != 0;
         let exchange = flags & RENAME_EXCHANGE != 0;
 
@@ -947,10 +940,6 @@ impl InodeOps for RamfsInodeOps {
         new_name: &[u8],
         flags: u32,
     ) -> Result<(), KernelError> {
-        // RENAME_NOREPLACE = 1, RENAME_EXCHANGE = 2
-        const RENAME_NOREPLACE: u32 = 1;
-        const RENAME_EXCHANGE: u32 = 2;
-
         let noreplace = flags & RENAME_NOREPLACE != 0;
         let exchange = flags & RENAME_EXCHANGE != 0;
 

@@ -8,17 +8,9 @@ use crate::util::error::KernelResult;
 
 use super::io::fget;
 
-/// XATTR_CREATE - set value, fail if attr already exists
-pub const XATTR_CREATE: u32 = 0x1;
-/// XATTR_REPLACE - set value, fail if attr doesn't exist
-pub const XATTR_REPLACE: u32 = 0x2;
-/// Maximum attribute name length
-pub const XATTR_NAME_MAX: usize = 255;
-/// Maximum attribute value size (64KB)
-pub const XATTR_SIZE_MAX: usize = 65536;
-
-/// Largest listxattr buffer (Linux XATTR_LIST_MAX)
-pub const XATTR_LIST_MAX: usize = 65536;
+pub use crate::fs::uapi::{
+    XATTR_CREATE, XATTR_LIST_MAX, XATTR_NAME_MAX, XATTR_REPLACE, XATTR_SIZE_MAX,
+};
 
 /// errno of a failed xattr inode op: the ones a caller can act on as
 /// they are, EACCES as EPERM, anything else EINVAL

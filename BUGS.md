@@ -1597,13 +1597,6 @@ layout (file splits and moves), C6 redesign.
     bitmap (`task/fdbits.rs`; fs/file.c open_fds), and `MQ_NEXT_ID`
     (`ipc/mqueue.rs`), which numbers inodes (get_next_ino) and names
     nothing.
-- **tree-wide: uapi constants are defined per file** (C3). Redefined in
-  differing integer types: `AF_*`, `IPPROTO_*`, `ETH_P_IP`,
-  `MSG_DONTWAIT` and rtnetlink attribute ids in `net/` and
-  `io/io_uring/ops.rs`; `PATH_MAX`, `RENAME_*`, `XATTR_*`, `MS_*`,
-  `S_IF*` in `fs/`; `CLOCK_*`, wait flags, `FD_CLOEXEC` in `time/`,
-  `task/`, `io/pipe.rs`. One typed definition each, in the owning
-  subsystem's uapi file; delete the copies and the casts between them.
 
 ### C4 consolidation within one subsystem
 

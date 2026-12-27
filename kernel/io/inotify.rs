@@ -896,7 +896,7 @@ pub fn sys_inotify_init() -> KernelResult<crate::task::Fd> {
 
 /// sys_inotify_init1(flags) - create inotify instance
 pub fn sys_inotify_init1(in_flags: i32) -> KernelResult<crate::task::Fd> {
-    use crate::io::pipe::FD_CLOEXEC;
+    use crate::fs::uapi::FD_CLOEXEC;
 
     // Validate flags
     let valid_flags = in_flags::IN_CLOEXEC | in_flags::IN_NONBLOCK;

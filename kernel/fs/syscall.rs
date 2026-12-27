@@ -52,8 +52,7 @@ pub const RWF_SUPPORTED: i32 = RWF_HIPRI
     | RWF_DONTCACHE
     | RWF_NOSIGNAL;
 
-/// Maximum path length for user strings
-pub const PATH_MAX: usize = 4096;
+pub use crate::fs::uapi::PATH_MAX;
 
 /// Largest single read/write transfer (Linux MAX_RW_COUNT = INT_MAX & PAGE_MASK);
 /// file types copy straight between their data and the caller (`fs::iov_iter`)

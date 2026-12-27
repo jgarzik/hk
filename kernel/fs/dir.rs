@@ -205,13 +205,7 @@ pub fn sys_mknod(pathname_ptr: UserPtr<u8>, mode: u32, dev: u32) -> KernelResult
 /// once an AF_UNIX socket binds it, so a mknod'ed one refuses
 /// connections); FIFOs open with `FIFO_FOPS` backed by an inode pipe.
 pub fn sys_mknodat(dirfd: i32, pathname_ptr: UserPtr<u8>, mode: u32, dev: u32) -> KernelResult<()> {
-    const S_IFREG: u32 = 0o100000;
-    const S_IFCHR: u32 = 0o020000;
-    const S_IFBLK: u32 = 0o060000;
-    const S_IFIFO: u32 = 0o010000;
-    const S_IFSOCK: u32 = 0o140000;
-    const S_IFDIR: u32 = 0o040000;
-    const S_IFMT: u32 = 0o170000;
+    use crate::fs::uapi::{S_IFBLK, S_IFCHR, S_IFDIR, S_IFIFO, S_IFMT, S_IFREG, S_IFSOCK};
 
     // may_mknod: file type validity, before the name
     let ty = mode & S_IFMT;

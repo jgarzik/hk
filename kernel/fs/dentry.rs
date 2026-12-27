@@ -1311,8 +1311,7 @@ pub fn d_find_alias_by(inode: &Inode, mut f: impl FnMut(&DentryRef) -> bool) -> 
     None
 }
 
-/// Longest path name, its NUL included (Linux PATH_MAX)
-pub const PATH_MAX: usize = 4096;
+pub use crate::fs::uapi::PATH_MAX;
 
 /// A path name built backwards from the end of a PATH_MAX buffer
 /// allocated up front, so nothing allocates under RENAME_LOCK (Linux

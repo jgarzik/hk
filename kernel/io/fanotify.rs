@@ -463,7 +463,7 @@ pub fn get_fanotify(file: &File) -> Option<Arc<Fanotify>> {
 
 /// sys_fanotify_init(flags, event_f_flags) - create fanotify instance
 pub fn sys_fanotify_init(init_flags: u32, event_f_flags: u32) -> KernelResult<crate::task::Fd> {
-    use crate::io::pipe::FD_CLOEXEC;
+    use crate::fs::uapi::FD_CLOEXEC;
 
     // Validate init_flags
     if init_flags & !FAN_INIT_VALID != 0 {

@@ -51,7 +51,7 @@ const DYN_SIZE: usize = size_of::<Elf64Dyn>();
 const MAX_PHDRS_SIZE: usize = 4096;
 
 /// Linux: an interpreter path is at most PATH_MAX and at least 2 bytes
-const PATH_MAX: usize = 4096;
+use crate::fs::uapi::PATH_MAX;
 
 /// Largest PT_DYNAMIC table read (a larger one yields no relocations)
 const MAX_DYNAMIC: usize = 64 * 1024;

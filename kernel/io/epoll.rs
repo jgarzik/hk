@@ -50,7 +50,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::fs::KernelError;
 use crate::fs::file::{File, FileOps, flags};
 use crate::fs::io::fget;
-use crate::io::pipe::FD_CLOEXEC;
+use crate::fs::uapi::FD_CLOEXEC;
 use crate::io::poll::{
     POLLIN, POLLRDNORM, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollTable,
     PollWakeAction,

@@ -42,7 +42,7 @@ use alloc::boxed::Box;
 /// timer_settime flags
 pub mod timer_flags {
     /// Use absolute time
-    pub const TIMER_ABSTIME: i32 = 1;
+    pub use crate::time::uapi::TIMER_ABSTIME;
 }
 
 /// timer_t type (opaque timer ID)
