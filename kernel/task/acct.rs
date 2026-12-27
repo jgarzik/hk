@@ -413,10 +413,8 @@ fn get_task_info(t: &Task) -> TaskInfo {
     // Get start time as Unix timestamp (seconds since epoch)
     // Convert from monotonic start_time to wall clock using TIMEKEEPER
     use crate::time::{ClockId, TIMEKEEPER};
-    let realtime_ts = TIMEKEEPER.read(ClockId::Realtime, TIMEKEEPER.get_read_cycles());
-    let mono_ts = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
-    let realtime_ns = realtime_ts.to_nanos() as u64;
-    let mono_ns = mono_ts.to_nanos() as u64;
+    let realtime_ns = TIMEKEEPER.read_ns(ClockId::Realtime) as u64;
+    let mono_ns = TIMEKEEPER.read_ns(ClockId::Monotonic) as u64;
     // Calculate the realtime offset and apply it to start_time
     let realtime_start_ns = if realtime_ns >= mono_ns {
         t.start_time().saturating_add(realtime_ns - mono_ns)

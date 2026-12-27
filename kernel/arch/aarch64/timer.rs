@@ -148,7 +148,7 @@ pub fn handle_timer_irq() {
         .map(|p| p.id() == 0)
         .unwrap_or(false)
     {
-        crate::time::TIMEKEEPER.update(crate::time::TIMEKEEPER.get_read_cycles());
+        crate::time::TIMEKEEPER.update();
     }
 
     // Due timers (the scheduler tick among them), the next event

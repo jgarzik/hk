@@ -188,7 +188,7 @@ pub fn sys_sysinfo(info_ptr: UserPtr<SysInfo>) -> KernelResult<()> {
     use crate::uaccess::put_user;
 
     // Get uptime (monotonic time since boot, in seconds)
-    let mono = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
+    let mono = TIMEKEEPER.read(ClockId::Monotonic);
     let uptime_secs = mono.sec;
 
     // Get memory statistics from frame allocator

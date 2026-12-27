@@ -465,7 +465,7 @@ fn show_meminfo(m: &mut SeqBuf) -> Result<(), KernelError> {
 /// `/proc/uptime` (Linux `uptime_proc_show`)
 fn show_uptime(m: &mut SeqBuf) -> Result<(), KernelError> {
     use crate::time::{ClockId, TIMEKEEPER};
-    let up = TIMEKEEPER.read(ClockId::Monotonic, TIMEKEEPER.get_read_cycles());
+    let up = TIMEKEEPER.read(ClockId::Monotonic);
     let idle = crate::task::sched::core::total_idle_ticks();
     let (up_cs, idle_cs) = (up.nsec / 10_000_000, idle % 100);
     let _ = writeln!(m, "{}.{up_cs:02} {}.{idle_cs:02}", up.sec, idle / 100);
@@ -536,9 +536,8 @@ impl SeqOps for StatSeqOps {
                     unint += s.nr_uninterruptible.load(Ordering::Relaxed);
                 }
             }
-            let cycles = crate::time::TIMEKEEPER.get_read_cycles();
-            let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime, cycles);
-            let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic, cycles);
+            let real = crate::time::TIMEKEEPER.read(crate::time::ClockId::Realtime);
+            let mono = crate::time::TIMEKEEPER.read(crate::time::ClockId::Monotonic);
             let btime = real.sec.saturating_sub(mono.sec).max(0) as u64;
             let _ = writeln!(m, "intr 0");
             let _ = writeln!(m, "ctxt {tot_ctxt}");

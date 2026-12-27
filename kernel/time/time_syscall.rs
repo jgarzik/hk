@@ -108,7 +108,7 @@ impl PosixClock {
     /// The clock's time now in ns; Err for a CPU clock whose task does
     /// not exist or may not be read (EINVAL)
     pub fn now_ns(self) -> Result<i128, KernelError> {
-        let read = |c| TIMEKEEPER.read(c, TIMEKEEPER.get_read_cycles()).to_nanos();
+        let read = |c| TIMEKEEPER.read_ns(c);
         let coarse = |ns: i128| ns - ns.rem_euclid(i128::from(crate::task::sched::TICK_NS));
         Ok(match self {
             Self::Realtime | Self::RealtimeAlarm => read(ClockId::Realtime),
@@ -257,7 +257,7 @@ pub fn sys_clock_gettime(clockid: i32, tp: UserPtr<LinuxTimespec>) -> KernelResu
 /// zeros
 pub fn sys_gettimeofday(tv: UserPtr<LinuxTimeval>, tz: UserPtr<Timezone>) -> KernelResult<()> {
     if !tv.is_null() {
-        let ts = TIMEKEEPER.read(ClockId::Realtime, TIMEKEEPER.get_read_cycles());
+        let ts = TIMEKEEPER.read(ClockId::Realtime);
         let result = LinuxTimeval {
             tv_sec: ts.sec,
             tv_usec: i64::from(ts.nsec) / 1000,
@@ -826,9 +826,7 @@ mod clock_tests {
 /// non-NULL (Linux `__ARCH_WANT_SYS_TIME`; x86-64 legacy syscall,
 /// aarch64 has clock_gettime only)
 pub fn sys_time(tloc: UserPtr<i64>) -> KernelResult<i64> {
-    let seconds = TIMEKEEPER
-        .read(ClockId::Realtime, TIMEKEEPER.get_read_cycles())
-        .sec;
+    let seconds = TIMEKEEPER.read(ClockId::Realtime).sec;
     if !tloc.is_null() {
         tloc.write(&seconds)?;
     }

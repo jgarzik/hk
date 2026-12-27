@@ -897,7 +897,7 @@ fn handle_lapic_timer() {
 
     // Update global timekeeper (only on CPU 0 to avoid contention)
     if percpu.id() == 0 {
-        crate::time::TIMEKEEPER.update(super::tsc::read_tsc);
+        crate::time::TIMEKEEPER.update();
     }
 
     // Due timers (the scheduler tick among them), the next event

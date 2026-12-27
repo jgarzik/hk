@@ -1722,12 +1722,6 @@ layout (file splits and moves), C6 redesign.
   `get_task_signal_struct` (`signal/group.rs`) and `TaskView::signal`.
   Rename to `Task::signal`/`set_signal` (Linux task_struct.signal);
   delete the pass-through.
-- **time: `monotonic_ns` round-trips through `Timespec` and i128** (C4).
-  `TimeKeeper::read` (`time/mod.rs`) divides an i128 nanosecond value
-  into a `Timespec` and `monotonic_ns`/`realtime_ns` multiply it back on
-  every switch, tick and wakeup; `read` and `update` take a `read_tsc`
-  parameter the config already stores. Add `TimeKeeper::read_ns` as the
-  core path (Linux ktime_get); drop the parameter.
 - **time: timer callback context is an integer word, not a typed owner** (C4).
   `TimerList::data` and `HrTimer::data` are `AtomicUsize`; callbacks in
   `time/`, `task/sched/core.rs`, `io/io_uring/timeout.rs` and
