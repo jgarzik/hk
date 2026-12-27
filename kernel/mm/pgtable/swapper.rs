@@ -125,7 +125,7 @@ pub unsafe fn next(table: *mut RawPageTable, idx: usize) -> *mut RawPageTable {
 }
 
 /// Index of `va` in its table at the level of `shift`
-pub fn idx(va: u64, shift: u32) -> usize {
+pub const fn idx(va: u64, shift: u32) -> usize {
     ((va >> shift) & 511) as usize
 }
 

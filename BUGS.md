@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **arch: x86 AP boot stack bypasses vmstack** (C4). `allocate_ap_stack`
-  (`arch/x86_64/smp.rs`) takes a fixed-size frame block through the
-  direct map, with no guard page and its own `AP_STACK_SIZE`; arm64 uses
-  `vmstack::alloc`, which stack-overflow detection relies on. Use
-  `vmstack::alloc` (the trampoline page table must map the vmalloc range
-  first).
 - **arch: thread registers are generic `Task` fields** (C4). `Task::tls`
   and `Task::gsbase` (`task/mod.rs`) sit beside `arch::ThreadStruct`;
   generic switch, fork and exec code handles the GS base through
