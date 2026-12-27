@@ -654,9 +654,11 @@ VFS locks (detailed order):
                    hlist_bl_lock on dentry_hashtable; leaf)
         ↓
 Filesystem-internal locks (ramfs children: sleeping RwSem inside the
-    directory's i_rwsem; ramfs data; procfs static directory children
-    sleeping RwSem; kernfs `KNode.children` sleeping RwSem,
-    `KNode.{parent,iattr}` spin leaves, 3.3 kernfs)
+    directory's i_rwsem, locked in pointer-address order across two
+    distinct directories during rename inside VFS `lock_rename`; ramfs
+    data; procfs static directory children sleeping RwSem; kernfs
+    `KNode.children` sleeping RwSem, `KNode.{parent,iattr}` spin leaves,
+    3.3 kernfs)
     ↓
 Leaves taken with no task lock held (their Arc is cloned out of the
 Task first, under its alloc_lock or lock-free by the task itself):

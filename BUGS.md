@@ -1558,11 +1558,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **fs: ramfs rename is written per directory case** (C4).
-  `RamfsInodeOps::rename_entries` handles the same-directory case and
-  `do_cross_dir_rename` repeats the noreplace, exchange, type and
-  emptiness checks; Linux simple_rename and simple_rename_exchange do
-  not branch on it. One path taking both directory locks in order.
 - **fs: chardev I/O looks up the registry on every call** (C4).
   `CharDevFileOps::dev` (`fs/file.rs`) calls `get_chardev` per call;
   `CharDevice::fops` and `prepare_file` are other routes; `filp_open`
