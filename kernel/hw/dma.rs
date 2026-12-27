@@ -88,23 +88,24 @@ fn free_frames(fa: &FrameAllocator, first: crate::mm::PhysAddr, n: usize) {
 }
 
 /// A 32-bit device gets coherent memory below 4GB, one page and several,
-/// whatever RAM is free above, and its streaming mappings work: None, or
-/// what failed.
-pub fn selftest() -> Option<&'static str> {
+/// whatever RAM is free above, and its streaming mappings work.
+pub fn selftest() -> crate::selftest::TestResult {
     const MASK: u64 = dma_mask::DMA_BIT_MASK_32;
     for size in [PAGE_SIZE as usize, 5 * PAGE_SIZE as usize] {
         let Some((va, addr)) = dma_alloc_coherent_raw(MASK, size, PAGE_SIZE as usize, Gfp::KERNEL)
         else {
-            return Some("dma32_coherent_alloc");
+            return Err(("dma32_coherent_alloc", size as u64));
         };
         // SAFETY: just allocated with this size, and nobody else has it
         unsafe { dma_free_coherent_raw(va, addr, size) };
         if addr + size as u64 - 1 > MASK {
-            return Some("dma32_coherent_mask");
+            return Err(("dma32_coherent_mask", addr));
         }
     }
-    let frame = crate::FRAME_ALLOCATOR.alloc_frame()?;
-    streaming_selftest(frame.phys_u64(), MASK).err()
+    let frame = crate::FRAME_ALLOCATOR
+        .alloc_frame()
+        .ok_or(("dma32_frame_alloc", 0))?;
+    streaming_selftest(frame.phys_u64(), MASK).map_err(|what| (what, 0))
 }
 
 /// Map a part of `frame` (above 4GB if there is RAM there) for a device

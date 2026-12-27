@@ -925,7 +925,7 @@ impl SkbData {
 /// turns to vmalloc at once, as it does for a smaller one when memory is
 /// fragmented, is refused to a head. The size stands in for the
 /// fragmentation, which cannot be had at will.
-pub fn selftest() -> bool {
+pub fn selftest() -> crate::selftest::TestResult {
     use crate::mm::alloc::{page_alloc::MAX_ORDER, vmalloc};
     const BIG: usize = ((crate::mm::PAGE_SIZE as usize) << MAX_ORDER) + 1;
     let k = Gfp::KERNEL;
@@ -934,10 +934,15 @@ pub fn selftest() -> bool {
         let m = SkbData::from_vec(v);
         mapped(&m) && m.share(k).is_none_or(|c| mapped(&c))
     });
-    fallback
+    let ok = fallback
         && SkbData::alloc(0, BIG, k).is_none()
         && SkbData::alloc(64, 1500, k)
-            .is_some_and(|mut d| !d.expand_head(64, BIG, k) && !mapped(&d))
+            .is_some_and(|mut d| !d.expand_head(64, BIG, k) && !mapped(&d));
+    if ok {
+        Ok(())
+    } else {
+        Err(("skb_head_contiguous", 0))
+    }
 }
 
 #[cfg(test)]

@@ -21,10 +21,54 @@ use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 mod hardware;
 mod ipi;
 mod irq;
+mod locking;
 mod net;
 mod task;
 #[cfg(feature = "lockdep")]
 mod tlb;
+
+/// Canonical return type for every registered boot self-test: `Ok(())` on
+/// success, or `Err((check_name, detail))` printed as
+/// `KSELFTEST:FAIL <check_name> (<detail>)`.
+pub type TestResult = Result<(), (&'static str, u64)>;
+
+/// All boot self-tests run in sequence by the `kselftest` kernel thread.
+const TESTS: &[fn() -> TestResult] = &[
+    locking::preempt_count_tracking,
+    locking::wait_queue_ops,
+    locking::page_wait_table_hash,
+    locking::page_guard_try_lock,
+    task::tick_rate,
+    task::queue_work,
+    task::delayed_work,
+    task::kthread_park_unpark,
+    net::loopback_and_cleanup,
+    crate::mm::vma::mremap::selftest,
+    crate::mm::pgtable::pagewalk::selftest,
+    crate::mm::pgtable::selftest,
+    crate::mm::reclaim::lru::selftest,
+    crate::hw::dma::selftest,
+    // No skb head for a device lies in vmalloc memory
+    crate::net::skb::data::selftest,
+    // Fallible Arc: std's Arc takes the block kalloc reserved
+    crate::util::kalloc::selftest,
+    // ... in an interrupt handler too
+    crate::util::kalloc::irq_selftest,
+    // Reclaim's heap allocations keep the context's GFP
+    crate::util::kalloc::reclaim_gfp_selftest,
+    // RCU: a replaced version is released after a grace period
+    crate::sync::rcu::selftest,
+    // An ArcTimer owner released in rcuc/N while its callback runs
+    // goes without waiting for it
+    crate::time::timer::selftest,
+    ipi::run,
+    #[cfg(feature = "lockdep")]
+    tlb::run,
+    irq::irq_stack,
+    irq::printk_hardirq,
+    hardware::ioremap_wc,
+    hardware::firmware,
+];
 
 /// Start the self-test thread
 pub fn start() {
@@ -44,57 +88,10 @@ fn sleep_ms(ms: u64) {
 
 fn selftest_thread() {
     let mut ok = true;
-    let mut check = |name: &str, pass: bool, detail: u64| {
-        if !pass {
+    for test in TESTS {
+        if let Err((name, detail)) = test() {
             printkln!("\nKSELFTEST:FAIL {} ({})", name, detail);
             ok = false;
-        }
-    };
-
-    task::run(&mut check);
-    net::run(&mut check);
-
-    for test in [
-        crate::mm::vma::mremap::selftest,
-        crate::mm::pgtable::pagewalk::selftest,
-        crate::mm::pgtable::selftest,
-        crate::mm::reclaim::lru::selftest,
-        crate::hw::dma::selftest,
-    ] {
-        if let Some(what) = test() {
-            check(what, false, 0);
-        }
-    }
-
-    // No skb head for a device lies in vmalloc memory
-    check("skb_head_contiguous", crate::net::skb::data::selftest(), 0);
-    // Fallible Arc: std's Arc takes the block kalloc reserved
-    check("kalloc_arc_reserve", crate::util::kalloc::selftest(), 0);
-    // ... in an interrupt handler too
-    check("kalloc_arc_irq", crate::util::kalloc::irq_selftest(), 0);
-    // Reclaim's heap allocations keep the context's GFP
-    check(
-        "heap_gfp_reclaim",
-        crate::util::kalloc::reclaim_gfp_selftest(),
-        0,
-    );
-    // RCU: a replaced version is released after a grace period
-    check("rcu_grace_period", crate::sync::rcu::selftest(), 0);
-    // An ArcTimer owner released in rcuc/N while its callback runs
-    //     goes without waiting for it
-    check("arc_timer_rcu_put", crate::time::timer::selftest(), 0);
-
-    if let Err((what, n)) = ipi::run() {
-        check(what, false, n);
-    }
-    #[cfg(feature = "lockdep")]
-    if let Err((what, n)) = tlb::run() {
-        check(what, false, n);
-    }
-    irq::run(&mut check);
-    for test in [hardware::ioremap_wc, hardware::firmware] {
-        if let Err((name, detail)) = test() {
-            check(name, false, detail);
         }
     }
 

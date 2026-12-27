@@ -387,9 +387,9 @@ impl Lruvec {
     }
 }
 
-/// Isolation by zone, on lists of its own: None, or what failed. With no
-/// RAM above 4GB every page is taken whatever the zone.
-pub fn selftest() -> Option<&'static str> {
+/// Isolation by zone, on lists of its own. With no RAM above 4GB every page is
+/// taken whatever the zone.
+pub fn selftest() -> crate::selftest::TestResult {
     use crate::mm::alloc::page::Folio;
     use crate::mm::alloc::page_alloc::Gfp;
     const L: Lru = Lru::InactiveFile;
@@ -421,10 +421,10 @@ pub fn selftest() -> Option<&'static str> {
         FRAME_ALLOCATOR.decref(p);
     }
     match (pages.len() == 8 && counted, low, all) {
-        (false, ..) => Some("lru_zone_count"),
-        (_, false, _) => Some("lru_isolate_dma32"),
-        (_, _, false) => Some("lru_isolate_all"),
-        _ => None,
+        (false, ..) => Err(("lru_zone_count", pages.len() as u64)),
+        (_, false, _) => Err(("lru_isolate_dma32", 0)),
+        (_, _, false) => Err(("lru_isolate_all", 0)),
+        _ => Ok(()),
     }
 }
 

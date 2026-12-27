@@ -1,8 +1,9 @@
+use super::TestResult;
 use crate::mm::PAGE_SIZE;
 
 /// Verify write-combining attribute tables (x86 IA32_PAT / arm64 MAIR_EL1),
 /// `ioremap_wc` mapping/unmapping, and bulk `IoMem` copies on real hardware.
-pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
+pub(super) fn ioremap_wc() -> TestResult {
     <crate::arch::CurrentArch as crate::arch::IoremapOps>::verify_wc_attrs()?;
 
     let frame = crate::FRAME_ALLOCATOR
@@ -71,7 +72,7 @@ pub(super) fn ioremap_wc() -> Result<(), (&'static str, u64)> {
 /// Boot self-test of `base::firmware`: missing file returns `-ENOENT`, invalid
 /// traversal name returns `-EINVAL`, and a file under `/lib/firmware/` on the
 /// initramfs rootfs loads cleanly with exact payload bytes.
-pub(super) fn firmware() -> Result<(), (&'static str, u64)> {
+pub(super) fn firmware() -> TestResult {
     use crate::base::firmware::{firmware_request_nowarn, release_firmware, request_firmware};
     use crate::fs::InodeMode;
     use crate::fs::filesystems::ramfs::{ramfs_create_dir, ramfs_create_file_with_timestamp};

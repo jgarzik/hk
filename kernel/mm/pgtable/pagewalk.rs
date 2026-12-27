@@ -176,20 +176,22 @@ fn walk_pmd<W: PteWalk>(pmd: Pmd<'_>, addr: u64, end: u64, w: &mut W) -> Result<
 
 /// Boot self-test (kselftest) on a scratch address space never loaded
 /// on a CPU: entries in two PTE tables 1GB apart are visited in order,
-/// each table once, empty spans skipped. None if right, else what
-/// failed.
-pub fn selftest() -> Option<&'static str> {
+/// each table once, empty spans skipped.
+pub fn selftest() -> crate::selftest::TestResult {
     const A: u64 = 0x4000_0000 - 2 * PAGE_SIZE; // last two pages of a 1GB
     const B: u64 = 0x8000_0000 + 0x20_0000; // 1GB later, second 2MB
-    let root = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
+    let root = crate::FRAME_ALLOCATOR
+        .alloc_zeroed_frame()
+        .ok_or(("pagewalk_alloc", 0))?
+        .into_raw_u64();
     // Owns `root`: dropping it frees the tables
-    let mm = crate::mm::mm_alloc(root).ok()?;
+    let mm = crate::mm::mm_alloc(root).map_err(|_| ("pagewalk_mm", 0))?;
     let map = mm.mmap_read();
     let tables = PgTables::new(&mm, &map);
     let addrs = [A, A + PAGE_SIZE, B, B + 5 * PAGE_SIZE];
     for (i, &a) in addrs.iter().enumerate() {
         let Ok(p) = tables.pte_alloc(&mm, a) else {
-            return Some("pagewalk_alloc");
+            return Err(("pagewalk_alloc", i as u64));
         };
         // Swap-like values: no frame behind them, nothing to free
         p.lock().store(a, (i as u64 + 1) << 12);
@@ -232,8 +234,8 @@ pub fn selftest() -> Option<&'static str> {
     drop(map);
     drop(mm);
     match (ok, part) {
-        (true, true) => None,
-        (false, _) => Some("pagewalk_tables"),
-        (_, false) => Some("pagewalk_part"),
+        (true, true) => Ok(()),
+        (false, _) => Err(("pagewalk_tables", 0)),
+        (_, false) => Err(("pagewalk_part", 0)),
     }
 }

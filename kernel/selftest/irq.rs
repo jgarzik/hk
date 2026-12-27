@@ -33,24 +33,28 @@ fn printk_hardirq_fire(_t: &crate::time::hrtimer::HrTimer) {
     PRINTK_HARDIRQ_DONE.store(true, Ordering::Release);
 }
 
-pub(super) fn run(check: &mut dyn FnMut(&str, bool, u64)) {
-    // A timer interrupt taken in kernel mode runs its handlers on
-    // this CPU's IRQ stack
+/// A timer interrupt taken in kernel mode runs its handlers on this CPU's
+/// IRQ stack.
+pub(super) fn irq_stack() -> TestResult {
     fire(irq_stack_fire, || {
         IRQ_STACK_SEEN.load(Ordering::Acquire) != 0
     });
     let seen = IRQ_STACK_SEEN.load(Ordering::Acquire);
-    check("irq_stack", seen == IRQ_ON_STACK, seen);
+    if seen != IRQ_ON_STACK {
+        return Err(("irq_stack", seen));
+    }
+    Ok(())
+}
 
-    // A printk in an interrupt handler (the soft-lockup watchdog's)
-    // reaches every console, the USB serial console too: LOCKDEP
-    // builds report any non-IRQ-safe lock taken on the way
+/// A printk in an interrupt handler (the soft-lockup watchdog's) reaches every
+/// console, the USB serial console too: LOCKDEP builds report any non-IRQ-safe
+/// lock taken on the way.
+pub(super) fn printk_hardirq() -> TestResult {
     fire(printk_hardirq_fire, || {
         PRINTK_HARDIRQ_DONE.load(Ordering::Acquire)
     });
-    check(
-        "printk_hardirq",
-        PRINTK_HARDIRQ_DONE.load(Ordering::Acquire),
-        0,
-    );
+    if !PRINTK_HARDIRQ_DONE.load(Ordering::Acquire) {
+        return Err(("printk_hardirq", 0));
+    }
+    Ok(())
 }

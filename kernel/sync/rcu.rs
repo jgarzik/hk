@@ -1236,14 +1236,9 @@ pub fn rcu_barrier() {
 
 /// Boot check: a grace period ends, and a version replaced is released
 /// only after it, waiting for it or by a callback
-pub fn selftest() -> bool {
-    let a = crate::util::kalloc::try_arc(1u32).ok();
-    let Some(a) = a else {
-        return false;
-    };
-    let Ok(b) = crate::util::kalloc::try_arc(2u32) else {
-        return false;
-    };
+pub fn selftest() -> crate::selftest::TestResult {
+    let a = crate::util::kalloc::try_arc(1u32).map_err(|_| ("rcu_grace_period", 1))?;
+    let b = crate::util::kalloc::try_arc(2u32).map_err(|_| ("rcu_grace_period", 2))?;
     let cell = RcuArc::new(a.clone());
     let before = GP_SEQ.load(Ordering::Acquire);
     let read_ok = {
@@ -1254,7 +1249,11 @@ pub fn selftest() -> bool {
     let after = GP_SEQ.load(Ordering::Acquire);
     // Only our reference is left; with several CPUs a grace period ran
     let gp_ok = ONLINE.snapshot().count() <= 1 || done(after, snap(before));
-    read_ok && Arc::strong_count(&a) == 1 && *cell.get() == 2 && gp_ok && callback_selftest()
+    if read_ok && Arc::strong_count(&a) == 1 && *cell.get() == 2 && gp_ok && callback_selftest() {
+        Ok(())
+    } else {
+        Err(("rcu_grace_period", 0))
+    }
 }
 
 /// The callback half of [`selftest`]: a version retired with `defer`

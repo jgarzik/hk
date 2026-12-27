@@ -148,7 +148,6 @@ pub(crate) fn kmain() -> ! {
 
     gfx::init();
     printkln!("KERNEL_READY");
-    crate::sync::waitqueue::run_locking_tests();
     crate::selftest::start();
     fs::open::console_on_rootfs();
     run_init()

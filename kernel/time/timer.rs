@@ -728,7 +728,7 @@ fn arc_timer_fire<T: Send + Sync>(t: &TimerList) {
 /// timer runs). The drop must not wait for the callback (a sleep there,
 /// and here it would never end before the callback gives up). True if
 /// the owner went in atomic context while its callback still ran.
-pub fn selftest() -> bool {
+pub fn selftest() -> crate::selftest::TestResult {
     use crate::sync::rcu::{RcuHead, kfree_rcu, rcu_barrier};
     static WQ: WaitQueue = WaitQueue::new();
     /// The owner went: 1, in atomic context: 2
@@ -756,19 +756,23 @@ pub fn selftest() -> bool {
         SEEN.store(if left > 0 { 1 } else { 2 }, Ordering::Release);
         WQ.wake_all();
     }
-    let probe = crate::util::kalloc::try_arc(Probe {
+    let p = crate::util::kalloc::try_arc(Probe {
         timer: ArcTimer::new(fire),
         rcu: RcuHead::new(),
         _gone: Gone,
-    });
-    let Ok(p) = probe else {
-        return false;
-    };
+    })
+    .map_err(|_| ("arc_timer_rcu_put", 0))?;
     p.timer.reset(&p, crate::time::monotonic_ns());
     drop(p);
     WQ.wait_event_timeout(|| SEEN.load(Ordering::Acquire) != 0, 1000);
     rcu_barrier();
-    SEEN.load(Ordering::Acquire) == 1 && GONE.load(Ordering::Acquire) == 2
+    let seen = SEEN.load(Ordering::Acquire);
+    let gone = GONE.load(Ordering::Acquire);
+    if seen == 1 && gone == 2 {
+        Ok(())
+    } else {
+        Err(("arc_timer_rcu_put", (seen << 8) | gone))
+    }
 }
 
 /// A one-shot timer that tracks its earliest wanted deadline (for

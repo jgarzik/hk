@@ -413,7 +413,7 @@ pub fn take_reserved(layout: Layout) -> Option<*mut u8> {
 }
 
 /// Boot check that `Arc` takes the reserved block for a few layouts
-pub fn selftest() -> bool {
+pub fn selftest() -> crate::selftest::TestResult {
     #[repr(align(64))]
     struct Big([u8; 200]);
     let ok = try_arc(1u8).is_ok()
@@ -429,16 +429,22 @@ pub fn selftest() -> bool {
         })
         .is_ok();
     // Nothing left over (a leftover panics in debug builds already)
-    ok && Big([1; 200]).0[0] == 1
+    let pass = ok
+        && Big([1; 200]).0[0] == 1
         && RESERVE.this().ptr.load(Relaxed).is_null()
         && UNTAKEN.load(Relaxed) == 0
-        && gfp_selftest()
+        && gfp_selftest();
+    if pass {
+        Ok(())
+    } else {
+        Err(("kalloc_arc_reserve", UNTAKEN.load(Relaxed) as u64))
+    }
 }
 
 /// Boot check that an interrupt handler's `Arc` is served from the
 /// block reserved for it, as a thread's: made on another CPU, in its
 /// call-function interrupt (none to ask on a single CPU)
-pub fn irq_selftest() -> bool {
+pub fn irq_selftest() -> crate::selftest::TestResult {
     /// 0: not run, 1: an Arc was made in an interrupt handler, 2: not
     static MADE: AtomicUsize = AtomicUsize::new(0);
     fn make() {
@@ -458,7 +464,11 @@ pub fn irq_selftest() -> bool {
         crate::smp::smp_call_function_many(&one, make, true);
     }
     crate::arch::preempt_enable();
-    cpu.is_none() || (MADE.load(Relaxed) == 1 && UNTAKEN.load(Relaxed) == 0)
+    if cpu.is_none() || (MADE.load(Relaxed) == 1 && UNTAKEN.load(Relaxed) == 0) {
+        Ok(())
+    } else {
+        Err(("kalloc_arc_irq", MADE.load(Relaxed) as u64))
+    }
 }
 
 /// Boot check of named GFPs: nesting, the default, and a named
@@ -479,13 +489,17 @@ fn gfp_selftest() -> bool {
 /// Boot check of the heap's GFP in reclaim: the context's, as any
 /// other task's (the page allocator knows a PF_MEMALLOC task and
 /// gives it the reserves; Linux passes GFP_KERNEL there too)
-pub fn reclaim_gfp_selftest() -> bool {
+pub fn reclaim_gfp_selftest() -> crate::selftest::TestResult {
     use crate::mm::alloc::slab::heap_gfp;
     let reclaim = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, heap_gfp);
     let named = crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
         with_gfp(Gfp::NOWAIT, heap_gfp)
     });
-    reclaim == Gfp::KERNEL && named == Gfp::NOWAIT && heap_gfp() == Gfp::KERNEL
+    if reclaim == Gfp::KERNEL && named == Gfp::NOWAIT && heap_gfp() == Gfp::KERNEL {
+        Ok(())
+    } else {
+        Err(("heap_gfp_reclaim", 0))
+    }
 }
 
 #[cfg(test)]

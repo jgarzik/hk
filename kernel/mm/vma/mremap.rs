@@ -131,11 +131,14 @@ impl PteWalk for Move<'_> {
 /// scratch address space never loaded on a CPU: moving four pages fails
 /// with ENOMEM when the Nth page-table allocation fails (each N), and
 /// every old entry, frame reference and byte is then as it was; with
-/// memory, the entries move whole. None if right, else what failed.
-pub fn selftest() -> Option<&'static str> {
-    let root = FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
+/// memory, the entries move whole.
+pub fn selftest() -> crate::selftest::TestResult {
+    let root = FRAME_ALLOCATOR
+        .alloc_zeroed_frame()
+        .ok_or(("mremap_selftest_alloc", 0))?
+        .into_raw_u64();
     // Owns `root`: dropping it frees the tables and pages left
-    let mm = crate::mm::mm_alloc(root).ok()?;
+    let mm = crate::mm::mm_alloc(root).map_err(|_| ("mremap_selftest_mm", 0))?;
     let r = {
         let map = mm.mmap_write();
         selftest_in(&mm, PgTables::new(&mm, &map))
@@ -145,23 +148,20 @@ pub fn selftest() -> Option<&'static str> {
 }
 
 /// `selftest` on the tables `t` of `mm`
-fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
+fn selftest_in(mm: &Mm, t: PgTables<'_>) -> crate::selftest::TestResult {
     const OLD: u64 = 0x4000_0000;
     // Another top-level entry: three table levels to allocate
     const NEW: u64 = 0x80_0000_1000;
     const N: u64 = 4;
     let mut ptes = [0u64; N as usize];
-    let mut r = None;
     for (i, pte) in ptes.iter_mut().enumerate() {
-        let Some(mut frame) = FRAME_ALLOCATOR.alloc_frame() else {
-            r = Some("mremap_selftest_alloc");
-            break;
-        };
+        let mut frame = FRAME_ALLOCATOR
+            .alloc_frame()
+            .ok_or(("mremap_selftest_alloc", 0))?;
         let va = OLD + i as u64 * PAGE_SIZE;
-        let Ok(p) = t.pte_alloc(mm, va) else {
-            r = Some("mremap_selftest_alloc");
-            break;
-        };
+        let p = t
+            .pte_alloc(mm, va)
+            .map_err(|_| ("mremap_selftest_alloc", 0))?;
         frame.as_bytes_mut()[..8].copy_from_slice(&(0xa5a5_0000 + i as u64).to_ne_bytes());
         let phys = frame.into_raw_u64();
         *pte = paging::mk_pte(phys, super::Prot::READ | super::Prot::WRITE);
@@ -170,30 +170,24 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
     }
     let len = N * PAGE_SIZE;
     for fail in 0..N {
-        if r.is_some() {
-            break;
-        }
         let mut n = 0;
         let mut alloc = |va| {
             n += 1;
             n <= fail && t.pte_alloc(mm, va).is_ok()
         };
         if move_prep(mm, t, OLD, NEW, len, &mut alloc).is_ok() || !holds(t, OLD, NEW, &ptes) {
-            r = Some("mremap_enomem_intact");
+            return Err(("mremap_enomem_intact", fail));
         }
     }
-    if r.is_none() {
-        let mut alloc = |va| t.pte_alloc(mm, va).is_ok();
-        if move_prep(mm, t, OLD, NEW, len, &mut alloc).is_err() {
-            r = Some("mremap_prep");
-        } else {
-            move_ptes(mm, t, OLD, NEW, len);
-            if !holds(t, NEW, OLD, &ptes) {
-                r = Some("mremap_moved");
-            }
-        }
+    let mut alloc = |va| t.pte_alloc(mm, va).is_ok();
+    if move_prep(mm, t, OLD, NEW, len, &mut alloc).is_err() {
+        return Err(("mremap_prep", 0));
     }
-    r
+    move_ptes(mm, t, OLD, NEW, len);
+    if !holds(t, NEW, OLD, &ptes) {
+        return Err(("mremap_moved", 0));
+    }
+    Ok(())
 }
 
 /// The selftest's pages are mapped at `at` (entries `ptes`, one frame

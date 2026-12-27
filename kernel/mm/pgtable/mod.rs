@@ -734,17 +734,19 @@ impl PteTable<'_> {
 /// Boot self-test (kselftest) on a scratch address space never loaded
 /// on a CPU: a 4KB entry reached under the mmap_lock is allocated,
 /// changed under its PTE lock and read back, and tables pinned for a
-/// range (a chain entry's) reach nothing outside it. None if right,
-/// else what failed.
-pub fn selftest() -> Option<&'static str> {
-    let root = crate::FRAME_ALLOCATOR.alloc_zeroed_frame()?.into_raw_u64();
+/// range (a chain entry's) reach nothing outside it.
+pub fn selftest() -> crate::selftest::TestResult {
+    let root = crate::FRAME_ALLOCATOR
+        .alloc_zeroed_frame()
+        .ok_or(("pgtable_alloc", 0))?
+        .into_raw_u64();
     // Owns `root`: dropping it frees the tables
-    let mm = super::mm_alloc(root).ok()?;
+    let mm = super::mm_alloc(root).map_err(|_| ("pgtable_mm", 0))?;
     let r = {
         let map = mm.mmap_read();
         selftest_in(&mm, PgTables::new(&mm, &map))
-    };
-    let r = r.or_else(|| prune_selftest(&mm));
+    }
+    .and_then(|()| prune_selftest(&mm));
     drop(mm);
     r
 }
@@ -759,14 +761,14 @@ fn prune_pte_table(p: &mut PgPrune<'_>, addr: u64) -> Option<u64> {
 
 /// A PTE table of `mm` (VMA-free, never loaded on a CPU) is taken out
 /// by a `PgPrune` only once empty, and is gone from the tree after
-fn prune_selftest(mm: &Mm) -> Option<&'static str> {
+fn prune_selftest(mm: &Mm) -> crate::selftest::TestResult {
     const A: u64 = 0x8000_0000;
     const V: u64 = 7 << 12;
     {
         let map = mm.mmap_read();
         let t = PgTables::new(mm, &map);
         let Ok(p) = t.pte_alloc(mm, A) else {
-            return Some("pgtable_prune_alloc");
+            return Err(("pgtable_prune_alloc", 0));
         };
         p.lock().store(A, V);
     }
@@ -784,23 +786,23 @@ fn prune_selftest(mm: &Mm) -> Option<&'static str> {
     }
     let gone = PgTables::new(mm, &map).pte(A).is_none();
     match (busy, taken.is_some() && gone) {
-        (true, true) => None,
-        (false, _) => Some("pgtable_prune_busy"),
-        (_, false) => Some("pgtable_prune_empty"),
+        (true, true) => Ok(()),
+        (false, _) => Err(("pgtable_prune_busy", 0)),
+        (_, false) => Err(("pgtable_prune_empty", 0)),
     }
 }
 
 /// `selftest` on the tables `t` of `mm`
-fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
+fn selftest_in(mm: &Mm, t: PgTables<'_>) -> crate::selftest::TestResult {
     const A: u64 = 0x4000_0000;
     const B: u64 = A + super::PAGE_SIZE;
     // A swap-like value: no frame behind it, nothing to free
     const V: u64 = 7 << 12;
     if t.pte(A).is_some() {
-        return Some("pgtable_absent");
+        return Err(("pgtable_absent", 0));
     }
     let Ok(p) = t.pte_alloc(mm, A) else {
-        return Some("pgtable_alloc");
+        return Err(("pgtable_alloc", 0));
     };
     let set = {
         let l = p.lock();
@@ -814,9 +816,9 @@ fn selftest_in(mm: &Mm, t: PgTables<'_>) -> Option<&'static str> {
     let range = part.pte(A).is_none() && part.pte(B).is_some();
     p.lock().store(A, 0);
     match (set, read, range) {
-        (true, true, true) => None,
-        (false, _, _) => Some("pgtable_set"),
-        (_, false, _) => Some("pgtable_read"),
-        (_, _, false) => Some("pgtable_range"),
+        (true, true, true) => Ok(()),
+        (false, _, _) => Err(("pgtable_set", 0)),
+        (_, false, _) => Err(("pgtable_read", 0)),
+        (_, _, false) => Err(("pgtable_range", 0)),
     }
 }
