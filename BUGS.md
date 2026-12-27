@@ -1692,11 +1692,6 @@ layout (file splits and moves), C6 redesign.
   `fill_super` and `kill_sb`; many filesystems hand-write the same
   `StatFs`. Add libfs helpers: a uid/gid/mode options type and
   `simple_statfs(magic)` (Linux simple_statfs).
-- **fs: paired copies in `fs/open.rs`** (C4). `console_on_rootfs` and
-  `attach_dev_null` both open a /dev node and install it on the stdio
-  fds; `sys_close` and `close_deferred` repeat the take-from-table and
-  `filp_close` sequence (Linux close_fd, close_fd_get_file). One helper
-  per pair.
 - **mm: file `i_mmap` reuses `AnonVma`** (C4). `AddressSpace.i_mmap`
   (`mm/cache/filemap.rs`) is an `AnonVma` with `Avc.is_file` switching
   offset semantics, so every `AddressSpace::new` allocates an

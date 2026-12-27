@@ -638,29 +638,38 @@ fn handle_truncate(inode: &super::inode::InodeRef) -> Result<(), KernelError> {
     }
 }
 
-/// Give init /dev/console as stdin, stdout and stderr (Linux
-/// console_on_rootfs); call in init's context before it runs
-pub fn console_on_rootfs() {
-    let op = build_open_flags(&build_open_how(O_RDWR, 0));
-    let Ok(file) = op.and_then(|op| filp_open(OpenAt::Fd(AT_FDCWD), b"/dev/console", &op)) else {
-        crate::printkln!("Warning: unable to open an initial console.");
-        return;
-    };
+/// Open `path` `O_RDWR` and install it on the lowest three free fds (0, 1, 2).
+fn attach_stdio(path: &[u8]) -> KernelResult<()> {
+    let op = build_open_flags(&build_open_how(O_RDWR, 0))?;
+    let file = filp_open(OpenAt::Fd(AT_FDCWD), path, &op)?;
     // Linux init_dup: descriptors 0, 1 and 2, the lowest free
     for _ in 0..3 {
         let _ = super::io::fd_install(file.clone(), 0);
+    }
+    Ok(())
+}
+
+/// Give init /dev/console as stdin, stdout and stderr (Linux
+/// console_on_rootfs); call in init's context before it runs
+pub fn console_on_rootfs() {
+    if attach_stdio(b"/dev/console").is_err() {
+        crate::printkln!("Warning: unable to open an initial console.");
     }
 }
 
 /// Best-effort attach `/dev/null` on fds 0, 1, 2 for kernel usermode helpers.
 pub(crate) fn attach_dev_null() {
-    let op = build_open_flags(&build_open_how(O_RDWR, 0));
-    let Ok(file) = op.and_then(|op| filp_open(OpenAt::Fd(AT_FDCWD), b"/dev/null", &op)) else {
-        return;
-    };
-    for _ in 0..3 {
-        let _ = super::io::fd_install(file.clone(), 0);
-    }
+    let _ = attach_stdio(b"/dev/null");
+}
+
+/// Remove `fd` from the current task's fd table and flush it (Linux
+/// `close_fd_get_file` + `filp_flush`), returning the `FileRef` for the caller
+/// to release synchronously or defer.
+fn close_fd_get_file(fd: crate::task::Fd) -> KernelResult<FileRef> {
+    let files = current_fd_table();
+    let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
+    crate::fs::file::filp_flush(&file, files.id());
+    Ok(file)
 }
 
 /// close(2) (Linux fs/open.c): the descriptor goes under the table
@@ -668,9 +677,7 @@ pub(crate) fn attach_dev_null() {
 /// go, and the last reference releases it before the call returns
 /// (`fput_close_sync`)
 pub fn sys_close(fd: crate::task::Fd) -> KernelResult<()> {
-    let files = current_fd_table();
-    let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
-    crate::fs::file::filp_flush(&file, files.id());
+    let file = close_fd_get_file(fd)?;
     crate::fs::file::fput_close_sync(file);
     Ok(())
 }
@@ -678,10 +685,7 @@ pub fn sys_close(fd: crate::task::Fd) -> KernelResult<()> {
 /// Close `fd` with deferred `fput` (safe when the caller holds a lock such
 /// as `IoRing.submit` where `fput_close_sync` is forbidden).
 pub fn close_deferred(fd: crate::task::Fd) -> KernelResult<()> {
-    let files = current_fd_table();
-    let file = files.close_fd(fd).ok_or(KernelError::BadFd)?;
-    crate::fs::file::filp_flush(&file, files.id());
-    drop(file);
+    drop(close_fd_get_file(fd)?);
     Ok(())
 }
 
