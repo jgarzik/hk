@@ -75,9 +75,9 @@ use crate::fs::inode::istate::{
 use crate::fs::inode::{ILocked, Inode, InodeList, InodeRef};
 use crate::fs::superblock::{SuperBlock, iterate_supers, super_trylock_shared};
 use crate::mm::cache::writeback::{BdiWriteback, WbLists};
-use crate::mm::cache::xarray::{MARK_DIRTY, MARK_WRITEBACK};
 use crate::sync::SpinlockGuard;
 use crate::util::error::KernelError;
+use crate::util::xarray::{MARK_DIRTY, MARK_WRITEBACK};
 
 crate::adapter!(pub IoListA, Inode, i_io_list);
 

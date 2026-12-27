@@ -29,7 +29,6 @@ use spin::Once;
 
 use super::shmem::{find_get_or_swapin, shmem_swapin, xa_is_swap, xa_to_swap};
 use super::truncate::truncate_final;
-use super::xarray::{MARK_DIRTY, MARK_WRITEBACK, XArray};
 use crate::FRAME_ALLOCATOR;
 use crate::fs::inode::{Inode, InodeRef};
 use crate::fs::iov_iter::{IovDest, IovSource};
@@ -42,6 +41,7 @@ use crate::mm::vma::fault::VmFault;
 use crate::mm::{PAGE_SIZE, PhysAddr, offset_in_page};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
+use crate::util::xarray::{MARK_DIRTY, MARK_WRITEBACK, XArray};
 
 pub use super::shmem::{falloc_range, shmem_pageout, unuse_shmem};
 pub use super::truncate::{
@@ -670,7 +670,7 @@ fn insert(m: &AddressSpace, phys: u64, index: u64) -> Result<(), KernelError> {
     }
     FRAME_ALLOCATOR.incref(phys);
     // Nothing allocated under the spin lock (Linux xas_nomem)
-    let stored = super::xarray::store_nomem_locked(
+    let stored = crate::util::xarray::store_nomem_locked(
         || m.i_pages.lock(),
         index,
         phys,

@@ -47,12 +47,12 @@ use crate::block::bio::BioOp;
 use crate::fs::{Inode, InodeRef, LookupFlags, lookup_path};
 use crate::mm::PAGE_SHIFT;
 use crate::mm::PAGE_SIZE;
-use crate::mm::cache::xarray::XArray;
 use crate::sync::IrqSpinlock;
 use crate::task::{CAP_SYS_ADMIN, capable};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::percpu_ref::PercpuRef;
+use crate::util::xarray::XArray;
 use core::ptr::NonNull;
 
 /// 512-byte sectors per page

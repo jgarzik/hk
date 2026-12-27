@@ -65,7 +65,7 @@ pub fn add(e: SwapEntry, phys: u64) -> bool {
     // No index node allocated under the IRQ-safe lock (Linux
     // add_to_swap_cache: xas_nomem with the lock dropped)
     let stored =
-        crate::mm::cache::xarray::store_nomem(|| si.cache.lock(), e.offset(), phys, |_| Ok(()), ());
+        crate::util::xarray::store_nomem(|| si.cache.lock(), e.offset(), phys, |_| Ok(()), ());
     debug_assert!(stored.is_err() || stored == Ok(0));
     if stored.is_err() {
         unhash(pg);
