@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::net::dgram::RxInfo;
-use crate::net::errqueue::{EE_ORIGIN_ICMP6, ExtErr, err_skb};
+use crate::net::errqueue::{EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr, err_skb};
 use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::icmpv6::Icmp6Err;
@@ -306,6 +306,32 @@ pub fn ipv6_icmp_error(sk: &Sock, inet6: &Inet6, e: &Icmp6Err<'_>, port: u16, pa
     };
     // Linux: skb_clone(GFP_ATOMIC); no clone, no queued error
     if let Some(skb) = err_skb(payload, ee) {
+        sk.queue_err(skb);
+    }
+}
+
+/// Queue a locally detected error (`EMSGSIZE`) if `IPV6_RECVERR` is on
+/// (Linux `ipv6_local_error`).
+pub fn ipv6_local_error(
+    sk: &Sock,
+    inet6: &Inet6,
+    errno: KernelError,
+    daddr: Ipv6Addr,
+    port: u16,
+    info: u32,
+) {
+    if !inet6.flag(ip6f::RECVERR) {
+        return;
+    }
+    let ee = ExtErr {
+        errno: errno as u32,
+        origin: EE_ORIGIN_LOCAL,
+        info,
+        addr: IpAddr::V6(daddr),
+        port,
+        ..Default::default()
+    };
+    if let Some(skb) = err_skb(&[], ee) {
         sk.queue_err(skb);
     }
 }

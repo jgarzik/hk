@@ -51,7 +51,7 @@ use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, shut_bits,
 };
 use crate::net::uapi::{Family, IPPROTO_ICMPV6, RouteType};
-use crate::net::{IpAddr, NetNamespace, udp};
+use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
 use crate::util::error::KernelError;
@@ -364,7 +364,7 @@ impl PingSock {
             return Err(KernelError::InvalidArgument);
         }
         let daddr = self.dest4(inet, m)?;
-        let c = udp::tx_cmsgs(&self.sk, &m.control)?;
+        let c = af_inet::tx_cmsgs(&self.sk, &m.control)?;
         let a = inet.get();
         let oif = if c.oif != 0 {
             c.oif

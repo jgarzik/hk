@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **net: shared cmsg and error-queue helpers live in protocol modules**
-  (C5). `udp::tx_cmsgs` (Linux ip_cmsg_send) and `udp::send_err` sit in
-  `net/udp/mod.rs` though raw and ping call them; the IPv6 local error
-  is built inline in `UdpSock::local_error6`. Move the helpers to
-  `net/inet/af_inet.rs`; add `af_inet6::ipv6_local_error` beside
-  `ipv6_icmp_error`.
 - **net: `net/tcp/cb.rs` mixes many topics** (C5). It holds `TcpCb`,
   config and segment types, the `Out`/`Link` transmit plumbing, the
   handshake state machine (`HandshakeState`), the out-of-order queue

@@ -49,11 +49,8 @@ use crate::net::core::sock_reuseport::{self, ReuseCb};
 use crate::net::csum::csum as raw_csum;
 use crate::net::csum::{csum_view, finish, pseudo};
 use crate::net::dgram;
-use crate::net::errqueue::{EE_ORIGIN_LOCAL, ExtErr};
 use crate::net::gso::{Gso, GsoType};
-use crate::net::inet::af_inet::{
-    self, IP_PKTINFO, IP_TOS, IP_TTL, Inet, RxInfo, SOL_IP, rt_tos2priority,
-};
+use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP};
 use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt, pmtu};
 use crate::net::inet::port::{BindInfo, Flow};
 use crate::net::inet::route;
@@ -705,19 +702,7 @@ impl UdpSock {
 
     /// Queue a local `EMSGSIZE` error on `Sock::errq` for native IPv6.
     fn local_error6(&self, errno: KernelError, daddr: Ipv6Addr, dport: u16, mtu: u32) {
-        if self.inet6().flag(ip6f::RECVERR) {
-            let ee = ExtErr {
-                errno: errno as u32,
-                origin: EE_ORIGIN_LOCAL,
-                info: mtu,
-                addr: IpAddr::V6(daddr),
-                port: dport,
-                ..Default::default()
-            };
-            if let Some(eskb) = crate::net::errqueue::err_skb(&[], ee) {
-                self.sk.queue_err(eskb);
-            }
-        }
+        af_inet6::ipv6_local_error(&self.sk, self.inet6(), errno, daddr, dport, mtu);
     }
 
     /// May `len` bytes go out as a native IPv6 GSO datagram (Linux
@@ -741,7 +726,7 @@ impl UdpSock {
     /// Build and send one native IPv6 UDP datagram (or GSO skb when
     /// `d.gso > 0 && data.len() > d.gso`; Linux `udp_v6_send_skb`). The
     /// device's or neighbour's `ENOBUFS` is the sender's only with
-    /// `IPV6_RECVERR` ([`send_err`]); no memory for the datagram is
+    /// `IPV6_RECVERR` ([`af_inet::send_err`]); no memory for the datagram is
     /// `ENOBUFS` (Linux sock_alloc_send_skb through ip6_make_skb).
     fn send_out6(
         &self,
@@ -826,7 +811,7 @@ impl UdpSock {
                 // Linux ip6_send_skb, then udp_v6_send_skb and
                 // udpv6_sendmsg's count of the ENOBUFS it returns
                 mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
-                let e = send_err(e, inet6.flag(ip6f::RECVERR));
+                let e = af_inet::send_err(e, inet6.flag(ip6f::RECVERR));
                 if e.is_none_or(|e| e == KernelError::NoBufferSpace) {
                     mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
                 }
@@ -1073,7 +1058,7 @@ impl UdpSock {
             Err(e) => {
                 let mib = &self.sk.net.mib;
                 mib.out_discard();
-                match send_err(e, recverr) {
+                match af_inet::send_err(e, recverr) {
                     Some(e) => Err(e),
                     None => {
                         mib.udp.inc(UDP_MIB_SNDBUFERRORS);
@@ -1395,7 +1380,7 @@ impl UdpSock {
             return Err(KernelError::MessageTooLong);
         }
         let gso = self.cmsg_gso(&m.control)?;
-        let c = tx_cmsgs(&self.sk, &m.control)?;
+        let c = af_inet::tx_cmsgs(&self.sk, &m.control)?;
         let data = m.data.take(len)?;
         let a = self.addr();
         let oif = if c.oif != 0 {
@@ -1639,83 +1624,6 @@ impl UdpSock {
         self.append(&mut g.cork, &payload, len + UDP_HLEN, corkreq)?;
         Ok(len)
     }
-}
-
-/// What the sender sees of a send that failed past building the
-/// datagram (Linux `udp_send_skb`, `raw_sendmsg`): `ENOBUFS` (a full device
-/// queue) is swallowed (`None`) unless `IP_RECVERR` asks for errors.
-pub fn send_err(e: KernelError, recverr: bool) -> Option<KernelError> {
-    (e != KernelError::NoBufferSpace || recverr).then_some(e)
-}
-
-/// Per-message parameters from `sendmsg` control data (Linux
-/// `ip_cmsg_send`: `IP_RETOPTS`, `IP_PKTINFO`, `IP_TTL`, `IP_TOS`,
-/// `IP_PROTOCOL`, and `__sock_cmsg_send`'s `SO_MARK` and `SO_PRIORITY`).
-#[derive(Default)]
-pub struct TxCmsg {
-    pub oif: u32,
-    pub saddr: Ipv4Addr,
-    pub ttl: Option<u8>,
-    pub tos: Option<u8>,
-    /// `IP_PROTOCOL`: what an `IP_HDRINCL` packet is routed as
-    pub protocol: Option<u8>,
-    /// `SO_MARK` and `SO_PRIORITY` (Linux `ipc->sockc`)
-    pub sockc: SockCm,
-    /// `IP_RETOPTS`: options for this datagram (Linux `ipc->opt`)
-    pub opt: Option<crate::net::inet::options::IpOptions>,
-}
-
-impl TxCmsg {
-    /// The datagram's options to `daddr`: the message's, else the socket's.
-    pub fn opt(&self, inet: &Inet, daddr: Ipv4Addr) -> Option<ipv4::TxOpt> {
-        ipv4::TxOpt::of(self.opt.or_else(|| inet.options()), daddr)
-    }
-}
-
-/// The parameters of a send on `sk` with control data `c`
-pub fn tx_cmsgs(sk: &Sock, c: &[u8]) -> Result<TxCmsg, KernelError> {
-    let mut t = TxCmsg {
-        sockc: SockCm::new(sk),
-        ..Default::default()
-    };
-    for r in cmsgs(c) {
-        let (level, ty, d) = r?;
-        if level == SOL_SOCKET {
-            t.sockc.set(ty, d)?;
-            continue;
-        }
-        if level != SOL_IP {
-            continue;
-        }
-        let int = |min| match <[u8; 4]>::try_from(d).map(i32::from_ne_bytes) {
-            Ok(v) if (min..=255).contains(&v) => Ok(v as u8),
-            _ => Err(KernelError::InvalidArgument),
-        };
-        match ty {
-            af_inet::IP_RETOPTS => {
-                let n = d.len().min(crate::net::inet::options::MAX_OPTLEN);
-                t.opt = Some(af_inet::options_get(&sk.net, &d[..n])?);
-            }
-            IP_PKTINFO => {
-                if d.len() != 12 {
-                    return Err(KernelError::InvalidArgument);
-                }
-                t.oif = u32::from_ne_bytes([d[0], d[1], d[2], d[3]]);
-                t.saddr = Ipv4Addr::from_be_bytes([d[4], d[5], d[6], d[7]]);
-            }
-            IP_TTL => {
-                t.ttl = Some(int(1)?);
-            }
-            IP_TOS => {
-                let v = if let [v] = d { *v } else { int(0)? };
-                t.tos = Some(v);
-                t.sockc.priority = rt_tos2priority(v);
-            }
-            af_inet::IP_PROTOCOL => t.protocol = Some(int(1)?),
-            _ => return Err(KernelError::InvalidArgument),
-        }
-    }
-    Ok(t)
 }
 
 impl ProtoOps for UdpSock {
@@ -2567,17 +2475,6 @@ mod tests {
         };
         let n = s.recvmsg(&mut m, crate::net::msg::MSG_DONTWAIT)?;
         Ok((n, m.name))
-    }
-
-    /// Linux `udp_send_skb`: a send's `ENOBUFS` is the sender's only with
-    /// `IP_RECVERR`; other errors always are.
-    #[test]
-    fn enobufs_swallowed() {
-        let nb = KernelError::NoBufferSpace;
-        assert_eq!(send_err(nb, false), None);
-        assert_eq!(send_err(nb, true), Some(nb));
-        let u = KernelError::HostUnreachable;
-        assert_eq!(send_err(u, false), Some(u));
     }
 
     /// `SO_ATTACH_FILTER` (`filter_trim_cap`) filters incoming IPv6 UDP packets

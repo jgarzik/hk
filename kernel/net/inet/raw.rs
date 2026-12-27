@@ -61,7 +61,7 @@ use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, shut_bits,
 };
 use crate::net::uapi::{Family, IPPROTO_ICMPV6, IPPROTO_MAX, IPPROTO_MH, IPPROTO_RAW, RouteType};
-use crate::net::{IpAddr, NetNamespace, udp};
+use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
 use crate::util::error::KernelError;
@@ -399,7 +399,7 @@ impl RawSock {
         rt: &route::Rtable,
         data: &[u8],
         confirm: bool,
-        c: &udp::TxCmsg,
+        c: &af_inet::TxCmsg,
     ) -> Result<(), KernelError> {
         let mtu = self.hdrinc_size(inet, rt, data.len())?;
         // Linux raw_send_hdrinc's error path past the size checks
@@ -411,7 +411,7 @@ impl RawSock {
 
     /// A send that failed on the way out: `ENOBUFS` only with `IP_RECVERR`.
     fn send_err4(&self, inet: &Inet, e: KernelError) -> Result<(), KernelError> {
-        udp::send_err(e, inet.flag(ipf::RECVERR)).map_or(Ok(()), Err)
+        af_inet::send_err(e, inet.flag(ipf::RECVERR)).map_or(Ok(()), Err)
     }
 
     /// Append `data` to the IPv4 packet being corked, `new` if there is none,
@@ -540,7 +540,7 @@ impl RawSock {
         data: &[u8],
         mtu: usize,
         confirm: bool,
-        c: &udp::TxCmsg,
+        c: &af_inet::TxCmsg,
     ) -> Result<(), KernelError> {
         let ihl = ((data[0] & 0x0f) as usize) * 4;
         if ihl > data.len() || ihl < IP_HLEN_MIN {
@@ -584,7 +584,7 @@ impl RawSock {
             return Err(KernelError::OperationNotSupported);
         }
         let daddr = self.dest4(inet, m)?;
-        let c = udp::tx_cmsgs(&self.sk, &m.control)?;
+        let c = af_inet::tx_cmsgs(&self.sk, &m.control)?;
         let a = inet.get();
         let oif = if c.oif != 0 {
             c.oif
