@@ -88,7 +88,7 @@ resident kernel image:
 
 - **Architecture support**: boot entry, paging/MMU, traps, SMP bring-up,
   interrupt controller and timer primitives, early boot console.
-- **Core subsystems**: `kernel/mm/` (`alloc/`, `pgtable/`, `vma/` with
+- **Core subsystems**: `kernel/mm/` (`alloc/`, `dma/`, `pgtable/`, `vma/` with
   red-black tree `VmaMap` and `Weak<Vma>` rmap, `cache/`, `reclaim/`),
   `kernel/task/` (`sched/`), `kernel/syscall.rs` (declarative
   `define_syscalls!` table with typed dispatch and Spectre v1 clamp),

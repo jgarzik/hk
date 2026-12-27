@@ -26,11 +26,11 @@ use super::{flip, ioctl, jobctrl, n_tty, pty};
 
 /// Writers are woken when fewer bytes than this are queued (Linux
 /// `WAKEUP_CHARS`).
-pub use hk_abi::drv::HK_TTY_WAKEUP_CHARS as WAKEUP_CHARS;
+pub(super) use hk_abi::drv::HK_TTY_WAKEUP_CHARS as WAKEUP_CHARS;
 
 /// `closing_wait` sentinel meaning do not wait for output to drain on
 /// close (Linux `uapi/linux/serial.h`).
-pub const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
+pub(super) const ASYNC_CLOSING_WAIT_NONE: u16 = 65535;
 
 /// `struct serial_struct` (Linux `uapi/linux/serial.h`), `TIOCGSERIAL` and
 /// `TIOCSSERIAL`.

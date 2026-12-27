@@ -58,7 +58,7 @@ impl PortIo for Ports {
 }
 
 /// Record the ACPI power management info (boot, after table parsing)
-pub fn init(info: &PowerInfo) {
+pub(super) fn init(info: &PowerInfo) {
     POWER.call_once(|| Power {
         pm: info.pm,
         s5: info.s5,

@@ -2823,7 +2823,7 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   before it, none of which is spun on with interrupts off). arm64
   flushes never wait on another CPU's software.
 
-#### Cross-CPU Calls (smp.rs; arch/{x86_64,aarch64}/ipi.rs)
+#### Cross-CPU Calls (smp.rs; arch/x86_64/apic/ipi.rs, arch/aarch64/ipi.rs)
 
 No lock (Linux kernel/smp.c): `smp_call_function_many(mask, func,
 info, wait)` runs `func(info)` on other CPUs from their call-function
@@ -5408,7 +5408,7 @@ holds `OUTPUT_LOCK`. The printk subsystem handles this with:
 if let Some(ref mut g) = self.guard {
     g.push(s.as_bytes());               // Normal path (stages under OUTPUT_LOCK)
 } else {
-    let _ = crate::kmsg::log_text(s.as_bytes(), true);
+    let _ = kmsg::log_text(s.as_bytes(), true);
     direct_serial_write(s.as_bytes());  // Panic fallback
     // during an oops: console::panic_flush(s.as_bytes())
 }
@@ -6106,10 +6106,10 @@ holds `OUTPUT_LOCK` or `CONSOLE_SEM`. The printk subsystem handles this with:
 if let Some(ref mut g) = self.guard {
     g.push(s.as_bytes());                        // Normal path with lock
 } else {
-    let _ = crate::kmsg::log_text(s.as_bytes(), true);
+    let _ = kmsg::log_text(s.as_bytes(), true);
     direct_serial_write(s.as_bytes());           // Panic fallback, no lock
     if OOPS_IN_PROGRESS.load(Ordering::Acquire) {
-        crate::console::panic_flush(s.as_bytes()); // Try-lock registered screen flush
+        console::panic_flush(s.as_bytes()); // Try-lock registered screen flush
     }
 }
 ```
@@ -7192,7 +7192,7 @@ Correct uses of atomics in hk:
 | `Mm` & `AddressSpace` (`mm/`) | `rss_pages`, `swap_ents`, `oom_skip`, `nrpages`, `wb_err`, `last_read_index`, `BG_LIMIT`/`DIRTY_LIMIT` | Lock-free counters/errseq and packed writeback limits; `last_read_index` stores only on change |
 | `Zone`, `Lruvec`, `SwapInfo`, `NUMA` (`mm/`) | `Lruvec.nr`, `SwapInfo.{inuse, flags}`, `TOTAL_SWAP_PAGES`, `CPU_NODE`, `NODE_ONLINE_MASK` | Single-writer `Sole::sole_add` under lock (`Lruvec.lock`, `SwapInfo.map`, `SWAP_INFO`); boot-immutable per-CPU `CPU_NODE` and `NODE_ONLINE_MASK` read lock-free |
 | `sync/` (`rcu`, `mutex`, `rwsem`, `waitqueue`, `lockdep`) | `GP_SEQ`, `Mutex.owner`, `RwSem.count`, `WaitEntry.wq`, `QSpinLock`/`QRwLock` words | Lock-free fast paths and RCU grace-period publication (Release/Acquire, `SeqCst` fence in `rcu::synchronize`); `GP_SEQ` uses single-writer store |
-| Top-level `kernel/*.rs` | `cpu::NR_CPU_IDS`, `irq::KSTAT`, `irq_work::{RAISED_LIST, LAZY_LIST, IrqWork.flags}`, `console::IN_KICK`, `uaccess` `pagefault_disabled`, `trace` event flags & `TP_PRINTK`/`DROPPED`, `system_state::STATE`, `cmdline::SAVED_LEN`, `ksysfs` `UEVENT_SEQNUM`, `power::C_A_D` | Lock-free MPSC llists + `PENDING`/`BUSY` state machine (`AcqRel` claim + `SeqCst` fence in `irq_work::single`); `SeqCst`/`Release` drain counter (`IN_KICK`) for global singleton `KICK_WORK`; Release/Acquire publication for `NR_CPU_IDS` and trace event flags; single-writer `Sole` for `KSTAT`/pagefault depth; Relaxed stats and boot-once flags |
+| Top-level `kernel/*.rs` & `printk/` | `cpu::NR_CPU_IDS`, `irq::KSTAT`, `irq_work::{RAISED_LIST, LAZY_LIST, IrqWork.flags}`, `printk::console::IN_KICK`, `uaccess` `pagefault_disabled`, `trace` event flags & `TP_PRINTK`/`DROPPED`, `system_state::STATE`, `cmdline::SAVED_LEN`, `ksysfs` `UEVENT_SEQNUM`, `power::C_A_D` | Lock-free MPSC llists + `PENDING`/`BUSY` state machine (`AcqRel` claim + `SeqCst` fence in `irq_work::single`); `SeqCst`/`Release` drain counter (`IN_KICK`) for global singleton `KICK_WORK`; Release/Acquire publication for `NR_CPU_IDS` and trace event flags; single-writer `Sole` for `KSTAT`/pagefault depth; Relaxed stats and boot-once flags |
 | `arch/` (`x86_64`, `aarch64`) | `MmContext.arch.id`, `CPU_ASIDS` (`PerCpu<AsidCpuSlot>`), `tlb_gen`, `cpumask`, `PerCpuCommon.preempt_count` | Release/Acquire ASID generation/publication, per-CPU `AsidCpuSlot` (`active` lock-free, `reserved`/`flush_pending` under `AsidAlloc.inner`), `SeqCst` `tlb_gen`, local unlocked `preempt_count` |
 | `time/` (`timer`, `hrtimer`, `cpu_timer`, `watchdog`, `time`) | `TimerList.pending`, `HrTimer.{base, pending}`, `SOFT_ACTIVATED`, `GroupCputimer.{active, sums, next}`, `Task.cpu_next`, `TimeKeeper` `SeqCount` + `spin::Once<ClockConfig>` | `Acquire`/`Release` on `HrTimer.base` (with `MIGRATION_BASE`) and `GroupCputimer.active`; `fetch_max` on `GroupCputimer.sums`; Relaxed pending/hint reads |
 | `ns/` (`common`, `net`, `user`, `inum`) | `NsCommon.{active, stashed, linked}`, `NetNamespace.{next_ifindex, dev_addr_genid}`, `NS_ID`, `memfd_noexec` | Lock-free active refcount and RCU-stashed dentry CAS; RTNL-serialized `Sole` for `next_ifindex`/`dev_addr_genid`; Release/Acquire sysctl flags |

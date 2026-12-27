@@ -1,4 +1,4 @@
-//! TTY and console (`tty/`, `console.rs`) exports for loadable `.ko` modules.
+//! TTY and console (`tty/`, `printk/console.rs`) exports for loadable `.ko` modules.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -16,7 +16,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi::*;
 use super::{DropCtx, device_arc_borrow, errno_to_err, owner_upgrade, set_err, str_from_raw};
 
-// TTY and Console (`tty/`, `console.rs`)
+// TTY and Console (`tty/`, `printk/console.rs`)
 
 struct ModTtyDriver {
     ops: HkTtyOps,

@@ -285,7 +285,7 @@ pub const HK_WQ_MEM_RECLAIM: u32 = 1 << 0;
 pub const HK_WQ_UNBOUND: u32 = 1 << 1;
 pub const HK_WQ_HIGHPRI: u32 = 1 << 2;
 
-/// DMA transfer direction (match `hw::dma::DmaDirection`).
+/// DMA transfer direction (match `mm::dma::DmaDirection`).
 pub const HK_DMA_TO_DEVICE: u32 = 0;
 pub const HK_DMA_FROM_DEVICE: u32 = 1;
 pub const HK_DMA_BIDIRECTIONAL: u32 = 2;

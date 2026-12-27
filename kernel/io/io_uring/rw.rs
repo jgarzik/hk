@@ -8,6 +8,8 @@
 //! - Buffered / stream / zero-length I/O tries a nonblocking `RwFlags::NOWAIT`
 //!   pass inline and returns `IssueResult::NeedAsync(req)` to punt to `io-wq`
 //!   on `WouldBlock` / `OperationNotSupported` (or immediately if `IOSQE_ASYNC`).
+//! - IOPOLL reaping (`poll_add`, `poll_once`, `iopoll_check`; Linux
+//!   `io_do_iopoll`) polls registered files for completed direct-I/O requests.
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -418,7 +420,7 @@ impl IoRing {
     /// `min` CQEs; it returns early with nothing in flight, on a signal
     /// (EINTR) or when the task should give up the CPU (0, as Linux on
     /// need_resched)
-    pub fn iopoll_check(&self, min: u32, consume_drop: bool) -> KernelResult<()> {
+    pub(super) fn iopoll_check(&self, min: u32, consume_drop: bool) -> KernelResult<()> {
         let min = min.min(self.rings.cq_entries());
         task_work_run();
         self.flush_overflow();

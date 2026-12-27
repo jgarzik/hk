@@ -8,8 +8,8 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 #[cfg(test)]
-pub mod builder;
-pub mod fdt;
+mod builder;
+pub(super) mod fdt;
 
 use self::fdt::{DeviceTree, Node};
 use super::cpu::MPIDR_HWID_BITMASK;

@@ -649,7 +649,7 @@ pub fn register_dynamic_console(
 }
 
 /// Lock-free panic-path flush hook registered by the VT console subsystem so
-/// `console.rs` and `printk.rs` have no direct dependency on `tty::vt`.
+/// `printk/console.rs` and `printk/mod.rs` have no direct dependency on `tty::vt`.
 static PANIC_FLUSH: spin::Once<fn(&[u8])> = spin::Once::new();
 
 /// Register a lock-free panic-path flush handler (called once during console

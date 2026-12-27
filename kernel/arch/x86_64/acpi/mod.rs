@@ -11,11 +11,11 @@
 //! above the identity-mapped region. We use ioremap to map tables before
 //! accessing them.
 
-pub mod aml;
-pub mod crs;
-pub mod hw;
-pub mod pnp;
-pub mod prt;
+pub(super) mod aml;
+mod crs;
+pub(super) mod hw;
+mod pnp;
+pub(super) mod prt;
 
 use self::aml::SleepType;
 use self::hw::{PmRegs, ResetReg, Space};
@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 
 /// ACPI fixed-hardware power state extracted from the FADT and DSDT/SSDTs.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct PowerInfo {
+pub(super) struct PowerInfo {
     /// The FADT's power management register blocks
     pub pm: PmRegs,
     /// SLP_TYP values for S5 (soft-off), from \_S5 in the DSDT/SSDTs
@@ -110,7 +110,7 @@ pub struct AcpiInfo {
     /// List of CPUs found
     pub cpus: Vec<CpuInfo>,
     /// Power management information (for shutdown/reboot)
-    pub power_info: Option<PowerInfo>,
+    pub(super) power_info: Option<PowerInfo>,
     /// I/O APIC controllers discovered from MADT
     pub ioapics: Vec<IoApicInfo>,
     /// Interrupt Source Overrides discovered from MADT
