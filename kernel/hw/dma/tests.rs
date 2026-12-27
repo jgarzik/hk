@@ -2,8 +2,8 @@ use super::*;
 use alloc::vec::Vec;
 use core::mem::size_of;
 
-/// Direct ops over 4MB of RAM either side of 4GB (leaked)
-fn split_ops() -> DirectDmaOps {
+/// Frame allocator over 4MB of RAM either side of 4GB (leaked)
+fn split_fa() -> &'static FrameAllocator {
     use crate::mm::alloc::page::Page;
     const PAGES: u64 = 1024;
     const LOW: u64 = (1 << 32) - PAGES * PAGE_SIZE;
@@ -14,7 +14,7 @@ fn split_ops() -> DirectDmaOps {
     let size = 2 * PAGES * PAGE_SIZE;
     fa.init_at(map, LOW, size);
     fa.free_range(LOW, LOW + size);
-    DirectDmaOps::new(fa)
+    fa
 }
 
 /// Coherent memory comes from where the device reaches it: below 4GB
@@ -22,21 +22,21 @@ fn split_ops() -> DirectDmaOps {
 #[test]
 fn coherent_frames_honour_the_mask() {
     use dma_mask::{DMA_BIT_MASK_32, DMA_BIT_MASK_64};
-    let ops = split_ops();
+    let fa = split_fa();
     for n in [1, 4, 5] {
         let end = n as u64 * PAGE_SIZE;
-        let p = ops.alloc_frames(DMA_BIT_MASK_32, n, Gfp::KERNEL).unwrap();
+        let p = alloc_frames(fa, DMA_BIT_MASK_32, n, Gfp::KERNEL).unwrap();
         assert!(
             p.as_u64() + end <= 1 << 32,
             "{n} frames at {:#x}",
             p.as_u64()
         );
-        let q = ops.alloc_frames(DMA_BIT_MASK_64, n, Gfp::KERNEL).unwrap();
+        let q = alloc_frames(fa, DMA_BIT_MASK_64, n, Gfp::KERNEL).unwrap();
         assert!(q.as_u64() >= 1 << 32, "{n} frames at {:#x}", q.as_u64());
-        ops.free_frames(p, n);
-        ops.free_frames(q, n);
+        free_frames(fa, p, n);
+        free_frames(fa, q, n);
     }
-    assert_eq!(ops.frame_alloc.free_frames(), 2048);
+    assert_eq!(fa.free_frames(), 2048);
 }
 
 /// A mask between 32 and 64 bits: the frames found first may be out
@@ -44,21 +44,18 @@ fn coherent_frames_honour_the_mask() {
 /// retry); a mask no RAM satisfies fails, and leaks nothing
 #[test]
 fn coherent_frames_retry_below_4gb() {
-    let ops = split_ops();
+    let fa = split_fa();
     // Reaches the first page above 4GB only
     let mask = (1 << 32) + PAGE_SIZE - 1;
-    let p = ops.alloc_frames(mask, 2, Gfp::KERNEL).unwrap();
+    let p = alloc_frames(fa, mask, 2, Gfp::KERNEL).unwrap();
     assert!(p.as_u64() < 1 << 32);
-    ops.free_frames(p, 2);
+    free_frames(fa, p, 2);
     assert_eq!(
-        ops.alloc_frames(dma_mask::DMA_BIT_MASK_24, 1, Gfp::KERNEL),
+        alloc_frames(fa, dma_mask::DMA_BIT_MASK_24, 1, Gfp::KERNEL),
         None
     );
-    assert_eq!(ops.frame_alloc.free_frames(), 2048);
+    assert_eq!(fa.free_frames(), 2048);
     // ZONE_DMA32 exhausted: no fallback to memory out of reach
-    while ops
-        .alloc_frames(dma_mask::DMA_BIT_MASK_32, 1, Gfp::KERNEL)
-        .is_some()
-    {}
-    assert_eq!(ops.frame_alloc.free_frames(), 1024);
+    while alloc_frames(fa, dma_mask::DMA_BIT_MASK_32, 1, Gfp::KERNEL).is_some() {}
+    assert_eq!(fa.free_frames(), 1024);
 }

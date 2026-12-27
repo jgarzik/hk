@@ -87,8 +87,6 @@ use crate::arch::{
     PowerOps, SmpOps, TimekeeperOps,
 };
 
-use crate::hw::dma::{DirectDmaOps, dma_init};
-
 /// Kernel heap: boot arena, then slab (host unit tests use the std
 /// allocator)
 #[cfg_attr(not(test), global_allocator)]
@@ -100,9 +98,6 @@ static FRAME_ALLOCATOR: mm::alloc::frame_alloc::FrameAllocator =
         &mm::alloc::frame_alloc::DMA32_PCP,
         &mm::alloc::frame_alloc::NORMAL_PCP,
     );
-
-/// Global DMA operations (direct mapping backend)
-static DIRECT_DMA_OPS: DirectDmaOps = DirectDmaOps::new(&FRAME_ALLOCATOR);
 
 /// NUMA topology from firmware (ACPI SRAT/SLIT on x86-64, DT
 /// numa-node-id on aarch64), else one node
@@ -178,7 +173,6 @@ fn boot_memory() {
     ALLOCATOR.slab_ready();
     printkln!("MEM: {} MB", FRAME_ALLOCATOR.stats().total_bytes >> 20);
 
-    dma_init(&DIRECT_DMA_OPS);
     crate::mm::pgtable::ioremap::init();
     // SAFETY: once, at boot, after ioremap is up and the boot framebuffer
     // is reserved

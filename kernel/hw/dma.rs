@@ -1,14 +1,13 @@
-//! DMA (Direct Memory Access) subsystem
+//! DMA (Direct Memory Access) subsystem (Linux `kernel/dma/direct.c`)
 //!
-//! Provides the kernel-side DMA backend used by loadable `.ko` drivers
-//! (`modules/hk_mod/dma.rs` holds the typed `DmaBox`, `DmaRing`, and
-//! `DmaMapping` wrappers).
+//! Provides the direct-mapped kernel DMA backend (`dma_addr == phys_addr`)
+//! used by loadable `.ko` drivers (`modules/hk_mod/dma.rs` holds the typed
+//! `DmaAddr`, `DmaBox`, `DmaRing`, and `DmaMapping` wrappers).
 //!
 //! Key concepts:
-//! - DMA addresses are not always equal to physical addresses (IOMMU can remap)
 //! - Devices have addressing limits (`dma_mask`) that must be respected
-//! - Coherent allocations (`dma_alloc_coherent_raw`) and streaming mappings
-//!   (`dma_map_single_raw` / `dma_unmap_single_raw`)
+//! - Coherent allocations (`dma_alloc_coherent_raw` / `dma_free_coherent_raw`)
+//!   and streaming mappings (`dma_map_single_raw` / `dma_unmap_single_raw`)
 //!
 //! A streaming mapping of a buffer the device does not reach goes through
 //! a bounce buffer (`hw::swiotlb`): what the device wrote is in the
@@ -20,19 +19,6 @@ use crate::arch::{CurrentArch, DmaSyncOps, phys_to_virt, virt_to_phys};
 use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::frame_alloc::FrameAllocator;
 use crate::mm::alloc::page_alloc::Gfp;
-
-/// DMA address type - what devices see.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(transparent)]
-pub struct DmaAddr(u64);
-
-impl DmaAddr {
-    /// Raw u64 value for programming hardware registers
-    #[inline]
-    pub const fn raw(self) -> u64 {
-        self.0
-    }
-}
 
 /// DMA transfer direction
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,305 +39,52 @@ pub mod dma_mask {
     /// 32-bit DMA mask (32-bit PCI, 4GB limit)
     pub const DMA_BIT_MASK_32: u64 = (1 << 32) - 1;
     /// 64-bit DMA mask (full 64-bit addressing)
+    #[cfg(test)]
     pub const DMA_BIT_MASK_64: u64 = !0u64;
 }
 
-/// DMA configuration for a device
-#[derive(Debug, Clone, Copy)]
-pub struct DmaConfig {
-    /// Mask for streaming DMA mappings
-    pub dma_mask: u64,
-    /// Mask for coherent allocations (often more restrictive)
-    pub coherent_dma_mask: u64,
-}
-
-impl Default for DmaConfig {
-    fn default() -> Self {
-        Self {
-            dma_mask: dma_mask::DMA_BIT_MASK_32,
-            coherent_dma_mask: dma_mask::DMA_BIT_MASK_32,
-        }
-    }
-}
-
-impl DmaConfig {
-    /// Create a 64-bit DMA capable config
-    pub fn new_64bit() -> Self {
-        Self {
-            dma_mask: dma_mask::DMA_BIT_MASK_64,
-            coherent_dma_mask: dma_mask::DMA_BIT_MASK_64,
-        }
-    }
-}
-
-/// Result of `DmaOps::alloc_coherent` - contains both CPU and DMA addresses.
-pub struct DmaCoherent {
-    cpu_addr: *mut u8,
-    dma_addr: DmaAddr,
-    size: usize,
-}
-
-// SAFETY: an owned coherent allocation; callers synchronize device access.
-unsafe impl Send for DmaCoherent {}
-// SAFETY: synchronization between CPUs and devices is the caller's responsibility.
-unsafe impl Sync for DmaCoherent {}
-
-/// Trait for pluggable DMA backends.
-pub trait DmaOps: Send + Sync {
-    /// Allocate coherent DMA memory with `gfp`.
-    fn alloc_coherent(
-        &self,
-        config: &DmaConfig,
-        size: usize,
-        align: usize,
-        gfp: Gfp,
-    ) -> Option<DmaCoherent>;
-
-    /// Free coherent DMA memory
-    fn free_coherent(&self, alloc: DmaCoherent);
-
-    /// Map a single buffer for streaming DMA.
-    ///
-    /// # Safety
-    /// `[cpu_addr, cpu_addr + size)` is allocated memory, and stays so, not
-    /// accessed against `direction`, until `unmap_single`.
-    unsafe fn map_single(
-        &self,
-        config: &DmaConfig,
-        cpu_addr: *const u8,
-        size: usize,
-        direction: DmaDirection,
-    ) -> Option<DmaAddr>;
-
-    /// Unmap a single buffer
-    ///
-    /// # Safety
-    /// `dma_addr` and `size` are those of a live `map_single` mapping
-    /// made with `direction`, which the device no longer uses; it is
-    /// unmapped once.
-    unsafe fn unmap_single(
-        &self,
-        config: &DmaConfig,
-        dma_addr: DmaAddr,
-        size: usize,
-        direction: DmaDirection,
+/// Convert a CPU (direct-map or kernel image) address to physical.
+/// Kernel stacks (`mm::alloc::vmstack`) and vmalloc blocks (`mm::alloc::vmalloc`) are
+/// rejected (Linux: no DMA from VMAP_STACK or vmalloc).
+fn cpu_to_phys(cpu_addr: *const u8) -> u64 {
+    assert!(
+        !crate::mm::alloc::vmstack::contains(cpu_addr as u64),
+        "DMA from a kernel stack: {:p}",
+        cpu_addr
     );
-
-    /// Sync buffer for CPU access (after device writes)
-    ///
-    /// # Safety
-    /// `[dma_addr, dma_addr + size)` lies within a live `map_single`
-    /// mapping made with `direction`, and the device is not writing it.
-    unsafe fn sync_for_cpu(
-        &self,
-        config: &DmaConfig,
-        dma_addr: DmaAddr,
-        size: usize,
-        direction: DmaDirection,
+    assert!(
+        !crate::mm::alloc::vmalloc::contains(cpu_addr as u64),
+        "DMA from vmalloc memory: {:p}",
+        cpu_addr
     );
-
-    /// Sync buffer for device access (before device reads)
-    ///
-    /// # Safety
-    /// As [`Self::sync_for_cpu`], and the CPU does not access the range
-    /// until the next `sync_for_cpu` or the unmap.
-    unsafe fn sync_for_device(
-        &self,
-        config: &DmaConfig,
-        dma_addr: DmaAddr,
-        size: usize,
-        direction: DmaDirection,
-    );
-
-    /// Largest streaming mapping a device with this mask is sure to get
-    /// (Linux `dma_max_mapping_size`)
-    fn max_mapping_size(&self, config: &DmaConfig) -> usize;
-
-    /// Backend name for debugging
-    fn name(&self) -> &'static str;
+    virt_to_phys(cpu_addr as u64)
 }
 
-/// Direct DMA backend where `dma_addr == phys_addr`.
-pub struct DirectDmaOps {
-    frame_alloc: &'static FrameAllocator,
-}
-
-impl DirectDmaOps {
-    /// Create a new direct DMA ops instance
-    pub const fn new(frame_alloc: &'static FrameAllocator) -> Self {
-        Self { frame_alloc }
-    }
-
-    /// Convert a CPU (direct-map or kernel image) address to physical.
-    /// Kernel stacks (`mm::alloc::vmstack`) and vmalloc blocks (`mm::alloc::vmalloc`) are
-    /// rejected (Linux: no DMA from VMAP_STACK or vmalloc).
-    fn cpu_to_phys(&self, cpu_addr: *const u8) -> u64 {
-        assert!(
-            !crate::mm::alloc::vmstack::contains(cpu_addr as u64),
-            "DMA from a kernel stack: {:p}",
-            cpu_addr
-        );
-        assert!(
-            !crate::mm::alloc::vmalloc::contains(cpu_addr as u64),
-            "DMA from vmalloc memory: {:p}",
-            cpu_addr
-        );
-        virt_to_phys(cpu_addr as u64)
-    }
-
-    fn check_mask(&self, phys: u64, mask: u64) -> bool {
-        phys <= mask
-    }
-
-    /// `n` contiguous frames (count 1 each) a device that addresses
-    /// `mask` reaches (Linux `__dma_direct_alloc_pages`).
-    fn alloc_frames(&self, mask: u64, n: usize, gfp: Gfp) -> Option<crate::mm::PhysAddr> {
-        let mut gfp = if mask <= dma_mask::DMA_BIT_MASK_32 {
-            gfp | Gfp::DMA32
-        } else {
-            gfp
-        };
-        loop {
-            let first = self.frame_alloc.alloc_contig_phys(n, gfp)?;
-            if self.check_mask(first.as_u64() + n as u64 * PAGE_SIZE - 1, mask) {
-                return Some(first);
-            }
-            self.free_frames(first, n);
-            if gfp.contains(Gfp::DMA32) {
-                return None;
-            }
-            gfp |= Gfp::DMA32;
+/// `n` contiguous frames (count 1 each) from `fa` that a device addressing
+/// `mask` can reach (Linux `__dma_direct_alloc_pages`).
+fn alloc_frames(fa: &FrameAllocator, mask: u64, n: usize, gfp: Gfp) -> Option<crate::mm::PhysAddr> {
+    let mut gfp = if mask <= dma_mask::DMA_BIT_MASK_32 {
+        gfp | Gfp::DMA32
+    } else {
+        gfp
+    };
+    loop {
+        let first = fa.alloc_contig_phys(n, gfp)?;
+        if first.as_u64() + n as u64 * PAGE_SIZE - 1 <= mask {
+            return Some(first);
         }
-    }
-
-    fn free_frames(&self, first: crate::mm::PhysAddr, n: usize) {
-        // SAFETY: `first` and `n` match a live `alloc_contig_phys` allocation
-        // owned by this `DirectDmaOps` instance, with no remaining accesses.
-        unsafe { self.frame_alloc.free_contig_phys(first, n) };
-    }
-}
-
-impl DmaOps for DirectDmaOps {
-    fn alloc_coherent(
-        &self,
-        config: &DmaConfig,
-        size: usize,
-        align: usize,
-        gfp: Gfp,
-    ) -> Option<DmaCoherent> {
-        if size == 0 || align > PAGE_SIZE as usize {
+        free_frames(fa, first, n);
+        if gfp.contains(Gfp::DMA32) {
             return None;
         }
-        let phys = self
-            .alloc_frames(
-                config.coherent_dma_mask,
-                size.div_ceil(PAGE_SIZE as usize),
-                gfp,
-            )?
-            .as_u64();
-        let cpu_addr = phys_to_virt(phys);
-        // SAFETY: freshly allocated contiguous frames cover `size` writable bytes.
-        unsafe {
-            core::ptr::write_bytes(cpu_addr, 0, size);
-        }
-        Some(DmaCoherent {
-            cpu_addr,
-            dma_addr: DmaAddr(phys),
-            size,
-        })
-    }
-
-    fn free_coherent(&self, alloc: DmaCoherent) {
-        self.free_frames(
-            crate::mm::PhysAddr::new(alloc.dma_addr.0),
-            alloc.size.div_ceil(PAGE_SIZE as usize),
-        );
-    }
-
-    unsafe fn map_single(
-        &self,
-        config: &DmaConfig,
-        cpu_addr: *const u8,
-        size: usize,
-        direction: DmaDirection,
-    ) -> Option<DmaAddr> {
-        if size == 0 {
-            return None;
-        }
-        let phys = self.cpu_to_phys(cpu_addr);
-        let last = phys.checked_add((size - 1) as u64)?;
-        if !swiotlb::force_bounce() && self.check_mask(last, config.dma_mask) {
-            CurrentArch::dma_map(cpu_addr, size, direction);
-            return Some(DmaAddr(phys));
-        }
-        // SAFETY: the caller's
-        let addr = unsafe { swiotlb::map(phys, size, config.dma_mask) }?;
-        CurrentArch::dma_map(phys_to_virt(addr), size, direction);
-        Some(DmaAddr(addr))
-    }
-
-    unsafe fn unmap_single(
-        &self,
-        _config: &DmaConfig,
-        dma_addr: DmaAddr,
-        size: usize,
-        direction: DmaDirection,
-    ) {
-        CurrentArch::dma_unmap(phys_to_virt(dma_addr.0), size, direction);
-        // SAFETY: the caller's mapping, ended once (this method's
-        // contract)
-        unsafe { swiotlb::unmap(dma_addr.0, size, direction) };
-    }
-
-    unsafe fn sync_for_cpu(
-        &self,
-        _config: &DmaConfig,
-        dma_addr: DmaAddr,
-        size: usize,
-        direction: DmaDirection,
-    ) {
-        CurrentArch::dma_sync_for_cpu(phys_to_virt(dma_addr.0), size, direction);
-        // SAFETY: the caller's live mapping (this method's contract)
-        unsafe { swiotlb::sync_for_cpu(dma_addr.0, size, direction) };
-    }
-
-    unsafe fn sync_for_device(
-        &self,
-        _config: &DmaConfig,
-        dma_addr: DmaAddr,
-        size: usize,
-        direction: DmaDirection,
-    ) {
-        // SAFETY: the caller's live mapping (this method's contract)
-        unsafe { swiotlb::sync_for_device(dma_addr.0, size, direction) };
-        CurrentArch::dma_sync_for_device(phys_to_virt(dma_addr.0), size, direction);
-    }
-
-    fn max_mapping_size(&self, config: &DmaConfig) -> usize {
-        swiotlb::max_mapping_size(config.dma_mask)
-    }
-
-    fn name(&self) -> &'static str {
-        "direct"
+        gfp |= Gfp::DMA32;
     }
 }
 
-// Global DMA API
-
-/// Global DMA operations backend.
-///
-/// Set once at boot, then read lock-free: map/unmap are callable from
-/// IRQ context (blk-mq dispatch and completion, doc/LOCKING.md 3.10).
-static DMA_OPS: spin::Once<&'static dyn DmaOps> = spin::Once::new();
-
-fn ops() -> Option<&'static dyn DmaOps> {
-    DMA_OPS.get().copied()
-}
-
-/// Initialize the DMA subsystem with a backend
-pub fn dma_init(ops: &'static dyn DmaOps) {
-    DMA_OPS.call_once(|| ops);
-    crate::printkln!("DMA: Initialized with {} backend", ops.name());
+fn free_frames(fa: &FrameAllocator, first: crate::mm::PhysAddr, n: usize) {
+    // SAFETY: `first` and `n` match a live `alloc_contig_phys` allocation
+    // owned by the caller on `fa`, with no remaining accesses.
+    unsafe { fa.free_contig_phys(first, n) };
 }
 
 /// A 32-bit device gets coherent memory below 4GB, one page and several,
@@ -426,12 +159,22 @@ pub fn dma_alloc_coherent_raw(
     align: usize,
     gfp: Gfp,
 ) -> Option<(*mut u8, u64)> {
-    let cfg = DmaConfig {
+    if size == 0 || align > PAGE_SIZE as usize {
+        return None;
+    }
+    let phys = alloc_frames(
+        &crate::FRAME_ALLOCATOR,
         dma_mask,
-        coherent_dma_mask: dma_mask,
-    };
-    let mem = ops()?.alloc_coherent(&cfg, size, align, gfp)?;
-    Some((mem.cpu_addr, mem.dma_addr.0))
+        size.div_ceil(PAGE_SIZE as usize),
+        gfp,
+    )?
+    .as_u64();
+    let cpu_addr = phys_to_virt(phys);
+    // SAFETY: freshly allocated contiguous frames cover `size` writable bytes.
+    unsafe {
+        core::ptr::write_bytes(cpu_addr, 0, size);
+    }
+    Some((cpu_addr, phys))
 }
 
 /// Free coherent DMA memory previously returned by [`dma_alloc_coherent_raw`].
@@ -439,14 +182,12 @@ pub fn dma_alloc_coherent_raw(
 /// # Safety
 /// `(cpu_addr, dma_addr, size)` must have been returned by
 /// `dma_alloc_coherent_raw` and no device or CPU access may remain.
-pub unsafe fn dma_free_coherent_raw(cpu_addr: *mut u8, dma_addr: u64, size: usize) {
-    if let Some(ops) = ops() {
-        ops.free_coherent(DmaCoherent {
-            cpu_addr,
-            dma_addr: DmaAddr(dma_addr),
-            size,
-        });
-    }
+pub unsafe fn dma_free_coherent_raw(_cpu_addr: *mut u8, dma_addr: u64, size: usize) {
+    free_frames(
+        &crate::FRAME_ALLOCATOR,
+        crate::mm::PhysAddr::new(dma_addr),
+        size.div_ceil(PAGE_SIZE as usize),
+    );
 }
 
 /// Sync a raw DMA address range for CPU access after device writes.
@@ -456,10 +197,9 @@ pub unsafe fn dma_free_coherent_raw(cpu_addr: *mut u8, dma_addr: u64, size: usiz
 /// [`dma_map_single_raw`] mapping made with `direction`, and the device
 /// is not writing it.
 pub unsafe fn dma_sync_for_cpu_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
-    if let Some(ops) = ops() {
-        // SAFETY: the caller's
-        unsafe { ops.sync_for_cpu(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction) };
-    }
+    CurrentArch::dma_sync_for_cpu(phys_to_virt(dma_addr), size, direction);
+    // SAFETY: the caller's live mapping (this function's contract).
+    unsafe { swiotlb::sync_for_cpu(dma_addr, size, direction) };
 }
 
 /// Sync a raw DMA address range for device access before device reads.
@@ -468,10 +208,9 @@ pub unsafe fn dma_sync_for_cpu_raw(dma_addr: u64, size: usize, direction: DmaDir
 /// As [`dma_sync_for_cpu_raw`], and the CPU does not access the range
 /// until it is synced for the CPU again or unmapped.
 pub unsafe fn dma_sync_for_device_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
-    if let Some(ops) = ops() {
-        // SAFETY: the caller's
-        unsafe { ops.sync_for_device(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction) };
-    }
+    // SAFETY: the caller's live mapping (this function's contract).
+    unsafe { swiotlb::sync_for_device(dma_addr, size, direction) };
+    CurrentArch::dma_sync_for_device(phys_to_virt(dma_addr), size, direction);
 }
 
 /// Map a raw buffer for streaming DMA respecting `dma_mask`.
@@ -485,22 +224,25 @@ pub unsafe fn dma_map_single_raw(
     size: usize,
     direction: DmaDirection,
 ) -> Option<u64> {
-    let cfg = DmaConfig {
-        dma_mask,
-        coherent_dma_mask: dma_mask,
-    };
-    // SAFETY: the caller's
-    unsafe { ops()?.map_single(&cfg, cpu_addr, size, direction) }.map(DmaAddr::raw)
+    if size == 0 {
+        return None;
+    }
+    let phys = cpu_to_phys(cpu_addr);
+    let last = phys.checked_add((size - 1) as u64)?;
+    if !swiotlb::force_bounce() && last <= dma_mask {
+        CurrentArch::dma_map(cpu_addr, size, direction);
+        return Some(phys);
+    }
+    // SAFETY: the caller's live buffer (this function's contract).
+    let addr = unsafe { swiotlb::map(phys, size, dma_mask) }?;
+    CurrentArch::dma_map(phys_to_virt(addr), size, direction);
+    Some(addr)
 }
 
 /// Largest streaming mapping a device that addresses `dma_mask` is sure
 /// to get (Linux `dma_max_mapping_size`): a driver's segment limit.
 pub fn dma_max_mapping_size_raw(dma_mask: u64) -> usize {
-    let cfg = DmaConfig {
-        dma_mask,
-        coherent_dma_mask: dma_mask,
-    };
-    ops().map_or(usize::MAX, |ops| ops.max_mapping_size(&cfg))
+    swiotlb::max_mapping_size(dma_mask)
 }
 
 /// Unmap a streaming DMA mapping previously created by [`dma_map_single_raw`].
@@ -510,10 +252,9 @@ pub fn dma_max_mapping_size_raw(dma_mask: u64) -> usize {
 /// `size` bytes and `direction`; the device no longer uses the mapping,
 /// which is unmapped once.
 pub unsafe fn dma_unmap_single_raw(dma_addr: u64, size: usize, direction: DmaDirection) {
-    if let Some(ops) = ops() {
-        // SAFETY: the caller's
-        unsafe { ops.unmap_single(&DmaConfig::new_64bit(), DmaAddr(dma_addr), size, direction) };
-    }
+    CurrentArch::dma_unmap(phys_to_virt(dma_addr), size, direction);
+    // SAFETY: the caller's mapping, ended once (this function's contract).
+    unsafe { swiotlb::unmap(dma_addr, size, direction) };
 }
 
 #[cfg(test)]

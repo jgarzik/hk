@@ -1827,12 +1827,6 @@ layout (file splits and moves), C6 redesign.
   (`arch/aarch64/dtb.rs`) are written during single-threaded boot and
   read-only after; `TODO.md` lists the set. Introduce one write-once
   cell (`spin::Once` or a small `BootOnce<T>`) and convert the list.
-- **hw: `DmaOps` is a speculative trait with a single implementor**
-  (C4). `DIRECT_DMA_OPS` (`hw/dma.rs`) is installed through the global
-  `DMA_OPS` by `dma_init` for an IOMMU backend that does not exist;
-  `DmaConfig` holds masks that are always equal. Linux:
-  kernel/dma/direct.c. Make the direct mapping functions the API, taking
-  a mask; delete the trait, the global, `dma_init` and `DmaConfig`.
 - **base: device model carries static and dynamic twins of each
   callback** (C4). `DeviceInfo` and `Device` (`base/core.rs`) hold
   `devnode`/`devnode_dyn`, `devtype`/`devtype_owned` and
