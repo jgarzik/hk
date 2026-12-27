@@ -990,8 +990,8 @@ fn mark_buffer_write_io_error(bh: &BufferHead) {
             // SAFETY: a locked buffer of a page in `m`: the teardown of
             // `m`'s inode waits for its lock before it drops `i_data`,
             // then its superblock
-            unsafe { filemap::mapping_set_error_raw(m, KernelError::Io) };
-        } else if let Some(i) = filemap::host_igrab(m) {
+            unsafe { filemap::mapping_set_error_raw(m.assume_live(), KernelError::Io) };
+        } else if let Some(i) = m.host_igrab() {
             // Not under I/O: a caller in thread context (an unlocked
             // buffer pins no inode), with a reference taken
             // SAFETY: the reference keeps the inode whole
@@ -1497,6 +1497,11 @@ pub fn mark_buffer_dirty(bh: &BufferHead) {
         // SAFETY: a page's buffer, its page held by the ring's reference
         // (a map buffer has no page and is never passed here)
         if let Some(m) = unsafe { filemap::folio_mapping(phys, &g) } {
+            // SAFETY: `mark_buffer_dirty` runs either under the page lock
+            // (file pages, which blocks `truncate_final` before `destroy_inode`)
+            // or on an open/mounted block device's live `bd_inode` (metadata
+            // buffers), so `m`'s host inode has not entered `destroy_inode`.
+            let m = unsafe { m.assume_live() };
             filemap::account_dirtied(m, phys);
             if let Some(inode) = filemap::host_inode(m) {
                 crate::fs::pageio::fs_writeback::mark_inode_dirty_pages(inode);

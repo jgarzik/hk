@@ -2496,6 +2496,45 @@ const _: () = {
 pub struct RcuInode<'g>(NonNull<Inode>, core::marker::PhantomData<&'g ()>);
 
 impl<'g> RcuInode<'g> {
+    /// Wrap a raw non-null `Inode` pointer read under an RCU read guard.
+    ///
+    /// # Safety
+    /// `ptr` must point to a valid `Inode` allocation whose memory stays
+    /// allocated for `'g` (e.g. an RCU grace period is held off by an
+    /// `RcuReadGuard` of lifetime `'g`).
+    #[inline]
+    pub unsafe fn from_raw(ptr: NonNull<Inode>) -> Self {
+        Self(ptr, core::marker::PhantomData)
+    }
+
+    /// Device ID for character/block devices (`rdev`, immutable after init).
+    #[inline]
+    pub fn rdev(self) -> DevId {
+        // SAFETY: `self.0` stays allocated for `'g`; `rdev` is `Copy` (`DevId`)
+        // with no drop glue and is immutable after init.
+        unsafe { (*self.0.as_ptr()).rdev }
+    }
+
+    /// Acquire a counted [`InodeRef`] unless eviction (`I_FREEING` /
+    /// `I_WILL_FREE`) has already begun (Linux `igrab`), without constructing
+    /// `&Inode`.
+    pub fn igrab(self) -> Option<InodeRef> {
+        let p = self.0.as_ptr();
+        // SAFETY: `self.0` stays allocated for `'g`; `i_count`, `i_lock`, and
+        // `i_state` have no drop glue and are untouched by `destroy_inode`.
+        unsafe {
+            if !refcount::inc_not_zero(&(*p).i_count) {
+                let _l = (*p).i_lock.lock();
+                if (*p).i_state.load(Ordering::Acquire) & (I_FREEING | I_WILL_FREE) != 0 {
+                    return None;
+                }
+                (*p).i_count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        // INVARIANT: the reference just taken
+        Some(InodeRef(self.0))
+    }
+
     /// File mode (type + permissions).
     #[inline]
     pub fn mode(self) -> InodeMode {

@@ -281,14 +281,6 @@ impl AddressSpace {
         self.host()?.superblock().map(alloc::sync::Arc::downgrade)
     }
 
-    /// The device number of its inode, if a device's (a block device's
-    /// cache): read with the mapping borrowed
-    pub fn host_rdev(&self) -> Option<crate::fs::chardev::DevId> {
-        self.host()
-            .map(|i| i.rdev)
-            .filter(|d| *d != crate::fs::chardev::DevId::null())
-    }
-
     pub fn aops(&self) -> &'static dyn Aops {
         self.a_ops.get().copied().unwrap_or(&NO_AOPS)
     }
@@ -525,21 +517,90 @@ pub fn folio_pos(phys: u64) -> u64 {
     page(phys).index() * PAGE_SIZE
 }
 
+/// RCU-borrowed view of an [`AddressSpace`] restricted to drop-glue-free
+/// fields (`host`, `wb_err`) so callers reading `folio->mapping` under an
+/// RCU read guard never construct `&AddressSpace` concurrently with
+/// `destroy_inode` dropping `Inode.i_data`.
+#[derive(Clone, Copy)]
+pub struct RcuMapping<'g>(
+    core::ptr::NonNull<AddressSpace>,
+    core::marker::PhantomData<&'g ()>,
+);
+
+impl<'g> RcuMapping<'g> {
+    /// Its host inode as a drop-glue-free [`RcuInode`] (`mapping->host`).
+    #[inline]
+    pub fn host_rcu(self) -> Option<crate::fs::inode::RcuInode<'g>> {
+        // SAFETY: `self.0` lies inside an `Inode` whose memory stays allocated
+        // for `'g`; `host` is `AtomicPtr<Inode>` (no drop glue, untouched by
+        // `AddressSpace::drop`).
+        let p = unsafe { (*self.0.as_ptr()).host.load(Ordering::Acquire) };
+        let nn = core::ptr::NonNull::new(p)?;
+        // SAFETY: `host` points to the owning `Inode` (set once by `set_aops`),
+        // whose memory stays allocated for `'g`.
+        Some(unsafe { crate::fs::inode::RcuInode::from_raw(nn) })
+    }
+
+    /// The device number of its host inode, if a device's (e.g. a block
+    /// device's cache).
+    #[inline]
+    pub fn host_rdev(self) -> Option<crate::fs::chardev::DevId> {
+        self.host_rcu()
+            .map(crate::fs::inode::RcuInode::rdev)
+            .filter(|d| *d != crate::fs::chardev::DevId::null())
+    }
+
+    /// Acquire a counted [`InodeRef`] on the host inode unless eviction has
+    /// already begun (Linux `igrab(mapping->host)`).
+    #[inline]
+    pub fn host_igrab(self) -> Option<InodeRef> {
+        self.host_rcu().and_then(crate::fs::inode::RcuInode::igrab)
+    }
+
+    /// Upgrade to a full `&'g AddressSpace` when the caller proves the host
+    /// inode has not entered `destroy_inode`.
+    ///
+    /// # Safety
+    /// The host inode's `destroy_inode` must not have begun dropping `i_data`
+    /// (nor may it begin for the duration of `'g`), e.g. the caller holds a
+    /// locked page or locked buffer of this mapping (which `truncate_final`
+    /// waits on before `destroy_inode`), or a mounted/open block device whose
+    /// `bd_inode` stays live.
+    #[inline]
+    pub unsafe fn assume_live(self) -> &'g AddressSpace {
+        // SAFETY: caller contract.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+/// Compile-time check that every field projected by [`RcuMapping`] has no
+/// drop glue.
+const _: () = {
+    const fn no_drop<T>(_: *const T) -> bool {
+        !core::mem::needs_drop::<T>()
+    }
+    let u = core::mem::MaybeUninit::<AddressSpace>::uninit();
+    let p = u.as_ptr();
+    // SAFETY: field places of `u`, never read.
+    assert!(no_drop(unsafe { &raw const (*p).host }));
+    // SAFETY: field place of `u`, never read.
+    assert!(no_drop(unsafe { &raw const (*p).wb_err }));
+};
+
 /// The page-cache mapping the page is in, if any (Linux
-/// folio->mapping), for the guard's life: a mapping is part of an
-/// inode, whose memory is freed a grace period after its teardown, and
-/// the teardown takes every page out first. As Linux, a caller that
-/// changes the mapping keeps the page from being truncated meanwhile.
+/// folio->mapping), as an [`RcuMapping`] for the guard's life: a mapping
+/// is part of an inode, whose memory is freed a grace period after its
+/// teardown, and the teardown takes every page out first.
 ///
 /// # Safety
 /// `phys` is a user or page-cache page that is not freed meanwhile:
 /// the caller holds a reference on it (its own, or the one the page's
 /// attached buffers hold). In any other page the mapping word is not
 /// an `AddressSpace`'s address.
-pub unsafe fn folio_mapping(
+pub unsafe fn folio_mapping<'g>(
     phys: u64,
-    _rcu: &crate::sync::rcu::RcuReadGuard,
-) -> Option<&AddressSpace> {
+    _rcu: &'g crate::sync::rcu::RcuReadGuard,
+) -> Option<RcuMapping<'g>> {
     let pg = page(phys);
     if pg.has_any_flag(PageFlags::ANON | PageFlags::SLAB) {
         return None;
@@ -548,11 +609,9 @@ pub unsafe fn folio_mapping(
     if key == 0 || key & 1 != 0 {
         return None;
     }
-    // SAFETY: a live page-cache page (the caller's contract), whose
-    // mapping word is its AddressSpace's address (`insert`), cleared
-    // before the inode holding it is torn down; read under the guard,
-    // the inode's memory outlives it (freed by RCU, `i_callback`)
-    Some(unsafe { &*crate::util::addr::word::<AddressSpace>(key).cast_const() })
+    let ptr = crate::util::addr::word::<AddressSpace>(key);
+    let nn = core::ptr::NonNull::new(ptr)?;
+    Some(RcuMapping(nn, core::marker::PhantomData))
 }
 
 /// Result of looking up one index in `AddressSpace.i_pages`
