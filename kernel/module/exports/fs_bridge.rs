@@ -239,7 +239,7 @@ impl ModuleInodeData {
 
     /// Invoke `drop_fn` once if a non-null module pointer is attached, clearing
     /// the slot atomically so `Drop` will not double-free it.
-    pub(super) fn drop_ptr(&self) {
+    fn drop_ptr(&self) {
         let p = self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null()
             && let Some(f) = self.drop_fn
@@ -398,7 +398,7 @@ impl ModuleFs {
         }
     }
 
-    pub(crate) fn call_get_block(
+    fn call_get_block(
         &self,
         inode: &Inode,
         iblock: u64,
@@ -417,7 +417,7 @@ impl ModuleFs {
         errno_to_result(rc)
     }
 
-    pub(crate) fn mmu_private_atomic<'a>(&self, inode: &'a Inode) -> Option<&'a AtomicU64> {
+    fn mmu_private_atomic<'a>(&self, inode: &'a Inode) -> Option<&'a AtomicU64> {
         let f = self.ops.mmu_private_ptr?;
         let p = f(core::ptr::from_ref(inode).cast::<HkInode>());
         if p.is_null() {
@@ -429,13 +429,13 @@ impl ModuleFs {
         }
     }
 
-    pub(crate) fn call_write_failed(&self, inode: &Inode, to: u64) {
+    fn call_write_failed(&self, inode: &Inode, to: u64) {
         if let Some(f) = self.ops.write_failed {
             f(core::ptr::from_ref(inode).cast::<HkInode>(), to);
         }
     }
 
-    pub(crate) fn call_post_write(
+    fn call_post_write(
         &self,
         inode: &Inode,
         start: u64,

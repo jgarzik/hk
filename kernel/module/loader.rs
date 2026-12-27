@@ -123,7 +123,7 @@ pub struct ResolvedSymbol {
 }
 
 /// Look up a symbol in kernel `__ksymtab` first, then in live modules.
-pub fn find_symbol(name: &str) -> Option<ResolvedSymbol> {
+fn find_symbol(name: &str) -> Option<ResolvedSymbol> {
     for ks in kernel_ksymtab() {
         if ks.name_str() == name {
             return Some(ResolvedSymbol {

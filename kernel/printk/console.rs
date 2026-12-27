@@ -157,7 +157,7 @@ impl RegisterOutcome {
 /// Global console registry (Linux `console_list`)
 ///
 /// The preferred (`CON_CONSDEV`) console always sits at index 0.
-pub struct ConsoleRegistry {
+struct ConsoleRegistry {
     consoles: [ConsoleEntry; MAX_CONSOLES],
     count: usize,
     /// A console was ever registered (early pre-console phase is over)
@@ -397,7 +397,7 @@ impl ConsoleRegistry {
     }
 
     /// Check if any consoles are registered
-    pub fn has_console(&self) -> bool {
+    fn has_console(&self) -> bool {
         self.count > 0
     }
 
@@ -887,7 +887,7 @@ fn proc_consoles(m: &mut SeqBuf) -> Result<(), crate::util::error::KernelError> 
 }
 
 /// Null console (`ttynull`, selected by `console=null` or `console=`)
-pub struct NullConsole;
+struct NullConsole;
 
 impl ConsoleDriver for NullConsole {
     fn name(&self) -> &str {
@@ -898,7 +898,7 @@ impl ConsoleDriver for NullConsole {
 }
 
 /// Static null console instance
-pub static NULL_CONSOLE: NullConsole = NullConsole;
+static NULL_CONSOLE: NullConsole = NullConsole;
 
 #[cfg(test)]
 #[path = "console_tests.rs"]

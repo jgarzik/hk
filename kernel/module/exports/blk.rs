@@ -255,11 +255,11 @@ fn mod_disk_ioctl(disk: &Disk, from: BdevOpen, cmd: u32, arg: u64) -> Result<i64
     }
 }
 
-pub(super) struct ModDiskHandle {
-    pub(super) bdev: Arc<BlockDevice>,
+struct ModDiskHandle {
+    bdev: Arc<BlockDevice>,
 }
 
-pub(super) fn queue_limits_from_abi(lim: HkQueueLimits) -> QueueLimits {
+fn queue_limits_from_abi(lim: HkQueueLimits) -> QueueLimits {
     let def = QueueLimits::default();
     QueueLimits {
         logical_block_size: if lim.logical_block_size != 0 {

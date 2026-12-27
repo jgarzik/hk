@@ -37,11 +37,11 @@ use crate::util::kalloc::try_arc;
 /// Ring size in bytes
 pub const LOG_BUF_LEN: usize = 1 << 17;
 /// Longest record text (Linux LOG_LINE_MAX: 1024 - 32)
-pub const LOG_LINE_MAX: usize = 992;
+const LOG_LINE_MAX: usize = 992;
 /// Longest formatted console line (`LOG_LINE_MAX` + trailing `'\n'`)
 pub const CONSOLE_LINE_MAX: usize = LOG_LINE_MAX + 1;
 /// Level of printk lines without one (Linux MESSAGE_LOGLEVEL_DEFAULT)
-pub const DEFAULT_LEVEL: u8 = 4;
+const DEFAULT_LEVEL: u8 = 4;
 /// syslog facility of user-written records (Linux LOG_USER)
 const LOG_USER: u8 = 1;
 /// Record header: len u16, text_len u16, pri u16, 2 pad, ts u64
@@ -58,7 +58,7 @@ pub struct Rec<'a> {
 }
 
 /// The record ring (Linux log_buf with log_first_idx/log_next_idx)
-pub struct LogBuf {
+pub(super) struct LogBuf {
     data: [u8; LOG_BUF_LEN],
     first_idx: usize,
     next_idx: usize,
@@ -90,7 +90,7 @@ impl LogBuf {
         self.first_idx
     }
 
-    pub fn next_idx(&self) -> usize {
+    fn next_idx(&self) -> usize {
         self.next_idx
     }
 
@@ -106,7 +106,7 @@ impl LogBuf {
     }
 
     /// True if at least one oldest record was dropped due to ring wrap-around
-    pub fn has_overflow(&self) -> bool {
+    fn has_overflow(&self) -> bool {
         self.first_seq > 0
     }
 
@@ -441,7 +441,7 @@ fn push_num(out: &mut Vec<u8>, mut n: u64, width: usize) {
 
 /// A record in /dev/kmsg form: `pri,seq,usec,-;text\n` (Linux
 /// info_print_ext_header + msg_print_ext_body)
-pub fn format_kmsg(r: &Rec<'_>, out: &mut Vec<u8>) {
+fn format_kmsg(r: &Rec<'_>, out: &mut Vec<u8>) {
     push_num(out, u64::from(r.pri), 0);
     out.push(b',');
     push_num(out, r.seq, 0);
@@ -498,13 +498,13 @@ const MAX_FMT: usize = 64 + 4 * LOG_LINE_MAX;
 /// Whether the caller may read the log (Linux check_syslog_permissions
 /// with dmesg_restrict = 1, CONFIG_SECURITY_DMESG_RESTRICT as in
 /// Ubuntu's kernel): CAP_SYSLOG, or the deprecated CAP_SYS_ADMIN
-pub fn syslog_read_allowed() -> bool {
+fn syslog_read_allowed() -> bool {
     use crate::task::{CAP_SYS_ADMIN, CAP_SYSLOG, capable};
     capable(CAP_SYSLOG) || capable(CAP_SYS_ADMIN)
 }
 
 /// syslog(2) SIZE_BUFFER
-pub fn syslog_size_buffer() -> usize {
+fn syslog_size_buffer() -> usize {
     LOG_BUF_LEN
 }
 
@@ -573,7 +573,7 @@ fn format_from(
 
 /// syslog(2) SIZE_UNREAD: bytes READ would return, counted under LOG
 /// from record headers (no copy, no formatting)
-pub fn syslog_size_unread() -> usize {
+fn syslog_size_unread() -> usize {
     let log = LOG.lock();
     // Linux: minus what a partial READ already returned
     let ((mut seq, mut idx), part) = log.syslog_pos();
@@ -587,7 +587,7 @@ pub fn syslog_size_unread() -> usize {
 }
 
 /// syslog(2) CLEAR: later READ_ALL starts after the current records
-pub fn syslog_clear() {
+fn syslog_clear() {
     let mut log = LOG.lock();
     log.clear = (log.buf.next_seq(), log.buf.next_idx());
 }
@@ -598,7 +598,7 @@ pub fn syslog_clear() {
 /// READ_CLEAR clears what `put` took and no more (Linux
 /// syslog_print_all: clear_seq is the record the copy stopped at), so
 /// a copy that faults loses nothing.
-pub fn syslog_read_all(
+fn syslog_read_all(
     len: usize,
     clear: bool,
     put: impl FnMut(&[u8]) -> Result<(), KernelError>,
@@ -662,7 +662,7 @@ fn syslog_piece(
 /// Linux moves syslog_seq before its copy_to_user: no reader gets it
 /// twice, and one whose copy faults has consumed that piece and no
 /// later one (EFAULT only if it was the first).
-pub fn syslog_read(
+fn syslog_read(
     len: usize,
     mut put: impl FnMut(&[u8]) -> Result<(), KernelError>,
 ) -> Result<usize, KernelError> {
@@ -788,9 +788,9 @@ fn next_record(u: &KmsgUser, room: usize, out: &mut Vec<u8>) -> Result<Option<u6
 }
 
 /// /dev/kmsg file operations (Linux devkmsg_fops)
-pub struct KmsgFileOps;
+struct KmsgFileOps;
 
-pub static KMSG_FILE_OPS: KmsgFileOps = KmsgFileOps;
+static KMSG_FILE_OPS: KmsgFileOps = KmsgFileOps;
 
 impl crate::fs::FileOps for KmsgFileOps {
     fn open(&self, file: &crate::fs::File) -> Result<(), KernelError> {
@@ -951,7 +951,7 @@ impl crate::fs::chardev::CharDevice for KmsgCharDevice {
 // syslog syscall - Kernel logging operations
 
 /// Syslog action codes (from Linux include/linux/syslog.h)
-pub mod syslog_action {
+mod syslog_action {
     /// Close the log (nop for us)
     pub const SYSLOG_ACTION_CLOSE: i32 = 0;
     /// Open the log (nop for us)

@@ -55,13 +55,13 @@ fn section_bytes<'a>(data: &'a [u8], sh: &Elf64Shdr) -> Result<&'a [u8], KernelE
 }
 
 /// Parsed `.modinfo` metadata.
-pub struct ModInfo {
-    pub name: Option<String>,
-    pub vermagic: Option<String>,
+struct ModInfo {
+    name: Option<String>,
+    vermagic: Option<String>,
 }
 
 /// Parse NUL-separated `key=value` entries from `.modinfo` (Linux `get_modinfo`).
-pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
+fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
     let mut info = ModInfo {
         name: None,
         vermagic: None,
@@ -90,7 +90,7 @@ pub fn parse_modinfo(sec: &[u8]) -> Result<ModInfo, KernelError> {
 
 /// Check vermagic compatibility (Linux `same_magic`: if CRCs are present, the
 /// leading release token may differ; otherwise exact match).
-pub fn vermagic_matches(mod_magic: &str, kernel_magic: &str, has_crcs: bool) -> bool {
+fn vermagic_matches(mod_magic: &str, kernel_magic: &str, has_crcs: bool) -> bool {
     if has_crcs {
         let a = mod_magic
             .find(' ')

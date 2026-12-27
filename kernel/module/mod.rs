@@ -13,7 +13,7 @@
 mod abi_check;
 pub mod elf;
 pub mod exports;
-pub mod kmod;
+mod kmod;
 pub mod loader;
 pub mod mem;
 pub mod syscall;
