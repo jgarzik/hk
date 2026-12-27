@@ -283,7 +283,7 @@ fn issue_async_dio(mut req: IoReq, file: &FileRef) -> IssueResult {
         Err(e) => return done(Err(e)),
     };
     if req.ring.iopoll
-        && let Err(e) = tctx.note_polled(&req.ring)
+        && let Err(e) = tctx.note_ring(&req.ring)
     {
         return done(Err(e));
     }

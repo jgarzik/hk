@@ -38,6 +38,7 @@ use super::{IoRing, Submit};
 use crate::fs::FileRef;
 use crate::io::poll::{
     POLLERR, POLLHUP, PollCaller, PollConsumer, PollOwner, PollQueue, PollReg, PollWakeAction,
+    WakeCoalescer,
 };
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{IrqSpinlock, Mutex};
@@ -49,14 +50,10 @@ use crate::util::list::{ArcList, Link};
 /// IRQ-safe wake/completion state of one armed [`PollArm`].
 #[derive(Default)]
 struct PollArmState {
-    /// Completion work item is queued or running on `SYSTEM_WQ`.
-    scheduled: bool,
-    /// Another matching wakeup arrived while `scheduled` was true.
-    resched: bool,
+    /// Shared wakeup-to-workqueue coalescing and cancellation state.
+    work_st: WakeCoalescer,
     /// Final CQE (ready or `-ECANCELED`) has already been claimed.
     completed: bool,
-    /// Cancelled via `POLL_REMOVE`, `ASYNC_CANCEL`, or ring teardown.
-    cancelled: bool,
     /// Single-shot wakeup returned `PollWakeAction::Remove` with a keyed mask.
     removed_by_wake: bool,
     /// Accumulated keyed event bits delivered by `wake(key)`.
@@ -342,7 +339,7 @@ impl PollArm {
         }
         let (action, should_queue) = {
             let mut st = self.st.lock();
-            if st.completed || st.cancelled {
+            if st.completed || st.work_st.is_cancelled() {
                 return PollWakeAction::Remove;
             }
             st.woken_key |= key;
@@ -352,13 +349,7 @@ impl PollArm {
             } else {
                 PollWakeAction::Keep
             };
-            let should_queue = if st.scheduled {
-                st.resched = true;
-                false
-            } else {
-                st.scheduled = true;
-                true
-            };
+            let should_queue = st.work_st.schedule();
             (action, should_queue)
         };
         if should_queue {
@@ -405,7 +396,7 @@ impl PollArm {
             } else {
                 st.completed = true;
                 if mark_cancelled {
-                    st.cancelled = true;
+                    st.work_st.mark_cancelled();
                 }
                 true
             }
@@ -445,7 +436,7 @@ impl PollArm {
 
     #[cfg(test)]
     pub(super) fn is_scheduled(&self) -> bool {
-        self.st.lock().scheduled
+        self.st.lock().work_st.is_scheduled()
     }
 }
 
@@ -465,7 +456,7 @@ pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
 
     let (post_mask, finish_single, requeue) = {
         let mut st = arm.st.lock();
-        if st.completed || st.cancelled {
+        if st.completed || st.work_st.is_cancelled() {
             return;
         }
         let woken_key = core::mem::replace(&mut st.woken_key, 0);
@@ -477,23 +468,12 @@ pub(super) fn poll_complete_work(arm: &Arc<PollArm>) {
             0
         };
         if eff_mask == 0 {
-            if st.resched {
-                st.resched = false;
-                (0, false, true)
-            } else {
-                st.scheduled = false;
-                (0, false, false)
-            }
+            (0, false, st.work_st.finish_or_resched())
         } else if arm.multishot {
-            let requeue = st.resched;
-            st.resched = false;
-            if !requeue {
-                st.scheduled = false;
-            }
-            (eff_mask, false, requeue)
+            (eff_mask, false, st.work_st.finish_or_resched())
         } else {
             st.completed = true;
-            st.scheduled = false;
+            st.work_st.finish_done();
             (eff_mask, true, false)
         }
     };
@@ -596,7 +576,7 @@ pub(super) fn issue_poll_add_with_tail(
             Err(e) => return done(Err(e)),
         },
     };
-    if let Err(e) = owner_tctx.note_armed(&req.ring) {
+    if let Err(e) = owner_tctx.note_ring(&req.ring) {
         return done(Err(e));
     }
 

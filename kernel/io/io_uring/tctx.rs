@@ -42,19 +42,11 @@ pub struct Tctx {
     inflight: AtomicU32,
     /// Woken when `inflight` drops to zero
     idle: WaitQueue,
-    /// IOPOLL rings it issued polled requests on: nothing but polling
-    /// ends those, so `cancel` polls them (Linux io_uring_cancel_generic
-    /// -> io_iopoll_try_reap_events). A sleeping lock: noted at submit
-    /// and walked by the cancel's polls, thread context (Linux keeps
-    /// tctx->xa changed only by its task); -> `IoRing.poll_files`
-    polled: crate::sync::Mutex<KVec<Weak<IoRing>>>,
-    /// Rings where this task has (or had) deferred (`IOSQE_IO_DRAIN`)
-    /// requests so `cancel` can drain and cancel them on exit/exec.
-    deferred: crate::sync::Mutex<KVec<Weak<IoRing>>>,
-    /// Rings where this task has armed `POLL_ADD` or `TIMEOUT` requests so
-    /// `cancel` can disarm and cancel them on exit/exec (leaf mutex; taken
-    /// only to register/drain the list, never held across ring cancellation).
-    armed: crate::sync::Mutex<KVec<Weak<IoRing>>>,
+    /// Rings this task has submitted IOPOLL, deferred (`IOSQE_IO_DRAIN`),
+    /// `POLL_ADD`, or `TIMEOUT` work on (Linux `tctx->xa`). Strict leaf
+    /// mutex: taken only to register a ring or take the list without
+    /// allocation in `cancel`, never held across any ring lock.
+    rings: crate::sync::Mutex<KVec<Weak<IoRing>>>,
     /// Its io-wq, made by its first request that needs one and gone at
     /// exit or exec (Linux tctx->io_wq, tctx->in_cancel)
     io_wq: WqSlot<IoWq>,
@@ -200,9 +192,7 @@ impl Tctx {
             cb: cb.clone(),
             inflight: AtomicU32::new(0),
             idle: WaitQueue::new(),
-            polled: crate::sync::Mutex::new(KVec::new()),
-            deferred: crate::sync::Mutex::new(KVec::new()),
-            armed: crate::sync::Mutex::new(KVec::new()),
+            rings: crate::sync::Mutex::new(KVec::new()),
             io_wq: WqSlot::new(),
         })?;
         // Named weakly: a queued callback never keeps the context alive
@@ -266,46 +256,10 @@ impl Tctx {
         }
     }
 
-    /// Note that the task issued polled requests on `r`
-    pub fn note_polled(&self, r: &Arc<IoRing>) -> KernelResult<()> {
-        note_live(&mut self.polled.lock(), r)
-    }
-
-    /// Note that the task has deferred (`IOSQE_IO_DRAIN`) requests on `r`
-    pub fn note_deferred(&self, r: &Arc<IoRing>) -> KernelResult<()> {
-        note_live(&mut self.deferred.lock(), r)
-    }
-
-    /// Note that the task armed a `POLL_ADD` or `TIMEOUT` request on `r`
-    pub fn note_armed(&self, r: &Arc<IoRing>) -> KernelResult<()> {
-        note_live(&mut self.armed.lock(), r)
-    }
-
-    /// End the requests of this task a drain holds back that `scope`
-    /// ends, across the rings it submitted to (Linux
-    /// io_cancel_defer_files): all at its group's exit or an exec, so
-    /// none survives the exec; at a lone thread's exit those that hold
-    /// an io_uring file
-    fn cancel_deferred(&self, scope: Scope) {
-        let mut l = self.deferred.lock();
-        prune(&mut l);
-        for r in l.iter().filter_map(Weak::upgrade) {
-            r.cancel_tctx_deferred(self, scope != Scope::Thread);
-        }
-    }
-
-    /// Cancel the armed `PollArm` and `TimeoutArm` requests of this task
-    /// that `scope` ends, across the rings it submitted to (Linux
-    /// `io_uring_try_cancel_requests`: io_poll_remove_all,
-    /// io_kill_timeouts). Drains `self.armed` without allocation and
-    /// releases the lock before touching any ring lock (keeps
-    /// `Tctx.armed` a strict leaf).
-    fn cancel_armed(&self, scope: Scope) {
-        let rings = core::mem::replace(&mut *self.armed.lock(), KVec::new());
-        for r in rings.into_vec().into_iter().filter_map(|w| w.upgrade()) {
-            super::poll::cancel_tctx_polls(&r, self, scope != Scope::Thread);
-            super::timeout::cancel_tctx_timeouts(&r, self, scope == Scope::Exec);
-        }
+    /// Note that the task has IOPOLL, deferred, or armed requests on `r`
+    /// (Linux `io_uring_add_tctx_node`).
+    pub fn note_ring(&self, r: &Arc<IoRing>) -> KernelResult<()> {
+        note_live(&mut self.rings.lock(), r)
     }
 
     /// Whether its task exits, has exited, or is in an exec's cancel:
@@ -323,18 +277,6 @@ impl Tctx {
         }
     }
 
-    /// Poll the IOPOLL rings the task issued on, once; rings gone are
-    /// dropped from the list
-    fn poll_rings(&self) {
-        // Walked in place (Linux xa_for_each over tctx->xa): the list is
-        // a sleeping lock and a ring's drop never touches it
-        let mut l = self.polled.lock();
-        prune(&mut l);
-        for r in l.iter().filter_map(Weak::upgrade) {
-            r.poll_once();
-        }
-    }
-
     /// End what `scope` ends, then finish requests until none of the
     /// task's is in flight, polling its IOPOLL rings meanwhile (the
     /// task goes on after an exec)
@@ -346,11 +288,22 @@ impl Tctx {
         if let Some(wq) = self.io_wq.cancel_start() {
             wq.cancel();
         }
-        self.cancel_deferred(scope);
-        self.cancel_armed(scope);
+        // Take the ring list once without allocation and release `self.rings`
+        // before touching any ring lock (keeps `Tctx.rings` a strict leaf).
+        let mut rings = core::mem::replace(&mut *self.rings.lock(), KVec::new());
+        prune(&mut rings);
+        for r in rings.iter().filter_map(Weak::upgrade) {
+            r.cancel_tctx_deferred(self, scope != Scope::Thread);
+            super::poll::cancel_tctx_polls(&r, self, scope != Scope::Thread);
+            super::timeout::cancel_tctx_timeouts(&r, self, scope == Scope::Exec);
+        }
         loop {
             task_work_run();
-            self.poll_rings();
+            for r in rings.iter().filter_map(Weak::upgrade) {
+                if r.iopoll {
+                    r.poll_once();
+                }
+            }
             self.run();
             if self.inflight.load(Ordering::Acquire) == 0 {
                 break;

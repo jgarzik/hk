@@ -311,7 +311,7 @@ pub(super) fn issue_timeout_with_tail(
             Err(e) => return done(Err(e)),
         },
     };
-    if let Err(e) = owner_tctx.note_armed(&req.ring) {
+    if let Err(e) = owner_tctx.note_ring(&req.ring) {
         return done(Err(e));
     }
 

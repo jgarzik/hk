@@ -700,7 +700,7 @@ impl IoRing {
         // Held back, it does not hold its task (Linux: only a tracked
         // request counts for a thread's exit, and that one the exit
         // ends, `cancel_tctx_deferred`)
-        if let Err(e) = tctx.note_deferred(self) {
+        if let Err(e) = tctx.note_ring(self) {
             self.post_cqe(user_data, e.to_errno_neg(), 0);
             return None;
         }

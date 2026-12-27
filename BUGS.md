@@ -1563,12 +1563,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **io: wakeup coalescing and per-task ring lists are built per user**
-  (C4). aio (`PollIocb::schedule`) and io_uring
-  (`PollArm::enqueue_work`) each implement the coalesced wakeup-to-work
-  state machine; `Tctx` keeps separate weak-ring vectors (`polled`,
-  `deferred`, `armed`) that prune differently (Linux: one tctx xarray).
-  One state machine in `io/poll.rs`; one per-task ring list.
 - **gfx: `GfxDriver` and `GfxError` are an extra layer over `DrmCore`**
   (C4). `GfxDriver` (`gfx/mod.rs`) has `DrmCore` as its only non-test
   implementor (drivers plug in through `ScanoutOps`); `GfxError`
