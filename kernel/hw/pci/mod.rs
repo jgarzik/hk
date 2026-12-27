@@ -228,7 +228,7 @@ pub trait PciConfigAccess: Send + Sync {
     all(not(test), not(target_arch = "aarch64")),
     expect(dead_code, reason = "used by aarch64 ECAM PCI config")
 )]
-pub struct EcamConfigAccess {
+struct EcamConfigAccess {
     /// The mapped ECAM window (bus 0 only: 1 MB)
     regs: crate::mm::pgtable::mmio::IoMem,
 }
@@ -340,32 +340,32 @@ fn config() -> &'static dyn PciConfigAccess {
 // Config space access through the installed `PciConfigAccess`
 
 /// Read 32-bit value from PCI configuration space
-pub fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
+fn pci_read32(bus: u8, dev: u8, func: u8, offset: u8) -> u32 {
     config().read32(bus, dev, func, offset)
 }
 
 /// Write 32-bit value to PCI configuration space
-pub fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
+fn pci_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     config().write32(bus, dev, func, offset, val)
 }
 
 /// Read 16-bit value from PCI configuration space
-pub fn pci_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
+fn pci_read16(bus: u8, dev: u8, func: u8, offset: u8) -> u16 {
     config().read16(bus, dev, func, offset)
 }
 
 /// Write 16-bit value to PCI configuration space
-pub fn pci_write16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
+fn pci_write16(bus: u8, dev: u8, func: u8, offset: u8, val: u16) {
     config().write16(bus, dev, func, offset, val)
 }
 
 /// Read 8-bit value from PCI configuration space
-pub fn pci_read8(bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
+fn pci_read8(bus: u8, dev: u8, func: u8, offset: u8) -> u8 {
     config().read8(bus, dev, func, offset)
 }
 
 /// Write 8-bit value to PCI configuration space
-pub fn pci_write8(bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
+fn pci_write8(bus: u8, dev: u8, func: u8, offset: u8, val: u8) {
     config().write8(bus, dev, func, offset, val)
 }
 
@@ -423,12 +423,12 @@ impl PciDeviceHeader {
     }
 
     /// Check if this is a multi-function device
-    pub fn is_multifunction(&self) -> bool {
+    fn is_multifunction(&self) -> bool {
         (self.header_type & 0x80) != 0
     }
 
     /// Get header type (0, 1, or 2)
-    pub fn header_type_number(&self) -> u8 {
+    fn header_type_number(&self) -> u8 {
         self.header_type & 0x7F
     }
 }
@@ -578,7 +578,7 @@ impl PciDevice {
     /// and this is typically not called (checked by assign_all_bars).
     ///
     /// Returns the assigned address, or None if allocation failed.
-    pub fn assign_bar(&mut self, bar_index: usize) -> Option<u64> {
+    fn assign_bar(&mut self, bar_index: usize) -> Option<u64> {
         if bar_index >= 6 {
             return None;
         }
@@ -628,7 +628,7 @@ impl PciDevice {
     /// unassigned (address portion == 0). On platforms with firmware (x86 BIOS),
     /// BARs are typically pre-assigned, so this does nothing. On platforms
     /// without firmware (ARM direct boot), this allocates addresses.
-    pub fn assign_all_bars(&mut self) {
+    fn assign_all_bars(&mut self) {
         let mut i = 0;
         while i < 6 {
             let is_64bit = self.bar_is_64bit(i);
@@ -816,7 +816,7 @@ impl PciDevice {
     }
 
     /// Get a descriptive class name
-    pub fn class_name(&self) -> &'static str {
+    fn class_name(&self) -> &'static str {
         match (
             self.header.class_code,
             self.header.subclass,

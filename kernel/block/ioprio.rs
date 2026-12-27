@@ -13,40 +13,40 @@ use crate::util::kalloc::{try_arc, try_arc_gfp};
 pub type IoPrio = u16;
 
 /// No I/O priority class (use default)
-pub const IOPRIO_CLASS_NONE: u16 = 0;
+const IOPRIO_CLASS_NONE: u16 = 0;
 /// Real-time I/O class (highest priority)
-pub const IOPRIO_CLASS_RT: u16 = 1;
+const IOPRIO_CLASS_RT: u16 = 1;
 /// Best-effort I/O class (default for normal processes)
-pub const IOPRIO_CLASS_BE: u16 = 2;
+const IOPRIO_CLASS_BE: u16 = 2;
 /// Idle I/O class (only when system is otherwise idle)
-pub const IOPRIO_CLASS_IDLE: u16 = 3;
+const IOPRIO_CLASS_IDLE: u16 = 3;
 
 /// Number of bits for I/O priority class
-pub const IOPRIO_CLASS_SHIFT: u16 = 13;
+const IOPRIO_CLASS_SHIFT: u16 = 13;
 /// Mask for I/O priority data
-pub const IOPRIO_PRIO_MASK: u16 = (1 << IOPRIO_CLASS_SHIFT) - 1;
+const IOPRIO_PRIO_MASK: u16 = (1 << IOPRIO_CLASS_SHIFT) - 1;
 
 /// The level bits of a priority's data (Linux IOPRIO_LEVEL_MASK); the
 /// bits above them up to the class are hints
-pub const IOPRIO_LEVEL_MASK: u16 = 7;
+const IOPRIO_LEVEL_MASK: u16 = 7;
 
 /// No I/O priority set (Linux IOPRIO_DEFAULT: class none, level 0):
 /// what ioprio_get reports of a task that never set one, whose I/O
 /// runs at the priority its scheduling gives ([`sched_ioprio`])
-pub const IOPRIO_DEFAULT: IoPrio = ioprio_prio_value(IOPRIO_CLASS_NONE, 0);
+const IOPRIO_DEFAULT: IoPrio = ioprio_prio_value(IOPRIO_CLASS_NONE, 0);
 
 /// The middle best-effort level (Linux IOPRIO_BE_NORM): a nice 0 task's
 const IOPRIO_BE_NORM: u16 = 4;
 
 /// Extract priority class from ioprio value
 #[inline]
-pub const fn ioprio_prio_class(ioprio: IoPrio) -> u16 {
+const fn ioprio_prio_class(ioprio: IoPrio) -> u16 {
     ioprio >> IOPRIO_CLASS_SHIFT
 }
 
 /// Construct ioprio value from class and data
 #[inline]
-pub const fn ioprio_prio_value(class: u16, data: u16) -> IoPrio {
+const fn ioprio_prio_value(class: u16, data: u16) -> IoPrio {
     ((class & 0x7) << IOPRIO_CLASS_SHIFT) | (data & IOPRIO_PRIO_MASK)
 }
 
@@ -78,7 +78,7 @@ pub struct IoContext {
 
 impl IoContext {
     /// Create a new I/O context with specific priority
-    pub fn with_ioprio(ioprio: IoPrio) -> Self {
+    fn with_ioprio(ioprio: IoPrio) -> Self {
         Self {
             ioprio: AtomicU16::new(ioprio),
         }
@@ -86,13 +86,13 @@ impl IoContext {
 
     /// Get current I/O priority
     #[inline]
-    pub fn get_ioprio(&self) -> IoPrio {
+    fn get_ioprio(&self) -> IoPrio {
         self.ioprio.load(Ordering::Relaxed)
     }
 
     /// Set I/O priority
     #[inline]
-    pub fn set_ioprio(&self, ioprio: IoPrio) {
+    fn set_ioprio(&self, ioprio: IoPrio) {
         self.ioprio.store(ioprio, Ordering::Relaxed);
     }
 }
@@ -108,7 +108,7 @@ impl Clone for IoContext {
 // Task I/O context accessors - Task.io_context under its alloc_lock
 
 /// The I/O context of task `t`
-pub fn get_task_io_context(t: &Task) -> Option<Arc<IoContext>> {
+fn get_task_io_context(t: &Task) -> Option<Arc<IoContext>> {
     t.task_lock().io_context().cloned()
 }
 
@@ -188,7 +188,7 @@ fn set_ioprio_in(
 }
 
 /// [`set_ioprio_in`] for one task, by a caller holding no spin lock
-pub fn set_task_ioprio(t: &Task, ioprio: IoPrio) -> Result<(), KernelError> {
+fn set_task_ioprio(t: &Task, ioprio: IoPrio) -> Result<(), KernelError> {
     let mut spare = None;
     set_ioprio_in(t, ioprio, &mut spare)
 }
@@ -222,11 +222,11 @@ pub fn fork_io(share: bool) -> Result<Option<Arc<IoContext>>, KernelError> {
 // ioprio syscall "which" constants
 
 /// ioprio_get/set for a specific process
-pub const IOPRIO_WHO_PROCESS: i32 = 1;
+const IOPRIO_WHO_PROCESS: i32 = 1;
 /// ioprio_get/set for a process group
-pub const IOPRIO_WHO_PGRP: i32 = 2;
+const IOPRIO_WHO_PGRP: i32 = 2;
 /// ioprio_get/set for all processes of a user
-pub const IOPRIO_WHO_USER: i32 = 3;
+const IOPRIO_WHO_USER: i32 = 3;
 
 // I/O Priority Syscalls
 

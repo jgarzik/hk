@@ -6,8 +6,8 @@
 //! Partition scans (`scan_partitions`) and rescans (`rescan` / `BLKRRPART`)
 //! run under the disk's `open_mutex`.
 
-pub mod efi;
-pub mod msdos;
+mod efi;
+mod msdos;
 
 use alloc::format;
 use alloc::string::String;

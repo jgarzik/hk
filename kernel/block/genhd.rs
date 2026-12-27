@@ -265,7 +265,7 @@ impl Disk {
 
     /// Medium `m` is in the disk (Linux set_capacity, inc_diskseq,
     /// sd_set_flush_flag), under `open_mutex`
-    pub(super) fn set_medium(&self, m: Medium) {
+    fn set_medium(&self, m: Medium) {
         self.capacity.store(m.sectors, Ordering::Relaxed);
         self.queue.set_cache(m.cache);
         let seq = DISKSEQ.fetch_add(1, Ordering::Relaxed);

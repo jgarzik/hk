@@ -497,10 +497,7 @@ impl BioRefCb<Waiter> for WaitEndIo {
 
 /// Submit and sleep until done (Linux submit_bio_wait); returns the bio
 /// (its segments) and the result.
-pub fn submit_bio_wait(
-    bdev: &BlockDevice,
-    mut bio: Box<Bio>,
-) -> (Box<Bio>, Result<(), KernelError>) {
+fn submit_bio_wait(bdev: &BlockDevice, mut bio: Box<Bio>) -> (Box<Bio>, Result<(), KernelError>) {
     let w = Waiter {
         done: Completion::new(),
         bio: AtomicPtr::new(core::ptr::null_mut()),
@@ -572,12 +569,7 @@ fn add_frame(bio: &mut Bio, frame: u64, off: usize, len: usize, seg_max: usize) 
 
 /// Read or write `buf` (a multiple of 512 bytes) at `sector` of `bdev`,
 /// synchronously, through bounce frames
-pub fn bdev_rw(
-    bdev: &BlockDevice,
-    op: BioOp,
-    sector: u64,
-    buf: &mut [u8],
-) -> Result<(), KernelError> {
+fn bdev_rw(bdev: &BlockDevice, op: BioOp, sector: u64, buf: &mut [u8]) -> Result<(), KernelError> {
     if !buf.len().is_multiple_of(SECTOR_SIZE as usize) {
         return Err(KernelError::InvalidArgument);
     }

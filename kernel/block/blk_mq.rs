@@ -444,7 +444,7 @@ impl BlkMq {
 
     /// Take a request slot for `rq` on this CPU's hardware queue; false if it
     /// is NOWAIT and every tag is taken.
-    pub fn get_rq(&self, rq: &mut Request) -> bool {
+    fn get_rq(&self, rq: &mut Request) -> bool {
         let Some(cpu) = self.alloc_ctx(rq.flags()) else {
             return false;
         };

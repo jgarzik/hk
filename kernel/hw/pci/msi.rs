@@ -41,10 +41,10 @@ const CTRL_64BIT: u16 = 1 << 7;
 const CTRL_PVM: u16 = 1 << 8;
 
 /// Flags for [`PciIrqVectors::alloc`] (matching Linux `PCI_IRQ_*` and `hk-abi`).
-pub const PCI_IRQ_LEGACY: u32 = hk_abi::drv::HK_PCI_IRQ_LEGACY;
-pub const PCI_IRQ_MSI: u32 = hk_abi::drv::HK_PCI_IRQ_MSI;
-pub const PCI_IRQ_MSIX: u32 = hk_abi::drv::HK_PCI_IRQ_MSIX;
-pub const PCI_IRQ_ALL_TYPES: u32 = hk_abi::drv::HK_PCI_IRQ_ALL_TYPES;
+const PCI_IRQ_LEGACY: u32 = hk_abi::drv::HK_PCI_IRQ_LEGACY;
+const PCI_IRQ_MSI: u32 = hk_abi::drv::HK_PCI_IRQ_MSI;
+const PCI_IRQ_MSIX: u32 = hk_abi::drv::HK_PCI_IRQ_MSIX;
+const PCI_IRQ_ALL_TYPES: u32 = hk_abi::drv::HK_PCI_IRQ_ALL_TYPES;
 
 /// Parsed MSI capability layout decoded from Message Control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +101,7 @@ impl MsiCapInfo {
 }
 
 /// Choose the largest power-of-two vector count in `[min_vecs, min(max_vecs, cap_max)]`.
-pub const fn select_msi_count(min_vecs: usize, max_vecs: usize, cap_max: usize) -> Option<usize> {
+const fn select_msi_count(min_vecs: usize, max_vecs: usize, cap_max: usize) -> Option<usize> {
     if min_vecs == 0 || max_vecs < min_vecs || cap_max == 0 {
         return None;
     }
@@ -120,7 +120,7 @@ pub const fn select_msi_count(min_vecs: usize, max_vecs: usize, cap_max: usize) 
 }
 
 /// Encode updated MSI Message Control word enabling `count` vectors (power of 2).
-pub const fn encode_msi_ctrl(orig_ctrl: u16, count: usize) -> u16 {
+const fn encode_msi_ctrl(orig_ctrl: u16, count: usize) -> u16 {
     let mme = count.trailing_zeros() as u16;
     (orig_ctrl & !CTRL_MME_MASK) | ((mme << CTRL_MME_SHIFT) & CTRL_MME_MASK) | CTRL_ENABLE
 }
