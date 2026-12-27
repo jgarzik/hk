@@ -1169,7 +1169,7 @@ fail under heavy pressure.
   Those are `try_reserve` called on a `Vec`, `VecDeque`, `String` or
   hash map directly, not through `util::kmem`, in `kernel/`; and
   every fallible allocation of a module, which has no `may_fail`:
-  `hk_kmalloc`, `hk_kzalloc` and `hk_krealloc` (`module/exports.rs`)
+  `hk_kmalloc`, `hk_kzalloc` and `hk_krealloc` (`module/exports/mod.rs`)
   serve its global allocator and its `try_reserve` alike. Route the
   kernel's through `kmem`; export a fallible allocation to modules.
 - Allocations with no error path that a syscall reaches, where Linux

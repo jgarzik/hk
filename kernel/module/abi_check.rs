@@ -2,7 +2,7 @@
 //!
 //! Each `hk_abi::hk_syms_*!(@verify_exports(...))` invocation expands to
 //! function-pointer type assertions (`const _: [unsafe] extern "C" fn(...) -> ... = ...;`)
-//! against the kernel implementations in `kernel/module/`, verifying exact
+//! against the kernel implementations in `kernel/module/exports/`, verifying exact
 //! parameter types, pointer constness, return types, and `unsafe`ness across
 //! all exported `hk_*` symbols and `module_layout` at compile time.
 

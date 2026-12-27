@@ -18,7 +18,7 @@ use super::fs_bridge::with_inode_mmb;
 ///
 /// # Safety
 /// `sb` must be a valid non-null pointer to a live `SuperBlock` provided by the kernel.
-pub(crate) unsafe fn sb_ref<'a>(sb: *const HkSb) -> &'a SuperBlock {
+pub(super) unsafe fn sb_ref<'a>(sb: *const HkSb) -> &'a SuperBlock {
     // SAFETY: caller contract.
     unsafe { &*sb.cast::<SuperBlock>() }
 }
@@ -27,7 +27,7 @@ pub(crate) unsafe fn sb_ref<'a>(sb: *const HkSb) -> &'a SuperBlock {
 ///
 /// # Safety
 /// `inode` must be a valid non-null pointer to a live `Inode` provided by the kernel.
-pub(crate) unsafe fn inode_ref<'a>(inode: *const HkInode) -> &'a Inode {
+pub(super) unsafe fn inode_ref<'a>(inode: *const HkInode) -> &'a Inode {
     // SAFETY: caller contract.
     unsafe { &*inode.cast::<Inode>() }
 }
@@ -36,7 +36,7 @@ pub(crate) unsafe fn inode_ref<'a>(inode: *const HkInode) -> &'a Inode {
 ///
 /// # Safety
 /// `bdev` must be a valid non-null pointer to a live `BlockDevice`.
-pub(crate) unsafe fn bdev_ref<'a>(bdev: *const HkBdev) -> &'a BlockDevice {
+unsafe fn bdev_ref<'a>(bdev: *const HkBdev) -> &'a BlockDevice {
     // SAFETY: caller contract.
     unsafe { &*bdev.cast::<BlockDevice>() }
 }
@@ -46,7 +46,7 @@ pub(crate) unsafe fn bdev_ref<'a>(bdev: *const HkBdev) -> &'a BlockDevice {
 /// # Safety
 /// `bh` must be a valid non-null pointer to a live `BufferHead` (either inside a
 /// `BhRef` owned handle or a borrowed map `BufferHead` during `get_block`).
-pub(crate) unsafe fn bh_ref<'a>(bh: *const HkBh) -> &'a BufferHead {
+unsafe fn bh_ref<'a>(bh: *const HkBh) -> &'a BufferHead {
     // SAFETY: caller contract.
     unsafe { &*bh.cast::<BufferHead>() }
 }

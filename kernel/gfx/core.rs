@@ -32,17 +32,6 @@ use crate::gfx::mode::{
     GfxConnector, GfxCrtc, GfxEncoder, GfxFramebuffer, GfxModeInfo, GfxModeResources, GfxModeSet,
 };
 use crate::gfx::{register_gfx_device, unregister_gfx_device};
-
-/// Dumb buffer descriptor returned from `CREATE_DUMB`.
-#[derive(Debug, Clone, Copy)]
-pub struct DumbBuffer {
-    /// Handle for this buffer (used in subsequent operations)
-    pub handle: u32,
-    /// Pitch (bytes per scanline) - may be larger than width * bpp/8
-    pub pitch: u32,
-    /// Total buffer size in bytes
-    pub size: u64,
-}
 use crate::mm::vma::shared::SharedRegion;
 use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Mutex;
@@ -55,6 +44,17 @@ pub const MAX_DUMB_DIM: u32 = 8192;
 pub const MAX_HEADS: usize = 32;
 const MAX_DUMB_BUFFERS: usize = 256;
 const MAX_FRAMEBUFFERS: usize = 256;
+
+/// Dumb buffer descriptor returned from `CREATE_DUMB`.
+#[derive(Debug, Clone, Copy)]
+pub struct DumbBuffer {
+    /// Handle for this buffer (used in subsequent operations)
+    pub handle: u32,
+    /// Pitch (bytes per scanline) - may be larger than width * bpp/8
+    pub pitch: u32,
+    /// Total buffer size in bytes
+    pub size: u64,
+}
 
 /// One physical scatter-gather run (`phys_addr`, `len` bytes) for backing memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

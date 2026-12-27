@@ -49,7 +49,7 @@ fn ts_to_hk(ts: Timespec) -> HkTimespec {
     }
 }
 
-pub(crate) fn hk_ts_from(ts: HkTimespec) -> Timespec {
+pub(super) fn hk_ts_from(ts: HkTimespec) -> Timespec {
     Timespec {
         sec: ts.sec,
         nsec: ts.nsec.clamp(0, 999_999_999) as u32,
@@ -146,21 +146,21 @@ fn iattr_to_hk(attr: &Iattr) -> HkIattr {
 /// # Safety
 /// `ptr` must be a non-null pointer originally produced by `InodeRef::into_raw` in
 /// `hk_inode_new`/`hk_inode_ref`/`hk_icache_*`, transferring ownership here.
-pub(crate) unsafe fn inode_from_raw(ptr: *mut HkInode) -> InodeRef {
+pub(super) unsafe fn inode_from_raw(ptr: *mut HkInode) -> InodeRef {
     // SAFETY: caller contract.
     unsafe { InodeRef::from_raw(ptr.cast::<Inode>()) }
 }
 
 /// Transfer ownership of an `InodeRef` to a module as `*mut HkInode`.
-pub(crate) fn inode_into_raw(inode: InodeRef) -> *mut HkInode {
+pub(super) fn inode_into_raw(inode: InodeRef) -> *mut HkInode {
     InodeRef::into_raw(inode).cast_mut().cast::<HkInode>()
 }
 
 /// Per-superblock wrapper holding the module's opaque `s_fs_info` pointer and
 /// its drop callback. (The owning `.ko` module is pinned by `SuperBlock._owner`
 /// in `alloc_super`, matching Linux `get_filesystem`/`put_filesystem`.)
-pub(crate) struct ModuleSbData {
-    pub(crate) sb: Weak<SuperBlock>,
+pub(super) struct ModuleSbData {
+    pub(super) sb: Weak<SuperBlock>,
     /// Set once during `fill_super`, read lock-free on every VFS op.
     data: spin::Once<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
 }
@@ -174,11 +174,11 @@ unsafe impl Sync for ModuleSbData {}
 impl SuperBlockData for ModuleSbData {}
 
 impl ModuleSbData {
-    pub(crate) fn set_data(&self, ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) {
+    pub(super) fn set_data(&self, ptr: *mut c_void, drop_fn: Option<extern "C" fn(*mut c_void)>) {
         self.data.call_once(|| (ptr, drop_fn));
     }
 
-    pub(crate) fn get_data(&self) -> *mut c_void {
+    pub(super) fn get_data(&self) -> *mut c_void {
         self.data
             .get()
             .map_or(core::ptr::null_mut(), |&(ptr, _)| ptr)
@@ -204,7 +204,7 @@ impl Drop for ModuleSbData {
 /// `drop_ptr`, while the owning `.ko` module is still pinned), while `mmb`
 /// stays alive until `Inode`'s RCU callback (`i_callback`) drops this struct a
 /// grace period after `mmb_invalidate`.
-pub(crate) struct ModuleInodeData {
+pub(super) struct ModuleInodeData {
     ptr: AtomicPtr<c_void>,
     drop_fn: Option<extern "C" fn(*mut c_void)>,
     mmb: Option<MappingMetadataBhs>,
@@ -217,7 +217,7 @@ unsafe impl Send for ModuleInodeData {}
 unsafe impl Sync for ModuleInodeData {}
 
 impl ModuleInodeData {
-    pub(crate) fn new(
+    pub(super) fn new(
         ptr: *mut c_void,
         drop_fn: Option<extern "C" fn(*mut c_void)>,
         mmb: Option<MappingMetadataBhs>,
@@ -229,17 +229,17 @@ impl ModuleInodeData {
         }
     }
 
-    pub(crate) fn set_ptr(&self, ptr: *mut c_void) {
+    pub(super) fn set_ptr(&self, ptr: *mut c_void) {
         self.ptr.store(ptr, Ordering::Release);
     }
 
-    pub(crate) fn ptr(&self) -> *mut c_void {
+    pub(super) fn ptr(&self) -> *mut c_void {
         self.ptr.load(Ordering::Acquire)
     }
 
     /// Invoke `drop_fn` once if a non-null module pointer is attached, clearing
     /// the slot atomically so `Drop` will not double-free it.
-    pub(crate) fn drop_ptr(&self) {
+    pub(super) fn drop_ptr(&self) {
         let p = self.ptr.swap(core::ptr::null_mut(), Ordering::AcqRel);
         if !p.is_null()
             && let Some(f) = self.drop_fn
@@ -262,7 +262,7 @@ impl Drop for ModuleInodeData {
 }
 
 /// Run `f` on `inode`'s `MappingMetadataBhs` (returns `EIO` if not created with `has_mmb`).
-pub(crate) fn with_inode_mmb<R>(
+pub(super) fn with_inode_mmb<R>(
     inode: &Inode,
     f: impl FnOnce(&MappingMetadataBhs) -> R,
 ) -> Result<R, KernelError> {
@@ -274,7 +274,7 @@ pub(crate) fn with_inode_mmb<R>(
 }
 
 /// Extract `&ModuleSbData` from a superblock.
-pub(crate) fn mod_sb_data(sb: &SuperBlock) -> Option<&ModuleSbData> {
+pub(super) fn mod_sb_data(sb: &SuperBlock) -> Option<&ModuleSbData> {
     // SAFETY: `ModuleFs::put_super` releases `s_fs_info` only via `kill_fs_info_rcu`,
     // and callers hold an active reference on `sb`, a live inode of `sb`, or `put_super`.
     unsafe { sb.fs_info_ref::<ModuleSbData>() }
@@ -299,7 +299,7 @@ pub(crate) struct ModuleFs {
 }
 
 /// Opaque registration handle returned to `hk_register_fs` / `hk_unregister_fs`.
-pub(crate) struct ModFsReg {
+pub(super) struct ModFsReg {
     fs_type: Arc<FileSystemType>,
 }
 
@@ -519,7 +519,7 @@ impl DirectIoOps for ModuleFs {
 }
 
 /// Static trampoline `GetBlock` for `buffer::*` / `mpage::*` functions.
-pub(crate) fn mod_get_block_trampoline(
+pub(super) fn mod_get_block_trampoline(
     inode: &Inode,
     iblock: u64,
     bh: &BufferHead,
@@ -1371,7 +1371,7 @@ fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
 }
 
 /// Register a module filesystem and return an opaque handle for `unregister`.
-pub(crate) fn register_mod_fs(
+pub(super) fn register_mod_fs(
     ops: HkFsOps,
     owner: Option<Arc<Module>>,
 ) -> Result<*mut ModFsReg, KernelError> {
@@ -1420,7 +1420,7 @@ pub(crate) fn register_mod_fs(
 /// # Safety
 /// `handle` must have been returned by `register_mod_fs` and no superblocks of
 /// this filesystem may remain active (enforced by module refcount).
-pub(crate) unsafe fn unregister_mod_fs(handle: *mut ModFsReg) -> Result<(), KernelError> {
+pub(super) unsafe fn unregister_mod_fs(handle: *mut ModFsReg) -> Result<(), KernelError> {
     if handle.is_null() {
         return Err(KernelError::InvalidArgument);
     }

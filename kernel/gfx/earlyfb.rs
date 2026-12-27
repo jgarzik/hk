@@ -6,8 +6,7 @@
 //! Keeps the text in a shadow array: framebuffer reads are uncached and
 //! very slow, so scrolling redraws the cells that changed.
 
-use crate::gfx::fb::FbSurface;
-use crate::gfx::fb::{BOOT_FRAMEBUFFER, Color};
+use crate::gfx::fb::{BOOT_FRAMEBUFFER, Color, FbSurface};
 use crate::gfx::font::DEFAULT_FONT;
 use crate::mm::pgtable::mmio::IoMem;
 use crate::printk::console::{ConsoleDriver, ConsoleFlags, register_console};

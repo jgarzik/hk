@@ -122,7 +122,7 @@ pub fn scan(read: &mut ReadSector<'_>, nr_sects: u64, limit: usize) -> Vec<(u16,
 
 /// Name of partition `partno` of `disk`: vda1, but nvme0n1p1 after a
 /// digit (Linux bdevname/disk_name)
-pub fn part_name(disk: &str, partno: u16) -> String {
+fn part_name(disk: &str, partno: u16) -> String {
     if disk.ends_with(|c: char| c.is_ascii_digit()) {
         format!("{}p{}", disk, partno)
     } else {

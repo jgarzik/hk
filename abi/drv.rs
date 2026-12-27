@@ -684,7 +684,7 @@ impl Default for HkQueueLimits {
     }
 }
 
-/// Disk geometry for `HDIO_GETGEO` (matches `block::gendisk::HdGeometry`).
+/// Disk geometry for `HDIO_GETGEO` (matches `block::genhd::HdGeometry`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HkHdGeometry {

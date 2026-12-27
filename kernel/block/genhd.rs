@@ -27,7 +27,7 @@ use spin::Once;
 
 use crate::base::uevent::{Action, uevent_env};
 use crate::base::{Class, ClassOps, ClassReg, Device, DeviceInfo, device_create};
-pub use crate::fs::chardev::{DevId, DevMajor, DevMinor};
+use crate::fs::chardev::{DevId, DevMajor, DevMinor};
 use crate::fs::filesystems::kernfs::{self, KNode};
 use crate::fs::seq_file::SeqBuf;
 use crate::mm::cache::writeback::{BdiWriteback, bdi_register, bdi_unregister};

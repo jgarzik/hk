@@ -784,8 +784,8 @@ Modules (3.11, module/): MODULE_MUTEX (sleeping, thread context;
     ModuleSbData.data (spin::Once, lock-free after fill_super),
     PostWrite.{job, work} (IrqSpinlock, async O_DIRECT completion in
     fs/direct_io.rs); MODPROBE_PATH (spin leaf); UmhWork.args (spin
-    leaf); exported module locks in module/exports/bdev.rs and
-    module/exports/sync.rs use per-site lockdep keys for sleeping mutexes and
+    leaf); exported module locks in module/exports/sync.rs use per-site
+    lockdep keys for sleeping mutexes and
     spinlocks (e.g. i_rwsem → Ext4Inode.meta → Ext4Sb.state →
     Jbd2Journal.state → bdev buffer locks)
 
