@@ -422,6 +422,7 @@ macro_rules! rw {
 pub static CONF_DIR: DevDir = DevDir {
     path: "net/ipv4/conf",
     fixed,
+    dev_reg: |dev| dev.in_dev().sysctl_reg(),
     ctls: &[
         DevCtl {
             name: "forwarding",

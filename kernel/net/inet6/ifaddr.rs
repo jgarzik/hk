@@ -478,6 +478,10 @@ impl Inet6Dev {
         }
     }
 
+    pub fn sysctl_reg(&self) -> Option<Arc<crate::net::core::sysctl::DevSysctl>> {
+        self.sysctl.lock().clone()
+    }
+
     pub fn sysctl_unregister(&self) {
         let old = self.sysctl.lock().take();
         if let Some(o) = old {

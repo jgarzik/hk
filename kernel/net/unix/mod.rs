@@ -1371,6 +1371,18 @@ fn scm_recv(s: &UnixSock, m: &mut RecvMsg<'_>, creds: Option<Creds>, fds: Option
     scm::put(m, s.passcred(), s.sk.flag(sf::PASSPIDFD), creds, fds);
 }
 
+/// Register AF_UNIX sysctls (`net/unix/max_dgram_qlen`, Linux `unix_table`).
+pub fn sysctl_init() {
+    use crate::net::core::sysctl::{self, NetCtl};
+    static UNIX_NET_CTLS: &[NetCtl] = &[NetCtl::i32(
+        "net/unix/max_dgram_qlen",
+        |s| &s.unix_max_dgram_qlen,
+        0,
+        i32::MAX,
+    )];
+    sysctl::register_table(UNIX_NET_CTLS);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

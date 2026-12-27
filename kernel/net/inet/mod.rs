@@ -24,3 +24,4 @@ pub mod proc;
 pub mod raw;
 pub mod route;
 pub mod rt_input;
+pub mod sysctl;

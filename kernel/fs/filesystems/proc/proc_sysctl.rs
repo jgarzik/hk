@@ -22,7 +22,7 @@ use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK}
 use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeRef, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::copy_slice_at;
-use crate::net::core::sysctl::{CtlRef, DEV_DIRS, DevDir, NetCtlEntry, Sel, registered};
+use crate::net::core::sysctl::{CtlRef, DevDir, NetCtlEntry, Sel, dev_dirs, registered};
 use crate::net::{NetNamespace, NetRef};
 use crate::sysctl::{Entry, Perm};
 use crate::task::Cred;
@@ -133,7 +133,7 @@ enum Child {
 }
 
 fn dev_dir(path: &str) -> Option<&'static DevDir> {
-    DEV_DIRS.iter().copied().find(|d| d.path == path)
+    dev_dirs().find(|d| d.path == path)
 }
 
 fn dev_files(dir: &str, sel: &Sel) -> BTreeMap<String, Child> {
@@ -158,7 +158,7 @@ fn children(net: Option<&NetNamespace>, dir: &str, sel: Option<&Sel>) -> BTreeMa
     let mut m = BTreeMap::new();
     let paths = registered(net)
         .map(|c| (c.path, Some(c)))
-        .chain(DEV_DIRS.iter().map(|d| (d.path, None)));
+        .chain(dev_dirs().map(|d| (d.path, None)));
     for (path, ctl) in paths {
         let Some(rest) = path.strip_prefix(dir).and_then(|r| r.strip_prefix('/')) else {
             continue;
@@ -184,7 +184,7 @@ fn dev_names(net: &NetNamespace, d: &'static DevDir, m: &mut BTreeMap<String, Ch
         m.insert(String::from(name), Child::DevDir(d, sel));
     }
     for dev in net.devices() {
-        let Some(reg) = dev.in_dev().sysctl_reg() else {
+        let Some(reg) = (d.dev_reg)(&dev) else {
             continue;
         };
         let name = reg.name.clone();

@@ -349,6 +349,7 @@ macro_rules! rw6 {
 pub static CONF6_DIR: DevDir = DevDir {
     path: "net/ipv6/conf",
     fixed,
+    dev_reg: |dev| dev.in6_dev().sysctl_reg(),
     ctls: &[
         rw6!("forwarding", ci::FORWARDING),
         rw6!("hop_limit", ci::HOPLIMIT),

@@ -201,6 +201,7 @@ macro_rules! gc_ctl {
 pub static NEIGH_DIR: DevDir = DevDir {
     path: "net/ipv4/neigh",
     fixed,
+    dev_reg: |dev| dev.in_dev().sysctl_reg(),
     ctls: &[
         int!("mcast_solicit", var::MCAST_PROBES),
         int!("ucast_solicit", var::UCAST_PROBES),
