@@ -69,8 +69,9 @@ static NEXT_INO: AtomicU64 = AtomicU64::new(1);
 
 /// A text attribute (Linux sysfs_ops show/store)
 pub trait Attr: Send + Sync {
-    /// Produce the whole value (at most `ATTR_MAX - 1` bytes are kept);
-    /// run again with a larger buffer if a write did not fit
+    /// Produce the whole value (at most [`Attr::max_show_len`] bytes are kept,
+    /// unbounded when `None`); run again with a larger buffer if a write did
+    /// not fit
     fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError>;
 
     /// Consume one write: bytes accepted
@@ -92,6 +93,13 @@ pub trait Attr: Send + Sync {
     /// longer writes are cut to `ATTR_MAX` and reported short (sysfs)
     fn atomic_write_len(&self) -> usize {
         0
+    }
+
+    /// Largest `show()` output kept (Linux `sysfs_kf_seq_show` caps sysfs
+    /// attributes at `ATTR_MAX - 1`; `None` for unbounded seq_files such as
+    /// cgroup control files, Linux `cgroup_seqfile_show`).
+    fn max_show_len(&self) -> Option<usize> {
+        Some(ATTR_MAX - 1)
     }
 }
 

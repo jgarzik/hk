@@ -77,18 +77,23 @@
 //!   at /nb shows "/" there, "/d" for /nb/d, "/../nc" for its sibling
 //!   /nc and "/.." for the root.
 //!
+//! - CGROUP_PROCS_LARGE: `cgroup.procs` of a cgroup whose output exceeds
+//!   a page (`4096` bytes) is read in full without truncation (Linux
+//!   `cgroup_seqfile_show`, unlike sysfs attributes capped at `PAGE_SIZE - 1`).
+//!
 //! Runs after cgroup.rs, which mounts cgroup2 at /sys/fs/cgroup and
 //! enables +pids at the root.
 
 use crate::path::Path;
 use crate::thread::Thread;
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use crate::harness::report_step;
 use hk_syscall::Map;
 use hk_syscall::{
-    CLONE_NEWPID, CloneArgs, MAP_ANONYMOUS, MAP_SHARED, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ,
-    PROT_WRITE, sys_clone3, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir, sys_open,
+    CLONE_NEWPID, CLONE_VM, CloneArgs, FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_PRIVATE,
+    MAP_SHARED, O_DIRECTORY, O_RDONLY, O_WRONLY, PROT_READ, PROT_WRITE, SIGCHLD, clone_on,
+    sys_clone3, sys_close, sys_exit, sys_fork, sys_futex, sys_getpid, sys_mkdir, sys_open,
     sys_pause, sys_read, sys_rmdir, sys_sched_yield, sys_unshare, sys_wait4, sys_write,
 };
 
@@ -121,6 +126,175 @@ pub fn run_tests() {
     report_step(b"PIDS_MAX_BOUNDS", pids_max_bounds());
     report_step(b"CGROUP_NAME_BYTES", name_bytes());
     report_step(b"CGROUP_NS_PATH", ns_path());
+    report_step(b"CGROUP_PROCS_LARGE", procs_large());
+}
+
+extern "C" fn large_procs_waiter(done_addr: u64) -> ! {
+    // SAFETY: `done_addr` points to a shared `AtomicU32` kept mapped until the
+    // parent reaps every child via `sys_wait4`.
+    let done = unsafe { &*(done_addr as *const AtomicU32) };
+    while done.load(Ordering::Acquire) == 0 {
+        sys_futex(done, FUTEX_WAIT, 0, None, None, 0);
+    }
+    sys_exit(0);
+}
+
+fn decimal_digits(mut n: u64) -> usize {
+    let mut d = 1;
+    while n >= 10 {
+        n /= 10;
+        d += 1;
+    }
+    d
+}
+
+/// A cgroup whose `cgroup.procs` exceeds 4096 bytes reads whole without
+/// truncation at `PAGE_SIZE - 1` (Linux `cgroup_seqfile_show`).
+fn procs_large() -> i64 {
+    const CG: &[u8] = b"pl_large";
+    const MAX_PROCS: usize = 1100;
+    const STACK_SZ: usize = 8192;
+    const READ_CAP: usize = 16384;
+    if sys_mkdir(&path(CG, b""), 0o755) != 0 {
+        return 90;
+    }
+    let _ = write_file(CG, b"pids.max", b"max");
+    let rc = in_child(|| {
+        if !join(CG) {
+            return 1;
+        }
+        let Ok(stacks) = Map::new(
+            (MAX_PROCS * STACK_SZ) as u64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        ) else {
+            return 2;
+        };
+        let Ok(read_buf) = Map::new(
+            READ_CAP as u64,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        ) else {
+            return 3;
+        };
+        let done = AtomicU32::new(0);
+        let my_pid = sys_getpid() as u64;
+        let mut expected_bytes = decimal_digits(my_pid) + 1;
+        let mut expected_sum = my_pid;
+        let mut expected_count = 1usize;
+        let mut pids = [0i64; MAX_PROCS];
+        let mut spawned = 0usize;
+
+        while expected_bytes <= 4096 + 512 && spawned < MAX_PROCS {
+            let stack_top = stacks.addr() + ((spawned + 1) * STACK_SZ) as u64;
+            // SAFETY: each child gets its own 8 KiB slice of `stacks`, does
+            // not return, and only reads `done` before calling `sys_exit`.
+            let cpid = unsafe {
+                clone_on(
+                    CLONE_VM | u64::from(SIGCHLD),
+                    stack_top,
+                    core::ptr::null_mut(),
+                    core::ptr::null_mut(),
+                    large_procs_waiter,
+                    core::ptr::from_ref(&done) as u64,
+                )
+            };
+            if cpid <= 0 {
+                break;
+            }
+            pids[spawned] = cpid;
+            spawned += 1;
+            expected_bytes += decimal_digits(cpid as u64) + 1;
+            expected_sum += cpid as u64;
+            expected_count += 1;
+        }
+
+        let mut err = 0i64;
+        if expected_bytes <= 4096 {
+            err = 4;
+        } else {
+            let fd = sys_open(&path(CG, b"cgroup.procs"), O_RDONLY, 0);
+            if fd < 0 {
+                err = 5;
+            } else {
+                // SAFETY: `read_buf` is an owned anonymous mapping of `READ_CAP` bytes.
+                let buf = unsafe {
+                    core::slice::from_raw_parts_mut(read_buf.addr() as *mut u8, READ_CAP)
+                };
+                let mut total = 0usize;
+                loop {
+                    let end = (total + 1024).min(READ_CAP);
+                    if total == end {
+                        err = 6;
+                        break;
+                    }
+                    let n = sys_read(fd as u64, &mut buf[total..end]);
+                    if n < 0 {
+                        err = 7;
+                        break;
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    total += n as usize;
+                }
+                sys_close(fd as u64);
+
+                if err == 0 {
+                    if total <= 4096 || total != expected_bytes {
+                        err = 8;
+                    } else if buf[total - 1] != b'\n' {
+                        err = 9;
+                    } else {
+                        let mut count = 0usize;
+                        let mut sum = 0u64;
+                        let mut bad = false;
+                        for line in buf[..total].split(|&b| b == b'\n') {
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let mut val = 0u64;
+                            for &c in line {
+                                if !c.is_ascii_digit() {
+                                    bad = true;
+                                    break;
+                                }
+                                val = val * 10 + u64::from(c - b'0');
+                            }
+                            if bad {
+                                break;
+                            }
+                            count += 1;
+                            sum += val;
+                        }
+                        if bad || count != expected_count || sum != expected_sum {
+                            err = 10;
+                        }
+                    }
+                }
+            }
+        }
+
+        done.store(1, Ordering::Release);
+        sys_futex(&done, FUTEX_WAKE, i32::MAX as u32, None, None, 0);
+        for &cpid in &pids[..spawned] {
+            let mut ws = 0;
+            let _ = sys_wait4(cpid, Some(&mut ws), 0, None);
+        }
+        err
+    });
+    let rm = sys_rmdir(&path(CG, b""));
+    if rc != 0 {
+        rc
+    } else if rm != 0 {
+        91
+    } else {
+        0
+    }
 }
 
 const CLONE_NEWCGROUP: u64 = 0x0200_0000;

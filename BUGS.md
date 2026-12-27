@@ -1546,14 +1546,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C1 correctness
-- **cgroup: control files are cut at a page** (C1). `OpenAttr::fill`
-  (`fs/filesystems/kernfs/vfs.rs`) cuts every attribute's text at
-  `ATTR_MAX - 1`, cgroup files included, so `cgroup.procs` and
-  `cgroup.threads` of a large cgroup end early, possibly inside a
-  number. Linux cuts only sysfs attributes there (sysfs_kf_seq_show);
-  a cgroup file is a seq_file of any length (cgroup_seqfile_show).
-  Apply the cut to sysfs attributes alone; test with a cgroup whose
-  `cgroup.procs` passes a page.
 - **util, sched: the other intrusive containers narrow their link
   pointers** (C1). `util::list` projects an item's link from the item
   pointer and hands the listed pointer back on unlink

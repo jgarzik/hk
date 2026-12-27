@@ -183,7 +183,21 @@ fn knode_rcu(inode: &Inode) -> Option<&KfInode> {
 pub fn inode(sb: &Arc<SuperBlock>, kn: &Arc<KNode>) -> Result<InodeRef, KernelError> {
     let (mode, size) = match &kn.kind {
         Kind::Dir(_) => (InodeMode::directory(kn.mode), 0),
-        Kind::Attr(_) => (InodeMode::regular(kn.mode), ATTR_MAX as u64),
+        Kind::Attr(a) => {
+            let sz = kn
+                .get_active()
+                .and_then(|_act| {
+                    a.ops().map(|o| {
+                        if o.max_show_len().is_some() {
+                            ATTR_MAX as u64
+                        } else {
+                            0
+                        }
+                    })
+                })
+                .unwrap_or(0);
+            (InodeMode::regular(kn.mode), sz)
+        }
         Kind::Bin(b) => {
             let sz = kn
                 .get_active()
@@ -403,14 +417,17 @@ fn attr_node(kn: &KNode) -> &AttrNode {
 }
 
 impl OpenAttr {
-    /// Linux sysfs_kf_seq_show into a fresh buffer, cut at ATTR_MAX - 1
+    /// Linux `sysfs_kf_seq_show` / `cgroup_seqfile_show` into a fresh buffer,
+    /// truncated only when `ops.max_show_len()` imposes a limit (sysfs).
     fn fill(&self, kn: &KNode, a: &AttrNode) -> Result<Vec<u8>, KernelError> {
         let _act = kn.get_active().ok_or(KernelError::NoDevice)?;
         self.event
             .store(a.event.load(Ordering::Acquire), Ordering::Release);
         let ops = a.ops().ok_or(KernelError::NoDevice)?;
         let mut out = crate::fs::seq_file::try_generate(|m| ops.show(m))?;
-        out.truncate(ATTR_MAX - 1);
+        if let Some(limit) = ops.max_show_len() {
+            out.truncate(limit);
+        }
         Ok(out)
     }
 }
@@ -716,7 +733,47 @@ pub static KERNFS_FOPS: KernfsFops = KernfsFops;
 
 #[cfg(test)]
 mod tests {
-    use super::bin_len;
+    use super::*;
+    use crate::fs::dentry::Dentry;
+    use crate::fs::file::flags as fflags;
+    use crate::fs::seq_file::SeqBuf;
+    use crate::fs::superblock::{FileSystemType, FsContext, SuperOps, fs_flags};
+
+    struct TestSbOps;
+    impl SuperOps for TestSbOps {}
+    static TEST_SB_OPS: TestSbOps = TestSbOps;
+    static TEST_FS_TYPE: FileSystemType = FileSystemType::new_static(
+        "kernfs_test",
+        fs_flags::FS_PSEUDO,
+        |_| Err(KernelError::OperationNotSupported),
+        kernfs_kill_sb,
+    );
+
+    struct LongAttr {
+        len: usize,
+        unbounded: bool,
+    }
+
+    impl crate::fs::filesystems::kernfs::Attr for LongAttr {
+        fn show(&self, out: &mut SeqBuf) -> Result<(), KernelError> {
+            let chunk = [b'x'; 256];
+            let mut left = self.len;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                let _ = out.write_bytes(&chunk[..n]);
+                left -= n;
+            }
+            Ok(())
+        }
+
+        fn max_show_len(&self) -> Option<usize> {
+            if self.unbounded {
+                None
+            } else {
+                Some(ATTR_MAX - 1)
+            }
+        }
+    }
 
     #[test]
     fn bin_len_clips_to_size() {
@@ -726,5 +783,65 @@ mod tests {
         // Size 0: no limit (Linux sysfs_kf_bin_read)
         assert_eq!(bin_len(0, 0, 10), 10);
         assert_eq!(bin_len(0, 1 << 40, 10), 10);
+    }
+
+    #[test]
+    fn sysfs_attr_truncates_at_page_minus_one_and_unbounded_does_not() {
+        let root = KernfsRoot::new(None);
+        let sysfs_kn = root
+            .kn
+            .create_file(
+                b"sysfs_long",
+                0o444,
+                Arc::new(LongAttr {
+                    len: 5500,
+                    unbounded: false,
+                }),
+            )
+            .expect("create sysfs_long");
+        let seq_kn = root
+            .kn
+            .create_file(
+                b"seq_long",
+                0o444,
+                Arc::new(LongAttr {
+                    len: 5500,
+                    unbounded: true,
+                }),
+            )
+            .expect("create seq_long");
+        let sb = kernfs_get_tree(&FsContext::new(&TEST_FS_TYPE, b""), &TEST_SB_OPS, &root, 0)
+            .expect("kernfs_get_tree")
+            .unlock();
+
+        let read_all = |kn: &Arc<KNode>| -> (u64, Vec<u8>) {
+            let ino = inode(&sb, kn).expect("inode");
+            let sz = ino.get_size();
+            let d = crate::fs::dentry::DentryRef::new(Dentry::new_root(ino, Arc::downgrade(&sb)))
+                .expect("dentry");
+            let f = File::new(d, None, fflags::O_RDONLY, &KERNFS_FOPS);
+            KERNFS_FOPS.open(&f).expect("open");
+            let mut out = Vec::new();
+            let mut buf = [0u8; 1024];
+            loop {
+                let mut dst = IovDest::kernel(&mut buf);
+                let n = KERNFS_FOPS
+                    .read_iter(&f, &mut dst, None, RwFlags::default())
+                    .expect("read_iter");
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            (sz, out)
+        };
+
+        let (sysfs_sz, sysfs_out) = read_all(&sysfs_kn);
+        assert_eq!(sysfs_sz, ATTR_MAX as u64);
+        assert_eq!(sysfs_out.len(), ATTR_MAX - 1);
+
+        let (seq_sz, seq_out) = read_all(&seq_kn);
+        assert_eq!(seq_sz, 0);
+        assert_eq!(seq_out.len(), 5500);
     }
 }

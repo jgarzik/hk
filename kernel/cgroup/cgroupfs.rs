@@ -183,6 +183,11 @@ impl Attr for ControlAttr {
     fn atomic_write_len(&self) -> usize {
         kernfs::ATTR_MAX
     }
+
+    /// Linux cgroup_seqfile_show: cgroup control files are unbounded seq_files
+    fn max_show_len(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// `kernfs::Attr` implementation for controller-specific files (`pids.*`,
@@ -224,6 +229,11 @@ impl Attr for SubsysAttr {
     /// whole, a longer one not at all
     fn atomic_write_len(&self) -> usize {
         kernfs::ATTR_MAX
+    }
+
+    /// Linux cgroup_seqfile_show: cgroup controller files are unbounded seq_files
+    fn max_show_len(&self) -> Option<usize> {
+        None
     }
 }
 
@@ -1303,5 +1313,99 @@ mod tests {
         drop(p_i);
         drop(p_d);
         drop(cleanup);
+    }
+
+    /// `cgroup.procs` is an unbounded seq_file (Linux `cgroup_seqfile_show`),
+    /// not capped at `ATTR_MAX - 1` like sysfs attributes, and reports
+    /// `i_size == 0` (Linux `cgroup_add_file`).
+    #[test]
+    fn cgroup_procs_not_truncated_at_page() {
+        use crate::task::{Cred, Gid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Uid};
+        use crate::util::cpumask::CpuSet;
+
+        let sb = mount_test_sb();
+        let root_cg = CGROUP_ROOT.root_cgroup().unwrap();
+        let cg = cgroup_mkdir(&root_cg, b"ut_cg_large").expect("mkdir ut_cg_large");
+        struct LargeCleanup {
+            root: Arc<Cgroup>,
+            cg: Arc<Cgroup>,
+            tasks: Vec<Arc<crate::task::Task>>,
+        }
+        impl Drop for LargeCleanup {
+            fn drop(&mut self) {
+                for t in &self.tasks {
+                    self.cg.remove_task(t);
+                }
+                let _ = cgroup_rmdir(&self.root, b"ut_cg_large");
+            }
+        }
+        let mut cleanup = LargeCleanup {
+            root: root_cg,
+            cg: cg.clone(),
+            tasks: Vec::with_capacity(900),
+        };
+
+        // 900 processes with 5-digit PIDs (10000..10900): 900 * 6 = 5400 bytes > PAGE_SIZE.
+        for i in 0..900u64 {
+            let pid = 10000 + i;
+            let t = Task::alloc(TaskInit {
+                tid: pid,
+                pid,
+                thread_pid: None,
+                kind: TaskKind::UserProcess,
+                kstack_top: 0,
+                cpu: 0,
+                cpus: CpuSet::all(),
+                cred: Arc::new(Cred::new(Uid::ROOT, Gid::ROOT)),
+                mm: None,
+                alloc: TaskAlloc::named(b"cg-large"),
+                sig: crate::signal::TaskSignalState::new(),
+                inner: TaskInner::new(0),
+            })
+            .expect("Task::alloc");
+            cg.add_task(&t);
+            cleanup.tasks.push(t);
+        }
+
+        let cg_d = kernfs::vfs::kernfs_node_dentry(&sb, &cg.kn()).expect("node_dentry");
+        let procs_d = {
+            let dir = cg_d.get_inode().unwrap();
+            let _l = dir.lock_shared();
+            lookup_one(&cg_d, b"cgroup.procs", LookupBits::empty()).expect("lookup cgroup.procs")
+        };
+        let procs_inode = procs_d.get_inode().unwrap();
+        assert_eq!(
+            procs_inode.get_size(),
+            0,
+            "cgroup control file i_size must be 0"
+        );
+
+        let f = open_kernfs_file(&procs_d, fflags::O_RDONLY);
+        let mut out = Vec::new();
+        loop {
+            let chunk = read_chunk(&f, 1024);
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&chunk);
+        }
+
+        drop(f);
+        drop(procs_inode);
+        drop(procs_d);
+        drop(cg_d);
+        drop(cleanup);
+
+        assert!(
+            out.len() > kernfs::ATTR_MAX,
+            "output len {} <= page",
+            out.len()
+        );
+        assert_eq!(out.last(), Some(&b'\n'), "must not truncate mid-line");
+        let lines: Vec<&[u8]> = out
+            .split(|&b| b == b'\n')
+            .filter(|l| !l.is_empty())
+            .collect();
+        assert_eq!(lines.len(), 900);
     }
 }
