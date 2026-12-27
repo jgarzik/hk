@@ -45,10 +45,9 @@ use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_check
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
     self, ICMPV6_FILTER, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6, SOL_IPV6,
-    can_nonlocal_bind, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
+    encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::Icmp6Err;
-use crate::net::inet6::ifaddr::ipv6_chk_addr;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
 };
@@ -830,34 +829,21 @@ impl ProtoOps for RawSock {
                 };
                 Ok(())
             }
-            Some(Raw6 { state, .. }) => {
-                let inet = &self.inet;
-                let sa = parse_sin6(a)?;
-                let scope = if sa.addr.needs_scope_id() {
-                    if sa.scope_id == 0 {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
-                        return Err(KernelError::NoDevice);
-                    }
-                    sa.scope_id
-                } else {
-                    0
-                };
-                if !sa.addr.is_unspecified()
-                    && !sa.addr.is_multicast()
-                    && !can_nonlocal_bind(&self.sk.net, inet)
-                {
-                    let dev = (scope != 0)
-                        .then(|| self.sk.net.dev_get_by_index(scope))
-                        .flatten();
-                    if !ipv6_chk_addr(&self.sk.net, sa.addr, dev.as_deref(), false) {
-                        return Err(KernelError::AddressNotAvailable);
-                    }
-                }
+            Some(Raw6 { inet6, state, .. }) => {
+                let b = af_inet6::bind_check(
+                    &self.sk,
+                    &self.inet,
+                    Some(inet6),
+                    a,
+                    af_inet6::Bind6Opts {
+                        check_port: false,
+                        allow_multicast: true,
+                        allow_v4_mapped: false,
+                    },
+                )?;
                 let mut st = state.lock();
-                st.laddr = sa.addr;
-                st.lscope = scope;
+                st.laddr = b.addr;
+                st.lscope = b.scope_id;
                 st.bound = true;
                 Ok(())
             }

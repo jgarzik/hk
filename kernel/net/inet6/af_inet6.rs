@@ -7,7 +7,7 @@ use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::net::dgram::RxInfo;
 use crate::net::errqueue::{EE_ORIGIN_ICMP6, ExtErr, err_skb};
-use crate::net::inet::af_inet::{Inet, ipf};
+use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, Ipv6Addr};
@@ -16,7 +16,7 @@ use crate::net::sock::Sock;
 use crate::net::socket::{
     AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
-use crate::net::uapi::{IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP};
+use crate::net::uapi::{IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_TCP, IPPROTO_UDP, RouteType};
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::Spinlock;
 use crate::util::error::KernelError;
@@ -649,6 +649,123 @@ impl Inet6 {
             _ => return Err(KernelError::NoProtocolOption),
         }))
     }
+}
+
+/// Per-protocol options for [`bind_check`] (Linux `__inet6_bind` /
+/// `rawv6_bind` / `ping_check_bind_addr`).
+#[derive(Clone, Copy)]
+pub struct Bind6Opts {
+    /// Enforce `CAP_NET_BIND_SERVICE` for ports `1..PROT_SOCK` (TCP/UDP).
+    pub check_port: bool,
+    /// Allow binding to native IPv6 multicast addresses (UDP/raw).
+    pub allow_multicast: bool,
+    /// Allow binding to IPv4-mapped addresses `::ffff:a.b.c.d` when `!v6only`
+    /// (TCP/UDP).
+    pub allow_v4_mapped: bool,
+}
+
+/// Validated IPv6 bind target returned by [`bind_check`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bind6 {
+    /// Receive address (`rcv_saddr` / `laddr`).
+    pub addr: Ipv6Addr,
+    /// Source address (`saddr`: `UNSPECIFIED` for native IPv6 multicast,
+    /// `addr` otherwise — including v4-mapped multicast per Linux
+    /// `__inet6_bind`).
+    pub saddr: Ipv6Addr,
+    /// Requested port or ICMPv6 echo identifier.
+    pub port: u16,
+    /// Validated link-local interface index (`0` for non-link-local).
+    pub scope_id: u32,
+}
+
+/// Validate a user `sockaddr_in6` for `bind(2)` (Linux `__inet6_bind`).
+///
+/// Checks address length/family, multicast policy, privileged port capability,
+/// IPv4-mapped `IPV6_V6ONLY` and IPv4 address validity, link-local `scope_id`
+/// against `SO_BINDTODEVICE`, and local address ownership (`ipv6_chk_addr`)
+/// unless nonlocal bind is permitted.
+pub fn bind_check(
+    sk: &Sock,
+    inet: &Inet,
+    inet6: Option<&Inet6>,
+    a: &[u8],
+    opts: Bind6Opts,
+) -> Result<Bind6, KernelError> {
+    let sa = parse_sin6(a)?;
+    if sa.addr.is_multicast() && !opts.allow_multicast {
+        return Err(KernelError::InvalidArgument);
+    }
+    if opts.check_port
+        && sa.port != 0
+        && sa.port < af_inet::PROT_SOCK
+        && !crate::task::capable(crate::task::CAP_NET_BIND_SERVICE)
+    {
+        return Err(KernelError::PermissionDenied);
+    }
+    if let Some(v4) = sa.addr.to_ipv4_mapped() {
+        if !opts.allow_v4_mapped {
+            return Err(KernelError::AddressNotAvailable);
+        }
+        if inet6.is_none_or(Inet6::v6only) {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Linux inet_addr_valid_or_nonlocal: multicast/broadcast bind too.
+        if !v4.is_unspecified() && !inet.nonlocal_bind() {
+            let ty = sk.net.fib.addr_type(v4);
+            if !matches!(
+                ty,
+                RouteType::Local | RouteType::Multicast | RouteType::Broadcast
+            ) {
+                return Err(KernelError::AddressNotAvailable);
+            }
+        }
+        return Ok(Bind6 {
+            addr: sa.addr,
+            saddr: sa.addr,
+            port: sa.port,
+            scope_id: 0,
+        });
+    }
+
+    let bif = sk.bound_dev_if();
+    let scope_id = if sa.addr.needs_scope_id() {
+        if sa.scope_id == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        if sk.net.dev_get_by_index(sa.scope_id).is_none() {
+            return Err(KernelError::NoDevice);
+        }
+        if bif != 0 && bif != sa.scope_id {
+            return Err(KernelError::InvalidArgument);
+        }
+        sa.scope_id
+    } else {
+        0
+    };
+    if !sa.addr.is_unspecified() && !sa.addr.is_multicast() && !can_nonlocal_bind(&sk.net, inet) {
+        let dev = if scope_id != 0 {
+            sk.net.dev_get_by_index(scope_id)
+        } else if bif != 0 {
+            Some(sk.net.dev_get_by_index(bif).ok_or(KernelError::NoDevice)?)
+        } else {
+            None
+        };
+        if !crate::net::inet6::ifaddr::ipv6_chk_addr(&sk.net, sa.addr, dev.as_deref(), false) {
+            return Err(KernelError::AddressNotAvailable);
+        }
+    }
+    let saddr = if sa.addr.is_multicast() {
+        Ipv6Addr::UNSPECIFIED
+    } else {
+        sa.addr
+    };
+    Ok(Bind6 {
+        addr: sa.addr,
+        saddr,
+        port: sa.port,
+        scope_id,
+    })
 }
 
 /// `socket(AF_INET6, type, protocol)` dispatcher (Linux `inet6_create`).

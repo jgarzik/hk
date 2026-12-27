@@ -1560,12 +1560,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: IPv6 bind validation is copied into each protocol** (C4). IPv4
-  shares `af_inet::bind_check`; the IPv6 scope-id, device,
-  `ipv6_chk_addr` and privileged-port checks are written out in the
-  `bind6` of TCP and UDP, `RawSock::bind` and `PingSock::bind`, and TCP
-  repeats its bind commit per family. Add `af_inet6::bind_check` (Linux
-  __inet6_bind) and one TCP bind commit.
 - **net: TCP and UDP each implement proto memory accounting** (C4).
   `net/tcp/mem.rs` and `net/udp/mem.rs` define the same counter, per-CPU
   forward-allocation cache, limits and sysctl handlers; `udp/mem.rs`

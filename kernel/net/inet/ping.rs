@@ -589,43 +589,28 @@ impl ProtoOps for PingSock {
                 self.connected.store(false, Ordering::Release);
                 Ok(())
             }
-            Some(Ping6 { addr, .. }) => {
-                let inet = &self.inet;
-                let sa = parse_sin6(a)?;
-                let scope = if sa.addr.needs_scope_id() {
-                    if sa.scope_id == 0 {
-                        return Err(KernelError::InvalidArgument);
-                    }
-                    if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
-                        return Err(KernelError::NoDevice);
-                    }
-                    sa.scope_id
-                } else {
-                    0
-                };
-                if !sa.addr.is_unspecified() && !can_nonlocal_bind(&self.sk.net, inet) {
-                    let dev = (scope != 0)
-                        .then(|| self.sk.net.dev_get_by_index(scope))
-                        .flatten();
-                    if !crate::net::inet6::ifaddr::ipv6_chk_addr(
-                        &self.sk.net,
-                        sa.addr,
-                        dev.as_deref(),
-                        false,
-                    ) {
-                        return Err(KernelError::AddressNotAvailable);
-                    }
-                }
+            Some(Ping6 { inet6, addr }) => {
+                let b = af_inet6::bind_check(
+                    &self.sk,
+                    &self.inet,
+                    Some(inet6),
+                    a,
+                    af_inet6::Bind6Opts {
+                        check_port: false,
+                        allow_multicast: false,
+                        allow_v4_mapped: false,
+                    },
+                )?;
                 let mut g = self.op.lock();
                 if addr.lock().bound {
                     return Err(KernelError::InvalidArgument);
                 }
                 {
                     let mut st = addr.lock();
-                    st.laddr = sa.addr;
-                    st.lscope = scope;
+                    st.laddr = b.addr;
+                    st.lscope = b.scope_id;
                 }
-                let id = match self.get_port(&mut g, sa.port) {
+                let id = match self.get_port(&mut g, b.port) {
                     Ok(id) => id,
                     Err(e) => {
                         let mut st = addr.lock();
@@ -640,8 +625,8 @@ impl ProtoOps for PingSock {
                     st.raddr = Ipv6Addr::UNSPECIFIED;
                     st.rscope = 0;
                     st.bound = true;
-                    st.addr_lock = !sa.addr.is_unspecified();
-                    st.port_lock = sa.port != 0;
+                    st.addr_lock = !b.addr.is_unspecified();
+                    st.port_lock = b.port != 0;
                 }
                 self.connected.store(false, Ordering::Release);
                 Ok(())

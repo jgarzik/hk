@@ -1130,132 +1130,52 @@ impl UdpSock {
     /// link-local `scope_id`, and `::ffff:a.b.c.d` when `!IPV6_V6ONLY`).
     fn bind6(&self, a: &[u8]) -> Result<(), KernelError> {
         let inet6 = self.inet6();
-        let sa = parse_sin6(a)?;
-        if sa.port != 0
-            && sa.port < af_inet::PROT_SOCK
-            && !crate::task::capable(crate::task::CAP_NET_BIND_SERVICE)
-        {
-            return Err(KernelError::PermissionDenied);
-        }
-
-        // IPv4-mapped bind (`::ffff:a.b.c.d`).
-        if let Some(v4) = sa.addr.to_ipv4_mapped() {
-            if inet6.v6only() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let ty = if v4.is_unspecified() {
-                RouteType::Unicast
-            } else {
-                self.sk.net.fib.addr_type(v4)
-            };
-            let ok = v4.is_unspecified()
-                || matches!(
-                    ty,
-                    RouteType::Local | RouteType::Multicast | RouteType::Broadcast
-                )
-                || self.inet.nonlocal_bind();
-            if !ok {
-                return Err(KernelError::AddressNotAvailable);
-            }
-            let mut g = self.op.lock();
-            if self.addr().sport != 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            // Again under `op`, which a change of IPV6_V6ONLY takes
-            // too (Linux __inet6_bind looks under lock_sock)
-            if inet6.v6only() {
-                return Err(KernelError::InvalidArgument);
-            }
-            let no_port = sa.port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
-            {
-                // Linux __inet6_bind: np->saddr is the address for all
-                // but an IPv6 multicast one, so for a v4-mapped
-                // multicast or broadcast address as well, which no
-                // send has a route from
-                let mut st = self.addr.lock();
-                st.rcv_saddr = IpAddr::V6(sa.addr);
-                st.saddr = IpAddr::V6(sa.addr);
-                st.lscope = 0;
-            }
-            let p = if no_port {
-                0
-            } else {
-                match self.get_port(&mut g, IpAddr::V6(sa.addr), sa.port) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        let mut st = self.addr.lock();
-                        st.rcv_saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-                        st.saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-                        return Err(e);
-                    }
-                }
-            };
-            let cur = {
-                let mut st = self.addr.lock();
-                st.sport = p;
-                // Linux __inet6_bind: every address but `::`, so also
-                // `::ffff:0.0.0.0`
-                st.addr_lock = true;
-                st.port_lock = sa.port != 0;
-                *st
-            };
-            self.sync_inet_addr(cur);
-            return Ok(());
-        }
-
-        // Native IPv6 bind (`::`, unicast, link-local, or multicast).
-        let scope = if sa.addr.needs_scope_id() {
-            if sa.scope_id == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
-                return Err(KernelError::NoDevice);
-            }
-            sa.scope_id
-        } else {
-            0
-        };
-        if !sa.addr.is_unspecified()
-            && !sa.addr.is_multicast()
-            && !af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet)
-        {
-            let dev = (scope != 0)
-                .then(|| self.sk.net.dev_get_by_index(scope))
-                .flatten();
-            if !ipv6_chk_addr(&self.sk.net, sa.addr, dev.as_deref(), false) {
-                return Err(KernelError::AddressNotAvailable);
-            }
-        }
-        let saddr = if sa.addr.is_multicast() {
-            Ipv6Addr::UNSPECIFIED
-        } else {
-            sa.addr
-        };
+        let b = af_inet6::bind_check(
+            &self.sk,
+            &self.inet,
+            Some(inet6),
+            a,
+            af_inet6::Bind6Opts {
+                check_port: true,
+                allow_multicast: true,
+                allow_v4_mapped: true,
+            },
+        )?;
         let mut g = self.op.lock();
         if self.addr().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
+        // Re-check IPV6_V6ONLY under `op` (serialized with setsockopt).
+        if b.addr.is_ipv4_mapped() && inet6.v6only() {
+            return Err(KernelError::InvalidArgument);
+        }
+        let no_port = b.port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
         {
             let mut st = self.addr.lock();
-            st.rcv_saddr = IpAddr::V6(sa.addr);
-            st.saddr = IpAddr::V6(saddr);
-            st.lscope = scope;
+            st.rcv_saddr = IpAddr::V6(b.addr);
+            st.saddr = IpAddr::V6(b.saddr);
+            st.lscope = b.scope_id;
         }
-        let p = match self.get_port(&mut g, IpAddr::V6(sa.addr), sa.port) {
-            Ok(p) => p,
-            Err(e) => {
-                let mut st = self.addr.lock();
-                st.rcv_saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-                st.saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-                st.lscope = 0;
-                return Err(e);
+        let p = if no_port {
+            0
+        } else {
+            match self.get_port(&mut g, IpAddr::V6(b.addr), b.port) {
+                Ok(p) => p,
+                Err(e) => {
+                    let mut st = self.addr.lock();
+                    st.rcv_saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+                    st.saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+                    st.lscope = 0;
+                    return Err(e);
+                }
             }
         };
         let cur = {
             let mut st = self.addr.lock();
             st.sport = p;
-            st.addr_lock = !sa.addr.is_unspecified();
-            st.port_lock = sa.port != 0;
+            // Every address except `::` (so `::ffff:0.0.0.0` locks).
+            st.addr_lock = !b.addr.is_unspecified();
+            st.port_lock = b.port != 0;
             *st
         };
         self.sync_inet_addr(cur);

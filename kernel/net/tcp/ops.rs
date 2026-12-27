@@ -525,61 +525,34 @@ impl ProtoOps for TcpSock {
     /// Linux inet_bind / inet6_bind for TCP
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
         if self.sk_family == Family::Inet6 {
-            return self.bind6(a);
+            let b = af_inet6::bind_check(
+                &self.sk,
+                &self.inet,
+                self.inet6.as_ref(),
+                a,
+                af_inet6::Bind6Opts {
+                    check_port: true,
+                    allow_multicast: false,
+                    allow_v4_mapped: true,
+                },
+            )?;
+            return self.bind_commit(
+                IpAddr::V6(b.addr),
+                IpAddr::V6(b.saddr),
+                b.port,
+                b.scope_id,
+                b.addr.is_ipv4_mapped(),
+            );
         }
         let (addr, port, ty) = af_inet::bind_check(&self.sk, &self.inet, a)?;
-        let me = self.arc();
-        let mut g = self.lock_sock();
-        if g.cb.state != TcpState::Closed || self.addr().sport != 0 {
-            return Err(KernelError::InvalidArgument);
-        }
-        let no_port = port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
-        let ip = IpAddr::V4(addr);
-        // Like Linux inet_bind: the address is set before the bhash entry
-        // is published (conflict checks read it under bhash), reset if
-        // that fails
-        let snap = {
-            let mut ad = self.addr.lock();
-            ad.rcv_saddr = ip;
-            // Linux __inet_bind: a multicast or broadcast address is
-            // the socket's name, not what it sends from ("Use device")
-            ad.saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
-                IpAddr::V4(Ipv4Addr::default())
-            } else {
-                ip
-            };
-            *ad
-        };
-        self.sync_inet_addr(&snap);
-        let p = if no_port {
-            0
+        // Linux __inet_bind: a multicast or broadcast address is
+        // the socket's name, not what it sends from ("Use device")
+        let saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
+            Ipv4Addr::default()
         } else {
-            let range = self.sk.net.port_range.get();
-            match self.sk.net.tcp.bind(&me, &self.bind_info(ip), port, range) {
-                Ok(p) => p,
-                Err(e) => {
-                    let unspec = IpAddr::V4(Ipv4Addr::default());
-                    let snap = {
-                        let mut ad = self.addr.lock();
-                        ad.rcv_saddr = unspec;
-                        ad.saddr = unspec;
-                        *ad
-                    };
-                    self.sync_inet_addr(&snap);
-                    return Err(e);
-                }
-            }
+            addr
         };
-        g.bound = !no_port;
-        let snap = {
-            let mut s = self.addr.lock();
-            s.sport = p;
-            s.addr_lock = !addr.is_unspecified();
-            s.port_lock = port != 0;
-            *s
-        };
-        self.sync_inet_addr(&snap);
-        Ok(())
+        self.bind_commit(IpAddr::V4(addr), IpAddr::V4(saddr), port, 0, false)
     }
 
     /// Linux __inet_stream_connect under lock_sock
@@ -886,86 +859,32 @@ impl ProtoOps for TcpSock {
 }
 
 impl TcpSock {
-    /// Linux `inet6_bind` for TCP: supports native IPv6, `::`, link-local with
-    /// `scope_id`, and `::ffff:a.b.c.d` when `!v6only`.
-    fn bind6(&self, a: &[u8]) -> Result<(), KernelError> {
-        let sa = af_inet6::parse_sin6(a)?;
-        // Linux __inet6_bind: no stream socket on a multicast address
-        if sa.addr.is_multicast() {
-            return Err(KernelError::InvalidArgument);
-        }
-        if sa.port != 0
-            && sa.port < af_inet::PROT_SOCK
-            && !crate::task::capable(crate::task::CAP_NET_BIND_SERVICE)
-        {
-            return Err(KernelError::PermissionDenied);
-        }
-        let i6 = self.inet6.as_ref().ok_or(KernelError::InvalidArgument)?;
-        let scope_id = if let Some(v4) = sa.addr.to_ipv4_mapped() {
-            if i6.v6only() {
-                return Err(KernelError::InvalidArgument);
-            }
-            // The AF_INET rule (Linux inet_addr_valid_or_nonlocal): a
-            // multicast or broadcast address binds too
-            if !v4.is_unspecified() && !self.inet.nonlocal_bind() {
-                let ty = self.sk.net.fib.addr_type(v4);
-                if !matches!(
-                    ty,
-                    RouteType::Local | RouteType::Multicast | RouteType::Broadcast
-                ) {
-                    return Err(KernelError::AddressNotAvailable);
-                }
-            }
-            0
-        } else {
-            let scope = if sa.addr.needs_scope_id() {
-                if sa.scope_id == 0 {
-                    return Err(KernelError::InvalidArgument);
-                }
-                if self.sk.net.dev_get_by_index(sa.scope_id).is_none() {
-                    return Err(KernelError::NoDevice);
-                }
-                let bif = self.oif();
-                if bif != 0 && bif != sa.scope_id {
-                    return Err(KernelError::InvalidArgument);
-                }
-                sa.scope_id
-            } else {
-                0
-            };
-            let nonlocal = af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet);
-            if !sa.addr.is_unspecified() && !nonlocal {
-                let dev = (scope != 0)
-                    .then(|| self.sk.net.dev_get_by_index(scope))
-                    .flatten();
-                if !crate::net::inet6::ifaddr::ipv6_chk_addr(
-                    &self.sk.net,
-                    sa.addr,
-                    dev.as_deref(),
-                    false,
-                ) {
-                    return Err(KernelError::AddressNotAvailable);
-                }
-            }
-            scope
-        };
-
+    /// Commit a validated IPv4 or IPv6 bind under `lock_sock` (Linux
+    /// `__inet_bind` / `__inet6_bind`).
+    fn bind_commit(
+        &self,
+        rcv_saddr: IpAddr,
+        saddr: IpAddr,
+        port: u16,
+        scope_id: u32,
+        v4_mapped: bool,
+    ) -> Result<(), KernelError> {
         let me = self.arc();
         let mut g = self.lock_sock();
         if g.cb.state != TcpState::Closed || self.addr().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
-        // Again as the owner, which a change of IPV6_V6ONLY is too
-        // (Linux __inet6_bind looks under lock_sock)
-        if sa.addr.is_ipv4_mapped() && i6.v6only() {
+        // Re-check IPV6_V6ONLY under lock_sock (serialized with setsockopt).
+        if v4_mapped && self.inet6.as_ref().is_some_and(|i6| i6.v6only()) {
             return Err(KernelError::InvalidArgument);
         }
-        let no_port = sa.port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
-        let ip = IpAddr::V6(sa.addr);
+        let no_port = port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
+        // Set the address before publishing the bhash entry (conflict checks
+        // read it under bhash), rolling back on failure.
         let snap = {
             let mut ad = self.addr.lock();
-            ad.rcv_saddr = ip;
-            ad.saddr = ip;
+            ad.rcv_saddr = rcv_saddr;
+            ad.saddr = saddr;
             ad.lscope = scope_id;
             *ad
         };
@@ -978,11 +897,14 @@ impl TcpSock {
                 .sk
                 .net
                 .tcp
-                .bind(&me, &self.bind_info(ip), sa.port, range)
+                .bind(&me, &self.bind_info(rcv_saddr), port, range)
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let unspec = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+                    let unspec = match rcv_saddr {
+                        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::default()),
+                        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+                    };
                     let snap = {
                         let mut ad = self.addr.lock();
                         ad.rcv_saddr = unspec;
@@ -999,10 +921,9 @@ impl TcpSock {
         let snap = {
             let mut s = self.addr.lock();
             s.sport = p;
-            // Linux __inet6_bind: every address but `::`, so also
-            // `::ffff:0.0.0.0`
-            s.addr_lock = !sa.addr.is_unspecified();
-            s.port_lock = sa.port != 0;
+            // Every address except `0.0.0.0` / `::` (so `::ffff:0.0.0.0` locks).
+            s.addr_lock = !rcv_saddr.is_unspecified();
+            s.port_lock = port != 0;
             *s
         };
         self.sync_inet_addr(&snap);
