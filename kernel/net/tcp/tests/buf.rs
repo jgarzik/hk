@@ -161,7 +161,7 @@ fn rcvbuf_limit_prunes() {
     // Fill the buffer in order (nothing out of order is left to prune):
     // the bloated one-byte skbs collapse into a compact one (Linux
     // tcp_prune_queue's tcp_collapse), so the next byte still fits
-    p.b.ooo = super::super::cb::Ooo::default();
+    p.b.ooo = super::super::ofo::Ooo::default();
     let mut n = 1;
     while p.b.rmem_alloc() <= p.b.rcvbuf as usize {
         one(&mut p, n);

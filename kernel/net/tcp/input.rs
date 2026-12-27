@@ -17,11 +17,12 @@
 
 use super::ack::SegLen;
 use super::cb::{
-    Ins, MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, Seq, TCP_URG_NOTYET,
+    MemKind, OOW_RATELIMIT, Out, PAWS_WRAP, RCV_SHUTDOWN, Seg, SegIn, Seq, TCP_URG_NOTYET,
     TCP_URG_READ, TCP_URG_VALID, TS_LEN, TcpCb, TcpState, Tmr, flags, skb_mstamp_us, wake,
 };
 use super::cong::AckSample;
 use super::mem;
+use super::ofo::Ins;
 use super::output::HLEN;
 use super::recovery::{CaState, Rexmit, flag, tag};
 use super::sack::SackState;
