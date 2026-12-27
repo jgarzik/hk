@@ -936,9 +936,8 @@ pub unsafe fn call_rcu(h: &RcuHead, func: RcuFn, arg: *const ()) {
     }
 }
 
-/// Callbacks can be queued here: false in host unit tests and at the
-/// start of boot (no CPU id yet), when no other CPU runs a reader, so a
-/// release may happen at once
+/// Callbacks can be queued here: false in host unit tests, where no
+/// other CPU runs a reader so a release may happen at once.
 pub fn can_queue() -> bool {
     !cfg!(test)
 }

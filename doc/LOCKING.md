@@ -679,8 +679,9 @@ Global subsystem locks (TASKLIST, fd table `Files`)  ← NOT IRQ-safe;
     under its `alloc_lock` (3.1.1), its strictly private `clear_child_tid`,
     `set_child_tid` and `tsc_mode` in `CurrentCell` (no lock), its
     robust-list head, personality, `no_new_privs`, `pdeath_signal`,
-    `timer_slack_ns`, `thp_disable`, TLS base and `seccomp_mode` in
-    lock-free atomics, and x86-64 `iopl_emul` in `arch::ThreadStruct`;
+    `timer_slack_ns`, `thp_disable`, and `seccomp_mode` in lock-free
+    atomics, and arch thread state (x86-64 `iopl_emul`, `fsbase`,
+    `gsbase`; arm64 `tp_value`, lazy FP/SIMD) in `arch::ThreadStruct`;
     under TASKLIST and `alloc_lock` only leaves:
     FsStruct.seq (SeqLock leaf, taken under TASKLIST in exec's
     `check_unsafe_fs` with no alloc_lock held, under TASKLIST's read
@@ -1949,10 +1950,11 @@ walks, the page-fault lookup, mm syscalls, `current_*_ns`), and
 `&Task` helpers (`get_task_mm`, `get_task_fd`, `get_task_fs`,
 `get_task_ns`) take the task's alloc_lock.
 
-The context switch takes no TASKLIST: `make_current` reads the next
-task's kernel stack, address space and TLS from the task (it is not
-running, so its owner fields are stable); /proc reads the run state
-from `Task.se`.
+The context switch takes no TASKLIST: `arch::thread_switch` saves and
+restores arch thread state (`fsbase`/`gsbase` on x86-64, `tp_value` and
+lazy FP/SIMD on arm64), and `make_current` reads the next task's kernel
+stack and address space from the task (it is not running, so its owner
+fields are stable); /proc reads the run state from `Task.se`.
 
 ### 3.1.2 Comparison with Linux task_struct Locking
 
@@ -1963,7 +1965,7 @@ from `Task.se`.
 | `sighand->siglock` | Signal state, handlers, `seccomp.filter` & TSYNC | `SigHand.siglock` with `Task.sig`, `SignalStruct.jobctl`, `SignalStruct.shared`, `SignalStruct.ignored_timers`, and the action table (3.7); `Task.seccomp_mode` and `Task.seccomp_filter` (`SeccompFilterSlot`) are written under `siglock` (TSYNC/install/exit) and read lock-free by the task at syscall entry (`borrow_current`) and `/proc/<pid>/status` |
 | Task-private (`current`-only, no lock) | `clear_child_tid`, `set_child_tid`, `tsc_mode` | `Task.private` (`CurrentCell<TaskPrivate>`): writable and readable only through `&Cur` (with an atomic re-entrancy guard) or via `&mut Task` at fork before sharing |
 | Per-task lock-free atomics | `robust_list`, `personality`, `no_new_privs`, `pdeath_signal`, `timer_slack_ns`, `thp_disable`, `SignalStruct.subreaper` | Atomic fields on `Task` / `SignalStruct` (`Acquire`/`Release`): lock-free for both local writes and remote reads (`get_robust_list`, `forget_original_parent`, `find_reaper`, exec, `/proc/<pid>/status`) |
-| `thread_struct` (arch-private) | x86-64 `iopl_emul`; arm64 user FP/SIMD state | `Task.thread` (`arch::ThreadStruct`): x86-64 `iopl_emul: AtomicU8` (inherited in `dup_thread`, no TASKLIST); arm64 lazy FP/SIMD state |
+| `thread_struct` (arch-private) | x86-64 `iopl_emul`, `fsbase`, `gsbase`; arm64 `tp_value`, user FP/SIMD state | `Task.thread` (`arch::ThreadStruct`): x86-64 `iopl_emul: AtomicU8`, `fsbase`/`gsbase: AtomicU64` (copied in `dup_thread`, switched in `thread_switch`, cleared in `flush_thread`, no TASKLIST); arm64 `tp_value: AtomicU64` and lazy FP/SIMD state |
 | `tasklist_lock` | Task list, parent/child, ptrace links, `exit_state`, `pgd` | `TASKLIST` (global `SpinRwLock`) |
 | RCU (`real_parent`, `parent` (ptrace_parent), `signal->pids[]`, pid hash, `pid->tasks[PIDTYPE_PID]`, `pid->tasks[PIDTYPE_PGID/SID]`, the task list, task and pid lifetime) | Lockless parent, tracer, group and session reads; task lookup by pid | `Task.real_parent`, `Task.ptracer` (`RcuPtr`), `SignalStruct.pgrp`/`session` (`RcuLockedArc`), the pid hash chains (`find_pid_ns`), `Pid.task` (`RcuPtr`), `Pid.pgrp`/`session` (`RcuHListBare`), the list's task reference through `kfree_rcu`, a dropped `Pid` link and the hash's reference through `put_rcu` |
 | RCU (`cred`, `put_cred_rcu`) | Credentials | `Task.cred` (`TaskCred`): lock-free for the task, an RCU read guard for others, the old set through `put_rcu` |

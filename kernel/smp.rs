@@ -107,6 +107,18 @@ pub fn prepare_secondary() {
 pub fn wait_online(timeout_ms: u32) -> bool {
     let freq = CurrentArch::clock_freq().unwrap_or(0);
     let limit = timeout_cycles(timeout_ms, freq);
+    if limit == 0 && timeout_ms > 0 {
+        // Counter frequency unavailable (e.g., firmware left CNTFRQ_EL0 == 0):
+        // fall back to a bounded spin count rather than expiring immediately.
+        let spins = u64::from(timeout_ms).saturating_mul(10_000);
+        for _ in 0..spins {
+            if AP_READY.load(Ordering::Acquire) {
+                return true;
+            }
+            core::hint::spin_loop();
+        }
+        return AP_READY.load(Ordering::Acquire);
+    }
     let start = CurrentArch::read_cycles();
     loop {
         if AP_READY.load(Ordering::Acquire) {
@@ -115,7 +127,10 @@ pub fn wait_online(timeout_ms: u32) -> bool {
         if deadline_reached(start, CurrentArch::read_cycles(), limit) {
             return AP_READY.load(Ordering::Acquire);
         }
-        CurrentArch::wait_event();
+        // Poll with `spin_loop()` rather than `wait_event()`: IRQs and the
+        // local timer are off during `smp_init()`, so `wfe` on aarch64 would
+        // hang forever if a faulty AP never signaled ready.
+        core::hint::spin_loop();
     }
 }
 
@@ -131,11 +146,11 @@ pub fn enable_ap_scheduling() {
 /// Called by each architecture's AP entry point once per-CPU state,
 /// exception/interrupt tables, and the local interrupt controller are up.
 pub fn secondary_start(cpu_id: u32) -> ! {
-    // Signal the BSP that this CPU is online (wake `wfe` on arm64).
+    // Signal the BSP that this CPU is online.
     AP_READY.store(true, Ordering::SeqCst);
-    CurrentArch::send_event();
 
-    // Wait for the BSP to finish timer calibration before starting our timer.
+    // Wait for the BSP to finish timer calibration before starting our timer
+    // (`enable_ap_scheduling()` issues `send_event()` to wake `wfe` on arm64).
     while !SCHEDULING_ENABLED.load(Ordering::Acquire) {
         CurrentArch::wait_event();
     }

@@ -487,7 +487,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     // Register serial console (VT console with vgacon/fbcon attaches in kmain)
     serial::init_serial_console();
 
-    // Initialize architecture-specific code (GDT, IDT, PIC, PIT)
+    // Initialize architecture-specific code (CPU features, IDT, PIC, PIT)
     early_init();
 
     // Continue to main kernel
