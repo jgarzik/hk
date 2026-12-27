@@ -1605,19 +1605,6 @@ layout (file splits and moves), C6 redesign.
   pass-through `paging`/`tlb` modules that re-wrap `Pte` from raw `u64`.
   Keep traits only where generic code is parameterised (`UserPteOps`,
   `SchedArch`); free functions elsewhere; finish typed `Pte`.
-- **io: io_uring armed requests re-implement the request lifecycle**
-  (C6). An armed poll or timeout becomes a `PollArm` or `TimeoutArm`
-  that copies the request identity and re-implements owner, inflight
-  accounting, linked tail, completion, cancel and teardown. Linux keeps
-  one io_kiocb with generic cancel matching (io_cancel_data). One shared
-  armed core with poll and timeout payloads; one cancel walk.
-- **io: io_uring allocates the io-wq work item when a request is
-  queued** (C6). `iowq::Work::slot` (`io/io_uring/iowq.rs`) is a second
-  allocation per queued request or chain, so `IoRing::queue_iowq`,
-  `chain`, `ArmedTail::prepare` and `IoReq::dio_reissue` can end a
-  request with ENOMEM after it was accepted. Linux embeds io_wq_work in
-  io_kiocb (req->work): queueing cannot fail. Box the request once with
-  its work link, with the armed-request core above.
 - **gfx: the generic DRM core speaks virtio-gpu's vocabulary** (C6). The
   driver seam `ScanoutOps` (`gfx/core.rs`) is create resource, attach
   backing, set scanout, flush, with resource and scanout ids, which

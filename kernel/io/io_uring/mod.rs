@@ -21,14 +21,14 @@
 //!
 //! - `IoRing.submit` (Linux uring_lock; sleeping Mutex): the kernel's SQ
 //!   head and the registered files/buffers; held across a submission and
-//!   across registration. Above `Files`, `PollArm.regs`, `IoRing.polls`,
+//!   across registration. Above `Files`, `PollPayload.regs`, `IoRing.polls`,
 //!   and `IoRing.cq`.
-//! - `PollArm.regs` (sleeping Mutex) -> `IoRing.polls` (sleeping Mutex)
-//!   and `PollArm.regs` -> file `WaitQueue` (`IrqSpinlock`) ->
-//!   `PollArm.st` (`IrqSpinlock` leaf) -> `Workqueue.inner`.
+//! - `PollPayload.regs` (sleeping Mutex) -> `IoRing.polls` (sleeping Mutex)
+//!   and `PollPayload.regs` -> file `WaitQueue` (`IrqSpinlock`) ->
+//!   `PollPayload.st` (`IrqSpinlock` leaf) -> `Workqueue.inner`.
 //! - `IoRing.cq` (Linux completion_lock; `IrqSpinlock`, any context): the
 //!   kernel's CQ tail, overflow list (`Gfp::NOWAIT`), completion sequence
-//!   counter, and armed/reap [`timeout::TimeoutArm`] intrusive lists.
+//!   counter, and armed/reap timeout [`armed::ArmedReq`] intrusive lists.
 //!   Order: `IoRing.cq` -> `HrBase.q` (`IrqSpinlock` leaf). Wakeups
 //!   (`cq_wait`, `wq`) always follow unlocking `IoRing.cq`.
 
