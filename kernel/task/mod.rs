@@ -163,15 +163,14 @@ pub type Tid = u64;
 /// is cleared
 pub fn nproc_exec_check() -> KernelResult<()> {
     let me = current::current();
-    let over = with_current_cred(|c| nproc_overlimit(&c.ucounts));
-    let table = tasklist::TASKLIST.read();
-    let Some(t) = table.view(&me) else {
+    if !me.pid_alive() {
         return Ok(());
-    };
-    if t.task.has_flag(crate::task::pf::NPROC_EXCEEDED) && over {
+    }
+    let over = with_current_cred(|c| nproc_overlimit(&c.ucounts));
+    if me.has_flag(crate::task::pf::NPROC_EXCEEDED) && over {
         return Err(KernelError::WouldBlock);
     }
-    t.task.clear_flag(crate::task::pf::NPROC_EXCEEDED);
+    me.clear_flag(crate::task::pf::NPROC_EXCEEDED);
     Ok(())
 }
 

@@ -16,10 +16,11 @@ pub type Times = (u64, u64);
 /// Task `t`'s (utime_ns, stime_ns), adjusted (Linux
 /// task_cputime_adjusted); (0, 0) once it is reaped
 pub fn get_task_times(t: &Task) -> (u64, u64) {
-    let table = TASKLIST.read();
-    table
-        .view(t)
-        .map_or((0, 0), |t| cputime::task_cputime_adjusted(t.task))
+    if t.pid_alive() {
+        cputime::task_cputime_adjusted(t)
+    } else {
+        (0, 0)
+    }
 }
 
 /// Process `pid`'s (utime_ns, stime_ns), adjusted (Linux

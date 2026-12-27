@@ -20,7 +20,7 @@ use crate::arch::{ContextOps, CpuOps, PerCpuOps};
 use crate::printkln;
 use crate::sync::IrqSpinlock;
 use crate::task::current::{current, current_tid};
-use crate::task::tasklist::{TASKLIST, TaskRef};
+use crate::task::tasklist::TaskRef;
 use crate::task::{KthreadClass, Task, TaskKind};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -1835,12 +1835,11 @@ pub fn lookup_task_nice(t: &Task) -> Option<i32> {
 }
 
 /// Task `t`'s scheduling policy, with SCHED_RESET_ON_FORK if set; None
-/// once it is reaped
+/// once it is reaped (Linux pid_alive: lock-free)
 pub fn lookup_task_policy(t: &Task) -> Option<i32> {
-    let table = TASKLIST.read();
-    table.view(t).map(|t| {
-        let mut policy = t.task.se.policy();
-        if t.task.se.reset_on_fork() {
+    t.pid_alive().then(|| {
+        let mut policy = t.se.policy();
+        if t.se.reset_on_fork() {
             policy |= crate::task::SCHED_RESET_ON_FORK;
         }
         policy
@@ -1848,16 +1847,15 @@ pub fn lookup_task_policy(t: &Task) -> Option<i32> {
 }
 
 /// Task `t`'s real-time priority (0 for SCHED_NORMAL); None once it is
-/// reaped
+/// reaped (Linux pid_alive: lock-free)
 pub fn lookup_task_rt_priority(t: &Task) -> Option<i32> {
-    let table = TASKLIST.read();
-    table.view(t).map(|t| i32::from(t.task.se.rt_priority()))
+    t.pid_alive().then(|| i32::from(t.se.rt_priority()))
 }
 
-/// Task `t`'s CPU affinity mask; None once it is reaped
+/// Task `t`'s CPU affinity mask; None once it is reaped (Linux pid_alive:
+/// lock-free)
 pub fn lookup_task_cpus_allowed(t: &Task) -> Option<crate::util::cpumask::CpuSet> {
-    let table = TASKLIST.read();
-    table.view(t).map(|t| t.task.cpus_mask.snapshot())
+    t.pid_alive().then(|| t.cpus_mask.snapshot())
 }
 
 /// ESRCH once task `t` is reaped (Linux pid_alive: no lock, so a

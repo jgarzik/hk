@@ -55,13 +55,11 @@ pub fn avenrun() -> [u64; 3] {
 /// idr_get_cursor(&task_active_pid_ns(current)->idr) - 1): a reader in
 /// a child namespace learns nothing of its parent's
 fn last_pid() -> u32 {
-    let table = crate::task::tasklist::TASKLIST.read();
-    table
-        .view(&crate::task::current::current())
-        .and_then(|t| {
-            t.thread_pid_ref()
-                .map(|p| p.ns().last_pid.load(Ordering::Relaxed))
-        })
+    let me = crate::task::current::current();
+    let g = crate::sync::rcu::read_lock();
+    me.thread_pid
+        .read(&g)
+        .map(|p| p.ns().last_pid.load(Ordering::Relaxed))
         .unwrap_or_else(|| crate::ns::INIT_PID_NS.last_pid.load(Ordering::Relaxed))
 }
 

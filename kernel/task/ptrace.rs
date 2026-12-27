@@ -162,14 +162,12 @@ fn ptrace_may_access(t: &Task) -> bool {
 /// Linux ptrace_attach's first refusals (EPERM): a kernel thread, or a
 /// thread of the caller's own thread group
 fn attach_refused(t: &Task) -> bool {
-    let table = TASKLIST.read();
-    table.view(t).is_none_or(|v| {
+    !t.pid_alive()
         // Not a kernel thread nor an io thread (Linux ptrace_attach:
         // PF_KTHREAD, PF_IO_WORKER)
-        v.task.has_flag(crate::task::pf::KTHREAD)
-            || v.task.has_flag(crate::task::pf::IO_WORKER)
-            || v.task.pid == current::current_pid()
-    })
+        || t.has_flag(crate::task::pf::KTHREAD)
+        || t.has_flag(crate::task::pf::IO_WORKER)
+        || t.pid == current::current_pid()
 }
 
 /// The thread `pid` names in the caller's pid namespace (Linux

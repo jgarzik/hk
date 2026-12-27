@@ -883,11 +883,8 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // its RLIMIT_NPROC charge goes now; a process's when it is reaped
         {
             let me = current();
-            let table = TASKLIST.read();
-            if let Some(task) = table.view(&me)
-                && task.task.tid() != task.task.pid
-            {
-                task.ucounts().dec(crate::task::Ucount::Nproc, 1);
+            if me.pid_alive() && me.tid() != me.pid {
+                me.ucounts().dec(crate::task::Ucount::Nproc, 1);
             }
         }
 

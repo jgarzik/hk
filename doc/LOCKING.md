@@ -1407,7 +1407,7 @@ Linux rq->nr_running. `nr_uninterruptible` (Linux, per CPU, only the
 sum counts) goes up under the rq lock when a task sleeps uninterruptibly
 or killably (`se.contrib_load` set) and down on the run queue that wakes
 it; CPU 0's tick folds both into the load averages every 5 s
-(`task/sched/loadavg.rs`, atomics only; /proc/loadavg, sysinfo). On x86-64 each CPU has its own TSS (RSP0) and
+(`task/sched/loadavg.rs`, atomics + RCU `thread_pid` read for `last_pid`; /proc/loadavg, sysinfo). On x86-64 each CPU has its own TSS (RSP0) and
 syscall entry stack top, set at each switch to a user task.
 
 ### 3.1.1 Task Struct and Credentials
@@ -1416,7 +1416,14 @@ syscall entry stack top, set at each switch to a user task.
 
 A global `TASKLIST: SpinRwLock<GlobalTaskTable>` (Linux tasklist_lock: read
 for lookups and walks, write for any change) protects the task list and
-the relations, ptrace, exit and other `TaskInner` fields. Per task, as in
+the relations, ptrace, exit and other `TaskInner` fields. Lock-free
+`Task` fields (immutable fields such as `pid`/`kstack_top`, atomics such
+as `flags`/`se.*`/`cpus_mask`, and RCU-protected fields such as `cred`
+and `thread_pid`) are read directly from `&Task` gated by
+`Task::pid_alive()` (or an RCU read guard for `thread_pid`) without
+taking `TASKLIST` (`nproc_exec_check`, `exec_replace_image`,
+`exit_current`, `lookup_task_*`, `attach_refused`, `get_task_times`,
+`loadavg::last_pid`). Per task, as in
 Linux: `Task.alloc_lock` (Linux task_lock) guards the resource pointers
 (mm, files, fs, nsproxy, comm, mempolicy, io_context), `Task.pi_lock`
 serializes wakers (3.1), the siglock of its handler table owns its signal state

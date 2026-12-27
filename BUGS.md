@@ -1564,12 +1564,6 @@ layout (file splits and moves), C6 redesign.
   `mm/alloc/page_alloc.rs` stub whole functions under `cfg(test)`, so
   host tests never run `try_charge_current`, `oom_synchronize` or
   `out_of_memory`. Inject the environment as vmscan does.
-- **task: TASKLIST is read-locked to reach lock-free `Task` fields**
-  (C4). `nproc_exec_check`, `exec_replace_image`,
-  `exit_current`, the `lookup_task_*` getters, `attach_refused` and
-  `get_task_times` take the global lock, then read atomic or fixed
-  fields. Read from `&Task`, with `Task::pid_alive` for liveness
-  (`last_pid` needs an RCU guard); update `doc/LOCKING.md`.
 - **time: timer callback context is an integer word, not a typed owner** (C4).
   `TimerList::data` and `HrTimer::data` are `AtomicUsize`; callbacks in
   `time/`, `task/sched/core.rs`, `io/io_uring/timeout.rs` and

@@ -1896,11 +1896,8 @@ pub fn exec_replace_image(
     crate::task::fork::signal_vfork_done();
     drop(guard);
 
-    // Get kernel stack for syscall/interrupt return
-    let kstack_top = {
-        let table = TASKLIST.read();
-        table.view(&me).map_or(0, |t| t.task.kstack_top)
-    };
+    // Get kernel stack for syscall/interrupt return (immutable field on Task)
+    let kstack_top = me.kstack_top;
 
     // Jump to user mode at the new entry point
     // This function never returns
