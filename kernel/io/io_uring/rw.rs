@@ -304,8 +304,8 @@ fn issue_async_dio(mut req: Arc<IoReq>, file: &FileRef) -> IssueResult {
 
     if force_async {
         return match req.dio_reissue() {
-            None => IssueResult::Queued,
-            Some(res) => done(res),
+            Ok(()) => IssueResult::Queued,
+            Err((_, e)) => done(Err(e)),
         };
     }
 
@@ -321,8 +321,8 @@ fn issue_async_dio(mut req: Arc<IoReq>, file: &FileRef) -> IssueResult {
         }
         Err(KernelError::WouldBlock | KernelError::OperationNotSupported) if !rwf_nowait => {
             match req.dio_reissue() {
-                None => IssueResult::Queued,
-                Some(res) => done(res),
+                Ok(()) => IssueResult::Queued,
+                Err((_, e)) => done(Err(e)),
             }
         }
         Err(e) => done(Err(e)),

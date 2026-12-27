@@ -164,9 +164,9 @@ pub struct IoRing {
     inflight: AtomicU32,
     /// Woken when `inflight` drops to zero
     idle: WaitQueue,
-    /// Requests held back by a drain (Linux defer_list), in order: each
-    /// boxed before the lock and linked through its own node
-    defer: crate::sync::Spinlock<crate::util::list::BoxList<DeferredLink>>,
+    /// Requests held back by a drain (Linux defer_list), in order, linked
+    /// intrusively through `IoReq.wq_link` with zero extra allocation
+    defer: crate::sync::Spinlock<ArcList<req::WorkAdapter>>,
 }
 
 /// The SQEs' link state across one submission: a chain's members are
@@ -201,19 +201,6 @@ impl Drop for InflightHold<'_> {
     }
 }
 
-/// A request a drain held back (Linux io_defer_entry, allocated before
-/// list_add_tail on the defer list)
-struct Deferred {
-    link: crate::util::list::Link,
-    req: Arc<IoReq>,
-    /// Snapshot of the submitter's io-wq at submission time (never
-    /// re-fetched post-exec)
-    wq: Arc<iowq::IoWq>,
-    /// It is itself an IOSQE_IO_DRAIN request: it runs alone, after
-    /// everything before it, and before everything after it
-    drain: bool,
-}
-
 /// Holds `IoRing.submit` during a submission batch and allows temporarily
 /// releasing it around blocking linked chain members (`chain_inline`) so
 /// concurrent submissions and `io-wq` workers cannot deadlock on `submit`.
@@ -244,8 +231,6 @@ impl<'a> SubmitGuard<'a> {
         r
     }
 }
-
-crate::adapter!(DeferredLink, Deferred, link);
 
 impl Submit {
     /// Resolve `fd` uniformly for EVERY file-taking opcode: fixed registered
@@ -384,7 +369,7 @@ impl IoRing {
             cq_wait: WaitQueue::new(),
             inflight: AtomicU32::new(0),
             idle: WaitQueue::new(),
-            defer: crate::sync::Spinlock::new(crate::util::list::BoxList::new()),
+            defer: crate::sync::Spinlock::new(ArcList::new()),
         }
     }
 
@@ -540,9 +525,8 @@ impl IoRing {
             }
         };
 
-        let drain = req.sqe_flags & IOSQE_IO_DRAIN != 0;
-        if drain || !self.defer.lock().is_empty() {
-            match self.try_defer_req(req, drain) {
+        if req.is_drain() || !self.defer.lock().is_empty() {
+            match self.try_defer_req(req) {
                 None => return true,
                 Some(req) => {
                     self.issue_req(sg.get(), req);
@@ -600,17 +584,12 @@ impl IoRing {
     }
 
     /// Hand `req`, counted in flight, to a worker of `wq` (Linux
-    /// io_queue_iowq). Its work item is allocated here (Linux embeds it
-    /// in the request): without memory the request ends with ENOMEM,
-    /// never without a completion, and still counted when that is
-    /// posted.
+    /// io_queue_iowq). Infallible (zero allocation): the `io-wq` work link is
+    /// embedded directly in `IoReq`.
     fn queue_iowq(&self, req: Arc<IoReq>, wq: &iowq::IoWq) {
-        let unbound = req.unbound();
+        let unbound = req.work_unbound();
         req.count();
-        match iowq::Work::slot() {
-            Ok(s) => wq.queue(s.put(iowq::WorkKind::Req(req)), unbound),
-            Err(e) => req.fail(e),
-        }
+        wq.queue(req, unbound);
     }
 
     /// Run a link chain (Linux `IOSQE_IO_LINK`): members run in order in an
@@ -643,14 +622,8 @@ impl IoRing {
         let Some(wq) = wq_slot else {
             return;
         };
-        match iowq::Work::slot() {
-            Ok(s) => {
-                if let Some(head) = req::link_chain(reqs.into_vec()) {
-                    wq.queue(s.put(iowq::WorkKind::Req(head)), unbound);
-                }
-            }
-            // Counted until their CQEs are posted
-            Err(e) => self.fail_all(&reqs, e),
+        if let Some(head) = req::link_chain(reqs.into_vec()) {
+            wq.queue(head, unbound);
         }
     }
 
@@ -699,7 +672,7 @@ impl IoRing {
     /// Hold `req` back on the defer list (Linux `io_drain_req`): returns
     /// `Some(req)` if nothing is in flight or deferred and it may run now, or
     /// `None` if it was deferred (or failed with a CQE posted).
-    fn try_defer_req(self: &Arc<Self>, mut req: Arc<IoReq>, drain: bool) -> Option<Arc<IoReq>> {
+    fn try_defer_req(self: &Arc<Self>, mut req: Arc<IoReq>) -> Option<Arc<IoReq>> {
         {
             let d = self.defer.lock();
             if d.is_empty() && self.inflight.load(Ordering::Acquire) == 0 {
@@ -731,18 +704,10 @@ impl IoRing {
             self.post_cqe(user_data, e.to_errno_neg(), 0);
             return None;
         }
-        match crate::util::kalloc::try_box(Deferred {
-            link: crate::util::list::Link::new(),
-            req,
-            wq,
-            drain,
-        }) {
-            Ok(d) => self.defer.lock().push_back(d),
-            Err(e) => {
-                self.post_cqe(user_data, e.to_errno_neg(), 0);
-                return None;
-            }
+        if let Some(r) = Arc::get_mut(&mut req) {
+            r.set_wq(wq);
         }
+        self.defer.lock().push_back(req);
         self.flush_defer();
         None
     }
@@ -754,11 +719,12 @@ impl IoRing {
     /// io_cancel_defer_files: list_cut_position at the last match of
     /// io_match_task_safe); the rest stays for the drain to let go.
     pub(super) fn cancel_tctx_deferred(&self, tctx: &tctx::Tctx, all: bool) {
-        let ends = |d: &Deferred| {
-            let t = d.req.tctx();
-            t.is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), tctx)) && (all || d.req.holds_ring())
+        let ends = |r: &IoReq| {
+            r.tctx()
+                .is_some_and(|t| core::ptr::eq(Arc::as_ptr(t), tctx))
+                && (all || r.holds_ring())
         };
-        let mut canceled = crate::util::list::BoxList::<DeferredLink>::new();
+        let mut canceled = ArcList::<req::WorkAdapter>::new();
         {
             let mut d = self.defer.lock();
             let last = d.iter().zip(1usize..).filter(|(f, _)| ends(f)).last();
@@ -769,8 +735,9 @@ impl IoRing {
             }
         }
         let had = !canceled.is_empty();
-        while let Some(item) = canceled.pop_front() {
-            item.req.cancel();
+        while let Some(mut item) = canceled.pop_front() {
+            drop(IoReq::take_wq(&mut item));
+            item.cancel();
         }
         if had {
             self.flush_defer();
@@ -782,6 +749,8 @@ impl IoRing {
     /// alone, else every request up to the next drain. A request is
     /// counted in flight under `self.defer.lock()` as it leaves the
     /// list, so concurrent submissions cannot bypass an active drain.
+    /// Zero allocation: each request moves straight onto `io-wq` through
+    /// its embedded `wq_link`.
     /// One whose task has gone meanwhile ends here (`fail_deferred`),
     /// and the loop goes on to what it held back.
     fn flush_defer(&self) {
@@ -791,23 +760,30 @@ impl IoRing {
                 let mut d = self.defer.lock();
                 let waits = match d.iter().next() {
                     None => return,
-                    Some(f) => first || f.drain,
+                    Some(f) => first || f.is_drain(),
                 };
                 if waits && self.inflight.load(Ordering::Acquire) != 0 {
                     return;
                 }
-                d.pop_front().inspect(|n| n.req.count_ring())
+                d.pop_front().inspect(|n| n.count_ring())
             };
-            let Some(n) = next else {
+            let Some(mut req) = next else {
                 return;
             };
-            if n.req.tctx().is_some_and(|t| t.in_cancel()) {
-                self.fail_deferred(n.req);
-                first = n.drain;
+            let drain = req.is_drain();
+            let wq = IoReq::take_wq(&mut req);
+            if req.tctx().is_some_and(|t| t.in_cancel()) {
+                drop(wq);
+                self.fail_deferred(req);
+                first = drain;
                 continue;
             }
-            self.queue_iowq(n.req, &n.wq);
-            if n.drain {
+            if let Some(wq) = wq {
+                self.queue_iowq(req, &wq);
+            } else {
+                self.fail_deferred(req);
+            }
+            if drain {
                 return;
             }
             first = false;

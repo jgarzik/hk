@@ -1201,12 +1201,12 @@ fn drain_waits_for_armed_poll() {
     assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
 }
 
-/// A request a drain held back still completes when its io-wq work
-/// item cannot be allocated: with each allocation of the flush failing
-/// in turn, the NOP posts 0 or `-ENOMEM`, never nothing, and what
-/// waits behind it is let go only after that CQE.
+/// Flushing deferred requests onto `io-wq` performs zero heap allocations
+/// (the `io-wq` work link is embedded directly in `IoReq`, Linux `req->work`),
+/// so even under immediate allocation fault injection (`set_fail_nth(1)`) the
+/// drain request and what waits behind it complete with `0` in strict order.
 #[test]
-fn deferred_request_without_work_posts_enomem() {
+fn deferred_request_flush_does_not_allocate() {
     use crate::mm::alloc::fault_inject::{fail_nth, set_fail_nth};
     let _cur = crate::task::current::set_test_current(make_test_task());
     let ring = IoRing::new_for_test(8, 16);
@@ -1222,60 +1222,58 @@ fn deferred_request_without_work_posts_enomem() {
         mock.clone(),
     );
     ring.set_fixed_files_for_test(alloc::vec![Some(file)]);
-    let enomem = KernelError::OutOfMemory.to_errno_neg();
-    let mut failed = 0;
-    for nth in 1.. {
-        let (probe, _reg) = probed(&ring);
-        mock.ready.store(0, Ordering::Release);
-        ring.rings.test_push_sqe(IoUringSqe {
-            opcode: IORING_OP_POLL_ADD,
-            flags: IOSQE_FIXED_FILE,
-            fd: 0,
-            op_flags: u32::from(POLLIN),
-            user_data: 0xE001,
-            ..Default::default()
-        });
-        ring.rings.test_push_sqe(IoUringSqe {
-            opcode: IORING_OP_NOP,
-            flags: IOSQE_IO_DRAIN,
-            user_data: 0xE002,
-            ..Default::default()
-        });
-        ring.rings.test_push_sqe(IoUringSqe {
-            opcode: IORING_OP_NOP,
-            user_data: 0xE003,
-            ..Default::default()
-        });
-        assert_eq!(ring.submit(3), 3);
-        assert!(ring.rings.test_pop_cqe().is_none());
-        // The poll's completion lets the NOP go: its work is made here
-        mock.ready.store(POLLIN, Ordering::Release);
-        assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
-        set_fail_nth(nth);
-        ring.drain_poll_work();
-        let left = fail_nth();
-        set_fail_nth(0);
-        if let Some(t) = crate::task::current::current().io_uring.get() {
-            t.drain_iowq_for_test();
-        }
-        let c1 = ring.rings.test_pop_cqe().expect("poll CQE");
-        assert_eq!((c1.user_data, c1.res), (0xE001, i32::from(POLLIN)));
-        let c2 = ring.rings.test_pop_cqe().expect("the held-back NOP's CQE");
-        assert_eq!(c2.user_data, 0xE002);
-        assert!(c2.res == 0 || c2.res == enomem, "res {}", c2.res);
-        failed += usize::from(c2.res == enomem);
-        let c3 = ring.rings.test_pop_cqe().expect("the NOP behind the drain");
-        assert_eq!((c3.user_data, c3.res), (0xE003, 0));
-        assert!(ring.rings.test_pop_cqe().is_none());
-        // Something was still held back at the poll's CQE and at the
-        // drain's, whichever way the drain ended
-        assert_eq!(probe.held.load(Ordering::SeqCst), 0b011, "res {}", c2.res);
-        assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
-        if left != 0 {
-            break;
-        }
+
+    let (probe, _reg) = probed(&ring);
+    mock.ready.store(0, Ordering::Release);
+    ring.rings.test_push_sqe(IoUringSqe {
+        opcode: IORING_OP_POLL_ADD,
+        flags: IOSQE_FIXED_FILE,
+        fd: 0,
+        op_flags: u32::from(POLLIN),
+        user_data: 0xE001,
+        ..Default::default()
+    });
+    ring.rings.test_push_sqe(IoUringSqe {
+        opcode: IORING_OP_NOP,
+        flags: IOSQE_IO_DRAIN,
+        user_data: 0xE002,
+        ..Default::default()
+    });
+    ring.rings.test_push_sqe(IoUringSqe {
+        opcode: IORING_OP_NOP,
+        user_data: 0xE003,
+        ..Default::default()
+    });
+    assert_eq!(ring.submit(3), 3);
+    assert!(ring.rings.test_pop_cqe().is_none());
+
+    // The poll's completion flushes `ring.defer` onto `io-wq` with zero
+    // allocations: fault injection armed at 1 must remain completely untouched.
+    mock.ready.store(POLLIN, Ordering::Release);
+    assert_eq!(mock.wq.wake_poll(u32::from(POLLIN)), 1);
+    let arms = ring.polls.lock().scheduled_arms();
+    assert_eq!(arms.len(), 1);
+    set_fail_nth(1);
+    for arm in arms {
+        poll::poll_complete_work(&arm);
     }
-    assert!(failed > 0, "no allocation of the flush failed");
+    let left = fail_nth();
+    set_fail_nth(0);
+    assert_eq!(left, 1, "flush_defer + queue_iowq must not allocate");
+
+    if let Some(t) = crate::task::current::current().io_uring.get() {
+        t.drain_iowq_for_test();
+    }
+    let c1 = ring.rings.test_pop_cqe().expect("poll CQE");
+    assert_eq!((c1.user_data, c1.res), (0xE001, i32::from(POLLIN)));
+    let c2 = ring.rings.test_pop_cqe().expect("the held-back NOP's CQE");
+    assert_eq!((c2.user_data, c2.res), (0xE002, 0));
+    let c3 = ring.rings.test_pop_cqe().expect("the NOP behind the drain");
+    assert_eq!((c3.user_data, c3.res), (0xE003, 0));
+    assert!(ring.rings.test_pop_cqe().is_none());
+    // Something was still held back at the poll's CQE and at the drain's.
+    assert_eq!(probe.held.load(Ordering::SeqCst), 0b011);
+    assert_eq!(ring.inflight.load(Ordering::Acquire), 0);
 }
 
 /// `IORING_TIMEOUT_ETIME_SUCCESS` must still post `-ETIME` (not `0`) on

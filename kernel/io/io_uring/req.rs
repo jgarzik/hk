@@ -10,7 +10,6 @@
 //! - its intrusive link for `Tctx.reqs` (`AsyncIo` completions) and its
 //!   in-flight accounting on `IoRing` and `Tctx`.
 
-use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
@@ -59,11 +58,12 @@ bitflags::bitflags! {
 }
 
 /// Remaining members of a link chain transferred onto an armed `PollArm` or
-/// `TimeoutArm`. Pre-boxed as an `iowq::Work` with the submitter's `IoWq`
-/// captured at arming time so completion dispatches or cancels the tail with
-/// zero allocation and runs user-context ops safely on `io-wq`.
+/// `TimeoutArm`. Holds the head `Arc<IoReq>` (with its embedded `wq_link`) and
+/// the submitter's `IoWq` captured at arming time so completion dispatches or
+/// cancels the tail with zero allocation and runs user-context ops safely on
+/// `io-wq`.
 pub(super) struct ArmedTail {
-    work: Box<iowq::Work>,
+    head: Arc<IoReq>,
     wq: Arc<IoWq>,
     unbound: bool,
 }
@@ -91,10 +91,6 @@ impl ArmedTail {
         let Some(wq) = wq_slot else {
             return Err((KernelError::InvalidArgument, head));
         };
-        let slot = match iowq::Work::slot() {
-            Ok(s) => s,
-            Err(e) => return Err((e, head)),
-        };
         // Parked, they hold the ring (a drain waits for them) but not
         // their task: its exit does not wait for an event that may
         // never come (Linux counts them, and waits only for the
@@ -103,8 +99,7 @@ impl ArmedTail {
             req.count_ring();
             req.uncount_tctx();
         }
-        let work = slot.put(iowq::WorkKind::Req(head));
-        Ok(Self { work, wq, unbound })
+        Ok(Self { head, wq, unbound })
     }
 
     /// Dispatch this tail in thread context with NO ring completion/poll locks
@@ -114,10 +109,12 @@ impl ArmedTail {
         if continue_chain {
             // Queued, they hold their task again; its io-wq ends them
             // unrun (ECANCELED) if it has exited meanwhile
-            self.work.count_tctx();
-            self.wq.queue(self.work, self.unbound);
+            for req in iter_chain(&self.head) {
+                req.count_tctx();
+            }
+            self.wq.queue(self.head, self.unbound);
         } else {
-            (*self.work).cancel();
+            IoReq::cancel_chain(self.head);
         }
     }
 
@@ -125,16 +122,14 @@ impl ArmedTail {
     /// `prepare()`, restoring prior inflight accounting so `run_linked` posts
     /// the head CQE before the tail is cancelled or (for `HARDLINK`) run.
     pub(super) fn restore(self, tail: &mut Option<Arc<IoReq>>, restore_tctx: bool) {
-        if let iowq::WorkKind::Req(head) = (*self.work).into_kind() {
-            for req in iter_chain(&head) {
-                if restore_tctx {
-                    req.count_tctx();
-                } else {
-                    req.uncount_ring();
-                }
+        for req in iter_chain(&self.head) {
+            if restore_tctx {
+                req.count_tctx();
+            } else {
+                req.uncount_ring();
             }
-            *tail = Some(head);
         }
+        *tail = Some(self.head);
     }
 }
 
@@ -324,10 +319,14 @@ pub enum OpData {
 }
 
 /// An `io_uring` request (Linux `struct io_kiocb`), heap-allocated once as
-/// `Arc<IoReq>` at submission prep time.
+/// `Arc<IoReq>` at submission prep time with an embedded `io-wq` / defer-list
+/// link (Linux `req->work`) so queueing never allocates.
 pub struct IoReq {
     /// Intrusive link on `Tctx.reqs` for async `O_DIRECT` completion
     link: Link,
+    /// Intrusive link on `IoWq`'s `AcctQ.list` or `IoRing.defer` (disjoint
+    /// from `link`; a request is never on `defer` and `io-wq` simultaneously)
+    wq_link: Link,
     /// Next member in an `IOSQE_IO_LINK` / `IOSQE_IO_HARDLINK` chain (Linux
     /// `req->link`), detached and dropped iteratively so deep chains never
     /// overflow the 16 KiB kernel stack.
@@ -338,6 +337,10 @@ pub struct IoReq {
     pub(super) in_chain: bool,
     pub ring: Arc<IoRing>,
     tctx: Option<Arc<Tctx>>,
+    /// Snapshot of the submitter's `IoWq` while held on `IoRing.defer`
+    /// (taken and cleared when popped in `flush_defer` so no `IoWq` ref
+    /// lingers while queued on `io-wq`).
+    wq: Option<Arc<IoWq>>,
     /// Submitter task ref (held by async `O_DIRECT` requests so `Tctx::push`
     /// queues `task_work` without dropping a task ref in hardirq)
     task: Option<TaskRef>,
@@ -358,6 +361,7 @@ pub struct IoReq {
 }
 
 crate::adapter!(pub ReqAdapter, IoReq, link);
+crate::adapter!(pub(super) WorkAdapter, IoReq, wq_link);
 
 impl IoReq {
     /// Validate `raw`, uniformly resolve `raw.fd` (normal or `IOSQE_FIXED_FILE`)
@@ -386,10 +390,12 @@ impl IoReq {
         let data = (def.prep)(ring, s, raw, file.as_ref())?;
         try_arc(Self {
             link: Link::new(),
+            wq_link: Link::new(),
             next: None,
             in_chain: false,
             ring: ring.clone(),
             tctx: None,
+            wq: None,
             task: None,
             creds: None,
             user_data: raw.user_data,
@@ -412,10 +418,12 @@ impl IoReq {
     ) -> KernelResult<Arc<Self>> {
         try_arc(Self {
             link: Link::new(),
+            wq_link: Link::new(),
             next: None,
             in_chain: true,
             ring: ring.clone(),
             tctx: None,
+            wq: None,
             task: None,
             creds: None,
             user_data: raw.user_data,
@@ -441,10 +449,12 @@ impl IoReq {
     ) -> Arc<Self> {
         try_arc(Self {
             link: Link::new(),
+            wq_link: Link::new(),
             next: None,
             in_chain: false,
             ring: ring.clone(),
             tctx: None,
+            wq: None,
             task: None,
             creds: None,
             user_data,
@@ -459,10 +469,66 @@ impl IoReq {
         .expect("alloc test IoReq")
     }
 
-    /// True if another request is linked after this one.
+    /// True if this request is an async `O_DIRECT` request whose memory has
+    /// been pinned/sliced for `FileOps::dio_submit`.
     #[inline]
-    pub(super) fn has_next(&self) -> bool {
-        self.next.is_some()
+    pub(super) fn is_dio(&self) -> bool {
+        matches!(
+            &self.data,
+            OpData::Rw(rw) if matches!(rw.mem, RwMem::DioPinned(_) | RwMem::DioFixed { .. })
+        )
+    }
+
+    /// True if this request carries `IOSQE_IO_DRAIN`.
+    #[inline]
+    pub(super) fn is_drain(&self) -> bool {
+        self.sqe_flags & IOSQE_IO_DRAIN != 0
+    }
+
+    /// Store the submitter's `IoWq` while parked on `IoRing.defer`.
+    #[inline]
+    pub(super) fn set_wq(&mut self, wq: Arc<IoWq>) {
+        self.wq = Some(wq);
+    }
+
+    /// Take the stored `IoWq` when popping from `IoRing.defer`.
+    #[inline]
+    pub(super) fn take_wq(req: &mut Arc<Self>) -> Option<Arc<IoWq>> {
+        Arc::get_mut(req).and_then(|r| r.wq.take())
+    }
+
+    /// Whether this queued work item belongs to the unbound `io-wq` pool.
+    #[inline]
+    pub(super) fn work_unbound(&self) -> bool {
+        !self.is_dio() && chain_unbound(self)
+    }
+
+    /// Execute this queued work item on an `io-wq` worker thread (Linux
+    /// `io_wq_submit_work`).
+    pub(super) fn run_work(self: Arc<Self>, w: &iowq::Running<'_>) {
+        if self.is_dio() {
+            if w.canceled() {
+                self.dio_cancel();
+            } else {
+                self.dio_issue_blocking();
+            }
+        } else if self.in_chain {
+            run_chain(self, w);
+        } else if w.canceled() {
+            self.cancel();
+        } else {
+            self.run(w);
+        }
+    }
+
+    /// End this queued work item unrun with `-ECANCELED` (Linux
+    /// `io_wq_cancel_cb`).
+    pub(super) fn cancel_work(self: Arc<Self>) {
+        if self.is_dio() {
+            self.dio_cancel();
+        } else {
+            Self::cancel_chain(self);
+        }
     }
 
     /// Detach and return the next linked request from a uniquely-owned `Arc<IoReq>`.
@@ -747,8 +813,9 @@ impl IoReq {
     }
 
     /// Re-queue an async `O_DIRECT` request onto its submitter's `io-wq` for a
-    /// blocking `dio_submit` (Linux `io_queue_iowq`).
-    pub fn dio_reissue(self: Arc<Self>) -> Option<KernelResult<i32>> {
+    /// blocking `dio_submit` (Linux `io_queue_iowq`). Cannot fail with OOM
+    /// once `io_wq` exists because the work link is embedded in `IoReq`.
+    pub fn dio_reissue(self: Arc<Self>) -> Result<(), (Arc<Self>, KernelError)> {
         let wq = match self
             .tctx
             .as_ref()
@@ -756,15 +823,10 @@ impl IoReq {
             .and_then(|t| t.io_wq())
         {
             Ok(wq) => wq,
-            Err(e) => return Some(Err(e)),
+            Err(e) => return Err((self, e)),
         };
-        match super::iowq::Work::slot() {
-            Ok(s) => {
-                wq.queue(s.put(super::iowq::WorkKind::Dio(self)), false);
-                None
-            }
-            Err(e) => Some(Err(e)),
-        }
+        wq.queue(self, false);
+        Ok(())
     }
 
     /// Cancel an unissued async `O_DIRECT` request from `io-wq` cancellation.
@@ -790,10 +852,14 @@ impl IoReq {
         if let OpData::Rw(rw) = &self.data
             && rw.reissue.swap(false, Ordering::Relaxed)
         {
-            if let Some(Err(e)) = self.clone().dio_reissue() {
-                self.res.store(e.to_errno_neg(), Ordering::Relaxed);
-            } else {
-                return;
+            match self.dio_reissue() {
+                Ok(()) => return,
+                Err((req, e)) => {
+                    let v = e.to_errno_neg();
+                    req.res.store(v, Ordering::Relaxed);
+                    Self::post_cqe_res(&req.ring, req.user_data, req.sqe_flags, v);
+                    return;
+                }
             }
         }
         let res = self.res.load(Ordering::Relaxed);
