@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **printk: the printk family is loose at top level** (C5). `printk.rs`,
-  `console.rs` and `kmsg.rs` form one subsystem (Linux kernel/printk)
-  beside a one-file `console/` directory; `selftest.rs` is the only
-  parent file beside a submodule directory. Create
-  `printk/{mod,console,kmsg}.rs` with the tests inside; make selftest
-  `selftest/mod.rs`.
 - **io: IOPOLL reaping sits in `io/io_uring/wait.rs`** (C5). `poll_add`,
   `poll_once` and `iopoll_check` (Linux io_do_iopoll in rw.c) live in
   `io/io_uring/wait.rs`. Move them beside `rw.rs` or into an

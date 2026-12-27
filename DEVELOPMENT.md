@@ -268,7 +268,7 @@ The default QEMU setup:
 | Behavior | Owner | Run |
 |---|---|---|
 | Algorithms and internal invariants | Kernel or module unit tests | `make test`, `make test-arm` |
-| Checks requiring a live kernel | Subsystem self-tests and `kernel/selftest.rs` | `make check`, `make check-arm` |
+| Checks requiring a live kernel | Subsystem self-tests and `kernel/selftest/mod.rs` | `make check`, `make check-arm` |
 | Observable syscall and device behavior | `user/boot_tester/` | hk and reference Linux boots on both architectures |
 | Debian workload compatibility | `tools/debian/` | `make check-debian`, `make check-debian-arm` |
 | Host harness behavior | `tools/tests/test_*.py` | `make test-debian` |
