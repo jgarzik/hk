@@ -1,6 +1,9 @@
-//! Virtual network link kinds: `dummy` and `veth`
+//! Virtual network link kinds: `loopback`, `dummy`, and `veth`
 //!
-//! Linux equivalents: `drivers/net/dummy.c`, `drivers/net/veth.c`.
+//! Linux equivalents: `drivers/net/loopback.c`, `drivers/net/dummy.c`,
+//! `drivers/net/veth.c`.
+//!
+//! - `loopback`: per-namespace loopback interface (`lo`, ifindex 1, MTU 65536).
 //!
 //! - `dummy`: Ethernet-like blackhole interface (`IFF_BROADCAST | IFF_NOARP`,
 //!   `min_mtu = 0`, `max_mtu = 0`, drops all transmitted frames cleanly).

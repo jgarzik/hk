@@ -328,7 +328,7 @@ impl LinkInfo {
 /// `flags`; operational state (`IFF_RUNNING`, `IFF_LOWER_UP`, operstate)
 /// is derived from it and the carrier on every read, like Linux
 /// `dev_get_flags()`. Configuration changes (up/down, MTU, addresses) are
-/// serialized by RTNL (`net::rtnl`); the fields are atomics or leaf
+/// serialized by RTNL (`net::core::rtnl`); the fields are atomics or leaf
 /// `SpinRwLock`s so the receive path reads them without RTNL.
 pub struct NetDevice {
     /// Interface name (e.g., "eth0"); leaf `SpinRwLock`, written only under RTNL
@@ -474,7 +474,7 @@ pub struct NetDevice {
     /// Its NDP entries (Linux dev->neighbours[NEIGH_ND_TABLE]), under
     /// the ND table's lock
     pub neighbours6: crate::net::core::neigh::DevNeighbours,
-    /// On the unregistration todo list (Linux todo_list; `net::rtnl`)
+    /// On the unregistration todo list (Linux todo_list; `net::core::dev`)
     todo_list: crate::util::list::Link,
 }
 

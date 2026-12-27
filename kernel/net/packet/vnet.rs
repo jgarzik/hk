@@ -5,7 +5,7 @@
 //! Received frames get a header describing their checksum and GSO
 //! state; sent frames bring one, validated as Linux, which becomes the
 //! skb's: the checksum is left to the device and a frame longer than one
-//! segment is a GSO skb, `dodgy` until `net/gso.rs` checked its headers
+//! segment is a GSO skb, `dodgy` until `net/core/gso.rs` checked its headers
 //! (`dev::dev_queue_xmit`), as the sender may have written anything.
 
 use crate::net::core::csum::Summed;

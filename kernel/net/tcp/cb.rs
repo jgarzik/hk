@@ -692,7 +692,7 @@ pub(super) const TCP_URG_NOTYET: u16 = 0x0100;
 pub(super) const TCP_URG_VALID: u16 = 0x0200;
 pub(super) const TCP_URG_READ: u16 = 0x0400;
 
-/// Socket shutdown bits (same values as `net::sock`)
+/// Socket shutdown bits (same values as `net::core::sock`)
 pub const RCV_SHUTDOWN: u8 = 1;
 pub const SHUTDOWN_MASK: u8 = 3;
 

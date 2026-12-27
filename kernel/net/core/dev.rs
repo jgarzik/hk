@@ -1,7 +1,11 @@
-//! Network device core: receive dispatch, NAPI and per-CPU softnet threads
+//! Network device core: receive dispatch, NAPI, per-CPU softnet threads,
+//! and device lifecycle (registration, flags/MTU/MAC/rename/netns moves,
+//! notifiers, and unregistration todo queue).
 //!
 //! Linux equivalents: `net/core/dev.c` (`netif_receive_skb`, `netif_rx`,
-//! `napi_schedule`, `net_rx_action`, `process_backlog`, `dev_add_pack`).
+//! `napi_schedule`, `net_rx_action`, `process_backlog`, `dev_add_pack`,
+//! `register_netdev`, `unregister_netdevice`, `netdev_run_todo`,
+//! `dev_change_flags`, `dev_set_mtu`, `call_netdevice_notifiers`).
 //!
 //! ## Execution model (no softirqs)
 //!
@@ -42,6 +46,10 @@
 //!   taps are copied out and called after the guard is dropped. They
 //!   run in the receive path (softnet or an inline backlog flush) and in
 //!   `dev_queue_xmit` callers, with no lock held by this module.
+//! - `NET_TODO`: `Spinlock<ArcList<TodoList>>`, thread context only, leaf
+//!   taken under `RTNL`. `unregister_netdevice` pushes devices onto it;
+//!   `RtnlGuard::drop` takes the list under `RTNL`, drops `RTNL`, and
+//!   waits for references in `netdev_run_todo`.
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::util::error::KernelError;

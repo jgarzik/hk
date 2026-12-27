@@ -178,7 +178,7 @@ pub struct Sock {
     rcvbuf: AtomicU32,
     sndbuf: AtomicU32,
     /// Truesize of its skbs in flight, and one for the socket until
-    /// `free` (Linux sk_wmem_alloc, `net/wmem.rs`)
+    /// `free` (Linux sk_wmem_alloc, `net/core/wmem.rs`)
     pub(super) wmem_alloc: AtomicUsize,
     /// `free` ran
     pub(super) freed: AtomicBool,

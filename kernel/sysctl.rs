@@ -3,7 +3,7 @@
 //! A `Ctl` is one global /proc/sys file: a path below /proc/sys, a mode and
 //! show/store functions over a vector of integers (Linux proc_dointvec
 //! family). Per-namespace sysctl sets (such as network sysctls in
-//! `net::sysctl`) implement the generic [`CtlSet`] / [`CtlHandle`] traits
+//! `net::core::sysctl`) implement the generic [`CtlSet`] / [`CtlHandle`] traits
 //! so this module stays completely decoupled from any subsystem.
 //!
 //! Writes follow Linux semantics: whitespace-separated decimal integers,
@@ -468,7 +468,7 @@ pub fn read(e: &Entry) -> Result<Vec<u8>, KernelError> {
 }
 
 /// All global tables, mounted under /proc/sys (the network ones are
-/// per namespace: `net::sysctl::registered`)
+/// per namespace: `net::core::sysctl::registered`)
 pub fn tables() -> &'static [&'static [Ctl]] {
     static TABLES: &[&[Ctl]] = &[
         crate::mm::alloc::frame_alloc::VM_CTLS,

@@ -99,7 +99,7 @@ pub struct NetNamespace {
     /// net.ipv4.ip_local_port_range
     pub port_range: PortRange,
 
-    /// /proc/sys/net values (`net::sysctl`)
+    /// /proc/sys/net values (`net::core::sysctl`)
     pub sysctl: crate::net::core::sysctl::NetSysctl,
 
     /// IPv4 device configuration: "all" and the defaults new devices

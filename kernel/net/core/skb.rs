@@ -126,9 +126,9 @@ pub struct SkBuff {
     /// skb_loop_sk)
     pub owner: usize,
     /// What is known of the transport checksum (Linux ip_summed,
-    /// csum_offset); set with `net/csum.rs`
+    /// csum_offset); set with `net/core/csum.rs`
     pub ip_summed: crate::net::core::csum::Summed,
-    /// The packets it stands for, if more than one (`net/gso.rs`)
+    /// The packets it stands for, if more than one (`net/core/gso.rs`)
     pub gso: crate::net::core::gso::Gso,
     /// The sender saw forward progress: the next hop's neighbour entry
     /// is confirmed as the packet goes out (Linux dst_pending_confirm,

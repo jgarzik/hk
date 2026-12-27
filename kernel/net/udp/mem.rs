@@ -75,7 +75,7 @@ pub fn sysctl_show() -> Vec<i64> {
 
 /// udp_mem write (Linux proc_doulongvec_minmax without bounds: negative
 /// values are EINVAL). Machine-wide, registered for the initial
-/// namespace only (`net::sysctl::INIT_CTLS`: absent elsewhere)
+/// namespace only (`net::core::sysctl::INIT_CTLS`: absent elsewhere)
 pub fn sysctl_store(v: &[i64]) -> Result<(), KernelError> {
     MEM.sysctl_store(v)
 }
