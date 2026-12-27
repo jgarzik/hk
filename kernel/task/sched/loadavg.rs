@@ -58,8 +58,11 @@ fn last_pid() -> u32 {
     let table = crate::task::tasklist::TASKLIST.read();
     table
         .view(&crate::task::current::current())
-        .and_then(|t| t.thread_pid_ref().map(|p| p.ns().map.last()))
-        .unwrap_or_else(|| crate::ns::INIT_PID_NS.map.last())
+        .and_then(|t| {
+            t.thread_pid_ref()
+                .map(|p| p.ns().last_pid.load(Ordering::Relaxed))
+        })
+        .unwrap_or_else(|| crate::ns::INIT_PID_NS.last_pid.load(Ordering::Relaxed))
 }
 
 /// /proc/loadavg (Linux loadavg_proc_show): the three loads with two

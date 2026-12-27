@@ -39,6 +39,7 @@
 //! defer them via [`FreedNodes::defer_rcu`]).
 
 use alloc::boxed::Box;
+use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -97,31 +98,41 @@ fn untag_node(entry: u64) -> *mut Node {
     crate::util::addr::word::<Node>(entry & !3)
 }
 
-/// One radix-tree node (Linux `struct xa_node`).
-pub struct Node {
-    /// Its parent (null: the root node; writer-only under `xa_lock`).
+/// Writer-only metadata of a [`Node`] (serialized by the tree's owner lock).
+///
+/// Kept inside `UnsafeCell<NodeMeta>` so published nodes are only ever
+/// borrowed as `&Node` (never `&mut Node`) while concurrent [`XArray::load_rcu`]
+/// readers load `shift` and `slots`.
+struct NodeMeta {
+    /// Its parent (null: the root node; reused as the intrusive next link
+    /// while owned by [`Preload`] or [`FreedNodes`]).
     parent: *mut Node,
-    /// Index shift of this node's slots: `0` for a leaf, `6` for level 2, ...,
-    /// `60` for level 11. Immutable once published to RCU readers.
-    shift: u8,
-    /// Its slot in the parent (writer-only under `xa_lock`).
+    /// Its slot in the parent.
     offset: u8,
-    /// Nonzero slots (writer-only under `xa_lock`).
+    /// Nonzero slots.
     count: u8,
-    /// Entries (`shift == 0`) or tagged child nodes (`ptr | NODE_TAG`), `0`
-    /// when empty, or `RETRY_ENTRY` when retired by `shrink`.
-    slots: [AtomicU64; SLOTS],
     /// Per mark, the slots having it (an entry, or an empty slot for
     /// `MARK_FREE` on an allocating tree) or a marked descendant below.
     marks: [u64; MARKS],
+}
+
+/// One radix-tree node (Linux `struct xa_node`).
+pub struct Node {
+    /// Index shift of this node's slots: `0` for a leaf, `6` for level 2, ...,
+    /// `60` for level 11. Immutable once published to RCU readers.
+    shift: u8,
+    /// Entries (`shift == 0`) or tagged child nodes (`ptr | NODE_TAG`), `0`
+    /// when empty, or `RETRY_ENTRY` when retired by `shrink`.
+    slots: [AtomicU64; SLOTS],
+    /// Writer-only metadata (never read by [`XArray::load_rcu`]).
+    meta: UnsafeCell<NodeMeta>,
     /// Intrusive RCU callback head for [`FreedNodes::defer_rcu`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by IDR RCU retirement"))]
     rcu: RcuHead,
 }
 
 // SAFETY: A `Node` is only transferred across CPUs when retired into
 // `call_rcu_box` after being unlinked from the tree; once unlinked, no
-// writer accesses `parent` and RCU readers only load `shift` and `slots`.
+// writer accesses `meta` and RCU readers only load `shift` and `slots`.
 unsafe impl Send for Node {}
 
 #[cfg(test)]
@@ -135,12 +146,14 @@ impl Drop for Node {
 /// `xas_nomem`: `kmem_cache_alloc_lru`).
 fn node_alloc() -> Option<NonNull<Node>> {
     let n = crate::util::kalloc::try_box_with(|| Node {
-        parent: core::ptr::null_mut(),
         shift: 0,
-        offset: 0,
-        count: 0,
         slots: [const { AtomicU64::new(0) }; SLOTS],
-        marks: [0; MARKS],
+        meta: UnsafeCell::new(NodeMeta {
+            parent: core::ptr::null_mut(),
+            offset: 0,
+            count: 0,
+            marks: [0; MARKS],
+        }),
         rcu: RcuHead::new(),
     })
     .ok()?;
@@ -162,37 +175,72 @@ const PRELOAD_NODES: usize = 2 * MAX_LEVELS - 1;
 
 /// Nodes allocated before taking the tree's lock (Linux `xas_nomem` /
 /// `radix_tree_preload`); any unused nodes are freed on drop.
+///
+/// Linked intrusively through `NodeMeta::parent` so a `Preload` is 16 bytes
+/// on the stack and can hold any count (e.g. across multi-level PID
+/// namespace allocation).
 pub struct Preload {
-    nodes: [Option<NonNull<Node>>; PRELOAD_NODES],
+    head: *mut Node,
+    count: usize,
 }
 
 impl Preload {
+    /// An empty preload holding zero nodes (allocates nothing).
+    pub const fn empty() -> Self {
+        Self {
+            head: core::ptr::null_mut(),
+            count: 0,
+        }
+    }
+
     /// Allocate a preload holding enough nodes for any single store; `None`
     /// on OOM.
     pub fn new() -> Option<Self> {
-        let mut p = Self {
-            nodes: [None; PRELOAD_NODES],
-        };
-        for n in p.nodes.iter_mut() {
-            *n = Some(node_alloc()?);
+        let mut p = Self::empty();
+        p.reserve(PRELOAD_NODES).then_some(p)
+    }
+
+    /// Ensure at least `n` unused nodes are preloaded; returns `false` on OOM
+    /// (keeping any nodes already allocated until drop).
+    pub fn reserve(&mut self, n: usize) -> bool {
+        while self.count < n {
+            let Some(node) = node_alloc() else {
+                return false;
+            };
+            // SAFETY: `node` was just allocated and is uniquely owned by `self`.
+            unsafe {
+                (*(*node.as_ptr()).meta.get()).parent = self.head;
+            }
+            self.head = node.as_ptr();
+            self.count += 1;
         }
-        Some(p)
+        true
     }
 
     /// Count how many unused nodes remain in this preload.
-    fn available(&self) -> usize {
-        self.nodes.iter().filter(|n| n.is_some()).count()
+    pub fn available(&self) -> usize {
+        self.count
     }
 
     /// Take one node for the tree; the tree owns it from here.
     fn take(&mut self) -> Option<NonNull<Node>> {
-        self.nodes.iter_mut().find_map(Option::take)
+        let ptr = NonNull::new(self.head)?;
+        // SAFETY: `ptr` is uniquely owned by `self`.
+        let next = unsafe {
+            let m = &mut *(*ptr.as_ptr()).meta.get();
+            let next = m.parent;
+            m.parent = core::ptr::null_mut();
+            next
+        };
+        self.head = next;
+        self.count -= 1;
+        Some(ptr)
     }
 }
 
 impl Drop for Preload {
     fn drop(&mut self) {
-        for n in self.nodes.iter_mut().filter_map(Option::take) {
+        while let Some(n) = self.take() {
             node_free(n);
         }
     }
@@ -201,53 +249,67 @@ impl Drop for Preload {
 /// Batch of nodes unlinked by [`XArray::erase_retire`] so the caller can drop
 /// the tree's lock before freeing them (or defer them via RCU).
 ///
-/// Dropping a `FreedNodes` frees any remaining nodes immediately.
+/// Linked intrusively through `NodeMeta::parent` (8 bytes on the stack,
+/// unbounded capacity across multi-level retirements). Dropping a
+/// `FreedNodes` frees any remaining nodes immediately.
 pub struct FreedNodes {
-    nodes: [Option<NonNull<Node>>; PRELOAD_NODES],
-    len: usize,
+    head: *mut Node,
 }
 
 impl FreedNodes {
     /// An empty retirement batch.
     pub const fn new() -> Self {
         Self {
-            nodes: [None; PRELOAD_NODES],
-            len: 0,
+            head: core::ptr::null_mut(),
         }
     }
 
     fn push(&mut self, n: NonNull<Node>) {
-        debug_assert!(self.len < PRELOAD_NODES);
-        self.nodes[self.len] = Some(n);
-        self.len += 1;
+        // SAFETY: `n` was just unlinked from the tree and is now owned by
+        // `self`; RCU readers never touch `meta`.
+        unsafe {
+            (*(*n.as_ptr()).meta.get()).parent = self.head;
+        }
+        self.head = n.as_ptr();
     }
 
     /// Defer freeing every retired node until after an RCU grace period
     /// (Linux `xa_node_free` via `call_rcu`). Must be called after dropping
     /// any leaf lock that cannot nest with `rcu::call_rcu`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by IDR RCU retirement"))]
     pub fn defer_rcu(mut self) {
-        for slot in self.nodes[..self.len].iter_mut() {
-            if let Some(ptr) = slot.take() {
-                // SAFETY: `ptr` is an unlinked `Box<Node>` leaked by
-                // `node_alloc` whose embedded `rcu` head is idle and stays
-                // valid until `call_rcu_box` drops the `Box<Node>`.
-                unsafe {
-                    let h = core::ptr::addr_of!((*ptr.as_ptr()).rcu);
-                    call_rcu_box(h, ptr);
-                }
+        let mut cur = self.head;
+        self.head = core::ptr::null_mut();
+        while !cur.is_null() {
+            // SAFETY: `cur` is an unlinked `Box<Node>` owned by `self`; RCU
+            // readers never touch `meta`.
+            let next = unsafe {
+                let m = &mut *(*cur).meta.get();
+                let next = m.parent;
+                m.parent = core::ptr::null_mut();
+                next
+            };
+            // SAFETY: `cur` is an unlinked `Box<Node>` leaked by `node_alloc`
+            // whose embedded `rcu` head is idle and stays valid until
+            // `call_rcu_box` drops the `Box<Node>`.
+            unsafe {
+                let h = core::ptr::addr_of!((*cur).rcu);
+                call_rcu_box(h, NonNull::new_unchecked(cur));
             }
+            cur = next;
         }
-        self.len = 0;
     }
 }
 
 impl Drop for FreedNodes {
     fn drop(&mut self) {
-        for slot in self.nodes[..self.len].iter_mut() {
-            if let Some(ptr) = slot.take() {
-                node_free(ptr);
-            }
+        let mut cur = self.head;
+        self.head = core::ptr::null_mut();
+        while !cur.is_null() {
+            // SAFETY: `cur` is an unlinked `Box<Node>` owned by `self`.
+            let next = unsafe { (*(*cur).meta.get()).parent };
+            // SAFETY: `cur` is an unlinked `Box<Node>` owned by `self`.
+            node_free(unsafe { NonNull::new_unchecked(cur) });
+            cur = next;
         }
     }
 }
@@ -301,12 +363,11 @@ where
     }
 }
 
-/// A radix tree of 64-bit entries by index (Linux `struct xarray`).
-pub struct XArray {
-    /// The root: the entry at index 0 when `height == 0`, else the tagged top
-    /// [`Node`] pointer (`ptr | NODE_TAG`), or `0` when empty.
-    head: AtomicU64,
-    /// Levels of nodes (`0`: no node; writer-only under `xa_lock`).
+/// Writer-only metadata of an [`XArray`], kept inside `UnsafeCell` so
+/// RCU-shared wrappers (e.g. [`crate::util::idr::RcuIdr`]) never form
+/// `&mut XArray` while concurrent [`XArray::load_rcu`] readers load `head`.
+struct XaMeta {
+    /// Levels of nodes (`0`: no node).
     height: u8,
     /// Marks of slot 0 when `height == 0` (on a `track_free` tree, bit
     /// `MARK_FREE` is set while slot 0 is empty or still has free capacity).
@@ -316,27 +377,46 @@ pub struct XArray {
     track_free: bool,
 }
 
+/// A radix tree of 64-bit entries by index (Linux `struct xarray`).
+pub struct XArray {
+    /// The root: the entry at index 0 when `height == 0`, else the tagged top
+    /// [`Node`] pointer (`ptr | NODE_TAG`), or `0` when empty.
+    head: AtomicU64,
+    /// Writer-only metadata (serialized by the tree's owner lock).
+    meta: UnsafeCell<XaMeta>,
+}
+
 /// Shared reference to a live [`Node`] from its tagged slot entry.
 ///
 /// # Safety
 /// `entry` is a tagged pointer (`is_node(entry)`) to a live node kept alive
-/// by either `&self` (writer lock) or an active [`RcuReadGuard`].
+/// by either the tree's writer lock or an active [`RcuReadGuard`].
 #[inline]
 unsafe fn node_ref<'a>(entry: u64) -> &'a Node {
     // SAFETY: per caller contract.
     unsafe { &*untag_node(entry).cast_const() }
 }
 
-/// Exclusive reference to a live [`Node`] from its tagged slot entry.
+/// Exclusive reference to a live [`Node`]'s writer-only metadata.
 ///
 /// # Safety
-/// `entry` is a tagged pointer (`is_node(entry)`) to a live node of a tree
-/// exclusively borrowed (`&mut self`) by the caller, and no other `&mut` to
-/// the same node exists.
+/// `node` is a live node of a tree whose writer lock is exclusively held by
+/// the caller, and no other `&mut NodeMeta` to the same node exists.
 #[inline]
-unsafe fn node_mut<'a>(entry: u64) -> &'a mut Node {
-    // SAFETY: per caller contract.
-    unsafe { &mut *untag_node(entry) }
+#[allow(clippy::mut_from_ref)]
+unsafe fn node_meta_mut(node: &Node) -> &mut NodeMeta {
+    // SAFETY: per caller contract; RCU readers never access `Node::meta`.
+    unsafe { &mut *node.meta.get() }
+}
+
+/// Shared reference to a live [`Node`]'s writer-only metadata.
+///
+/// # Safety
+/// `node` is a live node of a tree whose writer lock is held by the caller.
+#[inline]
+unsafe fn node_meta_ref(node: &Node) -> &NodeMeta {
+    // SAFETY: per caller contract; writers are excluded while the lock is held.
+    unsafe { &*node.meta.get() }
 }
 
 /// Indexes a tree of `height` levels holds (`1 << (6 * height)`).
@@ -377,9 +457,11 @@ impl XArray {
     pub const fn new() -> Self {
         Self {
             head: AtomicU64::new(0),
-            height: 0,
-            head_marks: 0,
-            track_free: false,
+            meta: UnsafeCell::new(XaMeta {
+                height: 0,
+                head_marks: 0,
+                track_free: false,
+            }),
         }
     }
 
@@ -387,10 +469,40 @@ impl XArray {
     pub const fn new_alloc() -> Self {
         Self {
             head: AtomicU64::new(0),
-            height: 0,
-            head_marks: 1 << MARK_FREE,
-            track_free: true,
+            meta: UnsafeCell::new(XaMeta {
+                height: 0,
+                head_marks: 1 << MARK_FREE,
+                track_free: true,
+            }),
         }
+    }
+
+    /// Shared access to writer-only metadata.
+    ///
+    /// # Safety
+    /// Caller holds the tree's writer lock (or `&self` on a non-RCU tree).
+    #[inline]
+    unsafe fn meta_ref(&self) -> &XaMeta {
+        // SAFETY: per caller contract.
+        unsafe { &*self.meta.get() }
+    }
+
+    /// Exclusive access to writer-only metadata without forming `&mut XArray`.
+    ///
+    /// # Safety
+    /// Caller holds exclusive writer access to the tree (no other writer or
+    /// metadata reader is active).
+    #[inline]
+    #[allow(clippy::mut_from_ref)]
+    unsafe fn meta_mut(&self) -> &mut XaMeta {
+        // SAFETY: per caller contract; concurrent `load_rcu` never accesses `meta`.
+        unsafe { &mut *self.meta.get() }
+    }
+
+    #[cfg(test)]
+    fn height(&self) -> u8 {
+        // SAFETY: `&self` on a test-owned tree with no concurrent writers.
+        unsafe { self.meta_ref() }.height
     }
 
     /// True if the tree holds no entry (and no node).
@@ -400,32 +512,39 @@ impl XArray {
     }
 
     /// Initialize a freshly taken node for `shift` (`0` for leaf, `6 * (level - 1)`).
-    fn init_node(&self, ptr: NonNull<Node>, shift: u8) -> *mut Node {
+    fn init_node(&self, ptr: NonNull<Node>, shift: u8, track_free: bool) -> *mut Node {
         let p = ptr.as_ptr();
-        // SAFETY: `ptr` was just popped from `Preload` and is uniquely owned.
+        // SAFETY: `ptr` was just popped from `Preload` and is uniquely owned
+        // (not yet published to RCU readers).
         let n = unsafe { &mut *p };
-        n.parent = core::ptr::null_mut();
         n.shift = shift;
-        n.offset = 0;
-        n.count = 0;
         for s in &n.slots {
             s.store(0, Ordering::Relaxed);
         }
-        n.marks = [0; MARKS];
-        if self.track_free {
-            n.marks[MARK_FREE] = u64::MAX;
+        let m = n.meta.get_mut();
+        m.parent = core::ptr::null_mut();
+        m.offset = 0;
+        m.count = 0;
+        m.marks = [0; MARKS];
+        if track_free {
+            m.marks[MARK_FREE] = u64::MAX;
         }
         p
     }
 
     /// The leaf node (tagged entry) holding `idx` and its slot, if the path exists.
-    fn leaf(&self, idx: u64) -> Option<(u64, usize)> {
-        if self.height == 0 || u128::from(idx) >= span(self.height) {
+    ///
+    /// # Safety
+    /// Caller holds the tree's lock (excludes concurrent writers).
+    unsafe fn leaf_locked(&self, idx: u64) -> Option<(u64, usize)> {
+        // SAFETY: per caller contract.
+        let height = unsafe { self.meta_ref() }.height;
+        if height == 0 || u128::from(idx) >= span(height) {
             return None;
         }
         let mut n = self.head.load(Ordering::Relaxed);
-        for level in (2..=self.height).rev() {
-            // SAFETY: live node of this tree borrowed as `&self`.
+        for level in (2..=height).rev() {
+            // SAFETY: live node of this tree under the writer lock.
             n = unsafe { node_ref(n) }.slots[slot_of(idx, level)].load(Ordering::Relaxed);
             if n == 0 {
                 return None;
@@ -436,12 +555,23 @@ impl XArray {
 
     /// The entry at `idx` (`0`: none; Linux `xa_load`, under `xa_lock`).
     pub fn load(&self, idx: u64) -> u64 {
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        unsafe { self.load_locked(idx) }
+    }
+
+    /// Like [`XArray::load`], for RCU-shared wrappers holding the writer lock.
+    ///
+    /// # Safety
+    /// Caller holds the tree's writer lock (excludes concurrent writers).
+    pub(crate) unsafe fn load_locked(&self, idx: u64) -> u64 {
         let head = self.head.load(Ordering::Relaxed);
-        if self.height == 0 {
+        // SAFETY: per caller contract.
+        if unsafe { self.meta_ref() }.height == 0 {
             return if idx == 0 { head } else { 0 };
         }
-        self.leaf(idx).map_or(0, |(n, s)| {
-            // SAFETY: live node of this tree borrowed as `&self`.
+        // SAFETY: per caller contract.
+        unsafe { self.leaf_locked(idx) }.map_or(0, |(n, s)| {
+            // SAFETY: live node of this tree under the writer lock.
             unsafe { node_ref(n) }.slots[s].load(Ordering::Relaxed)
         })
     }
@@ -451,7 +581,6 @@ impl XArray {
     ///
     /// Safe concurrently with writers that retire nodes through
     /// [`XArray::erase_retire`] + [`FreedNodes::defer_rcu`].
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by IDR RCU lookup"))]
     pub fn load_rcu(&self, idx: u64, _g: &RcuReadGuard) -> u64 {
         'retry: loop {
             let entry = self.head.load(Ordering::Acquire);
@@ -487,19 +616,23 @@ impl XArray {
     }
 
     /// Exact number of fresh nodes required to store at `idx` without mutating
-    /// the tree. Checked upfront so a short/absent [`Preload`] leaves the tree
-    /// untouched (preserving RCU safety without rollback/pruning).
-    fn nodes_needed(&self, idx: u64) -> usize {
+    /// the tree.
+    ///
+    /// # Safety
+    /// Caller holds the tree's writer lock (excludes concurrent writers).
+    pub(crate) unsafe fn nodes_needed_locked(&self, idx: u64) -> usize {
         let head = self.head.load(Ordering::Relaxed);
-        if self.height == 0 && idx == 0 {
+        // SAFETY: per caller contract.
+        let height = unsafe { self.meta_ref() }.height;
+        if height == 0 && idx == 0 {
             return 0;
         }
         let target_h = height_for(idx);
         if head == 0 {
             return target_h as usize;
         }
-        if target_h > self.height {
-            let grow = (target_h - self.height) as usize;
+        if target_h > height {
+            let grow = (target_h - height) as usize;
             // At level `target_h`, `slot_of(idx, target_h) > 0` because
             // `idx >= span(target_h - 1)`, so all `target_h - 1` levels below
             // the new top are empty.
@@ -507,8 +640,8 @@ impl XArray {
         }
         // No grow needed: walk existing levels down to the first empty slot.
         let mut n = head;
-        for level in (2..=self.height).rev() {
-            // SAFETY: live node of this tree borrowed as `&self`.
+        for level in (2..=height).rev() {
+            // SAFETY: live node of this tree under the writer lock.
             let next = unsafe { node_ref(n) }.slots[slot_of(idx, level)].load(Ordering::Relaxed);
             if next == 0 {
                 return (level - 1) as usize;
@@ -519,54 +652,67 @@ impl XArray {
     }
 
     /// Grow by one level: the current root becomes slot 0 of a new top node.
-    fn grow(&mut self, top: NonNull<Node>) {
-        let new_shift = self.height * SHIFT as u8;
-        let tp = self.init_node(top, new_shift);
+    ///
+    /// # Safety
+    /// Caller holds exclusive writer access to the tree.
+    unsafe fn grow_locked(&self, top: NonNull<Node>) {
+        let (old_height, old_head_marks, track_free) = {
+            // SAFETY: per caller contract.
+            let m = unsafe { self.meta_ref() };
+            (m.height, m.head_marks, m.track_free)
+        };
+        let new_shift = old_height * SHIFT as u8;
+        let tp = self.init_node(top, new_shift, track_free);
         // SAFETY: `tp` is uniquely owned and not yet published.
         let t = unsafe { &mut *tp };
+        let tm = t.meta.get_mut();
         let old_head = self.head.load(Ordering::Relaxed);
         if old_head != 0 {
             t.slots[0].store(old_head, Ordering::Relaxed);
-            t.count = 1;
-            if self.height == 0 {
+            tm.count = 1;
+            if old_height == 0 {
                 for m in 0..MARKS {
-                    let bit = u64::from((self.head_marks >> m) & 1);
-                    if self.track_free && m == MARK_FREE {
+                    let bit = u64::from((old_head_marks >> m) & 1);
+                    if track_free && m == MARK_FREE {
                         // Slots 1..63 are empty (free); slot 0 keeps its mark.
                         if bit == 0 {
-                            t.marks[MARK_FREE] &= !1;
+                            tm.marks[MARK_FREE] &= !1;
                         }
                     } else {
-                        t.marks[m] = bit;
+                        tm.marks[m] = bit;
                     }
                 }
             } else {
-                // SAFETY: `old_head` is a live node of this tree (`&mut self`).
-                let old = unsafe { node_mut(old_head) };
-                old.parent = tp;
-                old.offset = 0;
+                // SAFETY: `old_head` is a live node of this tree under exclusive writer access.
+                let old_meta = unsafe { node_meta_mut(node_ref(old_head)) };
+                old_meta.parent = tp;
+                old_meta.offset = 0;
                 for m in 0..MARKS {
-                    let has = old.marks[m] != 0;
-                    if self.track_free && m == MARK_FREE {
+                    let has = old_meta.marks[m] != 0;
+                    if track_free && m == MARK_FREE {
                         if !has {
-                            t.marks[MARK_FREE] &= !1;
+                            tm.marks[MARK_FREE] &= !1;
                         }
                     } else {
-                        t.marks[m] = u64::from(has);
+                        tm.marks[m] = u64::from(has);
                     }
                 }
             }
         }
         // Release pairs with `load_rcu`'s Acquire load of `self.head`.
         self.head.store(mk_node(tp), Ordering::Release);
-        self.height += 1;
-        self.head_marks = if self.track_free { 1 << MARK_FREE } else { 0 };
+        // SAFETY: per caller contract.
+        let meta = unsafe { self.meta_mut() };
+        meta.height = old_height + 1;
+        meta.head_marks = if track_free { 1 << MARK_FREE } else { 0 };
     }
 
     /// True if `store(idx, _, pre)` has all nodes it needs and will succeed
     /// without mutating anything on failure.
     pub fn can_store(&self, idx: u64, pre: Option<&Preload>) -> bool {
-        self.nodes_needed(idx) <= pre.map_or(0, Preload::available)
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        let needed = unsafe { self.nodes_needed_locked(idx) };
+        needed <= pre.map_or(0, Preload::available)
     }
 
     /// Store `val` (nonzero, not an internal tag: `(val & 3) != 2`) at `idx`
@@ -575,12 +721,32 @@ impl XArray {
     /// Returns `Some(old)` on success, or `None` if a needed node was missing
     /// (leaving the tree completely unmodified). Existing marks on `idx` (and
     /// `MARK_FREE` on an allocating tree) are preserved.
-    pub fn store(&mut self, idx: u64, val: u64, mut pre: Option<&mut Preload>) -> Option<u64> {
+    pub fn store(&mut self, idx: u64, val: u64, pre: Option<&mut Preload>) -> Option<u64> {
+        // SAFETY: `&mut self` grants exclusive writer access.
+        unsafe { self.store_locked(idx, val, pre) }
+    }
+
+    /// Like [`XArray::store`], for RCU-shared wrappers holding exclusive
+    /// writer access without forming `&mut XArray`.
+    ///
+    /// # Safety
+    /// Caller holds exclusive writer access to the tree.
+    pub(crate) unsafe fn store_locked(
+        &self,
+        idx: u64,
+        val: u64,
+        mut pre: Option<&mut Preload>,
+    ) -> Option<u64> {
         debug_assert!(val != 0 && (val & 3) != NODE_TAG);
-        if !self.can_store(idx, pre.as_deref()) {
+        // SAFETY: per caller contract.
+        let needed = unsafe { self.nodes_needed_locked(idx) };
+        if needed > pre.as_deref().map_or(0, Preload::available) {
             return None;
         }
-        if self.height == 0 && idx == 0 {
+        // SAFETY: per caller contract.
+        let track_free = unsafe { self.meta_ref() }.track_free;
+        // SAFETY: per caller contract.
+        if unsafe { self.meta_ref() }.height == 0 && idx == 0 {
             let old = self.head.load(Ordering::Relaxed);
             self.head.store(val, Ordering::Release);
             return Some(old);
@@ -588,44 +754,50 @@ impl XArray {
         if self.head.load(Ordering::Relaxed) == 0 {
             let h = height_for(idx);
             let top = pre.as_mut()?.take()?;
-            let tp = self.init_node(top, (h - 1) * SHIFT as u8);
+            let tp = self.init_node(top, (h - 1) * SHIFT as u8, track_free);
             self.head.store(mk_node(tp), Ordering::Release);
-            self.height = h;
+            // SAFETY: per caller contract.
+            unsafe { self.meta_mut() }.height = h;
         }
-        while u128::from(idx) >= span(self.height) {
+        // SAFETY: per caller contract.
+        while u128::from(idx) >= span(unsafe { self.meta_ref() }.height) {
             let t = pre.as_mut()?.take()?;
-            self.grow(t);
+            // SAFETY: per caller contract.
+            unsafe { self.grow_locked(t) };
         }
+        // SAFETY: per caller contract.
+        let height = unsafe { self.meta_ref() }.height;
         let mut n = self.head.load(Ordering::Relaxed);
-        for level in (2..=self.height).rev() {
+        for level in (2..=height).rev() {
             let s = slot_of(idx, level);
-            // SAFETY: live node of this tree (`&mut self`).
-            let next = unsafe { node_ref(n) }.slots[s].load(Ordering::Relaxed);
+            // SAFETY: live node of this tree under exclusive writer access.
+            let pn = unsafe { node_ref(n) };
+            let next = pn.slots[s].load(Ordering::Relaxed);
             if next == 0 {
                 let c = pre.as_mut()?.take()?;
-                let cp = self.init_node(c, (level - 2) * SHIFT as u8);
+                let cp = self.init_node(c, (level - 2) * SHIFT as u8, track_free);
                 // SAFETY: `cp` is uniquely owned and not yet published.
-                let cn = unsafe { &mut *cp };
-                cn.parent = untag_node(n);
-                cn.offset = s as u8;
+                let cn_meta = unsafe { &mut *(*cp).meta.get() };
+                cn_meta.parent = untag_node(n);
+                cn_meta.offset = s as u8;
                 let tagged = mk_node(cp);
-                // SAFETY: live node of this tree (`&mut self`).
-                let pn = unsafe { node_mut(n) };
                 // Release pairs with `load_rcu`'s Acquire load of `pn.slots[s]`.
                 pn.slots[s].store(tagged, Ordering::Release);
-                pn.count += 1;
+                // SAFETY: `pn` is a live node under exclusive writer access.
+                unsafe { node_meta_mut(pn) }.count += 1;
                 n = tagged;
             } else {
                 n = next;
             }
         }
-        // SAFETY: live leaf node of this tree (`&mut self`).
-        let leaf = unsafe { node_mut(n) };
+        // SAFETY: live leaf node of this tree under exclusive writer access.
+        let leaf = unsafe { node_ref(n) };
         let s = slot_of(idx, 1);
         let old = leaf.slots[s].load(Ordering::Relaxed);
         leaf.slots[s].store(val, Ordering::Release);
         if old == 0 {
-            leaf.count += 1;
+            // SAFETY: `leaf` is a live node under exclusive writer access.
+            unsafe { node_meta_mut(leaf) }.count += 1;
         }
         Some(old)
     }
@@ -645,106 +817,160 @@ impl XArray {
     /// call [`FreedNodes::defer_rcu`] for lockless RCU readers.
     pub fn erase_retire(&mut self, idx: u64) -> (u64, FreedNodes) {
         let mut retired = FreedNodes::new();
-        if self.height == 0 {
+        // SAFETY: `&mut self` grants exclusive writer access.
+        let old = unsafe { self.erase_retire_into_locked(idx, &mut retired) };
+        (old, retired)
+    }
+
+    /// Erase `idx` under exclusive writer access, appending any retired nodes
+    /// onto `retired`.
+    ///
+    /// # Safety
+    /// Caller holds exclusive writer access to the tree.
+    pub(crate) unsafe fn erase_retire_into_locked(
+        &self,
+        idx: u64,
+        retired: &mut FreedNodes,
+    ) -> u64 {
+        let (height, track_free) = {
+            // SAFETY: per caller contract.
+            let m = unsafe { self.meta_ref() };
+            (m.height, m.track_free)
+        };
+        if height == 0 {
             if idx != 0 {
-                return (0, retired);
+                return 0;
             }
             let old = self.head.load(Ordering::Relaxed);
             self.head.store(0, Ordering::Release);
-            self.head_marks = if self.track_free { 1 << MARK_FREE } else { 0 };
-            return (old, retired);
+            // SAFETY: per caller contract.
+            unsafe { self.meta_mut() }.head_marks = if track_free { 1 << MARK_FREE } else { 0 };
+            return old;
         }
-        let Some((leaf_entry, s)) = self.leaf(idx) else {
-            return (0, retired);
+        // SAFETY: per caller contract.
+        let Some((leaf_entry, s)) = (unsafe { self.leaf_locked(idx) }) else {
+            return 0;
         };
-        // SAFETY: live leaf node of this tree (`&mut self`).
-        let leaf = unsafe { node_mut(leaf_entry) };
+        // SAFETY: live leaf node under exclusive writer access.
+        let leaf = unsafe { node_ref(leaf_entry) };
         let old = leaf.slots[s].load(Ordering::Relaxed);
         if old == 0 {
-            return (0, retired);
+            return 0;
         }
         leaf.slots[s].store(0, Ordering::Release);
-        for m in 0..MARKS {
-            if self.track_free && m == MARK_FREE {
-                leaf.marks[MARK_FREE] |= 1 << s;
-            } else {
-                leaf.marks[m] &= !(1 << s);
+        {
+            // SAFETY: live leaf node under exclusive writer access.
+            let lm = unsafe { node_meta_mut(leaf) };
+            for m in 0..MARKS {
+                if track_free && m == MARK_FREE {
+                    lm.marks[MARK_FREE] |= 1 << s;
+                } else {
+                    lm.marks[m] &= !(1 << s);
+                }
             }
+            lm.count -= 1;
         }
-        leaf.count -= 1;
-        let mut cur_ptr: *mut Node = leaf;
+        let mut cur_ptr: *mut Node = untag_node(leaf_entry);
         loop {
-            // SAFETY: live node of this tree (`&mut self`).
-            let cur = unsafe { &mut *cur_ptr };
-            let parent = cur.parent;
+            // SAFETY: live node under exclusive writer access; read metadata
+            // and end borrow before `retired.push` reuses `cur.meta.parent`.
+            let (parent, o, unlinked) = unsafe {
+                let cm = node_meta_ref(&*cur_ptr.cast_const());
+                (cm.parent, cm.offset as usize, cm.count == 0)
+            };
             if parent.is_null() {
                 break;
             }
-            // SAFETY: `parent` is a live ancestor of `cur` (`&mut self`).
-            let p = unsafe { &mut *parent };
-            let o = cur.offset as usize;
-            let unlinked = cur.count == 0;
+            // SAFETY: `parent` is a live ancestor of `cur` under exclusive writer access.
+            let p = unsafe { &*parent.cast_const() };
             if unlinked {
                 p.slots[o].store(0, Ordering::Release);
-                p.count -= 1;
+                // SAFETY: `p` is a live node under exclusive writer access.
+                unsafe { node_meta_mut(p) }.count -= 1;
                 // SAFETY: `cur_ptr` was just unlinked from `p.slots[o]`.
                 retired.push(unsafe { NonNull::new_unchecked(cur_ptr) });
             }
             for m in 0..MARKS {
-                if self.track_free && m == MARK_FREE {
+                if track_free && m == MARK_FREE {
                     // Either `cur` was unlinked (empty subtree -> free) or its
                     // `MARK_FREE` bit was set above, so `p`'s slot `o` is free.
-                    p.marks[MARK_FREE] |= 1 << o;
+                    // SAFETY: `p` is a live node under exclusive writer access.
+                    unsafe { node_meta_mut(p) }.marks[MARK_FREE] |= 1 << o;
                 } else {
                     let child_entry = p.slots[o].load(Ordering::Relaxed);
-                    // SAFETY: if nonzero, `child_entry` is a live child node.
-                    if child_entry == 0 || unsafe { node_ref(child_entry) }.marks[m] == 0 {
-                        p.marks[m] &= !(1 << o);
+                    // SAFETY: if nonzero, `child_entry` is a live child node
+                    // under exclusive writer access.
+                    let child_empty = child_entry == 0
+                        || unsafe { node_meta_ref(node_ref(child_entry)) }.marks[m] == 0;
+                    if child_empty {
+                        // SAFETY: `p` is a live node under exclusive writer access.
+                        unsafe { node_meta_mut(p) }.marks[m] &= !(1 << o);
                     }
                 }
             }
             cur_ptr = parent;
         }
-        self.shrink(&mut retired);
-        (old, retired)
+        // SAFETY: per caller contract.
+        unsafe { self.shrink_locked(retired) };
+        old
     }
 
     /// Collapse top nodes that only hold slot 0 (Linux `xas_shrink`); an empty
     /// tree retires its last node. Installs `RETRY_ENTRY` into `top.slots[0]`
     /// after updating `self.head` so concurrent `load_rcu` readers restart.
-    fn shrink(&mut self, retired: &mut FreedNodes) {
-        while self.height > 0 {
+    ///
+    /// # Safety
+    /// Caller holds exclusive writer access to the tree.
+    unsafe fn shrink_locked(&self, retired: &mut FreedNodes) {
+        // SAFETY: per caller contract.
+        let track_free = unsafe { self.meta_ref() }.track_free;
+        loop {
+            // SAFETY: per caller contract.
+            let height = unsafe { self.meta_ref() }.height;
+            if height == 0 {
+                return;
+            }
             let top_entry = self.head.load(Ordering::Relaxed);
-            // SAFETY: live root node of this tree (`&mut self`).
-            let top = unsafe { node_mut(top_entry) };
-            if top.count == 0 {
+            let top_ptr = untag_node(top_entry);
+            // SAFETY: live root node under exclusive writer access.
+            let top = unsafe { &*top_ptr.cast_const() };
+            let (count, marks) = {
+                // SAFETY: live root node under exclusive writer access.
+                let tm = unsafe { node_meta_ref(top) };
+                (tm.count, tm.marks)
+            };
+            if count == 0 {
                 self.head.store(0, Ordering::Release);
-                self.height = 0;
-                self.head_marks = if self.track_free { 1 << MARK_FREE } else { 0 };
-                // SAFETY: `top` is unlinked from `self.head`.
-                retired.push(unsafe { NonNull::new_unchecked(top) });
+                // SAFETY: per caller contract.
+                let meta = unsafe { self.meta_mut() };
+                meta.height = 0;
+                meta.head_marks = if track_free { 1 << MARK_FREE } else { 0 };
+                // SAFETY: `top_ptr` is unlinked from `self.head`.
+                retired.push(unsafe { NonNull::new_unchecked(top_ptr) });
                 return;
             }
             let child = top.slots[0].load(Ordering::Relaxed);
-            if top.count != 1 || child == 0 {
+            if count != 1 || child == 0 {
                 return;
             }
-            let marks = top.marks;
-            let next_height = self.height - 1;
+            let next_height = height - 1;
             if next_height == 0 {
-                self.head_marks = (0..MARKS).fold(0, |a, m| a | (((marks[m] & 1) as u8) << m));
+                // SAFETY: per caller contract.
+                unsafe { self.meta_mut() }.head_marks =
+                    (0..MARKS).fold(0, |a, m| a | (((marks[m] & 1) as u8) << m));
             } else {
-                // SAFETY: `child` is a live child node of this tree (`&mut self`).
-                unsafe { node_mut(child) }.parent = core::ptr::null_mut();
+                // SAFETY: `child` is a live child node under exclusive writer access.
+                unsafe { node_meta_mut(node_ref(child)) }.parent = core::ptr::null_mut();
             }
             // Publish the new `head` first, then poison `top.slots[0]` with
             // `RETRY_ENTRY` so RCU readers that still hold `top` retry from
             // `self.head` (Linux `xas_shrink`).
             self.head.store(child, Ordering::Release);
-            self.height = next_height;
+            // SAFETY: per caller contract.
+            unsafe { self.meta_mut() }.height = next_height;
             top.slots[0].store(RETRY_ENTRY, Ordering::Release);
-            // SAFETY: `top` is unlinked from `self.head`.
-            retired.push(unsafe { NonNull::new_unchecked(top) });
+            // SAFETY: `top_ptr` is unlinked from `self.head`.
+            retired.push(unsafe { NonNull::new_unchecked(top_ptr) });
         }
     }
 
@@ -752,80 +978,106 @@ impl XArray {
     /// there is no entry at `idx` (on a `track_free` tree, empty slots already
     /// carry `MARK_FREE`).
     pub fn set_mark(&mut self, idx: u64, m: usize) {
-        if self.height == 0 {
+        // SAFETY: `&mut self` grants exclusive writer access.
+        let height = unsafe { self.meta_ref() }.height;
+        if height == 0 {
             if idx == 0 && self.head.load(Ordering::Relaxed) != 0 {
-                self.head_marks |= 1 << m;
+                // SAFETY: `&mut self` grants exclusive writer access.
+                unsafe { self.meta_mut() }.head_marks |= 1 << m;
             }
             return;
         }
-        let Some((n, s)) = self.leaf(idx) else {
+        // SAFETY: `&mut self` grants exclusive writer access.
+        let Some((n, s)) = (unsafe { self.leaf_locked(idx) }) else {
             return;
         };
-        // SAFETY: live node of this tree (`&mut self`).
-        let mut n = unsafe { node_mut(n) };
-        if n.slots[s].load(Ordering::Relaxed) == 0 {
+        // SAFETY: live node under exclusive writer access.
+        if unsafe { node_ref(n) }.slots[s].load(Ordering::Relaxed) == 0 {
             return;
         }
+        let mut cur_ptr = untag_node(n);
         let mut s = s;
         loop {
-            if n.marks[m] & (1 << s) != 0 {
+            // SAFETY: live node under exclusive writer access.
+            let nm = unsafe { node_meta_mut(&*cur_ptr.cast_const()) };
+            if nm.marks[m] & (1 << s) != 0 {
                 return;
             }
-            n.marks[m] |= 1 << s;
-            if n.parent.is_null() {
+            nm.marks[m] |= 1 << s;
+            if nm.parent.is_null() {
                 return;
             }
-            s = n.offset as usize;
-            // SAFETY: live ancestor node of this tree (`&mut self`).
-            n = unsafe { &mut *n.parent };
+            s = nm.offset as usize;
+            cur_ptr = nm.parent;
         }
     }
 
     /// Clear mark `m` of the entry at `idx` (Linux `xa_clear_mark`).
     pub fn clear_mark(&mut self, idx: u64, m: usize) {
-        if self.height == 0 {
+        // SAFETY: `&mut self` grants exclusive writer access.
+        unsafe { self.clear_mark_locked(idx, m) };
+    }
+
+    /// Like [`XArray::clear_mark`], for RCU-shared wrappers holding exclusive
+    /// writer access without forming `&mut XArray`.
+    ///
+    /// # Safety
+    /// Caller holds exclusive writer access to the tree.
+    pub(crate) unsafe fn clear_mark_locked(&self, idx: u64, m: usize) {
+        // SAFETY: per caller contract.
+        let height = unsafe { self.meta_ref() }.height;
+        if height == 0 {
             if idx == 0 {
-                self.head_marks &= !(1 << m);
+                // SAFETY: per caller contract.
+                unsafe { self.meta_mut() }.head_marks &= !(1 << m);
             }
             return;
         }
-        let Some((n, s)) = self.leaf(idx) else {
+        // SAFETY: per caller contract.
+        let Some((n, s)) = (unsafe { self.leaf_locked(idx) }) else {
             return;
         };
-        // SAFETY: live node of this tree (`&mut self`).
-        let mut n = unsafe { node_mut(n) };
+        let mut cur_ptr = untag_node(n);
         let mut s = s;
         loop {
-            n.marks[m] &= !(1 << s);
-            if n.marks[m] != 0 || n.parent.is_null() {
+            // SAFETY: live node under exclusive writer access.
+            let nm = unsafe { node_meta_mut(&*cur_ptr.cast_const()) };
+            nm.marks[m] &= !(1 << s);
+            if nm.marks[m] != 0 || nm.parent.is_null() {
                 return;
             }
-            s = n.offset as usize;
-            // SAFETY: live ancestor node of this tree (`&mut self`).
-            n = unsafe { &mut *n.parent };
+            s = nm.offset as usize;
+            cur_ptr = nm.parent;
         }
     }
 
     /// True if the entry at `idx` has mark `m` (Linux `xa_get_mark`).
     pub fn get_mark(&self, idx: u64, m: usize) -> bool {
-        if self.height == 0 {
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        let meta = unsafe { self.meta_ref() };
+        if meta.height == 0 {
             let present = self.head.load(Ordering::Relaxed) != 0;
-            return idx == 0 && present && self.head_marks & (1 << m) != 0;
+            return idx == 0 && present && meta.head_marks & (1 << m) != 0;
         }
-        self.leaf(idx).is_some_and(|(n, s)| {
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        unsafe { self.leaf_locked(idx) }.is_some_and(|(n, s)| {
             // SAFETY: live node of this tree (`&self`).
-            let n = unsafe { node_ref(n) };
-            n.slots[s].load(Ordering::Relaxed) != 0 && n.marks[m] & (1 << s) != 0
+            let node = unsafe { node_ref(n) };
+            // SAFETY: writer lock held (`&self`).
+            let nm = unsafe { node_meta_ref(node) };
+            node.slots[s].load(Ordering::Relaxed) != 0 && nm.marks[m] & (1 << s) != 0
         })
     }
 
     /// True if any entry has mark `m` (Linux `xa_marked`).
     pub fn marked(&self, m: usize) -> bool {
         let head = self.head.load(Ordering::Relaxed);
-        match self.height {
-            0 => head != 0 && self.head_marks & (1 << m) != 0,
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        let meta = unsafe { self.meta_ref() };
+        match meta.height {
+            0 => head != 0 && meta.head_marks & (1 << m) != 0,
             // SAFETY: live root node of this tree (`&self`).
-            _ => unsafe { node_ref(head) }.marks[m] != 0,
+            _ => unsafe { node_meta_ref(node_ref(head)) }.marks[m] != 0,
         }
     }
 
@@ -836,15 +1088,17 @@ impl XArray {
         if head == 0 || from > to {
             return None;
         }
-        if self.height == 0 {
-            let ok = m.is_none_or(|m| self.head_marks & (1 << m) != 0);
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        let meta = unsafe { self.meta_ref() };
+        if meta.height == 0 {
+            let ok = m.is_none_or(|m| meta.head_marks & (1 << m) != 0);
             return (from == 0 && ok).then_some((0, head));
         }
-        if u128::from(from) >= span(self.height) {
+        if u128::from(from) >= span(meta.height) {
             return None;
         }
         // SAFETY: live root node of this tree (`&self`).
-        find_in(unsafe { node_ref(head) }, self.height, 0, from, to, m)
+        unsafe { find_in(node_ref(head), meta.height, 0, from, to, m) }
     }
 
     /// Lowest index in `[from, max]` with `MARK_FREE` set (empty slot, or an
@@ -852,26 +1106,37 @@ impl XArray {
     /// bitmap chunk). Runs in O(height) on a `track_free` tree
     /// (`XArray::new_alloc`).
     pub fn find_free(&self, from: u64, max: u64) -> Option<u64> {
-        debug_assert!(self.track_free, "find_free requires XArray::new_alloc()");
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        unsafe { self.find_free_locked(from, max) }
+    }
+
+    /// Like [`XArray::find_free`], for RCU-shared wrappers holding the writer lock.
+    ///
+    /// # Safety
+    /// Caller holds the tree's writer lock (excludes concurrent writers).
+    pub(crate) unsafe fn find_free_locked(&self, from: u64, max: u64) -> Option<u64> {
+        // SAFETY: per caller contract.
+        let meta = unsafe { self.meta_ref() };
+        debug_assert!(meta.track_free, "find_free requires XArray::new_alloc()");
         if from > max {
             return None;
         }
         let head = self.head.load(Ordering::Relaxed);
-        if self.height == 0 {
+        if meta.height == 0 {
             if from == 0 {
-                if head == 0 || (self.head_marks & (1 << MARK_FREE)) != 0 {
+                if head == 0 || (meta.head_marks & (1 << MARK_FREE)) != 0 {
                     return Some(0);
                 }
                 return (max >= 1).then_some(1);
             }
             return Some(from);
         }
-        let tree_span = span(self.height);
+        let tree_span = span(meta.height);
         if u128::from(from) >= tree_span {
             return Some(from);
         }
-        // SAFETY: live root node of this tree (`&self`).
-        if let Some(hit) = find_free_in(unsafe { node_ref(head) }, self.height, 0, from, max) {
+        // SAFETY: live root node under the writer lock.
+        if let Some(hit) = unsafe { find_free_in(node_ref(head), meta.height, 0, from, max) } {
             return Some(hit);
         }
         // No free slot below `tree_span`; the first slot beyond the tree is
@@ -886,13 +1151,15 @@ impl XArray {
         if head == 0 {
             return None;
         }
-        if self.height == 0 {
+        // SAFETY: `&self` on a locked non-RCU tree excludes writers.
+        let height = unsafe { self.meta_ref() }.height;
+        if height == 0 {
             return Some(0);
         }
         let mut idx = 0u64;
         // SAFETY: live root node of this tree (`&self`).
         let mut cur = unsafe { node_ref(head) };
-        for level in (1..=self.height).rev() {
+        for level in (1..=height).rev() {
             let shift = SHIFT * (u32::from(level) - 1);
             let max_s = valid_slots(shift);
             let mut found = None;
@@ -944,8 +1211,9 @@ impl XArray {
     /// Free every node, handing each entry to `f` (Linux `xa_destroy`).
     pub fn destroy(&mut self, f: &mut dyn FnMut(u64)) {
         let head = self.head.swap(0, Ordering::Relaxed);
-        let h = core::mem::take(&mut self.height);
-        self.head_marks = if self.track_free { 1 << MARK_FREE } else { 0 };
+        let meta = self.meta.get_mut();
+        let h = core::mem::take(&mut meta.height);
+        meta.head_marks = if meta.track_free { 1 << MARK_FREE } else { 0 };
         if head == 0 {
             return;
         }
@@ -959,14 +1227,17 @@ impl XArray {
 
 impl Drop for XArray {
     fn drop(&mut self) {
-        if self.height != 0 {
+        if self.meta.get_mut().height != 0 {
             self.destroy(&mut |_| {});
         }
     }
 }
 
 /// First entry in `[from, to]` below `n` at `level`, whose first index is `base`.
-fn find_in(
+///
+/// # Safety
+/// Caller holds the tree's lock (excludes concurrent writers).
+unsafe fn find_in(
     n: &Node,
     level: u8,
     base: u64,
@@ -981,20 +1252,22 @@ fn find_in(
     } else {
         0
     };
-    for s in first..max_s {
+    // SAFETY: per caller contract.
+    let nm = unsafe { node_meta_ref(n) };
+    for (s, slot) in n.slots.iter().enumerate().take(max_s).skip(first) {
         let lo = base + ((s as u64) << shift);
         if lo > to {
             return None;
         }
-        let e = n.slots[s].load(Ordering::Relaxed);
-        if e == 0 || m.is_some_and(|m| n.marks[m] & (1 << s) == 0) {
+        let e = slot.load(Ordering::Relaxed);
+        if e == 0 || m.is_some_and(|m| nm.marks[m] & (1 << s) == 0) {
             continue;
         }
         if level == 1 {
             return Some((lo, e));
         }
-        // SAFETY: live child node of this tree (`&self`).
-        if let Some(r) = find_in(unsafe { node_ref(e) }, level - 1, lo, from.max(lo), to, m) {
+        // SAFETY: live child node under the tree's lock.
+        if let Some(r) = unsafe { find_in(node_ref(e), level - 1, lo, from.max(lo), to, m) } {
             return Some(r);
         }
     }
@@ -1002,7 +1275,10 @@ fn find_in(
 }
 
 /// Lowest index in `[from, max]` with `MARK_FREE` set below `n` at `level`.
-fn find_free_in(n: &Node, level: u8, base: u64, from: u64, max: u64) -> Option<u64> {
+///
+/// # Safety
+/// Caller holds the tree's lock (excludes concurrent writers).
+unsafe fn find_free_in(n: &Node, level: u8, base: u64, from: u64, max: u64) -> Option<u64> {
     let shift = SHIFT * (u32::from(level) - 1);
     let max_s = valid_slots(shift);
     let first = if from > base {
@@ -1018,7 +1294,9 @@ fn find_free_in(n: &Node, level: u8, base: u64, from: u64, max: u64) -> Option<u
     } else {
         (1u64 << max_s) - 1
     };
-    let mut mask = n.marks[MARK_FREE] & valid_mask & (!0u64 << first);
+    // SAFETY: per caller contract.
+    let nm = unsafe { node_meta_ref(n) };
+    let mut mask = nm.marks[MARK_FREE] & valid_mask & (!0u64 << first);
     while mask != 0 {
         let s = mask.trailing_zeros() as usize;
         mask &= mask - 1;
@@ -1033,8 +1311,8 @@ fn find_free_in(n: &Node, level: u8, base: u64, from: u64, max: u64) -> Option<u
         if level == 1 {
             return Some(lo);
         }
-        // SAFETY: live child node of this tree (`&self`).
-        if let Some(hit) = find_free_in(unsafe { node_ref(e) }, level - 1, lo, from.max(lo), max) {
+        // SAFETY: live child node under the tree's lock.
+        if let Some(hit) = unsafe { find_free_in(node_ref(e), level - 1, lo, from.max(lo), max) } {
             return Some(hit);
         }
     }
@@ -1236,7 +1514,7 @@ mod tests {
         assert!(!xa.get_mark(100, MARK_DIRTY));
         // Erasing the rest shrinks back to no node.
         xa.erase(100);
-        assert_eq!(xa.height, 0);
+        assert_eq!(xa.height(), 0);
         assert!(xa.get_mark(0, MARK_DIRTY));
         assert_eq!(xa.erase(0), 7);
         assert!(xa.is_empty());
@@ -1251,19 +1529,17 @@ mod tests {
         put(&mut xa, 3, 1);
         assert_eq!(xa.store(1 << 30, 5, None), None);
         assert_eq!(xa.load(3), 1);
-        assert_eq!(xa.height, 1);
+        assert_eq!(xa.height(), 1);
         // A preload a node short also changes nothing (and keeps its unused
         // node intact until dropped).
-        let mut few = Preload::new().unwrap();
-        for n in few.nodes.iter_mut().skip(1) {
-            node_free(n.take().unwrap());
-        }
+        let mut few = Preload::empty();
+        assert!(few.reserve(1));
         let before = live();
         assert_eq!(xa.store(1 << 30, 5, Some(&mut few)), None);
         assert_eq!(live(), before);
         drop(few);
         assert_eq!(live(), before - 1);
-        assert_eq!(xa.height, 1);
+        assert_eq!(xa.height(), 1);
         xa.destroy(&mut |_| {});
         assert_eq!(live(), 0);
     }
@@ -1338,7 +1614,7 @@ mod tests {
         assert_eq!(xa.last_occupied(), Some(u64::MAX));
         let (old, retired) = xa.erase_retire(u64::MAX);
         assert_eq!(old, 1);
-        assert_eq!(xa.height, 0);
+        assert_eq!(xa.height(), 0);
         retired.defer_rcu();
         assert_eq!(xa.load(0), 7);
         assert_eq!(xa.last_occupied(), Some(0));
@@ -1390,7 +1666,7 @@ mod tests {
         for i in 1..130u64 {
             xa.erase(i);
         }
-        assert_eq!(xa.height, 0);
+        assert_eq!(xa.height(), 0);
         assert_eq!(xa.find_free(0, 0), None);
         assert_eq!(xa.find_free(0, 1), Some(1));
 

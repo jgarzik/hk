@@ -2,10 +2,10 @@
 //!
 //! PID namespaces isolate process IDs (Linux: each namespace numbers its
 //! tasks from 1, and a task has a PID in its own namespace and every
-//! ancestor). Each namespace has its number bitmap (`task::pid`), and a
-//! task gets a number in each level of its namespace chain; syscalls
-//! translate between the caller's numbers and the root ones
-//! (`task::pid::vnr`).
+//! ancestor). Each namespace maps its numbers to `Pid`s in an [`RcuIdr`]
+//! (`task::pid`, Linux `pid_namespace->idr`), and a task gets a number in
+//! each level of its namespace chain; syscalls translate between the
+//! caller's numbers and the root ones (`task::pid::vnr`).
 
 use crate::task::TableCell;
 use crate::util::error::KernelError;
@@ -40,8 +40,14 @@ pub struct PidNamespace {
     /// Parent namespace (None for init_pid_ns)
     pub parent: Option<Arc<PidNamespace>>,
 
-    /// Its numbers (Linux pid_namespace->pidmap)
-    pub map: crate::task::pid::PidMap,
+    /// Its numbers mapped to live [`crate::task::pid::Pid`] pointers
+    /// (Linux `pid_namespace->idr`): mutated under `PIDMAP_LOCK`, read
+    /// locklessly under RCU (`task::pid::find_pid_ns`).
+    pub idr: crate::util::idr::RcuIdr<crate::task::pid::PidMapTable>,
+
+    /// Last cyclically allocated number in this namespace (lock-free cache
+    /// of `idr_get_cursor - 1` for `/proc/loadavg`).
+    pub last_pid: core::sync::atomic::AtomicU32,
 
     /// Its pids, with `NS_ADDING` and `NS_INIT` (Linux pid_allocated):
     /// changed under `PIDMAP_LOCK` (`task::pid::PidMapTable`).
@@ -78,7 +84,8 @@ impl PidNamespace {
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::PID_INIT)),
             user_ns: super::INIT_USER_NS.clone(),
             parent: None,
-            map: crate::task::pid::PidMap::new(),
+            idr: crate::util::idr::RcuIdr::new(),
+            last_pid: core::sync::atomic::AtomicU32::new(0),
             alloc: crate::sync::LockedBy::new(NS_ADDING | NS_INIT),
             reaper: TableCell::new(None),
             reboot: TableCell::new(0),
@@ -119,7 +126,8 @@ impl PidNamespace {
             ns: super::NsCommon::new(inum),
             user_ns: user_ns.clone(),
             parent: Some(parent.clone()),
-            map: crate::task::pid::PidMap::new(),
+            idr: crate::util::idr::RcuIdr::new(),
+            last_pid: core::sync::atomic::AtomicU32::new(0),
             alloc: crate::sync::LockedBy::new(NS_ADDING),
             reaper: TableCell::new(None),
             reboot: TableCell::new(0),

@@ -16,6 +16,10 @@
 //!   retired XArray nodes after unlocking (or defer them via
 //!   [`FreedNodes::defer_rcu`]).
 
+use core::cell::UnsafeCell;
+use core::marker::PhantomData;
+
+use crate::sync::UniqueOwner;
 use crate::sync::rcu::RcuReadGuard;
 use crate::util::xarray::{FreedNodes, MARK_FREE, Preload, XArray};
 
@@ -32,31 +36,102 @@ pub enum IdrAllocError {
 pub struct Idr {
     xa: XArray,
     /// Next ID to try in [`Idr::alloc_cyclic`] (Linux `idr_next`; stored as
-    /// `u64` so `max + 1` at `u32::MAX` never wraps ambiguously).
-    next: u64,
+    /// `u64` so `max + 1` at `u32::MAX` never wraps ambiguously). Kept in
+    /// `UnsafeCell` so [`RcuIdr`] never forms `&mut Idr` concurrently with
+    /// lockless `find_rcu`.
+    next: UnsafeCell<u64>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "wired in pid, bpf, and ipc commits")
-)]
 impl Idr {
     /// Create an empty IDR with cyclic cursor starting at 0.
     pub const fn new() -> Self {
         Self {
             xa: XArray::new_alloc(),
-            next: 0,
+            next: UnsafeCell::new(0),
         }
     }
 
+    /// Lockless RCU lookup of `id` (Linux `idr_find` under `rcu_read_lock`).
+    pub fn find_rcu(&self, id: u32, g: &RcuReadGuard) -> Option<u64> {
+        let v = self.xa.load_rcu(u64::from(id), g);
+        (v != 0).then_some(v)
+    }
+
+    /// Find the next free ID cyclically in `[min, max]` without mutating the
+    /// tree.
+    ///
+    /// # Safety
+    /// Caller holds the tree's writer lock.
+    unsafe fn find_free_cyclic_locked(&self, min: u32, max: u32) -> Option<(u32, bool)> {
+        if min > max {
+            return None;
+        }
+        let min64 = u64::from(min);
+        let max64 = u64::from(max);
+        // SAFETY: per caller contract.
+        let next = unsafe { *self.next.get() };
+        if next > max64 {
+            // Cursor already past `max`: wrap straight to `min`.
+            // SAFETY: per caller contract.
+            let id = unsafe { self.xa.find_free_locked(min64, max64) }?;
+            Some((id as u32, true))
+        } else {
+            let start = next.max(min64);
+            // SAFETY: per caller contract.
+            if let Some(id) = unsafe { self.xa.find_free_locked(start, max64) } {
+                Some((id as u32, false))
+            } else if start > min64 {
+                // SAFETY: per caller contract.
+                let id = unsafe { self.xa.find_free_locked(min64, start - 1) }?;
+                Some((id as u32, true))
+            } else {
+                None
+            }
+        }
+    }
+
+    /// Insert `val` at a known-free `id` without mutating on `NeedPreload`.
+    ///
+    /// # Safety
+    /// Caller holds exclusive writer access to the tree, and `id` is currently
+    /// empty.
+    unsafe fn insert_at_locked(
+        &self,
+        id: u32,
+        val: u64,
+        pre: Option<&mut Preload>,
+        advance_cursor: bool,
+    ) -> Result<(), IdrAllocError> {
+        let id64 = u64::from(id);
+        // SAFETY: per caller contract.
+        let needed = unsafe { self.xa.nodes_needed_locked(id64) };
+        if needed > pre.as_deref().map_or(0, Preload::available) {
+            return Err(IdrAllocError::NeedPreload);
+        }
+        // SAFETY: per caller contract.
+        let old = unsafe { self.xa.store_locked(id64, val, pre) };
+        debug_assert_eq!(old, Some(0));
+        // SAFETY: per caller contract.
+        unsafe { self.xa.clear_mark_locked(id64, MARK_FREE) };
+        if advance_cursor {
+            // SAFETY: per caller contract.
+            unsafe { *self.next.get() = id64 + 1 };
+        }
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "wired in bpf and ipc commits"))]
+impl Idr {
     /// Current cyclic allocation cursor (Linux `idr_get_cursor`).
     pub fn cursor(&self) -> u32 {
-        self.next as u32
+        // SAFETY: `&self` on a locked non-RCU IDR excludes writers.
+        unsafe { *self.next.get() as u32 }
     }
 
     /// Set the cyclic allocation cursor (Linux `idr_set_cursor`).
     pub fn set_cursor(&mut self, next: u32) {
-        self.next = u64::from(next);
+        *self.next.get_mut() = u64::from(next);
     }
 
     /// True if the IDR has no entries.
@@ -127,54 +202,23 @@ impl Idr {
         pre: Option<&mut Preload>,
         make_val: impl FnOnce(u32) -> u64,
     ) -> Result<(u32, bool), IdrAllocError> {
-        if min > max {
-            return Err(IdrAllocError::NoSpace);
-        }
-        let min64 = u64::from(min);
-        let max64 = u64::from(max);
-
-        let (id, wrapped) = if self.next > max64 {
-            // Cursor already past `max`: wrap straight to `min`.
-            let id = self
-                .xa
-                .find_free(min64, max64)
-                .ok_or(IdrAllocError::NoSpace)?;
-            (id, true)
-        } else {
-            let start = self.next.max(min64);
-            if let Some(id) = self.xa.find_free(start, max64) {
-                (id, false)
-            } else if start > min64 {
-                let id = self
-                    .xa
-                    .find_free(min64, start - 1)
-                    .ok_or(IdrAllocError::NoSpace)?;
-                (id, true)
-            } else {
-                return Err(IdrAllocError::NoSpace);
-            }
-        };
-
-        if !self.xa.can_store(id, pre.as_deref()) {
+        // SAFETY: `&mut self` grants exclusive writer access.
+        let (id, wrapped) =
+            unsafe { self.find_free_cyclic_locked(min, max) }.ok_or(IdrAllocError::NoSpace)?;
+        if !self.xa.can_store(u64::from(id), pre.as_deref()) {
             return Err(IdrAllocError::NeedPreload);
         }
-        let val = make_val(id as u32);
-        let old = self.xa.store(id, val, pre);
+        let val = make_val(id);
+        let old = self.xa.store(u64::from(id), val, pre);
         debug_assert_eq!(old, Some(0));
-        self.xa.clear_mark(id, MARK_FREE);
-        self.next = id + 1;
-        Ok((id as u32, wrapped))
+        self.xa.clear_mark(u64::from(id), MARK_FREE);
+        *self.next.get_mut() = u64::from(id) + 1;
+        Ok((id, wrapped))
     }
 
     /// Look up `id` under the owner's lock (Linux `idr_find`).
     pub fn find(&self, id: u32) -> Option<u64> {
         let v = self.xa.load(u64::from(id));
-        (v != 0).then_some(v)
-    }
-
-    /// Lockless RCU lookup of `id` (Linux `idr_find` under `rcu_read_lock`).
-    pub fn find_rcu(&self, id: u32, g: &RcuReadGuard) -> Option<u64> {
-        let v = self.xa.load_rcu(u64::from(id), g);
         (v != 0).then_some(v)
     }
 
@@ -213,7 +257,90 @@ impl Idr {
     /// Destroy the tree, passing every stored entry to `f` (Linux `idr_destroy`).
     pub fn destroy(&mut self, f: &mut dyn FnMut(u64)) {
         self.xa.destroy(f);
-        self.next = 0;
+        *self.next.get_mut() = 0;
+    }
+}
+
+/// An [`Idr`] serialized by a unique lock owner `O` for mutations while
+/// allowing concurrent lockless [`RcuIdr::find_rcu`] lookups without ever
+/// forming `&mut Idr` or `&mut XArray` (e.g. `PidNamespace.idr` under
+/// `PIDMAP_LOCK`).
+pub struct RcuIdr<O: UniqueOwner> {
+    idr: Idr,
+    _owner: PhantomData<fn(&mut O)>,
+}
+
+// SAFETY: Every mutating or metadata-reading operation requires borrowing the
+// unique owner token `O`, excluding all concurrent writers; `find_rcu` reads
+// only atomic `XArray` root/slot entries and immutable `Node::shift` fields.
+unsafe impl<O: UniqueOwner> Sync for RcuIdr<O> {}
+
+impl<O: UniqueOwner> RcuIdr<O> {
+    /// Create an empty RCU-readable IDR with cyclic cursor starting at 0.
+    pub const fn new() -> Self {
+        Self {
+            idr: Idr::new(),
+            _owner: PhantomData,
+        }
+    }
+
+    /// Current cyclic allocation cursor under `O`.
+    pub fn cursor(&self, _owner: &O) -> u32 {
+        // SAFETY: `O` is uniquely held by its lock, excluding writers.
+        unsafe { *self.idr.next.get() as u32 }
+    }
+
+    /// Set the cyclic allocation cursor under `O`.
+    pub fn set_cursor(&self, _owner: &mut O, next: u32) {
+        // SAFETY: `&mut O` grants exclusive writer access.
+        unsafe { *self.idr.next.get() = u64::from(next) };
+    }
+
+    /// Look up `id` under `O`.
+    pub fn find(&self, _owner: &O, id: u32) -> Option<u64> {
+        // SAFETY: `O` is uniquely held by its lock, excluding writers.
+        let v = unsafe { self.idr.xa.load_locked(u64::from(id)) };
+        (v != 0).then_some(v)
+    }
+
+    /// Lockless RCU lookup of `id` (Linux `idr_find` under `rcu_read_lock`).
+    pub fn find_rcu(&self, id: u32, g: &RcuReadGuard) -> Option<u64> {
+        self.idr.find_rcu(id, g)
+    }
+
+    /// Next free ID cyclically in `[min, max]` without mutating the tree.
+    pub fn find_free_cyclic(&self, _owner: &O, min: u32, max: u32) -> Option<(u32, bool)> {
+        // SAFETY: `O` is uniquely held by its lock, excluding writers.
+        unsafe { self.idr.find_free_cyclic_locked(min, max) }
+    }
+
+    /// Exact number of XArray nodes needed to insert `id`.
+    pub fn nodes_needed(&self, _owner: &O, id: u32) -> usize {
+        // SAFETY: `O` is uniquely held by its lock, excluding writers.
+        unsafe { self.idr.xa.nodes_needed_locked(u64::from(id)) }
+    }
+
+    /// Insert `val` at a known-free `id` under `&mut O`, advancing the cyclic
+    /// cursor when `advance_cursor` is true.
+    pub fn insert_at(
+        &self,
+        _owner: &mut O,
+        id: u32,
+        val: u64,
+        pre: Option<&mut Preload>,
+        advance_cursor: bool,
+    ) -> Result<(), IdrAllocError> {
+        // SAFETY: `&mut O` grants exclusive writer access.
+        unsafe { self.idr.insert_at_locked(id, val, pre, advance_cursor) }
+    }
+
+    /// Remove `id` under `&mut O`, appending any retired XArray nodes onto
+    /// `retired` so the caller can defer them via [`FreedNodes::defer_rcu`]
+    /// after dropping `O`'s lock.
+    pub fn remove_into(&self, _owner: &mut O, id: u32, retired: &mut FreedNodes) -> Option<u64> {
+        // SAFETY: `&mut O` grants exclusive writer access.
+        let old = unsafe { self.idr.xa.erase_retire_into_locked(u64::from(id), retired) };
+        (old != 0).then_some(old)
     }
 }
 

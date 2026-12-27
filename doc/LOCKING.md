@@ -1435,34 +1435,34 @@ serializes wakers (3.1), the siglock of its handler table owns its signal state
 | `SignalStruct.pgrp`, `SignalStruct.session` | `RcuLockedArc<Pid, GlobalTaskTable>` | A process's group and session links (Linux signal->pids[PIDTYPE_PGID, PIDTYPE_SID]), one per process: written under TASKLIST's write lock (old reference `put_rcu`), read under it or an RCU read guard (reached through `Task::cpu_group`, set once and never cleared) |
 | `Task.thread_pid` | `RcuLockedArc<Pid, GlobalTaskTable>` | Its struct pid (Linux task->thread_pid): set before the task is listed, exchanged by de_thread (`take_leadership`, Linux exchange_tids) and cleared at release (`unhash`, Linux detach_pid PIDTYPE_PID; de_thread's removed threads after their numbers are released) under TASKLIST's write lock, the replaced reference dropped a grace period later; read under TASKLIST or an RCU read guard (`Task::pid_nr_ns`, Linux task_pid_nr_ns: 0 once released). A release pins it for proc_flush_pid (Linux release_task's get_pid) |
 
-**Pids** (`task/pid.rs`, Linux 4.14 pidmap): a `Pid` holds one
-number per pid-namespace level. Numbers come from a lock-free bitmap
-per namespace (pages allocated outside any lock, installed by
-compare-and-swap; bits set and cleared atomically). `PIDMAP_LOCK`
-(spin leaf, thread context only, nothing allocates under it)
-serializes changes to the global hash chains of every live `Pid`'s
-numbers (Linux pidmap_lock): `alloc_pid` links them (each `UPid`
-published whole, Release), and they are unlinked and given back when
-the last task leaves the `Pid` (`release_numbers` from
-`GlobalTaskTable::remove`, `change_pids` and `take_leadership`, under
-TASKLIST's write lock: Linux free_pid from detach_pid), or, for one
-whose task never joined the list, by the fork or kernel-thread
-creation that fails (`pid::NewPid`, Linux bad_fork_free_pid); from
-`alloc_pid` until then the `Pid` holds an active reference to the
-namespace it was made in (3.4, atomics, put after PIDMAP_LOCK is
-released). Readers walk the chains under an RCU read guard with no
-lock (`pid::find_pid_ns`, Linux find_pid_ns under rcu_read_lock): the
-hash holds one reference to a hashed `Pid` (`Pid.hash_ref`, Linux
-alloc_pid's count), dropped through `put_rcu` by `release_numbers`
-(Linux delayed_put_pid), and an unlinked `UPid` keeps its `next`
-(hlist_del_rcu), so a `Pid` found there, and every `UPid` of it, stays
-allocated until the guard drops; `find_pid` (Linux find_get_pid) and
-`get_pid` take a reference. PIDMAP_LOCK is taken under nothing but
-may be taken under TASKLIST and, being a leaf, under any
-thread-context lock where a `release_numbers` may run; the last
-`Arc<Pid>` reference (an AF_UNIX queue's SCM credentials and
-SO_PEERCRED, a tty's group, an F_SETOWN owner, a procfs inode, the
-hash's in `rcuc/N`) only frees memory and puts its namespace.
+**Pids** (`task/pid.rs`, Linux per-namespace IDR): a `Pid` holds one
+number per pid-namespace level. Each `PidNamespace` owns an
+`RcuIdr<PidMapTable>` (`PidNamespace.idr`, Linux `pid_namespace->idr`)
+that hands out numbers cyclically up to `pid_max` (wrapping back to
+`RESERVED_PIDS`) and maps each live number directly to its `Pid`, plus a
+lock-free `last_pid` `AtomicU32` cache for `/proc/loadavg`. `PIDMAP_LOCK`
+(spin leaf, thread context only, nothing allocates or frees under it)
+serializes mutations to every namespace's `idr` and `alloc` count (Linux
+`pidmap_lock`): `alloc_pid` preloads any needed XArray nodes outside
+`PIDMAP_LOCK`, chooses all levels' numbers and finalizes `UPid.nr` before
+publishing the `Arc<Pid>` pointer into each namespace's `idr` (Release),
+and `release_numbers` (called from `GlobalTaskTable::remove`,
+`change_pids`, `take_leadership` under TASKLIST's write lock, or
+`pid::NewPid` on failed fork/kthread creation) removes all levels from
+their IDRs into a stack `FreedNodes` batch, drops `PIDMAP_LOCK`, defers
+retired XArray nodes via `FreedNodes::defer_rcu`, puts the namespace's
+active reference (3.4, atomics), and drops the IDR's `Arc<Pid>` reference
+(`Pid.hash_ref`, Linux `alloc_pid`'s count) through `put_rcu` (Linux
+`delayed_put_pid`). Readers walk `ns.idr` under an RCU read guard with no
+lock (`pid::find_pid_ns`, Linux `find_pid_ns` under `rcu_read_lock`,
+reading only atomic XArray root/slot pointers and immutable `Node.shift`
+fields), so any `Pid` found there stays allocated until the guard drops;
+`find_pid` (Linux `find_get_pid`) and `get_pid` take a reference.
+PIDMAP_LOCK is taken under nothing but may be taken under TASKLIST and,
+being a leaf, under any thread-context lock where `release_numbers` may
+run; the last `Arc<Pid>` reference (an AF_UNIX queue's SCM credentials
+and SO_PEERCRED, a tty's group, an F_SETOWN owner, a procfs inode, the
+IDR's in `rcuc/N`) only frees memory and puts its namespace.
 A `Pid`'s task link (`Pid.task`, Linux pid->tasks[PIDTYPE_PID]) is an
 `RcuPtr<Task>` holding no reference: set under TASKLIST's write lock
 only to a task that is listed or joins the list in that section
