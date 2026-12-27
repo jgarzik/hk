@@ -14,7 +14,7 @@ use super::acpi::PowerInfo;
 use super::acpi::aml::SleepType;
 use super::acpi::hw::{self, PmRegs, PortIo, ResetReg, Space};
 use super::io::{self, PortRange};
-use crate::hw::mmio::IoMem;
+use crate::mm::pgtable::mmio::IoMem;
 use crate::printkln;
 use crate::time::delay::Monotonic;
 

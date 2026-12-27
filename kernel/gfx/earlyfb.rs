@@ -10,7 +10,7 @@ use crate::console::{ConsoleDriver, ConsoleFlags, register_console};
 use crate::gfx::fb::FbSurface;
 use crate::gfx::font::DEFAULT_FONT;
 use crate::gfx::{BOOT_FRAMEBUFFER, Color};
-use crate::hw::mmio::IoMem;
+use crate::mm::pgtable::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 
 /// Text size limits; a larger screen is used in part

@@ -5,7 +5,7 @@
 
 use crate::gfx::font::Font;
 use crate::gfx::{Color, FramebufferInfo, PixelFormat};
-use crate::hw::mmio::IoMem;
+use crate::mm::pgtable::mmio::IoMem;
 
 /// One glyph to draw (Linux `struct fb_image` as fbcon's `bit_putcs`
 /// fills it): a 1-bit-per-pixel bitmap of `width` x `height` pixels

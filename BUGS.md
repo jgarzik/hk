@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **hw: generic DMA, swiotlb and MMIO layers live in `hw/`** (C5).
-  `hw/dma.rs`, `hw/swiotlb.rs` and `hw/mmio.rs` (`IoMem`, `IoRemap`) are
-  generic infrastructure (Linux kernel/dma/, include/linux/io.h), where
-  `hw/` is chip and device code; gfx and `cmdline.rs` reach into `hw`
-  for them. Move dma and swiotlb under `mm/` and `mmio.rs` beside
-  `mm/pgtable/ioremap.rs`; update the paths in `doc/UNSAFE.md`.
 - **printk: the printk family is loose at top level** (C5). `printk.rs`,
   `console.rs` and `kmsg.rs` form one subsystem (Linux kernel/printk)
   beside a one-file `console/` directory; `selftest.rs` is the only

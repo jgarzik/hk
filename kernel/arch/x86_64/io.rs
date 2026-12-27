@@ -3,7 +3,7 @@
 //! A port write can reach anything (PCI configuration, the interrupt
 //! controllers, a DMA controller), so the IN and OUT instructions are
 //! `unsafe` fns. A driver owns its ports as a [`PortRange`], made once
-//! by an `unsafe` constructor as an MMIO window is (`hw::mmio::IoMem`);
+//! by an `unsafe` constructor as an MMIO window is (`mm::pgtable::mmio::IoMem`);
 //! its reads and writes are safe and stay inside the range.
 
 /// A run of I/O ports its maker owns (what Linux request_region

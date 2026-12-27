@@ -37,6 +37,7 @@
 
 pub mod gather;
 pub mod ioremap;
+pub mod mmio;
 pub mod pagewalk;
 pub mod ptl;
 pub mod swapper;

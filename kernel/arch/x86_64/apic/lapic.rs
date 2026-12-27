@@ -387,7 +387,7 @@ const IA32_XAPIC_DISABLE_STATUS: u32 = 0xbd;
 const LEGACY_XAPIC_DISABLED: u64 = 1;
 
 use super::super::msr::{cpuid, rdmsr, wrmsr};
-use crate::hw::mmio::IoMem;
+use crate::mm::pgtable::mmio::IoMem;
 
 /// Running under KVM (Linux kvm_para_available): the hypervisor bit,
 /// and KVM's signature at one of the CPUID bases a hypervisor may use

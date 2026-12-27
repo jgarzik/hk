@@ -230,7 +230,7 @@ pub trait PciConfigAccess: Send + Sync {
 )]
 pub struct EcamConfigAccess {
     /// The mapped ECAM window (bus 0 only: 1 MB)
-    regs: crate::hw::mmio::IoMem,
+    regs: crate::mm::pgtable::mmio::IoMem,
 }
 
 #[cfg_attr(
@@ -239,7 +239,7 @@ pub struct EcamConfigAccess {
 )]
 impl EcamConfigAccess {
     /// ECAM accessor over a mapped window
-    pub const fn new(regs: crate::hw::mmio::IoMem) -> Self {
+    pub const fn new(regs: crate::mm::pgtable::mmio::IoMem) -> Self {
         Self { regs }
     }
 
@@ -319,7 +319,7 @@ pub fn init_config(access: &'static dyn PciConfigAccess) {
 pub unsafe fn init_ecam(base_addr: *mut u8, len: usize) {
     let base = core::ptr::NonNull::new(base_addr).expect("ECAM base");
     // SAFETY: the caller's mapping, per this fn's contract
-    let regs = unsafe { crate::hw::mmio::IoMem::new(base, len) };
+    let regs = unsafe { crate::mm::pgtable::mmio::IoMem::new(base, len) };
     // Leak a box to get 'static lifetime (boot-time setup)
     let accessor = Box::leak(box_nofail(EcamConfigAccess::new(regs)));
     PCI_CONFIG.call_once(|| accessor as &dyn PciConfigAccess);

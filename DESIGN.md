@@ -156,9 +156,10 @@ trampolines. All hardware and on-disk filesystem drivers—block (`brd`,
 `ftdi_sio`), input (`atkbd`, `pcspkr`, `usbhid`, `virtio_input`),
 graphics (`simpledrm`, `virtio_gpu`), and filesystems (`vfat`, `jbd2`,
 `ext4`)—build and ship unconditionally as `.ko` modules under `modules/`.
-`kernel/hw/` retains only generic bus cores (PCI) and DMA/MMIO primitives
-(firmware loading lives in `kernel/base/firmware.rs` and the RTC class lives
-in `kernel/time/rtc.rs`):
+`kernel/hw/` retains only generic bus cores (PCI/PCIe); generic DMA and
+MMIO layers live under `kernel/mm/` (`mm/dma/`, `mm/pgtable/mmio.rs`),
+firmware loading lives in `kernel/base/firmware.rs`, and the RTC class lives
+in `kernel/time/rtc.rs`:
 
 - Hardware-touching bus cores and early boot consoles stay in `kernel/hw/`
   or `kernel/arch/`; generic protocol and policy layers stay out of

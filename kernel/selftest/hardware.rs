@@ -32,7 +32,7 @@ pub(super) fn ioremap_wc() -> TestResult {
     let r = (|| {
         let base = core::ptr::NonNull::new(ptr).ok_or(("ioremap_wc_null", 0))?;
         // SAFETY: `ptr` maps the page `frame`, unmapped below after `io` drops.
-        let io = unsafe { crate::hw::mmio::IoMem::new(base, PAGE_SIZE as usize) };
+        let io = unsafe { crate::mm::pgtable::mmio::IoMem::new(base, PAGE_SIZE as usize) };
         let src: [u8; 31] = core::array::from_fn(|i| (i as u8).wrapping_mul(11).wrapping_add(5));
         io.copy_to(5, &src);
         let mut got = [0u8; 31];

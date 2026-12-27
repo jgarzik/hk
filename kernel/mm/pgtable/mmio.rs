@@ -12,8 +12,8 @@
 
 use core::ptr::{NonNull, read_volatile, write_volatile};
 
+use super::ioremap::{ioremap, ioremap_wc, iounmap};
 use crate::arch::barrier::{dma_rmb, dma_wmb};
-use crate::mm::pgtable::ioremap::{ioremap, ioremap_wc, iounmap};
 
 /// A mapped register window
 ///

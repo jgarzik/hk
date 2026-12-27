@@ -22,8 +22,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::{PciDevice, cap_id, command};
-use crate::hw::mmio::IoMem;
 use crate::irq::{IrqHandler, IrqRegistration, MsiIrq, msi_alloc_for_dev, request_irq};
+use crate::mm::pgtable::mmio::IoMem;
 use crate::util::error::KernelError;
 use crate::util::kmem::KVec;
 

@@ -8,8 +8,8 @@ use alloc::sync::Arc;
 
 use crate::console::ConsoleDriver;
 use crate::fs::chardev::{DevId, major};
-use crate::hw::mmio::IoMem;
 use crate::irq::{IrqFn, IrqRegistration, IrqReturn};
+use crate::mm::pgtable::mmio::IoMem;
 use crate::sync::{BootOnce, Spinlock};
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 

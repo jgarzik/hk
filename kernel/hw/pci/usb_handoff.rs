@@ -16,9 +16,9 @@
 //!
 //! Locking: runs during bus enumeration (single-threaded, boot).
 
-use crate::hw::mmio::IoRemap;
 use crate::hw::pci;
 use crate::hw::pci::PciDevice;
+use crate::mm::pgtable::mmio::IoRemap;
 use crate::printkln;
 use crate::time::delay::{Clock, Monotonic, poll_on};
 

@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::arch::asm;
 
 use crate::arch::HwCpuId;
-use crate::hw::mmio::IoMem;
+use crate::mm::pgtable::mmio::IoMem;
 use crate::sync::IrqSpinlock;
 
 /// GICD_ICFGR read-modify-writes, 16 SPIs per register (Linux
