@@ -654,6 +654,166 @@ fn ip6_forward(
     let _ = crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb);
 }
 
+/// Cursor tracking the current IPv6 extension-header chain position.
+struct ExtHdrCursor {
+    nexthdr: u8,
+    nexthdr_off: usize,
+    off: usize,
+}
+
+fn parse_tlv_ext_hdr(
+    net: &Arc<NetNamespace>,
+    dev: &Arc<NetDevice>,
+    skb: &mut SkBuff,
+    daddr: Ipv6Addr,
+    cur: &mut ExtHdrCursor,
+) -> bool {
+    if !skb.may_pull(cur.off + 2) {
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return false;
+    }
+    let next = skb.head()[cur.off];
+    let ext_len = (usize::from(skb.head()[cur.off + 1]) + 1) * 8;
+    if cur.off + ext_len > skb.len() || !skb.may_pull(cur.off + ext_len) {
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return false;
+    }
+    if let Err(param_ptr) = parse_tlv_options(
+        &skb.head()[cur.off + 2..cur.off + ext_len],
+        cur.off + 2,
+        daddr.is_multicast(),
+    ) {
+        if let Some(ptr) = param_ptr {
+            send_param_prob(net, dev, skb, icmpv6::code::UNK_OPTION, ptr);
+        }
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return false;
+    }
+    cur.nexthdr_off = cur.off;
+    cur.nexthdr = next;
+    cur.off += ext_len;
+    true
+}
+
+fn parse_routing_ext_hdr(
+    net: &Arc<NetNamespace>,
+    dev: &Arc<NetDevice>,
+    skb: &mut SkBuff,
+    cur: &mut ExtHdrCursor,
+) -> bool {
+    if !skb.may_pull(cur.off + 4) {
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return false;
+    }
+    let next = skb.head()[cur.off];
+    let ext_len = (usize::from(skb.head()[cur.off + 1]) + 1) * 8;
+    let seg_left = skb.head()[cur.off + 3];
+    if cur.off + ext_len > skb.len() {
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return false;
+    }
+    // RFC 5095: Routing Header Type 0 with segments_left > 0 is deprecated and rejected.
+    if seg_left != 0 {
+        send_param_prob(net, dev, skb, icmpv6::code::HDR_FIELD, (cur.off + 2) as u32);
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return false;
+    }
+    cur.nexthdr_off = cur.off;
+    cur.nexthdr = next;
+    cur.off += ext_len;
+    true
+}
+
+fn reassemble_frag6(
+    net: &Arc<NetNamespace>,
+    dev: &Arc<NetDevice>,
+    hdr: &mut Ipv6Hdr,
+    mut skb: Box<SkBuff>,
+    cur: &mut ExtHdrCursor,
+) -> Option<Box<SkBuff>> {
+    if cur.off + FRAG6_HLEN > skb.len() || !skb.may_pull(cur.off + FRAG6_HLEN) {
+        net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
+        return None;
+    }
+    let Some(fh) = <Frag6Hdr as crate::util::pod::FromBytes>::ref_from(
+        &skb.head()[cur.off..cur.off + FRAG6_HLEN],
+    )
+    .copied() else {
+        net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
+        return None;
+    };
+    // A fragment stands for itself: clear GSO metadata before queuing.
+    skb.gso = crate::net::gso::Gso::default();
+    match net.frags6.add(net, skb, cur.off, cur.nexthdr_off, fh) {
+        Reasm6::Pending | Reasm6::Invalid => None,
+        Reasm6::ParamProblem { skb: bad, ptr } => {
+            send_param_prob(net, dev, &bad, icmpv6::code::HDR_FIELD, ptr);
+            None
+        }
+        Reasm6::Complete {
+            mut packet,
+            nexthdr,
+            nexthdr_off,
+            payload_off,
+        } => {
+            net.mib.ip6.inc(IPSTATS_MIB_REASMOKS);
+            packet.dev = Some(Arc::clone(dev));
+            packet.mark_network_header();
+            if let Some(new_hdr) = packet
+                .head()
+                .get(..IPV6_HLEN)
+                .and_then(crate::util::pod::FromBytes::ref_from)
+                .copied()
+            {
+                *hdr = new_hdr;
+            }
+            packet.set_v6(Ip6Meta {
+                saddr: hdr.src(),
+                daddr: hdr.dst(),
+                hop_limit: hdr.hop_limit,
+                tclass: hdr.tclass(),
+            });
+            cur.nexthdr = nexthdr;
+            cur.nexthdr_off = nexthdr_off;
+            cur.off = payload_off;
+            Some(packet)
+        }
+    }
+}
+
+fn deliver_upper(
+    net: &Arc<NetNamespace>,
+    dev: &Arc<NetDevice>,
+    mut skb: Box<SkBuff>,
+    cur: ExtHdrCursor,
+) {
+    if skb.pull(cur.off).is_none() {
+        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+        return;
+    }
+    skb.ip_protocol = cur.nexthdr;
+    net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
+    let raw_delivered = crate::net::inet::raw::raw6_rcv(net, &skb);
+
+    match cur.nexthdr {
+        NEXTHDR_ICMP => icmpv6::icmpv6_rcv(skb),
+        NEXTHDR_TCP => crate::net::tcp::tcp6_rcv(skb),
+        NEXTHDR_UDP => crate::net::udp::udp6_rcv(skb),
+        _ => {
+            if !raw_delivered {
+                net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);
+                send_param_prob(
+                    net,
+                    dev,
+                    &skb,
+                    icmpv6::code::UNK_NEXTHDR,
+                    cur.nexthdr_off as u32,
+                );
+            }
+        }
+    }
+}
+
 /// Walk IPv6 extension headers and deliver to the upper-layer protocol
 /// (Linux `ip6_input_finish`).
 fn ip6_local_deliver(
@@ -663,14 +823,15 @@ fn ip6_local_deliver(
     mut skb: Box<SkBuff>,
 ) {
     let daddr = hdr.dst();
-    let mut nexthdr = hdr.nexthdr;
-    let mut nexthdr_off = 6usize;
-    let mut off = IPV6_HLEN;
+    let mut cur = ExtHdrCursor {
+        nexthdr: hdr.nexthdr,
+        nexthdr_off: 6,
+        off: IPV6_HLEN,
+    };
     let mut reached_upper = false;
 
-    // Linearize if extension headers are present so TLV/fragment walking is safe.
     for step in 0..IP6_MAX_EXT_HDRS_CNT {
-        match nexthdr {
+        match cur.nexthdr {
             NEXTHDR_HOP if step > 0 => {
                 // RFC 8200 4.1: Hop-by-Hop options may only appear immediately after IPv6 header.
                 send_param_prob(
@@ -678,108 +839,26 @@ fn ip6_local_deliver(
                     dev,
                     &skb,
                     icmpv6::code::UNK_NEXTHDR,
-                    nexthdr_off as u32,
+                    cur.nexthdr_off as u32,
                 );
                 net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
                 return;
             }
             NEXTHDR_HOP | NEXTHDR_DEST => {
-                if !skb.may_pull(off + 2) {
-                    net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+                if !parse_tlv_ext_hdr(net, dev, &mut skb, daddr, &mut cur) {
                     return;
                 }
-                let next = skb.head()[off];
-                let ext_len = (usize::from(skb.head()[off + 1]) + 1) * 8;
-                if off + ext_len > skb.len() || !skb.may_pull(off + ext_len) {
-                    net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
-                    return;
-                }
-                if let Err(param_ptr) = parse_tlv_options(
-                    &skb.head()[off + 2..off + ext_len],
-                    off + 2,
-                    daddr.is_multicast(),
-                ) {
-                    if let Some(ptr) = param_ptr {
-                        send_param_prob(net, dev, &skb, icmpv6::code::UNK_OPTION, ptr);
-                    }
-                    net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
-                    return;
-                }
-                nexthdr_off = off;
-                nexthdr = next;
-                off += ext_len;
             }
             NEXTHDR_ROUTING => {
-                if !skb.may_pull(off + 4) {
-                    net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
+                if !parse_routing_ext_hdr(net, dev, &mut skb, &mut cur) {
                     return;
                 }
-                let next = skb.head()[off];
-                let ext_len = (usize::from(skb.head()[off + 1]) + 1) * 8;
-                let seg_left = skb.head()[off + 3];
-                if off + ext_len > skb.len() {
-                    net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
-                    return;
-                }
-                // RFC 5095: Routing Header Type 0 with segments_left > 0 is deprecated and rejected.
-                if seg_left != 0 {
-                    send_param_prob(net, dev, &skb, icmpv6::code::HDR_FIELD, (off + 2) as u32);
-                    net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
-                    return;
-                }
-                nexthdr_off = off;
-                nexthdr = next;
-                off += ext_len;
             }
             NEXTHDR_FRAGMENT => {
-                if off + FRAG6_HLEN > skb.len() || !skb.may_pull(off + FRAG6_HLEN) {
-                    net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
-                    return;
-                }
-                let Some(fh) = <Frag6Hdr as crate::util::pod::FromBytes>::ref_from(
-                    &skb.head()[off..off + FRAG6_HLEN],
-                )
-                .copied() else {
-                    net.mib.ip6.inc(IPSTATS_MIB_REASMFAILS);
+                let Some(reassembled) = reassemble_frag6(net, dev, &mut hdr, skb, &mut cur) else {
                     return;
                 };
-                // A fragment stands for itself: clear GSO metadata before queuing.
-                skb.gso = crate::net::gso::Gso::default();
-                match net.frags6.add(net, skb, off, nexthdr_off, fh) {
-                    Reasm6::Pending | Reasm6::Invalid => return,
-                    Reasm6::ParamProblem { skb: bad, ptr } => {
-                        send_param_prob(net, dev, &bad, icmpv6::code::HDR_FIELD, ptr);
-                        return;
-                    }
-                    Reasm6::Complete {
-                        mut packet,
-                        nexthdr: nh,
-                        nexthdr_off: nh_off,
-                        payload_off,
-                    } => {
-                        net.mib.ip6.inc(IPSTATS_MIB_REASMOKS);
-                        packet.dev = Some(Arc::clone(dev));
-                        packet.mark_network_header();
-                        if let Some(new_hdr) = packet
-                            .head()
-                            .get(..IPV6_HLEN)
-                            .and_then(crate::util::pod::FromBytes::ref_from)
-                            .copied()
-                        {
-                            hdr = new_hdr;
-                        }
-                        packet.set_v6(Ip6Meta {
-                            saddr: hdr.src(),
-                            daddr: hdr.dst(),
-                            hop_limit: hdr.hop_limit,
-                            tclass: hdr.tclass(),
-                        });
-                        skb = packet;
-                        nexthdr = nh;
-                        nexthdr_off = nh_off;
-                        off = payload_off;
-                    }
-                }
+                skb = reassembled;
             }
             NEXTHDR_NONE => {
                 net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
@@ -796,32 +875,7 @@ fn ip6_local_deliver(
         net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
         return;
     }
-
-    if skb.pull(off).is_none() {
-        net.mib.ip6.inc(IPSTATS_MIB_INHDRERRORS);
-        return;
-    }
-    skb.ip_protocol = nexthdr;
-    net.mib.ip6.inc(IPSTATS_MIB_INDELIVERS);
-    let raw_delivered = crate::net::inet::raw::raw6_rcv(net, &skb);
-
-    match nexthdr {
-        NEXTHDR_ICMP => icmpv6::icmpv6_rcv(skb),
-        NEXTHDR_TCP => crate::net::tcp::tcp6_rcv(skb),
-        NEXTHDR_UDP => crate::net::udp::udp6_rcv(skb),
-        _ => {
-            if !raw_delivered {
-                net.mib.ip6.inc(IPSTATS_MIB_INUNKNOWNPROTOS);
-                send_param_prob(
-                    net,
-                    dev,
-                    &skb,
-                    icmpv6::code::UNK_NEXTHDR,
-                    nexthdr_off as u32,
-                );
-            }
-        }
-    }
+    deliver_upper(net, dev, skb, cur);
 }
 
 /// Validate RFC 8200 Hop-by-Hop / Destination Options TLVs.

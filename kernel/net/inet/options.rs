@@ -92,6 +92,157 @@ pub struct Rcv<'a> {
 
 /// Compile options in `h` (an IP header, options from byte 20, `optlen`
 /// bytes of them) for a received packet (`rcv`) or a sender (None;
+fn compile_srr(
+    h: &mut [u8],
+    i: usize,
+    olen: usize,
+    rcv: Option<&Rcv<'_>>,
+    o: &mut OptMeta,
+    faddr: &mut Ipv4Addr,
+) -> Result<(), u8> {
+    if olen < 3 {
+        return Err((i + 1) as u8);
+    }
+    if h[i + 2] < 4 {
+        return Err((i + 2) as u8);
+    }
+    if o.srr != 0 {
+        return Err(i as u8);
+    }
+    if rcv.is_none() {
+        if h[i + 2] != 4 || olen < 7 || (olen - 3) & 3 != 0 {
+            return Err((i + 1) as u8);
+        }
+        *faddr = Ipv4Addr::from_be_bytes([h[i + 3], h[i + 4], h[i + 5], h[i + 6]]);
+        if olen > 7 {
+            h.copy_within(i + 7..i + olen, i + 3);
+        }
+    }
+    o.is_strictroute = h[i] == IPOPT_SSRR;
+    o.srr = i as u8;
+    Ok(())
+}
+
+fn compile_rr(
+    h: &mut [u8],
+    i: usize,
+    olen: usize,
+    rcv: Option<&Rcv<'_>>,
+    spec_dst: &mut impl FnMut(&Rcv<'_>) -> Ipv4Addr,
+    o: &mut OptMeta,
+) -> Result<(), u8> {
+    if o.rr != 0 {
+        return Err(i as u8);
+    }
+    if olen < 3 {
+        return Err((i + 1) as u8);
+    }
+    if h[i + 2] < 4 {
+        return Err((i + 2) as u8);
+    }
+    let p = usize::from(h[i + 2]);
+    if p <= olen {
+        if p + 3 > olen {
+            return Err((i + 2) as u8);
+        }
+        if let Some(r) = rcv {
+            let a = spec_dst(r).to_be_bytes();
+            h[i + p - 1..i + p + 3].copy_from_slice(&a);
+            o.is_changed = true;
+        }
+        h[i + 2] += 4;
+        o.rr_needaddr = true;
+    }
+    o.rr = i as u8;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_ts(
+    h: &mut [u8],
+    i: usize,
+    olen: usize,
+    rcv: Option<&Rcv<'_>>,
+    cap_raw: &dyn Fn() -> bool,
+    addr_type: &dyn Fn(Ipv4Addr) -> RouteType,
+    spec_dst: &mut impl FnMut(&Rcv<'_>) -> Ipv4Addr,
+    o: &mut OptMeta,
+) -> Result<(), u8> {
+    if o.ts != 0 {
+        return Err(i as u8);
+    }
+    if olen < 4 {
+        return Err((i + 1) as u8);
+    }
+    if h[i + 2] < 5 {
+        return Err((i + 2) as u8);
+    }
+    let p = usize::from(h[i + 2]);
+    if p <= olen {
+        if p + 3 > olen {
+            return Err((i + 2) as u8);
+        }
+        let mut timeptr = None;
+        match h[i + 3] & 0xf {
+            IPOPT_TS_TSONLY => {
+                if rcv.is_some() {
+                    timeptr = Some(i + p - 1);
+                }
+                o.ts_needtime = true;
+                h[i + 2] += 4;
+            }
+            IPOPT_TS_TSANDADDR => {
+                if p + 7 > olen {
+                    return Err((i + 2) as u8);
+                }
+                if let Some(r) = rcv {
+                    let a = spec_dst(r).to_be_bytes();
+                    h[i + p - 1..i + p + 3].copy_from_slice(&a);
+                    timeptr = Some(i + p + 3);
+                }
+                o.ts_needaddr = true;
+                o.ts_needtime = true;
+                h[i + 2] += 8;
+            }
+            IPOPT_TS_PRESPEC => {
+                if p + 7 > olen {
+                    return Err((i + 2) as u8);
+                }
+                let a =
+                    Ipv4Addr::from_be_bytes([h[i + p - 1], h[i + p], h[i + p + 1], h[i + p + 2]]);
+                if addr_type(a) != RouteType::Unicast {
+                    if rcv.is_some() {
+                        timeptr = Some(i + p + 3);
+                    }
+                    o.ts_needtime = true;
+                    h[i + 2] += 8;
+                }
+            }
+            _ => {
+                if rcv.is_none() && !cap_raw() {
+                    return Err((i + 3) as u8);
+                }
+            }
+        }
+        if let Some(t) = timeptr {
+            let now = crate::net::inet::icmp::inet_current_timestamp().to_be_bytes();
+            h[t..t + 4].copy_from_slice(&now);
+            o.is_changed = true;
+        }
+    } else if h[i + 3] & 0xf != IPOPT_TS_PRESPEC {
+        let overflow = h[i + 3] >> 4;
+        if overflow == 15 {
+            return Err((i + 3) as u8);
+        }
+        if rcv.is_some() {
+            h[i + 3] = (h[i + 3] & 0xf) | ((overflow + 1) << 4);
+            o.is_changed = true;
+        }
+    }
+    o.ts = i as u8;
+    Ok(())
+}
+
 /// `cap_raw`: the sender holds CAP_NET_RAW). `addr_type` classifies an
 /// address in the namespace. The offset of the bad byte on error
 /// (Linux __ip_options_compile's pp_ptr - iph).
@@ -111,7 +262,6 @@ fn compile_hdr(
     let mut spec_dst = |r: &Rcv<'_>| *spec.get_or_insert_with(|| (r.spec_dst)());
     let mut i = IPH;
     let end = IPH + optlen;
-    let err = |p: usize| Err(p as u8);
     while i < end {
         let l = end - i;
         match h[i] {
@@ -131,141 +281,21 @@ fn compile_hdr(
             _ => {}
         }
         if l < 2 {
-            return err(i);
+            return Err(i as u8);
         }
         let olen = usize::from(h[i + 1]);
         if olen < 2 || olen > l {
-            return err(i);
+            return Err(i as u8);
         }
         match h[i] {
-            IPOPT_SSRR | IPOPT_LSRR => {
-                if olen < 3 {
-                    return err(i + 1);
-                }
-                if h[i + 2] < 4 {
-                    return err(i + 2);
-                }
-                if o.srr != 0 {
-                    return err(i);
-                }
-                if rcv.is_none() {
-                    if h[i + 2] != 4 || olen < 7 || (olen - 3) & 3 != 0 {
-                        return err(i + 1);
-                    }
-                    *faddr = Ipv4Addr::from_be_bytes([h[i + 3], h[i + 4], h[i + 5], h[i + 6]]);
-                    if olen > 7 {
-                        h.copy_within(i + 7..i + olen, i + 3);
-                    }
-                }
-                o.is_strictroute = h[i] == IPOPT_SSRR;
-                o.srr = i as u8;
-            }
-            IPOPT_RR => {
-                if o.rr != 0 {
-                    return err(i);
-                }
-                if olen < 3 {
-                    return err(i + 1);
-                }
-                if h[i + 2] < 4 {
-                    return err(i + 2);
-                }
-                let p = usize::from(h[i + 2]);
-                if p <= olen {
-                    if p + 3 > olen {
-                        return err(i + 2);
-                    }
-                    if let Some(r) = rcv {
-                        let a = spec_dst(r).to_be_bytes();
-                        h[i + p - 1..i + p + 3].copy_from_slice(&a);
-                        o.is_changed = true;
-                    }
-                    h[i + 2] += 4;
-                    o.rr_needaddr = true;
-                }
-                o.rr = i as u8;
-            }
+            IPOPT_SSRR | IPOPT_LSRR => compile_srr(h, i, olen, rcv, &mut o, faddr)?,
+            IPOPT_RR => compile_rr(h, i, olen, rcv, &mut spec_dst, &mut o)?,
             IPOPT_TIMESTAMP => {
-                if o.ts != 0 {
-                    return err(i);
-                }
-                if olen < 4 {
-                    return err(i + 1);
-                }
-                if h[i + 2] < 5 {
-                    return err(i + 2);
-                }
-                let p = usize::from(h[i + 2]);
-                if p <= olen {
-                    if p + 3 > olen {
-                        return err(i + 2);
-                    }
-                    let mut timeptr = None;
-                    match h[i + 3] & 0xf {
-                        IPOPT_TS_TSONLY => {
-                            if rcv.is_some() {
-                                timeptr = Some(i + p - 1);
-                            }
-                            o.ts_needtime = true;
-                            h[i + 2] += 4;
-                        }
-                        IPOPT_TS_TSANDADDR => {
-                            if p + 7 > olen {
-                                return err(i + 2);
-                            }
-                            if let Some(r) = rcv {
-                                let a = spec_dst(r).to_be_bytes();
-                                h[i + p - 1..i + p + 3].copy_from_slice(&a);
-                                timeptr = Some(i + p + 3);
-                            }
-                            o.ts_needaddr = true;
-                            o.ts_needtime = true;
-                            h[i + 2] += 8;
-                        }
-                        IPOPT_TS_PRESPEC => {
-                            if p + 7 > olen {
-                                return err(i + 2);
-                            }
-                            let a = Ipv4Addr::from_be_bytes([
-                                h[i + p - 1],
-                                h[i + p],
-                                h[i + p + 1],
-                                h[i + p + 2],
-                            ]);
-                            if addr_type(a) != RouteType::Unicast {
-                                if rcv.is_some() {
-                                    timeptr = Some(i + p + 3);
-                                }
-                                o.ts_needtime = true;
-                                h[i + 2] += 8;
-                            }
-                        }
-                        _ => {
-                            if rcv.is_none() && !cap_raw() {
-                                return err(i + 3);
-                            }
-                        }
-                    }
-                    if let Some(t) = timeptr {
-                        let now = crate::net::inet::icmp::inet_current_timestamp().to_be_bytes();
-                        h[t..t + 4].copy_from_slice(&now);
-                        o.is_changed = true;
-                    }
-                } else if h[i + 3] & 0xf != IPOPT_TS_PRESPEC {
-                    let overflow = h[i + 3] >> 4;
-                    if overflow == 15 {
-                        return err(i + 3);
-                    }
-                    if rcv.is_some() {
-                        h[i + 3] = (h[i + 3] & 0xf) | ((overflow + 1) << 4);
-                        o.is_changed = true;
-                    }
-                }
-                o.ts = i as u8;
+                compile_ts(h, i, olen, rcv, cap_raw, addr_type, &mut spec_dst, &mut o)?
             }
             IPOPT_RA => {
                 if olen < 4 {
-                    return err(i + 1);
+                    return Err((i + 1) as u8);
                 }
                 if h[i + 2] == 0 && h[i + 3] == 0 {
                     o.router_alert = i as u8;
@@ -273,10 +303,10 @@ fn compile_hdr(
             }
             // hk has no CIPSO: a received one is refused as Linux's
             // cipso_v4_validate refuses it without a DOI configured
-            IPOPT_CIPSO => return err(i),
+            IPOPT_CIPSO => return Err(i as u8),
             _ => {
                 if rcv.is_none() && !cap_raw() {
-                    return err(i);
+                    return Err(i as u8);
                 }
             }
         }

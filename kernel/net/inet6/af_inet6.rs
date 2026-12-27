@@ -496,24 +496,12 @@ impl Inet6 {
                 }
             }
             IPV6_DONTFRAG => self.set_flag(ip6f::DONTFRAG, val != 0),
-            IPV6_MULTICAST_LOOP => {
-                let on = ranged(int()?, 0, 1)? != 0;
-                self.set_flag(ip6f::MC_LOOP, on);
+            IPV6_MULTICAST_LOOP | IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF => {
+                self.set_mcast_opt(sk, opt, int()?, stream)?;
             }
             IPV6_UNICAST_HOPS => {
                 let h = ranged(int()?, -1, 255)?;
                 self.hop_limit.store(h, Ordering::Release);
-            }
-            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF if stream => {
-                return Err(KernelError::NoProtocolOption);
-            }
-            IPV6_MULTICAST_HOPS => {
-                let h = ranged(int()?, -1, 255)?;
-                self.mcast_hops.store(h, Ordering::Release);
-            }
-            IPV6_MULTICAST_IF => {
-                let idx = mcast_dev(sk, int()?)?;
-                self.mcast_if.store(idx, Ordering::Release);
             }
             IPV6_TCLASS => {
                 // RFC 3542, 6.5: -1 is the default, 0. A connection's
@@ -540,9 +528,31 @@ impl Inet6 {
         Ok(())
     }
 
-    /// IPV6_ADD_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (Linux
-    /// ipv6_sock_mc_join, ipv6_sock_mc_drop): not a connection's
-    fn set_member(&self, sk: &Sock, opt: i32, v: OptIn) -> Result<(), KernelError> {
+    fn set_mcast_opt(
+        &self,
+        sk: &Sock,
+        opt: i32,
+        val: i32,
+        stream: bool,
+    ) -> Result<(), KernelError> {
+        match opt {
+            IPV6_MULTICAST_LOOP => self.set_flag(ip6f::MC_LOOP, ranged(val, 0, 1)? != 0),
+            IPV6_MULTICAST_HOPS | IPV6_MULTICAST_IF if stream => {
+                return Err(KernelError::NoProtocolOption);
+            }
+            IPV6_MULTICAST_HOPS => self
+                .mcast_hops
+                .store(ranged(val, -1, 255)?, Ordering::Release),
+            IPV6_MULTICAST_IF => self.mcast_if.store(mcast_dev(sk, val)?, Ordering::Release),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn parse_mc_req(
+        sk: &Sock,
+        v: OptIn,
+    ) -> Result<(Ipv6Addr, Arc<crate::net::NetDevice>), KernelError> {
         if v.len < 20 {
             return Err(KernelError::InvalidArgument);
         }
@@ -577,42 +587,57 @@ impl Inet6 {
             .or_else(|| sk.net.loopback())
             .ok_or(KernelError::NoDevice)?
         };
+        Ok((mc, dev))
+    }
+
+    fn mc_join(&self, mc: Ipv6Addr, dev: &crate::net::NetDevice) -> Result<(), KernelError> {
         let ifidx = dev.ifindex();
-        if opt == IPV6_ADD_MEMBERSHIP {
-            // Join on Inet6Dev BEFORE inserting into mc_groups so a
-            // concurrent DROP_MEMBERSHIP / release_mc can never call
-            // mc_leave before mc_join.
-            dev.in6_dev().mc_join(mc);
-            let mut gs = self.mc_groups.lock();
-            if gs.contains(&(mc, ifidx)) {
-                drop(gs);
-                dev.in6_dev().mc_leave(mc);
-                return Err(KernelError::AddressInUse);
-            }
-            let ok =
-                crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
-                    if crate::util::kmem::try_reserve(&mut *gs, 1).is_ok() {
-                        gs.push((mc, ifidx));
-                        true
-                    } else {
-                        false
-                    }
-                });
-            drop(gs);
-            if !ok {
-                dev.in6_dev().mc_leave(mc);
-                return Err(KernelError::OutOfMemory);
-            }
-        } else {
-            let mut gs = self.mc_groups.lock();
-            let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
-                return Err(KernelError::AddressNotAvailable);
-            };
-            gs.swap_remove(pos);
+        // Join on Inet6Dev BEFORE inserting into mc_groups so a concurrent
+        // DROP_MEMBERSHIP / release_mc can never call mc_leave before mc_join.
+        dev.in6_dev().mc_join(mc);
+        let mut gs = self.mc_groups.lock();
+        if gs.contains(&(mc, ifidx)) {
             drop(gs);
             dev.in6_dev().mc_leave(mc);
+            return Err(KernelError::AddressInUse);
+        }
+        let ok = crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
+            if crate::util::kmem::try_reserve(&mut *gs, 1).is_ok() {
+                gs.push((mc, ifidx));
+                true
+            } else {
+                false
+            }
+        });
+        drop(gs);
+        if !ok {
+            dev.in6_dev().mc_leave(mc);
+            return Err(KernelError::OutOfMemory);
         }
         Ok(())
+    }
+
+    fn mc_drop(&self, mc: Ipv6Addr, dev: &crate::net::NetDevice) -> Result<(), KernelError> {
+        let ifidx = dev.ifindex();
+        let mut gs = self.mc_groups.lock();
+        let Some(pos) = gs.iter().position(|x| *x == (mc, ifidx)) else {
+            return Err(KernelError::AddressNotAvailable);
+        };
+        gs.swap_remove(pos);
+        drop(gs);
+        dev.in6_dev().mc_leave(mc);
+        Ok(())
+    }
+
+    /// IPV6_ADD_MEMBERSHIP and IPV6_DROP_MEMBERSHIP (Linux
+    /// ipv6_sock_mc_join, ipv6_sock_mc_drop): not a connection's
+    fn set_member(&self, sk: &Sock, opt: i32, v: OptIn) -> Result<(), KernelError> {
+        let (mc, dev) = Self::parse_mc_req(sk, v)?;
+        if opt == IPV6_ADD_MEMBERSHIP {
+            self.mc_join(mc, &dev)
+        } else {
+            self.mc_drop(mc, &dev)
+        }
     }
 
     /// Handle common `SOL_IPV6` `getsockopt` options (Linux
