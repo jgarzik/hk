@@ -256,23 +256,27 @@ pub fn read_fprog(v: crate::net::socket::OptIn) -> Result<Filter, KernelError> {
     load_fprog(n, ptr)
 }
 
+/// Construct a non-branching classic BPF instruction for unit tests.
+#[cfg(test)]
+pub(crate) fn stmt(code: u16, k: u32) -> Insn {
+    Insn {
+        code,
+        jt: 0,
+        jf: 0,
+        k,
+    }
+}
+
+/// Construct a branching classic BPF instruction for unit tests.
+#[cfg(test)]
+pub(crate) fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
+    Insn { code, jt, jf, k }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::bpf::classic::*;
-
-    fn stmt(code: u16, k: u32) -> Insn {
-        Insn {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
-        Insn { code, jt, jf, k }
-    }
 
     /// busybox udhcpc's filter: UDP to port 68, not a fragment
     fn udhcpc() -> Vec<Insn> {

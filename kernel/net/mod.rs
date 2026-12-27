@@ -160,3 +160,34 @@ pub fn init() {
     // AF_PACKET sees frames in both directions
     core::dev::dev_add_tap(packet::tap);
 }
+
+/// Bring up a fresh network namespace with loopback (`127.0.0.1` + `::1`)
+/// and wire IPv4/IPv6 packet handlers once for synchronous loopback delivery
+/// in host unit tests.
+#[cfg(test)]
+pub(crate) fn net_with_lo() -> NetRef {
+    static INIT: spin::Once<()> = spin::Once::new();
+    INIT.call_once(|| {
+        crate::time::timer::init_cpu(0);
+        core::dev::net_dev_init();
+        core::netns::net_ns_init();
+        tcp::table::init();
+        tcp::tsq::init();
+        udp::init();
+        inet::arp::arp_init();
+        inet6::ndisc::ndisc_init();
+        static IP_PT: core::dev::PacketType =
+            core::dev::PacketType::new(EtherType::Ipv4.to_be(), inet::ipv4::ip_rcv);
+        static IPV6_PT: core::dev::PacketType =
+            core::dev::PacketType::new(EtherType::Ipv6.to_be(), inet6::ipv6::ipv6_rcv);
+        core::dev::dev_add_pack(&IP_PT);
+        core::dev::dev_add_pack(&IPV6_PT);
+    });
+    let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+    let lo = net.loopback().expect("loopback device");
+    let r = core::rtnl::lock();
+    lo.in6_dev().cnf.set(inet6::devconf::ci::DAD_TRANSMITS, 0);
+    core::dev::dev_change_flags(&r, &net, &lo, core::device::flags::IFF_UP).unwrap();
+    drop(r);
+    net
+}

@@ -1141,22 +1141,9 @@ mod tests {
     use super::*;
     use crate::bpf::classic::*;
     use crate::net::EtherType;
-    use crate::net::core::filter::{Filter, Insn};
+    use crate::net::core::filter::{Filter, jmp, stmt};
     use crate::net::core::skb::{Ip4Meta, Ip6Meta};
     use crate::net::socket::ProtoOps;
-
-    fn stmt(code: u16, k: u32) -> Insn {
-        Insn {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
-        Insn { code, jt, jf, k }
-    }
 
     fn make_echo6_reply(
         saddr: Ipv6Addr,

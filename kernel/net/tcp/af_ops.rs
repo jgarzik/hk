@@ -1095,64 +1095,21 @@ mod tests {
     use crate::bpf::classic::*;
     use crate::net::EtherType;
     use crate::net::core::dev;
-    use crate::net::core::device::flags as dev_flags;
-    use crate::net::core::filter::{Filter, Insn};
-    use crate::net::core::rtnl;
+    use crate::net::core::filter::{Filter, jmp, stmt};
     use crate::net::core::sock::Sock;
     use crate::net::inet6::af_inet6::{
         IPV6_V6ONLY, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6,
     };
-    use crate::net::inet6::devconf::ci as ci6;
+    use crate::net::net_with_lo;
     use crate::net::socket::{AF_INET, AF_INET6, AF_UNSPEC, OptOut, ProtoOps, SOCK_STREAM};
     use crate::net::tcp::table::Ent;
     use crate::net::tcp::{TCP_CONGESTION, TCP_NODELAY};
     use crate::net::uapi::SOL_TCP as PROTO_TCP;
 
-    fn stmt(code: u16, k: u32) -> Insn {
-        Insn {
-            code,
-            jt: 0,
-            jf: 0,
-            k,
-        }
-    }
-
-    fn jmp(code: u16, k: u32, jt: u8, jf: u8) -> Insn {
-        Insn { code, jt, jf, k }
-    }
-
     /// Serialize loopback tests that share CPU 0's `SOFTNET.backlog` under
     /// parallel `cargo test` threads.
     fn lo_test_lock() -> std::sync::MutexGuard<'static, ()> {
         dev::test_backlog_lock()
-    }
-
-    /// Bring up a fresh network namespace with loopback (`127.0.0.1` + `::1`)
-    /// and wire IPv4/IPv6 packet handlers for synchronous loopback delivery.
-    fn net_with_lo() -> crate::net::NetRef {
-        static INIT: spin::Once<()> = spin::Once::new();
-        INIT.call_once(|| {
-            crate::time::timer::init_cpu(0);
-            dev::net_dev_init();
-            crate::net::core::netns::net_ns_init();
-            crate::net::tcp::table::init();
-            crate::net::tcp::tsq::init();
-            crate::net::inet::arp::arp_init();
-            crate::net::inet6::ndisc::ndisc_init();
-            static IP_PT: dev::PacketType =
-                dev::PacketType::new(EtherType::Ipv4.to_be(), crate::net::inet::ipv4::ip_rcv);
-            static IPV6_PT: dev::PacketType =
-                dev::PacketType::new(EtherType::Ipv6.to_be(), crate::net::inet6::ipv6::ipv6_rcv);
-            dev::dev_add_pack(&IP_PT);
-            dev::dev_add_pack(&IPV6_PT);
-        });
-        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
-        let lo = net.loopback().expect("loopback device");
-        let r = rtnl::lock();
-        lo.in6_dev().cnf.set(ci6::DAD_TRANSMITS, 0);
-        crate::net::core::dev::dev_change_flags(&r, &net, &lo, dev_flags::IFF_UP).unwrap();
-        drop(r);
-        net
     }
 
     fn make_tcp6(net: &crate::net::NetRef, v6only: bool) -> Arc<TcpSock> {
