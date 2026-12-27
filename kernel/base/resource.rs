@@ -250,7 +250,7 @@ fn proc_ioports(file: &crate::fs::File) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// `/proc/ioports` backed by [`ProcFileOps`] (`proc_create_file`): reads the
+/// `/proc/ioports` backed by `ProcFileOps` (`proc_create_file`): reads the
 /// opener's credentials from `file` (Linux `file_ns_capable(m->file, ...)`).
 struct IoportsProcOps;
 
@@ -279,7 +279,11 @@ static IOPORTS_PROC_OPS: IoportsProcOps = IoportsProcOps;
 
 /// Register `/proc/ioports` (Linux `ioresources_init`).
 pub fn proc_init() {
-    let _ = crate::fs::filesystems::proc::proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS);
+    if let Err(e) =
+        crate::fs::filesystems::proc::proc_create_file("ioports", 0o444, &IOPORTS_PROC_OPS)
+    {
+        crate::printkln!("ERR: procfs: ioports: {:?}", e);
+    }
 }
 
 #[cfg(test)]

@@ -26,7 +26,7 @@ pub enum NamespaceType {
 
 impl NamespaceType {
     /// Its name in `/proc/<pid>/ns`.
-    pub(super) fn as_str(&self) -> &'static str {
+    fn as_str(&self) -> &'static str {
         match self {
             Self::Net => "net",
             Self::Uts => "uts",
@@ -40,17 +40,17 @@ impl NamespaceType {
     }
 
     /// Parse filename into namespace type.
-    pub(super) fn parse(s: &str) -> Option<Self> {
+    fn parse(s: &str) -> Option<Self> {
         Self::all().iter().copied().find(|t| t.as_str() == s)
     }
 
     /// Inode number offset under the process (`pid_ino`, slots `2..=9`).
-    pub(super) fn offset(&self) -> u64 {
+    fn offset(&self) -> u64 {
         2 + Self::all().iter().position(|t| t == self).unwrap_or(0) as u64
     }
 
     /// Task `t`'s namespace of this type (Linux `ops->get`).
-    pub(super) fn get(&self, t: &crate::task::Task) -> Option<crate::ns::NsRef> {
+    fn get(&self, t: &crate::task::Task) -> Option<crate::ns::NsRef> {
         use crate::ns::NsRef;
         if matches!(self, Self::User) {
             let g = crate::sync::rcu::read_lock();
@@ -75,7 +75,7 @@ impl NamespaceType {
     }
 
     /// All supported namespace types in `/proc/<pid>/ns`.
-    pub(super) fn all() -> &'static [NamespaceType] {
+    fn all() -> &'static [NamespaceType] {
         &[
             Self::Net,
             Self::Uts,

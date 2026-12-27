@@ -2184,7 +2184,7 @@ pub struct Zone {
 
 #### Address Spaces (Mm: mm_users / mm_count, mmap_lock)
 
-**Location:** `mm/mm_types.rs` (`Mm`, `MmRef`), `mm/vma/memory.rs`
+**Location:** `mm/mm_types.rs` (`Mm`, `MmRef`), `mm/vma/map.rs` (`VmaMap`), `mm/vma/memory.rs`
 (`exit_mmap`), `task/exit.rs` (`exit_current`), `task/exec.rs`
 (`exec_replace_image`), `task/fork.rs` (`do_clone`)
 
