@@ -695,6 +695,17 @@ impl Inet6 {
     }
 }
 
+/// Policy for binding an IPv6 socket to an IPv4-mapped address (`::ffff:a.b.c.d`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum V4MappedBind {
+    /// Allow when `!IPV6_V6ONLY` and IPv4 address is valid/local (TCP, UDP).
+    Allow,
+    /// Reject with `EADDRNOTAVAIL` (Linux `rawv6_bind`: falls through to `ipv6_chk_addr`).
+    RejectAddrNotAvail,
+    /// Reject with `EINVAL` (Linux `ping_check_bind_addr`: not ANY/UNICAST).
+    RejectInvalid,
+}
+
 /// Per-protocol options for [`bind_check`] (Linux `__inet6_bind` /
 /// `rawv6_bind` / `ping_check_bind_addr`).
 #[derive(Clone, Copy)]
@@ -703,9 +714,8 @@ pub struct Bind6Opts {
     pub check_port: bool,
     /// Allow binding to native IPv6 multicast addresses (UDP/raw).
     pub allow_multicast: bool,
-    /// Allow binding to IPv4-mapped addresses `::ffff:a.b.c.d` when `!v6only`
-    /// (TCP/UDP).
-    pub allow_v4_mapped: bool,
+    /// How to handle IPv4-mapped addresses `::ffff:a.b.c.d`.
+    pub v4_mapped: V4MappedBind,
 }
 
 /// Validated IPv6 bind target returned by [`bind_check`].
@@ -748,8 +758,10 @@ pub fn bind_check(
         return Err(KernelError::PermissionDenied);
     }
     if let Some(v4) = sa.addr.to_ipv4_mapped() {
-        if !opts.allow_v4_mapped {
-            return Err(KernelError::AddressNotAvailable);
+        match opts.v4_mapped {
+            V4MappedBind::Allow => {}
+            V4MappedBind::RejectAddrNotAvail => return Err(KernelError::AddressNotAvailable),
+            V4MappedBind::RejectInvalid => return Err(KernelError::InvalidArgument),
         }
         if inet6.is_none_or(Inet6::v6only) {
             return Err(KernelError::InvalidArgument);
@@ -828,5 +840,59 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
         },
         SOCK_RAW => crate::net::inet::raw::create6(protocol),
         _ => Err(KernelError::SocketTypeNotSupported),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::NetNamespace;
+
+    #[test]
+    fn bind_check_v4_mapped_errno_by_protocol() {
+        crate::net::core::netns::net_ns_init();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let sk = Sock::new(
+            net.clone(),
+            crate::net::socket::AF_INET6,
+            crate::net::socket::SOCK_DGRAM,
+            0,
+        );
+        let inet = Inet::default();
+        let inet6 = Inet6::new(&net);
+        let mapped =
+            Ipv6Addr::from_ipv4_mapped(crate::net::inet::ipv4::Ipv4Addr::new(127, 0, 0, 1));
+        let sa = encode_sin6(mapped, 0, 0, 0);
+
+        // Ping rejects v4-mapped addresses with EINVAL (Linux ping_check_bind_addr).
+        assert_eq!(
+            bind_check(
+                &sk,
+                &inet,
+                Some(&inet6),
+                &sa,
+                Bind6Opts {
+                    check_port: false,
+                    allow_multicast: false,
+                    v4_mapped: V4MappedBind::RejectInvalid,
+                },
+            ),
+            Err(KernelError::InvalidArgument)
+        );
+        // Raw6 rejects v4-mapped addresses with EADDRNOTAVAIL.
+        assert_eq!(
+            bind_check(
+                &sk,
+                &inet,
+                Some(&inet6),
+                &sa,
+                Bind6Opts {
+                    check_port: false,
+                    allow_multicast: true,
+                    v4_mapped: V4MappedBind::RejectAddrNotAvail,
+                },
+            ),
+            Err(KernelError::AddressNotAvailable)
+        );
     }
 }

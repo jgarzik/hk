@@ -1002,7 +1002,9 @@ fn create_posix_timer(
         PosixClock::Cpu { pid, thread, which } => {
             Some(own_cpu_clock(pid, thread, which).ok_or(KernelError::InvalidArgument)?)
         }
-        _ => return Err(KernelError::InvalidArgument),
+        PosixClock::MonotonicRaw | PosixClock::RealtimeCoarse | PosixClock::MonotonicCoarse => {
+            return Err(KernelError::OperationNotSupported);
+        }
     };
 
     // Linux good_sigevent: SIGEV_THREAD_ID names a thread of the
@@ -1450,5 +1452,30 @@ mod tests {
         let mut next = -5;
         let id = next_free(&mut next, |_| false);
         assert!(id.is_some_and(|id| id >= 0));
+    }
+
+    #[test]
+    fn raw_and_coarse_clocks_return_eopnotsupp() {
+        use crate::time::time_syscall::{
+            CLOCK_MONOTONIC_COARSE, CLOCK_MONOTONIC_RAW, CLOCK_REALTIME_COARSE,
+        };
+        let me = crate::task::current::current();
+        let mut id: TimerT = 0;
+        let ptr = UserPtr::new(&raw mut id as u64);
+        for clk in [
+            CLOCK_MONOTONIC_RAW,
+            CLOCK_REALTIME_COARSE,
+            CLOCK_MONOTONIC_COARSE,
+        ] {
+            assert_eq!(
+                create_posix_timer(&me, clk, None, ptr),
+                Err(KernelError::OperationNotSupported),
+                "clock {clk} must return EOPNOTSUPP"
+            );
+        }
+        assert_eq!(
+            create_posix_timer(&me, 999, None, ptr),
+            Err(KernelError::InvalidArgument)
+        );
     }
 }

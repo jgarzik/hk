@@ -513,7 +513,7 @@ impl ProtoOps for TcpSock {
                 af_inet6::Bind6Opts {
                     check_port: true,
                     allow_multicast: false,
-                    allow_v4_mapped: true,
+                    v4_mapped: af_inet6::V4MappedBind::Allow,
                 },
             )?;
             return self.bind_commit(

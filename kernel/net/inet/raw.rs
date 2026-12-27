@@ -838,7 +838,7 @@ impl ProtoOps for RawSock {
                     af_inet6::Bind6Opts {
                         check_port: false,
                         allow_multicast: true,
-                        allow_v4_mapped: false,
+                        v4_mapped: af_inet6::V4MappedBind::RejectAddrNotAvail,
                     },
                 )?;
                 let mut st = state.lock();

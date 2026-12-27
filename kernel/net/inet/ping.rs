@@ -598,7 +598,7 @@ impl ProtoOps for PingSock {
                     af_inet6::Bind6Opts {
                         check_port: false,
                         allow_multicast: false,
-                        allow_v4_mapped: false,
+                        v4_mapped: af_inet6::V4MappedBind::RejectInvalid,
                     },
                 )?;
                 let mut g = self.op.lock();

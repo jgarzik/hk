@@ -214,6 +214,10 @@ fn lookup_handler<F: Copy>(
 /// chains their cursors into a [`MultiFamilyCursor`].
 fn dump_all(sk: &NlSock, h: &Hdr, family: u8, p: &[u8]) -> Result<DumpStart, KernelError> {
     if u16::from(family) != AF_UNSPEC {
+        if h.ty == RTM_GETRULE {
+            // Linux fib_nl_dumprule: unknown family returns -EAFNOSUPPORT.
+            return Err(KernelError::AddressFamilyNotSupported);
+        }
         return DumpStart::empty();
     }
     const MAX_FANOUT: usize = 8;
@@ -905,6 +909,31 @@ mod tests {
         }
 
         assert_eq!(seen, alloc::vec![10, 20, 30, 1, 2]);
+        sk.test_close();
+    }
+
+    #[test]
+    fn getrule_unknown_family_returns_eafnosupport() {
+        crate::net::core::netns::net_ns_init();
+        let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let sk = NlSock::test_subscribe(net, NETLINK_ROUTE, 0);
+        let h_rule = Hdr {
+            len: NLMSG_HDRLEN as u32,
+            ty: RTM_GETRULE,
+            flags: NLM_F_DUMP,
+            seq: 1,
+            pid: 0,
+        };
+        let err = dump_all(&sk, &h_rule, 17 /* AF_PACKET */, &[17])
+            .err()
+            .expect("RTM_GETRULE with unknown family must fail");
+        assert_eq!(err, KernelError::AddressFamilyNotSupported);
+
+        let h_addr = Hdr {
+            ty: RTM_GETADDR,
+            ..h_rule
+        };
+        assert!(dump_all(&sk, &h_addr, 17, &[17]).is_ok());
         sk.test_close();
     }
 }
