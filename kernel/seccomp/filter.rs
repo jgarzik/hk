@@ -246,14 +246,11 @@ impl Drop for SeccompFilter {
 #[derive(Debug)]
 pub struct SeccompFilterSlot(AtomicPtr<SeccompFilter>);
 
-// SAFETY: `SeccompFilterSlot` owns an `Option<Arc<SeccompFilter>>`;
-// `SeccompFilter` is `Send + Sync` (immutable fields and `Arc` links), and
-// concurrent mutations are serialized by the owning task's `siglock` while
-// lock-free reads borrow immutable filter chains retained per the type
-// invariants.
-unsafe impl Send for SeccompFilterSlot {}
-// SAFETY: See `Send` impl above.
-unsafe impl Sync for SeccompFilterSlot {}
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SeccompFilter>();
+    assert_send_sync::<SeccompFilterSlot>();
+};
 
 impl SeccompFilterSlot {
     /// An empty filter slot (no filter installed).
@@ -306,8 +303,11 @@ impl SeccompFilterSlot {
             None
         } else {
             // SAFETY: non-null slot owns a valid `Arc<SeccompFilter>` (type
-            // invariant), and holding this task's `siglock` for `'a` prevents
-            // any concurrent `replace_locked` or `take_locked`.
+            // invariant). Holding this task's `siglock` for `'a` prevents any
+            // other thread from mutating the slot, `take_locked` requires
+            // `&mut SigGuard` (statically excluded while `_g` is borrowed for
+            // `'a`), and `replace_locked` unconditionally stacks on any
+            // existing filter so its `prev` chain retains `*ptr`.
             Some(unsafe { &*ptr })
         }
     }
@@ -344,10 +344,10 @@ impl SeccompFilterSlot {
     ///
     /// - `_g` must be the `SigGuard` for the `SigHand` that currently owns
     ///   the task containing `self`.
-    /// - If the slot is non-null and the owning task may concurrently call
-    ///   `borrow_current`, `filter` must stack on the replaced filter so its
-    ///   `prev` chain keeps the replaced filter strongly referenced even
-    ///   after the returned `Arc` is dropped.
+    /// - Whenever the slot is non-null, `filter` must stack on the replaced
+    ///   filter so its `prev` chain keeps the replaced filter strongly
+    ///   referenced for any live `borrow_locked` or concurrent
+    ///   `borrow_current` even after the returned `Arc` is dropped.
     #[inline]
     pub unsafe fn replace_locked(
         &self,
@@ -368,7 +368,8 @@ impl SeccompFilterSlot {
     }
 
     /// Clear the slot and return any installed filter under the owning task's
-    /// `siglock` (exit cleanup).
+    /// `siglock` (exit cleanup). Takes `&mut SigGuard` so no `borrow_locked`
+    /// borrow on the same guard can remain live across the clear.
     ///
     /// # Safety
     ///
@@ -379,7 +380,7 @@ impl SeccompFilterSlot {
     #[inline]
     pub unsafe fn take_locked(
         &self,
-        _g: &crate::signal::SigGuard<'_>,
+        _g: &mut crate::signal::SigGuard<'_>,
     ) -> Option<Arc<SeccompFilter>> {
         // INVARIANT: null is a valid empty slot; caller holds this task's
         // `siglock` and guarantees no concurrent or future `borrow_current`.

@@ -156,12 +156,12 @@ pub fn exit_seccomp(t: &crate::task::current::Cur) {
     // The filter is released after siglock
     let _old = {
         let rcu = crate::sync::rcu::read_lock();
-        crate::signal::lock_task_sighand(t, &rcu).and_then(|g| {
+        crate::signal::lock_task_sighand(t, &rcu).and_then(|mut g| {
             t.seccomp_mode
                 .store(SECCOMP_MODE_DISABLED, core::sync::atomic::Ordering::Release);
             // SAFETY: `g` is `t`'s `siglock`; `t` is the exiting current task
             // after `PF_EXITING`, so it will never call `borrow_current` again.
-            unsafe { t.seccomp_filter.take_locked(&g) }
+            unsafe { t.seccomp_filter.take_locked(&mut g) }
         })
     };
 }

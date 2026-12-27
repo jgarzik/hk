@@ -335,10 +335,10 @@ fn seccomp_filter_slot_under_siglock() {
     );
 
     let detached = {
-        let g = SigGuard::lock(&sighand);
+        let mut g = SigGuard::lock(&sighand);
         // SAFETY: `g` is the owning `SigHand`'s `siglock` and no
         // `borrow_current` remains live.
-        unsafe { slot.take_locked(&g) }
+        unsafe { slot.take_locked(&mut g) }
     };
     assert!(slot.is_none());
     assert!(detached.as_ref().is_some_and(|f| Arc::ptr_eq(f, &f2)));
