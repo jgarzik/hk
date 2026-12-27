@@ -8,6 +8,7 @@ pub mod alloc;
 pub mod cache;
 #[cfg(feature = "mmcheck")]
 pub mod check;
+pub mod dma;
 pub mod memcontrol;
 pub mod mm_types;
 pub mod pgtable;

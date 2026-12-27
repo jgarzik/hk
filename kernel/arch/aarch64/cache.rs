@@ -9,7 +9,7 @@
 
 use core::arch::asm;
 
-use crate::hw::dma::DmaDirection;
+use crate::mm::dma::DmaDirection;
 
 /// Cache line size on typical ARM64 cores (64 bytes)
 const CACHE_LINE_SIZE: usize = 64;

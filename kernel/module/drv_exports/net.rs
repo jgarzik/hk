@@ -6,8 +6,8 @@ use alloc::sync::{Arc, Weak};
 use core::ffi::c_void;
 
 use crate::export_symbol;
-use crate::hw::dma::{self, DmaDirection};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::mm::dma::{self, DmaDirection};
 use crate::net::core::csum::Summed;
 use crate::net::core::dev::{
     self as netdev_core, Napi, NapiPoll, napi_complete_done, napi_disable, napi_enable,

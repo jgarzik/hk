@@ -134,7 +134,7 @@ pub(crate) fn kmain() -> ! {
     init_numa_topology();
 
     boot_platform_smp();
-    hw::swiotlb::init();
+    mm::dma::swiotlb::init();
     CurrentArch::power_enable();
     ns::init_early();
     crate::net::init();
@@ -155,7 +155,7 @@ pub(crate) fn kmain() -> ! {
 fn boot_memory() {
     CurrentArch::memblock_init();
     discover_boot_framebuffer();
-    hw::swiotlb::reserve();
+    mm::dma::swiotlb::reserve();
     let (lo, hi) = mm::alloc::memblock::MEMBLOCK.lock().span();
     mm::alloc::sparse::vmemmap_init();
     FRAME_ALLOCATOR.init(lo, hi - lo);

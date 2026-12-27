@@ -5,9 +5,9 @@ use alloc::boxed::Box;
 use core::ffi::c_void;
 
 use crate::export_symbol;
-use crate::hw::dma::{self, DmaDirection};
 use crate::irq::{self, IrqRegistration};
 use crate::mm::alloc::page_alloc::Gfp;
+use crate::mm::dma::{self, DmaDirection};
 use crate::util::kalloc::{try_arc, try_box};
 
 use super::super::drv_abi::*;

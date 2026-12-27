@@ -6206,7 +6206,7 @@ __setup_irq clearing IRQS_SPURIOUS_DISABLED).
   request or free IRQs. Once a registration's drop returns its handler is
   not running (Linux free_irq's synchronize_irq).
 
-#### DMA API (hw/dma.rs)
+#### DMA API (mm/dma/mod.rs)
 
 Direct DMA mapping functions (`dma_map_single_raw`, `dma_unmap_single_raw`,
 `dma_sync_for_cpu_raw`, `dma_sync_for_device_raw`, Linux
@@ -6215,7 +6215,7 @@ blk-mq dispatch and completion run them in hardirq context.
 `dma_alloc_coherent_raw` allocates frames (thread context only).
 
 A mapping the device cannot reach is made in a bounce buffer
-(`hw/swiotlb.rs`, Linux kernel/dma/swiotlb.c). The pool (`POOL`), its
+(`mm/dma/swiotlb.rs`, Linux kernel/dma/swiotlb.c). The pool (`POOL`), its
 memory and the `swiotlb=` parameters are `spin::Once`s set at boot. Its
 slots are split into areas, one per possible CPU (a power of two), each
 under its own lock, `Pool.areas[i]` (`IrqSpinlock<Area>`, Linux

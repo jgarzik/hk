@@ -34,7 +34,7 @@
 //! lock too. The copies are made with no area lock held: the slots of a
 //! mapping are its owner's until `unmap`.
 
-use super::dma::DmaDirection;
+use super::DmaDirection;
 use crate::mm::alloc::memblock::MEMBLOCK;
 use crate::sync::IrqSpinlock;
 use crate::util::error::KernelError;

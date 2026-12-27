@@ -1091,18 +1091,18 @@ pub trait EarlyConOps {
     fn early_write(bytes: &[u8]);
 }
 
-/// CPU cache maintenance for streaming DMA behind `hw::dma` (Linux
+/// CPU cache maintenance for streaming DMA behind `mm::dma` (Linux
 /// arch_sync_dma_for_device / arch_sync_dma_for_cpu); `va` is the
 /// buffer's direct-map address. Coherent arches need none (default)
 pub trait DmaSyncOps {
     /// A buffer is mapped for the device (dma_map_single)
-    fn dma_map(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_map(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
     /// A buffer is unmapped (dma_unmap_single)
-    fn dma_unmap(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_unmap(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
     /// The CPU takes a mapped buffer back (dma_sync_single_for_cpu)
-    fn dma_sync_for_cpu(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_sync_for_cpu(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
     /// The device gets a mapped buffer again (dma_sync_single_for_device)
-    fn dma_sync_for_device(_va: *const u8, _size: usize, _dir: crate::hw::dma::DmaDirection) {}
+    fn dma_sync_for_device(_va: *const u8, _size: usize, _dir: crate::mm::dma::DmaDirection) {}
 }
 
 /// The device interrupt controller behind `crate::irq` (Linux struct

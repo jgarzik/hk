@@ -10,11 +10,11 @@
 //!   and streaming mappings (`dma_map_single_raw` / `dma_unmap_single_raw`)
 //!
 //! A streaming mapping of a buffer the device does not reach goes through
-//! a bounce buffer (`hw::swiotlb`): what the device wrote is in the
+//! a bounce buffer (`swiotlb`): what the device wrote is in the
 //! buffer only after the unmap or a sync for the CPU, and a mapping is at
 //! most `dma_max_mapping_size_raw` bytes.
 
-use super::swiotlb;
+pub mod swiotlb;
 use crate::arch::{CurrentArch, DmaSyncOps, phys_to_virt, virt_to_phys};
 use crate::mm::PAGE_SIZE;
 use crate::mm::alloc::frame_alloc::FrameAllocator;

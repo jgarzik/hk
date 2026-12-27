@@ -15,7 +15,7 @@ pub(super) fn ioremap_wc() -> TestResult {
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_map(
         direct_va,
         PAGE_SIZE as usize,
-        crate::hw::dma::DmaDirection::Bidirectional,
+        crate::mm::dma::DmaDirection::Bidirectional,
     );
     // SAFETY: `frame` is freshly allocated, cache-cleaned, and exclusively
     // owned by this test; it is not accessed through the direct map while the
@@ -25,7 +25,7 @@ pub(super) fn ioremap_wc() -> TestResult {
         <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
             direct_va,
             PAGE_SIZE as usize,
-            crate::hw::dma::DmaDirection::Bidirectional,
+            crate::mm::dma::DmaDirection::Bidirectional,
         );
         return Err(("ioremap_wc_map", 0));
     };
@@ -63,7 +63,7 @@ pub(super) fn ioremap_wc() -> TestResult {
     <crate::arch::CurrentArch as crate::arch::DmaSyncOps>::dma_unmap(
         direct_va,
         PAGE_SIZE as usize,
-        crate::hw::dma::DmaDirection::Bidirectional,
+        crate::mm::dma::DmaDirection::Bidirectional,
     );
     drop(frame);
     r

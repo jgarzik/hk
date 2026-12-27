@@ -295,7 +295,7 @@ fn setup_keep_bootcon(val: Option<&str>) {
 
 fn setup_swiotlb(val: Option<&str>) {
     if let Some(arg) = val {
-        crate::hw::swiotlb::setup(arg);
+        crate::mm::dma::swiotlb::setup(arg);
     }
 }
 

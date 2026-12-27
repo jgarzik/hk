@@ -5,7 +5,7 @@
 
 use core::sync::atomic::{Ordering, compiler_fence, fence};
 
-use crate::hw::dma::DmaDirection;
+use crate::mm::dma::DmaDirection;
 
 /// Order CPU writes to coherent DMA memory (e.g. descriptor fields before
 /// the field that hands it to the device)

@@ -137,7 +137,7 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   256) in ZONE_DMA32 beyond its watermark. Reclaim and kswapd work for
   the zones an allocation may use: a `Gfp::DMA32` one reclaims pages
   below 4GB only.
-- **Bounce buffers** (`hw/swiotlb.rs`, Linux swiotlb): with RAM above
+- **Bounce buffers** (`mm/dma/swiotlb.rs`, Linux swiotlb): with RAM above
   4GB (or `swiotlb=force`) 64 MB below 4GB are kept from the frame
   allocator at boot (less if that much is not free) and do not count in
   MemTotal. A streaming DMA mapping of memory above the device's mask is

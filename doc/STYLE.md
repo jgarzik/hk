@@ -22,7 +22,7 @@ code-level design and style.
   panics the kernel when it cannot satisfy a request (large blocks come
   from vmalloc, up to `kmem::MAX_KMALLOC`, Linux kvmalloc's INT_MAX;
   vmalloc memory is not physically contiguous: never DMA from the
-  heap's large blocks, use `hw::dma`). A buffer
+  heap's large blocks, use `mm::dma`). A buffer
   whose size comes from a syscall argument, the network or a disk must
   grow through a fallible path: `kmem::try_vec` for a known size, or
   `kmem::KVec`/`KDeque` (whose growth is always `try_*`, ENOMEM) for one
