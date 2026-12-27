@@ -72,7 +72,7 @@ pub(crate) fn cgroup_of_kn(kn: &KNode) -> Option<Arc<Cgroup>> {
 /// Resolve the live `Cgroup` from a VFS inode (for `CLONE_INTO_CGROUP`, Linux
 /// `cgroup_get_from_file`): `EBADF` if `inode` is not a cgroup2 directory,
 /// `ENOENT` if the cgroup has been removed.
-pub fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
+fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
     let kn = kernfs::vfs::knode(inode).ok_or(KernelError::BadFd)?;
     if !kn.is_dir() {
         return Err(KernelError::BadFd);
@@ -86,6 +86,19 @@ pub fn cgroup_from_inode(inode: &Inode) -> Result<Arc<Cgroup>, KernelError> {
         .upgrade()
         .filter(|c| !c.is_dead())
         .ok_or(KernelError::NotFound)
+}
+
+/// The cgroup the caller's CLONE_INTO_CGROUP fd names (Linux
+/// cgroup_get_from_file): EBADF for no file or a file that is not a
+/// cgroup directory, ENOENT for a removed one
+/// (css_tryget_online_from_dir)
+pub fn cgroup_from_fd(fd: i32) -> Result<Arc<Cgroup>, KernelError> {
+    let file = crate::task::current::current()
+        .files()
+        .and_then(|t| t.lock().get(crate::task::Fd::from_raw(fd)))
+        .ok_or(KernelError::BadFd)?;
+    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
+    cgroup_from_inode(&inode)
 }
 
 // Core Control Files & Controller Files (kernfs Attrs)

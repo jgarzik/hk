@@ -45,18 +45,20 @@ pub use cap::{
     CAP_SYS_PACCT, CAP_SYS_PTRACE, CAP_SYS_RAWIO, CAP_SYS_RESOURCE, CAP_SYS_TIME,
     CAP_SYS_TTY_CONFIG, CAP_SYSLOG, CAP_WAKE_ALARM, Cap, KernelCap, capable, securebits,
 };
-pub use cred::{Cred, Gid, GroupInfo, NGROUPS_MAX, Uid, commit_creds, copy_creds, prepare_creds};
+pub use cred::{
+    Cred, Gid, GroupInfo, NGROUPS_MAX, Uid, commit_creds, copy_creds, override_creds, prepare_creds,
+};
 pub use current::{
     CredRef, current_cred_arc, current_euid, current_fsgid, current_fsuid, current_ucounts,
     current_uid, with_current_cred,
 };
+pub use fdtable::Fd;
 pub use uapi::{clone_flags, dumpable, pf, tif, wait_options};
 #[cfg(test)]
 pub use ucount::alloc_ucounts;
-pub use ucount::{Ucount, Ucounts, UcountsRef, set_cred_ucounts};
+pub use ucount::{Ucount, UcountsRef, set_cred_ucounts};
 
-use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::arc_nofail;
+use crate::util::error::KernelResult;
 use crate::util::string::strscpy_pad;
 use alloc::sync::Arc;
 use core::cell::UnsafeCell;
@@ -74,22 +76,6 @@ pub type Pid = u64;
 
 /// Thread ID type
 pub type Tid = u64;
-
-/// execve's RLIMIT_NPROC check (Linux `do_execveat_common`): EAGAIN if a
-/// real-uid change flagged the task and it is still over; else the flag
-/// is cleared
-pub fn nproc_exec_check() -> KernelResult<()> {
-    let me = current::current();
-    if !me.pid_alive() {
-        return Ok(());
-    }
-    let over = with_current_cred(|c| nproc_overlimit(&c.ucounts));
-    if me.has_flag(crate::task::pf::NPROC_EXCEEDED) && over {
-        return Err(KernelError::WouldBlock);
-    }
-    me.clear_flag(crate::task::pf::NPROC_EXCEEDED);
-    Ok(())
-}
 
 /// Kind of task
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,58 +142,6 @@ impl TaskPrivate {
 impl Default for TaskPrivate {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-/// File descriptor number newtype (prevents mixing descriptors with counts,
-/// flags, or errno values).
-#[repr(transparent)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Fd(i32);
-
-impl Fd {
-    /// Wrap a raw ABI file descriptor number (converted at the syscall or
-    /// user-struct boundary; may be negative, e.g. `AT_FDCWD` or an invalid
-    /// descriptor rejected with `EBADF`).
-    #[inline]
-    pub const fn from_raw(raw: i32) -> Self {
-        Self(raw)
-    }
-
-    /// Return the raw ABI `i32` descriptor number.
-    #[inline]
-    pub const fn raw(self) -> i32 {
-        self.0
-    }
-
-    /// Non-negative descriptor table index, or `None` if negative.
-    #[inline]
-    pub const fn index(self) -> Option<usize> {
-        if self.0 >= 0 {
-            Some(self.0 as usize)
-        } else {
-            None
-        }
-    }
-}
-
-impl core::fmt::Display for Fd {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        core::fmt::Display::fmt(&self.0, f)
-    }
-}
-
-impl From<Fd> for i32 {
-    #[inline]
-    fn from(fd: Fd) -> i32 {
-        fd.0
-    }
-}
-
-impl From<Fd> for i64 {
-    #[inline]
-    fn from(fd: Fd) -> i64 {
-        i64::from(fd.0)
     }
 }
 
@@ -414,12 +348,12 @@ pub struct Task {
     /// Credentials (Linux `task->real_cred`): read lock-free by the task,
     /// under RCU by others; replaced only by the task (`commit_creds`),
     /// retiring the old `Arc<Cred>` through `put_rcu`.
-    cred: TaskCred,
+    cred: cred::TaskCred,
     /// Subjective credentials in force over `cred` (Linux `task->cred`
     /// when it differs from `real_cred`: `override_creds`), null for none;
     /// the task's own checks use them, others see `cred`. Only the task
     /// itself reads or writes it.
-    cred_override: CredOverride,
+    cred_override: cred::CredOverride,
     /// Active [`CredRef`](crate::task::CredRef) borrows held by the running
     /// task. `Task::set_cred`, `override_creds`, and `CredGuard::drop` assert
     /// this is `0` before replacing or dropping credentials, making `&Cred`
@@ -855,198 +789,6 @@ impl<T> OwnCell<T> {
     }
 }
 
-/// The credentials of the boot task (no allocation)
-static INIT_CRED: Cred = Cred::root();
-
-/// A task's credentials pointer (Linux task->real_cred / cred, `__rcu`):
-/// an `Arc<Cred>` turned raw, or the boot task's static `INIT_CRED`.
-/// Only the task itself replaces it (or its creator before it first
-/// runs: Linux commit_creds' rcu_assign_pointer), publishing with
-/// Release; the replaced reference is dropped a grace period later
-/// (`put_rcu`, Linux put_cred_rcu), so a reader under an RCU read
-/// guard (Linux __task_cred) or the task itself (current_cred) reads
-/// a live set.
-///
-/// # Invariants
-/// The pointer is `INIT_CRED` or an `Arc::into_raw` whose count the
-/// cell holds; a replaced one is handed to `put_rcu`, never dropped at
-/// once.
-struct TaskCred(AtomicPtr<Cred>);
-
-impl TaskCred {
-    fn new(c: Arc<Cred>) -> Self {
-        Self(AtomicPtr::new(Arc::into_raw(c).cast_mut()))
-    }
-
-    const fn boot() -> Self {
-        Self(AtomicPtr::new((&raw const INIT_CRED).cast_mut()))
-    }
-
-    fn is_static(p: *const Cred) -> bool {
-        core::ptr::eq(p, &raw const INIT_CRED)
-    }
-
-    /// The credentials, valid while `g` is held (Linux __task_cred:
-    /// rcu_dereference)
-    fn read<'a>(&'a self, _g: &'a crate::sync::rcu::RcuReadGuard) -> &'a Cred {
-        // SAFETY: a version published here stays allocated a grace
-        // period after it is replaced (type invariant: put_rcu), so
-        // until `_g` drops; the cell itself (borrowed for 'a) holds the
-        // current one
-        unsafe { &*self.0.load(Ordering::Acquire) }
-    }
-
-    /// The credentials, read by the task itself (Linux current_cred:
-    /// rcu_dereference_protected, no reader lock)
-    ///
-    /// # Safety
-    /// The caller is the task itself (the only writer), and drops the
-    /// borrow before it replaces them.
-    unsafe fn own(&self) -> &Cred {
-        // SAFETY: no one else replaces the version loaded (see above)
-        unsafe { &*self.0.load(Ordering::Relaxed) }
-    }
-
-    /// A reference to the credentials (Linux get_task_cred)
-    fn arc(&self) -> Arc<Cred> {
-        let g = crate::sync::rcu::read_lock();
-        let p = core::ptr::from_ref(self.read(&g));
-        if Self::is_static(p) {
-            // The boot task's static set: no caller can fail here
-            return arc_nofail(INIT_CRED.clone());
-        }
-        // SAFETY: `p` came from Arc::into_raw and is live under `g`
-        // with a count held (the cell's, or one put_rcu drops after
-        // `g`), so the count is nonzero
-        unsafe {
-            Arc::increment_strong_count(p);
-            Arc::from_raw(p)
-        }
-    }
-
-    /// Publish `new` (Linux commit_creds' rcu_assign_pointer); the old
-    /// reference goes through `put_rcu`
-    ///
-    /// # Safety
-    /// The caller is the task itself, or the task has not run yet.
-    unsafe fn replace(&self, new: Arc<Cred>) {
-        let old = self.0.swap(Arc::into_raw(new).cast_mut(), Ordering::AcqRel);
-        if Self::is_static(old) {
-            return;
-        }
-        // SAFETY: from Arc::into_raw, the cell's count (invariant)
-        let old = unsafe { Arc::from_raw(old) };
-        // At the start of boot no other CPU runs a reader
-        if crate::sync::rcu::can_queue() {
-            crate::sync::rcu::put_rcu(old);
-        }
-    }
-}
-
-impl Drop for TaskCred {
-    fn drop(&mut self) {
-        let p = *self.0.get_mut();
-        if !Self::is_static(p) {
-            // SAFETY: the task's own count
-            drop(unsafe { Arc::from_raw(p) });
-        }
-    }
-}
-
-/// A task's override credentials: an `Arc<Cred>` turned raw, or null
-/// (Linux task->cred while override_creds is in force). Only the task
-/// itself touches it, so the atomic is for the type only.
-struct CredOverride(AtomicPtr<Cred>);
-
-impl CredOverride {
-    const fn none() -> Self {
-        Self(AtomicPtr::new(core::ptr::null_mut()))
-    }
-
-    /// Install `p` (from `Arc::into_raw`, or null): the one in force
-    /// before, its count passed to the caller
-    fn swap(&self, p: *mut Cred) -> *mut Cred {
-        self.0.swap(p, Ordering::Relaxed)
-    }
-
-    /// The override in force, borrowed
-    ///
-    /// # Safety
-    /// The caller is the task itself, and drops the borrow before it
-    /// reverts or replaces the override.
-    unsafe fn get(&self) -> Option<&Cred> {
-        // SAFETY: from Arc::into_raw, holding the cell's count, which
-        // only this task (the caller) gives up (see above)
-        unsafe { self.0.load(Ordering::Relaxed).as_ref() }
-    }
-
-    /// # Safety
-    /// The caller is the task itself.
-    unsafe fn arc(&self) -> Option<Arc<Cred>> {
-        let p = self.0.load(Ordering::Relaxed);
-        if p.is_null() {
-            return None;
-        }
-        // SAFETY: `p` came from Arc::into_raw and holds the cell's
-        // count; only this task (the caller) could replace it
-        unsafe {
-            Arc::increment_strong_count(p);
-            Some(Arc::from_raw(p))
-        }
-    }
-}
-
-impl Drop for CredOverride {
-    fn drop(&mut self) {
-        let p = *self.0.get_mut();
-        if !p.is_null() {
-            // SAFETY: the cell's count (an override guard was forgotten)
-            drop(unsafe { Arc::from_raw(p) });
-        }
-    }
-}
-
-/// The current task's override credentials in force (Linux
-/// override_creds): reverted to those before when dropped
-/// (revert_creds). A forgotten guard leaves them in force.
-#[must_use]
-pub struct CredGuard {
-    /// The override before, with its count (null: none)
-    old: *mut Cred,
-}
-
-/// Run the current task's own checks with `c` until the guard drops
-/// (Linux override_creds); its objective credentials, which others see,
-/// stay as they are. Guards nest; the boot task keeps its static root
-/// credentials.
-pub fn override_creds(c: Arc<Cred>) -> CredGuard {
-    let me = current::current();
-    assert_eq!(
-        me.cred_borrows.load(Ordering::Acquire),
-        0,
-        "override_creds while credentials are borrowed"
-    );
-    CredGuard {
-        old: me.cred_override.swap(Arc::into_raw(c).cast_mut()),
-    }
-}
-
-impl Drop for CredGuard {
-    fn drop(&mut self) {
-        let me = current::current();
-        assert_eq!(
-            me.cred_borrows.load(Ordering::Acquire),
-            0,
-            "CredGuard dropped while credentials are borrowed"
-        );
-        let p = me.cred_override.swap(self.old);
-        if !p.is_null() {
-            // SAFETY: the count `override_creds` installed with it
-            drop(unsafe { Arc::from_raw(p) });
-        }
-    }
-}
-
 /// The initial `alloc_lock` fields of a new task (the resources are
 /// attached after it joins the table, before it first runs)
 pub struct TaskAlloc {
@@ -1309,7 +1051,7 @@ macro_rules! task_literal {
             vfork_done: AtomicPtr::new(core::ptr::null_mut()),
             wake_q: AtomicPtr::new(core::ptr::null_mut()),
             cred: $cred,
-            cred_override: CredOverride::none(),
+            cred_override: cred::CredOverride::none(),
             cred_borrows: AtomicU32::new(0),
             alloc_lock: new_task_alloc_lock(),
             mm: OwnCell::new($mm),
@@ -1362,7 +1104,7 @@ impl Task {
         };
         let pid_ns = init.thread_pid.as_ref().map(|p| p.ns().clone());
         let cpus_mask = crate::util::cpumask::CpuMask::from_set(&init.cpus);
-        let cred = TaskCred::new(init.cred);
+        let cred = cred::TaskCred::new(init.cred);
         let thread_pid = crate::sync::rcu::RcuLockedArc::new(init.thread_pid);
         crate::util::kalloc::try_arc_with(|| {
             task_literal! {
@@ -1405,7 +1147,7 @@ impl Task {
             cpus_mask: crate::util::cpumask::CpuMask::new(),
             started: true,
             sig: TaskSignalState::boot(),
-            cred: TaskCred::boot(),
+            cred: cred::TaskCred::boot(),
             mm: None,
             comm: *b"swapper\0\0\0\0\0\0\0\0\0",
             mempolicy: crate::mm::vma::mempolicy::TaskMempolicy::new(),
@@ -1908,86 +1650,6 @@ pub fn self_exec_id(t: &Task) -> u64 {
         .ok()
         .and_then(|n| crate::task::pid::find_pid(crate::ns::init_pid_ns(), n))
         .map_or(0, |p| p.exec_gen())
-}
-
-// RLIMIT_NPROC (Linux UCOUNT_RLIMIT_NPROC on the real cred's ucounts)
-
-/// `u`'s tasks exceed the caller's RLIMIT_NPROC (Linux
-/// is_rlimit_overlimit)
-pub fn nproc_overlimit(u: &Ucounts) -> bool {
-    u.overlimit(
-        Ucount::Nproc,
-        crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NPROC),
-    )
-}
-
-/// clone's check (Linux copy_process): over the limit fails unless the
-/// task's user is root or it has CAP_SYS_RESOURCE/CAP_SYS_ADMIN
-pub fn nproc_over(u: &Ucounts) -> bool {
-    nproc_overlimit(u)
-        && !u.uid().is_root()
-        && !capable(CAP_SYS_RESOURCE)
-        && !capable(CAP_SYS_ADMIN)
-}
-
-/// A pending RLIMIT_NPROC charge for a task being created (Linux
-/// copy_creds' inc_rlimit_ucounts): uncharged on drop unless `keep`
-/// hands it to the created task
-pub struct NprocCharge {
-    pub ucounts: UcountsRef,
-    armed: bool,
-}
-
-impl NprocCharge {
-    pub fn new(ucounts: UcountsRef) -> Self {
-        ucounts.inc(Ucount::Nproc, 1);
-        Self {
-            ucounts,
-            armed: true,
-        }
-    }
-
-    /// The task exists: it now owns the charge
-    pub fn keep(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for NprocCharge {
-    fn drop(&mut self) {
-        if self.armed {
-            self.ucounts.dec(Ucount::Nproc, 1);
-        }
-    }
-}
-
-/// Linux `set_user` / `flag_nproc_exceeded`: a task whose real uid becomes
-/// `new`'s is flagged if that user is already over `RLIMIT_NPROC` (root's
-/// user never is); the flag is cleared otherwise
-pub(super) fn flag_nproc_exceeded(new: &Cred) {
-    let over = !new.uid.is_root() && nproc_overlimit(&new.ucounts);
-    let me = current::current();
-    let table = tasklist::TASKLIST.read();
-    if let Some(t) = table.view(&me) {
-        if over {
-            t.task.set_flag(crate::task::pf::NPROC_EXCEEDED);
-        } else {
-            t.task.clear_flag(crate::task::pf::NPROC_EXCEEDED);
-        }
-    }
-}
-
-/// The cgroup the caller's CLONE_INTO_CGROUP fd names (Linux
-/// cgroup_get_from_file): EBADF for no file or a file that is not a
-/// cgroup directory, ENOENT for a removed one
-/// (css_tryget_online_from_dir)
-pub fn cgroup_from_fd(fd: i32) -> KernelResult<Arc<crate::cgroup::Cgroup>> {
-    let file = current::current()
-        .files()
-        .and_then(|t| t.lock().get(Fd::from_raw(fd)))
-        .ok_or(KernelError::BadFd)?;
-    let inode = file.get_inode().ok_or(KernelError::BadFd)?;
-    crate::cgroup::cgroupfs::cgroup_from_inode(&inode)
 }
 
 /// A task freed while still on a cgroup's task list (it never ran its

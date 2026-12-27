@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **task: `task/mod.rs` is a grab bag beyond `Task`** (C5). It holds
-  uapi modules (`clone_flags`, `wait_options`, `prctl_ops`, `dumpable`,
-  `pf`, `tif`), the SCHED_* constants and policy helpers, `Fd`,
-  `KthreadClass`, the cred cells (`TaskCred`, `CredGuard`), the
-  RLIMIT_NPROC helpers and `cgroup_from_fd`. Move them to `sched/`,
-  `prctl.rs`, `cred.rs`, `ucount.rs`, `fdtable.rs` and a `task/uapi.rs`.
 - **task: `task/proc.rs`, `current.rs` and `fdbits.rs` are misnamed**
   (C5). `task/proc.rs` is the clone/wait/exit syscall file and holds
   `sys_sched_yield`; `task/current.rs` holds

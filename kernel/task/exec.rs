@@ -1291,7 +1291,7 @@ fn exec_file(
 ) -> KernelResult<Infallible> {
     let guard = crate::signal::CredGuard::lock(&current())?;
     let (unsafe_share, in_exec) = check_unsafe_fs();
-    crate::task::nproc_exec_check()?;
+    super::ucount::nproc_exec_check()?;
     let pathname = &path[..];
     let file = open(pathname)?;
     let (file, argv) = resolve_scripts(file, argv, pathname, path_inaccessible)?;

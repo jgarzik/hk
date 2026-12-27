@@ -226,6 +226,89 @@ pub fn set_cred_ucounts(new: &mut super::Cred) -> KernelResult<()> {
     Ok(())
 }
 
+// RLIMIT_NPROC (Linux UCOUNT_RLIMIT_NPROC on the real cred's ucounts)
+
+/// execve's RLIMIT_NPROC check (Linux `do_execveat_common`): EAGAIN if a
+/// real-uid change flagged the task and it is still over; else the flag
+/// is cleared
+pub(super) fn nproc_exec_check() -> KernelResult<()> {
+    let me = super::current::current();
+    if !me.pid_alive() {
+        return Ok(());
+    }
+    let over = super::with_current_cred(|c| nproc_overlimit(&c.ucounts));
+    if me.has_flag(super::pf::NPROC_EXCEEDED) && over {
+        return Err(crate::util::error::KernelError::WouldBlock);
+    }
+    me.clear_flag(super::pf::NPROC_EXCEEDED);
+    Ok(())
+}
+
+/// `u`'s tasks exceed the caller's RLIMIT_NPROC (Linux
+/// is_rlimit_overlimit)
+fn nproc_overlimit(u: &Ucounts) -> bool {
+    u.overlimit(
+        Ucount::Nproc,
+        crate::task::rlimit::rlimit(crate::task::rlimit::RLIMIT_NPROC),
+    )
+}
+
+/// clone's check (Linux copy_process): over the limit fails unless the
+/// task's user is root or it has CAP_SYS_RESOURCE/CAP_SYS_ADMIN
+pub(super) fn nproc_over(u: &Ucounts) -> bool {
+    nproc_overlimit(u)
+        && !u.uid().is_root()
+        && !super::capable(super::CAP_SYS_RESOURCE)
+        && !super::capable(super::CAP_SYS_ADMIN)
+}
+
+/// A pending RLIMIT_NPROC charge for a task being created (Linux
+/// copy_creds' inc_rlimit_ucounts): uncharged on drop unless `keep`
+/// hands it to the created task
+pub(crate) struct NprocCharge {
+    pub(super) ucounts: UcountsRef,
+    armed: bool,
+}
+
+impl NprocCharge {
+    pub(super) fn new(ucounts: UcountsRef) -> Self {
+        ucounts.inc(Ucount::Nproc, 1);
+        Self {
+            ucounts,
+            armed: true,
+        }
+    }
+
+    /// The task exists: it now owns the charge
+    pub(super) fn keep(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for NprocCharge {
+    fn drop(&mut self) {
+        if self.armed {
+            self.ucounts.dec(Ucount::Nproc, 1);
+        }
+    }
+}
+
+/// Linux `set_user` / `flag_nproc_exceeded`: a task whose real uid becomes
+/// `new`'s is flagged if that user is already over `RLIMIT_NPROC` (root's
+/// user never is); the flag is cleared otherwise
+pub(super) fn flag_nproc_exceeded(new: &super::Cred) {
+    let over = !new.uid.is_root() && nproc_overlimit(&new.ucounts);
+    let me = super::current::current();
+    let table = super::tasklist::TASKLIST.read();
+    if let Some(t) = table.view(&me) {
+        if over {
+            t.task.set_flag(super::pf::NPROC_EXCEEDED);
+        } else {
+            t.task.clear_flag(super::pf::NPROC_EXCEEDED);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

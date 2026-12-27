@@ -7,6 +7,7 @@
 //! - Pure credential transition helpers shared by `set*uid` / `set*gid`
 //! - `capget` and `capset` syscalls
 
+use super::Task;
 use super::cap::{
     CAP_EMPTY_SET, CAP_FULL_SET, CAP_SETPCAP, Cap, KernelCap, cap_fix_setfsuid, cap_fix_setuid,
     capable,
@@ -14,14 +15,14 @@ use super::cap::{
 use super::clone_flags::CLONE_THREAD;
 use super::current::{current, current_pid, with_current_cred};
 use super::tasklist::TASKLIST;
-use super::ucount::{Ucount, UcountsRef};
-use super::{Task, flag_nproc_exceeded};
+use super::ucount::{Ucount, UcountsRef, flag_nproc_exceeded};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
-use crate::util::kalloc::try_arc;
+use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 use core::fmt;
 use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 // Uid / Gid newtypes
 
@@ -976,6 +977,198 @@ pub fn sys_capset(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) ->
         .intersect(&permitted.intersect(&inheritable));
     commit_creds(new);
     Ok(())
+}
+
+/// The credentials of the boot task (no allocation)
+static INIT_CRED: Cred = Cred::root();
+
+/// A task's credentials pointer (Linux task->real_cred / cred, `__rcu`):
+/// an `Arc<Cred>` turned raw, or the boot task's static `INIT_CRED`.
+/// Only the task itself replaces it (or its creator before it first
+/// runs: Linux commit_creds' rcu_assign_pointer), publishing with
+/// Release; the replaced reference is dropped a grace period later
+/// (`put_rcu`, Linux put_cred_rcu), so a reader under an RCU read
+/// guard (Linux __task_cred) or the task itself (current_cred) reads
+/// a live set.
+///
+/// # Invariants
+/// The pointer is `INIT_CRED` or an `Arc::into_raw` whose count the
+/// cell holds; a replaced one is handed to `put_rcu`, never dropped at
+/// once.
+pub(super) struct TaskCred(AtomicPtr<Cred>);
+
+impl TaskCred {
+    pub(super) fn new(c: Arc<Cred>) -> Self {
+        Self(AtomicPtr::new(Arc::into_raw(c).cast_mut()))
+    }
+
+    pub(super) const fn boot() -> Self {
+        Self(AtomicPtr::new((&raw const INIT_CRED).cast_mut()))
+    }
+
+    fn is_static(p: *const Cred) -> bool {
+        core::ptr::eq(p, &raw const INIT_CRED)
+    }
+
+    /// The credentials, valid while `g` is held (Linux __task_cred:
+    /// rcu_dereference)
+    pub(super) fn read<'a>(&'a self, _g: &'a crate::sync::rcu::RcuReadGuard) -> &'a Cred {
+        // SAFETY: a version published here stays allocated a grace
+        // period after it is replaced (type invariant: put_rcu), so
+        // until `_g` drops; the cell itself (borrowed for 'a) holds the
+        // current one
+        unsafe { &*self.0.load(Ordering::Acquire) }
+    }
+
+    /// The credentials, read by the task itself (Linux current_cred:
+    /// rcu_dereference_protected, no reader lock)
+    ///
+    /// # Safety
+    /// The caller is the task itself (the only writer), and drops the
+    /// borrow before it replaces them.
+    pub(super) unsafe fn own(&self) -> &Cred {
+        // SAFETY: no one else replaces the version loaded (see above)
+        unsafe { &*self.0.load(Ordering::Relaxed) }
+    }
+
+    /// A reference to the credentials (Linux get_task_cred)
+    pub(super) fn arc(&self) -> Arc<Cred> {
+        let g = crate::sync::rcu::read_lock();
+        let p = core::ptr::from_ref(self.read(&g));
+        if Self::is_static(p) {
+            // The boot task's static set: no caller can fail here
+            return arc_nofail(INIT_CRED.clone());
+        }
+        // SAFETY: `p` came from Arc::into_raw and is live under `g`
+        // with a count held (the cell's, or one put_rcu drops after
+        // `g`), so the count is nonzero
+        unsafe {
+            Arc::increment_strong_count(p);
+            Arc::from_raw(p)
+        }
+    }
+
+    /// Publish `new` (Linux commit_creds' rcu_assign_pointer); the old
+    /// reference goes through `put_rcu`
+    ///
+    /// # Safety
+    /// The caller is the task itself, or the task has not run yet.
+    pub(super) unsafe fn replace(&self, new: Arc<Cred>) {
+        let old = self.0.swap(Arc::into_raw(new).cast_mut(), Ordering::AcqRel);
+        if Self::is_static(old) {
+            return;
+        }
+        // SAFETY: from Arc::into_raw, the cell's count (invariant)
+        let old = unsafe { Arc::from_raw(old) };
+        // At the start of boot no other CPU runs a reader
+        if crate::sync::rcu::can_queue() {
+            crate::sync::rcu::put_rcu(old);
+        }
+    }
+}
+
+impl Drop for TaskCred {
+    fn drop(&mut self) {
+        let p = *self.0.get_mut();
+        if !Self::is_static(p) {
+            // SAFETY: the task's own count
+            drop(unsafe { Arc::from_raw(p) });
+        }
+    }
+}
+
+/// A task's override credentials: an `Arc<Cred>` turned raw, or null
+/// (Linux task->cred while override_creds is in force). Only the task
+/// itself touches it, so the atomic is for the type only.
+pub(super) struct CredOverride(AtomicPtr<Cred>);
+
+impl CredOverride {
+    pub(super) const fn none() -> Self {
+        Self(AtomicPtr::new(core::ptr::null_mut()))
+    }
+
+    /// Install `p` (from `Arc::into_raw`, or null): the one in force
+    /// before, its count passed to the caller
+    fn swap(&self, p: *mut Cred) -> *mut Cred {
+        self.0.swap(p, Ordering::Relaxed)
+    }
+
+    /// The override in force, borrowed
+    ///
+    /// # Safety
+    /// The caller is the task itself, and drops the borrow before it
+    /// reverts or replaces the override.
+    pub(super) unsafe fn get(&self) -> Option<&Cred> {
+        // SAFETY: from Arc::into_raw, holding the cell's count, which
+        // only this task (the caller) gives up (see above)
+        unsafe { self.0.load(Ordering::Relaxed).as_ref() }
+    }
+
+    /// # Safety
+    /// The caller is the task itself.
+    pub(super) unsafe fn arc(&self) -> Option<Arc<Cred>> {
+        let p = self.0.load(Ordering::Relaxed);
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: `p` came from Arc::into_raw and holds the cell's
+        // count; only this task (the caller) could replace it
+        unsafe {
+            Arc::increment_strong_count(p);
+            Some(Arc::from_raw(p))
+        }
+    }
+}
+
+impl Drop for CredOverride {
+    fn drop(&mut self) {
+        let p = *self.0.get_mut();
+        if !p.is_null() {
+            // SAFETY: the cell's count (an override guard was forgotten)
+            drop(unsafe { Arc::from_raw(p) });
+        }
+    }
+}
+
+/// The current task's override credentials in force (Linux
+/// override_creds): reverted to those before when dropped
+/// (revert_creds). A forgotten guard leaves them in force.
+#[must_use]
+pub struct CredGuard {
+    /// The override before, with its count (null: none)
+    old: *mut Cred,
+}
+
+/// Run the current task's own checks with `c` until the guard drops
+/// (Linux override_creds); its objective credentials, which others see,
+/// stay as they are. Guards nest; the boot task keeps its static root
+/// credentials.
+pub fn override_creds(c: Arc<Cred>) -> CredGuard {
+    let me = current();
+    assert_eq!(
+        me.cred_borrows.load(Ordering::Acquire),
+        0,
+        "override_creds while credentials are borrowed"
+    );
+    CredGuard {
+        old: me.cred_override.swap(Arc::into_raw(c).cast_mut()),
+    }
+}
+
+impl Drop for CredGuard {
+    fn drop(&mut self) {
+        let me = current();
+        assert_eq!(
+            me.cred_borrows.load(Ordering::Acquire),
+            0,
+            "CredGuard dropped while credentials are borrowed"
+        );
+        let p = me.cred_override.swap(self.old);
+        if !p.is_null() {
+            // SAFETY: the count `override_creds` installed with it
+            drop(unsafe { Arc::from_raw(p) });
+        }
+    }
 }
 
 #[cfg(test)]

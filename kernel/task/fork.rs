@@ -9,9 +9,10 @@ use super::sched::{
     set_kthread_class, wake_up_new_task,
 };
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
+use super::ucount::NprocCharge;
 use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, SchedArch};
 use crate::printkln;
-use crate::task::{Cred, NprocCharge, Pid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Tid};
+use crate::task::{Cred, Pid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Tid};
 use crate::util::cpumask::CpuSet;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -905,8 +906,8 @@ fn fork_creds(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<NprocCharge> {
     // Every task, threads included, is charged to its real uid until
     // it is released
     let nproc = NprocCharge::new(cred.ucounts.clone());
-    t.cred = crate::task::TaskCred::new(cred);
-    if crate::task::nproc_over(&nproc.ucounts) {
+    t.cred = super::cred::TaskCred::new(cred);
+    if super::ucount::nproc_over(&nproc.ucounts) {
         return Err(KernelError::WouldBlock);
     }
     Ok(nproc)
@@ -1200,7 +1201,7 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
                 guard.set_pidfd(fd, file);
             }
             let into_cgroup = if config.flags & CLONE_INTO_CGROUP != 0 {
-                Some(crate::task::cgroup_from_fd(config.cgroup_fd)?)
+                Some(crate::cgroup::cgroupfs::cgroup_from_fd(config.cgroup_fd)?)
             } else {
                 None
             };

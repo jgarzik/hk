@@ -33,6 +33,58 @@
 use crate::sync::rcu;
 use crate::sync::waitqueue::WaitQueue;
 use crate::sync::{Spinlock, SpinlockGuard};
+
+/// File descriptor number newtype (prevents mixing descriptors with counts,
+/// flags, or errno values).
+#[repr(transparent)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Fd(i32);
+
+impl Fd {
+    /// Wrap a raw ABI file descriptor number (converted at the syscall or
+    /// user-struct boundary; may be negative, e.g. `AT_FDCWD` or an invalid
+    /// descriptor rejected with `EBADF`).
+    #[inline]
+    pub const fn from_raw(raw: i32) -> Self {
+        Self(raw)
+    }
+
+    /// Return the raw ABI `i32` descriptor number.
+    #[inline]
+    pub const fn raw(self) -> i32 {
+        self.0
+    }
+
+    /// Non-negative descriptor table index, or `None` if negative.
+    #[inline]
+    pub const fn index(self) -> Option<usize> {
+        if self.0 >= 0 {
+            Some(self.0 as usize)
+        } else {
+            None
+        }
+    }
+}
+
+impl core::fmt::Display for Fd {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl From<Fd> for i32 {
+    #[inline]
+    fn from(fd: Fd) -> i32 {
+        fd.0
+    }
+}
+
+impl From<Fd> for i64 {
+    #[inline]
+    fn from(fd: Fd) -> i64 {
+        i64::from(fd.0)
+    }
+}
 use crate::util::kalloc::try_arc;
 use crate::util::rcuslots::{Lookup, RcuSlots};
 use alloc::sync::Arc;
@@ -40,7 +92,7 @@ use core::ptr::NonNull;
 
 use super::current::current;
 use super::fdbits::{Fdt, NR_OPEN_DEFAULT, Slot};
-use super::{Fd, FdTable, Task};
+use super::{FdTable, Task};
 use crate::fs::{File, FileRef};
 use crate::util::error::{KernelError, KernelResult};
 
