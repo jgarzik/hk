@@ -1546,12 +1546,6 @@ comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
 ### C3 shared helpers
-- **time: no irq_work; `scheduler_tick` polls other subsystems' flags**
-  (C3). `scheduler_tick` (`task/sched/core.rs`) calls `kmsg::tick`,
-  `console::tick` and `fbcon::tick`, which poll pending flags on every
-  CPU. Linux queues an irq_work (wake_up_klogd) and splits
-  update_process_times from sched_tick. Add a per-CPU irq_work list
-  (`doc/LOCKING.md`), convert the flags, add `update_process_times`.
 - **tree-wide: ID allocators** (C3). Linux has two, both on the
   xarray (lib/idr.c): the ida (a number) and the idr (a number that
   names a pointer). hk has `util/ida.rs`, one contiguous bitmap that

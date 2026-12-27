@@ -27,6 +27,7 @@ mod cpu;
 mod entry;
 mod irq;
 mod irq_stack;
+mod irq_work;
 mod ksysfs;
 mod printk;
 mod selftest;

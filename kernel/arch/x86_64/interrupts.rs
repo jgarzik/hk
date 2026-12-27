@@ -259,7 +259,9 @@ fn populate_idt(idt: &mut [IdtEntry; IDT_ENTRIES]) {
             GATE_INTERRUPT,
         );
 
-        // IPIs (mm::pgtable::tlb shootdown, smp calls, remote wakeups)
+        // IPIs (mm::pgtable::tlb shootdown, smp calls, remote wakeups, irq_work)
+        idt[IRQ_WORK_VECTOR as usize]
+            .set_handler(entry::irq_work_ipi as *const () as u64, GATE_INTERRUPT);
         idt[CALL_FUNCTION_VECTOR as usize]
             .set_handler(entry::call_function_ipi as *const () as u64, GATE_INTERRUPT);
         idt[RESCHEDULE_VECTOR as usize]
@@ -350,6 +352,7 @@ fn handle_interrupt(vector: u64) {
     match vector {
         32..=47 => handle_irq(vector - 32),
         v if v == u64::from(LAPIC_TIMER_VECTOR) => handle_lapic_timer(),
+        v if v == u64::from(IRQ_WORK_VECTOR) => handle_irq_work(),
         v if v == u64::from(CALL_FUNCTION_VECTOR) => handle_call_function(),
         v if v == u64::from(RESCHEDULE_VECTOR) => handle_reschedule(),
         v if v == u64::from(lapic::ERROR_APIC_VECTOR) => in_irq(handle_apic_error),
@@ -777,6 +780,8 @@ fn handle_page_fault(ec: u64, addr: u64) -> Result<(), VmFault> {
     crate::mm::vma::fault::handle_mm_fault(&mm, addr, access)
 }
 
+/// Self-IPI vector for deferred `irq_work` callbacks (Linux `IRQ_WORK_VECTOR`)
+pub const IRQ_WORK_VECTOR: u8 = 0xfb;
 /// Call-function IPI vector (Linux CALL_FUNCTION_VECTOR)
 pub const CALL_FUNCTION_VECTOR: u8 = 0xfc;
 /// Reschedule IPI vector (Linux RESCHEDULE_VECTOR)
@@ -790,6 +795,13 @@ fn in_irq(f: impl FnOnce()) {
     f();
     crate::sync::lockdep::irq_exit();
     super::percpu::irq_depth_exit();
+}
+
+/// Self-IPI for `irq_work` (Linux `sysvec_irq_work`): EOI first so work
+/// queued while this pass runs raises the vector again.
+fn handle_irq_work() {
+    lapic::eoi();
+    in_irq(crate::irq_work::run);
 }
 
 /// Call-function IPI (Linux sysvec_call_function): EOI first, so a call

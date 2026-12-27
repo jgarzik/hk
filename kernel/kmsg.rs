@@ -22,15 +22,13 @@
 //!   lines.
 //!
 //! Locking: `LOG` is an IrqSpinlock leaf (printk runs in any context);
-//! printk takes it under its OUTPUT_LOCK. Readers are woken from the
-//! scheduler tick (printk may hold run-queue locks; Linux defers the
-//! klogd wakeup through irq_work).
-
-use core::sync::atomic::{AtomicBool, Ordering};
+//! printk takes it under its OUTPUT_LOCK. Readers are woken via a lazy
+//! `irq_work` (Linux `wake_up_klogd`: printk may hold run-queue locks).
 
 use alloc::vec::Vec;
 
 use crate::fs::iov_iter::{IovDest, IovSource};
+use crate::irq_work::IrqWork;
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;
 use crate::util::error::KernelError;
@@ -287,8 +285,10 @@ static LOG: IrqSpinlock<Log> = IrqSpinlock::new(Log {
 
 /// Readers of /dev/kmsg and syslog READ
 static WAITERS: WaitQueue = WaitQueue::new();
-/// New records since the last wakeup of WAITERS
-static WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Deferred wakeup of `WAITERS` when records arrive (Linux `wake_up_klogd_work`)
+static WAKE_WORK: IrqWork = IrqWork::new_lazy(|_| {
+    WAITERS.wake_all();
+});
 
 /// A cursor still pointing into the ring, else the first record
 fn valid(buf: &LogBuf, c: (u64, usize)) -> (u64, usize) {
@@ -399,7 +399,7 @@ pub fn log_text(bytes: &[u8], panicking: bool) -> Option<(u64, u64)> {
             };
             buf.push(level, *line_ts, text);
             *line_len = 0;
-            WAKE_PENDING.store(true, Ordering::Release);
+            WAKE_WORK.queue();
         } else if log.line_len < LOG_LINE_MAX {
             let n = log.line_len;
             log.line[n] = b;
@@ -424,16 +424,8 @@ pub(crate) fn push_record(pri: u16, text: &[u8], panicking: bool) -> Option<u64>
         crate::time::monotonic_ns()
     };
     let seq = log.buf.push(pri, now, text);
-    WAKE_PENDING.store(true, Ordering::Release);
+    WAKE_WORK.queue();
     Some(seq)
-}
-
-/// Wake readers if records came in (the scheduler tick: no locks held)
-pub fn tick() {
-    // A plain load first: every CPU's tick would otherwise write the line
-    if WAKE_PENDING.load(Ordering::Relaxed) && WAKE_PENDING.swap(false, Ordering::AcqRel) {
-        WAITERS.wake_all();
-    }
 }
 
 /// Add a record directly (a /dev/kmsg write) and show it on the console

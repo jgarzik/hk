@@ -7,12 +7,13 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::gfx::fb::{FbSurface, GlyphImage};
 use crate::gfx::font::{DEFAULT_FONT, Font};
 use crate::gfx::{BOOT_FRAMEBUFFER, Color, FramebufferInfo};
 use crate::hw::mmio::IoMem;
+use crate::irq_work::IrqWork;
 use crate::mm::vma::shared::SharedRegion;
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{SYSTEM_WQ, Work, flush_work};
@@ -99,9 +100,15 @@ impl DirtyRect {
 
 /// Deferred flush work item on `SYSTEM_WQ` (Linux `fb_deferred_io` / `drm_fb_helper_dirty_work`).
 static FBCON_FLUSH_WORK: spin::Once<Arc<IrqSpinlock<Work>>> = spin::Once::new();
-/// Set when `fbcon` renders inside `OUTPUT_LOCK` (`printk`) so `scheduler_tick`
-/// kicks `FBCON_FLUSH_WORK` outside `OUTPUT_LOCK` (breaking `OUTPUT_LOCK -> rq.lock`).
-static FBCON_FLUSH_DEFERRED: AtomicBool = AtomicBool::new(false);
+/// Lazy `irq_work` queued when `fbcon` renders inside `OUTPUT_LOCK` (`printk`)
+/// to kick `FBCON_FLUSH_WORK` outside `OUTPUT_LOCK` (breaking `OUTPUT_LOCK -> rq.lock`).
+static FBCON_FLUSH_IRQ_WORK: IrqWork = IrqWork::new_lazy(|_| {
+    if !crate::printk::oops_in_progress()
+        && let Some(work) = FBCON_FLUSH_WORK.get()
+    {
+        SYSTEM_WQ.queue_work(Arc::clone(work));
+    }
+});
 /// Monotonic attachment token (`0` = firmware boot framebuffer; `>= 1` = dynamic scanout).
 static NEXT_SCANOUT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -159,25 +166,11 @@ fn schedule_fbcon_flush() {
     }
     if crate::printk::in_output_lock() {
         // Never take `SYSTEM_WQ.inner` / `rq.lock` under `OUTPUT_LOCK` (which
-        // callers may acquire under `rq.lock`); `fbcon::tick()` kicks it on the
-        // next timer tick outside `OUTPUT_LOCK`.
-        FBCON_FLUSH_DEFERRED.store(true, Ordering::Release);
+        // callers may acquire under `rq.lock`); defer via lazy `irq_work`.
+        FBCON_FLUSH_IRQ_WORK.queue();
         return;
     }
     if let Some(work) = FBCON_FLUSH_WORK.get() {
-        SYSTEM_WQ.queue_work(Arc::clone(work));
-    }
-}
-
-/// Kick deferred `fbcon` flush work queued under `OUTPUT_LOCK` (`printk`).
-///
-/// Called from `scheduler_tick` with neither `OUTPUT_LOCK` nor `rq.lock` held.
-pub fn tick() {
-    if FBCON_FLUSH_DEFERRED.load(Ordering::Relaxed)
-        && FBCON_FLUSH_DEFERRED.swap(false, Ordering::AcqRel)
-        && !crate::printk::oops_in_progress()
-        && let Some(work) = FBCON_FLUSH_WORK.get()
-    {
         SYSTEM_WQ.queue_work(Arc::clone(work));
     }
 }

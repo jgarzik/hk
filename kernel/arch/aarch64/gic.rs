@@ -454,7 +454,9 @@ unsafe fn init_redistributor(io: &IoMem) {
     // The IPI SGIs (ipi.rs)
     io.write32(
         GICR_ISENABLER0,
-        (1 << super::ipi::SGI_RESCHEDULE) | (1 << super::ipi::SGI_CALL_FUNCTION),
+        (1 << super::ipi::SGI_RESCHEDULE)
+            | (1 << super::ipi::SGI_CALL_FUNCTION)
+            | (1 << super::ipi::SGI_IRQ_WORK),
     );
 }
 
@@ -486,6 +488,14 @@ pub fn send_sgi(hwid: HwCpuId, intid: u32) {
             options(nostack)
         )
     };
+}
+
+/// Send SGI `intid` to `hwid` if the GIC has been initialized; no-op during
+/// early boot (the first timer tick drains early-boot `irq_work`).
+pub fn send_sgi_if_ready(hwid: HwCpuId, intid: u32) {
+    if GIC.get().is_some() {
+        send_sgi(hwid, intid);
+    }
 }
 
 /// Initialize the GIC distributor

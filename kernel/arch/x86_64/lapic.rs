@@ -481,6 +481,14 @@ pub fn send_ipi(apic_id: u32, vector: u8) {
     LocalApic::get().icr(apic_id, u32::from(vector));
 }
 
+/// Send `vector` to `apic_id` if the LAPIC has been initialized; no-op during
+/// early boot (the first timer tick drains early-boot `irq_work`).
+pub fn send_ipi_if_ready(apic_id: u32, vector: u8) {
+    if LAPIC.get().is_some() {
+        send_ipi(apic_id, vector);
+    }
+}
+
 /// Global function to send EOI (for use from interrupt handlers)
 #[inline]
 pub fn eoi() {

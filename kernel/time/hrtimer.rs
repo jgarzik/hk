@@ -37,6 +37,7 @@ use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
 
+use crate::arch::{CurrentArch, PerCpuOps};
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard, LockedCell};
 use crate::task::sched::TICK_NS;
 use crate::util::list::{Link, List};
@@ -493,10 +494,10 @@ crate::percpu! {
     static TICK: HrTimer = HrTimer::new(tick_fire, HRTIMER_HARD);
 }
 
-/// The tick: scheduler work, then the next tick (catching up from now
-/// if ticks were lost)
+/// The tick: timer accounting + deferred work + scheduler tick, then
+/// the next tick (catching up from now if ticks were lost)
 fn tick_fire(t: &HrTimer) {
-    crate::task::sched::scheduler_tick();
+    crate::time::timer::update_process_times(CurrentArch::irq_from_user());
     let now = crate::time::monotonic_ns();
     let mut next = t.expires().saturating_add(TICK_NS);
     if next <= now {
@@ -520,7 +521,7 @@ pub fn interrupt() {
     crate::sync::lockdep::irq_enter();
     crate::sync::rcu::clock_irq();
     if !crate::time::TIMEKEEPER.is_initialized() {
-        crate::task::sched::scheduler_tick();
+        crate::time::timer::update_process_times(CurrentArch::irq_from_user());
         crate::arch::clockevent_next(TICK_NS);
         crate::sync::lockdep::irq_exit();
         return;

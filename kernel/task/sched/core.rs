@@ -1607,41 +1607,21 @@ pub fn ms_to_ticks(ms: u64) -> u64 {
 }
 
 /// Per-CPU timer tick (IRQ context, every CPU)
-///
-/// Every CPU's tick hrtimer fires every TICK_MS, so only CPU 0 advances
-/// the global tick count (jiffies). All CPUs then run their own timers
-/// (HARD callbacks run here, `ktimers/N` is woken for SOFT ones), and
-/// the running task's slice (one tick,
-/// round robin within a priority) is used up: TIF_NEED_RESCHED, acted
-/// on at its next return to user mode (`entry::exit_to_user_mode`;
-/// Linux scheduler_tick -> resched_curr).
-pub fn scheduler_tick() {
+/// Advance the global jiffies tick counter and load average on CPU 0
+/// (Linux `do_timer`, called from `time::timer::update_process_times`).
+pub(crate) fn do_timer() {
     if crate::cpu::try_this_id() == Some(0) {
-        // CPU 0's tick alone writes it (Linux jiffies on the do_timer
-        // CPU)
+        // CPU 0's tick alone writes it (Linux jiffies on the do_timer CPU)
         let t = TICK_COUNT.load(Ordering::Relaxed).wrapping_add(1);
         TICK_COUNT.store(t, Ordering::Relaxed);
         super::loadavg::tick(t);
     }
-    crate::time::timer::run_local();
-    crate::mm::alloc::vmstat::tick();
-    crate::time::watchdog::tick();
-    crate::kmsg::tick();
-    crate::console::tick();
-    crate::gfx::fbcon::tick();
-    if let Some(cpu) = crate::cpu::try_this_id() {
-        balance_tick(cpu);
-    }
-    // The running task's slice (Linux task_tick of its class): fair and
-    // idle one tick, SCHED_RR its RR_TICKS, SCHED_FIFO and the stoppers
-    // none (they run until they block or something higher wakes)
-    // rt and fair tasks are charged under the rq lock, rt time against
-    // the CPU's rt runtime (`rt_tick`, `rt_period_tick`)
+}
+
+/// Charge one tick to the current task and this CPU's tick counters
+/// (Linux `account_process_tick`, called from `time::timer::update_process_times`).
+pub(crate) fn account_tick(from_user: bool) {
     let me = current();
-    let now = crate::time::monotonic_ns();
-    // The tick's sample of the task it interrupted, user or system
-    // time (Linux update_process_times -> account_process_tick)
-    let from_user = CurrentArch::irq_from_user();
     super::cputime::account_process_tick(&me, from_user);
     if let Some(s) = this_sched() {
         let ctr = if me.se.class() == Class::Idle {
@@ -1653,6 +1633,23 @@ pub fn scheduler_tick() {
         };
         crate::sync::Sole::sole_add(ctr, 1);
     }
+}
+
+/// Per-CPU scheduler tick (Linux `sched_tick`, called from
+/// `time::timer::update_process_times`): periodic load-balance trigger and
+/// the running task's class tick (`NEED_RESCHED` acted on at the next return
+/// to user mode via `entry::exit_to_user_mode`).
+pub fn scheduler_tick() {
+    if let Some(cpu) = crate::cpu::try_this_id() {
+        balance_tick(cpu);
+    }
+    // The running task's slice (Linux task_tick of its class): fair and
+    // idle one tick, SCHED_RR its RR_TICKS, SCHED_FIFO and the stoppers
+    // none (they run until they block or something higher wakes)
+    // rt and fair tasks are charged under the rq lock, rt time against
+    // the CPU's rt runtime (`rt_tick`, `rt_period_tick`)
+    let me = current();
+    let now = crate::time::monotonic_ns();
     let resched = match me.se.class() {
         Class::Stop => false,
         // Under the rq lock (Linux scheduler_tick -> task_tick_rt)
@@ -1671,11 +1668,6 @@ pub fn scheduler_tick() {
     };
     if resched {
         me.set_tif(crate::task::tif::NEED_RESCHED);
-    }
-    // Its CPU timers, on the samples and runtime charged above (Linux
-    // run_posix_cpu_timers after sched_tick)
-    if me.tid() != 0 {
-        crate::time::cpu_timer::tick(&me);
     }
 }
 

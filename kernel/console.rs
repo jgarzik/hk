@@ -21,9 +21,9 @@
 use crate::arch::{CurrentArch, EarlyConOps};
 use crate::cmdline::{self, ConsoleMatch};
 use crate::fs::seq_file::SeqBuf;
+use crate::irq_work::IrqWork;
 use crate::sync::IrqSpinlock;
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 /// Maximum number of console drivers that can be registered
 const MAX_CONSOLES: usize = 8;
@@ -568,9 +568,7 @@ fn register_console_ref(console: ConsoleRef, flags: ConsoleFlags) -> bool {
     .unwrap_or_else(|| (RegisterOutcome::rejected(), [const { None }; MAX_CONSOLES]));
 
     if removed_boots.iter().any(Option::is_some) {
-        while IN_TICK.load(Ordering::Acquire) != 0 {
-            core::hint::spin_loop();
-        }
+        KICK_WORK.sync();
     }
     drop(removed_boots);
 
@@ -591,10 +589,6 @@ pub fn register_console(console: &'static dyn ConsoleDriver, flags: ConsoleFlags
     register_console_ref(ConsoleRef::Static(console), flags)
 }
 
-/// Active `tick()` invocations holding a console snapshot (drained before
-/// dropping a dynamically unregistered console's last `Arc`).
-static IN_TICK: AtomicUsize = AtomicUsize::new(0);
-
 /// Unregister a console driver by name (Linux `unregister_console`).
 /// Flushes the console before removal and notifies `console/active`.
 pub fn unregister_console(name: &str) -> bool {
@@ -612,11 +606,9 @@ pub fn unregister_console(name: &str) -> bool {
     };
     let was_removed = removed.is_some();
     if was_removed {
-        // Wait for any in-flight `tick()` IRQ holding a snapshot to finish
+        // Wait for any in-flight `KICK_WORK` IRQ holding a snapshot to finish
         // before dropping `removed` / `con`.
-        while IN_TICK.load(Ordering::Acquire) != 0 {
-            core::hint::spin_loop();
-        }
+        KICK_WORK.sync();
         crate::tty::console_active_changed();
     }
     drop(con);
@@ -647,9 +639,7 @@ impl Drop for ConsoleReg {
         });
         if let Some((found, removed)) = res {
             if removed.is_some() {
-                while IN_TICK.load(Ordering::Acquire) != 0 {
-                    core::hint::spin_loop();
-                }
+                KICK_WORK.sync();
                 crate::tty::console_active_changed();
             }
             drop(found);
@@ -745,32 +735,19 @@ pub(crate) fn console_write_oops_raw(data: &[u8]) {
     }
 }
 
-/// A console's write queued output for a thread to send
-static KICK_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// From a console's write (any context, any lock held, run-queue locks
-/// included): the next scheduler tick kicks the enabled consoles
-/// (`ConsoleDriver::kick`).
-pub fn console_defer_kick() {
-    // Unconditional Release store pairs with tick()'s AcqRel swap so a
-    // concurrent tick() draining an empty FIFO cannot strand newly
-    // queued bytes.
-    KICK_PENDING.store(true, Ordering::Release);
-}
-
-/// Kick the consoles if a write asked for it (scheduler tick: interrupt
-/// context, no lock held)
-pub fn tick() {
-    if !(KICK_PENDING.load(Ordering::Relaxed) && KICK_PENDING.swap(false, Ordering::AcqRel)) {
-        return;
-    }
-    IN_TICK.fetch_add(1, Ordering::AcqRel);
+/// Deferred console kick (lazy `irq_work`, interrupt context, no lock held).
+static KICK_WORK: IrqWork = IrqWork::new_lazy(|_| {
     let snapshot = CONSOLE_REGISTRY.lock().enabled_consoles_snapshot();
     for console in snapshot.iter().flatten() {
         console.as_driver().kick();
     }
-    drop(snapshot);
-    IN_TICK.fetch_sub(1, Ordering::Release);
+});
+
+/// From a console's write (any context, any lock held, run-queue locks
+/// included): queue a lazy `irq_work` to kick the enabled consoles
+/// (`ConsoleDriver::kick`).
+pub fn console_defer_kick() {
+    KICK_WORK.queue();
 }
 
 /// The ttys of the enabled consoles, in `CON_CONSDEV`-first list order

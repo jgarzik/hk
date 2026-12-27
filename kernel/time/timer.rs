@@ -483,6 +483,25 @@ pub fn run_local() {
     }
 }
 
+/// Per-CPU tick accounting and deferred work (Linux `update_process_times`,
+/// called from `hrtimer::tick_fire` and early-boot `hrtimer::interrupt` with
+/// interrupts disabled).
+pub fn update_process_times(user_tick: bool) {
+    crate::task::sched::do_timer();
+    crate::task::sched::account_tick(user_tick);
+    run_local();
+    crate::irq_work::tick();
+    crate::task::sched::scheduler_tick();
+    // POSIX CPU timers, on the samples and runtime charged above (Linux
+    // run_posix_cpu_timers after sched_tick).
+    let me = crate::task::current::current();
+    if me.tid() != 0 {
+        crate::time::cpu_timer::tick(&me);
+    }
+    crate::mm::alloc::vmstat::tick();
+    crate::time::watchdog::tick();
+}
+
 /// `ktimers/N`: runs CPU N's SOFT timer and hrtimer callbacks (Linux
 /// ktimers / the TIMER and HRTIMER softirqs)
 fn ktimers(cpu: u32) {
