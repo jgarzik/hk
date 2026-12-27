@@ -1544,12 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **fs: `fs/mount/api.rs` and `mount_api.rs` split one topic** (C5).
-  `fs/mount/api.rs` holds the `do_*` helpers of the new mount API,
-  autofs mount open, test fixtures (`test_mnt`) and a mount test module;
-  `fs/mount/mount_api.rs` its syscalls (`sys_fsopen`, `sys_move_mount`).
-  Merge the helpers into the syscall file (Linux fs/namespace.c,
-  fsopen.c); tests and fixtures to `mount/tests.rs`.
 - **fs: fd helpers, rename locking and `open_exec` are misplaced** (C5).
   `fget`, `fd_install` and `get_unused_fd_flags` sit in `fs/io.rs`;
   `current_fd_table` and `get_nofile_limit` in `fs/syscall.rs`;
@@ -1663,7 +1657,7 @@ layout (file splits and moves), C6 redesign.
   `fs_dio.rs` is a generic direct-I/O engine (Linux fs/direct-io.c). One
   exports subtree grouped by subsystem; `fs_dio.rs` to `fs/`.
 - **tree-wide: large inline test modules** (C5). `net/udp/mod.rs`,
-  `fs/inode.rs`, `fs/libfs.rs`, `fs/mount/api.rs`, `io/io_uring/mod.rs`,
+  `fs/inode.rs`, `fs/libfs.rs`, `io/io_uring/mod.rs`,
   `gfx/core.rs`, `mm/reclaim/vmscan.rs`, `mm/pgtable/walker.rs` and
   `mm/alloc/page.rs` hold large inline tests; `mm/alloc/page_alloc/`
   exists for `tests.rs` alone; net tests each redefine `stmt`, `jmp` and
