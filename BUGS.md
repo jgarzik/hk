@@ -1730,11 +1730,6 @@ layout (file splits and moves), C6 redesign.
   (Linux timer_container_of). The cross-call word has the same shape:
   `smp::call_ref` passes its `info` (`usize`) through `util::addr::word`
   to recover the sender's pair.
-- **time: clock ids and nanosecond constants are spelled by hand** (C4).
-  `sys_timerfd_create` and `sys_timer_create` each match raw clock ids
-  instead of `PosixClock::decode` plus an allowed set; task and time
-  code writes the nanoseconds-per-second literal though `NSEC_PER_SEC`
-  exists in `time/uapi.rs`. Use both.
 - **task: redundant per-CPU scheduler accessors** (C4).
   `task/sched/core.rs`: `get_percpu_sched(cpu)` is
   `PERCPU_SCHEDS.get(cpu)` and both are used; `cpu_sched`,

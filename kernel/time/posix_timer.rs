@@ -35,7 +35,6 @@ use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
 use crate::task::{Task, Tid};
 use crate::time::hrtimer::{HrClock, HrTimer};
-use crate::time::time_syscall::CLOCK_REALTIME;
 use crate::time::uapi::{ITimerSpec, ITimerVal, SigEvent, sigev_notify};
 use alloc::boxed::Box;
 
@@ -987,19 +986,23 @@ pub fn create_posix_timer(
     // Realtime, monotonic, boottime and TAI; the alarm clocks need
     // CAP_WAKE_ALARM (EPERM); CPU clocks of the caller's own process or
     // its threads (Linux also takes other processes': BUGS.md)
-    use crate::time::time_syscall::{
-        CLOCK_BOOTTIME, CLOCK_BOOTTIME_ALARM, CLOCK_MONOTONIC, CLOCK_REALTIME_ALARM, CLOCK_TAI,
-    };
-    let mut cpu = None;
-    match clockid {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME | CLOCK_TAI => {}
-        CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => {
+    use crate::time::time_syscall::PosixClock;
+    let clock = PosixClock::decode(clockid).ok_or(KernelError::InvalidArgument)?;
+    let cpu = match clock {
+        PosixClock::Realtime | PosixClock::Monotonic | PosixClock::Boottime | PosixClock::Tai => {
+            None
+        }
+        PosixClock::RealtimeAlarm | PosixClock::BoottimeAlarm => {
             if !crate::task::capable(crate::task::CAP_WAKE_ALARM) {
                 return Err(KernelError::NotPermitted);
             }
+            None
         }
-        _ => cpu = Some(own_cpu_clock(clockid).ok_or(KernelError::InvalidArgument)?),
-    }
+        PosixClock::Cpu { pid, thread, which } => {
+            Some(own_cpu_clock(pid, thread, which).ok_or(KernelError::InvalidArgument)?)
+        }
+        _ => return Err(KernelError::InvalidArgument),
+    };
 
     // Linux good_sigevent: SIGEV_THREAD_ID names a thread of the
     // caller's group; a signalling timer a valid signal (SIGEV_THREAD
@@ -1092,16 +1095,11 @@ fn make_timer(
     Ok(t)
 }
 
-/// CPU clock `clockid` if it is the caller's own process or one of its
+/// Decoded CPU clock if it is the caller's own process or one of its
 /// threads (pid 0, its own pid or tid; a thread clock any thread of its
 /// group)
-fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
+fn own_cpu_clock(pid: u64, thread: bool, which: u8) -> Option<crate::time::cpu_timer::CpuClock> {
     use crate::task::current::{current_pid, current_tid};
-    let crate::time::time_syscall::PosixClock::Cpu { pid, thread, which } =
-        crate::time::time_syscall::PosixClock::decode(clockid)?
-    else {
-        return None;
-    };
     let pid = crate::time::time_syscall::clock_pid(pid)?;
     let sample = crate::time::cpu_timer::Sample::of(which);
     if thread {
@@ -1130,7 +1128,16 @@ fn own_cpu_clock(clockid: i32) -> Option<crate::time::cpu_timer::CpuClock> {
 /// left is returned with the error (a relative sleep reports it).
 pub fn cpu_nanosleep(clockid: i32, abs: bool, value_ns: u64) -> Result<(), (KernelErrorT, u64)> {
     use crate::task::current::current_pid;
-    let Some(c) = own_cpu_clock(clockid).filter(|c| c.thread.is_none()) else {
+    use crate::time::time_syscall::PosixClock;
+    let Some(PosixClock::Cpu {
+        pid,
+        thread: false,
+        which,
+    }) = PosixClock::decode(clockid)
+    else {
+        return Err((crate::util::error::KernelError::InvalidArgument, 0));
+    };
+    let Some(c) = own_cpu_clock(pid, false, which) else {
         return Err((crate::util::error::KernelError::InvalidArgument, 0));
     };
     let me = crate::task::current::current();

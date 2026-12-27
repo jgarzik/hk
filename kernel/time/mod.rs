@@ -31,6 +31,7 @@ pub mod watchdog;
 use ::core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
+use crate::time::uapi::NSEC_PER_SEC;
 
 /// Filesystem timestamp (seconds + nanoseconds since Unix epoch)
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -52,14 +53,14 @@ impl Timespec {
 
     /// Create timestamp from nanoseconds
     pub fn from_nanos(ns: i128) -> Self {
-        let sec = (ns / 1_000_000_000) as i64;
-        let nsec = (ns % 1_000_000_000) as u32;
+        let sec = (ns / i128::from(NSEC_PER_SEC)) as i64;
+        let nsec = (ns % i128::from(NSEC_PER_SEC)) as u32;
         Self { sec, nsec }
     }
 
     /// Convert to total nanoseconds
     pub fn to_nanos(self) -> i128 {
-        i128::from(self.sec) * 1_000_000_000 + i128::from(self.nsec)
+        i128::from(self.sec) * i128::from(NSEC_PER_SEC) + i128::from(self.nsec)
     }
 }
 
@@ -88,7 +89,7 @@ pub const USER_HZ: u64 = 100;
 
 /// Nanoseconds to user clock ticks (Linux nsec_to_clock_t)
 pub fn ns_to_clock_t(ns: u64) -> u64 {
-    ns / (1_000_000_000 / USER_HZ)
+    ns / (NSEC_PER_SEC as u64 / USER_HZ)
 }
 
 /// Milliseconds to user clock ticks (Linux jiffies_to_clock_t of
@@ -246,14 +247,14 @@ impl TimeKeeper {
         // Using fixed-point: ns = (cycles * mult) >> shift
         // Choose shift=32 for good precision
         let shift = 32u32;
-        let mult = ((1_000_000_000u128) << shift) / u128::from(tsc_freq_hz);
+        let mult = ((NSEC_PER_SEC as u128) << shift) / u128::from(tsc_freq_hz);
 
         let now_cycles = read_tsc();
 
         // Realtime offset = RTC time in nanoseconds
         // At init: monotonic = 0, realtime = rtc_time
         // So offset = rtc_time_ns - 0 = rtc_time_ns
-        let realtime_offset = rtc_time_secs * 1_000_000_000;
+        let realtime_offset = rtc_time_secs * NSEC_PER_SEC;
 
         // Publish bases before publishing `config` so any reader seeing
         // `config.get().is_some()` observes initialized bases.
@@ -341,7 +342,7 @@ impl TimeKeeper {
                 ClockId::Tai => {
                     i128::from(mono_ns)
                         + i128::from(realtime_offset)
-                        + i128::from(tai) * 1_000_000_000
+                        + i128::from(tai) * i128::from(NSEC_PER_SEC)
                 }
             };
         }
@@ -455,11 +456,12 @@ fn cycles_delta(now: u64, base: u64) -> u64 {
 
 /// Largest settable CLOCK_REALTIME second (Linux TIME_SETTOD_SEC_MAX:
 /// KTIME_SEC_MAX less 30 years of uptime, so realtime ns never overflow)
-pub const TIME_SETTOD_SEC_MAX: i64 = (KTIME_MAX / 1_000_000_000) as i64 - 30 * 365 * 24 * 3600;
+pub const TIME_SETTOD_SEC_MAX: i64 =
+    (KTIME_MAX / NSEC_PER_SEC as u64) as i64 - 30 * 365 * 24 * 3600;
 
 /// A wall-clock time that may be set (Linux timespec64_valid_settod)
 pub fn settod_valid(t: &Timespec) -> bool {
-    t.sec >= 0 && t.sec < TIME_SETTOD_SEC_MAX && t.nsec < 1_000_000_000
+    t.sec >= 0 && t.sec < TIME_SETTOD_SEC_MAX && t.nsec < NSEC_PER_SEC as u32
 }
 
 /// CLOCK_REALTIME was set (Linux clock_was_set; thread context, no
@@ -496,7 +498,7 @@ pub fn timespec_to_ns(sec: i64, nsec: i64) -> u64 {
         return 0;
     }
     (sec as u64)
-        .checked_mul(1_000_000_000)
+        .checked_mul(NSEC_PER_SEC as u64)
         .and_then(|ns| ns.checked_add(nsec as u64))
         .map_or(KTIME_MAX, |ns| ns.min(KTIME_MAX))
 }

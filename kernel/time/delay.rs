@@ -161,7 +161,7 @@ pub mod tests {
         });
         assert_eq!(r, Ok(()));
         // four 10 us intervals passed
-        assert!(c.now >= 40_000 && c.now < 1_000_000_000);
+        assert!(c.now >= 40_000 && c.now < crate::time::uapi::NSEC_PER_SEC as u64);
     }
 
     #[test]

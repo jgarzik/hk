@@ -7,7 +7,7 @@
 //! leaving the CPU idle.
 
 /// Linux sched_rt_period_us default
-pub const RT_PERIOD_NS: u64 = 1_000_000_000;
+pub const RT_PERIOD_NS: u64 = crate::time::uapi::NSEC_PER_SEC as u64;
 
 /// Linux sched_rt_runtime_us default
 pub const RT_RUNTIME_NS: u64 = 950_000_000;

@@ -1229,7 +1229,7 @@ mod tests {
                 }
 
                 // Negative or >= 1e9 tv_nsec MUST return EINVAL
-                for bad_nsec in [-1, i64::MIN, 1_000_000_000, i64::MAX] {
+                for bad_nsec in [-1, i64::MIN, crate::time::uapi::NSEC_PER_SEC, i64::MAX] {
                     let bad = LinuxTimespec {
                         tv_sec: 0,
                         tv_nsec: bad_nsec,

@@ -401,7 +401,7 @@ fn rlimit_cpu(
     next: &mut u64,
 ) -> bool {
     use crate::task::rlimit::{RLIM_INFINITY, RLIMIT_CPU};
-    const SEC: u64 = 1_000_000_000;
+    const SEC: u64 = crate::time::uapi::NSEC_PER_SEC as u64;
     let Some(r) = sig.get_rlimit(RLIMIT_CPU) else {
         return false;
     };

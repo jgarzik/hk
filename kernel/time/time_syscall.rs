@@ -146,7 +146,7 @@ pub fn clock_pid(pid: u64) -> Option<u64> {
 
 /// TAI - UTC (adjtimex ADJ_TAI), in ns
 pub fn tai_offset_ns() -> i128 {
-    i128::from(TIMEKEEPER.tai_offset()) * 1_000_000_000
+    i128::from(TIMEKEEPER.tai_offset()) * i128::from(NSEC_PER_SEC)
 }
 
 /// A CPU clock's time (Linux posix_cpu_clock_get / lookup_task): a
@@ -416,9 +416,9 @@ pub(crate) fn cloexec(on: bool) -> u32 {
 pub fn sys_timerfd_create(clockid: i32, flags: i32) -> KernelResult<crate::task::Fd> {
     // Linux timerfd_create: realtime, monotonic, boottime and the two
     // alarm clocks (CAP_WAKE_ALARM, else EPERM)
-    match clockid {
-        CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME => {}
-        CLOCK_REALTIME_ALARM | CLOCK_BOOTTIME_ALARM => {
+    match PosixClock::decode(clockid) {
+        Some(PosixClock::Realtime | PosixClock::Monotonic | PosixClock::Boottime) => {}
+        Some(PosixClock::RealtimeAlarm | PosixClock::BoottimeAlarm) => {
             if !crate::task::capable(crate::task::CAP_WAKE_ALARM) {
                 return Err(KernelError::NotPermitted);
             }
@@ -626,7 +626,7 @@ pub fn sys_adjtimex(txc_p: UserPtr<Timex>) -> KernelResult<i32> {
         let offset_ns = txc
             .time
             .tv_sec
-            .saturating_mul(1_000_000_000)
+            .saturating_mul(NSEC_PER_SEC)
             .saturating_add(sub);
         if !TIMEKEEPER.inject_offset(offset_ns) {
             return Err(KernelError::InvalidArgument);
@@ -673,9 +673,9 @@ fn validate_timex(txc: &Timex) -> KernelResult<()> {
             return Err(KernelError::NotPermitted);
         }
         let max_sub = if txc.modes & ADJ_NANO != 0 {
-            1_000_000_000
+            NSEC_PER_SEC
         } else {
-            1_000_000
+            USEC_PER_SEC
         };
         if txc.time.tv_usec < 0 || txc.time.tv_usec >= max_sub {
             return Err(KernelError::InvalidArgument);

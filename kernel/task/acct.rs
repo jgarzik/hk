@@ -128,7 +128,7 @@ const AHZ: u64 = 100;
 
 /// Nanoseconds as AHZ ticks (Linux nsec_to_AHZ)
 fn nsec_to_ahz(ns: u64) -> u64 {
-    ns / (1_000_000_000 / AHZ)
+    ns / (crate::time::uapi::NSEC_PER_SEC as u64 / AHZ)
 }
 
 /// comp_t: 13-bit mantissa, 3-bit base-8 exponent, rounded on the last
@@ -421,7 +421,7 @@ fn get_task_info(t: &Task) -> TaskInfo {
     } else {
         t.start_time().saturating_sub(mono_ns - realtime_ns)
     };
-    let start_time = (realtime_start_ns / 1_000_000_000) as u32;
+    let start_time = (realtime_start_ns / crate::time::uapi::NSEC_PER_SEC as u64) as u32;
 
     // Taken under TASKLIST, released after it (3.1.1 rule 4)
     let pid_of = |p| table.get(p).and_then(|v| v.thread_pid());
