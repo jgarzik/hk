@@ -2,9 +2,7 @@
 //!
 //! Uses PSCI CPU_ON to bring up Application Processors.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-use super::{cpu, exceptions, gic, percpu, power, timer};
+use super::{cpu, exceptions, gic, percpu, power};
 use crate::arch::HwCpuId;
 use crate::mm::pgtable::swapper::pa_symbol;
 use crate::printkln;
@@ -49,12 +47,6 @@ impl ApBootData {
 /// Static boot data for each AP (read by the AP with the MMU off)
 static AP_BOOT_DATA: crate::sync::RacyCell<[ApBootData; NR_CPUS]> =
     crate::sync::RacyCell::new([const { ApBootData::zeroed() }; NR_CPUS]);
-
-/// Flag set by AP when ready
-static AP_READY: AtomicU32 = AtomicU32::new(0);
-
-/// Flag to enable AP scheduling
-static SCHEDULING_ENABLED: AtomicBool = AtomicBool::new(false);
 
 // External symbol for AP entry point in boot.S
 unsafe extern "C" {
@@ -128,7 +120,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
         }
 
         // Clear ready flag
-        AP_READY.store(0, Ordering::SeqCst);
+        crate::smp::prepare_secondary();
 
         // Physical addresses of the AP entry point and its boot data
         let entry_phys = pa_symbol(ap_entry_point as *const () as u64);
@@ -142,7 +134,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 
         if result == power::psci::SUCCESS {
             // Wait for AP to signal ready (5 seconds to account for slow boot)
-            if wait_for_ap(5000) {
+            if crate::smp::wait_online(5000) {
                 cpu_id += 1;
             } else {
                 printkln!("SMP: Timeout waiting for CPU {target_mpidr:#x}");
@@ -172,57 +164,6 @@ fn set_overflow_stack(cpu: u32, s: crate::mm::alloc::vmstack::VmStack) {
         .store(top, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// Wait for an AP to signal ready using spin loop
-///
-/// Uses raw counter since timer::time_ms() may not work before timer::init()
-fn wait_for_ap(timeout_ms: u32) -> bool {
-    // Read counter frequency directly from CNTFRQ_EL0
-    let freq: u64;
-    // SAFETY: `cntfrq_el0` is a read-only architectural timer frequency register.
-    unsafe {
-        core::arch::asm!("mrs {}, cntfrq_el0", out(reg) freq);
-    }
-
-    // Calculate timeout in counter ticks
-    let ticks_per_ms = freq / 1000;
-    let timeout_ticks = ticks_per_ms * u64::from(timeout_ms);
-
-    // Read starting counter value
-    let start: u64;
-    // SAFETY: `cntpct_el0` is a read-only physical counter register.
-    unsafe {
-        core::arch::asm!("mrs {}, cntpct_el0", out(reg) start);
-    }
-
-    loop {
-        // Check if AP is ready (use SeqCst to match AP's store)
-        if AP_READY.load(Ordering::SeqCst) != 0 {
-            return true;
-        }
-
-        // Check for timeout
-        let now: u64;
-        // SAFETY: `cntpct_el0` is a read-only physical counter register.
-        unsafe {
-            core::arch::asm!("mrs {}, cntpct_el0", out(reg) now);
-        }
-        if now.wrapping_sub(start) >= timeout_ticks {
-            return false;
-        }
-
-        // Wait for event (AP sends SEV after setting AP_READY)
-        // SAFETY: `wfe` suspends the core until an event or interrupt arrives.
-        unsafe {
-            core::arch::asm!("wfe", options(nostack));
-        }
-    }
-}
-
-/// Enable AP scheduling
-pub fn enable_ap_scheduling() {
-    SCHEDULING_ENABLED.store(true, Ordering::Release);
-}
-
 /// Rust entry point for APs
 ///
 /// Called from assembly after MMU is enabled.
@@ -250,44 +191,5 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     // Initialize GIC for this CPU (redistributor + CPU interface)
     gic::init_cpu();
 
-    // Signal ready to BSP
-    AP_READY.store(1, Ordering::SeqCst);
-    // Ensure the store is visible to other CPUs
-    // SAFETY: `dsb sy; sev` orders the ready store and wakes the BSP from `wfe`.
-    unsafe {
-        core::arch::asm!("dsb sy", "sev", options(nostack));
-    }
-
-    // Wait for BSP to finish initialization and enable scheduling
-    while !SCHEDULING_ENABLED.load(Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
-
-    // Start timer on this AP
-    timer::start(10); // 10ms interval
-
-    // Enable interrupts
-    cpu::enable_interrupts();
-
-    // From now on this CPU answers IPIs
-    crate::smp::set_active(cpu_id);
-
-    // Enter idle loop
-    printkln!("SMP: CPU {} entering idle loop", cpu_id);
-    ap_idle_loop()
-}
-
-/// AP idle loop
-fn ap_idle_loop() -> ! {
-    loop {
-        // Once the BSP gave this CPU a scheduler (idle task), switch into it
-        // for good; until then just take interrupts
-        crate::task::sched::try_schedule();
-
-        // Wait for next interrupt
-        // SAFETY: `wfi` halts this AP until the next interrupt arrives.
-        unsafe {
-            core::arch::asm!("wfi", options(nostack));
-        }
-    }
+    crate::smp::secondary_start(cpu_id)
 }

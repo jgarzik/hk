@@ -4,8 +4,6 @@
 //! The Bootstrap Processor (BSP) uses INIT-SIPI-SIPI to wake each AP, which then
 //! executes a trampoline to transition from real mode to long mode.
 
-use ::core::sync::atomic::{AtomicU32, Ordering};
-
 use super::cpu;
 use super::lapic::LocalApic;
 use super::paging::phys_to_virt;
@@ -36,9 +34,6 @@ unsafe extern "C" {
     static __ap_data_cpu_id: u32;
     static __ap_data_apic_id: u32;
 }
-
-/// Flag set by AP when it's ready
-static AP_READY: AtomicU32 = AtomicU32::new(0);
 
 /// Initialize SMP - bring up the APs among `cpus` (their APIC ids)
 ///
@@ -130,7 +125,7 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
         }
 
         // Clear ready flag and start AP
-        AP_READY.store(0, Ordering::SeqCst);
+        crate::smp::prepare_secondary();
 
         if start_ap(&lapic, apic_id) {
             printkln!("SMP_CPU_ONLINE: cpu={} apic={}", cpu_id, apic_id);
@@ -179,7 +174,7 @@ fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
     lapic.send_sipi(apic_id, SIPI_VECTOR);
 
     // Wait up to 200ms for AP to respond
-    if wait_for_ap(200) {
+    if crate::smp::wait_online(200) {
         return true;
     }
 
@@ -187,19 +182,7 @@ fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
     lapic.send_sipi(apic_id, SIPI_VECTOR);
 
     // Wait up to 1 second for AP
-    wait_for_ap(1000)
-}
-
-/// Wait up to `timeout_ms` for the AP being started to signal ready
-fn wait_for_ap(timeout_ms: u32) -> bool {
-    let span = super::tsc::Span::ms(timeout_ms);
-    while !span.over() {
-        if AP_READY.load(Ordering::Acquire) != 0 {
-            return true;
-        }
-        core::hint::spin_loop();
-    }
-    AP_READY.load(Ordering::Acquire) != 0
+    crate::smp::wait_online(1000)
 }
 
 /// Copy trampoline code to low memory
@@ -216,15 +199,6 @@ fn copy_trampoline() {
         let dest = phys_to_virt(TRAMPOLINE_ADDR);
         core::ptr::copy_nonoverlapping(start, dest, size);
     }
-}
-
-/// Flag indicating BSP has finished timer calibration and scheduling is ready
-static SCHEDULING_ENABLED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Called by BSP after timer calibration to enable AP scheduling
-pub fn enable_ap_scheduling() {
-    SCHEDULING_ENABLED.store(true, core::sync::atomic::Ordering::Release);
 }
 
 /// AP entry point - called from trampoline in 64-bit mode
@@ -265,41 +239,5 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     lapic.setup_mode();
     lapic.enable();
 
-    // Signal that we're ready (BSP will print our status)
-    AP_READY.store(1, Ordering::Release);
-
-    // Wait for BSP to finish timer calibration before starting our timer
-    while !SCHEDULING_ENABLED.load(core::sync::atomic::Ordering::Acquire) {
-        core::hint::spin_loop();
-    }
-
-    // Start LAPIC timer on this AP (using BSP's calibration)
-    super::lapic::start_timer_on_ap(
-        super::interrupts::LAPIC_TIMER_VECTOR,
-        10, // 10ms = 100Hz
-    );
-
-    // Enable interrupts so timer can fire
-    super::interrupts::enable();
-
-    // From now on this CPU answers IPIs
-    crate::smp::set_active(cpu_id);
-
-    // Enter idle loop
-    ap_idle_loop()
-}
-
-/// AP idle loop - waits for work
-fn ap_idle_loop() -> ! {
-    loop {
-        // Once the BSP gave this CPU a scheduler (idle task), switch into it
-        // for good; until then just take interrupts
-        crate::task::sched::try_schedule();
-
-        // If no task was scheduled, wait for next interrupt
-        // SAFETY: `hlt` halts this AP in ring 0 until an interrupt arrives.
-        unsafe {
-            ::core::arch::asm!("hlt", options(nostack));
-        }
-    }
+    crate::smp::secondary_start(cpu_id)
 }

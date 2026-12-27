@@ -207,7 +207,7 @@ fn boot_platform_smp() {
         crate::random::init();
     }
 
-    CurrentArch::enable_ap_scheduling();
+    smp::enable_ap_scheduling();
     smp::set_active(crate::cpu::this_id());
 }
 

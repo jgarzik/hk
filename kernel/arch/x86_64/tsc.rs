@@ -6,12 +6,8 @@
 
 use crate::printkln;
 
-/// Return the calibrated TSC frequency in Hz (logging a warning once if
-/// invariant TSC is not reported by CPUID).
+/// Return the calibrated TSC frequency in Hz.
 pub fn clock_freq() -> u64 {
-    if !has_invariant_tsc() {
-        printkln!("TSC: Warning - invariant TSC not detected, clock may drift");
-    }
     hz()
 }
 
@@ -69,6 +65,9 @@ const ROUNDS: u32 = 16;
 
 /// Measure the TSC against the PIT (Linux native_calibrate_cpu_early)
 fn calibrate() -> u64 {
+    if !has_invariant_tsc() {
+        printkln!("TSC: Warning - invariant TSC not detected, clock may drift");
+    }
     for _ in 0..ROUNDS {
         match super::pit::calibrate(read_tsc) {
             Some(hz) if hz != 0 => return hz,

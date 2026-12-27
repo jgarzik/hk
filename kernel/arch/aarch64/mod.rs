@@ -195,6 +195,22 @@ impl CpuOps for Aarch64Arch {
             );
         }
     }
+
+    #[inline]
+    fn wait_event() {
+        // SAFETY: `wfe` suspends the core until an event (`sev`) or interrupt arrives.
+        unsafe {
+            asm!("wfe", options(nostack));
+        }
+    }
+
+    #[inline]
+    fn send_event() {
+        // SAFETY: `dsb sy; sev` orders prior stores and wakes cores waiting in `wfe`.
+        unsafe {
+            asm!("dsb sy", "sev", options(nostack));
+        }
+    }
 }
 
 // HaltOps trait implementation
@@ -259,10 +275,6 @@ impl SmpOps for Aarch64Arch {
     fn smp_init(platform: &PlatformInfo) -> usize {
         smp::init(&platform.cpus)
     }
-
-    fn enable_ap_scheduling() {
-        smp::enable_ap_scheduling();
-    }
 }
 
 // TimekeeperOps trait implementation
@@ -274,6 +286,10 @@ impl TimekeeperOps for Aarch64Arch {
         timer::start(interval_ms);
         // Return ticks per ms (frequency / 1000)
         (timer::read_frequency() / 1000) as u32
+    }
+
+    fn timer_start_ap(interval_ms: u32) {
+        timer::start(interval_ms);
     }
 
     fn clock_freq() -> Option<u64> {

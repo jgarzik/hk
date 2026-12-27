@@ -319,15 +319,15 @@ impl SmpOps for X86_64Arch {
     fn smp_init(platform: &PlatformInfo) -> usize {
         smp::init(&platform.cpus)
     }
-
-    fn enable_ap_scheduling() {
-        smp::enable_ap_scheduling();
-    }
 }
 
 impl TimekeeperOps for X86_64Arch {
     fn timer_init(interval_ms: u32) -> u32 {
         lapic::calibrate_and_start_timer(interrupts::LAPIC_TIMER_VECTOR, interval_ms)
+    }
+
+    fn timer_start_ap(interval_ms: u32) {
+        lapic::start_timer_on_ap(interrupts::LAPIC_TIMER_VECTOR, interval_ms);
     }
 
     fn clock_freq() -> Option<u64> {

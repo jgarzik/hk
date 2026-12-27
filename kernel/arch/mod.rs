@@ -1086,6 +1086,18 @@ pub trait CpuOps {
     /// This is the STI;HLT pattern on x86-64, which ensures no interrupt
     /// window between enabling and halting.
     fn enable_and_halt();
+
+    /// Wait for a cross-CPU boot/synchronization event (aarch64 `wfe`;
+    /// spin hint elsewhere).
+    #[inline]
+    fn wait_event() {
+        core::hint::spin_loop();
+    }
+
+    /// Broadcast a cross-CPU boot/synchronization event after releasing a
+    /// flag (aarch64 `dsb sy; sev`; no-op elsewhere).
+    #[inline]
+    fn send_event() {}
 }
 
 /// Interrupt flag primitives behind `sync::irqflags` (Linux
@@ -1494,12 +1506,6 @@ pub trait SmpOps {
     /// Initialize and start application processors.
     /// Returns the number of CPUs brought online (including BSP).
     fn smp_init(platform: &PlatformInfo) -> usize;
-
-    /// Enable scheduling on application processors
-    ///
-    /// Called after all APs are initialized to allow them to start
-    /// running scheduled tasks.
-    fn enable_ap_scheduling();
 }
 
 /// Local timer, clock source, and RTC operations (Linux `time_init`)
@@ -1510,6 +1516,10 @@ pub trait TimekeeperOps {
     /// Calibrate and start the boot CPU's local timer, first firing
     /// `interval_ms` from now. Returns the timer's ticks per millisecond.
     fn timer_init(interval_ms: u32) -> u32;
+
+    /// Start a secondary CPU's local timer using the BSP's calibration, first
+    /// firing `interval_ms` from now.
+    fn timer_start_ap(interval_ms: u32);
 
     /// Return the cycle counter's frequency in Hz (Linux `time_init`), or
     /// `None` if no suitable clock source is available.
