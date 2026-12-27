@@ -195,16 +195,16 @@ pub fn pty_alloc_index(sb: &Arc<SuperBlock>) -> Result<(u32, Weak<PtsIda>), Kern
         return Err(KernelError::NoSpace);
     }
     // The lowest free index, as Linux ida_alloc_max(max - 1)
-    let idx = match info.pool.ida.try_alloc() {
-        Ok(i) if i < opts.max => i,
-        Ok(i) => {
-            info.pool.ida.free(i);
-            PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
-            return Err(KernelError::NoSpace);
-        }
-        Err(e) => {
-            PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
-            return Err(e);
+    let idx = if opts.max == 0 {
+        PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
+        return Err(KernelError::NoSpace);
+    } else {
+        match info.pool.ida.try_alloc_range(0, opts.max - 1) {
+            Ok(i) => i,
+            Err(e) => {
+                PTY_COUNT.fetch_sub(1, Ordering::Relaxed);
+                return Err(e);
+            }
         }
     };
     Ok((idx, Arc::downgrade(&info.pool)))

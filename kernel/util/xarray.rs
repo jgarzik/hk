@@ -384,7 +384,6 @@ impl XArray {
     }
 
     /// Create an empty allocating XArray with `XA_FLAGS_TRACK_FREE` (IDA, IDR).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by IDA and IDR"))]
     pub const fn new_alloc() -> Self {
         Self {
             head: AtomicU64::new(0),
@@ -847,7 +846,6 @@ impl XArray {
     /// occupied slot whose `MARK_FREE` bit is still set, e.g. a non-full IDA
     /// bitmap chunk). Runs in O(height) on a `track_free` tree
     /// (`XArray::new_alloc`).
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by IDA and IDR"))]
     pub fn find_free(&self, from: u64, max: u64) -> Option<u64> {
         debug_assert!(self.track_free, "find_free requires XArray::new_alloc()");
         if from > max {
@@ -999,7 +997,6 @@ fn find_in(
 }
 
 /// Lowest index in `[from, max]` with `MARK_FREE` set below `n` at `level`.
-#[cfg_attr(not(test), expect(dead_code, reason = "used by XArray::find_free"))]
 fn find_free_in(n: &Node, level: u8, base: u64, from: u64, max: u64) -> Option<u64> {
     let shift = SHIFT * (u32::from(level) - 1);
     let max_s = valid_slots(shift);
