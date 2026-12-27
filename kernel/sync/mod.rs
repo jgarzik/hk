@@ -81,7 +81,7 @@ mod sched {
 
     /// The current task has an RT policy (rwsem handoff at once)
     pub fn current_rt() -> bool {
-        crate::task::is_rt_policy(crate::task::current::current().se.policy())
+        crate::task::sched::is_rt_policy(crate::task::current::current().se.policy())
     }
 
     /// A reference to a waiter's task, to wake it after the wait lock

@@ -5,15 +5,13 @@
 
 use super::current::{Cur, current, current_pt_regs};
 use super::sched::{
-    self, TaskContext, attach_asleep, install_boot_init_task, policy_class, set_idle,
+    self, KthreadClass, TaskContext, attach_asleep, install_boot_init_task, policy_class, set_idle,
     set_kthread_class, wake_up_new_task,
 };
 use super::tasklist::{TASKLIST, TaskRef, task_ref};
 use crate::arch::{ArchPageTable, ContextOps, CpuOps, CurrentArch, SchedArch};
 use crate::printkln;
-use crate::task::{
-    Cred, KthreadClass, NprocCharge, Pid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Tid,
-};
+use crate::task::{Cred, NprocCharge, Pid, Task, TaskAlloc, TaskInit, TaskInner, TaskKind, Tid};
 use crate::util::cpumask::CpuSet;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::try_arc;
@@ -922,8 +920,8 @@ fn sched_fork(t: &Task, me: &Cur) {
     let p = me.se.params();
     let (mut policy, mut prio, mut rt) = (p.policy(), p.static_prio(), p.rt_priority());
     if me.se.reset_on_fork() {
-        if crate::task::is_rt_policy(policy) {
-            (policy, prio, rt) = (crate::task::SCHED_NORMAL, sched::DEFAULT_PRIO, 0);
+        if sched::is_rt_policy(policy) {
+            (policy, prio, rt) = (sched::SCHED_NORMAL, sched::DEFAULT_PRIO, 0);
         } else if prio < sched::DEFAULT_PRIO {
             prio = sched::DEFAULT_PRIO;
         }

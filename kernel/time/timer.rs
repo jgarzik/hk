@@ -585,7 +585,7 @@ pub fn start_ktimers() {
         if let Err(e) = crate::task::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            crate::task::KthreadClass::Rt,
+            crate::task::sched::KthreadClass::Rt,
             move || ktimers(cpu),
         ) {
             crate::printkln!("timer: cannot start {}: {:?}", name, e);

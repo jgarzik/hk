@@ -158,7 +158,7 @@ pub fn start() {
         match crate::task::kthread::kthread_run_class(
             &name,
             Some(cpu),
-            crate::task::KthreadClass::Stop,
+            super::KthreadClass::Stop,
             move || {
                 stopper_thread(cpu);
             },

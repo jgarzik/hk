@@ -14,6 +14,7 @@ use crate::util::kalloc::box_nofail;
 use ::core::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use alloc::sync::Arc;
 
+use super::entity::KthreadClass;
 use super::entity::{self, Class, ClassQueues, SeRq};
 use crate::arch::CurrentArch;
 use crate::arch::{ContextOps, CpuOps, PerCpuOps};
@@ -21,7 +22,7 @@ use crate::printkln;
 use crate::sync::IrqSpinlock;
 use crate::task::current::{current, current_tid};
 use crate::task::tasklist::TaskRef;
-use crate::task::{KthreadClass, Task, TaskKind};
+use crate::task::{Task, TaskKind};
 use crate::util::error::{KernelError, KernelResult};
 
 /// Sleep state of a task (Linux TASK_RUNNING / TASK_INTERRUPTIBLE /
@@ -310,7 +311,7 @@ impl CpuRunQueue {
     /// pick it now (Linux check_preempt_wakeup_fair): never a SCHED_BATCH
     /// or SCHED_IDLE one, always over a SCHED_IDLE one
     fn fair_wakeup_preempts(&mut self, p: &Task, curr: &Task) -> bool {
-        use crate::task::{SCHED_BATCH, SCHED_IDLE};
+        use super::entity::{SCHED_BATCH, SCHED_IDLE};
         let (pp, cp) = (p.se.policy(), curr.se.policy());
         if pp == SCHED_BATCH || pp == SCHED_IDLE {
             return false;
@@ -1103,7 +1104,7 @@ fn set_task_cpu(p: &Task, cpu: u32) {
 
 /// The class of SCHED_* `policy` (Linux __setscheduler_class)
 pub(in crate::task) fn policy_class(policy: i32) -> Class {
-    if crate::task::is_rt_policy(policy) {
+    if super::entity::is_rt_policy(policy) {
         Class::Rt
     } else {
         Class::Fair
@@ -1112,7 +1113,7 @@ pub(in crate::task) fn policy_class(policy: i32) -> Class {
 
 /// Configure a kernel thread's scheduling class from [`KthreadClass`].
 pub(in crate::task) fn set_kthread_class(se: &entity::SchedEntity, class: KthreadClass) {
-    use crate::task::{SCHED_FIFO, SCHED_NORMAL};
+    use super::entity::{SCHED_FIFO, SCHED_NORMAL};
     let d = entity::DEFAULT_PRIO;
     match class {
         KthreadClass::Idle => se.set_params(Class::Idle, SCHED_NORMAL, d, 0),
@@ -1620,7 +1621,7 @@ pub fn scheduler_tick() {
         // Under the rq lock (Linux scheduler_tick -> task_tick_rt)
         Class::Rt => this_rq().is_some_and(|s| {
             let mut rq = s.lock.lock();
-            let rr = me.se.policy() == crate::task::SCHED_RR && rq.with_ent(&me, SeRq::rr_tick);
+            let rr = me.se.policy() == super::entity::SCHED_RR && rq.with_ent(&me, SeRq::rr_tick);
             rr | rq.rt_tick(now)
         }),
         // A used-up slice (new deadline) lets EEVDF pick again (Linux
@@ -1819,7 +1820,7 @@ pub fn lookup_task_policy(t: &Task) -> Option<i32> {
     t.pid_alive().then(|| {
         let mut policy = t.se.policy();
         if t.se.reset_on_fork() {
-            policy |= crate::task::SCHED_RESET_ON_FORK;
+            policy |= super::entity::SCHED_RESET_ON_FORK;
         }
         policy
     })
@@ -1877,7 +1878,7 @@ impl SchedAttr {
     /// EINVAL for an unknown policy, an rt policy without a priority in
     /// 1..=MAX_RT_PRIO, or another policy with a priority but 0
     pub fn new(policy: i32, rt_priority: i32) -> KernelResult<Self> {
-        use crate::task::{MAX_RT_PRIO, SCHED_RESET_ON_FORK, is_rt_policy, is_valid_policy};
+        use super::entity::{MAX_RT_PRIO, SCHED_RESET_ON_FORK, is_rt_policy, is_valid_policy};
         if !is_valid_policy(policy) {
             return Err(KernelError::InvalidArgument);
         }
@@ -1946,7 +1947,7 @@ pub fn rr_interval(t: &Task) -> u64 {
     // task_rq_lock around get_rr_interval)
     let rq = task_rq_lock(t);
     let ticks = match t.se.class() {
-        Class::Rt if t.se.policy() == crate::task::SCHED_RR => u64::from(entity::RR_TICKS),
+        Class::Rt if t.se.policy() == super::entity::SCHED_RR => u64::from(entity::RR_TICKS),
         Class::Fair if rq.fair_load(true) != 0 => super::fair::base_slice() / TICK_NS,
         _ => 0,
     };

@@ -282,7 +282,7 @@ pub fn start() {
     match crate::task::kthread::kthread_run_class(
         "rcu_gp",
         None,
-        crate::task::KthreadClass::Rt,
+        crate::task::sched::KthreadClass::Rt,
         gp_kthread,
     ) {
         Ok(_) => STARTED.store(true, Ordering::Release),

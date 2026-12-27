@@ -842,9 +842,9 @@ impl Workqueue {
     /// worker pools)
     pub fn start(&'static self, cpu: Option<u32>) -> Result<(), crate::util::error::KernelError> {
         let class = if self.flags & wq_flags::WQ_HIGHPRI != 0 {
-            crate::task::KthreadClass::HighPri
+            crate::task::sched::KthreadClass::HighPri
         } else {
-            crate::task::KthreadClass::Normal
+            crate::task::sched::KthreadClass::Normal
         };
         let k = crate::task::kthread::kthread_run_class(self.name, cpu, class, move || {
             worker_thread_fn(self);

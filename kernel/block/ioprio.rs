@@ -130,7 +130,7 @@ fn raw_ioprio(t: &Task) -> IoPrio {
 /// RT under a realtime or deadline policy, else BE; level
 /// (nice + 20) / 5
 fn sched_ioprio(policy: i32, nice: i32) -> IoPrio {
-    use crate::task::{SCHED_DEADLINE, SCHED_IDLE, is_rt_policy};
+    use crate::task::sched::{SCHED_DEADLINE, SCHED_IDLE, is_rt_policy};
     let class = match policy {
         SCHED_IDLE => IOPRIO_CLASS_IDLE,
         p if is_rt_policy(p) || p == SCHED_DEADLINE => IOPRIO_CLASS_RT,
@@ -340,7 +340,7 @@ pub fn sys_ioprio_get(which: i32, who: i32) -> KernelResult<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::task::{SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL};
+    use crate::task::sched::{SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL};
 
     #[test]
     fn unset_priority_follows_scheduling() {

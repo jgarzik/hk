@@ -38,7 +38,7 @@ const PRIO_TO_WEIGHT: [u32; 40] = [
 
 /// A fair task's weight
 pub fn weight(se: &SchedEntity) -> u64 {
-    if se.policy() == crate::task::SCHED_IDLE {
+    if se.policy() == super::SCHED_IDLE {
         return WEIGHT_IDLEPRIO;
     }
     u64::from(PRIO_TO_WEIGHT[(se.nice() + 20).clamp(0, 39) as usize])

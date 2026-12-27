@@ -444,7 +444,7 @@ fn fmt_stat(
     rlim: u64,
 ) {
     let ticks = crate::time::ns_to_clock_t;
-    let rt = s.policy == crate::task::SCHED_FIFO || s.policy == crate::task::SCHED_RR;
+    let rt = s.policy == crate::task::sched::SCHED_FIFO || s.policy == crate::task::sched::SCHED_RR;
     let prio = if rt { -1 - s.rt_priority } else { 20 + s.nice };
     let flags = if s.kthread { PF_KTHREAD } else { 0 } | if s.exiting { PF_EXITING } else { 0 };
     let running = s.state == ProcState::Running;
