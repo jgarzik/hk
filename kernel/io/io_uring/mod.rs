@@ -33,6 +33,7 @@
 //!   (`cq_wait`, `wq`) always follow unlocking `IoRing.cq`.
 
 pub mod abi;
+mod armed;
 mod iowq;
 mod opdef;
 mod ops;
@@ -52,10 +53,10 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use abi::*;
+use armed::ArmedAdapter;
 use opdef::OpFlags;
 use req::{IoReq, IssueFlags, IssueResult};
 use rings::Rings;
-use timeout::TimeoutAdapter;
 
 use crate::fs::FileRef;
 use crate::fs::KernelError;
@@ -114,10 +115,10 @@ pub(super) struct Cq {
     /// Monotonic non-timeout CQE counter for `IORING_OP_TIMEOUT` count triggers
     cq_seq: u64,
     /// Currently armed `IORING_OP_TIMEOUT` requests (`HrTimer`-backed)
-    timeouts: ArcList<TimeoutAdapter>,
-    /// Expired or count-completed `TimeoutArm`s awaiting thread-context
+    timeouts: ArcList<ArmedAdapter>,
+    /// Expired or count-completed timeout `ArmedReq`s awaiting thread-context
     /// `cancel_sync()` + drop (never dropped in hardirq)
-    reap_timeouts: ArcList<TimeoutAdapter>,
+    reap_timeouts: ArcList<ArmedAdapter>,
 }
 
 /// One io_uring (Linux io_ring_ctx)
