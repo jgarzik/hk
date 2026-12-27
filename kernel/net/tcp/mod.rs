@@ -115,11 +115,11 @@ use crate::net::core::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, W
 use crate::net::core::sock_reuseport::ReuseCb;
 use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
-use crate::net::inet::ipv4::{self, Ipv4Addr, pmtu};
+use crate::net::inet::ipv4::{self, pmtu};
 use crate::net::inet::port::BindInfo;
 use crate::net::inet6::af_inet6::{self, Inet6, ip6f};
 use crate::net::inet6::icmpv6::{self, Icmp6Err};
-use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::inet6::ipv6::IPV6_MIN_MTU;
 use crate::net::mib::*;
 use crate::net::socket::{AF_INET, AF_INET6, ProtoOps, SOCK_STREAM};
 use crate::net::uapi::{Family, SOL_TCP as PROTO_TCP};
@@ -345,62 +345,17 @@ impl ErrView {
     }
 }
 
-/// Family-neutral bound and connected address tuple of a `TcpSock`, guarded
-/// by one leaf `Spinlock` so RCU/table lookups read a consistent snapshot.
-#[derive(Clone, Copy, Debug)]
-pub struct TcpAddr {
-    /// Bound receive address (`IpAddr::V4` for `Family::Inet`, `IpAddr::V6`
-    /// for `Family::Inet6`, including `::` and `::ffff:a.b.c.d`).
-    pub rcv_saddr: IpAddr,
-    /// Source address for output.
-    pub saddr: IpAddr,
-    /// Local port (0 = unbound).
-    pub sport: u16,
-    /// Bound link-local interface scope ID (0 when not link-local).
-    pub lscope: u32,
-    /// Connected peer address (unspecified when not connected).
-    pub daddr: IpAddr,
-    /// Remote port (0 = not connected).
-    pub dport: u16,
-    /// Connected peer link-local interface scope ID.
-    pub rscope: u32,
-    /// `bind()` fixed the address / the port (Linux `sk_userlocks`).
-    pub addr_lock: bool,
-    pub port_lock: bool,
-}
-
-impl TcpAddr {
-    pub const fn new(family: Family) -> Self {
-        let unspec = match family {
-            Family::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            Family::Inet | Family::Unspec => IpAddr::V4(Ipv4Addr(0)),
-        };
-        Self {
-            rcv_saddr: unspec,
-            saddr: unspec,
-            sport: 0,
-            lscope: 0,
-            daddr: unspec,
-            dport: 0,
-            rscope: 0,
-            addr_lock: false,
-            port_lock: false,
-        }
-    }
-}
-
 pub struct TcpSock {
     pub sk: Sock,
     /// Socket address family (`Family::Inet` for `AF_INET`, `Family::Inet6`
     /// for `AF_INET6`; Linux `sk->sk_family`). Distinct from
     /// `af_ops().wire_family()`, which is `Family::Inet` for `IPV6_MAPPED`.
     pub(crate) sk_family: Family,
+    /// Family-neutral IP options and authoritative address tuple (`inet.addr`,
+    /// Spinlock leaf).
     pub inet: Inet,
     /// IPv6 socket state (`Some` for `Family::Inet6` sockets).
     pub(crate) inet6: Option<Inet6>,
-    /// Authoritative family-neutral addresses/ports (Spinlock leaf; never
-    /// nested with `inet.addr`).
-    pub(crate) addr: Spinlock<TcpAddr>,
     /// Network-layer operations (`icsk_af_ops`), swappable between
     /// `IPV6_SPECIFIC` and `IPV6_MAPPED` on dual-stack sockets (Spinlock leaf).
     af_ops: Spinlock<&'static dyn TcpAfOps>,
@@ -624,9 +579,8 @@ impl TcpSock {
         try_arc_cyclic(|me| Self {
             sk,
             sk_family,
-            inet: Inet::default(),
+            inet: Inet::new(sk_family),
             inet6,
-            addr: Spinlock::new(TcpAddr::new(sk_family)),
             af_ops: Spinlock::new(af_ops),
             lock: SockLock::new(Inner {
                 cb,
@@ -673,8 +627,8 @@ impl TcpSock {
         })
     }
 
-    pub(crate) fn addr(&self) -> TcpAddr {
-        *self.addr.lock()
+    pub(crate) fn addr(&self) -> af_inet::InetAddr {
+        self.inet.get()
     }
 
     pub(crate) fn af_ops(&self) -> &'static dyn TcpAfOps {
@@ -687,7 +641,7 @@ impl TcpSock {
 
     /// Effective output interface for an IPv6 socket (`rscope`, else `lscope`,
     /// else `SO_BINDTODEVICE`).
-    pub(crate) fn v6_oif(&self, a: &TcpAddr) -> u32 {
+    pub(crate) fn v6_oif(&self, a: &af_inet::InetAddr) -> u32 {
         if a.rscope != 0 {
             a.rscope
         } else if a.lscope != 0 {
@@ -717,29 +671,6 @@ impl TcpSock {
 
     pub(crate) fn v6only(&self) -> bool {
         self.inet6.as_ref().is_some_and(Inet6::v6only)
-    }
-
-    /// Mirror `TcpAddr` fields to `self.inet.addr` (separate leaf lock, never
-    /// nested with `self.addr` or table locks) so `sock_diag` bytecode and
-    /// `af_inet` helpers see current IPv4/port state.
-    pub(crate) fn sync_inet_addr(&self, a: &TcpAddr) {
-        let mut ia = self.inet.addr.lock();
-        ia.sport = a.sport;
-        ia.dport = a.dport;
-        ia.addr_lock = a.addr_lock;
-        ia.port_lock = a.port_lock;
-        ia.rcv_saddr = match a.rcv_saddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
-        ia.saddr = match a.saddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
-        ia.daddr = match a.daddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
     }
 
     pub(crate) fn arc(&self) -> Arc<TcpSock> {
@@ -826,12 +757,7 @@ impl TcpSock {
                 .tcp
                 .bind(me, &self.bind_info(a.rcv_saddr), 0, range)?;
             g.bound = true;
-            let snap = {
-                let mut ad = self.addr.lock();
-                ad.sport = p;
-                *ad
-            };
-            self.sync_inet_addr(&snap);
+            self.inet.addr.lock().sport = p;
         } else if !self
             .sk
             .net
@@ -1022,13 +948,12 @@ impl TcpSock {
     /// Give up the local port (Linux inet_put_port: the number goes too)
     fn unbind(&self, g: &mut Inner) {
         if core::mem::take(&mut g.bound) {
-            let (port, snap) = {
-                let mut a = self.addr.lock();
+            let port = {
+                let mut a = self.inet.addr.lock();
                 let port = core::mem::take(&mut a.sport);
                 a.port_lock = false;
-                (port, *a)
+                port
             };
-            self.sync_inet_addr(&snap);
             self.sk.net.tcp.unbind(&self.arc(), port);
         }
     }

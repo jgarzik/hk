@@ -250,10 +250,10 @@ impl RawSock {
             return false;
         }
         match (&self.v6, raddr, laddr) {
-            (None, IpAddr::V4(r), IpAddr::V4(l)) => {
+            (None, IpAddr::V4(_), IpAddr::V4(_)) => {
                 let a = self.inet.get();
-                (a.daddr.is_unspecified() || a.daddr == r)
-                    && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == l)
+                (a.daddr.is_unspecified() || a.daddr == raddr)
+                    && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == laddr)
             }
             (Some(Raw6 { state, .. }), IpAddr::V6(r), IpAddr::V6(l)) => {
                 if self.num == u16::from(IPPROTO_RAW) {
@@ -297,7 +297,7 @@ impl RawSock {
             if !self.connected.load(Ordering::Acquire) {
                 return Err(KernelError::DestAddrRequired);
             }
-            return Ok(inet.get().daddr);
+            return Ok(inet.get().daddr_v4());
         };
         if a.len() < af_inet::SIN_LEN {
             return Err(KernelError::InvalidArgument);
@@ -503,10 +503,11 @@ impl RawSock {
         self.sk.set_bound_dev_if(0);
         {
             let mut a = inet.addr.lock();
-            a.daddr = Ipv4Addr::default();
+            let u = IpAddr::unspec(Family::Inet);
+            a.daddr = u;
             a.dport = 0;
-            a.rcv_saddr = Ipv4Addr::default();
-            a.saddr = Ipv4Addr::default();
+            a.rcv_saddr = u;
+            a.saddr = u;
             a.sport = 0;
         }
         raw_unhash_sk(self);
@@ -592,7 +593,7 @@ impl RawSock {
             self.sk.bound_dev_if()
         };
         let saddr = if c.saddr.is_unspecified() {
-            a.saddr
+            a.saddr_v4()
         } else {
             c.saddr
         };
@@ -821,11 +822,11 @@ impl ProtoOps for RawSock {
                     return Err(KernelError::AddressNotAvailable);
                 }
                 let mut s = inet.addr.lock();
-                s.rcv_saddr = addr;
+                s.rcv_saddr = IpAddr::V4(addr);
                 s.saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
-                    Ipv4Addr::default()
+                    IpAddr::unspec(Family::Inet)
                 } else {
-                    addr
+                    IpAddr::V4(addr)
                 };
                 Ok(())
             }
@@ -863,7 +864,7 @@ impl ProtoOps for RawSock {
                 let _g = self.op.lock();
                 let rt = self.route4(
                     daddr,
-                    inet.get().saddr,
+                    inet.get().saddr_v4(),
                     self.sk.bound_dev_if(),
                     inet.tos(),
                     self.sk.mark.load(Ordering::Relaxed),
@@ -871,12 +872,12 @@ impl ProtoOps for RawSock {
                 )?;
                 let mut s = inet.addr.lock();
                 if s.saddr.is_unspecified() {
-                    s.saddr = rt.saddr;
+                    s.saddr = IpAddr::V4(rt.saddr);
                 }
                 if s.rcv_saddr.is_unspecified() {
-                    s.rcv_saddr = rt.saddr;
+                    s.rcv_saddr = IpAddr::V4(rt.saddr);
                 }
-                s.daddr = rt.daddr;
+                s.daddr = IpAddr::V4(rt.daddr);
                 s.dport = dport;
                 drop(s);
                 self.connected.store(true, Ordering::Release);
@@ -914,12 +915,12 @@ impl ProtoOps for RawSock {
                     if a.dport == 0 || !connected {
                         return Err(KernelError::NotConnected);
                     }
-                    return Ok(af_inet::sin_bytes(a.daddr, a.dport));
+                    return Ok(af_inet::sin_bytes(a.daddr_v4(), a.dport));
                 }
                 let addr = if a.rcv_saddr.is_unspecified() {
-                    a.saddr
+                    a.saddr_v4()
                 } else {
-                    a.rcv_saddr
+                    a.rcv_saddr_v4()
                 };
                 Ok(af_inet::sin_bytes(addr, a.sport))
             }
@@ -1155,9 +1156,9 @@ pub fn proc_net_raw(
                 m,
                 "{:4}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
                 i,
-                raw(a.rcv_saddr),
+                raw(a.rcv_saddr_v4()),
                 s.num,
-                raw(a.daddr),
+                raw(a.daddr_v4()),
                 0,
                 st,
                 0,
@@ -1240,8 +1241,8 @@ fn diag_entry4(s: &RawSock) -> Option<InetDiagEntry<'_>> {
             7
         },
         sport: s.num,
-        saddr: IpAddr::V4(a.rcv_saddr),
-        daddr: IpAddr::V4(a.daddr),
+        saddr: a.rcv_saddr,
+        daddr: a.daddr,
         bound_if: s.sk.bound_dev_if(),
         mark: s.sk.mark.load(Ordering::Relaxed),
         rqueue: rmem as u32,

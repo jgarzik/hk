@@ -1184,15 +1184,11 @@ mod tests {
     }
 
     fn set_bound_addr(s: &TcpSock, addr: IpAddr, port: u16, scope: u32) {
-        let snap = {
-            let mut a = s.addr.lock();
-            a.rcv_saddr = addr;
-            a.saddr = addr;
-            a.sport = port;
-            a.lscope = scope;
-            *a
-        };
-        s.sync_inet_addr(&snap);
+        let mut a = s.inet.addr.lock();
+        a.rcv_saddr = addr;
+        a.saddr = addr;
+        a.sport = port;
+        a.lscope = scope;
     }
 
     /// Dual-stack `bhash` bind conflicts across `V4`, `V6`, `::`, `::ffff:`,

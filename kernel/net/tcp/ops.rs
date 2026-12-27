@@ -20,7 +20,6 @@ use crate::net::core::sock_reuseport;
 use crate::net::inet::af_inet;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::af_inet6::{self, IPV6_ADDRFORM, IPV6_MTU, IPV6_V6ONLY};
-use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
     RecvMsg, SendMsg,
@@ -861,14 +860,7 @@ impl TcpSock {
         let no_port = port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
         // Set the address before publishing the bhash entry (conflict checks
         // read it under bhash), rolling back on failure.
-        let snap = {
-            let mut ad = self.addr.lock();
-            ad.rcv_saddr = rcv_saddr;
-            ad.saddr = saddr;
-            ad.lscope = scope_id;
-            *ad
-        };
-        self.sync_inet_addr(&snap);
+        self.inet.set_saddrs(rcv_saddr, saddr, scope_id);
         let p = if no_port {
             0
         } else {
@@ -881,32 +873,20 @@ impl TcpSock {
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let unspec = match rcv_saddr {
-                        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::default()),
-                        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    };
-                    let snap = {
-                        let mut ad = self.addr.lock();
-                        ad.rcv_saddr = unspec;
-                        ad.saddr = unspec;
-                        ad.lscope = 0;
-                        *ad
-                    };
-                    self.sync_inet_addr(&snap);
+                    let unspec = IpAddr::unspec(rcv_saddr.family());
+                    self.inet.set_saddrs(unspec, unspec, 0);
                     return Err(e);
                 }
             }
         };
         g.bound = !no_port;
-        let snap = {
-            let mut s = self.addr.lock();
+        {
+            let mut s = self.inet.addr.lock();
             s.sport = p;
             // Every address except `0.0.0.0` / `::` (so `::ffff:0.0.0.0` locks).
             s.addr_lock = !rcv_saddr.is_unspecified();
             s.port_lock = port != 0;
-            *s
-        };
-        self.sync_inet_addr(&snap);
+        }
         Ok(())
     }
 

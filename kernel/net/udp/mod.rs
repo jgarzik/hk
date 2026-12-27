@@ -20,10 +20,9 @@
 //!
 //! Order: `UdpSock.op` (sleeping `sync::Mutex`, Linux `lock_sock`:
 //! bind/connect/disconnect/autobind/IPV6_V6ONLY, socket calls only) -> the
-//! table's slot locks (`table`) -> `UdpSock.addr` (Spinlock leaf); `Inet.addr`
-//! is a separate leaf never nested with `UdpSock.addr` or any table slot;
+//! table's slot locks (`table`) -> `Inet.addr` (Spinlock leaf);
 //! `UdpSock.rxq` and `Sock.errq` are separate leaves. Receive and ICMP/ICMPv6
-//! error lookups walk slots under RCU, reading each candidate's `UdpSock.addr`,
+//! error lookups walk slots under RCU, reading each candidate's `Inet.addr`,
 //! and queue under the guard with `GFP_ATOMIC`. A socket's table references
 //! are released a grace period after it leaves (Linux `SOCK_RCU_FREE`),
 //! possibly in `rcuc/N`: its drop takes no sleeping lock. Only `op` is held
@@ -75,7 +74,6 @@ use crate::net::socket::{
 use crate::net::uapi::IPPROTO_UDP;
 use crate::net::uapi::{Family, RouteType};
 use crate::net::{EtherType, IpAddr, NetNamespace, NetRef};
-use crate::sync::Spinlock;
 use crate::sync::rcu::RcuPuts;
 use crate::task::current::current;
 use crate::util::error::KernelError;
@@ -116,50 +114,6 @@ pub(super) mod uf {
     pub const NO_CHECK6_TX: u32 = 1 << 1;
     pub const NO_CHECK6_RX: u32 = 1 << 2;
     pub const GRO_ENABLED: u32 = 1 << 3;
-}
-
-/// Family-neutral bound and connected address tuple of a `UdpSock`, guarded
-/// by one leaf `Spinlock` so RCU lookups read a consistent snapshot.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct UdpAddr {
-    /// Bound receive address (`IpAddr::V4` for `Family::Inet`, `IpAddr::V6`
-    /// for `Family::Inet6`, including `::` and `::ffff:a.b.c.d`).
-    pub rcv_saddr: IpAddr,
-    /// Source address for output.
-    pub saddr: IpAddr,
-    /// Local port (0 = unbound).
-    pub sport: u16,
-    /// Bound link-local interface scope ID (0 when not link-local).
-    pub lscope: u32,
-    /// Connected peer address (unspecified when not connected).
-    pub daddr: IpAddr,
-    /// Remote port (0 = not connected).
-    pub dport: u16,
-    /// Connected peer link-local interface scope ID.
-    pub rscope: u32,
-    /// `bind()` fixed the address / the port (Linux `sk_userlocks`).
-    pub addr_lock: bool,
-    pub port_lock: bool,
-}
-
-impl UdpAddr {
-    const fn new(family: Family) -> Self {
-        let unspec = match family {
-            Family::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            Family::Inet | Family::Unspec => IpAddr::V4(Ipv4Addr(0)),
-        };
-        Self {
-            rcv_saddr: unspec,
-            saddr: unspec,
-            sport: 0,
-            lscope: 0,
-            daddr: unspec,
-            dport: 0,
-            rscope: 0,
-            addr_lock: false,
-            port_lock: false,
-        }
-    }
 }
 
 /// What a datagram's bytes and IP parameters leave open
@@ -239,11 +193,11 @@ pub(super) struct UdpOp {
 pub struct UdpSock {
     sk: Sock,
     family: Family,
+    /// Family-neutral IP options and authoritative address tuple (`inet.addr`,
+    /// Spinlock leaf).
     pub inet: Inet,
     /// IPv6 socket options and multicast memberships (`Some` iff `Family::Inet6`).
     inet6: Option<Inet6>,
-    /// Authoritative local/remote address tuple (Spinlock leaf).
-    addr: Spinlock<UdpAddr>,
     /// Socket lock (Linux `lock_sock`, which sleeps): bind, connect,
     /// disconnect, autobind, `IPV6_V6ONLY`, hash slot indices, and the
     /// datagram being corked
@@ -294,9 +248,8 @@ fn create_in(net: NetRef, family: Family) -> Result<Arc<UdpSock>, KernelError> {
     try_arc_cyclic(|me| UdpSock {
         sk: Sock::new(net, af, SOCK_DGRAM, i32::from(IPPROTO_UDP)),
         family,
-        inet: Inet::default(),
+        inet: Inet::new(family),
         inet6,
-        addr: Spinlock::new(UdpAddr::new(family)),
         op: crate::sync::Mutex::new(UdpOp::default()),
         pending: AtomicBool::new(false),
         uflags: AtomicU32::new(0),
@@ -328,15 +281,12 @@ impl UdpSock {
         self.inet6.as_ref().is_some_and(Inet6::v6only)
     }
 
-    fn addr(&self) -> UdpAddr {
-        *self.addr.lock()
+    fn addr(&self) -> af_inet::InetAddr {
+        self.inet.get()
     }
 
     fn unspec_addr(&self) -> IpAddr {
-        match self.family {
-            Family::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            Family::Inet | Family::Unspec => IpAddr::V4(Ipv4Addr(0)),
-        }
+        IpAddr::unspec(self.family)
     }
 
     fn inuse_mib(&self) -> usize {
@@ -344,29 +294,6 @@ impl UdpSock {
             Family::Inet6 => INUSE_UDP6,
             Family::Inet | Family::Unspec => INUSE_UDP,
         }
-    }
-
-    /// Mirror `UdpAddr` to `self.inet.addr` (separate leaf, never nested
-    /// with `self.addr` or any table slot) so `Inet::params_segs`,
-    /// `getsockopt(IP_PROTOCOL)` and sock_diag's bytecode stay exact.
-    fn sync_inet_addr(&self, a: UdpAddr) {
-        let mut ia = self.inet.addr.lock();
-        ia.sport = a.sport;
-        ia.dport = a.dport;
-        ia.addr_lock = a.addr_lock;
-        ia.port_lock = a.port_lock;
-        ia.daddr = match a.daddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
-        ia.rcv_saddr = match a.rcv_saddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
-        ia.saddr = match a.saddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
     }
 
     /// How this socket looks to the dual-stack bind rules (address `addr`).
@@ -419,12 +346,7 @@ impl UdpSock {
         let p = self
             .get_port(op, a.rcv_saddr, 0)
             .map_err(|_| KernelError::WouldBlock)?;
-        let cur = {
-            let mut st = self.addr.lock();
-            st.sport = p;
-            *st
-        };
-        self.sync_inet_addr(cur);
+        self.inet.addr.lock().sport = p;
         Ok(())
     }
 
@@ -432,8 +354,6 @@ impl UdpSock {
     fn unhash(&self, op: &mut UdpOp) {
         if table::unhash(self, op) {
             self.sk.net.mib.inuse_add(self.inuse_mib(), false);
-            let cur = self.addr();
-            self.sync_inet_addr(cur);
         }
     }
 
@@ -446,8 +366,8 @@ impl UdpSock {
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
         let unspec = self.unspec_addr();
-        let (cur, addr_lock, port_lock) = {
-            let mut a = self.addr.lock();
+        let (addr_lock, port_lock) = {
+            let mut a = self.inet.addr.lock();
             a.daddr = unspec;
             a.dport = 0;
             a.rscope = 0;
@@ -456,9 +376,8 @@ impl UdpSock {
                 a.saddr = unspec;
                 a.lscope = 0;
             }
-            (*a, a.addr_lock, a.port_lock)
+            (a.addr_lock, a.port_lock)
         };
-        self.sync_inet_addr(cur);
         if !addr_lock && port_lock {
             table::rehash(self, &mut g);
         }
@@ -1078,32 +997,25 @@ impl UdpSock {
         } else {
             addr
         };
-        {
-            let mut st = self.addr.lock();
-            st.rcv_saddr = IpAddr::V4(addr);
-            st.saddr = IpAddr::V4(saddr);
-        }
+        self.inet.set_saddrs(IpAddr::V4(addr), IpAddr::V4(saddr), 0);
         let p = if no_port {
             0
         } else {
             match self.get_port(&mut g, IpAddr::V4(addr), port) {
                 Ok(p) => p,
                 Err(e) => {
-                    let mut st = self.addr.lock();
-                    st.rcv_saddr = IpAddr::V4(Ipv4Addr::default());
-                    st.saddr = IpAddr::V4(Ipv4Addr::default());
+                    let u = IpAddr::unspec(Family::Inet);
+                    self.inet.set_saddrs(u, u, 0);
                     return Err(e);
                 }
             }
         };
-        let cur = {
-            let mut s = self.addr.lock();
+        {
+            let mut s = self.inet.addr.lock();
             s.sport = p;
             s.addr_lock = !addr.is_unspecified();
             s.port_lock = port != 0;
-            *s
-        };
-        self.sync_inet_addr(cur);
+        }
         Ok(())
     }
 
@@ -1131,35 +1043,27 @@ impl UdpSock {
             return Err(KernelError::InvalidArgument);
         }
         let no_port = b.port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
-        {
-            let mut st = self.addr.lock();
-            st.rcv_saddr = IpAddr::V6(b.addr);
-            st.saddr = IpAddr::V6(b.saddr);
-            st.lscope = b.scope_id;
-        }
+        self.inet
+            .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr), b.scope_id);
         let p = if no_port {
             0
         } else {
             match self.get_port(&mut g, IpAddr::V6(b.addr), b.port) {
                 Ok(p) => p,
                 Err(e) => {
-                    let mut st = self.addr.lock();
-                    st.rcv_saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-                    st.saddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
-                    st.lscope = 0;
+                    let u = IpAddr::unspec(Family::Inet6);
+                    self.inet.set_saddrs(u, u, 0);
                     return Err(e);
                 }
             }
         };
-        let cur = {
-            let mut st = self.addr.lock();
+        {
+            let mut st = self.inet.addr.lock();
             st.sport = p;
             // Every address except `::` (so `::ffff:0.0.0.0` locks).
             st.addr_lock = !b.addr.is_unspecified();
             st.port_lock = b.port != 0;
-            *st
-        };
-        self.sync_inet_addr(cur);
+        }
         Ok(())
     }
 
@@ -1185,8 +1089,8 @@ impl UdpSock {
         if rehash {
             table::unhash4_on_disconnect(self, &mut g);
         }
-        let updated = {
-            let mut s = self.addr.lock();
+        {
+            let mut s = self.inet.addr.lock();
             s.daddr = IpAddr::V4(rt.daddr);
             s.dport = dport;
             if s.saddr.is_unspecified() {
@@ -1195,9 +1099,7 @@ impl UdpSock {
             if rehash {
                 s.rcv_saddr = IpAddr::V4(rt.saddr);
             }
-            *s
-        };
-        self.sync_inet_addr(updated);
+        }
         if rehash {
             table::rehash(self, &mut g);
         }
@@ -1247,8 +1149,8 @@ impl UdpSock {
             if rehash {
                 table::unhash4_on_disconnect(self, &mut g);
             }
-            let updated = {
-                let mut s = self.addr.lock();
+            {
+                let mut s = self.inet.addr.lock();
                 s.daddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.daddr));
                 s.dport = sa.port;
                 s.rscope = 0;
@@ -1259,9 +1161,7 @@ impl UdpSock {
                     s.rcv_saddr = new_laddr;
                     s.lscope = 0;
                 }
-                *s
-            };
-            self.sync_inet_addr(updated);
+            }
             if rehash {
                 table::rehash(self, &mut g);
             }
@@ -1314,8 +1214,8 @@ impl UdpSock {
         if rehash {
             table::unhash4_on_disconnect(self, &mut g);
         }
-        let updated = {
-            let mut s = self.addr.lock();
+        {
+            let mut s = self.inet.addr.lock();
             s.daddr = IpAddr::V6(daddr);
             s.dport = sa.port;
             s.rscope = scope;
@@ -1326,9 +1226,7 @@ impl UdpSock {
                 s.rcv_saddr = new_laddr;
                 s.lscope = if rt.saddr.needs_scope_id() { scope } else { 0 };
             }
-            *s
-        };
-        self.sync_inet_addr(updated);
+        }
         if rehash {
             table::rehash(self, &mut g);
         }

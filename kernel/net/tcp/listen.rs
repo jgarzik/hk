@@ -549,8 +549,8 @@ impl TcpSock {
         } else {
             0
         };
-        let snap = {
-            let mut a = c.addr.lock();
+        {
+            let mut a = c.inet.addr.lock();
             a.rcv_saddr = laddr;
             a.saddr = laddr;
             a.sport = t.lport;
@@ -558,9 +558,7 @@ impl TcpSock {
             a.daddr = raddr;
             a.dport = t.rport;
             a.rscope = rscope;
-            *a
-        };
-        c.sync_inet_addr(&snap);
+        }
         let Ok(eh) = table::Eh::new(&self.sk.net, Ent::Sk(c.clone()), Gfp::ATOMIC) else {
             self.listen_drop();
             return None;

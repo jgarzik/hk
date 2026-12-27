@@ -267,11 +267,12 @@ impl PingSock {
                 let inet = &self.inet;
                 let unhash = {
                     let mut a = inet.addr.lock();
-                    a.daddr = Ipv4Addr::default();
+                    let u = IpAddr::unspec(Family::Inet);
+                    a.daddr = u;
                     a.dport = 0;
                     if !a.addr_lock {
-                        a.rcv_saddr = Ipv4Addr::default();
-                        a.saddr = Ipv4Addr::default();
+                        a.rcv_saddr = u;
+                        a.saddr = u;
                     }
                     !a.port_lock
                 };
@@ -327,7 +328,7 @@ impl PingSock {
     fn dest4(&self, inet: &Inet, m: &SendMsg<'_>) -> Result<Ipv4Addr, KernelError> {
         match &m.addr {
             Some(a) => Ok(af_inet::sin_parse(a, false)?.0),
-            None if self.connected.load(Ordering::Acquire) => Ok(inet.get().daddr),
+            None if self.connected.load(Ordering::Acquire) => Ok(inet.get().daddr_v4()),
             None => Err(KernelError::DestAddrRequired),
         }
     }
@@ -372,7 +373,7 @@ impl PingSock {
             self.sk.bound_dev_if()
         };
         let saddr = if c.saddr.is_unspecified() {
-            a.saddr
+            a.saddr_v4()
         } else {
             c.saddr
         };
@@ -571,17 +572,18 @@ impl ProtoOps for PingSock {
                     return Err(KernelError::InvalidArgument);
                 }
                 // Address before the identifier table entry (Linux inet_bind)
-                inet.set_saddrs(addr, addr);
+                inet.set_saddrs(IpAddr::V4(addr), IpAddr::V4(addr), 0);
                 let id = match self.get_port(&mut g, ident) {
                     Ok(id) => id,
                     Err(e) => {
-                        inet.set_saddrs(Ipv4Addr::default(), Ipv4Addr::default());
+                        let u = IpAddr::unspec(Family::Inet);
+                        inet.set_saddrs(u, u, 0);
                         return Err(e);
                     }
                 };
                 let mut s = inet.addr.lock();
                 s.sport = id;
-                s.daddr = Ipv4Addr::default();
+                s.daddr = IpAddr::unspec(Family::Inet);
                 s.dport = 0;
                 s.addr_lock = !addr.is_unspecified();
                 s.port_lock = ident != 0;
@@ -649,19 +651,19 @@ impl ProtoOps for PingSock {
                 let rt = self.route4(
                     inet,
                     daddr,
-                    inet.get().saddr,
+                    inet.get().saddr_v4(),
                     self.sk.bound_dev_if(),
                     inet.tos(),
                     self.sk.mark.load(Ordering::Relaxed),
                 )?;
                 let mut s = inet.addr.lock();
                 if s.saddr.is_unspecified() {
-                    s.saddr = rt.saddr;
+                    s.saddr = IpAddr::V4(rt.saddr);
                 }
                 if s.rcv_saddr.is_unspecified() {
-                    s.rcv_saddr = rt.saddr;
+                    s.rcv_saddr = IpAddr::V4(rt.saddr);
                 }
-                s.daddr = rt.daddr;
+                s.daddr = IpAddr::V4(rt.daddr);
                 s.dport = dport;
                 drop(s);
                 self.connected.store(true, Ordering::Release);
@@ -699,13 +701,13 @@ impl ProtoOps for PingSock {
                     if a.dport == 0 {
                         return Err(KernelError::NotConnected);
                     }
-                    return Ok(af_inet::sin_bytes(a.daddr, a.dport));
+                    return Ok(af_inet::sin_bytes(a.daddr_v4(), a.dport));
                 }
                 let a = inet.get();
                 let addr = if a.rcv_saddr.is_unspecified() {
-                    a.saddr
+                    a.saddr_v4()
                 } else {
-                    a.rcv_saddr
+                    a.rcv_saddr_v4()
                 };
                 Ok(af_inet::sin_bytes(addr, a.sport))
             }
@@ -907,9 +909,9 @@ pub fn proc_net_icmp(
                 m,
                 "{:5}: {:08X}:{:04X} {:08X}:{:04X} {:02X} {:08X}:{:08X} {:02X}:{:08X} {:08X} {:5} {:8} {} {} {:016x} {}",
                 i,
-                raw(a.rcv_saddr),
+                raw(a.rcv_saddr_v4()),
                 a.sport,
-                raw(a.daddr),
+                raw(a.daddr_v4()),
                 a.dport,
                 st,
                 0,
@@ -1014,7 +1016,7 @@ fn ping_lookup(
         match (&s.v6, daddr) {
             (None, IpAddr::V4(d)) => {
                 let a = s.inet.get();
-                a.sport == ident && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == d)
+                a.sport == ident && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == IpAddr::V4(d))
             }
             (Some(Ping6 { addr, .. }), IpAddr::V6(d)) => {
                 let st = *addr.lock();

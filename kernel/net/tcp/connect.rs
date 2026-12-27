@@ -6,9 +6,7 @@ use core::sync::atomic::Ordering;
 
 use crate::net::IpAddr;
 use crate::net::core::dev;
-use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::af_inet6;
-use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::msg::{MSG_DONTWAIT, SendMsg};
 use crate::net::socket::AF_UNSPEC;
 use crate::net::tcp::af_ops::{IPV4_SPECIFIC, IPV6_MAPPED, IPV6_SPECIFIC, TcpAfOps};
@@ -107,7 +105,7 @@ impl TcpSock {
         .canonical();
         let range = self.sk.net.port_range.get();
         // Pre-allocate both `Eh` and `Box<TcpCb>` before touching
-        // the hash/bind tables, `af_ops`, or `self.addr` so OOM
+        // the hash/bind tables, `af_ops`, or `self.inet.addr` so OOM
         // leaves socket state untouched.
         let eh = table::Eh::new(&self.sk.net, Ent::Sk(me.clone()), Gfp::KERNEL)?;
         let cb_slot = crate::util::kalloc::try_box_uninit::<TcpCb>()?;
@@ -118,8 +116,8 @@ impl TcpSock {
         if a.sport == 0 {
             g.bound = true;
         }
-        let snap = {
-            let mut ad = self.addr.lock();
+        {
+            let mut ad = self.inet.addr.lock();
             ad.saddr = rt.saddr;
             // A socket with no source address takes the route's as its
             // name too, also one bound to a multicast or broadcast
@@ -135,9 +133,7 @@ impl TcpSock {
             } else {
                 0
             };
-            *ad
-        };
-        self.sync_inet_addr(&snap);
+        }
         g.ss = Ss::Connecting;
         self.sk.clear_shutdown();
         // A new connection starts with no pending error (Linux
@@ -522,23 +518,16 @@ impl TcpSock {
     /// The peer gone, and the local address if bind() did not fix it
     /// (Linux tcp_disconnect: inet_dport, inet_bhash2_reset_saddr)
     fn reset_addrs(&self) {
-        let unspec = match self.sk_family {
-            Family::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            Family::Inet | Family::Unspec => IpAddr::V4(Ipv4Addr::default()),
-        };
-        let snap = {
-            let mut ad = self.addr.lock();
-            ad.daddr = unspec;
-            ad.dport = 0;
-            ad.rscope = 0;
-            if !ad.addr_lock {
-                ad.saddr = unspec;
-                ad.rcv_saddr = unspec;
-                ad.lscope = 0;
-            }
-            *ad
-        };
-        self.sync_inet_addr(&snap);
+        let unspec = IpAddr::unspec(self.sk_family);
+        let mut ad = self.inet.addr.lock();
+        ad.daddr = unspec;
+        ad.dport = 0;
+        ad.rscope = 0;
+        if !ad.addr_lock {
+            ad.saddr = unspec;
+            ad.rcv_saddr = unspec;
+            ad.lscope = 0;
+        }
     }
 
     /// SO_LINGER's time in ns, if close() waits; an exiting task does
