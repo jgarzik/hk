@@ -49,6 +49,7 @@ use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, InIfaddr, inet_make_mask};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::{HashShare, Nexthop, SelectedNh};
 use crate::net::inet::route::NhExceptions;
+use crate::net::inet::rtnetlink as inet_rtnl;
 use crate::net::netlink::NlInfo;
 use crate::net::netlink::rtnetlink;
 use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
@@ -1145,7 +1146,7 @@ pub fn fib_table_insert(
     }
     let e = fib_create_info(net, cfg)?;
     let e = net.fib.insert(e, cfg.nlflags)?;
-    rtnetlink::notify_route(net, &e, rtnetlink::RTM_NEWROUTE, cfg.nl);
+    inet_rtnl::notify_route(net, &e, rtnetlink::RTM_NEWROUTE, cfg.nl);
     Ok(())
 }
 
@@ -1192,7 +1193,7 @@ pub fn fib_table_delete(
     let Some(e) = removed else {
         return Err(KernelError::NoProcess);
     };
-    rtnetlink::notify_route(net, e.item(), rtnetlink::RTM_DELROUTE, cfg.nl);
+    inet_rtnl::notify_route(net, e.item(), rtnetlink::RTM_DELROUTE, cfg.nl);
     e.defer();
     Ok(())
 }
@@ -1619,7 +1620,7 @@ fn fib_flush(_rtnl: &RtnlGuard, net: &NetNamespace, announce: usize) {
     let _ = pfsrc.try_reserve_exact(announce);
     net.fib.flush(&mut pfsrc);
     for u in pfsrc {
-        rtnetlink::notify_route(net, u.item(), rtnetlink::RTM_DELROUTE, NlInfo::default());
+        inet_rtnl::notify_route(net, u.item(), rtnetlink::RTM_DELROUTE, NlInfo::default());
         u.defer();
     }
 }

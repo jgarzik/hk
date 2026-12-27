@@ -7,9 +7,12 @@
 use super::devconf::{DevConf, ci};
 use crate::net::NetNamespace;
 use crate::net::core::device::NetDevice;
-use crate::net::netlink::attr::{Attrs, NlBuf, nlmsg_new};
+use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, nlmsg_new};
 use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy, table};
-use crate::net::netlink::{ExtAck, NlInfo, rtnetlink};
+use crate::net::netlink::rtnetlink::{
+    self, DumpCtx, DumpCursor, DumpStart, fill_netconf_dev, reply,
+};
+use crate::net::netlink::{ExtAck, NlInfo, NlSock, sflags};
 use crate::util::error::KernelError;
 
 use crate::net::uapi::{
@@ -194,4 +197,62 @@ pub fn dump_req(p: &[u8]) -> Result<(), &'static str> {
         return Err("ipv4: Invalid data after header in netconf dump request");
     }
     Ok(())
+}
+
+/// `RTM_GETNETCONF` single-entry get (`AF_INET`).
+pub(super) fn getnetconf4(
+    sk: &NlSock,
+    h: &Hdr,
+    p: &[u8],
+    _nl: NlInfo,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    let strict = sk.has_flag(sflags::STRICT_CHK);
+    reply(sk, get(sk.net(), p, strict, h.seq, sk.portid(), ext)?);
+    Ok(())
+}
+
+struct Netconf4Cursor;
+
+impl DumpCursor for Netconf4Cursor {
+    fn fill(
+        &mut self,
+        sk: &NlSock,
+        nb: &mut NlBuf<'_>,
+        ctx: &mut DumpCtx,
+    ) -> Result<bool, KernelError> {
+        let net = sk.net();
+        let (f, seq, pid) = (ctx.flags, ctx.seq, ctx.pid);
+        fill_netconf_dev(
+            net,
+            nb,
+            ctx,
+            |d| &d.in_dev().cnf,
+            &net.devconf_all,
+            &net.devconf_dflt,
+            |nb, ifindex, c| {
+                let about = About {
+                    ifindex,
+                    cnf: Some(c),
+                    which: Which::All,
+                };
+                fill(nb, about, RTM_NEWNETCONF, f, seq, pid)
+            },
+        )
+    }
+}
+
+/// Start an `RTM_GETNETCONF` dump (`AF_INET`).
+pub(super) fn dump_start_v4(
+    sk: &NlSock,
+    _h: &Hdr,
+    _family: u8,
+    p: &[u8],
+) -> Result<DumpStart, KernelError> {
+    if sk.has_flag(sflags::STRICT_CHK)
+        && let Err(m) = dump_req(p)
+    {
+        return DumpStart::bad(KernelError::InvalidArgument, m);
+    }
+    DumpStart::new(Netconf4Cursor, 0)
 }

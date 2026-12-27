@@ -9,13 +9,9 @@
 //! [`DumpCursor`] (and [`MultiFamilyCursor`] for generic `AF_UNSPEC`
 //! multi-family dumps) from the key where the previous part ended.
 
-mod addr;
 mod link;
 mod neigh;
-mod netconf;
-mod nexthop;
 mod policy;
-mod route;
 mod rule;
 
 use alloc::boxed::Box;
@@ -59,14 +55,8 @@ const RTM_MAX: u16 = 123;
 
 // Multicast groups (Linux RTNLGRP_*)
 pub const RTNLGRP_LINK: u32 = 1;
-pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
-pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
-pub const RTNLGRP_NEXTHOP: u32 = 32;
 
-pub use addr::notify_addr;
 pub use link::{notify_dellink, notify_link, rtnetlink_netdev_event};
-pub use nexthop::notify_nexthop;
-pub use route::notify_route;
 
 /// Handler flags (`RtnlHandler::flags`).
 pub(crate) const RTNL_FLAG_NONE: u32 = 0;
@@ -421,161 +411,7 @@ pub fn init() {
             None,
             Some(dump_all),
         ),
-        // Per-family handlers (temporarily registered here until moved to inet/ and inet6/)
-        rtnl_handler(
-            AF_INET,
-            RTM_NEWADDR,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(addr::newaddr),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET,
-            RTM_DELADDR,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(addr::deladdr),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET,
-            RTM_GETADDR,
-            None,
-            RTNL_FLAG_NONE,
-            None,
-            Some(addr::dump_start_v4),
-        ),
-        rtnl_handler(
-            AF_INET6,
-            RTM_NEWADDR,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(addr::newaddr6),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET6,
-            RTM_DELADDR,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(addr::deladdr6),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET6,
-            RTM_GETADDR,
-            None,
-            RTNL_FLAG_NONE,
-            None,
-            Some(addr::dump_start_v6),
-        ),
-        rtnl_handler(
-            AF_INET,
-            RTM_NEWROUTE,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(route::newroute),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET,
-            RTM_DELROUTE,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(route::delroute),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET,
-            RTM_GETROUTE,
-            None,
-            RTNL_FLAG_NONE,
-            Some(route::getroute),
-            Some(route::dump_start_v4),
-        ),
-        rtnl_handler(
-            AF_INET6,
-            RTM_NEWROUTE,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(route::newroute6),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET6,
-            RTM_DELROUTE,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(route::delroute6),
-            None,
-        ),
-        rtnl_handler(
-            AF_INET6,
-            RTM_GETROUTE,
-            None,
-            RTNL_FLAG_NONE,
-            Some(route::getroute6),
-            Some(route::dump_start_v6),
-        ),
-        rtnl_handler(
-            AF_INET,
-            RTM_GETNETCONF,
-            None,
-            RTNL_FLAG_NONE,
-            Some(netconf::getnetconf4),
-            Some(netconf::dump_start_v4),
-        ),
-        rtnl_handler(
-            AF_INET6,
-            RTM_GETNETCONF,
-            None,
-            RTNL_FLAG_NONE,
-            Some(netconf::getnetconf6),
-            Some(netconf::dump_start_v6),
-        ),
-        rtnl_handler(
-            AF_UNSPEC,
-            RTM_NEWNEXTHOP,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(nexthop::newnexthop),
-            None,
-        ),
-        rtnl_handler(
-            AF_UNSPEC,
-            RTM_DELNEXTHOP,
-            Some(CAP_NET_ADMIN),
-            RTNL_FLAG_NONE,
-            Some(nexthop::delnexthop),
-            None,
-        ),
-        rtnl_handler(
-            AF_UNSPEC,
-            RTM_GETNEXTHOP,
-            None,
-            RTNL_FLAG_NONE,
-            Some(nexthop::getnexthop),
-            Some(nexthop::dump_start),
-        ),
     ]);
-
-    rtnl_af_register(
-        AF_INET,
-        RtnlAfOps {
-            validate_link_af: crate::net::inet::devconf::validate_link_af,
-            set_link_af: crate::net::inet::devconf::set_link_af,
-        },
-    );
-    rtnl_af_register(
-        AF_INET6,
-        RtnlAfOps {
-            validate_link_af: |b, _ext| crate::net::inet6::rtnetlink::validate_link_af6(b),
-            set_link_af: |_r, _net, dev, b, _ext| {
-                crate::net::inet6::rtnetlink::set_link_af6(dev, b)
-            },
-        },
-    );
 }
 
 /// Process a buffer of requests sent to the kernel (Linux
@@ -906,7 +742,7 @@ mod tests {
 
     #[test]
     fn rtnl_handlers_table_well_formed() {
-        init();
+        crate::net::register_builtin_rtnl();
         let table = RTNL_HANDLERS.read();
         let entries: Vec<RtnlHandler> = table.iter().flatten().copied().collect();
         drop(table);
@@ -953,7 +789,7 @@ mod tests {
 
     #[test]
     fn rtnl_handlers_dispatch_v4_v6_and_fallback() {
-        init();
+        crate::net::register_builtin_rtnl();
         let doit = |fam, ty| lookup_handler(fam, ty, |h| h.doit);
         let dumpit = |fam, ty| lookup_handler(fam, ty, |h| h.dumpit);
 

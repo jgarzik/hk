@@ -1544,13 +1544,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C5 layout
 
-- **net: IPv4 code lives in shared layers, IPv6 under `net/inet6/`**
-  (C5). `net/proc.rs`, `net/core/devioctl.rs`, `net/core/sysctl.rs`, the addr,
-  route, nexthop and netconf files of `net/netlink/rtnetlink/`, the
-  `arp_event`/`ndisc_event` bodies in `net/core/dev.rs` and
-  `netif_receive_skb` carry IPv4 code, against the no-single-family
-  rule. Move the IPv4 handlers under `net/inet/` (Linux devinet.c);
-  register per-family handlers and notifier subscribers.
 - **fs: `fs/chardev.rs` mixes registry, mem devices and misc class**
   (C5). It holds the registry (Linux fs/char_dev.c), the mem devices
   (drivers/char/mem.c), the misc class and majors; `get_chardev`

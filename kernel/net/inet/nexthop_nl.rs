@@ -3,37 +3,113 @@
 
 use alloc::vec::Vec;
 
-use super::policy;
-use super::{
-    DumpCtx, DumpCursor, DumpStart, RTM_NEWNEXTHOP, RTNLGRP_NEXTHOP, reply, rtnl_announce,
-    sized_msg,
-};
 use crate::net::NetNamespace;
 use crate::net::core::rtnl;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::{self, NEXTHOP_GRP_TYPE_MPATH, Nexthop, NhConfig, NhKind};
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size, nlmsg_new};
-use crate::net::netlink::policy::{Policy, STRICT};
+use crate::net::netlink::policy::{Attr, Kind, Policy, STRICT, table, with};
+use crate::net::netlink::rtnetlink::{
+    DumpCtx, DumpCursor, DumpStart, RTM_DELNEXTHOP, RTM_GETNEXTHOP, RTM_NEWNEXTHOP, RTNL_FLAG_NONE,
+    reply, rtnl_announce, rtnl_handler, rtnl_register_many, sized_msg,
+};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock};
 use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC, RTNH_F_ONLINK};
+use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 
+pub const RTNLGRP_NEXTHOP: u32 = 32;
+
 // NHA_* (Linux include/uapi/linux/nexthop.h)
-pub(super) const NHA_ID: u16 = 1;
-pub(super) const NHA_GROUP: u16 = 2;
-pub(super) const NHA_GROUP_TYPE: u16 = 3;
-pub(super) const NHA_BLACKHOLE: u16 = 4;
-pub(super) const NHA_OIF: u16 = 5;
-pub(super) const NHA_GATEWAY: u16 = 6;
-pub(super) const NHA_GROUPS: u16 = 9;
-pub(super) const NHA_MASTER: u16 = 10;
-pub(super) const NHA_FDB: u16 = 11;
-pub(super) const NHA_OP_FLAGS: u16 = 14;
+const NHA_ID: u16 = 1;
+const NHA_GROUP: u16 = 2;
+const NHA_GROUP_TYPE: u16 = 3;
+const NHA_BLACKHOLE: u16 = 4;
+const NHA_OIF: u16 = 5;
+const NHA_GATEWAY: u16 = 6;
+const NHA_ENCAP_TYPE: u16 = 7;
+const NHA_ENCAP: u16 = 8;
+const NHA_GROUPS: u16 = 9;
+const NHA_MASTER: u16 = 10;
+const NHA_FDB: u16 = 11;
+const NHA_RES_GROUP: u16 = 12;
+const NHA_OP_FLAGS: u16 = 14;
+const NHA_HW_STATS_ENABLE: u16 = 16;
+const NHA_DST_PORT: u16 = 18;
 const NHA_OP_FLAG_RESP_GRP_RESVD_0: u32 = 1 << 1;
+/// NHA_OP_FLAG_DUMP_STATS | NHA_OP_FLAG_DUMP_HW_STATS
+const NHA_OP_FLAGS_DUMP_ALL: u64 = 3;
 
 const NHMSG_LEN: usize = 8;
 /// `sizeof(struct nexthop_grp)`
 const NH_GRP_LEN: usize = 8;
+
+static NH_NEW_POLICY: Policy = Policy::new(&with::<{ NHA_DST_PORT as usize + 1 }>(
+    table(&[
+        (NHA_ID, Kind::U32),
+        (NHA_GROUP, Kind::Binary(0)),
+        (NHA_GROUP_TYPE, Kind::U16),
+        (NHA_BLACKHOLE, Kind::Flag),
+        (NHA_OIF, Kind::U32),
+        (NHA_GATEWAY, Kind::Binary(0)),
+        (NHA_ENCAP_TYPE, Kind::U16),
+        (NHA_ENCAP, Kind::Nested(None)),
+        (NHA_FDB, Kind::Flag),
+        (NHA_RES_GROUP, Kind::Nested(None)),
+    ]),
+    &[
+        (NHA_DST_PORT, Attr::range(Kind::Be16, 1, u16::MAX as i64)),
+        (NHA_HW_STATS_ENABLE, Attr::range(Kind::U32, 0, 1)),
+    ],
+));
+
+static NH_GET_POLICY: Policy = Policy::new(&with::<{ NHA_OP_FLAGS as usize + 1 }>(
+    table(&[(NHA_ID, Kind::U32)]),
+    &[(NHA_OP_FLAGS, Attr::mask(Kind::U32, NHA_OP_FLAGS_DUMP_ALL))],
+));
+
+static NH_DEL_POLICY: Policy =
+    Policy::new(&table::<{ NHA_ID as usize + 1 }>(&[(NHA_ID, Kind::U32)]));
+
+static NH_DUMP_POLICY: Policy = Policy::new(&with::<{ NHA_OP_FLAGS as usize + 1 }>(
+    table(&[
+        (NHA_OIF, Kind::U32),
+        (NHA_GROUPS, Kind::Flag),
+        (NHA_MASTER, Kind::U32),
+        (NHA_FDB, Kind::Flag),
+    ]),
+    &[(NHA_OP_FLAGS, Attr::mask(Kind::U32, NHA_OP_FLAGS_DUMP_ALL))],
+));
+
+/// Register `RTM_{NEW,DEL,GET}NEXTHOP` rtnetlink handlers.
+pub fn init() {
+    rtnl_register_many(&[
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_NEWNEXTHOP,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(newnexthop),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_DELNEXTHOP,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(delnexthop),
+            None,
+        ),
+        rtnl_handler(
+            AF_UNSPEC,
+            RTM_GETNEXTHOP,
+            None,
+            RTNL_FLAG_NONE,
+            Some(getnexthop),
+            Some(dump_start),
+        ),
+    ]);
+}
 
 /// Dump filter for `RTM_GETNEXTHOP` (`NLM_F_DUMP`).
 #[derive(Clone, Copy, Default)]
@@ -143,13 +219,7 @@ fn parse_nh_group(data: &[u8], ext: &ExtAck) -> Result<Vec<(u32, u32)>, KernelEr
 }
 
 /// `RTM_NEWNEXTHOP` (Linux `rtm_new_nexthop`).
-pub(super) fn newnexthop(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn newnexthop(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<(), KernelError> {
     let nhm = nhmsg(p)?;
     if nhm.resvd != 0 || nhm.scope != 0 {
         ext.msg("Invalid values in ancillary header");
@@ -159,7 +229,7 @@ pub(super) fn newnexthop(
         ext.msg("Invalid nexthop flags in ancillary header");
         return Err(KernelError::InvalidArgument);
     }
-    let a = Attrs::checked(&p[NHMSG_LEN..], &policy::NH_NEW, STRICT, ext)?;
+    let a = Attrs::checked(&p[NHMSG_LEN..], &NH_NEW_POLICY, STRICT, ext)?;
     let id = a.u32(NHA_ID)?.unwrap_or(0);
 
     if a.has(NHA_FDB) {
@@ -287,27 +357,27 @@ fn nh_valid_get_del(p: &[u8], pol: &'static Policy, ext: &ExtAck) -> Result<u32,
 }
 
 /// `RTM_DELNEXTHOP` (Linux `rtm_del_nexthop`).
-pub(super) fn delnexthop(
+fn delnexthop(
     sk: &NlSock,
     _h: &Hdr,
     p: &[u8],
     nl: NlInfo,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
-    let id = nh_valid_get_del(p, &policy::NH_DEL, ext)?;
+    let id = nh_valid_get_del(p, &NH_DEL_POLICY, ext)?;
     let r = rtnl::lock();
     nexthop::nexthop_del(&r, sk.net(), id, nl)
 }
 
 /// Single `RTM_GETNEXTHOP` (Linux `rtm_get_nexthop`).
-pub(super) fn getnexthop(
+fn getnexthop(
     sk: &NlSock,
     h: &Hdr,
     p: &[u8],
     _nl: NlInfo,
     ext: &ExtAck,
 ) -> Result<(), KernelError> {
-    let id = nh_valid_get_del(p, &policy::NH_GET, ext)?;
+    let id = nh_valid_get_del(p, &NH_GET_POLICY, ext)?;
     let nh = sk.net().nexthops.find(id).ok_or(KernelError::NotFound)?;
     let sz = nexthop_nlmsg_size(&nh);
     let mut v = nlmsg_new(sz)?;
@@ -318,12 +388,7 @@ pub(super) fn getnexthop(
 }
 
 /// Start an `RTM_GETNEXTHOP` dump (Linux `rtm_dump_nexthop`).
-pub(super) fn dump_start(
-    _sk: &NlSock,
-    _h: &Hdr,
-    family: u8,
-    p: &[u8],
-) -> Result<DumpStart, KernelError> {
+fn dump_start(_sk: &NlSock, _h: &Hdr, family: u8, p: &[u8]) -> Result<DumpStart, KernelError> {
     if p.len() < NHMSG_LEN {
         return DumpStart::new(
             NexthopCursor {
@@ -342,7 +407,7 @@ pub(super) fn dump_start(
         if nhm.protocol != 0 || nhm.resvd != 0 || nhm.scope != 0 || nhm.flags != 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let a = Attrs::checked(&p[NHMSG_LEN..], &policy::NH_DUMP, STRICT, &ext)?;
+        let a = Attrs::checked(&p[NHMSG_LEN..], &NH_DUMP_POLICY, STRICT, &ext)?;
         if a.has(NHA_MASTER) {
             return Ok(NhFilter {
                 family: 255,

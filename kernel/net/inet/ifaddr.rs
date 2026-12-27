@@ -42,6 +42,7 @@ use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::netconf;
+use crate::net::inet::rtnetlink as inet_rtnl;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
 use crate::sync::IrqSpinlock;
@@ -665,7 +666,7 @@ pub fn inet_insert_ifa(
         list.insert_after(Arc::clone(&ifa), |x| core::ptr::eq(x, last_primary));
     }
     hash_chain(&ifa).push_back(Arc::clone(&ifa));
-    rtnetlink::notify_addr(net, dev, &ifa, rtnetlink::RTM_NEWADDR, nl);
+    inet_rtnl::notify_addr(net, dev, &ifa, rtnetlink::RTM_NEWADDR, nl);
     fib::fib_add_ifaddr(rtnl, net, dev, &ifa);
     // Linux fib_inetaddr_event NETDEV_UP: recover multipath hops marked dead
     // when the device lost its last address while staying UP.
@@ -736,7 +737,7 @@ fn inet_unlink_ifa(
     let Some(gone) = ifa_unlink(dev, pick) else {
         return false;
     };
-    rtnetlink::notify_addr(net, dev, gone.ifa(), rtnetlink::RTM_DELADDR, nl);
+    inet_rtnl::notify_addr(net, dev, gone.ifa(), rtnetlink::RTM_DELADDR, nl);
     fib::fib_inetaddr_down(rtnl, net, dev, gone.ifa());
     addr_genid_bump(net);
     gone.free();
@@ -804,7 +805,7 @@ fn inet_del_ifa_inner(
         inet_unlink_ifa(rtnl, net, dev, |x| core::ptr::eq(x, ifa), nl);
         if let Some(prom) = secs.first() {
             prom.set_flags(prom.flags() & !IFA_F_SECONDARY);
-            rtnetlink::notify_addr(net, dev, prom, rtnetlink::RTM_NEWADDR, nl);
+            inet_rtnl::notify_addr(net, dev, prom, rtnetlink::RTM_NEWADDR, nl);
             for s in &secs {
                 fib::fib_add_ifaddr(rtnl, net, dev, s);
             }
@@ -850,7 +851,7 @@ pub fn inet_replace_ifa(
         x.set_rt_priority(new.rt_priority());
     }
     x.set_proto(new.proto());
-    rtnetlink::notify_addr(net, dev, &x, rtnetlink::RTM_NEWADDR, nl);
+    inet_rtnl::notify_addr(net, dev, &x, rtnetlink::RTM_NEWADDR, nl);
     if let Some(delay) = x.next_event_ms(monotonic_ms()) {
         schedule_lifetime_check(delay);
     }
@@ -1011,7 +1012,7 @@ pub fn inetdev_changename(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice)
             }
         }
         ifa.set_label(rtnl, IfaLabel(new_buf));
-        rtnetlink::notify_addr(net, dev, ifa, rtnetlink::RTM_NEWADDR, NlInfo::default());
+        inet_rtnl::notify_addr(net, dev, ifa, rtnetlink::RTM_NEWADDR, NlInfo::default());
     }
     let i = dev.in_dev();
     i.sysctl_unregister();
@@ -1090,7 +1091,7 @@ fn check_lifetimes() {
                     && (flags & IFA_F_DEPRECATED) == 0
                 {
                     ifa.set_flags(flags | IFA_F_DEPRECATED);
-                    rtnetlink::notify_addr(
+                    inet_rtnl::notify_addr(
                         &net,
                         &dev,
                         &ifa,

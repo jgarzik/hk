@@ -109,6 +109,15 @@ pub(crate) fn register_builtin_notifiers() {
     });
 }
 
+/// Register core and per-family NETLINK_ROUTE handlers and `IFLA_AF_SPEC`
+/// callbacks in deterministic order (`AF_INET` before `AF_INET6`).
+pub(crate) fn register_builtin_rtnl() {
+    netlink::rtnetlink::init();
+    inet::rtnetlink::init();
+    inet::nexthop_nl::init();
+    inet6::rtnetlink::init();
+}
+
 /// Initialize the network subsystem
 pub fn init() {
     core::dev::net_dev_init();
@@ -119,7 +128,7 @@ pub fn init() {
     unix::sysctl_init();
     register_builtin_notifiers();
     netlink::init();
-    netlink::rtnetlink::init();
+    register_builtin_rtnl();
     core::link_watch::init();
     core::netns::net_ns_init();
     netlink::genetlink::init();

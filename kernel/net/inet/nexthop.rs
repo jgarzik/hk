@@ -19,6 +19,7 @@ use crate::net::core::device::NetDevice;
 use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet::fib;
 use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet::nexthop_nl;
 use crate::net::inet::route::NhExceptions;
 use crate::net::netlink::{NlInfo, rtnetlink};
 use crate::net::uapi::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTNH_F_ONLINK, RouteType};
@@ -546,7 +547,7 @@ pub fn nexthop_add(
         // Drop the previous Arc<NhKind> outside the leaf spinlock.
         let old = core::mem::replace(&mut *existing.inner.write(), new_kind);
         drop(old);
-        rtnetlink::notify_nexthop(net, &existing, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
+        nexthop_nl::notify_nexthop(net, &existing, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
         return Ok(existing);
     }
 
@@ -567,7 +568,7 @@ pub fn nexthop_add(
         .entries
         .insert_before(Arc::clone(&nh), |x| x.id > id);
     net.nexthops.base_seq_inc();
-    rtnetlink::notify_nexthop(net, &nh, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
+    nexthop_nl::notify_nexthop(net, &nh, rtnetlink::RTM_NEWNEXTHOP, cfg.nl);
     Ok(nh)
 }
 
@@ -645,7 +646,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
             // Drop the previous Arc<NhKind> outside the leaf spinlock.
             let old = core::mem::replace(&mut *grp_nh.inner.write(), updated);
             drop(old);
-            rtnetlink::notify_nexthop(net, &grp_nh, rtnetlink::RTM_NEWNEXTHOP, NlInfo::default());
+            nexthop_nl::notify_nexthop(net, &grp_nh, rtnetlink::RTM_NEWNEXTHOP, NlInfo::default());
         }
     }
 
@@ -655,7 +656,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
     // 4. Unlink `nh` from the table, notify `RTM_DELNEXTHOP`, defer RCU free.
     if let Some(unlinked) = net.nexthops.entries.remove_first(|x| x.id == id) {
         net.nexthops.base_seq_inc();
-        rtnetlink::notify_nexthop(net, unlinked.item(), rtnetlink::RTM_DELNEXTHOP, nl);
+        nexthop_nl::notify_nexthop(net, unlinked.item(), rtnetlink::RTM_DELNEXTHOP, nl);
         unlinked.defer();
     }
 }

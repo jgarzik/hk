@@ -1,33 +1,48 @@
-//! `RTM_{NEW,DEL,GET}ROUTE` handlers, IPv4/IPv6 route dump cursors, and
-//! IPv4 route serialization/notification (Linux `net/ipv4/fib_frontend.c`,
-//! `net/ipv4/route.c`, delegating IPv6 specifics to `net::inet6::rtnetlink`).
+//! `AF_INET` `NETLINK_ROUTE` handlers (Linux `net/ipv4/devinet.c`,
+//! `net/ipv4/fib_frontend.c`, `net/ipv4/route.c`).
+//!
+//! Handles `RTM_{NEW,DEL,GET}ADDR`, `RTM_{NEW,DEL,GET}ROUTE`,
+//! `RTM_GETNETCONF` (via `net::inet::netconf`), and `IFLA_AF_SPEC`
+//! (`AF_INET`, via `net::inet::devconf`) for IPv4.
 
 use alloc::vec::Vec;
 
-use super::policy;
-use super::{
-    DumpCtx, DumpCursor, DumpStart, RTM_NEWROUTE, RTNLGRP_IPV4_ROUTE, reply, rtnl_announce,
-    sized_msg,
-};
 use crate::net::NetNamespace;
 use crate::net::core::device::NetDevice;
 use crate::net::core::rtnl;
+use crate::net::inet::devconf;
 use crate::net::inet::fib::{self, FibConfig, FibEntry, FibNhCfg, FlowKey};
-use crate::net::inet::ifaddr;
+use crate::net::inet::ifaddr::{self, IfaLabel, InIfaddr};
 use crate::net::inet::ipv4::Ipv4Addr;
+use crate::net::inet::netconf;
 use crate::net::inet::nexthop::NhKind;
 use crate::net::inet::route;
-use crate::net::inet6::rtnetlink as inet6_rtnl;
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, align, attr_size, msg_size, nlmsg_new};
-use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
+use crate::net::netlink::policy::{DEPRECATED_STRICT, Kind, LIBERAL, Policy, table};
+use crate::net::netlink::rtnetlink::{
+    DumpCtx, DumpCursor, DumpStart, RTM_DELADDR, RTM_DELROUTE, RTM_GETADDR, RTM_GETROUTE,
+    RTM_NEWADDR, RTM_NEWROUTE, RTNL_FLAG_NONE, RtnlAfOps, reply, rtnl_af_register, rtnl_announce,
+    rtnl_handler, rtnl_register_many, sized_msg,
+};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
 use crate::net::uapi::{
-    AF_INET, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, RT_TABLE_MAIN, RTA_CACHEINFO, RTA_DPORT,
-    RTA_DST, RTA_GATEWAY, RTA_IIF, RTA_IP_PROTO, RTA_MARK, RTA_MAX, RTA_MULTIPATH, RTA_NH_ID,
-    RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SPORT, RTA_SRC, RTA_TABLE, RTA_UID, RTNH_F_DEAD,
-    RouteType,
+    AF_INET, IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_FLAGS, IFA_LABEL, IFA_LOCAL, IFA_MAX,
+    IFA_PROTO, IFA_RT_PRIORITY, IFA_TARGET_NETNSID, IFNAMSIZ, INFINITY_LIFE_TIME, IPPROTO_ICMP,
+    IPPROTO_TCP, IPPROTO_UDP, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_MAIN, RTA_CACHEINFO, RTA_DPORT,
+    RTA_DST, RTA_ENCAP, RTA_ENCAP_TYPE, RTA_FLOW, RTA_GATEWAY, RTA_IIF, RTA_IP_PROTO, RTA_MARK,
+    RTA_MAX, RTA_METRICS, RTA_MULTIPATH, RTA_NH_ID, RTA_OIF, RTA_PREFSRC, RTA_PRIORITY, RTA_SPORT,
+    RTA_SRC, RTA_TABLE, RTA_UID, RTM_GETNETCONF, RTNH_F_DEAD, RouteType,
 };
+use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
+
+pub const RTNLGRP_IPV4_IFADDR: u32 = 5;
+pub const RTNLGRP_IPV4_ROUTE: u32 = 7;
+
+const IFADDRMSG_LEN: usize = 8;
+const RTMSG_LEN: usize = 12;
+/// `sizeof(struct rtnexthop)`
+const RTNH_LEN: usize = 8;
 
 const RTM_F_CLONED: u32 = 0x200;
 const RTM_F_PREFIX: u32 = 0x800;
@@ -35,13 +50,418 @@ const RTM_F_LOOKUP_TABLE: u32 = 0x1000;
 const RTM_F_FIB_MATCH: u32 = 0x2000;
 const RT_TABLE_COMPAT: u8 = 252;
 
-const RTMSG_LEN: usize = 12;
-/// `sizeof(struct rtnexthop)`
-pub(super) const RTNH_LEN: usize = 8;
-
 /// Linux `INVALID_UID`: default UID for input route lookups (`RTA_IIF != 0`)
 /// when `RTA_UID` is omitted (Linux `inet_rtm_getroute`).
 const INVALID_UID: u32 = u32::MAX;
+
+const IFNAME: Kind = Kind::Str(IFNAMSIZ as u16 - 1);
+
+/// Linux `ifa_ipv4_policy`.
+static ADDR_POLICY: Policy = Policy::new(&table::<{ IFA_MAX as usize + 1 }>(&[
+    (IFA_LOCAL, Kind::U32),
+    (IFA_ADDRESS, Kind::U32),
+    (IFA_BROADCAST, Kind::U32),
+    (IFA_LABEL, IFNAME),
+    // sizeof(struct ifa_cacheinfo)
+    (IFA_CACHEINFO, Kind::Unspec(16)),
+    (IFA_FLAGS, Kind::U32),
+    (IFA_RT_PRIORITY, Kind::U32),
+    (IFA_TARGET_NETNSID, Kind::S32),
+    (IFA_PROTO, Kind::U8),
+]));
+
+/// Linux `rtm_ipv4_policy`.
+static ROUTE_POLICY: Policy = Policy {
+    strict_from: RTA_DPORT + 1,
+    attrs: &table::<{ RTA_MAX as usize + 1 }>(&[
+        (RTA_DST, Kind::U32),
+        (RTA_SRC, Kind::U32),
+        (RTA_IIF, Kind::U32),
+        (RTA_OIF, Kind::U32),
+        (RTA_GATEWAY, Kind::U32),
+        (RTA_PRIORITY, Kind::U32),
+        (RTA_PREFSRC, Kind::U32),
+        (RTA_METRICS, Kind::Nested(None)),
+        (RTA_MULTIPATH, Kind::Unspec(RTNH_LEN as u16)),
+        (RTA_FLOW, Kind::U32),
+        (RTA_ENCAP_TYPE, Kind::U16),
+        (RTA_ENCAP, Kind::Nested(None)),
+        (RTA_UID, Kind::U32),
+        (RTA_MARK, Kind::U32),
+        (RTA_TABLE, Kind::U32),
+        (RTA_IP_PROTO, Kind::U8),
+        (RTA_SPORT, Kind::U16),
+        (RTA_DPORT, Kind::U16),
+        (RTA_NH_ID, Kind::U32),
+    ]),
+};
+
+/// Register `AF_INET` rtnetlink handlers and `IFLA_AF_SPEC` callbacks.
+pub fn init() {
+    rtnl_af_register(
+        AF_INET,
+        RtnlAfOps {
+            validate_link_af: devconf::validate_link_af,
+            set_link_af: devconf::set_link_af,
+        },
+    );
+    rtnl_register_many(&[
+        rtnl_handler(
+            AF_INET,
+            RTM_NEWADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(newaddr),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_DELADDR,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(deladdr),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETADDR,
+            None,
+            RTNL_FLAG_NONE,
+            None,
+            Some(dump_start_addr4),
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_NEWROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(newroute),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_DELROUTE,
+            Some(CAP_NET_ADMIN),
+            RTNL_FLAG_NONE,
+            Some(delroute),
+            None,
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETROUTE,
+            None,
+            RTNL_FLAG_NONE,
+            Some(getroute),
+            Some(dump_start_route4),
+        ),
+        rtnl_handler(
+            AF_INET,
+            RTM_GETNETCONF,
+            None,
+            RTNL_FLAG_NONE,
+            Some(netconf::getnetconf4),
+            Some(netconf::dump_start_v4),
+        ),
+    ]);
+}
+
+// =========================================================================
+// Addresses (RTM_{NEW,DEL,GET}ADDR)
+// =========================================================================
+
+/// `struct ifaddrmsg` fields
+struct IfAddrMsg {
+    prefixlen: u8,
+    flags: u8,
+    scope: u8,
+    index: u32,
+}
+
+fn ifaddrmsg(p: &[u8]) -> Result<IfAddrMsg, KernelError> {
+    if p.len() < IFADDRMSG_LEN {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(IfAddrMsg {
+        prefixlen: p[1],
+        flags: p[2],
+        scope: p[3],
+        index: u32::from_ne_bytes([p[4], p[5], p[6], p[7]]),
+    })
+}
+
+/// IPv4 address dump request parser (Linux `inet_valid_dump_ifaddr_req` when strict).
+fn parse_addr_dump(
+    net: &NetNamespace,
+    p: &[u8],
+    strict: bool,
+) -> Result<(u32, u16), (KernelError, Option<&'static str>)> {
+    use KernelError::InvalidArgument as E;
+    if !strict {
+        return Ok((0, 0));
+    }
+    let Ok(ifm) = ifaddrmsg(p) else {
+        return Err((E, Some("ipv4: Invalid header for address dump request")));
+    };
+    if ifm.prefixlen != 0 || ifm.flags != 0 || ifm.scope != 0 {
+        return Err((
+            E,
+            Some("ipv4: Invalid values in header for address dump request"),
+        ));
+    }
+    let extra = if ifm.index != 0 {
+        NLM_F_DUMP_FILTERED
+    } else {
+        0
+    };
+    let ext = ExtAck::default();
+    match Attrs::checked(&p[IFADDRMSG_LEN..], &ADDR_POLICY, DEPRECATED_STRICT, &ext) {
+        Err(e) => return Err((e, ext.get_msg())),
+        Ok(a) if a.has(IFA_TARGET_NETNSID) => {
+            return Err((E, Some("ipv4: Invalid target network namespace id")));
+        }
+        Ok(a) if (1..=IFA_MAX).any(|t| a.has(t)) => {
+            return Err((E, Some("ipv4: Unsupported attribute in dump request")));
+        }
+        Ok(_) => {}
+    }
+    if ifm.index != 0 && net.dev_get_by_index(ifm.index).is_none() {
+        return Err((KernelError::NoDevice, None));
+    }
+    Ok((ifm.index, extra))
+}
+
+struct Addr4Cursor {
+    only: u32,
+}
+
+impl DumpCursor for Addr4Cursor {
+    fn fill(
+        &mut self,
+        sk: &NlSock,
+        nb: &mut NlBuf<'_>,
+        ctx: &mut DumpCtx,
+    ) -> Result<bool, KernelError> {
+        let net = sk.net();
+        let (f, seq, pid, only) = (ctx.flags, ctx.seq, ctx.pid, self.only);
+        let g = crate::sync::rcu::read_lock();
+        if only == 0 {
+            ctx.base_seq = ifaddr::inet_base_seq(net);
+        }
+        let addrs = net
+            .devices_rcu(&g)
+            .filter(|d| only == 0 || d.ifindex() == only)
+            .flat_map(|d| d.in_dev().addrs(&g).map(move |a| (d, a)))
+            .map(|(d, a)| ([d.ifindex(), 0, 0, 0], (d, a)));
+        ctx.take(nb, addrs, |nb, (d, a)| {
+            fill_addr(nb, d, a, RTM_NEWADDR, f, seq, pid)
+        })
+    }
+}
+
+fn dump_start_addr4(
+    sk: &NlSock,
+    _h: &Hdr,
+    _family: u8,
+    p: &[u8],
+) -> Result<DumpStart, KernelError> {
+    match parse_addr_dump(sk.net(), p, sk.has_flag(sflags::STRICT_CHK)) {
+        Ok((only, extra)) => DumpStart::new(Addr4Cursor { only }, extra),
+        Err((e, m)) => DumpStart::error(e, m),
+    }
+}
+
+/// Largest address message (Linux `inet_nlmsg_size`): `IFA_ADDRESS`,
+/// `IFA_LOCAL`, `IFA_BROADCAST`, `IFA_LABEL`, `IFA_PROTO`, `IFA_FLAGS`,
+/// `IFA_RT_PRIORITY`, and `IFA_CACHEINFO`.
+const ADDR_NLMSG_SIZE: usize = msg_size(IFADDRMSG_LEN)
+    + attr_size(4) * 3
+    + attr_size(IFNAMSIZ)
+    + attr_size(1)
+    + attr_size(4)
+    + attr_size(4)
+    + attr_size(16);
+
+/// An `RTM_NEWADDR`/`DELADDR` message in `nb` (Linux `inet_fill_ifaddr`):
+/// `EMSGSIZE`, nothing left behind, if it does not fit.
+fn fill_addr(
+    nb: &mut NlBuf<'_>,
+    dev: &NetDevice,
+    ifa: &InIfaddr,
+    ty: u16,
+    flags: u16,
+    seq: u32,
+    pid: u32,
+) -> Result<(), KernelError> {
+    let ifa_flags = ifa.flags();
+    let mut h = [0u8; IFADDRMSG_LEN];
+    h[0] = AF_INET as u8;
+    h[1] = ifa.prefixlen;
+    h[2] = ifa_flags as u8;
+    h[3] = ifa.scope;
+    h[4..8].copy_from_slice(&dev.ifindex().to_ne_bytes());
+    let m = nb.msg_put(ty, flags, seq, pid, &h)?;
+    match addr_attrs(nb, ifa, ifa_flags) {
+        Ok(()) => {
+            nb.msg_end(m);
+            Ok(())
+        }
+        Err(e) => {
+            nb.msg_cancel(m);
+            Err(e)
+        }
+    }
+}
+
+/// An address's attributes (`inet_fill_ifaddr`'s `nla_puts`).
+fn addr_attrs(nb: &mut NlBuf<'_>, ifa: &InIfaddr, flags: u32) -> Result<(), KernelError> {
+    nb.put(IFA_ADDRESS, &ifa.address.to_be_bytes())?;
+    nb.put(IFA_LOCAL, &ifa.local.to_be_bytes())?;
+    if !ifa.broadcast.is_unspecified() {
+        nb.put(IFA_BROADCAST, &ifa.broadcast.to_be_bytes())?;
+    }
+    let label_val = ifa.label();
+    let label = label_val.as_str().as_bytes();
+    let mut l = [0u8; IFNAMSIZ];
+    l[..label.len()].copy_from_slice(label);
+    nb.put(IFA_LABEL, &l[..=label.len()])?;
+    let proto = ifa.proto();
+    if proto != 0 {
+        nb.put(IFA_PROTO, &[proto])?;
+    }
+    nb.put_u32(IFA_FLAGS, flags)?;
+    let prio = ifa.rt_priority();
+    if prio != 0 {
+        nb.put_u32(IFA_RT_PRIORITY, prio)?;
+    }
+    let (pref, valid, cstamp, tstamp) = ifa.cacheinfo();
+    let mut ci = [0u8; 16];
+    ci[0..4].copy_from_slice(&pref.to_ne_bytes());
+    ci[4..8].copy_from_slice(&valid.to_ne_bytes());
+    ci[8..12].copy_from_slice(&cstamp.to_ne_bytes());
+    ci[12..16].copy_from_slice(&tstamp.to_ne_bytes());
+    nb.put(IFA_CACHEINFO, &ci)
+}
+
+/// Announce an IPv4 address change to `RTNLGRP_IPV4_IFADDR` (Linux `rtmsg_ifa`).
+pub fn notify_addr(net: &NetNamespace, dev: &NetDevice, ifa: &InIfaddr, ty: u16, nl: NlInfo) {
+    let m = sized_msg(ADDR_NLMSG_SIZE, |nb| {
+        fill_addr(nb, dev, ifa, ty, 0, nl.seq, nl.portid)
+    });
+    rtnl_announce(net, m, RTNLGRP_IPV4_IFADDR, nl);
+}
+
+struct IfaAttrs<'a> {
+    local: Option<Ipv4Addr>,
+    address: Option<Ipv4Addr>,
+    broadcast: Option<Ipv4Addr>,
+    label: Option<&'a str>,
+    flags: Option<u32>,
+    cacheinfo: Option<(u32, u32)>,
+    rt_priority: Option<u32>,
+    proto: Option<u8>,
+}
+
+fn ifa_attrs<'a>(a: &Attrs<'a>) -> Result<IfaAttrs<'a>, KernelError> {
+    let cacheinfo = a.min(IFA_CACHEINFO, 16)?.map(|ci| {
+        let w = |o: usize| u32::from_ne_bytes([ci[o], ci[o + 1], ci[o + 2], ci[o + 3]]);
+        (w(0), w(4))
+    });
+    Ok(IfaAttrs {
+        address: a.in_addr(IFA_ADDRESS)?,
+        local: a.in_addr(IFA_LOCAL)?,
+        label: a.str(IFA_LABEL, IFNAMSIZ)?,
+        broadcast: a.in_addr(IFA_BROADCAST)?,
+        cacheinfo,
+        flags: a.u32(IFA_FLAGS)?,
+        rt_priority: a.u32(IFA_RT_PRIORITY)?,
+        proto: a.u8(IFA_PROTO)?,
+    })
+}
+
+/// `RTM_NEWADDR` (`AF_INET`, Linux `inet_rtm_newaddr`).
+fn newaddr(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<(), KernelError> {
+    let ifm = ifaddrmsg(p)?;
+    let a = Attrs::checked(&p[IFADDRMSG_LEN..], &ADDR_POLICY, LIBERAL, ext)?;
+    let at = ifa_attrs(&a)?;
+    if ifm.prefixlen > 32 {
+        ext.msg("ipv4: Invalid prefix length");
+        return Err(KernelError::InvalidArgument);
+    }
+    let Some(local) = at.local else {
+        ext.msg("ipv4: Local address is not supplied");
+        return Err(KernelError::InvalidArgument);
+    };
+    if let Some((prefered, valid)) = at.cacheinfo
+        && (valid == 0 || prefered > valid)
+    {
+        ext.msg("ipv4: address lifetime invalid");
+        return Err(KernelError::InvalidArgument);
+    }
+    if local.is_unspecified() {
+        return Ok(());
+    }
+    let net = sk.net();
+    let r = rtnl::lock();
+    let Some(dev) = net.dev_get_by_index(ifm.index) else {
+        ext.msg("ipv4: Device not found");
+        return Err(KernelError::NoDevice);
+    };
+    ifaddr::devconf_setall(&dev);
+    let mut ifa = InIfaddr::new(local, ifm.prefixlen, &dev.name());
+    ifa.address = at.address.unwrap_or(local);
+    ifa.set_flags(at.flags.unwrap_or(u32::from(ifm.flags)));
+    let (pref, valid) = at
+        .cacheinfo
+        .unwrap_or((INFINITY_LIFE_TIME, INFINITY_LIFE_TIME));
+    ifa.set_lifetime(pref, valid);
+    ifa.scope = ifm.scope;
+    if let Some(b) = at.broadcast {
+        ifa.broadcast = b;
+    }
+    if let Some(l) = at.label {
+        ifa.init_label(IfaLabel::new(l));
+    }
+    ifa.set_rt_priority(at.rt_priority.unwrap_or(0));
+    ifa.set_proto(at.proto.unwrap_or(0));
+    if ifaddr::find_matching_ifa(&dev, &ifa).is_none() {
+        ifaddr::inet_insert_ifa(&r, net, &dev, ifa, nl, Some(ext))?;
+    } else if h.flags & NLM_F_EXCL != 0 || h.flags & NLM_F_REPLACE == 0 {
+        ext.msg("ipv4: Address already assigned");
+        return Err(KernelError::AlreadyExists);
+    } else {
+        ifaddr::inet_replace_ifa(&r, net, &dev, &ifa, nl);
+    }
+    Ok(())
+}
+
+/// `RTM_DELADDR` (`AF_INET`, Linux `inet_rtm_deladdr`).
+fn deladdr(sk: &NlSock, _h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<(), KernelError> {
+    let ifm = ifaddrmsg(p)?;
+    let a = Attrs::checked(&p[IFADDRMSG_LEN..], &ADDR_POLICY, LIBERAL, ext)?;
+    let at = ifa_attrs(&a)?;
+    let (local, label, address) = (at.local, at.label, at.address);
+    let net = sk.net();
+    let r = rtnl::lock();
+    let Some(dev) = net.dev_get_by_index(ifm.index) else {
+        ext.msg("ipv4: Device not found");
+        return Err(KernelError::NoDevice);
+    };
+    let victim = dev.in_dev().ifa_list.find(|x| {
+        local.is_none_or(|l| l == x.local)
+            && label.is_none_or(|l| l == x.label().as_str())
+            && address.is_none_or(|ad| ifm.prefixlen == x.prefixlen && x.matches(ad))
+    });
+    let Some(ifa) = victim else {
+        ext.msg("ipv4: Address not found");
+        return Err(KernelError::AddressNotAvailable);
+    };
+    ifaddr::inet_del_ifa(&r, net, &dev, &ifa, nl);
+    Ok(())
+}
+
+// =========================================================================
+// Routes (RTM_{NEW,DEL,GET}ROUTE)
+// =========================================================================
 
 /// `struct rtmsg` fields
 struct RtMsg {
@@ -80,15 +500,6 @@ fn route_pos(table: u32, e: &FibEntry) -> [u32; 4] {
     ]
 }
 
-fn route6_pos(table: u32, dst_len: u8) -> [u32; 4] {
-    [
-        fib::table_pos(table),
-        128 - u32::from(dst_len.min(128)),
-        0,
-        0,
-    ]
-}
-
 /// What a route dump lists (Linux `struct fib_dump_filter`); 0 is any.
 #[derive(Clone, Copy, Default)]
 struct RouteFilter {
@@ -105,12 +516,6 @@ impl RouteFilter {
         (self.protocol == 0 || e.protocol == self.protocol)
             && (self.rtype == 0 || e.rtype as u8 == self.rtype)
             && (self.oif == 0 || e.uses_oif(self.oif))
-    }
-
-    fn matches6(&self, e: &crate::net::inet6::fib::Fib6Entry) -> bool {
-        (self.protocol == 0 || e.proto == self.protocol)
-            && (self.rtype == 0 || e.rtype as u8 == self.rtype)
-            && (self.oif == 0 || e.dev.as_ref().is_some_and(|d| d.ifindex() == self.oif))
     }
 }
 
@@ -136,36 +541,6 @@ impl DumpCursor for Route4Cursor {
             .filter(|(_, e)| rf.matches(e));
         ctx.take(nb, rts, |nb, e| {
             fill_route(nb, e, RTM_NEWROUTE, f, seq, pid)
-        })
-    }
-}
-
-struct Route6Cursor {
-    filter: RouteFilter,
-}
-
-impl DumpCursor for Route6Cursor {
-    fn fill(
-        &mut self,
-        sk: &NlSock,
-        nb: &mut NlBuf<'_>,
-        ctx: &mut DumpCtx,
-    ) -> Result<bool, KernelError> {
-        let net = sk.net();
-        let (f, seq, pid, rf) = (ctx.flags, ctx.seq, ctx.pid, self.filter);
-        let g = crate::sync::rcu::read_lock();
-        let rts6 = net
-            .fib6
-            .tables(&g)
-            .filter(|t| rf.table == 0 || t.id == rf.table)
-            .flat_map(|t| {
-                t.entries(&g)
-                    .filter(|e| !e.is_dead())
-                    .filter(move |e| rf.matches6(e))
-                    .map(move |e| (route6_pos(t.id, e.dst_len), e))
-            });
-        ctx.take(nb, rts6, |nb, e| {
-            inet6_rtnl::fill_route6(nb, e, RTM_NEWROUTE, f, seq, pid)
         })
     }
 }
@@ -223,7 +598,7 @@ fn fib_dump_req(net: &NetNamespace, p: &[u8], ext: &ExtAck) -> Result<RouteFilte
         ext.msg("Invalid flags for FIB dump request");
         return Err(E);
     }
-    let a = Attrs::checked(&p[RTMSG_LEN..], &policy::ROUTE, DEPRECATED_STRICT, ext)?;
+    let a = Attrs::checked(&p[RTMSG_LEN..], &ROUTE_POLICY, DEPRECATED_STRICT, ext)?;
     let mut rf = RouteFilter {
         table: u32::from(rtm.table),
         protocol: rtm.protocol,
@@ -246,7 +621,7 @@ fn fib_dump_req(net: &NetNamespace, p: &[u8], ext: &ExtAck) -> Result<RouteFilte
     Ok(rf)
 }
 
-pub(super) fn dump_start_v4(
+fn dump_start_route4(
     sk: &NlSock,
     _h: &Hdr,
     family: u8,
@@ -256,19 +631,6 @@ pub(super) fn dump_start_v4(
         ParsedRouteDump::Empty => DumpStart::empty(),
         ParsedRouteDump::Bad(e, m) => DumpStart::error(e, m),
         ParsedRouteDump::Filter(filter, extra) => DumpStart::new(Route4Cursor { filter }, extra),
-    }
-}
-
-pub(super) fn dump_start_v6(
-    sk: &NlSock,
-    _h: &Hdr,
-    family: u8,
-    p: &[u8],
-) -> Result<DumpStart, KernelError> {
-    match parse_route_dump(sk.net(), family, p, sk.has_flag(sflags::STRICT_CHK)) {
-        ParsedRouteDump::Empty => DumpStart::empty(),
-        ParsedRouteDump::Bad(e, m) => DumpStart::error(e, m),
-        ParsedRouteDump::Filter(filter, extra) => DumpStart::new(Route6Cursor { filter }, extra),
     }
 }
 
@@ -326,7 +688,7 @@ fn parse_multipath(mut mp: &[u8], ext: &ExtAck) -> Result<Vec<FibNhCfg>, KernelE
 /// Request -> fib config (Linux `rtm_to_fib_config`).
 fn fib_config(h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<FibConfig, KernelError> {
     let rtm = rtmsg(p)?;
-    let a = Attrs::checked(&p[RTMSG_LEN..], &policy::ROUTE, LIBERAL, ext)?;
+    let a = Attrs::checked(&p[RTMSG_LEN..], &ROUTE_POLICY, LIBERAL, ext)?;
     let nh_id = a.u32(RTA_NH_ID)?.unwrap_or(0);
     let multipath = match a.get(RTA_MULTIPATH) {
         Some(mp) => parse_multipath(mp, ext)?,
@@ -365,13 +727,7 @@ fn fib_config(h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<FibConfig, 
     Ok(cfg)
 }
 
-pub(super) fn newroute(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn newroute(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<(), KernelError> {
     let cfg = fib_config(h, p, nl, ext)?;
     let r = rtnl::lock();
     fib::fib_table_insert(&r, sk.net(), &cfg)?;
@@ -379,47 +735,10 @@ pub(super) fn newroute(
     Ok(())
 }
 
-pub(super) fn delroute(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn delroute(sk: &NlSock, h: &Hdr, p: &[u8], nl: NlInfo, ext: &ExtAck) -> Result<(), KernelError> {
     let cfg = fib_config(h, p, nl, ext)?;
     let r = rtnl::lock();
     fib::fib_table_delete(&r, sk.net(), &cfg)
-}
-
-pub(super) fn newroute6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
-    inet6_rtnl::newroute6(sk, h, p, nl, ext)
-}
-
-pub(super) fn delroute6(
-    sk: &NlSock,
-    _h: &Hdr,
-    p: &[u8],
-    nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
-    inet6_rtnl::delroute6(sk, p, nl, ext)
-}
-
-pub(super) fn getroute6(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    _nl: NlInfo,
-    _ext: &ExtAck,
-) -> Result<(), KernelError> {
-    reply(sk, inet6_rtnl::getroute6(sk, h, p)?);
-    Ok(())
 }
 
 /// Compute buffer size for one route message (Linux `fib_nlmsg_size`).
@@ -504,7 +823,7 @@ fn fill_route_tb(
 }
 
 fn carrier_flags(dev: &NetDevice) -> u32 {
-    crate::net::inet::fib::linkdown_flags(dev, !dev.carrier_ok())
+    fib::linkdown_flags(dev, !dev.carrier_ok())
 }
 
 /// Append one `struct rtnexthop` (plus optional nested `RTA_GATEWAY`) to `nb`.
@@ -656,15 +975,9 @@ fn lookup_table(flags: u32, hit: u32) -> u32 {
 /// `RTM_GETROUTE` for one IPv4 destination (`ip route get`; Linux
 /// `inet_rtm_getroute`, supporting both output routes and `RTA_IIF` input
 /// route simulation).
-pub(super) fn getroute(
-    sk: &NlSock,
-    h: &Hdr,
-    p: &[u8],
-    _nl: NlInfo,
-    ext: &ExtAck,
-) -> Result<(), KernelError> {
+fn getroute(sk: &NlSock, h: &Hdr, p: &[u8], _nl: NlInfo, ext: &ExtAck) -> Result<(), KernelError> {
     let rtm = rtmsg(p)?;
-    let a = Attrs::checked(&p[RTMSG_LEN..], &policy::ROUTE, LIBERAL, ext)?;
+    let a = Attrs::checked(&p[RTMSG_LEN..], &ROUTE_POLICY, LIBERAL, ext)?;
     let iif = a.u32(RTA_IIF)?.unwrap_or(0);
     let dst = a.in_addr(RTA_DST)?.unwrap_or_default();
     let src = a.in_addr(RTA_SRC)?.unwrap_or_default();
