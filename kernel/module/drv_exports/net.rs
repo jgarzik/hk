@@ -538,7 +538,14 @@ pub unsafe extern "C" fn hk_netdev_register(
             return core::ptr::null_mut();
         }
     };
-    let (rtnl, dev) = crate::net::alloc_netdev(tmpl, mac_arr, LinkInfo::ETHER, mod_ops);
+    let (rtnl, dev) = match crate::net::alloc_netdev(tmpl, mac_arr, LinkInfo::ETHER, mod_ops) {
+        Ok(pair) => pair,
+        Err(e) => {
+            // SAFETY: `err_out` is null or writable (the caller's contract)
+            unsafe { set_err(err_out, e) };
+            return core::ptr::null_mut();
+        }
+    };
     if mac_random {
         dev.store_mac(&mac_arr, crate::net::device::addr_assign::RANDOM);
     }

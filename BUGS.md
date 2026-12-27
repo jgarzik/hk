@@ -350,9 +350,7 @@ Scoped IPv6 addresses (`lscope` and `rscope` of `TcpAddr`, `UdpAddr`,
   socket-address models).
 
 Netlink (`net/netlink/`):
-- A new link is announced before and after its flags. A veth whose peer
-  is asked to be up is created (Linux: ENOTCONN, the peer being opened
-  before the pair is tied, `create_veth`).
+- A new link is announced before and after its flags.
 
 Neighbours (`net/core/neigh.rs`):
 - A packet for a neighbour that just failed is an error, EHOSTUNREACH,
@@ -1572,12 +1570,6 @@ layout (file splits and moves), C6 redesign.
   (`net/rtnl.rs`) builds `RtnlGuard(None)` as proof. Linux creates
   init_net at a fixed boot step (net_ns_init). Create it in a boot step
   under a real RTNL hold; delete the forged guard.
-- **net: device naming is split and `create_veth` has its own
-  allocator** (C4). `resolve_new_name` (`net/netlink/rtnetlink/link.rs`)
-  rebuilds Linux dev_prep_valid_name from `dev_alloc_name` and
-  `dev_valid_name`; `create_veth` adds another `%d` search because it
-  names both ends before either registers (Linux veth_newlink registers
-  the peer first). One `dev_get_valid_name`; register the peer first.
 - **fs: ramfs rename is written per directory case** (C4).
   `RamfsInodeOps::rename_entries` handles the same-directory case and
   `do_cross_dir_rename` repeats the noreplace, exchange, type and

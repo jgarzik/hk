@@ -551,35 +551,6 @@ pub(super) fn dellink(
     Ok(())
 }
 
-/// Resolve and validate the name of a newly created link in `net`.
-fn resolve_new_name(
-    net: &NetNamespace,
-    req: Option<&str>,
-    default_tmpl: &str,
-) -> Result<alloc::string::String, KernelError> {
-    use crate::net::vdev::dev_valid_name;
-    let tmpl = match req {
-        Some(n) if !n.is_empty() => n,
-        _ => default_tmpl,
-    };
-    let name = if tmpl.contains("%d") {
-        let allocated = net.dev_alloc_name(tmpl);
-        if !dev_valid_name(&allocated) {
-            return Err(KernelError::InvalidArgument);
-        }
-        allocated
-    } else {
-        if !dev_valid_name(tmpl) {
-            return Err(KernelError::InvalidArgument);
-        }
-        if net.get_device(tmpl).is_some() {
-            return Err(KernelError::AlreadyExists);
-        }
-        alloc::string::String::from(tmpl)
-    };
-    Ok(name)
-}
-
 /// Extract and validate `IFLA_ADDRESS` for link creation, or generate a random
 /// locally-administered unicast Ethernet MAC address.
 fn parse_create_mac(a: &Attrs<'_>) -> Result<[u8; 6], KernelError> {
@@ -719,7 +690,11 @@ fn create_dummy(
 ) -> Result<(), KernelError> {
     let (tnet, ifm, a) = (p.net, p.ifm, p.tb);
     let mac = parse_create_mac(a)?;
-    let name = resolve_new_name(tnet, a.str(IFLA_IFNAME, IFNAMSIZ)?, "dummy%d")?;
+    let tmpl = a
+        .str(IFLA_IFNAME, IFNAMSIZ)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dummy%d");
+    let name = tnet.dev_get_valid_name(tmpl)?;
     let dev = crate::net::vdev::new_dummy(name, mac)?;
     apply_create_attrs(r, tnet, &dev, a, ext)?;
     tnet.passive()
@@ -783,70 +758,54 @@ fn create_veth(
         None => crate::net::vdev::eth_hw_addr_random(),
     };
 
-    let peer_req_name = match &peer_attrs {
+    // Create, register, and configure the peer first (Linux `veth_newlink`).
+    // Because the pair is not tied yet, requesting `IFF_UP` on the peer fails
+    // with `ENOTCONN` and rolls back the peer registration.
+    let peer_tmpl = match &peer_attrs {
         Some(pa) => pa.str(IFLA_IFNAME, IFNAMSIZ)?,
         None => None,
-    };
-    let peer_name = resolve_new_name(peer_net, peer_req_name, "veth%d")?;
-
-    let req_name = a.str(IFLA_IFNAME, IFNAMSIZ)?;
-    let same_ns = core::ptr::eq(tnet.passive().as_ref(), peer_net.passive().as_ref());
-    let name = {
-        let candidate = resolve_new_name(tnet, req_name, "veth%d")?;
-        if same_ns && candidate == peer_name {
-            let tmpl = match req_name {
-                Some(n) if !n.is_empty() => n,
-                _ => "veth%d",
-            };
-            if let Some((pre, post)) = tmpl.split_once("%d") {
-                let devs = tnet.devices();
-                let alt = (0u32..)
-                    .map(|i| alloc::format!("{}{}{}", pre, i, post))
-                    .find(|n| n != &peer_name && devs.iter().all(|d| !d.name_eq(n)))
-                    .ok_or(KernelError::AlreadyExists)?;
-                if !crate::net::vdev::dev_valid_name(&alt) {
-                    return Err(KernelError::InvalidArgument);
-                }
-                alt
-            } else {
-                return Err(KernelError::AlreadyExists);
-            }
-        } else {
-            candidate
-        }
-    };
-
-    if peer_ifm.index != 0 && peer_net.dev_get_by_index(peer_ifm.index).is_some() {
-        return Err(KernelError::Busy);
     }
-    if ifm.index != 0
-        && (tnet.dev_get_by_index(ifm.index).is_some() || (same_ns && ifm.index == peer_ifm.index))
-    {
-        return Err(KernelError::Busy);
-    }
-
-    let (dev, peer) = crate::net::vdev::new_veth_pair(name, mac, peer_name, peer_mac)?;
-    apply_create_attrs(r, tnet, &dev, a, ext)?;
+    .filter(|s| !s.is_empty())
+    .unwrap_or("veth%d");
+    let peer_name = peer_net.dev_get_valid_name(peer_tmpl)?;
+    let (peer, peer_ops) = crate::net::vdev::new_veth(peer_name, peer_mac)?;
     let peer_attr_src = peer_attrs.as_ref().unwrap_or(a);
     apply_create_attrs(r, peer_net, &peer, peer_attr_src, ext)?;
-
     peer_net
         .passive()
         .register_device_at(r, Arc::clone(&peer), peer_ifm.index)?;
-    if let Err(e) = tnet
-        .passive()
-        .register_device_at(r, Arc::clone(&dev), ifm.index)
-    {
-        let _ = dev.detach_peer();
-        let _ = peer.detach_peer();
+    if let Err(e) = configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default()) {
         rtnl::unregister_netdevice(r, &peer);
         return Err(e);
     }
-    peer.linkwatch_init();
-    dev.linkwatch_init();
 
-    configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default())
-        .and_then(|()| configure_created_link(r, tnet, &dev, ifm, nl))
+    // Create and register the primary end second: with `peer` already listed,
+    // `dev_get_valid_name` and `register_device_at` naturally avoid same-netns
+    // name and ifindex collisions without a duplicate allocator.
+    let primary = (|| {
+        let tmpl = a
+            .str(IFLA_IFNAME, IFNAMSIZ)?
+            .filter(|s| !s.is_empty())
+            .unwrap_or("veth%d");
+        let name = tnet.dev_get_valid_name(tmpl)?;
+        let (dev, dev_ops) = crate::net::vdev::new_veth(name, mac)?;
+        apply_create_attrs(r, tnet, &dev, a, ext)?;
+        tnet.passive()
+            .register_device_at(r, Arc::clone(&dev), ifm.index)?;
+        Ok((dev, dev_ops))
+    })();
+    let (dev, dev_ops) = match primary {
+        Ok(pair) => pair,
+        Err(e) => {
+            rtnl::unregister_netdevice(r, &peer);
+            return Err(e);
+        }
+    };
+
+    dev_ops.set_peer(&peer);
+    peer_ops.set_peer(&dev);
+
+    configure_created_link(r, tnet, &dev, ifm, nl)
         .inspect_err(|_| rtnl::unregister_netdevice(r, &dev))
 }
 

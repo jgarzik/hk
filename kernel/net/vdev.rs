@@ -296,31 +296,17 @@ impl NetDeviceOps for VethOps {
     }
 }
 
-/// Construct a connected, unregistered `veth` pair `(primary, peer)`. Both
-/// ends start with carrier off (Linux `veth_newlink` -> `netif_carrier_off`).
-pub fn new_veth_pair(
-    name: String,
-    mac: [u8; 6],
-    peer_name: String,
-    peer_mac: [u8; 6],
-) -> Result<(Arc<NetDevice>, Arc<NetDevice>), KernelError> {
-    let ops_a = try_arc(VethOps::new())?;
-    let ops_b = try_arc(VethOps::new())?;
-    let dev_a = NetDevice::try_new_arc(
+/// Construct one unregistered, unbound `veth` end with carrier off (Linux
+/// `veth_newlink` -> `netif_carrier_off`). Connect the pair with
+/// [`VethOps::set_peer`] after both ends are registered.
+pub fn new_veth(name: String, mac: [u8; 6]) -> Result<(Arc<NetDevice>, Arc<VethOps>), KernelError> {
+    let ops = try_arc(VethOps::new())?;
+    let dev = NetDevice::try_new_arc(
         name,
         mac,
         LinkInfo::ETHER,
-        Arc::clone(&ops_a) as Arc<dyn NetDeviceOps>,
+        Arc::clone(&ops) as Arc<dyn NetDeviceOps>,
     )?;
-    let dev_b = NetDevice::try_new_arc(
-        peer_name,
-        peer_mac,
-        LinkInfo::ETHER,
-        Arc::clone(&ops_b) as Arc<dyn NetDeviceOps>,
-    )?;
-    dev_a.init_carrier_off();
-    dev_b.init_carrier_off();
-    ops_a.set_peer(&dev_b);
-    ops_b.set_peer(&dev_a);
-    Ok((dev_a, dev_b))
+    dev.init_carrier_off();
+    Ok((dev, ops))
 }

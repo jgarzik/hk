@@ -730,29 +730,13 @@ pub fn dev_change_name(
     dev: &Arc<NetDevice>,
     new_name: &str,
 ) -> Result<(), KernelError> {
-    use crate::net::vdev::dev_valid_name;
-
     if dev.is_gone() {
         return Err(KernelError::NoDevice);
     }
-    let resolved = if new_name.contains("%d") {
-        let allocated = net.dev_alloc_name(new_name);
-        if !dev_valid_name(&allocated) {
-            return Err(KernelError::InvalidArgument);
-        }
-        allocated
-    } else {
-        if !dev_valid_name(new_name) {
-            return Err(KernelError::InvalidArgument);
-        }
-        alloc::string::String::from(new_name)
-    };
-    if dev.name_eq(&resolved) {
+    if dev.name_eq(new_name) {
         return Ok(());
     }
-    if net.get_device(&resolved).is_some() {
-        return Err(KernelError::AlreadyExists);
-    }
+    let resolved = net.dev_get_valid_name(new_name)?;
 
     let old_name = dev.name();
     // Update stored name before sysfs rename so the "move" uevent carries
@@ -778,8 +762,6 @@ pub fn dev_change_net_namespace(
     target: &Arc<NetNamespace>,
     pat: Option<&str>,
 ) -> Result<(), KernelError> {
-    use crate::net::vdev::dev_valid_name;
-
     if dev.is_loopback() {
         return Err(KernelError::InvalidArgument);
     }
@@ -797,18 +779,7 @@ pub fn dev_change_net_namespace(
     let new_name = if target.get_device(&old_name).is_none() {
         alloc::string::String::from(&*old_name)
     } else if let Some(p) = pat.filter(|s| !s.is_empty()) {
-        let resolved = if p.contains("%d") {
-            target.dev_alloc_name(p)
-        } else {
-            alloc::string::String::from(p)
-        };
-        if !dev_valid_name(&resolved) {
-            return Err(KernelError::InvalidArgument);
-        }
-        if target.get_device(&resolved).is_some() {
-            return Err(KernelError::AlreadyExists);
-        }
-        resolved
+        target.dev_get_valid_name(p)?
     } else {
         return Err(KernelError::AlreadyExists);
     };

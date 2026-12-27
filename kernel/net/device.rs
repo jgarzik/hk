@@ -485,7 +485,7 @@ crate::adapter!(pub LinkWatchList, NetDevice, link_watch_list);
 impl NetDevice {
     /// Allocate and initialize a device named `name` directly inside an `Arc`
     /// via `try_arc_with`, avoiding placing the ~2 KiB `NetDevice` struct on
-    /// the caller's stack (see `NetNamespace::dev_alloc_name`).
+    /// the caller's stack (see `NetNamespace::dev_get_valid_name`).
     pub fn try_new_arc(
         name: String,
         mac: [u8; 6],

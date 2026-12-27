@@ -144,11 +144,19 @@ pub fn alloc_netdev(
     mac: [u8; 6],
     link: device::LinkInfo,
     ops: Arc<dyn device::NetDeviceOps>,
-) -> (rtnl::RtnlGuard, Arc<NetDevice>) {
+) -> Result<(rtnl::RtnlGuard, Arc<NetDevice>), crate::util::error::KernelError> {
     let r = rtnl::lock();
-    let name = init_net_ns().dev_alloc_name(template);
-    // Device probe has no failure path (boot-time driver init)
-    (r, NetDevice::new_arc_nofail(name, mac, link, ops))
+    let name = match init_net_ns().dev_get_valid_name(template) {
+        Ok(name) => name,
+        Err(e) => {
+            // Drop RTNL before `ops` drops on error so module `drop_ctx` never
+            // runs while holding RTNL.
+            drop(r);
+            return Err(e);
+        }
+    };
+    // Device probe has no allocation failure path (boot-time driver init)
+    Ok((r, NetDevice::new_arc_nofail(name, mac, link, ops)))
 }
 
 /// Register a device from `alloc_netdev` in the init namespace and drop

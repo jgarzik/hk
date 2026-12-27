@@ -425,20 +425,42 @@ impl NetNamespace {
         self.devices.find(|d| d.ifindex() == ifindex)
     }
 
-    /// First free name for a template like "eth%d" (Linux dev_alloc_name)
-    pub fn dev_alloc_name(&self, template: &str) -> alloc::string::String {
-        let Some((pre, post)) = template.split_once("%d") else {
-            return alloc::string::String::from(template);
-        };
-        let devs = self.devices();
-        let mut i = 0u64;
-        loop {
-            let name = alloc::format!("{pre}{i}{post}");
-            if devs.iter().all(|d| !d.name_eq(&name)) {
-                return name;
-            }
-            i += 1;
+    /// Validate and resolve a network device name or `"prefix%dsuffix"`
+    /// template against this namespace's devices (Linux `dev_get_valid_name` /
+    /// `dev_prep_valid_name` + `__dev_alloc_name`).
+    ///
+    /// Returns `EINVAL` if `name` is invalid, contains `%` other than a single
+    /// `%d`, or expands to a name of length `>= IFNAMSIZ`; returns `EEXIST` if
+    /// a literal name is already in use in this namespace.
+    pub fn dev_get_valid_name(&self, name: &str) -> Result<alloc::string::String, KernelError> {
+        use crate::net::vdev::dev_valid_name;
+
+        if !dev_valid_name(name) {
+            return Err(KernelError::InvalidArgument);
         }
+        if name.contains('%') {
+            let Some((pre, post)) = name.split_once("%d") else {
+                return Err(KernelError::InvalidArgument);
+            };
+            if pre.contains('%') || post.contains('%') {
+                return Err(KernelError::InvalidArgument);
+            }
+            let devs = self.devices();
+            for i in 0u32.. {
+                let candidate = alloc::format!("{pre}{i}{post}");
+                if !dev_valid_name(&candidate) {
+                    return Err(KernelError::InvalidArgument);
+                }
+                if devs.iter().all(|d| !d.name_eq(&candidate)) {
+                    return Ok(candidate);
+                }
+            }
+            return Err(KernelError::SystemFileLimit);
+        }
+        if self.get_device(name).is_some() {
+            return Err(KernelError::AlreadyExists);
+        }
+        Ok(alloc::string::String::from(name))
     }
 
     /// This namespace's devices by ascending ifindex, while `g` is
@@ -880,5 +902,68 @@ mod tests {
             !CLEANUP_LIST.load(Ordering::Acquire).is_null(),
             "put_net_last must queue the unreferenced netns onto CLEANUP_LIST"
         );
+    }
+
+    #[test]
+    fn dev_get_valid_name_validates_templates_and_duplicates() {
+        net_ns_init();
+        let user_ns = make_child_user_ns();
+        let net = NetNamespace::create(&user_ns).unwrap();
+
+        // Literal "lo" already exists in the new namespace.
+        assert_eq!(
+            net.dev_get_valid_name("lo"),
+            Err(KernelError::AlreadyExists)
+        );
+        assert_eq!(net.dev_get_valid_name("eth0").as_deref(), Ok("eth0"));
+
+        // Invalid literal names and malformed `%` specifiers.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "a:b",
+            "a b",
+            "0123456789abcdef",
+            "eth%s",
+            "eth%%",
+            "eth%d%d",
+            "eth%",
+        ] {
+            assert_eq!(
+                net.dev_get_valid_name(bad),
+                Err(KernelError::InvalidArgument),
+                "expected EINVAL for {bad:?}"
+            );
+        }
+
+        // `%d` picks lowest free unit and skips registered names.
+        assert_eq!(net.dev_get_valid_name("veth%d").as_deref(), Ok("veth0"));
+        {
+            let r = crate::net::rtnl::lock();
+            let d0 = crate::net::vdev::new_dummy(
+                alloc::string::String::from("veth0"),
+                [0x02, 0, 0, 0, 0, 1],
+            )
+            .unwrap();
+            net.passive().register_device(&r, d0);
+            assert_eq!(net.dev_get_valid_name("veth%d").as_deref(), Ok("veth1"));
+
+            // Template whose expansion reaches IFNAMSIZ (16) fails with EINVAL.
+            // 14-byte prefix + 1 digit = 15 (< 16) fits for 0..=9; once 0..=9 are taken, 10 overflows.
+            for i in 0..10 {
+                let d = crate::net::vdev::new_dummy(
+                    alloc::format!("abcdefghijklm_{i}"),
+                    [0x02, 0, 0, 0, 0, (i + 2) as u8],
+                )
+                .unwrap();
+                net.passive().register_device(&r, d);
+            }
+            assert_eq!(
+                net.dev_get_valid_name("abcdefghijklm_%d"),
+                Err(KernelError::InvalidArgument)
+            );
+        }
     }
 }
