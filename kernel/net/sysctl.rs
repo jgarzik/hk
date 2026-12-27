@@ -1567,8 +1567,8 @@ pub static INIT_CTLS: &[NetCtl] = &[
         path: "net/core/mem_pcpu_rsv",
         mode: 0o644,
         global: false,
-        show: |_| crate::net::tcp::mem::rsv_show(),
-        store: |_, v| crate::net::tcp::mem::rsv_store(v),
+        show: |_| crate::net::core::proto_mem::rsv_show(),
+        store: |_, v| crate::net::core::proto_mem::rsv_store(v),
         text: None,
     },
 ];

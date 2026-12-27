@@ -11,5 +11,6 @@ pub mod neigh;
 pub mod neigh_nl;
 pub mod neigh_sysctl;
 pub mod pneigh;
+pub mod proto_mem;
 pub mod sock_lock;
 pub mod sock_reuseport;

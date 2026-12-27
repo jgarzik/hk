@@ -17,44 +17,27 @@
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicIsize, AtomicU64, AtomicUsize, Ordering};
 
+use crate::net::core::proto_mem::ProtoMem;
 use crate::time::timer::TimerList;
 use crate::util::error::KernelError;
 
-/// Accounting quantum (Linux PAGE_SIZE: sk_forward_alloc is charged in
-/// whole pages)
-pub const QUANTUM: usize = crate::mm::PAGE_SIZE as usize;
+pub use crate::net::core::proto_mem::{QUANTUM, pages as quanta};
 
-/// Quanta held by all connections, less what the CPUs' reserves hold
-/// (Linux tcp_memory_allocated)
-static ALLOCATED: AtomicIsize = AtomicIsize::new(0);
 crate::percpu! {
-    /// Each CPU's changes not yet in `ALLOCATED` (Linux
+    /// Each CPU's changes not yet in `MEM` (Linux
     /// tcp_memory_per_cpu_fw_alloc): written only by its CPU, with
     /// this_cpu adds (`PerCpu::this_add_return`; the kernel is not
     /// preemptive, so a step stays on one CPU), drained by its CPU too
     static FW_ALLOC: AtomicIsize = AtomicIsize::new(0);
 }
-/// Linux SK_MEMORY_PCPU_RESERVE: 1 MiB in quanta, the default and the
-/// least net.core.mem_pcpu_rsv takes
-const PCPU_RSV_MIN: i32 = (1 << 20) / QUANTUM as i32;
-/// net.core.mem_pcpu_rsv
-static PCPU_RSV: AtomicI32 = AtomicI32::new(PCPU_RSV_MIN);
 /// tcp_mem in quanta; the boot value is the floor tcp_init_mem
 /// allows (128) until `init` sizes it
 #[cfg(not(test))]
-static LIMITS: [AtomicUsize; 3] = [
-    AtomicUsize::new(96),
-    AtomicUsize::new(128),
-    AtomicUsize::new(192),
-];
+static MEM: ProtoMem = ProtoMem::new(&FW_ALLOC, [96, 128, 192]);
 /// Host tests run in parallel against this one global count and never
 /// call `init`: limits no test reaches, so none sees another's memory
 #[cfg(test)]
-static LIMITS: [AtomicUsize; 3] = [
-    AtomicUsize::new(1 << 30),
-    AtomicUsize::new(1 << 30),
-    AtomicUsize::new(1 << 30),
-];
+static MEM: ProtoMem = ProtoMem::new(&FW_ALLOC, [1 << 30, 1 << 30, 1 << 30]);
 /// Linux tcp_memory_pressure: past tcp_mem[1], until back under [0];
 /// when it began (ms, never 0), 0 when off
 static PRESSURE: AtomicU64 = AtomicU64::new(0);
@@ -77,16 +60,10 @@ const ORPHAN_PERIOD_NS: u64 = 100_000_000;
 /// boot (`init`) on
 static ORPHAN_TIMER: TimerList = TimerList::new(orphan_update, 0);
 
-/// Quanta covering `bytes` (Linux sk_mem_pages)
-pub fn quanta(bytes: usize) -> usize {
-    bytes.div_ceil(QUANTUM)
-}
-
 /// Size tcp_mem from free memory (Linux tcp_init_mem: 1/16 of the
 /// buffer pages, at least 128, as 3/4 : 1 : 3/2 of it)
 pub fn init() {
-    let limit = (crate::FRAME_ALLOCATOR.buffer_pages() / 16).max(128);
-    set_limits([limit / 4 * 3, limit, limit / 4 * 3 * 2]);
+    MEM.init_from_ram(16);
 }
 
 /// Start the orphan count's refresh once timers run (Linux tcp_init
@@ -114,52 +91,25 @@ fn orphan_refresh() {
     ORPHAN_CACHE.store(orphans(), Ordering::Relaxed);
 }
 
-fn set_limits(v: [usize; 3]) {
-    for (l, x) in LIMITS.iter().zip(v) {
-        l.store(x, Ordering::Relaxed);
-    }
-}
-
 /// tcp_mem[i] (Linux sk_prot_mem_limits)
 pub fn limit(i: usize) -> usize {
-    LIMITS[i].load(Ordering::Relaxed)
-}
-
-pub fn rsv() -> isize {
-    PCPU_RSV.load(Ordering::Relaxed) as isize
+    MEM.limit(i)
 }
 
 /// Add `amt` quanta (Linux sk_memory_allocated_add)
 pub fn add(amt: usize) {
-    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
-    let v = unsafe { FW_ALLOC.this_add_return(amt as i64) } as isize;
-    if v >= rsv() {
-        drain();
-    }
+    MEM.add(amt);
 }
 
 /// Give back `amt` quanta (Linux sk_memory_allocated_sub)
 pub fn sub(amt: usize) {
-    // SAFETY: FW_ALLOC slots are only mutated by their owning CPU.
-    let v = unsafe { FW_ALLOC.this_add_return(-(amt as i64)) } as isize;
-    if v <= -rsv() {
-        drain();
-    }
-}
-
-/// Move this CPU's reserve to the global count (Linux
-/// proto_memory_pcpu_drain)
-fn drain() {
-    let v = FW_ALLOC.this().swap(0, Ordering::Relaxed);
-    if v != 0 {
-        ALLOCATED.fetch_add(v, Ordering::Relaxed);
-    }
+    MEM.sub(amt);
 }
 
 /// Quanta held, as the limits see it (Linux sk_memory_allocated /
 /// proto_memory_allocated: the global count, never below 0)
 pub fn allocated() -> usize {
-    ALLOCATED.load(Ordering::Relaxed).max(0) as usize
+    MEM.allocated()
 }
 
 pub fn under_pressure() -> bool {
@@ -298,31 +248,13 @@ pub fn out_of_memory(wmem: usize) -> bool {
 /// /proc/sys/net/ipv4/tcp_mem (machine-wide: in the initial network
 /// namespace's tree only, `sysctl::INIT_CTLS`)
 pub fn sysctl_show() -> Vec<i64> {
-    (0..3).map(|i| limit(i) as i64).collect()
-}
-
-/// /proc/sys/net/core/mem_pcpu_rsv (machine-wide: in the initial
-/// network namespace's tree only, `sysctl::INIT_CTLS`)
-pub fn rsv_show() -> Vec<i64> {
-    alloc::vec![i64::from(PCPU_RSV.load(Ordering::Relaxed))]
-}
-
-/// mem_pcpu_rsv write (Linux proc_dointvec_minmax, at least
-/// SK_MEMORY_PCPU_RESERVE)
-pub fn rsv_store(v: &[i64]) -> Result<(), KernelError> {
-    crate::sysctl::range(v[0], i64::from(PCPU_RSV_MIN), i64::from(i32::MAX))?;
-    PCPU_RSV.store(v[0] as i32, Ordering::Relaxed);
-    Ok(())
+    MEM.sysctl_show()
 }
 
 /// tcp_mem write (Linux proc_doulongvec_minmax without bounds:
 /// negative values are EINVAL)
 pub fn sysctl_store(v: &[i64]) -> Result<(), KernelError> {
-    if v.iter().any(|&x| x < 0) {
-        return Err(KernelError::InvalidArgument);
-    }
-    set_limits([v[0] as usize, v[1] as usize, v[2] as usize]);
-    Ok(())
+    MEM.sysctl_store(v)
 }
 
 #[cfg(test)]

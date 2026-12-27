@@ -1560,12 +1560,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: TCP and UDP each implement proto memory accounting** (C4).
-  `net/tcp/mem.rs` and `net/udp/mem.rs` define the same counter, per-CPU
-  forward-allocation cache, limits and sysctl handlers; `udp/mem.rs`
-  reaches into `tcp::mem::rsv` for net.core.mem_pcpu_rsv. Linux: struct
-  proto with sk_memory_allocated_add/sub. One `ProtoMem` type
-  instantiated per protocol; the reserve knob moves to net core.
 - **net: AF_UNIX keeps a parallel sk_wmem_alloc** (C4). `UnixSock.wmem`,
   `Wmem`, `UnixSock::wmem_wait` and `writable` (`net/unix/mod.rs`)
   re-implement `Sock.wmem_alloc`, `Charge`, `Sock::wmem_wait` and
