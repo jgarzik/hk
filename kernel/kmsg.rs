@@ -312,27 +312,28 @@ pub fn format_console(r: &Rec<'_>, out: &mut [u8]) -> usize {
     n + 1
 }
 
+/// Acquire `LOG`, non-blocking during a panic/oops so a panicked CPU never
+/// deadlocks on a contended ring lock.
+fn log_lock(panicking: bool) -> Option<crate::sync::IrqSpinlockGuard<'static, Log>> {
+    if panicking {
+        LOG.try_lock()
+    } else {
+        Some(LOG.lock())
+    }
+}
+
 /// Current monotonic `next_seq` of the single kernel log record ring.
 /// Non-blocking when `panicking` is true.
 pub(crate) fn next_seq(panicking: bool) -> Option<u64> {
-    let log = if panicking {
-        LOG.try_lock()?
-    } else {
-        LOG.lock()
-    };
+    let log = log_lock(panicking)?;
     Some(log.buf.next_seq())
 }
 
 /// Return `(used_bytes, capacity_bytes, has_overflow)` for the single record
 /// ring (non-blocking when `panicking` is true).
 pub(crate) fn stats(panicking: bool) -> (usize, usize, bool) {
-    let log = if panicking {
-        let Some(l) = LOG.try_lock() else {
-            return (0, LOG_BUF_LEN, false);
-        };
-        l
-    } else {
-        LOG.lock()
+    let Some(log) = log_lock(panicking) else {
+        return (0, LOG_BUF_LEN, false);
     };
     (log.buf.used_bytes(), LOG_BUF_LEN, log.buf.has_overflow())
 }
@@ -348,13 +349,8 @@ pub(crate) fn read_console_record(
     out: &mut [u8],
     panicking: bool,
 ) -> (Option<usize>, bool) {
-    let log = if panicking {
-        match LOG.try_lock() {
-            Some(l) => l,
-            None => return (None, false),
-        }
-    } else {
-        LOG.lock()
+    let Some(log) = log_lock(panicking) else {
+        return (None, false);
     };
     let (rec, dropped) = log.buf.read_seq(seq, idx_hint);
     let len = rec.map(|r| format_console(&r, out));
@@ -368,11 +364,7 @@ pub(crate) fn read_console_record(
 /// this call (`start_seq == end_seq` if no `'\n'` was seen yet), or `None`
 /// when `panicking` is true and `LOG` is contended.
 pub fn log_text(bytes: &[u8], panicking: bool) -> Option<(u64, u64)> {
-    let mut log = if panicking {
-        LOG.try_lock()?
-    } else {
-        LOG.lock()
-    };
+    let mut log = log_lock(panicking)?;
     // No clock read while panicking: the panic may be inside the
     // timekeeper's write section, where a read would spin
     let now = if panicking {
@@ -413,11 +405,7 @@ pub fn log_text(bytes: &[u8], panicking: bool) -> Option<(u64, u64)> {
 /// `printk::OUTPUT_LOCK`). Returns the assigned `seq`, or `None` when
 /// `panicking` is true and `LOG` is contended.
 pub(crate) fn push_record(pri: u16, text: &[u8], panicking: bool) -> Option<u64> {
-    let mut log = if panicking {
-        LOG.try_lock()?
-    } else {
-        LOG.lock()
-    };
+    let mut log = log_lock(panicking)?;
     let now = if panicking {
         0
     } else {

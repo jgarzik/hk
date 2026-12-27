@@ -1849,12 +1849,6 @@ layout (file splits and moves), C6 redesign.
   `devnode`/`devnode_dyn`, `devtype`/`devtype_owned` and
   `attrs`/`attrs_dyn`; the static `devnode` is only ever `None`. Keep
   one field each; delete `devnode_fn`.
-- **printk: console unregister and the kmsg panic-lock pattern are
-  copied** (C4). `ConsoleReg::drop` (`console.rs`) re-implements
-  `unregister_console`; `kmsg.rs` writes out `LOG.try_lock()` during a
-  panic, `lock()` otherwise, in `next_seq`, `stats`,
-  `read_console_record`, `log_text` and `push_record`. Call
-  `unregister_console`; add one `log_lock` helper.
 - **boot: boot parameters are handled several ways** (C4).
   `parse_cmdline` (`cmdline.rs`) is an if-chain of setters;
   `KERNEL_PARAMS` is a second list filtering what init receives;

@@ -626,27 +626,10 @@ pub struct ConsoleReg {
 
 impl Drop for ConsoleReg {
     fn drop(&mut self) {
-        let Some(con) = self.console.take() else {
-            return;
-        };
-        let name = con.name();
-        let res = crate::printk::with_output_lock(|| {
-            let found = CONSOLE_REGISTRY.lock().find(name);
-            if let Some(ref c) = found {
-                c.as_driver().flush();
-            }
-            let removed = CONSOLE_REGISTRY.lock().unregister(name);
-            (found, removed)
-        });
-        if let Some((found, removed)) = res {
-            if removed.is_some() {
-                wait_for_kick_drain();
-                crate::tty::console_active_changed();
-            }
-            drop(found);
-            drop(removed);
+        if let Some(con) = self.console.take() {
+            unregister_console(con.name());
+            drop(con);
         }
-        drop(con);
     }
 }
 
