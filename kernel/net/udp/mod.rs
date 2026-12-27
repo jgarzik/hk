@@ -34,7 +34,7 @@ pub mod mem;
 mod rxq;
 mod table;
 use rxq::UdpRxq;
-use table::{Key4, Key6, UdpBindInfo};
+use table::{Key4, Key6};
 
 /// Size the table and `udp_mem` (Linux `udp_init`)
 pub fn init() {
@@ -53,7 +53,7 @@ use crate::net::inet::af_inet::{
     self, IP_PKTINFO, IP_TOS, IP_TTL, Inet, RxInfo, SOL_IP, rt_tos2priority,
 };
 use crate::net::inet::ipv4::{self, IpParams, Ipv4Addr, TxOpt, pmtu};
-use crate::net::inet::port::Flow;
+use crate::net::inet::port::{BindInfo, Flow};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
     self, IPV6_V6ONLY, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
@@ -99,8 +99,6 @@ pub const UDP_HLEN: usize = 8;
 pub const UDP_MAX: usize = 65507;
 /// Largest IPv6 payload (65535 - UDP header)
 const UDP6_MAX: usize = 65535 - UDP_HLEN;
-/// Ports below this need `CAP_NET_BIND_SERVICE`
-const PROT_SOCK: u16 = 1024;
 /// Socket level of UDP options
 pub const SOL_UDP: i32 = 17;
 /// `SOL_UDP` options (Linux `include/uapi/linux/udp.h`)
@@ -376,15 +374,15 @@ impl UdpSock {
     }
 
     /// How this socket looks to the dual-stack bind rules (address `addr`).
-    fn bind_info(&self, addr: IpAddr) -> UdpBindInfo {
-        UdpBindInfo {
-            family: self.family,
+    fn bind_info(&self, addr: IpAddr) -> BindInfo {
+        BindInfo {
             addr,
             v6only: self.v6only(),
             dev: self.sk.bound_dev_if(),
             reuse: self.sk.flag(sf::REUSEADDR),
             reuseport: self.sk.flag(sf::REUSEPORT),
             uid: self.sk.cred.euid.raw(),
+            ..Default::default()
         }
     }
 
@@ -1173,7 +1171,7 @@ impl UdpSock {
         let inet6 = self.inet6();
         let sa = parse_sin6(a)?;
         if sa.port != 0
-            && sa.port < PROT_SOCK
+            && sa.port < af_inet::PROT_SOCK
             && !crate::task::capable(crate::task::CAP_NET_BIND_SERVICE)
         {
             return Err(KernelError::PermissionDenied);
@@ -2943,46 +2941,43 @@ mod tests {
         // Verify ::ffff:a.b.c.d vs specific IPv4 overlap rule directly.
         let lo = Ipv4Addr::new(127, 0, 0, 1);
         let other = Ipv4Addr::new(10, 0, 0, 1);
-        let b_v4_lo = UdpBindInfo {
-            family: Family::Inet,
+        let b_v4_lo = BindInfo {
             addr: IpAddr::V4(lo),
-            v6only: false,
-            dev: 0,
-            reuse: false,
-            reuseport: false,
-            uid: 0,
+            ..Default::default()
         };
-        let b_v6_mapped_lo = UdpBindInfo {
-            family: Family::Inet6,
+        let b_v6_mapped_lo = BindInfo {
             addr: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(lo)),
-            v6only: false,
-            dev: 0,
-            reuse: false,
-            reuseport: false,
-            uid: 0,
+            ..Default::default()
         };
-        let b_v6_mapped_other = UdpBindInfo {
-            family: Family::Inet6,
+        let b_v6_mapped_other = BindInfo {
             addr: IpAddr::V6(Ipv6Addr::from_ipv4_mapped(other)),
-            v6only: false,
-            dev: 0,
-            reuse: false,
-            reuseport: false,
-            uid: 0,
+            ..Default::default()
         };
-        let b_v6_any_only = UdpBindInfo {
-            family: Family::Inet6,
+        let b_v6_any_only = BindInfo {
             addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             v6only: true,
-            dev: 0,
-            reuse: false,
-            reuseport: false,
-            uid: 0,
+            ..Default::default()
         };
-        assert!(table::bind_conflict(&b_v4_lo, &b_v6_mapped_lo));
-        assert!(!table::bind_conflict(&b_v4_lo, &b_v6_mapped_other));
-        assert!(!table::bind_conflict(&b_v6_any_only, &b_v6_mapped_lo));
-        assert!(!table::bind_conflict(&b_v4_lo, &b_v6_any_only));
+        assert!(crate::net::inet::port::conflict(
+            &b_v4_lo,
+            &b_v6_mapped_lo,
+            false
+        ));
+        assert!(!crate::net::inet::port::conflict(
+            &b_v4_lo,
+            &b_v6_mapped_other,
+            false
+        ));
+        assert!(!crate::net::inet::port::conflict(
+            &b_v6_any_only,
+            &b_v6_mapped_lo,
+            false
+        ));
+        assert!(!crate::net::inet::port::conflict(
+            &b_v4_lo,
+            &b_v6_any_only,
+            false
+        ));
 
         v4.release();
         extra.release();
@@ -3010,18 +3005,17 @@ mod tests {
             .unwrap();
 
         // Different UID with SO_REUSEPORT conflicts.
-        let b_other_uid = UdpBindInfo {
-            family: Family::Inet6,
+        let b_other_uid = BindInfo {
             addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
             v6only: s1.v6only(),
-            dev: 0,
-            reuse: false,
             reuseport: true,
             uid: s1.sk.cred.euid.raw().wrapping_add(1),
+            ..Default::default()
         };
-        assert!(table::bind_conflict(
+        assert!(crate::net::inet::port::conflict(
             &b_other_uid,
-            &s1.bind_info(IpAddr::V6(Ipv6Addr::UNSPECIFIED))
+            &s1.bind_info(IpAddr::V6(Ipv6Addr::UNSPECIFIED)),
+            false
         ));
 
         // Send 32 flows with varying source ports -> both reuseport members receive traffic.

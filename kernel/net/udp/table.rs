@@ -36,7 +36,7 @@ use super::UdpSock;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::core::sock_reuseport;
 use crate::net::inet::ipv4::Ipv4Addr;
-use crate::net::inet::port::{self, Flow, Parity};
+use crate::net::inet::port::{self, BindInfo, Flow, Parity};
 use crate::net::inet6::ipv6::Ipv6Addr;
 use crate::net::mib::*;
 use crate::net::skb::SkBuff;
@@ -184,91 +184,8 @@ pub(super) fn portaddr_hash(net: &NetNamespace, addr: IpAddr, port: u16) -> u32 
     crate::util::jhash::jhash_1word(w, net.hash_mix) ^ u32::from(port)
 }
 
-/// What a UDP socket looks like to the dual-stack bind conflict rules.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct UdpBindInfo {
-    pub family: Family,
-    /// Bound receive address: `V4(...)` for `Family::Inet`, `V6(...)` for
-    /// `Family::Inet6` (including `::` and `::ffff:a.b.c.d`).
-    pub addr: IpAddr,
-    pub v6only: bool,
-    pub dev: u32,
-    pub reuse: bool,
-    pub reuseport: bool,
-    pub uid: u32,
-}
-
-impl UdpBindInfo {
-    /// True if this bind covers a wildcard address (`0.0.0.0`, `::`, or
-    /// `::ffff:0.0.0.0`), which cannot use the two-bucket `hash2` shortcut.
-    fn is_wildcard(&self) -> bool {
-        match self.addr {
-            IpAddr::V4(v4) => v4.is_unspecified(),
-            IpAddr::V6(v6) => {
-                v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(Ipv4Addr::is_unspecified)
-            }
-        }
-    }
-}
-
-/// Linux dual-stack address overlap (`ipv6_rcv_saddr_equal` with
-/// `match_wildcard = true`).
-fn addr_overlap(a: &UdpBindInfo, b: &UdpBindInfo) -> bool {
-    match (a.addr, b.addr) {
-        (IpAddr::V4(a4), IpAddr::V4(b4)) => a4 == b4 || a4.is_unspecified() || b4.is_unspecified(),
-        (IpAddr::V6(a6), IpAddr::V6(b6)) => {
-            if a6 == b6 {
-                return true;
-            }
-            if let (Some(a4), Some(b4)) = (a6.to_ipv4_mapped(), b6.to_ipv4_mapped()) {
-                return a4 == b4 || a4.is_unspecified() || b4.is_unspecified();
-            }
-            if a6.is_unspecified() {
-                return if b6.is_ipv4_mapped() { !a.v6only } else { true };
-            }
-            if b6.is_unspecified() {
-                return if a6.is_ipv4_mapped() { !b.v6only } else { true };
-            }
-            false
-        }
-        (IpAddr::V4(v4), IpAddr::V6(v6)) => v4_v6_overlap(v4, v6, b.v6only),
-        (IpAddr::V6(v6), IpAddr::V4(v4)) => v4_v6_overlap(v4, v6, a.v6only),
-    }
-}
-
-/// Overlap between an `AF_INET` socket bound to `v4` and an `AF_INET6` socket
-/// bound to `v6` with `v6only`.
-fn v4_v6_overlap(v4: Ipv4Addr, v6: Ipv6Addr, v6only: bool) -> bool {
-    if v6only {
-        return false;
-    }
-    if v6.is_unspecified() {
-        return true;
-    }
-    if let Some(mapped) = v6.to_ipv4_mapped() {
-        return mapped == v4 || mapped.is_unspecified() || v4.is_unspecified();
-    }
-    false
-}
-
-fn dev_overlap(a: u32, b: u32) -> bool {
-    a == 0 || b == 0 || a == b
-}
-
-/// Dual-stack UDP bind conflict check (Linux `udp_lib_lport_inuse` /
-/// `ipv6_rcv_saddr_equal`): shared when both set `SO_REUSEADDR`, or both set
-/// `SO_REUSEPORT` with the same owner UID.
-pub(super) fn bind_conflict(new: &UdpBindInfo, old: &UdpBindInfo) -> bool {
-    if !dev_overlap(new.dev, old.dev) || !addr_overlap(new, old) {
-        return false;
-    }
-    let reuse = new.reuse && old.reuse;
-    let reuseport = new.reuseport && old.reuseport && new.uid == old.uid;
-    !(reuse || reuseport)
-}
-
 /// `o` (another socket of `net` on `port`) conflicts with `info`.
-fn conflicts(o: &UdpSock, net: u64, port: u16, info: &UdpBindInfo) -> bool {
+fn conflicts(o: &UdpSock, net: u64, port: u16, info: &BindInfo) -> bool {
     if o.sk.net.id != net {
         return false;
     }
@@ -276,18 +193,18 @@ fn conflicts(o: &UdpSock, net: u64, port: u16, info: &UdpBindInfo) -> bool {
         let a = o.addr.lock();
         (a.sport, a.rcv_saddr)
     };
-    sport == port && bind_conflict(info, &o.bind_info(rcv_saddr))
+    sport == port && port::conflict(info, &o.bind_info(rcv_saddr), false)
 }
 
 /// Another socket on `port` conflicts with `info` (Linux
 /// `udp_lib_lport_inuse`), the port slot locked
-fn inuse(g: &NullsGuard<'_, UdpHash>, net: u64, port: u16, info: &UdpBindInfo) -> bool {
+fn inuse(g: &NullsGuard<'_, UdpHash>, net: u64, port: u16, info: &BindInfo) -> bool {
     g.find(|o| conflicts(o, net, port, info)).is_some()
 }
 
 /// As `inuse`, over a `hash2` slot (Linux `udp_lib_lport_inuse2`: the port
 /// slot stays locked, so no socket on `port` comes or goes)
-fn inuse2(s2: &Slot<UdpHash2>, net: u64, port: u16, info: &UdpBindInfo) -> bool {
+fn inuse2(s2: &Slot<UdpHash2>, net: u64, port: u16, info: &BindInfo) -> bool {
     let g = s2.head.lock();
     g.find(|o| conflicts(o, net, port, info)).is_some()
 }
@@ -300,7 +217,7 @@ fn port_taken(
     g: &NullsGuard<'_, UdpHash>,
     hs: &Slot<UdpHash>,
     p: u16,
-    info: &UdpBindInfo,
+    info: &BindInfo,
 ) -> bool {
     let net = &*s.sk.net;
     // Linux inet_use_hash2_on_bind
@@ -325,7 +242,7 @@ fn port_taken(
 pub(super) fn get_port(
     s: &Arc<UdpSock>,
     op: &mut super::UdpOp,
-    info: &UdpBindInfo,
+    info: &BindInfo,
     port: u16,
     flow: Flow,
 ) -> Result<u16, KernelError> {
@@ -368,12 +285,12 @@ fn reuseport_add(
     g: &NullsGuard<'_, UdpHash>,
     s: &Arc<UdpSock>,
     port: u16,
-    info: &UdpBindInfo,
+    info: &BindInfo,
 ) -> Result<(), KernelError> {
     let net = s.sk.net.id;
     let peer = g.find(|o| {
         o.sk.net.id == net
-            && o.family == info.family
+            && o.family == s.family
             && o.v6only() == info.v6only
             && o.sk.flag(sf::REUSEPORT)
             && o.sk.cred.euid.raw() == info.uid

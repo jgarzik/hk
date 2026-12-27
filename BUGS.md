@@ -1560,12 +1560,6 @@ layout (file splits and moves), C6 redesign.
   to a type assertion against each definition (`@verify_exports`). Give
   each of these ABI crates such a table and have its exporting module
   verify against it.
-- **net: UDP bind-conflict rules copy `net/inet/port.rs`** (C4).
-  `net/udp/table.rs` redefines `UdpBindInfo`, `bind_conflict` and the
-  overlap helpers that `port::conflict` provides behind its `tcp` switch
-  (Linux inet_rcv_saddr_equal); `PROT_SOCK` is defined in
-  `net/inet/af_inet.rs` and `net/udp/mod.rs`. Use `port::BindInfo` and
-  `port::conflict` from UDP; delete the copies.
 - **net: IPv6 multicast loopback lives in UDP's send path** (C4).
   `UdpSock::send_out6` copies each datagram to `udp6_rcv` for
   IPV6_MULTICAST_LOOP, delivering inside the send (under `UdpSock.op`

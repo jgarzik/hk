@@ -27,8 +27,6 @@ use crate::util::error::KernelError;
 
 /// GID_T_MAX: largest gid in ping_group_range
 const GID_MAX: i64 = 0x7fff_ffff;
-/// ip_unprivileged_port_start
-const PROT_SOCK: i64 = 1024;
 /// MAX_TCP_SYNCNT
 const MAX_SYNCNT: i64 = 127;
 /// Linux tcp_min_rcvbuf
@@ -703,7 +701,7 @@ fn ping_group_show(n: &NetNamespace) -> Vec<i64> {
 fn port_range_store(n: &NetNamespace, v: &[i64]) -> Result<(), KernelError> {
     range(v[0], 1, 65535)?;
     range(v[1], 1, 65535)?;
-    if v[1] < v[0] || v[0] < PROT_SOCK {
+    if v[1] < v[0] || v[0] < i64::from(crate::net::inet::af_inet::PROT_SOCK) {
         return Err(KernelError::InvalidArgument);
     }
     n.port_range.set(v[0] as u16, v[1] as u16);

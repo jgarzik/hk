@@ -63,6 +63,19 @@ pub struct BindInfo {
     pub tw: bool,
 }
 
+impl BindInfo {
+    /// True if this bind covers a wildcard address (`0.0.0.0`, `::`, or
+    /// `::ffff:0.0.0.0`), which cannot use the two-bucket `hash2` shortcut.
+    pub fn is_wildcard(&self) -> bool {
+        match self.addr {
+            IpAddr::V4(v4) => v4.is_unspecified(),
+            IpAddr::V6(v6) => {
+                v6.is_unspecified() || v6.to_ipv4_mapped().is_some_and(Ipv4Addr::is_unspecified)
+            }
+        }
+    }
+}
+
 /// Overlap between an `AF_INET` socket bound to `v4` and an `AF_INET6` socket
 /// bound to `v6` with `v6only`.
 fn v4_v6_overlap(v4: Ipv4Addr, v6: Ipv6Addr, v6only: bool) -> bool {
