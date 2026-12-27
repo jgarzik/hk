@@ -8,7 +8,7 @@ use crate::mm::addr::{Pfn, PhysAddr};
 use crate::mm::{PAGE_SHIFT, PAGE_SIZE};
 
 /// Pfns per memory section (128MB, Linux `SECTION_SIZE_BITS` 27)
-pub const SECTION_PFNS: u64 = 1 << (27 - PAGE_SHIFT);
+pub(in crate::mm::alloc) const SECTION_PFNS: u64 = 1 << (27 - PAGE_SHIFT);
 
 /// Physical address bits the memory map covers (Linux x86-64
 /// `MAX_PHYSMEM_BITS` 46)
@@ -20,7 +20,7 @@ const NR_SECTIONS: usize = 1 << (MAX_PHYS_BITS - 27);
 static SECTIONS: [AtomicU64; NR_SECTIONS / 64] = [const { AtomicU64::new(0) }; NR_SECTIONS / 64];
 
 /// Last pfn + 1 the memory map covers
-pub const MAX_PFN: u64 = 1 << (MAX_PHYS_BITS - PAGE_SHIFT);
+const MAX_PFN: u64 = 1 << (MAX_PHYS_BITS - PAGE_SHIFT);
 
 /// The pfn has a struct page (Linux `pfn_valid`)
 #[inline]

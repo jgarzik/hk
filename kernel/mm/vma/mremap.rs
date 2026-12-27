@@ -1,5 +1,4 @@
-//! Moving page table entries for mremap (Linux mm/mremap.c
-//! move_page_tables)
+//! `mremap` syscall and page-table entry moves (Linux `mm/mremap.c`)
 //!
 //! A move never loses a page: what it needs is allocated first
 //! (`move_prep`: the old range's 2MB pages split, the new range's page

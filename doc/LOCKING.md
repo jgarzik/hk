@@ -2588,7 +2588,7 @@ pub struct Zone {
   reached 0 is left for `page_freed`, which takes the lock and unlinks
   it. Reclaim never takes an mmap_lock while holding it.
 
-#### Reclaim (mm/reclaim/vmscan.rs, mm/cache/filemap.rs, mm/cache/shmem.rs; Linux mm/vmscan.c)
+#### Reclaim (mm/reclaim/vmscan.rs, mm/cache/shmem.rs; Linux mm/vmscan.c)
 
 - `shrink_folio_list` runs one unified Linux-shaped pipeline over isolated
   folios (each holding an isolation reference) and holds no lock between

@@ -14,7 +14,7 @@ use crate::mm::{PAGE_MASK, PAGE_SHIFT};
 /// order: `mmap_lock` -> page lock -> `AnonVma` lock -> PTE lock. The
 /// caller holds a reference on the page.
 #[track_caller]
-pub fn lock_page(phys: PhysAddr) {
+fn lock_page(phys: PhysAddr) {
     crate::sync::might_sleep();
     let Some(pg) = phys_to_page(phys) else {
         return;
@@ -46,7 +46,7 @@ pub fn unlock_page(phys: PhysAddr) {
 
 /// Lock the page at `phys` if no one holds it (Linux `folio_trylock`):
 /// never sleeps, so it may be taken under a spinlock
-pub fn trylock_page(phys: PhysAddr) -> bool {
+fn trylock_page(phys: PhysAddr) -> bool {
     phys_to_page(phys).is_some_and(|pg| pg.try_lock())
 }
 
@@ -775,14 +775,14 @@ pub(in crate::mm::alloc) mod test_mem {
     /// Scoped host-test RAM + vmemmap + [`FrameAllocator`] harness so
     /// [`OwnedFrame`], [`Folio`], [`phys_to_page`], and [`frame_virt_ptr`]
     /// work end-to-end in host unit tests without kernel direct mappings.
-    pub(crate) struct TestMemGuard {
+    pub(super) struct TestMemGuard {
         alloc: alloc::boxed::Box<FrameAllocator>,
         _pages: alloc::vec::Vec<Page>,
         _ram: alloc::vec::Vec<u8>,
     }
 
     impl TestMemGuard {
-        pub(crate) fn new(base_phys: u64, nr_pages: usize) -> Self {
+        pub(super) fn new(base_phys: u64, nr_pages: usize) -> Self {
             assert_eq!(base_phys & ((1 << PAGE_SHIFT) - 1), 0);
             let pages: alloc::vec::Vec<Page> = (0..nr_pages).map(|_| Page::new()).collect();
             let mut ram = alloc::vec![0xA5u8; nr_pages << PAGE_SHIFT];
@@ -816,7 +816,7 @@ pub(in crate::mm::alloc) mod test_mem {
             }
         }
 
-        pub(crate) fn alloc(&self) -> &FrameAllocator {
+        pub(super) fn alloc(&self) -> &FrameAllocator {
             &self.alloc
         }
     }

@@ -209,7 +209,7 @@ fn undo_falloc(m: &AddressSpace, first: u64, last: u64) {
 /// Called by `vmscan::shrink_folio_list` after locking, reference checking,
 /// and unmapping via `i_mmap`. Returns `None` if another holder holds a
 /// refcount (`> 2`), swap space is full, or swap I/O fails.
-pub fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
+pub(in crate::mm) fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
     let pg = page(phys);
     // Fast-fail before allocating swap / doing I/O if another reader holds a ref
     if pg.refcount() > 2 {
@@ -237,7 +237,7 @@ pub fn shmem_pageout(phys: u64) -> Option<SwapEntry> {
 
 /// `swapoff`: swap back in every shmem page residing on swap device `ty`
 /// (Linux `shmem_unuse`).
-pub fn unuse_shmem(ty: u8) -> Result<(), KernelError> {
+pub(in crate::mm) fn unuse_shmem(ty: u8) -> Result<(), KernelError> {
     let mut err: Result<(), KernelError> = Ok(());
     crate::fs::superblock::iterate_supers(|sb| {
         if err.is_err() {
