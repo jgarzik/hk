@@ -11,7 +11,8 @@ use alloc::vec::Vec;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl;
 use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, IFA_F_PERMANENT};
 use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, Fib6Entry, IP6_RT_PRIO_USER};
@@ -21,7 +22,6 @@ use crate::net::inet6::route::{Flowi6, ip6_route_output};
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::rtnetlink::{RTM_DELADDR, RTM_DELROUTE, RTM_NEWADDR, RTM_NEWROUTE};
 use crate::net::netlink::{ExtAck, NETLINK_ROUTE, NlInfo, NlSock, kernel_skb, notify as nl_notify};
-use crate::net::rtnl;
 use crate::net::uapi::{
     IFA_ADDRESS, IFA_CACHEINFO, IFA_FLAGS, IFA_LOCAL, IFA_MAX, IFA_PROTO, IFA_RT_PRIORITY,
     INFINITY_LIFE_TIME, NETCONFA_FORWARDING, NETCONFA_IFINDEX,

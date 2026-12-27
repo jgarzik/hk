@@ -22,7 +22,7 @@ use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK}
 use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeRef, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::copy_slice_at;
-use crate::net::sysctl::{CtlRef, DEV_DIRS, DevDir, NetCtlEntry, Sel, registered};
+use crate::net::core::sysctl::{CtlRef, DEV_DIRS, DevDir, NetCtlEntry, Sel, registered};
 use crate::net::{NetNamespace, NetRef};
 use crate::sysctl::{Entry, Perm};
 use crate::task::Cred;
@@ -77,7 +77,7 @@ impl SysctlData {
 pub struct NetDir {
     net: Weak<NetNamespace>,
     pub id: u64,
-    set: Arc<crate::net::sysctl::SysctlSet>,
+    set: Arc<crate::net::core::sysctl::SysctlSet>,
 }
 
 impl NetDir {

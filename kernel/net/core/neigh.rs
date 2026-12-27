@@ -78,8 +78,8 @@ use crate::util::list::{Link, OwnedList, Owner};
 use crate::util::rcuhlist::{HNode, RcuHList};
 use crate::util::rculist::RcuRef;
 
+use crate::net::core::device::NetDevice;
 use crate::net::core::skb::{SkBuff, SkbHead};
-use crate::net::device::NetDevice;
 use crate::util::error::KernelError;
 
 /// NUD states (Linux include/uapi/linux/neighbour.h)

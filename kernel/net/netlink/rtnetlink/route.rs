@@ -10,7 +10,8 @@ use super::{
     rtnl_announce, sized_msg,
 };
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl;
 use crate::net::inet::fib::{self, FibConfig, FibEntry, FibNhCfg, FlowKey};
 use crate::net::inet::ifaddr;
 use crate::net::inet::ipv4::Ipv4Addr;
@@ -20,7 +21,6 @@ use crate::net::inet6::rtnetlink as inet6_rtnl;
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, align, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
-use crate::net::rtnl;
 use crate::net::uapi::{
     AF_INET, AF_UNSPEC, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP, RT_TABLE_MAIN, RTA_CACHEINFO,
     RTA_DPORT, RTA_DST, RTA_GATEWAY, RTA_IIF, RTA_IP_PROTO, RTA_MARK, RTA_MAX, RTA_MULTIPATH,

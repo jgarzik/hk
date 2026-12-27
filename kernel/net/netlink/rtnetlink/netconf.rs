@@ -2,7 +2,7 @@
 
 use super::{ChainCursor, DumpCtx, DumpCursor, DumpStart, reply};
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
 use crate::net::inet::netconf;
 use crate::net::inet6::rtnetlink as inet6_rtnl;
 use crate::net::netlink::attr::{Hdr, NlBuf};

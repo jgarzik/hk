@@ -16,12 +16,12 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::device::{NetDevice, flags as dev_flags};
 use crate::net::core::neigh::NeighParms;
-use crate::net::device::{NetDevice, flags as dev_flags};
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::net::inet::ifaddr::{IFA_F_DEPRECATED, IFA_F_PERMANENT};
 use crate::net::inet6::devconf::{DevConf6, addr_gen, ci};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr, addr_type};
-use crate::net::rtnl::{self, RtnlGuard};
 use crate::net::uapi::INFINITY_LIFE_TIME;
 use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
@@ -414,7 +414,7 @@ pub struct Inet6Dev {
     /// `IF_RS_SENT` / `IF_RA_RCVD` / `IF_READY` flags (Linux `idev->if_flags`).
     if_flags: AtomicU32,
     /// Sysctl registration handle for `net/ipv6/{conf,neigh}/<dev>`.
-    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::core::sysctl::DevSysctl>>>,
     /// Router advertisements received and not yet applied
     pub(crate) ra_queue: crate::sync::Spinlock<crate::net::inet6::ndisc::RaQueue>,
     /// The work that applies them, made at the device's registration
@@ -470,7 +470,7 @@ impl Inet6Dev {
     }
 
     pub fn sysctl_register(&self, name: &str) {
-        use crate::net::sysctl::DevSysctl;
+        use crate::net::core::sysctl::DevSysctl;
         let reg = crate::util::kalloc::try_arc(DevSysctl::new(alloc::string::String::from(name)));
         let old = core::mem::replace(&mut *self.sysctl.lock(), reg.ok());
         if let Some(o) = old {
@@ -858,7 +858,7 @@ fn check_lifetimes6() {
     let now = monotonic_ms();
     let mut next_delay: Option<u64> = None;
 
-    for net in crate::net::netns::all_net_ns() {
+    for net in crate::net::core::netns::all_net_ns() {
         for dev in net.devices() {
             let addrs = dev.in6_dev().addrs();
             for ifa in addrs {

@@ -11,12 +11,12 @@ use alloc::sync::Arc;
 use core::mem::size_of;
 
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, TXQLEN_MAX};
+use crate::net::core::device::{NetDevice, TXQLEN_MAX};
+use crate::net::core::rtnl;
 use crate::net::inet::fib::{self, FibConfig};
 use crate::net::inet::ifaddr::{self, InIfaddr, inet_make_mask, inet_mask_len};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::netlink::NlInfo;
-use crate::net::rtnl;
 use crate::net::uapi::{
     IFNAMSIZ, RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE,
 };
@@ -416,7 +416,7 @@ impl Ctx<'_> {
     }
 
     fn bcast_ok(&self, plen: u8) -> bool {
-        self.dev.admin_flags() & crate::net::device::flags::IFF_BROADCAST != 0 && plen < 31
+        self.dev.admin_flags() & crate::net::core::device::flags::IFF_BROADCAST != 0 && plen < 31
     }
 
     /// SIOCSIFADDR: classful prefix and broadcast; 0.0.0.0 removes

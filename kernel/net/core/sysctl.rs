@@ -21,7 +21,7 @@ use alloc::sync::{Arc, Weak};
 
 use crate::mm::PAGE_SHIFT;
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
 use crate::sysctl::range;
 use crate::util::error::KernelError;
 
@@ -1325,12 +1325,12 @@ pub static INIT_CTLS: &[NetCtl] = &[
         "net/core/netdev_unregister_timeout_secs",
         0o644,
         |_| {
-            let s = crate::net::rtnl::UNREGISTER_TIMEOUT_SECS.load(Ordering::Relaxed);
+            let s = crate::net::core::rtnl::UNREGISTER_TIMEOUT_SECS.load(Ordering::Relaxed);
             vec![i64::from(s)]
         },
         |_, v| {
             range(v[0], 1, 3600)?;
-            crate::net::rtnl::UNREGISTER_TIMEOUT_SECS.store(v[0] as u32, Ordering::Relaxed);
+            crate::net::core::rtnl::UNREGISTER_TIMEOUT_SECS.store(v[0] as u32, Ordering::Relaxed);
             Ok(())
         },
     ),

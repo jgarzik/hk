@@ -14,7 +14,8 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::net::ethtool::set::{self, Bad, EthtoolSet};
 use crate::net::ethtool::{
     ETH_SS_COUNT, ETH_SS_FEATURES, ETH_SS_LINK_MODES, ETH_SS_MSG_CLASSES, ETH_SS_PHY_STATS,
@@ -30,7 +31,6 @@ use crate::net::netlink::genetlink::{
 };
 use crate::net::netlink::policy::{self, Policy, STRICT};
 use crate::net::netlink::{DumpCb, ExtAck, NETLINK_GENERIC, NLM_F_MULTI, NlSock, kernel_skb};
-use crate::net::rtnl::{self, RtnlGuard};
 use crate::util::error::KernelError;
 use crate::util::kalloc::try_box;
 

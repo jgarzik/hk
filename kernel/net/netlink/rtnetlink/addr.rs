@@ -8,14 +8,14 @@ use super::{
     sized_msg,
 };
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl;
 use crate::net::inet::ifaddr::{self, IfaLabel, InIfaddr};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::rtnetlink as inet6_rtnl;
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size};
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
-use crate::net::rtnl;
 use crate::net::uapi::{
     AF_INET, AF_UNSPEC, IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_FLAGS, IFA_LABEL, IFA_LOCAL,
     IFA_MAX, IFA_PROTO, IFA_RT_PRIORITY, IFA_TARGET_NETNSID, IFNAMSIZ, INFINITY_LIFE_TIME,

@@ -938,7 +938,7 @@ fn neigh_output(
     next_hop: Ipv4Addr,
     skb: Box<SkBuff>,
 ) -> Result<(), KernelError> {
-    use crate::net::device::flags::IFF_NOARP;
+    use crate::net::core::device::flags::IFF_NOARP;
     use crate::net::uapi::RouteType;
     if dev.is_loopback() || dev.get_flags() & IFF_NOARP != 0 {
         return ip_finish_output(skb, dev.mac());

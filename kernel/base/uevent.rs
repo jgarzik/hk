@@ -110,7 +110,7 @@ fn send(
         }
     }
     push_kv(&mut msg, b"SEQNUM=", &seq_buf[i..]);
-    crate::net::netns::for_each_net(|net| {
+    crate::net::core::netns::for_each_net(|net| {
         if ns == 0 || net.id == ns {
             netlink::broadcast(
                 net,

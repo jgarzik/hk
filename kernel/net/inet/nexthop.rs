@@ -15,12 +15,12 @@ use core::sync::atomic::{
 };
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet::fib;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::route::NhExceptions;
 use crate::net::netlink::{NlInfo, rtnetlink};
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RTNH_F_ONLINK, RouteType};
 use crate::net::uapi::{RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
 use crate::sync::SpinRwLock;

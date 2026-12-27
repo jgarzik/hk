@@ -6,7 +6,7 @@
 
 use super::devconf::{DevConf, ci};
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
 use crate::net::netlink::attr::{Attrs, NlBuf, nlmsg_new};
 use crate::net::netlink::policy::{Attr, DEPRECATED_STRICT, Kind, LIBERAL, Policy, table};
 use crate::net::netlink::{ExtAck, NlInfo, rtnetlink};

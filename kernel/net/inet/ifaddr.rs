@@ -36,14 +36,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::netconf;
 use crate::net::netlink::rtnetlink;
 use crate::net::netlink::{ExtAck, NlInfo};
-use crate::net::rtnl::{self, RtnlGuard};
 use crate::sync::IrqSpinlock;
 use crate::sync::rcu::{RcuHead, RcuReadGuard};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};
@@ -379,7 +379,7 @@ pub struct InDevice {
     /// The registration of its net/ipv4/{conf,neigh}/<name> directories
     /// (Linux cnf.sysctl, arp_parms->sysctl_table): set and taken
     /// under RTNL, read by /proc lookups (spin leaf)
-    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::sysctl::DevSysctl>>>,
+    sysctl: crate::sync::Spinlock<Option<Arc<crate::net::core::sysctl::DevSysctl>>>,
     /// IPv4 left the device: it is unregistered or its MTU is too small
     /// (Linux dev->ip_ptr NULL). Written under RTNL; a reader may act
     /// on the old value as one of Linux's on the old in_device.
@@ -444,7 +444,7 @@ impl InDevice {
     /// __devinet_sysctl_register), replacing any registration; without
     /// memory it has none (Linux fails the device's registration)
     pub fn sysctl_register(&self, name: &str) {
-        use crate::net::sysctl::DevSysctl;
+        use crate::net::core::sysctl::DevSysctl;
         let reg = crate::util::kalloc::try_arc(DevSysctl::new(alloc::string::String::from(name)));
         let old = core::mem::replace(&mut *self.sysctl.lock(), reg.ok());
         if let Some(o) = old {
@@ -462,7 +462,7 @@ impl InDevice {
     }
 
     /// Its registration, if any
-    pub fn sysctl_reg(&self) -> Option<Arc<crate::net::sysctl::DevSysctl>> {
+    pub fn sysctl_reg(&self) -> Option<Arc<crate::net::core::sysctl::DevSysctl>> {
         self.sysctl.lock().clone()
     }
 
@@ -1058,7 +1058,7 @@ fn check_lifetimes() {
     let now = monotonic_ms();
     let mut next_delay: Option<u64> = None;
 
-    for net in crate::net::netns::all_net_ns() {
+    for net in crate::net::core::netns::all_net_ns() {
         for dev in net.devices() {
             let addrs = dev.in_dev().ifa_list.snapshot();
             for ifa in addrs {

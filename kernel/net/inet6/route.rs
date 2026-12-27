@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::Ordering::Relaxed;
 
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, flags as dev_flags};
+use crate::net::core::device::{NetDevice, flags as dev_flags};
 use crate::net::inet6::devconf;
 use crate::net::inet6::ifaddr::{ipv6_chk_addr, ipv6_dev_get_saddr};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};

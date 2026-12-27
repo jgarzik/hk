@@ -39,16 +39,14 @@
 //! Like Linux, interfaces start down and unconfigured (`lo` included; it
 //! gets 127.0.0.1/8 and ::1/128 when brought up). Userspace configures links,
 //! addresses and routes with NETLINK_ROUTE (`netlink/`) or SIOC* ioctls
-//! (`devioctl.rs`); all changes serialize on RTNL (`rtnl.rs`).
+//! (`core/devioctl.rs`); all changes serialize on RTNL (`core/rtnl.rs`).
 
 use alloc::sync::Arc;
 
 pub use crate::ns::current_net_ns;
-pub use netns::{NetNamespace, NetRef, init_net, init_net_ns};
+pub use core::netns::{NetNamespace, NetRef, init_net, init_net_ns};
 
 pub mod core;
-pub mod device;
-pub mod devioctl;
 pub mod errqueue;
 pub mod ethernet;
 pub mod ethtool;
@@ -57,14 +55,11 @@ pub mod inet6;
 pub mod mib;
 pub mod msg;
 pub mod netlink;
-pub mod netns;
 pub mod packet;
 pub mod proc;
-pub mod rtnl;
 pub mod sockcm;
 pub mod socket;
 pub mod syscall;
-pub mod sysctl;
 pub mod sysfs;
 pub mod tcp;
 pub mod uapi;
@@ -72,7 +67,7 @@ pub mod udp;
 pub mod unix;
 pub mod vdev;
 
-pub use device::NetDevice;
+pub use core::device::NetDevice;
 pub use ethernet::EtherType;
 pub use inet::ipv4::Ipv4Addr;
 pub use inet6::ipv6::Ipv6Addr;
@@ -94,7 +89,7 @@ pub fn net_ratelimit() -> bool {
 /// Start the per-CPU softnet threads (after scheduling is enabled)
 pub fn start_threads() {
     core::dev::softnet_init();
-    netns::net_ns_start();
+    core::netns::net_ns_start();
     tcp::mem::start();
 }
 
@@ -103,7 +98,7 @@ pub fn init() {
     core::dev::net_dev_init();
     netlink::init();
     core::link_watch::init();
-    netns::net_ns_init();
+    core::netns::net_ns_init();
     netlink::genetlink::init();
     ethtool::netlink::init();
     tcp::mem::init();
@@ -136,10 +131,10 @@ pub fn init() {
 pub fn alloc_netdev(
     template: &str,
     mac: [u8; 6],
-    link: device::LinkInfo,
-    ops: Arc<dyn device::NetDeviceOps>,
-) -> Result<(rtnl::RtnlGuard, Arc<NetDevice>), crate::util::error::KernelError> {
-    let r = rtnl::lock();
+    link: core::device::LinkInfo,
+    ops: Arc<dyn core::device::NetDeviceOps>,
+) -> Result<(core::rtnl::RtnlGuard, Arc<NetDevice>), crate::util::error::KernelError> {
+    let r = core::rtnl::lock();
     let name = match init_net_ns().dev_get_valid_name(template) {
         Ok(name) => name,
         Err(e) => {
@@ -155,7 +150,7 @@ pub fn alloc_netdev(
 
 /// Register a device from `alloc_netdev` in the init namespace and drop
 /// RTNL; it starts down and unconfigured
-pub fn register_netdev(rtnl: rtnl::RtnlGuard, dev: Arc<NetDevice>) {
+pub fn register_netdev(rtnl: core::rtnl::RtnlGuard, dev: Arc<NetDevice>) {
     let m = dev.mac();
     crate::printkln!(
         "net: registered {} (MAC {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
@@ -175,13 +170,13 @@ pub fn register_netdev(rtnl: rtnl::RtnlGuard, dev: Arc<NetDevice>) {
 }
 
 /// Unregister a driver's device (Linux unregister_netdev: takes RTNL;
-/// see `rtnl::unregister_netdevice`; the RTNL release waits until only
+/// see `core::rtnl::unregister_netdevice`; the RTNL release waits until only
 /// the caller's reference is left, Linux netdev_run_todo). On return no
 /// driver callback runs for it again; the driver then stops its NAPI
 /// and frees the hardware.
 pub fn unregister_netdev(dev: &Arc<NetDevice>) {
-    let r = rtnl::lock();
-    rtnl::unregister_netdevice(&r, dev);
+    let r = core::rtnl::lock();
+    core::rtnl::unregister_netdevice(&r, dev);
     drop(r);
     crate::printkln!("net: unregistered {}", dev.name());
 }

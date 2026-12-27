@@ -11,7 +11,7 @@ pub(super) fn loopback_and_cleanup() -> TestResult {
     use crate::net::inet::icmp;
     use crate::net::inet::ifaddr::{InIfaddr, inet_insert_ifa};
     use crate::net::netlink::NlInfo;
-    use crate::net::{Ipv4Addr, device::flags::IFF_UP, rtnl};
+    use crate::net::{Ipv4Addr, core::device::flags::IFF_UP, core::rtnl};
     let net = crate::net::NetNamespace::create(crate::ns::init_user_ns())
         .map_err(|e| ("netns_new", e.errno() as u64))?;
     let extra = Ipv4Addr::new(192, 0, 2, 1);

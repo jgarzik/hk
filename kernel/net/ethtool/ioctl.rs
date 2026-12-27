@@ -5,7 +5,8 @@ use alloc::sync::Arc;
 use core::mem::size_of;
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::net::ethtool::netlink::{self, Ntf};
 use crate::net::ethtool::set::{self, EthtoolSet};
 use crate::net::ethtool::{
@@ -13,7 +14,6 @@ use crate::net::ethtool::{
     LINK_MODE_NAMES, PORT_OTHER, STAT_NAMES, XCVR_INTERNAL, get_link, link_mode, stat_values,
     stats_count,
 };
-use crate::net::rtnl::{self, RtnlGuard};
 use crate::net::{core::features, ethtool};
 use crate::uaccess::{UserPtr, ioctl_read};
 use crate::util::error::KernelError;

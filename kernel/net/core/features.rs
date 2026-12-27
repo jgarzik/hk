@@ -3,7 +3,7 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::net::rtnl::RtnlGuard;
+use crate::net::core::rtnl::RtnlGuard;
 
 /// Takes skbs with fragments (NETIF_F_SG)
 pub const SG: u64 = 1 << 0;

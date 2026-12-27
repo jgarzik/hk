@@ -9,7 +9,7 @@
 use alloc::sync::Arc;
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
 use crate::net::inet::devconf::{self, ci};
 use crate::net::inet::fib::{FibEntry, FlowKey};
 use crate::net::inet::ifaddr::{inet_addr_onlink, inet_select_addr, ip_dev_find};

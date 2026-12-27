@@ -18,11 +18,12 @@ use core::sync::atomic::Ordering::Relaxed;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::csum::{csum, finish};
+use crate::net::core::device::{NetDevice, flags as dev_flags};
 use crate::net::core::neigh::{
     self, HASH_RND, Key, Lladdr, NeighOps, NeighTable, Neighbour, nud, upd,
 };
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::core::skb::{Ip6Meta, SkBuff};
-use crate::net::device::{NetDevice, flags as dev_flags};
 use crate::net::ethernet::{ETH_ALEN, EtherType, eth_header};
 use crate::net::inet6::devconf::{self, ci};
 use crate::net::inet6::fib::{Fib6Config, IP6_RT_PRIO_ADDRCONF, rtf};
@@ -34,7 +35,6 @@ use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, mc_map, pseudo_header_checksum,
 };
 use crate::net::mib::*;
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{NLM_F_CREATE, RT_TABLE_MAIN, RTPROT_KERNEL, RouteType};
 use crate::sync::IrqSpinlock;
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
@@ -782,7 +782,7 @@ fn ra_work(dev: &Weak<NetDevice>) {
         let Some(ra) = dev.in6_dev().ra_queue.lock().pop() else {
             return;
         };
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         if let Some(net) = dev.net() {
             apply_ra(&rtnl, &net, &dev, &ra);
         }
@@ -1006,7 +1006,7 @@ fn dad_timeout(dev: &Arc<NetDevice>, ifa: &Arc<Inet6Ifaddr>, run: u32) {
     let Some(net) = dev.net() else {
         return;
     };
-    let rtnl = crate::net::rtnl::lock();
+    let rtnl = crate::net::core::rtnl::lock();
     let idev = dev.in6_dev();
     let ready = dev.is_up() && idev.if_flags() & if_flags::READY != 0;
     let listed = idev

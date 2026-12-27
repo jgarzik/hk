@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn poll_arms_nospace() {
         let cred = alloc::sync::Arc::new(crate::task::Cred::root());
-        let net = crate::net::netns::init_net_ns();
+        let net = crate::net::core::netns::init_net_ns();
         let sk = Sock::with_cred(net, AF_PACKET, SOCK_RAW, 0, cred);
         let q = PktQueue::new();
         let out = POLLOUT | POLLWRNORM | POLLWRBAND;

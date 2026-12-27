@@ -20,8 +20,8 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::neigh::Key;
-use crate::net::device::NetDevice;
 use crate::sync::rcu::{self, RcuHead, RcuReadGuard};
 use crate::sync::{Mutex, UniqueOwner};
 use crate::util::error::KernelError;

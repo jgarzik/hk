@@ -162,7 +162,7 @@ mod tests {
         // Without a current task, which a host test has not
         let cred = Arc::new(crate::task::Cred::root());
         Arc::new(S(Sock::with_cred(
-            crate::net::netns::init_net_ns(),
+            crate::net::core::netns::init_net_ns(),
             AF_INET,
             SOCK_DGRAM,
             17,

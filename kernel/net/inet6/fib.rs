@@ -22,13 +22,13 @@ use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
+use crate::net::core::device::{NetDevice, flags as dev_flags};
 use crate::net::core::fib_rules::FibRules;
-use crate::net::device::{NetDevice, flags as dev_flags};
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, IFA_F_PERMANENT};
 use crate::net::inet6::fib_rules::{Fib6Rule, fib6_rules_init};
 use crate::net::inet6::ifaddr::Inet6Ifaddr;
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{
     NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTPROT_KERNEL,
     RouteType,
@@ -858,9 +858,9 @@ fn gc_kick() {}
 /// routes that expire are left
 #[cfg(not(test))]
 fn gc_work() {
-    let r = crate::net::rtnl::lock();
+    let r = crate::net::core::rtnl::lock();
     let mut more = false;
-    for net in crate::net::netns::all_net_ns() {
+    for net in crate::net::core::netns::all_net_ns() {
         more |= net.fib6.run_gc(&r);
     }
     drop(r);
@@ -948,7 +948,7 @@ mod tests {
 
     #[test]
     fn another_nexthop_stands_beside() {
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         let fib = Fib6::new().unwrap();
         fib.insert(&rtnl, via(1, 7), NLM_F_CREATE).unwrap();
         fib.insert(&rtnl, via(2, 7), NLM_F_CREATE).unwrap();
@@ -965,7 +965,7 @@ mod tests {
 
     #[test]
     fn replace_takes_a_level_of_gateways() {
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         let fib = Fib6::new().unwrap();
         let none = fib.insert(&rtnl, via(1, 7), NLM_F_REPLACE);
         assert_eq!(none.err(), Some(KernelError::NotFound));
@@ -984,7 +984,7 @@ mod tests {
 
     #[test]
     fn a_duplicate_refreshes_what_expires() {
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         let fib = Fib6::new().unwrap();
         let mut cfg = via(1, 7);
         cfg.expires_ms = u64::MAX - 1;
@@ -1028,7 +1028,7 @@ mod tests {
     /// kernel adds again without them)
     #[test]
     fn no_advertisement_owns_an_address_route() {
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         let fib = Fib6::new().unwrap();
         // The address first: the advertisement adds nothing and finds
         // nothing of its own
@@ -1058,7 +1058,7 @@ mod tests {
     /// (Linux fib6_add_rt2node)
     #[test]
     fn a_duplicate_changes_no_more_than_lifetime_and_mtu() {
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         let fib = Fib6::new().unwrap();
         let ra = fib.insert(&rtnl, onlink(true, 5), NLM_F_CREATE).unwrap();
         let other = Fib6Config {
@@ -1085,7 +1085,7 @@ mod tests {
 
     #[test]
     fn insert_keeps_a_metric_of_zero() {
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         let fib = Fib6::new().unwrap();
         let e = fib.insert(&rtnl, via(1, 0), NLM_F_CREATE).unwrap();
         assert_eq!(e.metric, 0);

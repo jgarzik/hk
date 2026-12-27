@@ -21,12 +21,12 @@ use core::sync::atomic::{AtomicI32, AtomicU64, Ordering::Relaxed};
 
 use super::netconf::{self, Which};
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
+use crate::net::core::sysctl::{DevCtl, DevDir, Target};
 use crate::net::netlink::ExtAck;
 use crate::net::netlink::attr::Attrs;
 use crate::net::netlink::policy::{Attr, Kind, LIBERAL, Policy, STRICT, table, walk, with};
-use crate::net::rtnl::RtnlGuard;
-use crate::net::sysctl::{DevCtl, DevDir, Target};
 use crate::util::error::KernelError;
 
 /// Attributes (Linux IPV4_DEVCONF_*, 1-based)
@@ -384,7 +384,7 @@ pub fn forward_store(net: &NetNamespace, t: &Target, v: &[i64]) -> Result<(), Ke
         }
         return Ok(());
     }
-    let rtnl = crate::net::rtnl::lock();
+    let rtnl = crate::net::core::rtnl::lock();
     if c.swap(ci::FORWARDING, val) != val {
         if matches!(t, Target::All) {
             forward_change(net);

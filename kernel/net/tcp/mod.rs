@@ -1174,7 +1174,7 @@ impl TcpSock {
     fn tcp_filter(
         &self,
         skb: &mut SkBuff,
-        dev: Option<&Arc<crate::net::device::NetDevice>>,
+        dev: Option<&Arc<crate::net::core::device::NetDevice>>,
     ) -> bool {
         if !self.sk.has_filter() || skb.len() < 20 {
             return true;
@@ -1202,7 +1202,7 @@ impl TcpSock {
         &self,
         mut skb: Box<SkBuff>,
         t: Tuple,
-        dev: Option<&Arc<crate::net::device::NetDevice>>,
+        dev: Option<&Arc<crate::net::core::device::NetDevice>>,
     ) {
         if !self.tcp_filter(&mut skb, dev) {
             return;
@@ -1401,7 +1401,7 @@ fn tcp_demux(
     mut skb: Box<SkBuff>,
     s: Seg,
     t: Tuple,
-    dev: Option<Arc<crate::net::device::NetDevice>>,
+    dev: Option<Arc<crate::net::core::device::NetDevice>>,
     dif: u32,
     wire_ops: &'static dyn TcpAfOps,
 ) {

@@ -13,9 +13,9 @@ use crate::net::core::dev::{
     self as netdev_core, Napi, NapiPoll, napi_complete_done, napi_disable, napi_enable,
     napi_schedule, netif_napi_add, netif_napi_del,
 };
+use crate::net::core::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::core::gso::GsoType;
 use crate::net::core::skb::SkBuff;
-use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DriverName, EthtoolChannels, EthtoolInfo, EthtoolRing};
 use crate::util::error::KernelError;
@@ -547,7 +547,7 @@ pub unsafe extern "C" fn hk_netdev_register(
         }
     };
     if mac_random {
-        dev.store_mac(&mac_arr, crate::net::device::addr_assign::RANDOM);
+        dev.store_mac(&mac_arr, crate::net::core::device::addr_assign::RANDOM);
     }
     if !parent.is_null() {
         // SAFETY: caller contract.

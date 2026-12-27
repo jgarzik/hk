@@ -3,9 +3,9 @@
 
 use super::{ChainCursor, DumpCtx, DumpCursor, DumpStart, RTM_NEWNEIGH, reply};
 use crate::net::core::neigh_nl::{self, NeighFilter};
+use crate::net::core::rtnl;
 use crate::net::netlink::attr::{Hdr, NlBuf};
 use crate::net::netlink::{ExtAck, NlInfo, NlSock, sflags};
-use crate::net::rtnl;
 use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC};
 use crate::util::error::KernelError;
 

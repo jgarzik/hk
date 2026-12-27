@@ -696,7 +696,7 @@ impl NetDevice {
 
     /// Apply RFC 2863 policy combining carrier and `link_mode`
     /// (Linux `rfc2863_policy`).
-    pub fn rfc2863_policy(&self, _rtnl: &crate::net::rtnl::RtnlGuard) {
+    pub fn rfc2863_policy(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard) {
         self.update_operstate();
     }
 
@@ -721,7 +721,7 @@ impl NetDevice {
 
     /// Userspace RFC 2863 operstate transition (Linux `set_operstate`).
     /// Returns `true` if `dev->operstate` changed.
-    pub fn set_operstate(&self, _rtnl: &crate::net::rtnl::RtnlGuard, transition: u8) -> bool {
+    pub fn set_operstate(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, transition: u8) -> bool {
         let cur = self.operstate.load(Ordering::Acquire);
         let oper_up = cur == operstate::IF_OPER_UP || cur == operstate::IF_OPER_UNKNOWN;
         let next = match transition {
@@ -770,7 +770,7 @@ impl NetDevice {
     }
 
     /// Set the group (Linux netif_set_group; RTNL held)
-    pub fn set_group(&self, _rtnl: &crate::net::rtnl::RtnlGuard, g: u32) {
+    pub fn set_group(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, g: u32) {
         self.group.store(g, Ordering::Relaxed);
     }
 
@@ -840,7 +840,7 @@ impl NetDevice {
     }
 
     /// Update interface name (RTNL held; drops old name outside lock)
-    pub(crate) fn set_name(&self, _rtnl: &crate::net::rtnl::RtnlGuard, new: &str) {
+    pub(crate) fn set_name(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, new: &str) {
         let new_arc: Arc<str> = Arc::from(new);
         let old = core::mem::replace(&mut *self.name.write(), new_arc);
         drop(old);
@@ -852,7 +852,7 @@ impl NetDevice {
 
     pub fn ethtool_set(
         &self,
-        _rtnl: &crate::net::rtnl::RtnlGuard,
+        _rtnl: &crate::net::core::rtnl::RtnlGuard,
         set: &crate::net::ethtool::set::EthtoolSet,
     ) -> Result<(), KernelError> {
         self.ops().ok_or(KernelError::NoDevice)?.ethtool_set(set)
@@ -1025,9 +1025,9 @@ impl NetDevice {
         // No reference to the device while RTNL is waited for: its
         // unregistration waits for them
         let work = Work::try_new(move || {
-            let r = crate::net::rtnl::lock();
+            let r = crate::net::core::rtnl::lock();
             if let Some(dev) = weak.upgrade() {
-                crate::net::rtnl::dev_restart(&r, &dev);
+                crate::net::core::rtnl::dev_restart(&r, &dev);
             }
         })?;
         let work = try_arc(crate::sync::IrqSpinlock::new(work))?;
@@ -1057,7 +1057,7 @@ impl NetDevice {
 
     /// Detach the driver (RTNL held; `rtnl::unregister_netdevice`): waits
     /// for a transmit in flight; no driver callback runs after it
-    pub(crate) fn detach_ops(&self, _rtnl: &crate::net::rtnl::RtnlGuard) {
+    pub(crate) fn detach_ops(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard) {
         let ops = self.ops.write().take();
         // The driver's last reference may go with it: after the unlock
         drop(ops);
@@ -1066,7 +1066,7 @@ impl NetDevice {
     /// Add or remove a promiscuity user (Linux __dev_set_promiscuity
     /// without its announcement, see `rtnl::dev_set_promiscuity`; RTNL
     /// held): the driver is told on the first and last one
-    pub(crate) fn set_promiscuity(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
+    pub(crate) fn set_promiscuity(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, inc: i32) {
         if self.promisc_users(inc) {
             self.set_rx_mode();
         }
@@ -1088,7 +1088,7 @@ impl NetDevice {
 
     /// Add or remove an allmulti user (Linux netif_set_allmulti, RTNL
     /// held)
-    pub(crate) fn set_allmulti(&self, _rtnl: &crate::net::rtnl::RtnlGuard, inc: i32) {
+    pub(crate) fn set_allmulti(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, inc: i32) {
         if self.count_users(&self.allmulti, flags::IFF_ALLMULTI, inc) {
             self.set_rx_mode();
         }
@@ -1098,7 +1098,7 @@ impl NetDevice {
     /// no longer for this user (Linux dev_uc_add, dev_uc_del; RTNL held)
     pub(crate) fn uc_change(
         &self,
-        _rtnl: &crate::net::rtnl::RtnlGuard,
+        _rtnl: &crate::net::core::rtnl::RtnlGuard,
         a: HwAddr,
         add: bool,
     ) -> Result<(), KernelError> {
@@ -1114,7 +1114,7 @@ impl NetDevice {
     /// dev_mc_del)
     pub(crate) fn mc_change(
         &self,
-        _rtnl: &crate::net::rtnl::RtnlGuard,
+        _rtnl: &crate::net::core::rtnl::RtnlGuard,
         a: HwAddr,
         add: bool,
     ) -> Result<(), KernelError> {
@@ -1168,7 +1168,7 @@ impl NetDevice {
     /// Take the administrator's IFF_PROMISC and IFF_ALLMULTI from `new`,
     /// each one user more or less when it changes (Linux
     /// __dev_change_flags)
-    pub(crate) fn set_gflags(&self, rtnl: &crate::net::rtnl::RtnlGuard, new: u32) {
+    pub(crate) fn set_gflags(&self, rtnl: &crate::net::core::rtnl::RtnlGuard, new: u32) {
         let new = new & flags::GFLAGS;
         let changed = self.gflags.swap(new, Ordering::AcqRel) ^ new;
         let inc = |f| if new & f != 0 { 1 } else { -1 };

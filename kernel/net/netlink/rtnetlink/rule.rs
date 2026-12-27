@@ -3,9 +3,9 @@
 
 use super::{ChainCursor, DumpCtx, DumpCursor, DumpStart, RTM_NEWRULE};
 use crate::net::core::fib_rules::{self, FibRules};
+use crate::net::core::rtnl;
 use crate::net::netlink::attr::{Hdr, NlBuf};
 use crate::net::netlink::{ExtAck, NlInfo, NlSock, sflags};
-use crate::net::rtnl;
 use crate::net::uapi::{AF_INET, AF_INET6};
 use crate::util::error::KernelError;
 

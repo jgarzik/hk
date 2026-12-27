@@ -16,8 +16,8 @@
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use crate::net::device::{LinkWatchList, NetDevice};
-use crate::net::rtnl::{self, RtnlGuard};
+use crate::net::core::device::{LinkWatchList, NetDevice};
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::sync::IrqSpinlock;
 use crate::task::sched::{TICK_MS, get_ticks};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ};

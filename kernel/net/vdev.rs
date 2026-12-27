@@ -20,9 +20,9 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 
+use crate::net::core::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::core::features;
 use crate::net::core::skb::SkBuff;
-use crate::net::device::{LinkInfo, NetDevice, NetDeviceOps};
 use crate::net::ethernet::{ETH_HLEN, ETH_MAX_MTU, eth_mac_addr};
 use crate::net::ethtool::set::{EthtoolSet, SetOps};
 use crate::net::ethtool::{DUPLEX_FULL, EthtoolChannels, EthtoolInfo, PORT_TP};
@@ -73,7 +73,7 @@ impl NetDeviceOps for LoopbackOps {
     }
 
     fn tso_max_size(&self) -> u32 {
-        crate::net::device::gso::GSO_MAX_SIZE
+        crate::net::core::device::gso::GSO_MAX_SIZE
     }
 }
 
@@ -315,7 +315,7 @@ impl NetDeviceOps for VethOps {
     }
 
     fn tso_max_size(&self) -> u32 {
-        crate::net::device::gso::GSO_MAX_SIZE
+        crate::net::core::device::gso::GSO_MAX_SIZE
     }
 }
 

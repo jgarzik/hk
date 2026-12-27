@@ -35,8 +35,8 @@ use crate::util::rbtree::{RbNode, RbRoot};
 
 use super::skb_data::{MAX_SKB_FRAGS, SkbData, View};
 use crate::mm::alloc::page_frag::{Frag, PageFrag};
+use crate::net::core::device::NetDevice;
 use crate::net::core::dgram::RxInfo;
-use crate::net::device::NetDevice;
 use crate::net::ethernet::{EtherType, PktType};
 use crate::net::tcp::{SentLink, cb::TcpSkbCb};
 use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr};

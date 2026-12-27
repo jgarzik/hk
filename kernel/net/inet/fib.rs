@@ -43,14 +43,14 @@ use crate::util::list::Link;
 use crate::util::rculist::{RcuIter, RcuList, RcuRef, RcuUnlinked};
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
+use crate::net::core::rtnl::RtnlGuard;
 use crate::net::inet::ifaddr::{IFA_F_NOPREFIXROUTE, InIfaddr, inet_make_mask};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::{HashShare, Nexthop, SelectedNh};
 use crate::net::inet::route::NhExceptions;
 use crate::net::netlink::NlInfo;
 use crate::net::netlink::rtnetlink;
-use crate::net::rtnl::RtnlGuard;
 use crate::net::uapi::{RT_SCOPE_HOST, RT_SCOPE_LINK, RT_SCOPE_NOWHERE, RT_SCOPE_UNIVERSE};
 use crate::util::error::KernelError;
 

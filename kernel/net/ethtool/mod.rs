@@ -10,8 +10,8 @@ pub mod set;
 use alloc::sync::Arc;
 
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, stat};
-use crate::net::rtnl::RtnlGuard;
+use crate::net::core::device::{NetDevice, stat};
+use crate::net::core::rtnl::RtnlGuard;
 
 /// Speed unknown sentinel (Linux `SPEED_UNKNOWN = -1`)
 pub const SPEED_UNKNOWN: u32 = u32::MAX;
@@ -248,11 +248,11 @@ pub fn want_features(
 ) {
     if dev.features.want(rtnl, val, mask) {
         netlink::notify(rtnl, net, dev, netlink::Ntf::Features);
-        crate::net::rtnl::call_netdevice_notifiers(
+        crate::net::core::rtnl::call_netdevice_notifiers(
             rtnl,
             net,
             dev,
-            crate::net::rtnl::NetdevEvent::ChangeFeatures,
+            crate::net::core::rtnl::NetdevEvent::ChangeFeatures,
         );
     }
 }

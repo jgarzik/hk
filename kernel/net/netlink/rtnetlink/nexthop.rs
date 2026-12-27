@@ -9,12 +9,12 @@ use super::{
     sized_msg,
 };
 use crate::net::NetNamespace;
+use crate::net::core::rtnl;
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::nexthop::{self, NEXTHOP_GRP_TYPE_MPATH, Nexthop, NhConfig, NhKind};
 use crate::net::netlink::attr::{Attrs, Hdr, NlBuf, attr_size, msg_size, nlmsg_new};
 use crate::net::netlink::policy::{Policy, STRICT};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock};
-use crate::net::rtnl;
 use crate::net::uapi::{AF_INET, AF_INET6, AF_UNSPEC, RTNH_F_ONLINK};
 use crate::util::error::KernelError;
 

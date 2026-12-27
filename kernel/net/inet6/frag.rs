@@ -29,12 +29,12 @@ use core::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::frag::{
     FqDir, FragCache, FragInsert, FragQueue as CoreFragQueue, FragState, Ins, ecn_bit, frag_cb,
     reasm_ecn,
 };
 use crate::net::core::skb::SkBuff;
-use crate::net::device::NetDevice;
 use crate::net::ethernet::PktType;
 use crate::net::inet6::icmpv6;
 use crate::net::inet6::ipv6::{IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_FRAGMENT};
@@ -556,13 +556,13 @@ pub fn fragment_ipv6(p: Frag6Params, skb: &SkBuff) -> Result<Vec<Box<SkBuff>>, K
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::net::device::{LinkInfo, NetDeviceOps};
+    use crate::net::core::device::{LinkInfo, NetDeviceOps};
     use crate::sync::Spinlock;
     use alloc::string::String;
 
     fn test_init() {
         crate::time::timer::init_cpu(0);
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         init();
     }
 
@@ -879,14 +879,14 @@ mod tests {
 
     #[test]
     fn expiry_timer_sends_icmpv6_time_exceeded_and_net_exit_cancels() {
+        use crate::net::core::device::flags;
         use crate::net::core::neigh::{key6, nud, upd};
-        use crate::net::device::flags;
+        use crate::net::core::rtnl;
         use crate::net::ethernet::{ETH_HLEN, EtherType};
         use crate::net::inet6::devconf::ci as ci6;
         use crate::net::inet6::ifaddr::{Inet6Ifaddr, inet6_insert_ifa};
         use crate::net::inet6::ipv6::NEXTHDR_ICMP;
         use crate::net::inet6::ndisc::ndisc_init_for_test;
-        use crate::net::rtnl;
 
         let _guard = crate::time::timer::TEST_SOFT_TIMER_LOCK.lock().unwrap();
         test_init();

@@ -235,7 +235,7 @@ pub(crate) fn save_ip_opts_v4(net: &NetNamespace, skb: &SkBuff) -> Option<IpOpti
 /// The largest skb IPv4 TCP gives `dev` (Linux `sk_setup_caps`): always of
 /// many segments, which the stack cuts up for a device that cannot.
 pub(crate) fn gso_max_v4(dev: &crate::net::NetDevice) -> cb::GsoMax {
-    use crate::net::device::gso::{GSO_IPV4_MAX_SIZE_I, GSO_LEGACY_MAX_SIZE, GSO_MAX_SEGS_I};
+    use crate::net::core::device::gso::{GSO_IPV4_MAX_SIZE_I, GSO_LEGACY_MAX_SIZE, GSO_MAX_SEGS_I};
     /// Linux MAX_TCP_HEADER (L1_CACHE_ALIGN(128 + MAX_HEADER))
     const MAX_TCP_HEADER: u32 = 320;
     // An IPv4 header's length field has 16 bits: no BIG TCP
@@ -1095,14 +1095,14 @@ mod tests {
     use crate::bpf::classic::*;
     use crate::net::EtherType;
     use crate::net::core::dev;
+    use crate::net::core::device::flags as dev_flags;
     use crate::net::core::filter::{Filter, Insn};
+    use crate::net::core::rtnl;
     use crate::net::core::sock::Sock;
-    use crate::net::device::flags as dev_flags;
     use crate::net::inet6::af_inet6::{
         IPV6_V6ONLY, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6,
     };
     use crate::net::inet6::devconf::ci as ci6;
-    use crate::net::rtnl;
     use crate::net::socket::{AF_INET, AF_INET6, AF_UNSPEC, OptOut, ProtoOps, SOCK_STREAM};
     use crate::net::tcp::table::Ent;
     use crate::net::tcp::{TCP_CONGESTION, TCP_NODELAY};
@@ -1134,7 +1134,7 @@ mod tests {
         INIT.call_once(|| {
             crate::time::timer::init_cpu(0);
             dev::net_dev_init();
-            crate::net::netns::net_ns_init();
+            crate::net::core::netns::net_ns_init();
             crate::net::tcp::table::init();
             crate::net::tcp::tsq::init();
             crate::net::inet::arp::arp_init();

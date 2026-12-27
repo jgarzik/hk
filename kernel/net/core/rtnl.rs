@@ -27,7 +27,7 @@ use alloc::sync::Arc;
 use crate::sync::{Mutex, MutexGuard};
 
 use crate::net::NetNamespace;
-use crate::net::device::{NetDevice, TodoList, flags};
+use crate::net::core::device::{NetDevice, TodoList, flags};
 use crate::net::inet::ifaddr;
 use crate::net::netlink::rtnetlink;
 use crate::util::error::KernelError;
@@ -704,7 +704,7 @@ pub fn dev_set_mac_address(
         Err(e) if e == KernelError::OperationNotSupported || dev.mac() != *mac => return Err(e),
         _ => {}
     }
-    dev.store_mac(mac, crate::net::device::addr_assign::SET);
+    dev.store_mac(mac, crate::net::core::device::addr_assign::SET);
     call_netdevice_notifiers(rtnl, net, dev, NetdevEvent::ChangeAddr);
     Ok(())
 }
@@ -801,8 +801,8 @@ pub fn dev_change_net_namespace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::core::device::{LinkInfo, NetDeviceOps};
     use crate::net::core::skb::SkBuff;
-    use crate::net::device::{LinkInfo, NetDeviceOps};
     use crate::util::kalloc::arc_nofail;
     use alloc::boxed::Box;
     use alloc::string::String;
@@ -987,7 +987,7 @@ mod tests {
         use crate::net::inet6::ndisc::ndisc_init_for_test;
 
         crate::time::timer::init_cpu(0);
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         let arp = arp_init_for_test();
         let nd = ndisc_init_for_test();
         let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
@@ -1054,7 +1054,7 @@ mod tests {
         use crate::net::netlink::{NETLINK_ROUTE, NlSock};
         use crate::net::uapi::{AF_INET, AF_INET6};
 
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         let old_net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let target = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let grp_mask = (1u64 << (RTNLGRP_IPV4_NETCONF - 1)) | (1u64 << (RTNLGRP_IPV6_NETCONF - 1));
@@ -1099,7 +1099,7 @@ mod tests {
         use crate::net::inet6::ndisc::ndisc_init_for_test;
 
         crate::time::timer::init_cpu(0);
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         let arp = arp_init_for_test();
         let nd = ndisc_init_for_test();
         let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();

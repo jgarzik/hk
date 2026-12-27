@@ -4,7 +4,7 @@
 use super::link::*;
 use super::nexthop::*;
 use super::route::RTNH_LEN;
-use crate::net::device::TXQLEN_MAX;
+use crate::net::core::device::TXQLEN_MAX;
 use crate::net::netlink::policy::{Attr, Kind, Policy, table, with};
 use crate::net::uapi::{
     IFA_ADDRESS, IFA_BROADCAST, IFA_CACHEINFO, IFA_FLAGS, IFA_LABEL, IFA_LOCAL, IFA_MAX, IFA_PROTO,

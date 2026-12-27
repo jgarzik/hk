@@ -2824,7 +2824,7 @@ mod tests {
         INIT.call_once(|| {
             crate::time::timer::init_cpu(0);
             dev::net_dev_init();
-            crate::net::netns::net_ns_init();
+            crate::net::core::netns::net_ns_init();
             table::init();
             mem::init();
             crate::net::inet::arp::arp_init();
@@ -2838,12 +2838,17 @@ mod tests {
         });
         let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let lo = net.loopback().expect("loopback device");
-        let r = crate::net::rtnl::lock();
+        let r = crate::net::core::rtnl::lock();
         lo.in6_dev()
             .cnf
             .set(crate::net::inet6::devconf::ci::DAD_TRANSMITS, 0);
-        crate::net::rtnl::dev_change_flags(&r, &net, &lo, crate::net::device::flags::IFF_UP)
-            .unwrap();
+        crate::net::core::rtnl::dev_change_flags(
+            &r,
+            &net,
+            &lo,
+            crate::net::core::device::flags::IFF_UP,
+        )
+        .unwrap();
         drop(r);
         net
     }
@@ -3070,7 +3075,7 @@ mod tests {
     /// A device whose transmit queue is always full
     struct FullOps;
 
-    impl crate::net::device::NetDeviceOps for FullOps {
+    impl crate::net::core::device::NetDeviceOps for FullOps {
         fn xmit(&self, _: Box<SkBuff>) -> Result<(), KernelError> {
             Err(KernelError::NoBufferSpace)
         }
@@ -3080,10 +3085,10 @@ mod tests {
     /// the send succeeds; with `IPV6_RECVERR` it is the sender's
     #[test]
     fn ipv6_enobufs_swallowed() {
+        use crate::net::core::device::{LinkInfo, NetDevice, flags};
         use crate::net::core::neigh::{key6, nud, upd};
-        use crate::net::device::{LinkInfo, NetDevice, flags};
+        use crate::net::core::rtnl;
         use crate::net::inet6::ifaddr::{Inet6Ifaddr, inet6_insert_ifa};
-        use crate::net::rtnl;
 
         let _lo_guard = dev::test_backlog_lock();
         let net = net_with_lo();

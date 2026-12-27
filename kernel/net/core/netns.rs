@@ -22,7 +22,7 @@ use crate::sync::IrqSpinlock;
 use crate::sync::SpinRwLock;
 use crate::task::workqueue::{Work, Workqueue};
 
-use crate::net::device::{DevList, NetDevice};
+use crate::net::core::device::{DevList, NetDevice};
 use crate::net::inet::fib::Fib;
 use crate::net::inet::port::PortRange;
 use crate::net::netlink::NlNet;
@@ -100,7 +100,7 @@ pub struct NetNamespace {
     pub port_range: PortRange,
 
     /// /proc/sys/net values (`net::sysctl`)
-    pub sysctl: crate::net::sysctl::NetSysctl,
+    pub sysctl: crate::net::core::sysctl::NetSysctl,
 
     /// IPv4 device configuration: "all" and the defaults new devices
     /// copy (Linux net->ipv4.devconf_all / devconf_dflt)
@@ -114,7 +114,7 @@ pub struct NetNamespace {
 
     /// Its sysctl registration, held by its /proc/sys/net inodes
     /// (Linux net->sysctls' headers)
-    pub sysctls: Arc<crate::net::sysctl::SysctlSet>,
+    pub sysctls: Arc<crate::net::core::sysctl::SysctlSet>,
 
     /// IPv4 reassembly queues
     pub frags: crate::net::inet::frag::FragTable,
@@ -369,7 +369,7 @@ impl NetNamespace {
         // brought up (then 127.0.0.1/8, like Linux). Register under a real
         // RTNL hold (Linux `net_ns_init` / `setup_net` -> `loopback_net_init`
         // -> `register_netdev`).
-        let rtnl = crate::net::rtnl::lock();
+        let rtnl = crate::net::core::rtnl::lock();
         let _ = ns.register_device_at(&rtnl, Arc::clone(&lo), 0);
         *ns.loopback.write() = Some(lo);
         drop(rtnl);
@@ -493,7 +493,7 @@ impl NetNamespace {
     /// `-EINVAL` if `> i32::MAX` or `-EBUSY` if already in use).
     pub fn register_device_at(
         self: &Arc<Self>,
-        rtnl: &crate::net::rtnl::RtnlGuard,
+        rtnl: &crate::net::core::rtnl::RtnlGuard,
         dev: Arc<NetDevice>,
         want_idx: u32,
     ) -> Result<(), KernelError> {
@@ -513,11 +513,11 @@ impl NetNamespace {
         // Dispatch NETDEV_REGISTER to the subscribers, in their order
         // (in_dev/in6_dev init, IPv4+IPv6 netconf, FIB rules attach) before
         // publishing `dev` to RCU walkers via `list_device_inner`.
-        crate::net::rtnl::call_netdevice_notifiers(
+        crate::net::core::rtnl::call_netdevice_notifiers(
             rtnl,
             self,
             &dev,
-            crate::net::rtnl::NetdevEvent::Register,
+            crate::net::core::rtnl::NetdevEvent::Register,
         );
         self.list_device_inner(dev.clone());
         // Linux linkwatch_init_dev: reconcile pre-registration carrier state
@@ -529,7 +529,7 @@ impl NetNamespace {
 
     pub fn register_device(
         self: &Arc<Self>,
-        rtnl: &crate::net::rtnl::RtnlGuard,
+        rtnl: &crate::net::core::rtnl::RtnlGuard,
         dev: Arc<NetDevice>,
     ) {
         let _ = self.register_device_at(rtnl, dev, 0);
@@ -537,7 +537,11 @@ impl NetNamespace {
 
     /// Reserve `prefer` ifindex in this namespace if free, otherwise allocate
     /// the next unused ifindex in `1..=i32::MAX` (Linux `dev_index_reserve`).
-    pub fn alloc_ifindex_prefer(&self, _rtnl: &crate::net::rtnl::RtnlGuard, prefer: u32) -> u32 {
+    pub fn alloc_ifindex_prefer(
+        &self,
+        _rtnl: &crate::net::core::rtnl::RtnlGuard,
+        prefer: u32,
+    ) -> u32 {
         if prefer > 0 && prefer <= i32::MAX as u32 && self.dev_get_by_index(prefer).is_none() {
             return prefer;
         }
@@ -552,7 +556,7 @@ impl NetNamespace {
 
     /// Link a device, its ifindex set, into this namespace's device list
     /// (Linux list_netdevice; RTNL held)
-    pub fn list_device(&self, _rtnl: &crate::net::rtnl::RtnlGuard, dev: Arc<NetDevice>) {
+    pub fn list_device(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, dev: Arc<NetDevice>) {
         self.list_device_inner(dev);
     }
 
@@ -570,7 +574,7 @@ impl NetNamespace {
     /// unlist_netdevice, then synchronize_net; RTNL held by
     /// `rtnl::unregister_netdevice`): no lookup finds it again, and no
     /// reader still walks over it on return; its ifindex is never reused
-    pub fn unlist_device(&self, _rtnl: &crate::net::rtnl::RtnlGuard, dev: &NetDevice) {
+    pub fn unlist_device(&self, _rtnl: &crate::net::core::rtnl::RtnlGuard, dev: &NetDevice) {
         let gone = self.devices.remove_first(|d| core::ptr::eq(d, dev));
         self.dev_base_seq_inc();
         drop(gone);
@@ -685,7 +689,7 @@ fn cleanup_net() {
     for net in &nets {
         // Linux the sysctl pernet exits: unregister_net_sysctl_table
         net.sysctls.start_unregistering();
-        crate::net::rtnl::netns_exit(net);
+        crate::net::core::rtnl::netns_exit(net);
         // Linux ipv4_frags_exit_net / ipv6_frags_exit_net
         crate::net::inet::frag::net_exit(net);
         crate::net::inet6::frag::net_exit(net);
@@ -882,7 +886,7 @@ mod tests {
         // `%d` picks lowest free unit and skips registered names.
         assert_eq!(net.dev_get_valid_name("veth%d").as_deref(), Ok("veth0"));
         {
-            let r = crate::net::rtnl::lock();
+            let r = crate::net::core::rtnl::lock();
             let d0 = crate::net::vdev::new_dummy(
                 alloc::string::String::from("veth0"),
                 [0x02, 0, 0, 0, 0, 1],

@@ -9,7 +9,7 @@
 use core::sync::atomic::{AtomicI32, Ordering::Relaxed};
 
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, IPV6_MIN_MTU};
 
 /// Address generation modes (Linux `in6_addr_gen_mode` in `include/uapi/linux/if_link.h`).
@@ -187,7 +187,7 @@ pub fn autoconf(dev: &NetDevice) -> bool {
     dev.in6_dev().cnf.get(ci::AUTOCONF) != 0
 }
 
-use crate::net::sysctl::{DevCtl, DevDir, Target};
+use crate::net::core::sysctl::{DevCtl, DevDir, Target};
 use crate::util::error::KernelError;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -259,7 +259,7 @@ fn store(net: &NetNamespace, target: &Target, idx: usize, v: &[i64]) -> Result<(
         match target {
             Target::Default => net.devconf6_dflt.set(idx, dis),
             Target::Dev(d) => {
-                let rtnl = crate::net::rtnl::lock();
+                let rtnl = crate::net::core::rtnl::lock();
                 let was = disabled(net, d);
                 d.in6_dev().cnf.set(idx, dis);
                 let now = disabled(net, d);
@@ -270,7 +270,7 @@ fn store(net: &NetNamespace, target: &Target, idx: usize, v: &[i64]) -> Result<(
                 }
             }
             Target::All => {
-                let rtnl = crate::net::rtnl::lock();
+                let rtnl = crate::net::core::rtnl::lock();
                 let devs = net.devices();
                 let prev: Vec<bool> = devs.iter().map(|d| disabled(net, d)).collect();
                 net.devconf6_all.set(idx, dis);
@@ -293,14 +293,14 @@ fn store(net: &NetNamespace, target: &Target, idx: usize, v: &[i64]) -> Result<(
         match target {
             Target::Default => net.devconf6_dflt.set(idx, fwd),
             Target::Dev(d) => {
-                let _rtnl = crate::net::rtnl::lock();
+                let _rtnl = crate::net::core::rtnl::lock();
                 d.in6_dev().cnf.set(idx, fwd);
                 if d.is_up() {
                     d.in6_dev().sync_all_routers(fwd != 0);
                 }
             }
             Target::All => {
-                let _rtnl = crate::net::rtnl::lock();
+                let _rtnl = crate::net::core::rtnl::lock();
                 net.devconf6_all.set(idx, fwd);
                 for d in net.devices() {
                     d.in6_dev().cnf.set(idx, fwd);

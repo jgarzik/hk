@@ -11,9 +11,9 @@ use alloc::sync::Arc;
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::neigh::{Key, NeighInfo, NeighTable, Neighbour, ntf, nud, upd};
 use crate::net::core::pneigh::PneighEntry;
-use crate::net::device::NetDevice;
 use crate::net::inet::arp::arp_tbl;
 use crate::net::inet6::ndisc::nd_tbl;
 use crate::net::netlink::attr::{Attrs, NlBuf, align, attr_size, msg_size, nlmsg_new};

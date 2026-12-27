@@ -143,7 +143,7 @@ fn now_ts() -> (u32, u32) {
 /// The link speed of the device `s` is bound to, if it tells (Linux
 /// __ethtool_get_link_ksettings under RTNL)
 fn link_speed(s: &PacketSock) -> Option<u32> {
-    let _rtnl = crate::net::rtnl::lock();
+    let _rtnl = crate::net::core::rtnl::lock();
     let i = s.dev(s.bound().1)?.ethtool_info();
     (i.has_link_settings && i.speed != crate::net::ethtool::SPEED_UNKNOWN).then_some(i.speed)
 }

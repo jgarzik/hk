@@ -16,8 +16,8 @@ use alloc::vec::Vec;
 
 use crate::net::NetNamespace;
 use crate::net::core::neigh::{NeighParms, var};
+use crate::net::core::sysctl::{DevCtl, DevDir, Target};
 use crate::net::inet::arp::arp_tbl;
-use crate::net::sysctl::{DevCtl, DevDir, Target};
 use crate::sysctl::range;
 use crate::util::error::KernelError;
 
@@ -142,7 +142,7 @@ fn gc_store(i: usize, v: &[i64]) -> Result<(), KernelError> {
 }
 
 fn fixed(net: &NetNamespace) -> &'static [(&'static str, bool)] {
-    if crate::net::sysctl::is_init(net) {
+    if crate::net::core::sysctl::is_init(net) {
         &[("default", false)]
     } else {
         &[]

@@ -496,7 +496,7 @@ fn sock_ioctl(s: &dyn ProtoOps, file: &File, cmd: u32, arg: u64) -> Result<i64, 
         Err(KernelError::NotTty) => {
             // Linux packet_ioctl hands the address ioctls to inet too
             let inet = s.sk().family == AF_INET || s.sk().family == AF_PACKET;
-            crate::net::devioctl::ioctl(&s.sk().net, inet, cmd, arg)
+            crate::net::core::devioctl::ioctl(&s.sk().net, inet, cmd, arg)
         }
         r => r,
     }

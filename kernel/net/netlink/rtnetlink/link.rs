@@ -11,14 +11,14 @@ use super::{
 };
 use crate::net::NetNamespace;
 use crate::net::NetRef;
-use crate::net::device::{NetDevice, addr_assign};
+use crate::net::core::device::{NetDevice, addr_assign};
+use crate::net::core::rtnl::{self, RtnlGuard};
 use crate::net::inet::devconf;
 use crate::net::netlink::attr::{
     Attrs, Hdr, NLA_F_NESTED, NLA_HDRLEN, NlBuf, align, attr_size, header, msg_size, nlmsg_new,
 };
 use crate::net::netlink::policy::{DEPRECATED_STRICT, LIBERAL};
 use crate::net::netlink::{ExtAck, NLM_F_DUMP_FILTERED, NlInfo, NlSock, sflags};
-use crate::net::rtnl::{self, RtnlGuard};
 use crate::net::uapi::{
     AF_INET, AF_INET6, AF_UNSPEC, IFNAMSIZ, NLM_F_CREATE, NLM_F_EXCL, NLM_F_REPLACE,
 };
@@ -331,10 +331,10 @@ fn ensure_unique_netns(a: &Attrs<'_>, ext: &ExtAck) -> Result<(), KernelError> {
 /// (Linux `rtnl_link_get_net_capable`).
 fn link_get_net(a: &Attrs<'_>) -> Result<Option<NetRef>, KernelError> {
     if let Some(pid) = a.u32(IFLA_NET_NS_PID)? {
-        return Ok(Some(crate::net::netns::get_net_ns_by_pid(pid)?));
+        return Ok(Some(crate::net::core::netns::get_net_ns_by_pid(pid)?));
     }
     if let Some(fd) = a.u32(IFLA_NET_NS_FD)? {
-        return Ok(Some(crate::net::netns::get_net_ns_by_fd(fd)?));
+        return Ok(Some(crate::net::core::netns::get_net_ns_by_fd(fd)?));
     }
     if a.has(IFLA_TARGET_NETNSID) {
         return Err(KernelError::InvalidArgument);
@@ -625,7 +625,7 @@ fn apply_create_attrs(
         dev.set_link_mode(m);
     }
     {
-        use crate::net::device::gso;
+        use crate::net::core::device::gso;
         for (t, i) in [
             (IFLA_GSO_MAX_SIZE, gso::GSO_MAX_SIZE_I),
             (IFLA_GSO_MAX_SEGS, gso::GSO_MAX_SEGS_I),
@@ -817,7 +817,7 @@ fn create_veth(
 
 /// Linux `validate_linkmsg`.
 fn validate_linkmsg(dev: &NetDevice, a: &Attrs<'_>, ext: &ExtAck) -> Result<(), KernelError> {
-    use crate::net::device::gso;
+    use crate::net::core::device::gso;
     for t in [IFLA_ADDRESS, IFLA_BROADCAST] {
         if a.get(t).is_some_and(|b| b.len() < ETH_ALEN) {
             return Err(KernelError::InvalidArgument);
@@ -957,7 +957,7 @@ fn do_setlink(
         notify_link(active_net, dev, 0);
     }
     {
-        use crate::net::device::gso;
+        use crate::net::core::device::gso;
         for (t, i) in [
             (IFLA_GSO_MAX_SIZE, gso::GSO_MAX_SIZE_I),
             (IFLA_GSO_MAX_SEGS, gso::GSO_MAX_SEGS_I),
@@ -1020,7 +1020,7 @@ fn do_setlink(
 /// is the IPv4 one too (Linux `netif_set_gso_max_size`,
 /// `netif_set_gro_max_size`).
 fn gso_set(dev: &NetDevice, i: usize, v: u32) {
-    use crate::net::device::gso;
+    use crate::net::core::device::gso;
     dev.store_gso(i, v);
     let v4 = match i {
         gso::GSO_MAX_SIZE_I if v <= gso::GSO_LEGACY_MAX_SIZE => gso::GSO_IPV4_MAX_SIZE_I,
@@ -1115,7 +1115,7 @@ fn fill_link(
     pid: u32,
     change: u32,
 ) -> Result<(), KernelError> {
-    use crate::net::device::gso;
+    use crate::net::core::device::gso;
     let mut h = [0u8; IFINFOMSG_LEN];
     h[0] = AF_UNSPEC as u8;
     h[2..4].copy_from_slice(&dev.link().dev_type.to_ne_bytes());
@@ -1175,7 +1175,7 @@ fn fill_link(
 
 /// Counters in `struct rtnl_link_stats64` order (25 x u64).
 fn stats_vals(dev: &NetDevice) -> [u64; 25] {
-    use crate::net::device::stat;
+    use crate::net::core::device::stat;
     let s = &dev.stats;
     let mut v = [0u64; 25];
     for (f, slot) in v.iter_mut().enumerate().take(stat::COLLISIONS + 1) {

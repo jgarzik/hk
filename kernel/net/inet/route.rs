@@ -17,7 +17,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
-use crate::net::device::NetDevice;
+use crate::net::core::device::NetDevice;
 use crate::net::inet::devconf::{ci, orconf, rx_redirects};
 use crate::net::inet::fib::{FibEntry, FlowKey};
 use crate::net::inet::icmp::IcmpErr;

@@ -928,7 +928,7 @@ mod tests {
     fn expiry_timer_fires_and_net_exit_cancels() {
         let _guard = crate::time::timer::TEST_SOFT_TIMER_LOCK.lock().unwrap();
         crate::time::timer::init_cpu(0);
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         TEST_CACHE.init();
         TEST_DIR.dead.store(false, Ordering::SeqCst);
         EXPIRED_COUNT.store(0, Ordering::SeqCst);

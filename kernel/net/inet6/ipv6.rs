@@ -6,9 +6,9 @@ use alloc::sync::Arc;
 use core::fmt;
 
 use crate::net::NetNamespace;
+use crate::net::core::device::NetDevice;
 use crate::net::core::neigh::Lladdr;
 use crate::net::core::skb::{Ip6Meta, SkBuff};
-use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, EtherType};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet6::frag::{

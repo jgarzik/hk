@@ -56,11 +56,11 @@ use crate::util::rculist::RcuList;
 use spin::Once;
 
 use crate::net::core::csum::Summed;
+use crate::net::core::device::NetDevice;
 use crate::net::core::features;
 use crate::net::core::gso::{self, Gso};
 use crate::net::core::skb::{SkBuff, SkbHead, SkbQueue};
 use crate::net::core::skb_data::View;
-use crate::net::device::NetDevice;
 use crate::net::ethernet::{self, PktType};
 use crate::sync::IrqSpinlock;
 use crate::sync::waitqueue::WaitQueue;

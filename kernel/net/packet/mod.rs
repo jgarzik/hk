@@ -59,10 +59,10 @@ use core::any::Any;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use crate::mm::PAGE_SIZE;
+use crate::net::core::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::core::skb::{NET_SKB_PAD, SkBuff};
 use crate::net::core::skb_data::MAX_SKB_FRAGS;
 use crate::net::core::sock::{SOL_SOCKET, Sock};
-use crate::net::device::{ARPHRD_ETHER, NetDevice};
 use crate::net::ethernet::{ETH_ALEN, ETH_HLEN};
 use crate::net::msg::{MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC};
 use crate::net::msg::{RecvMsg, SendMsg};
@@ -302,7 +302,7 @@ pub fn netdev_down(net: &crate::net::NetNamespace, dev: &NetDevice) {
 /// and left bound to no device (ifindex -1), so it receives nothing
 /// and sends fail ENXIO
 pub fn netdev_unregister(
-    r: &crate::net::rtnl::RtnlGuard,
+    r: &crate::net::core::rtnl::RtnlGuard,
     net: &crate::net::NetNamespace,
     dev: &NetDevice,
 ) {
@@ -577,7 +577,7 @@ fn eth_hard_header(
     addr: Option<[u8; 8]>,
     len: usize,
 ) -> Result<(), KernelError> {
-    use crate::net::device::flags::{IFF_LOOPBACK, IFF_NOARP};
+    use crate::net::core::device::flags::{IFF_LOOPBACK, IFF_NOARP};
     let ty = if proto == ETH_P_802_3 || proto == ETH_P_802_2 {
         len as u16
     } else {

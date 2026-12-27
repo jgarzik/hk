@@ -38,7 +38,7 @@ use crate::util::kalloc::{arc_nofail, try_arc};
 use alloc::sync::Arc;
 
 pub use crate::fs::mount::ns::{MntEvents, MntNamespace, init_mnt_ns};
-pub use crate::net::netns::{ActiveNetRef, NetNamespace, NetRef};
+pub use crate::net::core::netns::{ActiveNetRef, NetNamespace, NetRef};
 pub use cgroup::{CgroupNamespace, init_cgroup_ns};
 pub use common::{ActiveNsRef, Namespace, NsActive, NsCommon, NsRef};
 pub use pid::{PidNamespace, init_pid_ns};

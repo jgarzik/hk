@@ -57,7 +57,7 @@ impl TcpSock {
         mut skb: Box<SkBuff>,
         t: Tuple,
         af_ops: &'static dyn TcpAfOps,
-        dev: Option<&Arc<crate::net::device::NetDevice>>,
+        dev: Option<&Arc<crate::net::core::device::NetDevice>>,
     ) {
         if self.state() != TcpState::Listen {
             return self.rcv(skb, t, dev);

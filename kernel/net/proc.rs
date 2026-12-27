@@ -22,8 +22,8 @@ pub fn proc_net_dev(net: &crate::net::NetNamespace, m: &mut SeqBuf) -> Result<()
 }
 
 /// One device's line of `/proc/net/dev` (Linux dev_seq_printf_stats)
-fn dev_seq_show(m: &mut SeqBuf, dev: &crate::net::device::NetDevice) {
-    use crate::net::device::stat::*;
+fn dev_seq_show(m: &mut SeqBuf, dev: &crate::net::core::device::NetDevice) {
+    use crate::net::core::device::stat::*;
     let s = &dev.stats;
     let g = |f: usize| s.get(f);
     // Unsupported hardware counters (rx: fifo/frame/compressed; tx:

@@ -12,9 +12,9 @@ use core::sync::atomic::Ordering::Relaxed;
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::NetNamespace;
 use crate::net::core::csum::{csum, csum_view, finish};
+use crate::net::core::device::NetDevice;
 use crate::net::core::skb::SkBuff;
 use crate::net::core::sock::Sock;
-use crate::net::device::NetDevice;
 use crate::net::inet::raw;
 use crate::net::inet6::ipv6::{
     self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Addr, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
@@ -578,7 +578,7 @@ mod tests {
 
     #[test]
     fn rate_limit_shared_global_and_per_peer() {
-        crate::net::netns::net_ns_init();
+        crate::net::core::netns::net_ns_init();
         let net = NetNamespace::create(crate::ns::init_user_ns()).unwrap();
         let dev =
             crate::net::vdev::new_dummy(alloc::string::String::from("dum0"), [0x02, 0, 0, 0, 0, 1])
