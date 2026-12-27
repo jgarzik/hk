@@ -63,9 +63,7 @@ use alloc::sync::{Arc, Weak};
 use crate::sync::IrqSpinlock;
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::workqueue::{
-    DelayedWork, Work, Workqueue, wq_flags::WQ_HIGHPRI, wq_flags::WQ_MEM_RECLAIM,
-};
+use crate::task::workqueue::{DelayedWork, Work, Workqueue, wq_flags::WQ_HIGHPRI};
 use crate::util::bitmap;
 use crate::util::cpumask::NR_CPUS;
 use crate::util::kalloc::try_arc;
@@ -217,7 +215,7 @@ crate::percpu! {
     /// The block layer's workqueues: one worker per CPU, high priority
     /// (Linux kblockd_workqueue: per-CPU, WQ_MEM_RECLAIM | WQ_HIGHPRI, the
     /// highpri pool's nice -20 workers)
-    static KBLOCKD: Workqueue = Workqueue::new("kblockd", WQ_MEM_RECLAIM | WQ_HIGHPRI);
+    static KBLOCKD: Workqueue = Workqueue::new("kblockd", WQ_HIGHPRI);
 }
 
 /// Start each CPU's kblockd worker, bound to it (Linux blk_dev_init);

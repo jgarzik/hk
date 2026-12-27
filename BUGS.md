@@ -1724,12 +1724,6 @@ layout (file splits and moves), C6 redesign.
   (Linux timer_container_of). The cross-call word has the same shape:
   `smp::call_ref` passes its `info` (`usize`) through `util::addr::word`
   to recover the sender's pair.
-- **task: workqueue flush names are inverted versus Linux** (C4).
-  `flush_workqueue` (`task/workqueue.rs`) runs pending work in the
-  caller's context, for the file's own use; `flush_workqueue_sync` is
-  Linux's flush_workqueue. `WQ_MEM_RECLAIM` and `WQ_UNBOUND` are passed
-  but only `WQ_HIGHPRI` is read. Rename to a private `drain` and
-  `flush_workqueue`; drop or implement the unread flags.
 - **arch: AP bring-up tail is duplicated per arch** (C4).
   `arch/x86_64/smp.rs` and `arch/aarch64/smp.rs` repeat the same
   arch-neutral sequence: the `AP_READY` handshake, the

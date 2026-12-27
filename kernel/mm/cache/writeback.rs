@@ -24,7 +24,7 @@ use crate::fs::inode::InodeList;
 use crate::fs::pageio::fs_writeback::IoListA;
 use crate::mm::PAGE_SIZE;
 use crate::sync::Spinlock;
-use crate::task::workqueue::{DelayedWork, Workqueue, wq_flags};
+use crate::task::workqueue::{DelayedWork, Workqueue};
 
 /// The periodic writeback's interval in scheduler ticks
 /// (vm.dirty_writeback_centisecs); 0 when it is off
@@ -40,10 +40,8 @@ fn periodic() -> bool {
     WRITEBACK_CS.load(Ordering::Relaxed) != 0
 }
 
-/// The writeback workqueue (Linux bdi_wq: WQ_MEM_RECLAIM, so writeback
-/// proceeds under memory pressure)
-pub static BDI_WORKQUEUE: Workqueue =
-    Workqueue::new("bdi", wq_flags::WQ_MEM_RECLAIM | wq_flags::WQ_UNBOUND);
+/// The writeback workqueue (Linux bdi_wq: dedicated pre-spawned worker)
+pub static BDI_WORKQUEUE: Workqueue = Workqueue::new("bdi", 0);
 
 /// Start the writeback workqueue's worker (Linux default_bdi_init, a
 /// subsys_initcall allocating bdi_wq): before any disk is registered,

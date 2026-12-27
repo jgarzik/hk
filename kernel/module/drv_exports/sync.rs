@@ -523,7 +523,9 @@ pub unsafe extern "C" fn hk_workqueue_create(
     let Ok(n) = (unsafe { str_from_raw(name, name_len) }) else {
         return core::ptr::null_mut();
     };
-    match Workqueue::create_dynamic(String::from(n), flags) {
+    // Only WQ_HIGHPRI is interpreted by the kernel workqueue; other module
+    // ABI flags (HK_WQ_MEM_RECLAIM, HK_WQ_UNBOUND) are accepted no-ops.
+    match Workqueue::create_dynamic(String::from(n), flags & workqueue::wq_flags::WQ_HIGHPRI) {
         Ok(wq) => core::ptr::from_ref(wq).cast_mut().cast::<HkWorkqueue>(),
         Err(_) => core::ptr::null_mut(),
     }
@@ -542,7 +544,7 @@ pub unsafe extern "C" fn hk_workqueue_flush(wq: *mut HkWorkqueue) {
         // SAFETY: caller contract.
         unsafe { &*wq.cast::<Workqueue>() }
     };
-    workqueue::flush_workqueue_sync(q);
+    workqueue::flush_workqueue(q);
 }
 export_symbol!(hk_workqueue_flush);
 
