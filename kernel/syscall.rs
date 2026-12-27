@@ -519,7 +519,7 @@ define_syscalls! {
     MountSetattr         => (442, 442, crate::fs::mount::mount_api::sys_mount_setattr),
     MoveMount            => (429, 429, crate::fs::mount::mount_api::sys_move_mount),
     MovePages            => (279, 239, crate::mm::vma::mempolicy::sys_move_pages),
-    Mprotect             => ( 10, 226, crate::mm::vma::syscall::sys_mprotect),
+    Mprotect             => ( 10, 226, crate::mm::vma::mprotect::sys_mprotect),
     MqGetsetattr         => (245, 185, crate::ipc::sys_mq_getsetattr),
     MqNotify             => (244, 184, crate::ipc::sys_mq_notify),
     MqOpen               => (240, 180, crate::ipc::sys_mq_open),
