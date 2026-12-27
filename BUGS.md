@@ -1542,15 +1542,6 @@ correctness, C2 hygiene (dead code, lint suppressions, stray cfg,
 comments), C3 shared helpers, C4 consolidation within one subsystem, C5
 layout (file splits and moves), C6 redesign.
 
-### C4 consolidation within one subsystem
-
-- **tree-wide: overlong functions** (C4). Led by `copy_process` and
-  `publish` in `task/fork.rs`, `ip6_local_deliver` in
-  `net/inet6/ipv6.rs`, `setsockopt` in `net/inet6/af_inet6.rs`,
-  `compile_hdr` in `net/inet/options.rs`, `vt_console_ioctl` in
-  `tty/vt/ioctl.rs`, `tty_ioctl` in `tty/ioctl.rs`,
-  `issue_poll_add_with_tail` in `io/io_uring/poll.rs`,
-  `autofs_dev_ioctl` in `fs/filesystems/autofs/mod.rs`. Split each.
 ### C5 layout
 
 - **net: shared cmsg and error-queue helpers live in protocol modules**

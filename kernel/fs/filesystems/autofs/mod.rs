@@ -1050,12 +1050,8 @@ impl CharDevice for AutofsDevCharDevice {
     }
 }
 
-fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
-    if !capable(CAP_SYS_ADMIN) {
-        return Err(KernelError::NotPermitted);
-    }
-
-    let mut hdr: AutofsDevIoctlHdr = get_user(arg).map_err(|_| KernelError::BadAddress)?;
+fn copy_dev_ioctl_in(arg: u64) -> Result<(AutofsDevIoctlHdr, Vec<u8>), KernelError> {
+    let hdr: AutofsDevIoctlHdr = get_user(arg).map_err(|_| KernelError::BadAddress)?;
     if hdr.ver_major != AUTOFS_DEV_IOCTL_VERSION_MAJOR {
         return Err(KernelError::InvalidArgument);
     }
@@ -1078,86 +1074,60 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             .map_err(|_| KernelError::BadAddress)?;
         path_bytes.truncate(strnlen(&path_bytes));
     }
+    Ok((hdr, path_bytes))
+}
 
-    let mut opened_fd: Option<crate::task::Fd> = None;
-    let ioctlfd = crate::task::Fd::from_raw(hdr.ioctlfd);
-    let ret: i64 = match cmd {
-        AUTOFS_DEV_IOCTL_VERSION => {
-            hdr.ver_major = AUTOFS_DEV_IOCTL_VERSION_MAJOR;
-            hdr.ver_minor = AUTOFS_DEV_IOCTL_VERSION_MINOR;
-            0
-        }
-        AUTOFS_DEV_IOCTL_PROTOVER => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
-            hdr.arg0 = sbi.state.lock().version;
-            0
-        }
-        AUTOFS_DEV_IOCTL_PROTOSUBVER => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
-            hdr.arg0 = sbi.state.lock().sub_version;
-            0
-        }
-        AUTOFS_DEV_IOCTL_OPENMOUNT => {
-            let devid = hdr.arg0;
-            let p = open_autofs_mount(devid, &path_bytes)?;
-            let (mnt, dentry) = p.into_parts();
-            let fl = fflags::O_RDONLY | fflags::O_DIRECTORY | fflags::O_CLOEXEC;
-            let file = File::try_alloc(dentry, Some(mnt), fl, &AUTOFS_FILE_OPS)?;
-            let fd = fd_install(file, fflags::O_CLOEXEC)?;
-            hdr.ioctlfd = fd.raw();
-            opened_fd = Some(fd);
-            0
-        }
-        AUTOFS_DEV_IOCTL_CLOSEMOUNT => {
-            sys_close(ioctlfd)?;
-            0
-        }
-        AUTOFS_DEV_IOCTL_READY => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
-            sbi.complete_waiter(hdr.arg0, 0)?;
-            0
-        }
+fn autofs_dev_ioctl_openmount(
+    hdr: &mut AutofsDevIoctlHdr,
+    path_bytes: &[u8],
+) -> Result<crate::task::Fd, KernelError> {
+    let p = open_autofs_mount(hdr.arg0, path_bytes)?;
+    let (mnt, dentry) = p.into_parts();
+    let fl = fflags::O_RDONLY | fflags::O_DIRECTORY | fflags::O_CLOEXEC;
+    let file = File::try_alloc(dentry, Some(mnt), fl, &AUTOFS_FILE_OPS)?;
+    let fd = fd_install(file, fflags::O_CLOEXEC)?;
+    hdr.ioctlfd = fd.raw();
+    Ok(fd)
+}
+
+fn autofs_dev_ioctl_setpipefd(sbi: &AutofsSbInfo, new_pipefd: i32) -> Result<(), KernelError> {
+    let new_pipe = fget(crate::task::Fd::from_raw(new_pipefd))?;
+    // Serialize with `set_catatonic()` under `state -> pipe` and
+    // drop any replaced `FileRef` outside the locks.
+    let old_pipe = {
+        let mut st = sbi.state.lock();
+        st.pipefd = new_pipefd;
+        let old = sbi.pipe.lock().replace(new_pipe);
+        sbi.oz_pgrp.store(current_pgid_vnr(), Ordering::Release);
+        sbi.catatonic.store(false, Ordering::Release);
+        old
+    };
+    drop(old_pipe);
+    Ok(())
+}
+
+fn autofs_dev_ioctl_sbi(
+    cmd: u32,
+    hdr: &mut AutofsDevIoctlHdr,
+    path_bytes: &[u8],
+) -> Result<i64, KernelError> {
+    let f = fget(crate::task::Fd::from_raw(hdr.ioctlfd))?;
+    let sbi = sbi_of_file(&f)?;
+    match cmd {
+        AUTOFS_DEV_IOCTL_PROTOVER => hdr.arg0 = sbi.state.lock().version,
+        AUTOFS_DEV_IOCTL_PROTOSUBVER => hdr.arg0 = sbi.state.lock().sub_version,
+        AUTOFS_DEV_IOCTL_READY => sbi.complete_waiter(hdr.arg0, 0)?,
         AUTOFS_DEV_IOCTL_FAIL => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
             let status = if hdr.arg1 == 0 {
                 -KernelError::NotFound.errno()
             } else {
                 hdr.arg1 as i32
             };
             sbi.complete_waiter(hdr.arg0, status)?;
-            0
         }
-        AUTOFS_DEV_IOCTL_SETPIPEFD => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
-            let new_pipefd = hdr.arg0 as i32;
-            let new_pipe = fget(crate::task::Fd::from_raw(new_pipefd))?;
-            // Serialize with `set_catatonic()` under `state -> pipe` and
-            // drop any replaced `FileRef` outside the locks.
-            let old_pipe = {
-                let mut st = sbi.state.lock();
-                st.pipefd = new_pipefd;
-                let old = sbi.pipe.lock().replace(new_pipe);
-                sbi.oz_pgrp.store(current_pgid_vnr(), Ordering::Release);
-                sbi.catatonic.store(false, Ordering::Release);
-                old
-            };
-            drop(old_pipe);
-            0
-        }
-        AUTOFS_DEV_IOCTL_CATATONIC => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
-            sbi.set_catatonic();
-            0
-        }
+        AUTOFS_DEV_IOCTL_SETPIPEFD => autofs_dev_ioctl_setpipefd(&sbi, hdr.arg0 as i32)?,
+        AUTOFS_DEV_IOCTL_CATATONIC => sbi.set_catatonic(),
         AUTOFS_DEV_IOCTL_TIMEOUT => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
             let new_t = u64::from(hdr.arg0) | (u64::from(hdr.arg1) << 32);
             let old_t = {
                 let mut st = sbi.state.lock();
@@ -1167,34 +1137,46 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
             };
             hdr.arg0 = old_t as u32;
             hdr.arg1 = (old_t >> 32) as u32;
-            0
         }
         AUTOFS_DEV_IOCTL_REQUESTER => {
-            let f = fget(ioctlfd)?;
-            let _sbi = sbi_of_file(&f)?;
             hdr.arg0 = u32::MAX;
             hdr.arg1 = u32::MAX;
-            let (uid, gid) = lookup_requester_for_path(&f, &path_bytes)?;
+            let (uid, gid) = lookup_requester_for_path(&f, path_bytes)?;
             hdr.arg0 = uid;
             hdr.arg1 = gid;
-            0
         }
-        AUTOFS_DEV_IOCTL_EXPIRE => {
-            let f = fget(ioctlfd)?;
-            let sbi = sbi_of_file(&f)?;
-            autofs_do_expire(&f, &sbi, hdr.arg0)?;
-            0
-        }
+        AUTOFS_DEV_IOCTL_EXPIRE => autofs_do_expire(&f, &sbi, hdr.arg0)?,
         AUTOFS_DEV_IOCTL_ASKUMOUNT => {
-            let f = fget(ioctlfd)?;
-            let _sbi = sbi_of_file(&f)?;
-            let may_umount = f.mnt().map_or(1, |m| u32::from(!m.has_any_children()));
-            hdr.arg0 = may_umount;
+            hdr.arg0 = f.mnt().map_or(1, |m| u32::from(!m.has_any_children()));
+        }
+        _ => return Err(KernelError::NotTty),
+    }
+    Ok(0)
+}
+
+fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
+    if !capable(CAP_SYS_ADMIN) {
+        return Err(KernelError::NotPermitted);
+    }
+
+    let (mut hdr, path_bytes) = copy_dev_ioctl_in(arg)?;
+    let mut opened_fd: Option<crate::task::Fd> = None;
+    let ret: i64 = match cmd {
+        AUTOFS_DEV_IOCTL_VERSION => {
+            hdr.ver_major = AUTOFS_DEV_IOCTL_VERSION_MAJOR;
+            hdr.ver_minor = AUTOFS_DEV_IOCTL_VERSION_MINOR;
+            0
+        }
+        AUTOFS_DEV_IOCTL_OPENMOUNT => {
+            opened_fd = Some(autofs_dev_ioctl_openmount(&mut hdr, &path_bytes)?);
+            0
+        }
+        AUTOFS_DEV_IOCTL_CLOSEMOUNT => {
+            sys_close(crate::task::Fd::from_raw(hdr.ioctlfd))?;
             0
         }
         AUTOFS_DEV_IOCTL_ISMOUNTPOINT => {
-            let req_type = hdr.arg0;
-            if let Some((devid, magic)) = is_mountpoint_at(&path_bytes, req_type)? {
+            if let Some((devid, magic)) = is_mountpoint_at(&path_bytes, hdr.arg0)? {
                 hdr.arg0 = devid;
                 hdr.arg1 = magic;
                 1
@@ -1204,6 +1186,16 @@ fn autofs_dev_ioctl(cmd: u32, arg: u64) -> Result<i64, KernelError> {
                 0
             }
         }
+        AUTOFS_DEV_IOCTL_PROTOVER
+        | AUTOFS_DEV_IOCTL_PROTOSUBVER
+        | AUTOFS_DEV_IOCTL_READY
+        | AUTOFS_DEV_IOCTL_FAIL
+        | AUTOFS_DEV_IOCTL_SETPIPEFD
+        | AUTOFS_DEV_IOCTL_CATATONIC
+        | AUTOFS_DEV_IOCTL_TIMEOUT
+        | AUTOFS_DEV_IOCTL_REQUESTER
+        | AUTOFS_DEV_IOCTL_EXPIRE
+        | AUTOFS_DEV_IOCTL_ASKUMOUNT => autofs_dev_ioctl_sbi(cmd, &mut hdr, &path_bytes)?,
         _ => return Err(KernelError::NotTty),
     };
 

@@ -572,32 +572,18 @@ pub fn issue_poll_add(req: IoReq, flags: IssueFlags, held: Option<&mut Submit>) 
     issue_poll_add_with_tail(req, flags, held, &mut empty)
 }
 
-/// `IORING_OP_POLL_ADD` issue with an optional reversed linked-chain tail
-/// (`tail_rev`). If the poll arms asynchronously, `tail_rev` is consumed and
-/// attached to the [`PollArm`] so the remaining linked SQEs wait for the
-/// poll's final completion instead of running immediately.
-pub(super) fn issue_poll_add_with_tail(
-    req: IoReq,
-    flags: IssueFlags,
-    _held: Option<&mut Submit>,
-    tail_rev: &mut Vec<IoReq>,
-) -> IssueResult {
-    let OpData::PollAdd { events, multishot } = req.data else {
-        return done(Err(KernelError::InvalidArgument));
-    };
-    let Some(file) = req.file.clone() else {
-        return done(Err(KernelError::BadFd));
-    };
+fn build_poll_arm(
+    req: &IoReq,
+    tail_rev: &[IoReq],
+    events: u32,
+    multishot: bool,
+) -> KernelResult<(Arc<PollArm>, Option<Arc<IoRing>>)> {
+    let file = req.file.clone().ok_or(KernelError::BadFd)?;
     let owner_tctx = match req.tctx() {
         Some(t) => t.clone(),
-        None => match tctx() {
-            Ok(t) => t,
-            Err(e) => return done(Err(e)),
-        },
+        None => tctx()?,
     };
-    if let Err(e) = owner_tctx.note_ring(&req.ring) {
-        return done(Err(e));
-    }
+    owner_tctx.note_ring(&req.ring)?;
 
     // Target io_uring files use `Weak<IoRing>` + `Arc<WaitQueue>` (no strong
     // `FileRef` on `PollArm` or `PollReg`) to prevent self-poll / mutual-poll
@@ -611,32 +597,32 @@ pub(super) fn issue_poll_add_with_tail(
         },
         None => PollTarget::File(file),
     };
-
-    let arm = match PollArm::new(
-        &req,
+    let arm = PollArm::new(
+        req,
         Arc::downgrade(&owner_tctx),
         target,
         events,
         multishot,
         tracked,
-    ) {
-        Ok(a) => a,
-        Err(e) => return done(Err(e)),
-    };
-    let consumer: Arc<dyn PollConsumer> = match try_arc(UringPollConsumer(Arc::downgrade(&arm))) {
-        Ok(c) => c,
-        Err(e) => return done(Err(e)),
-    };
+    )?;
+    Ok((arm, target_ring))
+}
 
-    let mut regs_guard = arm.regs.lock();
+fn register_poll_target(
+    arm: &Arc<PollArm>,
+    target_ring: Option<Arc<IoRing>>,
+    events: u32,
+    regs: &mut Vec<PollReg>,
+) -> KernelResult<u32> {
+    let consumer: Arc<dyn PollConsumer> = try_arc(UringPollConsumer(Arc::downgrade(arm)))?;
     let (ready, sink_err) = match &arm.target {
         PollTarget::Ring { wq, .. } => {
             let mut err = None;
-            if regs_guard.try_reserve(1).is_err() {
+            if regs.try_reserve(1).is_err() {
                 err = Some(KernelError::OutOfMemory);
             } else {
                 match PollReg::register_owned(wq, |q| q, consumer, crate::io::poll::POLL_ALL) {
-                    Ok(reg) => regs_guard.push(reg),
+                    Ok(reg) => regs.push(reg),
                     Err(e) => err = Some(e),
                 }
             }
@@ -648,7 +634,7 @@ pub(super) fn issue_poll_add_with_tail(
         }
         PollTarget::File(f) => {
             let mut sink = UringPollSink {
-                regs: &mut regs_guard,
+                regs,
                 consumer,
                 error: None,
             };
@@ -657,19 +643,19 @@ pub(super) fn issue_poll_add_with_tail(
         }
     };
     drop(target_ring);
-
     if let Some(e) = sink_err {
-        let _ = arm.disarm_with_guard(regs_guard, false);
-        return done(Err(e));
+        return Err(e);
     }
+    Ok(ready)
+}
 
-    // Immediate readiness for single-shot, or multishot on a file with no wait
-    // queue (e.g., regular file that is always ready): disarm and finish inline.
-    if (ready != 0 && !multishot) || regs_guard.is_empty() {
-        let _ = arm.disarm_with_guard(regs_guard, false);
-        return IssueResult::Done(ready as i32);
-    }
-
+fn arm_poll_on_ring(
+    req: &IoReq,
+    arm: &Arc<PollArm>,
+    regs_guard: crate::sync::MutexGuard<'_, Vec<PollReg>>,
+    flags: IssueFlags,
+    tail_rev: &mut Vec<IoReq>,
+) -> KernelResult<()> {
     // Transfer any remaining linked chain onto this armed `PollArm` BEFORE
     // making `arm` visible on `ring.polls`.
     let mut prepared_tail = None;
@@ -682,7 +668,7 @@ pub(super) fn issue_poll_add_with_tail(
                 back.reverse();
                 *tail_rev = back;
                 let _ = arm.disarm_with_guard(regs_guard, false);
-                return done(Err(e));
+                return Err(e);
             }
         }
     }
@@ -710,10 +696,50 @@ pub(super) fn issue_poll_add_with_tail(
         if let Some(tail) = arm.tail.lock().take() {
             tail.restore(tail_rev, flags.contains(IssueFlags::WORKER));
         }
-        return done(Err(e));
+        return Err(e);
     }
 
     drop(regs_guard);
+    Ok(())
+}
+
+/// `IORING_OP_POLL_ADD` issue with an optional reversed linked-chain tail
+/// (`tail_rev`). If the poll arms asynchronously, `tail_rev` is consumed and
+/// attached to the [`PollArm`] so the remaining linked SQEs wait for the
+/// poll's final completion instead of running immediately.
+pub(super) fn issue_poll_add_with_tail(
+    req: IoReq,
+    flags: IssueFlags,
+    _held: Option<&mut Submit>,
+    tail_rev: &mut Vec<IoReq>,
+) -> IssueResult {
+    let OpData::PollAdd { events, multishot } = req.data else {
+        return done(Err(KernelError::InvalidArgument));
+    };
+    let (arm, target_ring) = match build_poll_arm(&req, tail_rev, events, multishot) {
+        Ok(pair) => pair,
+        Err(e) => return done(Err(e)),
+    };
+
+    let mut regs_guard = arm.regs.lock();
+    let ready = match register_poll_target(&arm, target_ring, events, &mut regs_guard) {
+        Ok(r) => r,
+        Err(e) => {
+            let _ = arm.disarm_with_guard(regs_guard, false);
+            return done(Err(e));
+        }
+    };
+
+    // Immediate readiness for single-shot, or multishot on a file with no wait
+    // queue (e.g., regular file that is always ready): disarm and finish inline.
+    if (ready != 0 && !multishot) || regs_guard.is_empty() {
+        let _ = arm.disarm_with_guard(regs_guard, false);
+        return IssueResult::Done(ready as i32);
+    }
+
+    if let Err(e) = arm_poll_on_ring(&req, &arm, regs_guard, flags, tail_rev) {
+        return done(Err(e));
+    }
 
     if ready != 0 && multishot {
         req.ring

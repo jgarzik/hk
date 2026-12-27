@@ -4,6 +4,7 @@
 //! lockswitch, event waiting, `TIOCLINUX` subcodes, and full `KD*` keyboard,
 //! keymap, function string, diacritic, LED, and repeat-rate ioctls.
 
+use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
 
 use crate::fs::File;
@@ -28,7 +29,10 @@ use super::switch::{
     vt_resize_all, vt_waitactive,
 };
 use super::vc::{VT_AUTO, VT_PROCESS, VtMode};
-use super::{CONSOLE_SEM, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, vc_allocate_locked, vt_in_use};
+use super::{
+    CONSOLE_SEM, ConsoleSemGuard, FG_CONSOLE, MAX_NR_CONSOLES, VC_TABLE, Vc, vc_allocate_locked,
+    vt_in_use,
+};
 
 // Linux uapi ioctl numbers (include/uapi/linux/kd.h, vt.h, ioctls.h, tiocl.h)
 
@@ -402,61 +406,129 @@ fn vt_resizex(arg: u64) -> Result<i64, KernelError> {
     Ok(0)
 }
 
+fn validate_vt_mode(mode: &mut VtMode) -> Result<(), KernelError> {
+    if mode.mode != VT_AUTO && mode.mode != VT_PROCESS {
+        return Err(KernelError::InvalidArgument);
+    }
+    mode.frsig = 0;
+    Ok(())
+}
+
+fn apply_vt_mode_locked(
+    vc: &Vc,
+    mode: VtMode,
+    pid: Option<Arc<crate::task::pid::Pid>>,
+    g: &mut ConsoleSemGuard<'_>,
+) {
+    let ctl = vc.ctl_mut(g);
+    ctl.vt_mode = mode;
+    ctl.vt_pid = pid;
+    ctl.vt_newvt = None;
+}
+
+fn vt_getmode(vc_idx: usize, arg: u64) -> Result<i64, KernelError> {
+    let mode = {
+        let g = CONSOLE_SEM.lock();
+        let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+            return Err(KernelError::NoDeviceOrAddress);
+        };
+        vc.ctl(&g).vt_mode
+    };
+    put_user(arg, mode)?;
+    Ok(0)
+}
+
+fn vt_setmode(vc_idx: usize, arg: u64, perm: bool) -> Result<i64, KernelError> {
+    require_vt_perm(perm)?;
+    let mut mode: VtMode = get_user(arg)?;
+    validate_vt_mode(&mut mode)?;
+    let pid = current_task_pid();
+    let mut g = CONSOLE_SEM.lock();
+    let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+        return Err(KernelError::NoDeviceOrAddress);
+    };
+    apply_vt_mode_locked(&vc, mode, pid, &mut g);
+    Ok(0)
+}
+
+fn vt_getstate(arg: u64) -> Result<i64, KernelError> {
+    // Linux struct vt_stat { u16 v_active; u16 v_signal; u16 v_state; }
+    // Linux writes v_active (offset 0) and v_state (offset 4) without
+    // overwriting v_signal (offset 2).
+    let active = (FG_CONSOLE.load(Ordering::Acquire) + 1) as u16;
+    put_user(arg, active)?;
+    let mut state: u16 = 1; // /dev/tty0 is always open (bit 0)
+    {
+        let _g = CONSOLE_SEM.lock();
+        let mut mask: u16 = 2;
+        let mut i = 0usize;
+        while i < MAX_NR_CONSOLES && mask != 0 {
+            if vt_in_use(i) {
+                state |= mask;
+            }
+            i += 1;
+            mask <<= 1;
+        }
+    }
+    put_user(arg.wrapping_add(4), state)?;
+    Ok(0)
+}
+
+fn vt_activate(arg: u64, perm: bool) -> Result<i64, KernelError> {
+    require_vt_perm(perm)?;
+    if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
+        return Err(KernelError::NoDeviceOrAddress);
+    }
+    let target = (arg - 1) as usize;
+    {
+        let mut g = CONSOLE_SEM.lock();
+        let _ = vc_allocate_locked(target, &mut g)?;
+    }
+    set_console(target);
+    Ok(0)
+}
+
+fn vt_setactivate(arg: u64, perm: bool) -> Result<i64, KernelError> {
+    require_vt_perm(perm)?;
+    let mut vsa: VtSetActivate = get_user(arg)?;
+    if vsa.console == 0 || vsa.console > MAX_NR_CONSOLES as u32 {
+        return Err(KernelError::NoDeviceOrAddress);
+    }
+    validate_vt_mode(&mut vsa.mode)?;
+    let target = (vsa.console - 1) as usize;
+    let pid = current_task_pid();
+    {
+        let mut g = CONSOLE_SEM.lock();
+        let nvc = vc_allocate_locked(target, &mut g)?;
+        apply_vt_mode_locked(&nvc, vsa.mode, pid, &mut g);
+    }
+    set_console(target);
+    Ok(0)
+}
+
+fn vt_get_consize_csrpos(vc_idx: usize, arg: u64) -> Result<i64, KernelError> {
+    let info = {
+        let _g = CONSOLE_SEM.lock();
+        let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
+            return Err(KernelError::NoDeviceOrAddress);
+        };
+        let st = vc.draw.lock();
+        VtConSizeCsrPos {
+            con_rows: st.rows as u16,
+            con_cols: st.cols as u16,
+            csr_row: st.y as u16,
+            csr_col: st.x as u16,
+        }
+    };
+    put_user(arg, info)?;
+    Ok(0)
+}
+
 fn vt_console_ioctl(vc_idx: usize, cmd: u32, arg: u64, perm: bool) -> Result<i64, KernelError> {
     match cmd {
-        VT_GETMODE => {
-            let mode = {
-                let g = CONSOLE_SEM.lock();
-                let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-                    return Err(KernelError::NoDeviceOrAddress);
-                };
-                vc.ctl(&g).vt_mode
-            };
-            put_user(arg, mode)?;
-            Ok(0)
-        }
-        VT_SETMODE => {
-            require_vt_perm(perm)?;
-            let mut mode: VtMode = get_user(arg)?;
-            if mode.mode != VT_AUTO && mode.mode != VT_PROCESS {
-                return Err(KernelError::InvalidArgument);
-            }
-            mode.frsig = 0;
-            let pid = current_task_pid();
-            {
-                let mut g = CONSOLE_SEM.lock();
-                let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-                    return Err(KernelError::NoDeviceOrAddress);
-                };
-                let ctl = vc.ctl_mut(&mut g);
-                ctl.vt_mode = mode;
-                ctl.vt_pid = pid;
-                ctl.vt_newvt = None;
-            }
-            Ok(0)
-        }
-        VT_GETSTATE => {
-            // Linux struct vt_stat { u16 v_active; u16 v_signal; u16 v_state; }
-            // Linux writes v_active (offset 0) and v_state (offset 4) without
-            // overwriting v_signal (offset 2).
-            let active = (FG_CONSOLE.load(Ordering::Acquire) + 1) as u16;
-            put_user(arg, active)?;
-            let mut state: u16 = 1; // /dev/tty0 is always open (bit 0)
-            {
-                let _g = CONSOLE_SEM.lock();
-                let mut mask: u16 = 2;
-                let mut i = 0usize;
-                while i < MAX_NR_CONSOLES && mask != 0 {
-                    if vt_in_use(i) {
-                        state |= mask;
-                    }
-                    i += 1;
-                    mask <<= 1;
-                }
-            }
-            put_user(arg.wrapping_add(4), state)?;
-            Ok(0)
-        }
+        VT_GETMODE => vt_getmode(vc_idx, arg),
+        VT_SETMODE => vt_setmode(vc_idx, arg, perm),
+        VT_GETSTATE => vt_getstate(arg),
         VT_OPENQRY => {
             let found = {
                 let _g = CONSOLE_SEM.lock();
@@ -473,42 +545,8 @@ fn vt_console_ioctl(vc_idx: usize, cmd: u32, arg: u64, perm: bool) -> Result<i64
             vt_reldisp_locked(vc_idx, arg, &mut g)?;
             Ok(0)
         }
-        VT_ACTIVATE => {
-            require_vt_perm(perm)?;
-            if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
-                return Err(KernelError::NoDeviceOrAddress);
-            }
-            let target = (arg - 1) as usize;
-            {
-                let mut g = CONSOLE_SEM.lock();
-                let _ = vc_allocate_locked(target, &mut g)?;
-            }
-            set_console(target);
-            Ok(0)
-        }
-        VT_SETACTIVATE => {
-            require_vt_perm(perm)?;
-            let mut vsa: VtSetActivate = get_user(arg)?;
-            if vsa.console == 0 || vsa.console > MAX_NR_CONSOLES as u32 {
-                return Err(KernelError::NoDeviceOrAddress);
-            }
-            if vsa.mode.mode != VT_AUTO && vsa.mode.mode != VT_PROCESS {
-                return Err(KernelError::InvalidArgument);
-            }
-            vsa.mode.frsig = 0;
-            let target = (vsa.console - 1) as usize;
-            let pid = current_task_pid();
-            {
-                let mut g = CONSOLE_SEM.lock();
-                let nvc = vc_allocate_locked(target, &mut g)?;
-                let ctl = nvc.ctl_mut(&mut g);
-                ctl.vt_mode = vsa.mode;
-                ctl.vt_pid = pid;
-                ctl.vt_newvt = None;
-            }
-            set_console(target);
-            Ok(0)
-        }
+        VT_ACTIVATE => vt_activate(arg, perm),
+        VT_SETACTIVATE => vt_setactivate(arg, perm),
         VT_WAITACTIVE => {
             require_vt_perm(perm)?;
             if arg == 0 || arg > MAX_NR_CONSOLES as u64 {
@@ -557,23 +595,7 @@ fn vt_console_ioctl(vc_idx: usize, cmd: u32, arg: u64, perm: bool) -> Result<i64
             put_user(arg, ev)?;
             Ok(0)
         }
-        VT_GETCONSIZECSRPOS => {
-            let info = {
-                let _g = CONSOLE_SEM.lock();
-                let Some(vc) = VC_TABLE.lock()[vc_idx].clone() else {
-                    return Err(KernelError::NoDeviceOrAddress);
-                };
-                let st = vc.draw.lock();
-                VtConSizeCsrPos {
-                    con_rows: st.rows as u16,
-                    con_cols: st.cols as u16,
-                    csr_row: st.y as u16,
-                    csr_col: st.x as u16,
-                }
-            };
-            put_user(arg, info)?;
-            Ok(0)
-        }
+        VT_GETCONSIZECSRPOS => vt_get_consize_csrpos(vc_idx, arg),
         _ => Err(KernelError::NotTty),
     }
 }
