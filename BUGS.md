@@ -1932,10 +1932,6 @@ layout (file splits and moves), C6 redesign.
   whatever the value size. Linux array_map_alloc uses one flat value
   area. One contiguous buffer with plain element copies, or a small
   striped lock set; update `doc/LOCKING.md`.
-- **bpf: fd lookup open-codes the fd-table walk** (C4).
-  `get_bpf_map_from_fd` and `get_bpf_prog_info_from_fd` (`bpf/fd.rs`)
-  lock the current fd table and call `get(fd)` by hand, the body of
-  `fget` (`fs/io.rs`; Linux bpf_map_get uses fdget). Call `fget`.
 - **ns: `NsProxy` carries a copy of the user namespace of the task**
   (C4). `NsProxy.user_ns` (`ns/mod.rs`) duplicates the one the
   credentials own; `switch_task_namespaces` updates both, and they can

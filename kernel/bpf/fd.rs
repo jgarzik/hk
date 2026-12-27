@@ -11,7 +11,7 @@ use super::map::BpfMap;
 use super::prog::BpfProg;
 use crate::fs::file::{File, FileOps, flags};
 use crate::fs::filesystems::anon_inodes::anon_inode_getfile;
-use crate::fs::syscall::current_fd_table;
+use crate::fs::io::fget;
 use crate::io::poll::{POLLERR, PollTable};
 use crate::task::Fd;
 use crate::util::error::KernelError;
@@ -125,10 +125,7 @@ pub fn create_bpf_prog_fd(prog: Arc<BpfProg>, prog_type: u32) -> Result<Fd, Kern
 /// Get a BPF map from a file descriptor (Linux `__bpf_map_get`:
 /// `EBADF` if `fd` is not open, `EINVAL` if it is not a BPF map fd).
 pub fn get_bpf_map_from_fd(fd: Fd) -> Result<Arc<BpfMap>, KernelError> {
-    let fd_table = current_fd_table();
-    let table = fd_table.lock();
-
-    let file = table.get(fd).ok_or(KernelError::BadFd)?;
+    let file = fget(fd)?;
 
     file.private_arc::<BpfMap>()
         .ok_or(KernelError::InvalidArgument)
@@ -137,10 +134,7 @@ pub fn get_bpf_map_from_fd(fd: Fd) -> Result<Arc<BpfMap>, KernelError> {
 /// Get BPF program info from a file descriptor (Linux `bpf_prog_get_type_dev`:
 /// `EBADF` if `fd` is not open, `EINVAL` if it is not a BPF program fd).
 pub fn get_bpf_prog_info_from_fd(fd: Fd) -> Result<(Arc<BpfProg>, u32), KernelError> {
-    let fd_table = current_fd_table();
-    let table = fd_table.lock();
-
-    let file = table.get(fd).ok_or(KernelError::BadFd)?;
+    let file = fget(fd)?;
 
     file.private_ref::<BpfProgFile>()
         .map(|p| (Arc::clone(&p.prog), p.prog_type))
