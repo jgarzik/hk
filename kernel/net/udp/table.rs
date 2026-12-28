@@ -616,16 +616,10 @@ fn score6(s: &UdpSock, net: &NetNamespace, k: &Key6, exact_bucket: Option<Ipv6Ad
             }
         }
     };
-    if a.lscope != 0 && k.dif != 0 && a.lscope != k.dif {
-        return -1;
-    }
     if let IpAddr::V6(raddr) = a.daddr
         && !raddr.is_unspecified()
     {
         if raddr != k.saddr {
-            return -1;
-        }
-        if a.rscope != 0 && k.dif != 0 && a.rscope != k.dif {
             return -1;
         }
         sc += 4;
@@ -714,12 +708,6 @@ fn lookup4_v6<'a>(net: &NetNamespace, k: &Key6, g: &'a RcuReadGuard) -> Option<&
             return false;
         }
         let a = s.inet.get();
-        if a.lscope != 0 && k.dif != 0 && a.lscope != k.dif {
-            return false;
-        }
-        if a.rscope != 0 && k.dif != 0 && a.rscope != k.dif {
-            return false;
-        }
         a.sport == k.dport
             && a.dport == k.sport
             && a.rcv_saddr == IpAddr::V6(k.daddr)
@@ -933,9 +921,6 @@ fn mcast_match6(s: &UdpSock, net: &NetNamespace, k: &Key6) -> bool {
     if a.sport != k.dport {
         return false;
     }
-    if a.lscope != 0 && k.dif != 0 && a.lscope != k.dif {
-        return false;
-    }
     if a.dport != 0 && a.dport != k.sport {
         return false;
     }
@@ -947,13 +932,9 @@ fn mcast_match6(s: &UdpSock, net: &NetNamespace, k: &Key6) -> bool {
     }
     if let IpAddr::V6(raddr) = a.daddr
         && !raddr.is_unspecified()
+        && raddr != k.saddr
     {
-        if raddr != k.saddr {
-            return false;
-        }
-        if a.rscope != 0 && k.dif != 0 && a.rscope != k.dif {
-            return false;
-        }
+        return false;
     }
     true
 }

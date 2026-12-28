@@ -89,15 +89,11 @@ pub struct InetAddr {
     pub saddr: IpAddr,
     /// Local port or protocol/identifier (0 = unbound; Linux `inet_num`).
     pub sport: u16,
-    /// Bound link-local interface scope ID (0 when not link-local).
-    pub lscope: u32,
     /// Connected peer address (unspecified when not connected; Linux
     /// `inet_daddr` / `sk_v6_daddr`).
     pub daddr: IpAddr,
     /// Remote port (0 = not connected; Linux `inet_dport`).
     pub dport: u16,
-    /// Connected peer link-local interface scope ID.
-    pub rscope: u32,
     /// `bind()` fixed the address / the port (Linux `sk_userlocks`).
     pub addr_lock: bool,
     pub port_lock: bool,
@@ -110,10 +106,8 @@ impl InetAddr {
             rcv_saddr: unspec,
             saddr: unspec,
             sport: 0,
-            lscope: 0,
             daddr: unspec,
             dport: 0,
-            rscope: 0,
             addr_lock: false,
             port_lock: false,
         }
@@ -215,13 +209,12 @@ impl Inet {
         *self.addr.lock()
     }
 
-    /// Set the bound (receive) and source addresses and scope (bind: before the
+    /// Set the bound (receive) and source addresses (bind: before the
     /// port is published in a table, Linux inet_bind / inet6_bind order)
-    pub fn set_saddrs(&self, rcv: IpAddr, saddr: IpAddr, lscope: u32) {
+    pub fn set_saddrs(&self, rcv: IpAddr, saddr: IpAddr) {
         let mut a = self.addr.lock();
         a.rcv_saddr = rcv;
         a.saddr = saddr;
-        a.lscope = lscope;
     }
 
     pub fn flag(&self, f: u32) -> bool {

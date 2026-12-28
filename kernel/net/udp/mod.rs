@@ -370,11 +370,9 @@ impl UdpSock {
             let mut a = self.inet.addr.lock();
             a.daddr = unspec;
             a.dport = 0;
-            a.rscope = 0;
             if !a.addr_lock {
                 a.rcv_saddr = unspec;
                 a.saddr = unspec;
-                a.lscope = 0;
             }
             (a.addr_lock, a.port_lock)
         };
@@ -466,11 +464,7 @@ impl UdpSock {
             IpAddr::V6(s) if !s.is_ipv4_mapped() => s,
             _ => Ipv6Addr::UNSPECIFIED,
         };
-        let oif = if a.rscope != 0 {
-            a.rscope
-        } else {
-            self.sk.bound_dev_if()
-        };
+        let oif = self.sk.bound_dev_if();
         let k = self.sk.out_key(NEXTHDR_UDP, a.sport, a.dport);
         ip6_route_output(&self.sk.net, &k.flow6(daddr, s6, oif))
             .ok()
@@ -997,7 +991,7 @@ impl UdpSock {
         } else {
             addr
         };
-        self.inet.set_saddrs(IpAddr::V4(addr), IpAddr::V4(saddr), 0);
+        self.inet.set_saddrs(IpAddr::V4(addr), IpAddr::V4(saddr));
         let p = if no_port {
             0
         } else {
@@ -1005,7 +999,7 @@ impl UdpSock {
                 Ok(p) => p,
                 Err(e) => {
                     let u = IpAddr::unspec(Family::Inet);
-                    self.inet.set_saddrs(u, u, 0);
+                    self.inet.set_saddrs(u, u);
                     return Err(e);
                 }
             }
@@ -1043,8 +1037,12 @@ impl UdpSock {
             return Err(KernelError::InvalidArgument);
         }
         let no_port = b.port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
+        let old_bif = self.sk.bound_dev_if();
+        if b.scope_id != 0 {
+            self.sk.set_bound_dev_if(b.scope_id);
+        }
         self.inet
-            .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr), b.scope_id);
+            .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr));
         let p = if no_port {
             0
         } else {
@@ -1052,7 +1050,10 @@ impl UdpSock {
                 Ok(p) => p,
                 Err(e) => {
                     let u = IpAddr::unspec(Family::Inet6);
-                    self.inet.set_saddrs(u, u, 0);
+                    self.inet.set_saddrs(u, u);
+                    if b.scope_id != 0 {
+                        self.sk.set_bound_dev_if(old_bif);
+                    }
                     return Err(e);
                 }
             }
@@ -1153,13 +1154,11 @@ impl UdpSock {
                 let mut s = self.inet.addr.lock();
                 s.daddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.daddr));
                 s.dport = sa.port;
-                s.rscope = 0;
                 if !s.addr_lock || s.saddr.is_any() {
                     s.saddr = new_laddr;
                 }
                 if rehash {
                     s.rcv_saddr = new_laddr;
-                    s.lscope = 0;
                 }
             }
             if rehash {
@@ -1179,15 +1178,9 @@ impl UdpSock {
         } else {
             sa.addr
         };
-        let scope = if daddr.needs_scope_id() {
-            if sa.scope_id == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            sa.scope_id
-        } else {
-            0
-        };
         let mut g = self.op.lock();
+        let new_bif =
+            af_inet6::connect_scope_dev(&self.sk, Some(self.inet6()), daddr, sa.scope_id)?;
         let cur = self.addr();
         let cur_saddr6 = match cur.saddr {
             IpAddr::V6(v6) if !v6.is_ipv4_mapped() => v6,
@@ -1200,14 +1193,13 @@ impl UdpSock {
         };
         self.autobind_locked(&mut g)?;
         let sport = self.addr().sport;
-        let oif = if scope != 0 {
-            scope
-        } else {
-            self.sk.bound_dev_if()
-        };
+        let oif = new_bif.unwrap_or_else(|| self.sk.bound_dev_if());
         let mut k = self.sk.out_key(NEXTHDR_UDP, sport, sa.port);
         k.tos = self.inet6().tclass();
         let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, cur_saddr6, oif))?;
+        if let Some(bif) = new_bif {
+            self.sk.set_bound_dev_if(bif);
+        }
         let new_laddr = IpAddr::V6(rt.saddr);
         let rehash =
             (!cur.addr_lock || cur.rcv_saddr.is_unspecified()) && cur.rcv_saddr != new_laddr;
@@ -1218,13 +1210,11 @@ impl UdpSock {
             let mut s = self.inet.addr.lock();
             s.daddr = IpAddr::V6(daddr);
             s.dport = sa.port;
-            s.rscope = scope;
             if !s.addr_lock || s.saddr.is_unspecified() {
                 s.saddr = new_laddr;
             }
             if rehash {
                 s.rcv_saddr = new_laddr;
-                s.lscope = if rt.saddr.needs_scope_id() { scope } else { 0 };
             }
         }
         if rehash {
@@ -1391,7 +1381,7 @@ impl UdpSock {
                 return Err(KernelError::DestAddrRequired);
             }
             let a = self.addr();
-            (a.daddr.to_v6_mapped(), a.dport, a.rscope)
+            (a.daddr.to_v6_mapped(), a.dport, 0)
         };
         if dport == 0 {
             return Err(KernelError::InvalidArgument);
@@ -1596,7 +1586,7 @@ impl ProtoOps for UdpSock {
                         return Err(KernelError::NotConnected);
                     }
                     let raddr = a.daddr.to_v6_mapped();
-                    let scope = if raddr.needs_scope_id() { a.rscope } else { 0 };
+                    let scope = af_inet6::iface_scope_id(raddr, self.sk.bound_dev_if());
                     return Ok(encode_sin6(raddr, a.dport, 0, scope));
                 }
                 let a = self.addr();
@@ -1605,7 +1595,7 @@ impl ProtoOps for UdpSock {
                 } else {
                     a.rcv_saddr.to_v6_mapped()
                 };
-                let scope = if laddr.needs_scope_id() { a.lscope } else { 0 };
+                let scope = af_inet6::iface_scope_id(laddr, self.sk.bound_dev_if());
                 Ok(encode_sin6(laddr, a.sport, 0, scope))
             }
         }

@@ -858,9 +858,13 @@ impl TcpSock {
             return Err(KernelError::InvalidArgument);
         }
         let no_port = port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
-        // Set the address before publishing the bhash entry (conflict checks
-        // read it under bhash), rolling back on failure.
-        self.inet.set_saddrs(rcv_saddr, saddr, scope_id);
+        // Set the address and link-local device before publishing the bhash
+        // entry (conflict checks read them under bhash), rolling back on error.
+        let old_bif = self.sk.bound_dev_if();
+        if scope_id != 0 {
+            self.sk.set_bound_dev_if(scope_id);
+        }
+        self.inet.set_saddrs(rcv_saddr, saddr);
         let p = if no_port {
             0
         } else {
@@ -874,7 +878,10 @@ impl TcpSock {
                 Ok(p) => p,
                 Err(e) => {
                     let unspec = IpAddr::unspec(rcv_saddr.family());
-                    self.inet.set_saddrs(unspec, unspec, 0);
+                    self.inet.set_saddrs(unspec, unspec);
+                    if scope_id != 0 {
+                        self.sk.set_bound_dev_if(old_bif);
+                    }
                     return Err(e);
                 }
             }

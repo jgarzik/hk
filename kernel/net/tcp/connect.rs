@@ -116,6 +116,9 @@ impl TcpSock {
         if a.sport == 0 {
             g.bound = true;
         }
+        if let Some(bif) = rt.bound_dev_if {
+            self.sk.set_bound_dev_if(bif);
+        }
         {
             let mut ad = self.inet.addr.lock();
             ad.saddr = rt.saddr;
@@ -128,11 +131,6 @@ impl TcpSock {
             ad.sport = t.lport;
             ad.daddr = rt.daddr;
             ad.dport = dport;
-            ad.rscope = if matches!(rt.daddr, IpAddr::V6(v6) if v6.needs_scope_id()) {
-                scope_id
-            } else {
-                0
-            };
         }
         g.ss = Ss::Connecting;
         self.sk.clear_shutdown();
@@ -522,11 +520,9 @@ impl TcpSock {
         let mut ad = self.inet.addr.lock();
         ad.daddr = unspec;
         ad.dport = 0;
-        ad.rscope = 0;
         if !ad.addr_lock {
             ad.saddr = unspec;
             ad.rcv_saddr = unspec;
-            ad.lscope = 0;
         }
     }
 

@@ -253,9 +253,6 @@ impl RawSock {
                 if !a.rcv_saddr.is_unspecified() && a.rcv_saddr != laddr {
                     return false;
                 }
-                if a.lscope != 0 && dif != 0 && a.lscope != dif {
-                    return false;
-                }
                 if connected && a.daddr != raddr {
                     return false;
                 }
@@ -335,11 +332,7 @@ impl RawSock {
             return None;
         }
         let a = self.inet.get();
-        let oif = if a.rscope != 0 {
-            a.rscope
-        } else {
-            self.sk.bound_dev_if()
-        };
+        let oif = self.sk.bound_dev_if();
         let k = self.sk.out_key(self.proto_byte(), 0, 0);
         ip6_route_output(
             &self.sk.net,
@@ -659,7 +652,7 @@ impl RawSock {
                 return Err(KernelError::DestAddrRequired);
             }
             let a = self.inet.get();
-            (a.daddr.to_v6_mapped(), a.rscope)
+            (a.daddr.to_v6_mapped(), 0)
         };
 
         let mut payload = if len > 0 {
@@ -824,8 +817,11 @@ impl ProtoOps for RawSock {
                         v4_mapped: af_inet6::V4MappedBind::RejectAddrNotAvail,
                     },
                 )?;
+                if b.scope_id != 0 {
+                    self.sk.set_bound_dev_if(b.scope_id);
+                }
                 self.inet
-                    .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr), b.scope_id);
+                    .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr));
                 Ok(())
             }
         }
@@ -863,22 +859,26 @@ impl ProtoOps for RawSock {
                 self.connected.store(true, Ordering::Release);
                 Ok(())
             }
-            Some(_) => {
+            Some(v6) => {
                 let Some(sa) = parse_sin6_or_unspec(a)? else {
                     let _g = self.op.lock();
                     self.connected.store(false, Ordering::Release);
+                    self.sk.set_bound_dev_if(0);
                     let mut st = self.inet.addr.lock();
                     st.daddr = IpAddr::unspec(Family::Inet6);
                     st.dport = 0;
-                    st.rscope = 0;
                     return Ok(());
                 };
                 let _g = self.op.lock();
+                let new_bif =
+                    af_inet6::connect_scope_dev(&self.sk, Some(&v6.inet6), sa.addr, sa.scope_id)?;
+                if let Some(bif) = new_bif {
+                    self.sk.set_bound_dev_if(bif);
+                }
                 {
                     let mut st = self.inet.addr.lock();
                     st.daddr = IpAddr::V6(sa.addr);
                     st.dport = sa.port;
-                    st.rscope = sa.scope_id;
                 }
                 self.connected.store(true, Ordering::Release);
                 Ok(())
@@ -906,19 +906,17 @@ impl ProtoOps for RawSock {
                 Ok(af_inet::sin_bytes(addr, a.sport))
             }
             Some(_) => {
-                let (addr, scope) = if peer {
+                let addr = if peer {
                     if !connected {
                         return Err(KernelError::NotConnected);
                     }
-                    (a.daddr.to_v6_mapped(), a.rscope)
+                    a.daddr.to_v6_mapped()
+                } else if a.rcv_saddr.is_unspecified() {
+                    a.saddr.to_v6_mapped()
                 } else {
-                    let ip = if a.rcv_saddr.is_unspecified() {
-                        a.saddr.to_v6_mapped()
-                    } else {
-                        a.rcv_saddr.to_v6_mapped()
-                    };
-                    (ip, a.lscope)
+                    a.rcv_saddr.to_v6_mapped()
                 };
+                let scope = af_inet6::iface_scope_id(addr, self.sk.bound_dev_if());
                 Ok(encode_sin6(addr, 0, 0, scope))
             }
         }
@@ -1759,7 +1757,14 @@ mod tests {
         let a = s.inet.get();
         assert_eq!(a.rcv_saddr, IpAddr::V6(mcast));
         assert_eq!(a.saddr, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
-        assert_eq!(a.lscope, lo_if);
+        assert_eq!(s.sk.bound_dev_if(), lo_if);
+        let got_name = parse_sin6(&s.getname(false).unwrap()).unwrap();
+        assert_eq!(got_name.addr, mcast);
+        assert_eq!(got_name.scope_id, lo_if);
+        // Disconnect clears sk.bound_dev_if (Linux __udp_disconnect).
+        s.connect(&[0u8; 2], false).unwrap();
+        assert_eq!(s.sk.bound_dev_if(), 0);
+        assert_eq!(parse_sin6(&s.getname(false).unwrap()).unwrap().scope_id, 0);
 
         // IPV6_CHECKSUM set at SOL_RAW updates AtomicI32; negative disables.
         let m4 = crate::uaccess::UserMem::with(&4i32.to_ne_bytes(), 0);

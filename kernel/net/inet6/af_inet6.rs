@@ -733,6 +733,44 @@ pub struct Bind6 {
     pub scope_id: u32,
 }
 
+/// Interface scope ID reported for `addr` on a socket bound to `iface`
+/// (Linux `ipv6_iface_scope_id`).
+#[inline]
+pub fn iface_scope_id(addr: Ipv6Addr, iface: u32) -> u32 {
+    if addr.needs_scope_id() { iface } else { 0 }
+}
+
+/// Resolve the output device for connecting `sk` to an IPv6 destination
+/// `daddr` with `scope_id` (Linux `__ip6_datagram_connect` /
+/// `tcp_v6_connect`): returns `Some(new_bif)` when `sk.bound_dev_if` must be
+/// updated, `None` when it stays unchanged.
+pub fn connect_scope_dev(
+    sk: &Sock,
+    inet6: Option<&Inet6>,
+    daddr: Ipv6Addr,
+    scope_id: u32,
+) -> Result<Option<u32>, KernelError> {
+    if !daddr.needs_scope_id() {
+        return Ok(None);
+    }
+    let bif = sk.bound_dev_if();
+    if scope_id != 0 {
+        if bif != 0 && bif != scope_id {
+            return Err(KernelError::InvalidArgument);
+        }
+        return Ok(Some(scope_id));
+    }
+    if bif != 0 {
+        return Ok(None);
+    }
+    if daddr.is_multicast()
+        && let Some(mcast_if) = inet6.map(Inet6::mcast_if).filter(|&i| i != 0)
+    {
+        return Ok(Some(mcast_if));
+    }
+    Err(KernelError::InvalidArgument)
+}
+
 /// Validate a user `sockaddr_in6` for `bind(2)` (Linux `__inet6_bind`).
 ///
 /// Checks address length/family, multicast policy, privileged port capability,
@@ -786,17 +824,12 @@ pub fn bind_check(
 
     let bif = sk.bound_dev_if();
     let (scope_id, scope_dev) = if sa.addr.needs_scope_id() {
-        if sa.scope_id == 0 {
+        let idx = if sa.scope_id != 0 { sa.scope_id } else { bif };
+        if idx == 0 {
             return Err(KernelError::InvalidArgument);
         }
-        let dev = sk
-            .net
-            .dev_get_by_index(sa.scope_id)
-            .ok_or(KernelError::NoDevice)?;
-        if bif != 0 && bif != sa.scope_id {
-            return Err(KernelError::InvalidArgument);
-        }
-        (sa.scope_id, Some(dev))
+        let dev = sk.net.dev_get_by_index(idx).ok_or(KernelError::NoDevice)?;
+        (idx, Some(dev))
     } else {
         (0, None)
     };
@@ -894,5 +927,51 @@ mod tests {
             ),
             Err(KernelError::AddressNotAvailable)
         );
+    }
+
+    #[test]
+    fn connect_scope_dev_and_iface_scope_id() {
+        let net = crate::net::net_with_lo();
+        let sk = Sock::new(
+            net.clone(),
+            crate::net::socket::AF_INET6,
+            crate::net::socket::SOCK_DGRAM,
+            0,
+        );
+        let inet6 = Inet6::new(&net);
+        let ll = Ipv6Addr::from_segments([0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+        let ll_mc = Ipv6Addr::from_segments([0xff02, 0, 0, 0, 0, 0, 0, 1]);
+        let global = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]);
+
+        assert_eq!(iface_scope_id(ll, 7), 7);
+        assert_eq!(iface_scope_id(ll_mc, 7), 7);
+        assert_eq!(iface_scope_id(global, 7), 0);
+        assert_eq!(iface_scope_id(Ipv6Addr::LOOPBACK, 7), 0);
+
+        // Non-scoped destination never mutates bound_dev_if.
+        assert_eq!(connect_scope_dev(&sk, Some(&inet6), global, 7), Ok(None));
+
+        // Link-local without scope_id and without bound_dev_if -> EINVAL.
+        assert_eq!(
+            connect_scope_dev(&sk, Some(&inet6), ll, 0),
+            Err(KernelError::InvalidArgument)
+        );
+        // Link-local with scope_id -> installs that device.
+        assert_eq!(connect_scope_dev(&sk, Some(&inet6), ll, 3), Ok(Some(3)));
+
+        // When sk is already bound to device 3, unscoped or matching scope succeeds,
+        // while a conflicting scope fails EINVAL.
+        sk.set_bound_dev_if(3);
+        assert_eq!(connect_scope_dev(&sk, Some(&inet6), ll, 0), Ok(None));
+        assert_eq!(connect_scope_dev(&sk, Some(&inet6), ll, 3), Ok(Some(3)));
+        assert_eq!(
+            connect_scope_dev(&sk, Some(&inet6), ll, 4),
+            Err(KernelError::InvalidArgument)
+        );
+
+        // Link-local multicast falls back to IPV6_MULTICAST_IF when unbound.
+        sk.set_bound_dev_if(0);
+        inet6.mcast_if.store(5, Ordering::Relaxed);
+        assert_eq!(connect_scope_dev(&sk, Some(&inet6), ll_mc, 0), Ok(Some(5)));
     }
 }

@@ -639,18 +639,6 @@ impl TcpSock {
         *self.af_ops.lock() = ops;
     }
 
-    /// Effective output interface for an IPv6 socket (`rscope`, else `lscope`,
-    /// else `SO_BINDTODEVICE`).
-    pub(crate) fn v6_oif(&self, a: &af_inet::InetAddr) -> u32 {
-        if a.rscope != 0 {
-            a.rscope
-        } else if a.lscope != 0 {
-            a.lscope
-        } else {
-            self.oif()
-        }
-    }
-
     /// Whether this socket takes the path MTU `mtu` from ICMP / ICMPv6
     /// (Linux tcp_v4_err: ip_sk_accept_pmtu; tcp_v6_err:
     /// ip6_sk_accept_pmtu, and nothing below the IPv6 minimum MTU)
@@ -874,7 +862,8 @@ impl TcpSock {
         let twcb = TwCb::from_cb(&g.cb);
         let af_ops = self.af_ops();
         let mut tw_params = self.inet.params();
-        let tw_oif = if af_ops.wire_family() == Family::Inet6 {
+        let tw_oif = self.oif();
+        if af_ops.wire_family() == Family::Inet6 {
             let k = self.sk.out_key(0, 0, 0);
             tw_params.mark = k.mark;
             tw_params.uid = k.uid;
@@ -882,13 +871,9 @@ impl TcpSock {
                 tw_params.tos = i6.tclass();
                 tw_params.ttl = i6.explicit_unicast_hops().unwrap_or(0);
             }
-            self.v6_oif(&a)
-        } else {
-            if let Some((_, r4)) = t.v4_addrs() {
-                tw_params.opt = ipv4::TxOpt::of(self.inet.options(), r4);
-            }
-            self.oif()
-        };
+        } else if let Some((_, r4)) = t.v4_addrs() {
+            tw_params.opt = ipv4::TxOpt::of(self.inet.options(), r4);
+        }
         let tw = with_gfp(Gfp::ATOMIC, || {
             TimeWait::new(
                 Arc::clone(self.sk.net.passive()),
