@@ -272,8 +272,6 @@ struct Snap {
     state: AtomicU8,
     /// Readable bytes (Linux tcp_inq)
     rcvq: AtomicUsize,
-    /// Receive memory (Linux sk_rmem_alloc: the backlog limit reads it)
-    rmem: AtomicUsize,
     /// Bytes queued for sending (Linux write_seq - snd_una)
     sndq: AtomicUsize,
     /// Linux sk_stream_is_writeable
@@ -295,9 +293,9 @@ struct Snap {
 impl Snap {
     /// Publish `c` (Release: a reader that sees a new value sees the
     /// queue it describes)
-    fn store(&self, c: &TcpCb) {
+    fn store(&self, sk: &Sock, c: &TcpCb) {
         self.rcvq.store(c.rcvq_len(), Ordering::Release);
-        self.rmem.store(c.rmem_alloc(), Ordering::Release);
+        sk.set_rmem(c.rmem_alloc());
         self.sndq.store(c.sndq_len(), Ordering::Release);
         self.writable.store(c.writable(), Ordering::Release);
         self.tfo
@@ -573,7 +571,7 @@ impl TcpSock {
         cb.opts.ca = sk.net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
         cb.assign_cc(cb.opts.ca);
         let snap = Snap::default();
-        snap.store(&cb);
+        snap.store(&sk, &cb);
         let errv = ErrView::default();
         errv.store(cb.edges());
         try_arc_cyclic(|me| Self {
@@ -976,7 +974,7 @@ impl TcpSock {
         if g.cb.state == TcpState::Listen {
             *self.listen_opts.lock() = g.cb.opts;
         }
-        self.snap.store(&g.cb);
+        self.snap.store(&self.sk, &g.cb);
         self.errv.store(g.cb.edges());
         w
     }
@@ -1136,7 +1134,7 @@ impl TcpSock {
         let limit = (self.sk.rcvbuf() as usize)
             .saturating_add(self.sk.sndbuf() as usize / 2)
             .saturating_add(64 * 1024);
-        let rmem = self.snap.rmem.load(Ordering::Relaxed);
+        let rmem = self.sk.rmem();
         let r = b.add_backlog(skb, rmem, limit);
         // Linux sk_backlog.len, which tcp_space reads
         self.live

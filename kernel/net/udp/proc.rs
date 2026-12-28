@@ -49,7 +49,7 @@ pub fn proc_net_udp(
                 a.dport,
                 st,
                 0,
-                s.rxq.rmem(),
+                s.sk.rmem(),
                 0,
                 0,
                 0,
@@ -100,7 +100,7 @@ pub fn proc_net_udp6(
                 a.dport,
                 st,
                 0u32,
-                s.rxq.rmem(),
+                s.sk.rmem(),
                 s.sk.cred.euid,
                 s.sk.ino.load(Ordering::Relaxed),
                 s.sk.drops.load(Ordering::Relaxed),
@@ -113,7 +113,7 @@ pub fn proc_net_udp6(
 /// As `inet_diag` shows a UDP socket (Linux `inet_sk_diag_fill`, `udp_diag_get_info`).
 fn diag_entry(s: &UdpSock) -> InetDiagEntry<'_> {
     let a = s.addr();
-    let rmem = s.rxq.rmem();
+    let rmem = s.sk.rmem();
     let (saddr, daddr) = match s.family {
         Family::Inet6 => (
             IpAddr::V6(a.rcv_saddr.to_v6_mapped()),

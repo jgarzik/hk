@@ -411,6 +411,12 @@ impl Sock {
         self.rmem_alloc.fetch_sub(n, Ordering::AcqRel);
     }
 
+    /// Publish an authoritative receive-memory total (used by TCP's receive
+    /// accounting under `Sock.lock`).
+    pub fn set_rmem(&self, n: usize) {
+        self.rmem_alloc.store(n, Ordering::Release);
+    }
+
     /// True if `self.rxq` holds no queued skbs.
     pub fn rxq_is_empty(&self) -> bool {
         self.rxq.is_empty()

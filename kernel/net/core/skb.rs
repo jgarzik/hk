@@ -835,28 +835,6 @@ impl<P: ListPtr<Target = SkBuff>> SkbQueue<P> {
     pub fn lock(&self) -> SpinlockGuard<'_, SkbHead<P>> {
         self.q.lock()
     }
-
-    /// Whether the queue is empty (Linux skb_queue_empty_lockless: a
-    /// hint unless the caller orders it with the queueing)
-    pub fn is_empty(&self) -> bool {
-        self.q.lock().is_empty()
-    }
-
-    /// Take every skb off at once (Linux skb_queue_splice_init under the
-    /// lock, then __skb_queue_purge): the caller drops what comes back
-    /// after the lock is released
-    #[must_use]
-    pub fn purge(&self) -> SkbHead<P> {
-        core::mem::take(&mut *self.q.lock())
-    }
-}
-
-impl SkbQueue<Arc<SkBuff>> {
-    /// A reference to the first skb, left queued (Linux skb_peek +
-    /// skb_get under the queue lock): the caller reads it unlocked
-    pub fn peek(&self) -> Option<Arc<SkBuff>> {
-        self.q.lock().front_arc()
-    }
 }
 
 /// An skb queue with its own lock whose skbs carry its owner mark
@@ -1011,16 +989,19 @@ mod tests {
     /// them all off at once
     #[test]
     fn peek_and_purge() {
-        let q: SkbQueue = SkbQueue::new();
+        let q = SkbOwnedQueue::new();
         assert!(q.peek().is_none());
         q.lock().push_back(Arc::from(skb(1)));
         q.lock().push_back(Arc::from(skb(2)));
         let p = q.peek().unwrap();
         assert_eq!((p.len(), Arc::strong_count(&p)), (1, 2));
-        assert_eq!(q.lock().len(), 2);
+        assert_eq!(q.len(), 2);
         let all = q.purge();
         assert!(q.is_empty());
-        assert_eq!(lens(&all), [1, 2]);
+        assert_eq!(
+            all.iter().map(SkBuff::len).collect::<alloc::vec::Vec<_>>(),
+            [1, 2]
+        );
         drop(all);
         assert_eq!(Arc::strong_count(&p), 1);
     }

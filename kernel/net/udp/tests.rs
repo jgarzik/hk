@@ -130,7 +130,7 @@ fn ipv6_and_dualstack_cbpf_filter() {
         &net,
         make_udp6_skb(src6, 9000, dst6, 41001, &[0x55, 1, 2, 3]),
     );
-    assert!(!s.rxq.readable());
+    assert!(s.sk.rxq_is_empty());
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 1);
 
     // 2. Accepted IPv6 packet (payload[0] == 0xAA): trimmed to 3 bytes.
@@ -138,7 +138,7 @@ fn ipv6_and_dualstack_cbpf_filter() {
         &net,
         make_udp6_skb(src6, 9001, dst6, 41001, &[0xAA, 1, 2, 3, 4]),
     );
-    assert!(s.rxq.readable());
+    assert!(!s.sk.rxq_is_empty());
     let mut buf = [0u8; 16];
     let (n, name) = recv_into(&s, &mut buf).unwrap();
     assert_eq!(n, 3);
@@ -149,12 +149,12 @@ fn ipv6_and_dualstack_cbpf_filter() {
 
     // 3. Rejected dual-stack IPv4 packet (payload[0] == 0xAA, wrong proto for 0xAA).
     udp_rcv_in(&net, make_udp4_skb(src4, 9002, dst4, 41001, &[0xAA, 9, 9]));
-    assert!(!s.rxq.readable());
+    assert!(s.sk.rxq_is_empty());
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 2);
 
     // 4. Accepted dual-stack IPv4 packet (payload[0] == 0xBB): delivered as ::ffff:192.0.2.10.
     udp_rcv_in(&net, make_udp4_skb(src4, 9003, dst4, 41001, &[0xBB, 7, 8]));
-    assert!(s.rxq.readable());
+    assert!(!s.sk.rxq_is_empty());
     let (n, name) = recv_into(&s, &mut buf).unwrap();
     assert_eq!(n, 3);
     assert_eq!(&buf[..3], &[0xBB, 7, 8]);
@@ -234,8 +234,8 @@ fn dualstack_mapped_rx_and_v6only_isolation() {
 
     // IPv4 packet goes ONLY to v4_co; IPv6 packet goes ONLY to v6only.
     udp_rcv_in(&net, make_udp4_skb(lo4, 7001, lo4, 41011, b"only4"));
-    assert!(v4_co.rxq.readable());
-    assert!(!v6only.rxq.readable());
+    assert!(!v4_co.sk.rxq_is_empty());
+    assert!(v6only.sk.rxq_is_empty());
     let (n, _) = recv_into(&v4_co, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"only4");
 
@@ -249,15 +249,15 @@ fn dualstack_mapped_rx_and_v6only_isolation() {
             b"only6",
         ),
     );
-    assert!(v6only.rxq.readable());
-    assert!(!v4_co.rxq.readable());
+    assert!(!v6only.sk.rxq_is_empty());
+    assert!(v4_co.sk.rxq_is_empty());
     let (n, _) = recv_into(&v6only, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"only6");
 
     // After releasing v4_co, IPv4 traffic STILL must not be delivered to v6only.
     v4_co.release();
     udp_rcv_in(&net, make_udp4_skb(lo4, 7003, lo4, 41011, b"drop4"));
-    assert!(!v6only.rxq.readable());
+    assert!(v6only.sk.rxq_is_empty());
 
     dual.release();
     v6only.release();
@@ -398,8 +398,8 @@ fn ipv6_reuseport_selection_and_rmem_accounting() {
     }
     assert_eq!(got1 + got2, 32);
     assert!(got1 > 0 && got2 > 0);
-    assert_eq!(s1.rxq.rmem(), 0);
-    assert_eq!(s2.rxq.rmem(), 0);
+    assert_eq!(s1.sk.rmem(), 0);
+    assert_eq!(s2.sk.rmem(), 0);
 
     s1.release();
     s2.release();
@@ -413,20 +413,20 @@ fn ipv6_reuseport_selection_and_rmem_accounting() {
 
     // First datagram admitted (queue empty) and charges truesize to rmem.
     udp6_rcv_in(&net, make_udp6_skb(src, 12000, dst, 41021, &big));
-    let charged = s.rxq.rmem();
+    let charged = s.sk.rmem();
     assert!(charged > s.sk.rcvbuf() as usize);
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 0);
 
     // Second datagram overflows SO_RCVBUF: dropped, drops & RcvbufErrors bump.
     let prev_err = net.mib.udp6.fold(UDP_MIB_RCVBUFERRORS);
     udp6_rcv_in(&net, make_udp6_skb(src, 12001, dst, 41021, &big));
-    assert_eq!(s.rxq.rmem(), charged);
+    assert_eq!(s.sk.rmem(), charged);
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 1);
     assert_eq!(net.mib.udp6.fold(UDP_MIB_RCVBUFERRORS), prev_err + 1);
 
     // Release clears rxq and uncharges rmem back to 0.
     s.release();
-    assert_eq!(s.rxq.rmem(), 0);
+    assert_eq!(s.sk.rmem(), 0);
 }
 
 fn send_to_with(

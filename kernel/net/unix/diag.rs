@@ -133,7 +133,7 @@ impl UnixSock {
     fn queues(&self) -> (u32, u32) {
         if self.state() == LISTEN {
             let max = self.backlog.load(Ordering::Relaxed);
-            return (self.rq.len() as u32, max);
+            return (self.sk.rxq.len() as u32, max);
         }
         let wmem = self.sk.wmem();
         (self.inq_len().unwrap_or(0) as u32, wmem as u32)
@@ -145,9 +145,9 @@ impl UnixSock {
     fn connecting(&self) -> Result<Vec<u8>, KernelError> {
         let mut v: Vec<Arc<UnixSock>> = Vec::new();
         loop {
-            let n = self.rq.len();
+            let n = self.sk.rxq.len();
             v.try_reserve(n).map_err(|_| KernelError::OutOfMemory)?;
-            let q = self.rq.lock();
+            let q = self.sk.rxq.lock();
             if q.len() > v.capacity() {
                 continue;
             }

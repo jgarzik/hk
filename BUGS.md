@@ -1520,12 +1520,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C6 redesign
 
-- **net: receive queue plus rmem accounting is implemented per
-  protocol** (C6). `Sock` has no receive queue or rmem, so
-  `dgram::RxQueue`, `udp::rxq::UdpRxq`, `packet::rcv::PktQueue` (a near
-  copy of `RxQueue`), `NlSock.rxq` and the unix queue each build their
-  own. Linux keeps sk_receive_queue and sk_rmem_alloc in struct sock.
-  One queue with rmem charge in `Sock`; UDP keeps its specifics.
 - **net: no socket lock in `Sock`** (C6). `SockLock`
   (`net/core/sock_lock.rs`) serves TCP only; UDP, raw, ping (`op`) and
   packet (`sk_lock`) own a mutex each, and `sock_setsockopt` takes none,

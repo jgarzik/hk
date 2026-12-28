@@ -21,7 +21,7 @@
 //! Order: `UdpSock.op` (sleeping `sync::Mutex`, Linux `lock_sock`:
 //! bind/connect/disconnect/autobind/IPV6_V6ONLY, socket calls only) -> the
 //! table's slot locks (`table`) -> `Inet.addr` (Spinlock leaf);
-//! `UdpSock.rxq` and `Sock.errq` are separate leaves. Receive and ICMP/ICMPv6
+//! `Sock.rxq` and `Sock.errq` are separate leaves. Receive and ICMP/ICMPv6
 //! error lookups walk slots under RCU, reading each candidate's `Inet.addr`,
 //! and queue under the guard with `GFP_ATOMIC`. A socket's table references
 //! are released a grace period after it leaves (Linux `SOCK_RCU_FREE`),
@@ -157,6 +157,13 @@ pub struct UdpSock {
     /// The table reference's deferred release (Linux `SOCK_RCU_FREE`)
     rcu: RcuPuts,
     me: Weak<UdpSock>,
+}
+
+impl Drop for UdpSock {
+    fn drop(&mut self) {
+        // Return any UDP receive-memory pages queued after `release()`.
+        self.rxq.clear(&self.sk);
+    }
 }
 
 /// `socket(AF_INET, SOCK_DGRAM, 0 | IPPROTO_UDP)`
@@ -671,7 +678,7 @@ impl ProtoOps for UdpSock {
             self.unhash(&mut g);
         }
         self.sk.set_shutdown(SHUTDOWN_MASK);
-        self.rxq.clear();
+        self.rxq.clear(&self.sk);
         self.sk.purge_err();
         // Linux sk_common_release's sock_put: the last reference
         self.sk.free();
@@ -704,7 +711,7 @@ impl ProtoOps for UdpSock {
 
     /// Linux `udp_poll` / `datagram_poll`
     fn poll(&self) -> u16 {
-        dgram::poll(&self.sk, self.rxq.readable())
+        dgram::poll(&self.sk, !self.sk.rxq_is_empty())
     }
 
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
@@ -718,7 +725,7 @@ impl ProtoOps for UdpSock {
 
     /// Payload length of the first queued datagram (Linux `first_packet_length`)
     fn inq(&self) -> usize {
-        self.rxq.inq()
+        self.sk.rxq_inq()
     }
 
     /// Linux `inet_shutdown` for datagram sockets: `ENOTCONN` when not
