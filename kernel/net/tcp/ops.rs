@@ -19,8 +19,7 @@ use crate::net::core::sock::{
 use crate::net::core::sock_reuseport;
 use crate::net::inet::af_inet;
 use crate::net::inet::ipv4::Ipv4Addr;
-use crate::net::inet6::af_inet6::{self, IPV6_ADDRFORM, IPV6_MTU, IPV6_V6ONLY};
-use crate::net::inet6::ipv6::Ipv6Addr;
+use crate::net::inet6::af_inet6::{self, IPV6_ADDRFORM, IPV6_MTU};
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
     RecvMsg, SendMsg,
@@ -829,12 +828,30 @@ impl ProtoOps for TcpSock {
     }
 
     fn set_incoming_cpu(&self, val: i32) {
-        let _g = self.lock_sock();
+        // `sock_setsockopt` already holds `Sock.lock`.
         if self.reuse.is_none() {
             return self.sk.set_incoming_cpu(val);
         }
         self.reuse
             .set_incoming_cpu(self, val, &sock_reuseport::lock());
+    }
+
+    fn sk_backlog_rcv(
+        &self,
+        tok: &mut crate::net::core::sock_lock::ReleaseToken<'_>,
+        skb: alloc::boxed::Box<crate::net::core::skb::SkBuff>,
+    ) {
+        let g = tok.data_mut(self);
+        crate::net::core::sock_lock::SockHooks::backlog_rcv(self, g, skb);
+    }
+
+    fn sk_release_cb(
+        &self,
+        tok: &mut crate::net::core::sock_lock::ReleaseToken<'_>,
+        d: crate::net::core::sock_lock::Deferred,
+    ) {
+        let g = tok.data_mut(self);
+        crate::net::core::sock_lock::SockHooks::release_cb(self, g, d);
     }
 }
 
@@ -859,16 +876,13 @@ impl TcpSock {
             return Err(KernelError::InvalidArgument);
         }
         let no_port = port == 0 && self.inet.flag(ipf::BIND_NO_PORT);
-        // Set the address before publishing the bhash entry (conflict checks
-        // read it under bhash), rolling back on failure.
-        let snap = {
-            let mut ad = self.addr.lock();
-            ad.rcv_saddr = rcv_saddr;
-            ad.saddr = saddr;
-            ad.lscope = scope_id;
-            *ad
-        };
-        self.sync_inet_addr(&snap);
+        // Set the address and link-local device before publishing the bhash
+        // entry (conflict checks read them under bhash), rolling back on error.
+        let old_bif = self.sk.bound_dev_if();
+        if scope_id != 0 {
+            self.sk.set_bound_dev_if(scope_id);
+        }
+        self.inet.set_saddrs(rcv_saddr, saddr);
         let p = if no_port {
             0
         } else {
@@ -881,40 +895,31 @@ impl TcpSock {
             {
                 Ok(p) => p,
                 Err(e) => {
-                    let unspec = match rcv_saddr {
-                        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::default()),
-                        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-                    };
-                    let snap = {
-                        let mut ad = self.addr.lock();
-                        ad.rcv_saddr = unspec;
-                        ad.saddr = unspec;
-                        ad.lscope = 0;
-                        *ad
-                    };
-                    self.sync_inet_addr(&snap);
+                    let unspec = IpAddr::unspec(rcv_saddr.family());
+                    self.inet.set_saddrs(unspec, unspec);
+                    if scope_id != 0 {
+                        self.sk.set_bound_dev_if(old_bif);
+                    }
                     return Err(e);
                 }
             }
         };
         g.bound = !no_port;
-        let snap = {
-            let mut s = self.addr.lock();
+        {
+            let mut s = self.inet.addr.lock();
             s.sport = p;
             // Every address except `0.0.0.0` / `::` (so `::ffff:0.0.0.0` locks).
             s.addr_lock = !rcv_saddr.is_unspecified();
             s.port_lock = port != 0;
-            *s
-        };
-        self.sync_inet_addr(&snap);
+        }
         Ok(())
     }
 
-    /// SOL_IPV6 setsockopt (Linux `do_ipv6_setsockopt`), taking the socket
-    /// lock for `IPV6_V6ONLY` so it cannot race with `bind()` / `listen()`.
+    /// SOL_IPV6 setsockopt (Linux `do_ipv6_setsockopt`), serialized under
+    /// `Sock.lock`.
     pub(crate) fn set_ipv6_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         let i6 = self.inet6.as_ref().ok_or(KernelError::NoProtocolOption)?;
-        let _g = (opt == IPV6_V6ONLY).then(|| self.lock_sock());
+        let _g = self.lock_sock();
         let num = self.addr().sport != 0;
         i6.setsockopt(&self.sk, &self.inet, opt, v, num)
     }
@@ -943,6 +948,7 @@ impl TcpSock {
             });
             return Ok(());
         }
+        let _g = self.lock_sock();
         self.inet.setsockopt(&self.sk, opt, v)
     }
 

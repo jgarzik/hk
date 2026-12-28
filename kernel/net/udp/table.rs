@@ -20,7 +20,7 @@
 //! (Linux `hslot2->lock`; one at a time, under its socket's port slot)
 //! or a `hash4` slot's (Linux `hslot4->lock`; likewise, never with a
 //! `hash2` slot) and `REUSEPORT_LOCK` (under the port slot, never with a
-//! `hash2` slot) -> `UdpSock.addr`. Lookups walk slots under
+//! `hash2` slot) -> `Inet.addr`. Lookups walk slots under
 //! `rcu::read_lock` once each, as Linux walks its hlists: a socket moved
 //! meanwhile may lead a walk into another chain, which the port slot
 //! fallback covers; a `hash4` walk that ends at another slot's marker
@@ -189,11 +189,8 @@ fn conflicts(o: &UdpSock, net: u64, port: u16, info: &BindInfo) -> bool {
     if o.sk.net.id != net {
         return false;
     }
-    let (sport, rcv_saddr) = {
-        let a = o.addr.lock();
-        (a.sport, a.rcv_saddr)
-    };
-    sport == port && port::conflict(info, &o.bind_info(rcv_saddr), false)
+    let a = o.inet.get();
+    a.sport == port && port::conflict(info, &o.bind_info(a.rcv_saddr), false)
 }
 
 /// Another socket on `port` conflicts with `info` (Linux
@@ -256,7 +253,7 @@ pub(super) fn get_port(
         if s.sk.flag(sf::REUSEPORT) && reuseport_add(&g, s, p, info).is_err() {
             return Some(Err(KernelError::AddressInUse));
         }
-        s.addr.lock().sport = p;
+        s.inet.addr.lock().sport = p;
         let h2 = portaddr_hash(net, info.addr, p);
         op.portaddr_hash = h2;
         g.add_head_rcu(s.clone());
@@ -296,7 +293,7 @@ fn reuseport_add(
             && o.sk.cred.euid.raw() == info.uid
             && o.sk.bound_dev_if() == info.dev
             && {
-                let a = o.addr.lock();
+                let a = o.inet.get();
                 a.sport == port && a.rcv_saddr == info.addr
             }
     });
@@ -312,7 +309,7 @@ fn reuseport_add(
 /// was not hashed.
 pub(super) fn unhash(s: &UdpSock, op: &mut super::UdpOp) -> bool {
     let net = &*s.sk.net;
-    let sport = s.addr.lock().sport;
+    let sport = s.inet.get().sport;
     let hs = hslot(net, sport);
     let mut g = hs.head.lock();
     if !s.reuse.is_none() {
@@ -322,7 +319,7 @@ pub(super) fn unhash(s: &UdpSock, op: &mut super::UdpOp) -> bool {
         return false;
     };
     hs.count_add(&g, -1);
-    s.addr.lock().sport = 0;
+    s.inet.addr.lock().sport = 0;
     unhash4(s, op, &g);
     let s2 = hslot2(op.portaddr_hash);
     let mut g2 = s2.head.lock();
@@ -347,10 +344,8 @@ pub(super) fn rehash(s: &UdpSock, op: &mut super::UdpOp) {
         return;
     }
     let net = &*s.sk.net;
-    let (rcv_saddr, sport) = {
-        let a = s.addr.lock();
-        (a.rcv_saddr, a.sport)
-    };
+    let a = s.inet.get();
+    let (rcv_saddr, sport) = (a.rcv_saddr, a.sport);
     let new = portaddr_hash(net, rcv_saddr, sport);
     let old = op.portaddr_hash;
     let (s2, n2) = (hslot2(old), hslot2(new));
@@ -400,7 +395,7 @@ fn unhash4(s: &UdpSock, op: &mut super::UdpOp, _g: &NullsGuard<'_, UdpHash>) {
 /// name it (Linux `udp_unhash4_on_disconnect`); the socket lock held.
 pub(super) fn unhash4_on_disconnect(s: &UdpSock, op: &mut super::UdpOp) {
     if s.link4.is_hashed() {
-        let sport = s.addr.lock().sport;
+        let sport = s.inet.get().sport;
         let g = hslot(&s.sk.net, sport).head.lock();
         unhash4(s, op, &g);
     }
@@ -411,7 +406,7 @@ pub(super) fn unhash4_on_disconnect(s: &UdpSock, op: &mut super::UdpOp) {
 /// `udp_lib_hash4`); the socket lock held. Its `hash2` slot is current.
 pub(super) fn hash4(s: &UdpSock, op: &mut super::UdpOp) {
     let net = &*s.sk.net;
-    let a = *s.addr.lock();
+    let a = s.inet.get();
     if !s.link.is_hashed() || a.dport == 0 {
         return;
     }
@@ -525,7 +520,7 @@ fn score4(s: &UdpSock, net: &NetNamespace, k: &Key4, exact_bucket: Option<Ipv4Ad
     if s.family == Family::Inet6 && s.v6only() {
         return -1;
     }
-    let a = *s.addr.lock();
+    let a = s.inet.get();
     if a.sport != k.dport {
         return -1;
     }
@@ -596,7 +591,7 @@ fn score6(s: &UdpSock, net: &NetNamespace, k: &Key6, exact_bucket: Option<Ipv6Ad
     if s.sk.net.id != net.id || s.family != Family::Inet6 {
         return -1;
     }
-    let a = *s.addr.lock();
+    let a = s.inet.get();
     if a.sport != k.dport {
         return -1;
     }
@@ -621,16 +616,10 @@ fn score6(s: &UdpSock, net: &NetNamespace, k: &Key6, exact_bucket: Option<Ipv6Ad
             }
         }
     };
-    if a.lscope != 0 && k.dif != 0 && a.lscope != k.dif {
-        return -1;
-    }
     if let IpAddr::V6(raddr) = a.daddr
         && !raddr.is_unspecified()
     {
         if raddr != k.saddr {
-            return -1;
-        }
-        if a.rscope != 0 && k.dif != 0 && a.rscope != k.dif {
             return -1;
         }
         sc += 4;
@@ -693,7 +682,7 @@ fn lookup4_v4<'a>(net: &NetNamespace, k: &Key4, g: &'a RcuReadGuard) -> Option<&
         if dev != 0 && dev != k.dif {
             return false;
         }
-        let a = *s.addr.lock();
+        let a = s.inet.get();
         a.sport == k.dport
             && a.dport == k.sport
             && match (a.rcv_saddr, a.daddr) {
@@ -718,13 +707,7 @@ fn lookup4_v6<'a>(net: &NetNamespace, k: &Key6, g: &'a RcuReadGuard) -> Option<&
         if dev != 0 && dev != k.dif {
             return false;
         }
-        let a = *s.addr.lock();
-        if a.lscope != 0 && k.dif != 0 && a.lscope != k.dif {
-            return false;
-        }
-        if a.rscope != 0 && k.dif != 0 && a.rscope != k.dif {
-            return false;
-        }
+        let a = s.inet.get();
         a.sport == k.dport
             && a.dport == k.sport
             && a.rcv_saddr == IpAddr::V6(k.daddr)
@@ -900,7 +883,7 @@ fn mcast_match4(s: &UdpSock, net: &NetNamespace, k: &Key4) -> bool {
     if dev != 0 && dev != k.dif {
         return false;
     }
-    let a = *s.addr.lock();
+    let a = s.inet.get();
     if a.sport != k.dport {
         return false;
     }
@@ -934,11 +917,8 @@ fn mcast_match6(s: &UdpSock, net: &NetNamespace, k: &Key6) -> bool {
     if dev != 0 && dev != k.dif {
         return false;
     }
-    let a = *s.addr.lock();
+    let a = s.inet.get();
     if a.sport != k.dport {
-        return false;
-    }
-    if a.lscope != 0 && k.dif != 0 && a.lscope != k.dif {
         return false;
     }
     if a.dport != 0 && a.dport != k.sport {
@@ -952,13 +932,9 @@ fn mcast_match6(s: &UdpSock, net: &NetNamespace, k: &Key6) -> bool {
     }
     if let IpAddr::V6(raddr) = a.daddr
         && !raddr.is_unspecified()
+        && raddr != k.saddr
     {
-        if raddr != k.saddr {
-            return false;
-        }
-        if a.rscope != 0 && k.dif != 0 && a.rscope != k.dif {
-            return false;
-        }
+        return false;
     }
     true
 }

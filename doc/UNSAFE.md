@@ -42,7 +42,7 @@ abstraction instead, and the callers stay safe. The usual wrapper shapes are:
 | Wrapper | Kind |
 |---|---|
 | inode, page, and buffer lock guards (`PageGuard`, `BufferGuard`) | RAII guard |
-| socket lock `SockLock` / `SockGuard` / `BhGuard` (`net/core/sock_lock.rs`, Linux socket_lock_t) | RAII guards over owner bit + spin lock |
+| socket lock `SockLock` / `SockCell<T>` / `HasSockData` / `sock_data!` / `ReleaseToken` / `SockGuard` / `BareSockGuard` / `OpsSockGuard` / `BhGuard` (`net/core/sock_lock.rs`, Linux `socket_lock_t`) | non-generic owner bit + spin lock in `Sock`, paired with protocol `SockCell<T>` via macro-generated `HasSockData`, checked `ReleaseToken`, and RAII guards |
 | owned frames and refcounted folios (`OwnedFrame`, `Folio`, `FolioLock`, `LockedFolio` in `mm/alloc/folio.rs`; `PinnedWriteSegs` in `mm/vma/gup.rs`) | typed handle / RAII refcount + lock guard |
 | a task's saved user FP/SIMD state `ThreadStruct` and the per-CPU binding `ArchPerCpu.fpsimd_last_state` (`arch/aarch64/fpsimd.rs`, Linux thread.uw.fpsimd_state, fpsimd_last_state.st; `with_current_state`, `thread_switch`, `dup_thread` unsafe: the running task's own state, the outgoing task current, a task not running) | cell accessed only by its task, flushed state checked; the binding followed only while the running task's registers are live, when it names that task's state (set by `bind_task_to_cpu`), else only compared |
 | `Pod` byte views (`util/pod.rs`, `modules/hk_mod/pod.rs`) | marker trait |

@@ -72,6 +72,16 @@ impl Default for IpAddr {
 }
 
 impl IpAddr {
+    /// Unspecified address of `family` (`0.0.0.0` for `Inet`/`Unspec`, `::`
+    /// for `Inet6`).
+    #[inline]
+    pub const fn unspec(family: Family) -> Self {
+        match family {
+            Family::Inet6 => Self::V6(Ipv6Addr::UNSPECIFIED),
+            Family::Inet | Family::Unspec => Self::V4(Ipv4Addr(0)),
+        }
+    }
+
     #[inline]
     pub const fn is_v4(self) -> bool {
         matches!(self, Self::V4(_))

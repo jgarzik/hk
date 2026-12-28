@@ -794,17 +794,6 @@ impl<A: Adapter, P: ListPtr<Target = A::Item>> PtrList<A, P> {
 }
 
 impl<A: Adapter> PtrList<A, Arc<A::Item>> {
-    /// A new reference to the first entry, left on the list (Linux
-    /// list_first_entry + a get under the list's lock)
-    pub fn front_arc(&self) -> Option<Arc<A::Item>> {
-        let p = self.list.front()?;
-        // SAFETY: the list owns a strong reference to `p` from
-        // Arc::into_raw (type invariant), so it is a live Arc allocation
-        unsafe { Arc::increment_strong_count(p) };
-        // SAFETY: the reference just taken, of an Arc allocation
-        Some(unsafe { Arc::from_raw(p) })
-    }
-
     /// A new reference to the first entry `f` accepts, left on the list
     /// (Linux skb_queue_walk + a get under the list's lock)
     pub fn find_arc(&self, f: impl FnMut(&A::Item) -> bool) -> Option<Arc<A::Item>> {
@@ -1071,6 +1060,26 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> OwnedList<A, P> {
 
     pub fn iter(&self) -> Iter<'_, A> {
         self.list.iter()
+    }
+
+    /// A new reference to the first entry `f` accepts, left on the list
+    /// (Linux `skb_queue_walk` + `skb_get` under the queue lock).
+    pub fn find_arc(&self, mut f: impl FnMut(&A::Item) -> bool) -> Option<P> {
+        for item in self.list.iter() {
+            if f(item) {
+                let p = core::ptr::from_ref(item);
+                // SAFETY: `item` is currently on `self.list`, which holds a
+                // strong `P` reference (inserted via `P::into_raw`).
+                return Some(unsafe { P::clone_raw(p) });
+            }
+        }
+        None
+    }
+}
+
+impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> Drop for OwnedList<A, P> {
+    fn drop(&mut self) {
+        while self.pop_front().is_some() {}
     }
 }
 

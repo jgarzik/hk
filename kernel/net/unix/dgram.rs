@@ -335,7 +335,7 @@ fn try_recv(
     off: &mut i32,
     last: &mut Option<*const SkBuff>,
 ) -> Option<Arc<SkBuff>> {
-    let mut q = s.rq.lock();
+    let mut q = s.sk.rxq.lock();
     *last = super::tail(&q);
     if !peek {
         let skb = q.pop_front()?;
@@ -545,7 +545,7 @@ pub fn poll(s: &UnixSock) -> u16 {
     if shut == SHUTDOWN_MASK {
         mask |= POLLHUP;
     }
-    if !s.rq.is_empty() {
+    if !s.sk.rxq.is_empty() {
         mask |= POLLIN | POLLRDNORM;
     }
     if s.sk.stype == SOCK_SEQPACKET && s.state() == CLOSE {

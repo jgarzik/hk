@@ -206,7 +206,7 @@ pub fn accept(s: &UnixSock, nonblock: bool) -> Result<Arc<UnixSock>, KernelError
         if let Some(e) = s.sk.take_err() {
             return Err(e);
         }
-        if let Some(skb) = s.rq.dequeue() {
+        if let Some(skb) = s.sk.rxq.dequeue() {
             let e = ucb(&skb).embryo.clone();
             drop(skb);
             let e = e.ok_or(KernelError::InvalidArgument)?;
@@ -225,7 +225,7 @@ pub fn accept(s: &UnixSock, nonblock: bool) -> Result<Arc<UnixSock>, KernelError
             return Err(KernelError::InvalidArgument);
         }
         timeo = s.sk.wait(timeo, || {
-            !s.rq.is_empty() || s.sk.has_err() || super::rcv_shut(s)
+            !s.sk.rxq.is_empty() || s.sk.has_err() || super::rcv_shut(s)
         })?;
     }
 }
@@ -452,7 +452,7 @@ fn read_locked(
                 if s.is_dead() {
                     return Err(KernelError::ConnectionReset);
                 }
-                s.rq.peek()
+                s.sk.rxq.peek()
             }
         };
         let skb = match find(s, first, &mut skip, rd, g.copied, &mut drops) {
@@ -490,7 +490,7 @@ fn read_locked(
             }
             skip = 0;
             let st = s.st.lock();
-            resume = s.rq.peek_next(&skb);
+            resume = s.sk.rxq.peek_next(&skb);
             drop(st);
             if resume.is_none() {
                 return Ok(None);
@@ -547,7 +547,7 @@ fn find(
             return Next::Copy(cur);
         }
         *skip -= unix_len(&cur);
-        skb = s.rq.peek_next(&cur);
+        skb = s.sk.rxq.peek_next(&cur);
         last = Some(cur);
     }
 }
@@ -570,7 +570,7 @@ fn manage_oob(
     }
     let peek = flags & MSG_PEEK != 0;
     let inline = s.sk.flag(sf::OOBINLINE);
-    let mut q = s.rq.lock();
+    let mut q = s.sk.rxq.lock();
     let mut oob = s.oob.lock();
     let is_oob =
         |x: &SkBuff, o: &Option<Arc<SkBuff>>| o.as_deref().is_some_and(|o| core::ptr::eq(o, x));
@@ -625,7 +625,7 @@ fn recv_urg(s: &UnixSock, m: &mut RecvMsg<'_>, flags: i32) -> Result<usize, Kern
     let io = s.iolock.lock();
     let (skb, read) = {
         let _st = s.st.lock();
-        let q = s.rq.lock();
+        let q = s.sk.rxq.lock();
         let mut oob = s.oob.lock();
         if s.sk.flag(sf::OOBINLINE) {
             return Err(KernelError::InvalidArgument);
@@ -677,7 +677,7 @@ fn consume(s: &UnixSock, skb: &Arc<SkBuff>, chunk: usize, g: &mut Got) -> bool {
         g.fds = fds;
     }
     let gone = {
-        let mut q = s.rq.lock();
+        let mut q = s.sk.rxq.lock();
         s.inq_len.fetch_sub(chunk, Ordering::AcqRel);
         if unix_len(skb) != 0 {
             return false;
@@ -726,7 +726,7 @@ pub fn poll(s: &UnixSock) -> u16 {
     if shut & RCV_SHUTDOWN != 0 {
         mask |= POLLRDHUP | POLLIN | POLLRDNORM;
     }
-    if !s.rq.is_empty() {
+    if !s.sk.rxq.is_empty() {
         mask |= POLLIN | POLLRDNORM;
     }
     if s.has_oob() {

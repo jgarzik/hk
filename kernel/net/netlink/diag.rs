@@ -93,7 +93,7 @@ impl NlSock {
             if show & SHOW_MEMINFO != 0 {
                 let m = SkMemInfo {
                     drops: self.drops.load(Ordering::Relaxed),
-                    ..SkMemInfo::of(&self.sk, self.rmem.load(Ordering::Relaxed), 0)
+                    ..SkMemInfo::of(&self.sk, self.sk.rmem(), 0)
                 };
                 nb.put(NETLINK_DIAG_MEMINFO, m.as_bytes())?;
             }

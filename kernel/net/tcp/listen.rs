@@ -320,7 +320,7 @@ impl TcpSock {
         if let Some(ip_opt) = syn_opt {
             c.inet.set_options(Some(ip_opt));
         }
-        let mut b = c.lock.bh_lock();
+        let mut b = c.bh_lock();
         // The child's buffers read as its own (sync_caps): what its
         // creation tunes is stored from them (put_caps)
         let Some(g) = c.bh_get(&mut b) else {
@@ -539,28 +539,19 @@ impl TcpSock {
         } else {
             (t.laddr, t.raddr)
         };
-        let lscope = if matches!(laddr, IpAddr::V6(v6) if v6.needs_scope_id()) {
-            oif
-        } else {
-            0
-        };
-        let rscope = if matches!(raddr, IpAddr::V6(v6) if v6.needs_scope_id()) {
-            oif
-        } else {
-            0
-        };
-        let snap = {
-            let mut a = c.addr.lock();
+        if matches!(laddr, IpAddr::V6(v6) if v6.needs_scope_id())
+            || matches!(raddr, IpAddr::V6(v6) if v6.needs_scope_id())
+        {
+            c.sk.set_bound_dev_if(oif);
+        }
+        {
+            let mut a = c.inet.addr.lock();
             a.rcv_saddr = laddr;
             a.saddr = laddr;
             a.sport = t.lport;
-            a.lscope = lscope;
             a.daddr = raddr;
             a.dport = t.rport;
-            a.rscope = rscope;
-            *a
-        };
-        c.sync_inet_addr(&snap);
+        }
         let Ok(eh) = table::Eh::new(&self.sk.net, Ent::Sk(c.clone()), Gfp::ATOMIC) else {
             self.listen_drop();
             return None;

@@ -955,7 +955,7 @@ pub struct HkInputDevOps {
 }
 
 // ============================================================================
-// 2D DRM / fbcon scanout devices (`gfx/mod_drm.rs`)
+// 2D DRM / fbcon scanout devices (`kernel/gfx/core.rs`, `kernel/module/exports/drm.rs`)
 // ============================================================================
 
 /// Firmware-provided linear framebuffer descriptor (`BOOT_FRAMEBUFFER`).
@@ -982,6 +982,16 @@ pub struct HkDrmDev {
     _opaque: [u8; 0],
 }
 
+/// 2D rectangle in framebuffer pixel coordinates.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HkDrmRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// One physical scatter-gather run (`phys_addr`, `len` bytes) for backing memory.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -989,6 +999,37 @@ pub struct HkDrmSgEntry {
     pub addr: u64,
     pub len: u32,
     pub _pad: u32,
+}
+
+/// Borrowed framebuffer descriptor passed to `HkDrmOps::fb_create` and
+/// embedded in `HkDrmPlaneUpdate`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDrmFbInfo {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    /// Pixel format: 0 = Xrgb8888, 1 = Xbgr8888, 2 = Rgb888, 3 = Rgb565.
+    pub format: u32,
+    pub sg: *const HkDrmSgEntry,
+    pub sg_len: usize,
+}
+
+/// Flag on [`HkDrmPlaneUpdate::flags`]: active framebuffer or scanout geometry
+/// changed (`SETCRTC` / `fbcon` attach & restore) rather than an incremental
+/// damage update (`DIRTYFB` / `fbcon` flush).
+pub const HK_DRM_PLANE_FB_CHANGED: u32 = 1 << 0;
+
+/// Primary-plane commit descriptor passed to `HkDrmOps::plane_update`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkDrmPlaneUpdate {
+    pub crtc_idx: u32,
+    pub flags: u32,
+    pub fb_priv: u64,
+    pub fb: HkDrmFbInfo,
+    pub src: HkDrmRect,
+    pub damage: HkDrmRect,
 }
 
 /// Static display geometry and metadata for a loadable 2D DRM/fbcon driver.
@@ -1010,44 +1051,18 @@ pub struct HkDrmConfig {
     pub _pad: [u8; 7],
 }
 
-/// Hardware callbacks for a loadable 2D DRM/fbcon driver (always thread context).
+/// Hardware callbacks for a loadable 2D DRM/KMS driver (always thread context).
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct HkDrmOps {
     pub ctx: *mut c_void,
-    pub create_resource: Option<
-        unsafe extern "C" fn(
-            ctx: *mut c_void,
-            resource_id: u32,
-            width: u32,
-            height: u32,
-            format: u32,
-            sg: *const HkDrmSgEntry,
-            sg_len: usize,
-        ) -> i32,
+    pub fb_create: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, fb: *const HkDrmFbInfo, out_priv: *mut u64) -> i32,
     >,
-    pub destroy_resource: Option<unsafe extern "C" fn(ctx: *mut c_void, resource_id: u32)>,
-    pub set_scanout: Option<
-        unsafe extern "C" fn(
-            ctx: *mut c_void,
-            scanout_id: u32,
-            resource_id: u32,
-            x: u32,
-            y: u32,
-            w: u32,
-            h: u32,
-        ) -> i32,
-    >,
-    pub flush_2d: Option<
-        unsafe extern "C" fn(
-            ctx: *mut c_void,
-            resource_id: u32,
-            x: u32,
-            y: u32,
-            w: u32,
-            h: u32,
-        ) -> i32,
-    >,
+    pub fb_destroy: Option<unsafe extern "C" fn(ctx: *mut c_void, fb_priv: u64)>,
+    pub plane_update:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, update: *const HkDrmPlaneUpdate) -> i32>,
+    pub crtc_disable: Option<unsafe extern "C" fn(ctx: *mut c_void, crtc_idx: u32) -> i32>,
     pub drop_ctx: Option<unsafe extern "C" fn(ctx: *mut c_void)>,
 }
 
@@ -1080,5 +1095,15 @@ mod tests {
             HK_PCI_IRQ_ALL_TYPES,
             HK_PCI_IRQ_LEGACY | HK_PCI_IRQ_MSI | HK_PCI_IRQ_MSIX
         );
+    }
+
+    #[test]
+    fn drm_abi_layouts() {
+        use core::mem::size_of;
+        assert_eq!(size_of::<HkDrmRect>(), 16);
+        assert_eq!(size_of::<HkDrmSgEntry>(), 16);
+        assert_eq!(size_of::<HkDrmFbInfo>(), 32);
+        assert_eq!(size_of::<HkDrmPlaneUpdate>(), 80);
+        assert_eq!(size_of::<HkDrmOps>(), 48);
     }
 }

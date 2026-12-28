@@ -42,7 +42,7 @@
 //! of candidates is read under the bhash locks and under RCU, and a
 //! TIME_WAIT entry's `inner` under a bhash chain (`check_established`);
 //! lhash bucket -> `REUSEPORT_LOCK`.
-//! Socket locks (`TcpSock.lock`, owner or slock) are never taken under a
+//! Socket locks (`Sock.lock`, owner or slock) are never taken under a
 //! table lock (callers may hold their own).
 
 use crate::net::mib::{INUSE_TCP, INUSE_TCP6, INUSE_TW, LINUX_MIB_TIMEWAITRECYCLED};
@@ -963,7 +963,7 @@ impl TcpTables {
             self.mine_sk(o)
                 && o.sk_family == s.sk_family
                 && o.v6only() == v6only
-                && (b.sport, b.rcv_saddr, b.lscope) == (a.sport, a.rcv_saddr, a.lscope)
+                && (b.sport, b.rcv_saddr) == (a.sport, a.rcv_saddr)
                 && o.sk.flag(sf::REUSEPORT)
                 && o.sk.cred.euid == s.sk.cred.euid
                 && o.sk.bound_dev_if() == s.sk.bound_dev_if()
@@ -1048,14 +1048,11 @@ impl TcpTables {
                         if l6 != daddr6 {
                             return 0;
                         }
-                        if l6.needs_scope_id() && a.lscope != 0 && a.lscope != dif {
-                            return 0;
-                        }
                         17
                     } else {
                         1
                     };
-                    if dev != 0 || a.lscope != 0 {
+                    if dev != 0 {
                         sc += 4;
                     }
                     sc + i32::from(s.sk.on_incoming_cpu())
@@ -1184,15 +1181,13 @@ mod tests {
     }
 
     fn set_bound_addr(s: &TcpSock, addr: IpAddr, port: u16, scope: u32) {
-        let snap = {
-            let mut a = s.addr.lock();
-            a.rcv_saddr = addr;
-            a.saddr = addr;
-            a.sport = port;
-            a.lscope = scope;
-            *a
-        };
-        s.sync_inet_addr(&snap);
+        if scope != 0 {
+            s.sk.set_bound_dev_if(scope);
+        }
+        let mut a = s.inet.addr.lock();
+        a.rcv_saddr = addr;
+        a.saddr = addr;
+        a.sport = port;
     }
 
     /// Dual-stack `bhash` bind conflicts across `V4`, `V6`, `::`, `::ffff:`,

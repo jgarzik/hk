@@ -1,14 +1,20 @@
 //! Unit tests for dual-stack UDP (`kernel/net/udp/`).
 
+use super::rx::{udp_rcv_in, udp6_rcv_in};
 use super::*;
 use crate::bpf::classic::*;
 use crate::fs::iov_iter::IovDest;
-use crate::net::core::csum::csum as raw_csum;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::csum::{csum as raw_csum, finish};
 use crate::net::core::dev;
 use crate::net::core::filter::{Filter, jmp, stmt};
-use crate::net::core::skb::{Ip4Meta, Ip6Meta};
-use crate::net::msg::{Cmsg, Dst};
-use crate::net::net_with_lo;
+use crate::net::core::skb::{Ip4Meta, Ip6Meta, SkBuff};
+use crate::net::inet::ipv4;
+use crate::net::inet6::af_inet6::{encode_sin6, ip6f, parse_sin6};
+use crate::net::inet6::ipv6;
+use crate::net::msg::{Cmsg, Dst, MSG_CONFIRM, MSG_PROBE, cmsgs};
+use crate::net::{EtherType, NetNamespace, net_with_lo};
+use alloc::boxed::Box;
 
 fn make_udp4_skb(
     saddr: Ipv4Addr,
@@ -124,7 +130,7 @@ fn ipv6_and_dualstack_cbpf_filter() {
         &net,
         make_udp6_skb(src6, 9000, dst6, 41001, &[0x55, 1, 2, 3]),
     );
-    assert!(!s.rxq.readable());
+    assert!(s.sk.rxq_is_empty());
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 1);
 
     // 2. Accepted IPv6 packet (payload[0] == 0xAA): trimmed to 3 bytes.
@@ -132,7 +138,7 @@ fn ipv6_and_dualstack_cbpf_filter() {
         &net,
         make_udp6_skb(src6, 9001, dst6, 41001, &[0xAA, 1, 2, 3, 4]),
     );
-    assert!(s.rxq.readable());
+    assert!(!s.sk.rxq_is_empty());
     let mut buf = [0u8; 16];
     let (n, name) = recv_into(&s, &mut buf).unwrap();
     assert_eq!(n, 3);
@@ -143,12 +149,12 @@ fn ipv6_and_dualstack_cbpf_filter() {
 
     // 3. Rejected dual-stack IPv4 packet (payload[0] == 0xAA, wrong proto for 0xAA).
     udp_rcv_in(&net, make_udp4_skb(src4, 9002, dst4, 41001, &[0xAA, 9, 9]));
-    assert!(!s.rxq.readable());
+    assert!(s.sk.rxq_is_empty());
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 2);
 
     // 4. Accepted dual-stack IPv4 packet (payload[0] == 0xBB): delivered as ::ffff:192.0.2.10.
     udp_rcv_in(&net, make_udp4_skb(src4, 9003, dst4, 41001, &[0xBB, 7, 8]));
-    assert!(s.rxq.readable());
+    assert!(!s.sk.rxq_is_empty());
     let (n, name) = recv_into(&s, &mut buf).unwrap();
     assert_eq!(n, 3);
     assert_eq!(&buf[..3], &[0xBB, 7, 8]);
@@ -228,8 +234,8 @@ fn dualstack_mapped_rx_and_v6only_isolation() {
 
     // IPv4 packet goes ONLY to v4_co; IPv6 packet goes ONLY to v6only.
     udp_rcv_in(&net, make_udp4_skb(lo4, 7001, lo4, 41011, b"only4"));
-    assert!(v4_co.rxq.readable());
-    assert!(!v6only.rxq.readable());
+    assert!(!v4_co.sk.rxq_is_empty());
+    assert!(v6only.sk.rxq_is_empty());
     let (n, _) = recv_into(&v4_co, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"only4");
 
@@ -243,15 +249,15 @@ fn dualstack_mapped_rx_and_v6only_isolation() {
             b"only6",
         ),
     );
-    assert!(v6only.rxq.readable());
-    assert!(!v4_co.rxq.readable());
+    assert!(!v6only.sk.rxq_is_empty());
+    assert!(v4_co.sk.rxq_is_empty());
     let (n, _) = recv_into(&v6only, &mut buf).unwrap();
     assert_eq!(&buf[..n], b"only6");
 
     // After releasing v4_co, IPv4 traffic STILL must not be delivered to v6only.
     v4_co.release();
     udp_rcv_in(&net, make_udp4_skb(lo4, 7003, lo4, 41011, b"drop4"));
-    assert!(!v6only.rxq.readable());
+    assert!(v6only.sk.rxq_is_empty());
 
     dual.release();
     v6only.release();
@@ -392,8 +398,8 @@ fn ipv6_reuseport_selection_and_rmem_accounting() {
     }
     assert_eq!(got1 + got2, 32);
     assert!(got1 > 0 && got2 > 0);
-    assert_eq!(s1.rxq.rmem(), 0);
-    assert_eq!(s2.rxq.rmem(), 0);
+    assert_eq!(s1.sk.rmem(), 0);
+    assert_eq!(s2.sk.rmem(), 0);
 
     s1.release();
     s2.release();
@@ -407,20 +413,20 @@ fn ipv6_reuseport_selection_and_rmem_accounting() {
 
     // First datagram admitted (queue empty) and charges truesize to rmem.
     udp6_rcv_in(&net, make_udp6_skb(src, 12000, dst, 41021, &big));
-    let charged = s.rxq.rmem();
+    let charged = s.sk.rmem();
     assert!(charged > s.sk.rcvbuf() as usize);
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 0);
 
     // Second datagram overflows SO_RCVBUF: dropped, drops & RcvbufErrors bump.
     let prev_err = net.mib.udp6.fold(UDP_MIB_RCVBUFERRORS);
     udp6_rcv_in(&net, make_udp6_skb(src, 12001, dst, 41021, &big));
-    assert_eq!(s.rxq.rmem(), charged);
+    assert_eq!(s.sk.rmem(), charged);
     assert_eq!(s.sk.drops.load(Ordering::Relaxed), 1);
     assert_eq!(net.mib.udp6.fold(UDP_MIB_RCVBUFERRORS), prev_err + 1);
 
     // Release clears rxq and uncharges rmem back to 0.
     s.release();
-    assert_eq!(s.rxq.rmem(), 0);
+    assert_eq!(s.sk.rmem(), 0);
 }
 
 fn send_to_with(
@@ -618,7 +624,7 @@ fn ipv6_udp_cork_and_msg_more_coalesce_datagram() {
     // Uncork via push (matching setsockopt(SOL_UDP, UDP_CORK, 0)).
     tx.set_uflag(uf::CORK, false);
     {
-        let mut g = tx.op.lock();
+        let mut g = tx.lock_sock();
         tx.push(&mut g.cork).unwrap();
     }
     dev::netif_rx_flush_local();
@@ -795,4 +801,54 @@ fn a_cork_that_cannot_grow_is_counted() {
         dev::netif_rx_flush_local();
         s.release();
     }
+}
+
+/// IPv6 UDP `MSG_PROBE | MSG_CONFIRM` routes without transmitting, unified
+/// `getname` formats both families, and `IPV6_DONTFRAG` cmsg enforces MTU.
+#[test]
+fn ipv6_udp_probe_dontfrag_cmsg_and_getname() {
+    let _lo_guard = dev::test_backlog_lock();
+    let net = net_with_lo();
+    let rx = create_in(net.clone(), Family::Inet6).unwrap();
+    rx.bind(&encode_sin6(Ipv6Addr::LOOPBACK, 0, 0, 0)).unwrap();
+    let rport = parse_sin6(&rx.getname(false).unwrap()).unwrap().port;
+    assert_ne!(rport, 0);
+
+    let tx = create_in(net.clone(), Family::Inet6).unwrap();
+    let dst = encode_sin6(Ipv6Addr::LOOPBACK, rport, 0, 0);
+    // Unconnected getpeername -> ENOTCONN.
+    assert_eq!(tx.getname(true), Err(KernelError::NotConnected));
+
+    // MSG_PROBE | MSG_CONFIRM succeeds without queuing any datagram on rx.
+    assert_eq!(
+        send_to_with(
+            &tx,
+            b"probe",
+            Some(dst.clone()),
+            Vec::new(),
+            MSG_PROBE | MSG_CONFIRM
+        ),
+        Ok(5)
+    );
+    dev::netif_rx_flush_local();
+    let mut buf = [0u8; 16];
+    assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+    // Connect and verify getpeername & getsockname round-trip.
+    tx.connect(&dst, false).unwrap();
+    let peer = parse_sin6(&tx.getname(true).unwrap()).unwrap();
+    assert_eq!(peer.addr, Ipv6Addr::LOOPBACK);
+    assert_eq!(peer.port, rport);
+
+    // IPV6_DONTFRAG cmsg with payload exceeding lo MTU (65536) fails EMSGSIZE.
+    let mut cm = crate::net::msg::Cmsg::new(64);
+    cm.put(SOL_IPV6, 62, &1i32.to_ne_bytes());
+    let big = alloc::vec![0xabu8; 65500];
+    assert_eq!(
+        send_to_with(&tx, &big, None, cm.buf, 0),
+        Err(KernelError::MessageTooLong)
+    );
+
+    tx.release();
+    rx.release();
 }

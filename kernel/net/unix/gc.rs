@@ -33,7 +33,7 @@
 //! `nr_unix_fds` (`LockedBy` cells). Taken under the receiver's
 //! `UnixSock.st` (`add_edges`, from `queue`, under `UnixCb.fp`), with no
 //! lock (`del_edges`, `update_edges`), under the connecting sockets'
-//! `st` (`set_listener`); the collector takes `UnixSock.rq` and
+//! `st` (`set_listener`); the collector takes `Sock.rxq` (`AF_UNIX`) and
 //! `UnixSock.oob` under it to take a dead socket's queue. Nothing is
 //! allocated under it (vertices and edges are allocated by the sender,
 //! `prepare`), and no reference dropped under it is the last one.
@@ -432,12 +432,12 @@ fn collect(g: &Graph, start: &Arc<Vertex>, hit: &mut OwnedList<SkbOwned>) {
         if let Some(e) = cur.edges.access(g).first() {
             let u = &e.pred;
             if u.state() == LISTEN {
-                let mut skb = u.rq.peek();
+                let mut skb = u.sk.rxq.peek();
                 while let Some(s) = skb {
                     if let Some(em) = &ucb(&s).embryo {
                         take_queue(em, hit);
                     }
-                    skb = u.rq.peek_next(&s);
+                    skb = u.sk.rxq.peek_next(&s);
                 }
             } else {
                 take_queue(u, hit);

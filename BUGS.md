@@ -324,24 +324,6 @@ Raw IPv6 sockets (`net/inet/raw.rs`):
 - A socket with IPV6_CHECKSUM set, an ICMPv6 one always, is given
   packets whose checksum is wrong (`raw6_rcv`); Linux rawv6_rcv and
   rawv6_recvmsg verify it there and drop them.
-- A checksum that comes out as zero for a UDP packet is sent as zero
-  (`sendmsg6`); Linux rawv6_push_pending_frames sends 0xffff.
-
-Scoped IPv6 addresses (`lscope` and `rscope` of `TcpAddr`, `UdpAddr`,
-`Raw6State` and `Ping6Addr`):
-- A bind or connect to a link-local address keeps its scope in the
-  protocol's own address state and leaves the socket's device
-  (`Sock::bound_dev_if`) alone. Linux keeps no scope: both set
-  sk_bound_dev_if (__inet6_bind, ping_check_bind_addr,
-  __ip6_datagram_connect, tcp_v6_connect), which SO_BINDTOIFINDEX and
-  SO_BINDTODEVICE then read, getsockname and getpeername take
-  sin6_scope_id from (ipv6_iface_scope_id), and a datagram disconnect
-  clears (__udp_disconnect). In hk the two options read no device, a
-  socket that disconnects keeps its bound scope, and a UDP, raw or
-  ping socket bound to a link-local address sends to an unscoped
-  link-local one with no device to go out of (`sendmsg6`). One device
-  per socket belongs with the single address tuple (C6, several
-  socket-address models).
 
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags.
@@ -1538,44 +1520,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C6 redesign
 
-- **net: several socket-address models** (C6). `TcpAddr` and `UdpAddr`
-  are field-identical, each mirrored by hand into the IPv4-only
-  `InetAddr` through `sync_inet_addr`; `Ping6Addr` and `Raw6State` are
-  further copies (Linux: one sock_common tuple). Make `Inet.addr` one
-  family-neutral tuple (raw6 and ping6 sockets gain an `Inet`); delete
-  the copies and both `sync_inet_addr`; update `doc/LOCKING.md`.
-- **net: `net/udp/mod.rs` carries per-family twins** (C6). The cork
-  prelude, the bind commit, the connect rehash tail and skb construction
-  are copied across `sendmsg4_to`/`sendmsg6`, `bind4`/`bind6`,
-  `connect4`/`connect6` and `send_out`/`send_out6`. Linux keeps
-  per-family sendmsg: write one cork, bind commit, connect commit and
-  skb builder over the single address tuple; split the file.
-- **net: IPv6 PMTU cache is one spinlock on every route lookup** (C6).
-  `Pmtu6Table` (`net/inet6/route.rs`) is a per-namespace `Spinlock<Vec>`
-  scanned linearly; `effective_mtu` takes it on every
-  `ip6_route_output`. IPv4 reads per-nexthop exceptions (`NhExceptions`)
-  under RCU (Linux rt6_exception_bucket). Store IPv6 exceptions per
-  route entry; update `doc/LOCKING.md`.
-- **net: ping and raw IPv6 arms are shallower copies** (C6). `PingProto`
-  and `RawProto` repeat bind, connect, disconnect and getname per
-  family; the IPv6 send paths lack MSG_PROBE/MSG_CONFIRM, `take_err`,
-  the SO_MARK cmsg and local error; `PingSock::sendmsg6` returns
-  EPROTONOSUPPORT for a non-echo type (Linux ping_common_sendmsg:
-  EINVAL); `RawSock::sendmsg6` takes an IPV6_PKTINFO source address
-  without the local-address check (Linux ip6_datagram_send_ctl). Write
-  them once over the single address tuple.
-- **net: receive queue plus rmem accounting is implemented per
-  protocol** (C6). `Sock` has no receive queue or rmem, so
-  `dgram::RxQueue`, `udp::rxq::UdpRxq`, `packet::rcv::PktQueue` (a near
-  copy of `RxQueue`), `NlSock.rxq` and the unix queue each build their
-  own. Linux keeps sk_receive_queue and sk_rmem_alloc in struct sock.
-  One queue with rmem charge in `Sock`; UDP keeps its specifics.
-- **net: no socket lock in `Sock`** (C6). `SockLock`
-  (`net/core/sock_lock.rs`) serves TCP only; UDP, raw, ping (`op`) and
-  packet (`sk_lock`) own a mutex each, and `sock_setsockopt` takes none,
-  so `Sock` races are patched per option with CAS (`set_timestamp_flag`,
-  `tune_rcvbuf`). Linux sk_setsockopt takes sk_lock. Give `Sock` the
-  lock, fold the mutexes into it; update `doc/LOCKING.md`.
 - **fs: ramfs keeps a name map per directory beside the dcache** (C6).
   ramfs dentries are persistent, yet `RamfsInodeData.children` also maps
   name to inode under its own RwSem. Linux uses the dcache for names
@@ -1605,12 +1549,6 @@ layout (file splits and moves), C6 redesign.
   pass-through `paging`/`tlb` modules that re-wrap `Pte` from raw `u64`.
   Keep traits only where generic code is parameterised (`UserPteOps`,
   `SchedArch`); free functions elsewhere; finish typed `Pte`.
-- **gfx: the generic DRM core speaks virtio-gpu's vocabulary** (C6). The
-  driver seam `ScanoutOps` (`gfx/core.rs`) is create resource, attach
-  backing, set scanout, flush, with resource and scanout ids, which
-  simpledrm must imitate; Linux's seam is CRTC, plane and framebuffer
-  callbacks. Names mix `Gfx*` and `Drm*`. Rename the seam to KMS terms
-  with resource ids private to virtio_gpu; settle on the `Drm` prefix.
 
 ## Review gaps, by phase
 

@@ -123,6 +123,8 @@ pub struct Fib6Entry {
     pub hoplimit: u8,
     /// Monotonic expiry timestamp in ms (`0` = never expires).
     expires_ms: AtomicU64,
+    /// Per-route learned PMTU exceptions (Linux `fib6_info.fib6_nh->rt6i_exception_bucket`).
+    pub exceptions: crate::net::inet6::route::Rt6Exceptions,
     dead: AtomicBool,
     link: Link,
     rcu: RcuHead,
@@ -171,6 +173,7 @@ impl Fib6Entry {
             mtu: AtomicU32::new(cfg.mtu),
             hoplimit: cfg.hoplimit,
             expires_ms: AtomicU64::new(cfg.expires_ms),
+            exceptions: crate::net::inet6::route::Rt6Exceptions::default(),
             dead: AtomicBool::new(false),
             link: Link::new(),
             rcu: RcuHead::new(),
@@ -500,6 +503,20 @@ impl Fib6 {
 
     pub fn tables<'a>(&'a self, g: &'a RcuReadGuard) -> RcuIter<'a, Fib6TableList> {
         self.tables.iter(g)
+    }
+
+    /// Propagate a device MTU change to cached PMTU exceptions on every live
+    /// route referencing `dev` (Linux `rt6_mtu_change` / `rt6_exceptions_update_pmtu`).
+    pub fn sync_mtu(&self, _rtnl: &RtnlGuard, dev: &NetDevice, new: u32, orig: u32) {
+        let idx = dev.ifindex();
+        let g = crate::sync::rcu::read_lock();
+        for tbl in self.tables.iter(&g) {
+            for e in tbl.entries.iter(&g) {
+                if e.dev.as_ref().is_some_and(|d| d.ifindex() == idx) {
+                    e.exceptions.update_mtu(new, orig);
+                }
+            }
+        }
     }
 
     pub fn get_table(&self, id: u32) -> Option<Arc<Fib6Table>> {

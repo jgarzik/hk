@@ -192,7 +192,7 @@ fn int_exact(v: OptIn) -> Result<i32, KernelError> {
 /// Apply `f` under the socket lock unless a ring exists (EBUSY; Linux
 /// lock_sock, rx_ring.pg_vec || tx_ring.pg_vec)
 fn unless_ring(s: &PacketSock, f: impl FnOnce()) -> Result<(), KernelError> {
-    let _sk = s.sk_lock.lock();
+    let _sk = s.sk.lock.lock_bare();
     if s.has_ring() {
         return Err(KernelError::Busy);
     }
@@ -204,7 +204,7 @@ fn unless_ring(s: &PacketSock, f: impl FnOnce()) -> Result<(), KernelError> {
 /// tpacket_req3 (V3), at least that long, else EINVAL (Linux
 /// packet_setsockopt, a fault EINVAL too)
 fn set_ring(s: &PacketSock, v: OptIn, tx: bool) -> Result<(), KernelError> {
-    let _sk = s.sk_lock.lock();
+    let _sk = s.sk.lock.lock_bare();
     let len = if s.version() == ring::TPACKET_V3 {
         REQ3_LEN
     } else {

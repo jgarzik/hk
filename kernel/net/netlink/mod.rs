@@ -48,13 +48,14 @@
 //!   cursor reads table snapshots and while its part is queued.
 //!   `NlSock.running` (Linux cb_running) mirrors whether a dump is set,
 //!   written under it, read lock-free by readers.
-//! - `NlSock.rxq`: an `SkbQueue` (spin), thread context only, leaf.
-//!   Senders (notifications under RTNL, requests, peers, dump steps)
-//!   build the skb and its `Arc` before it, push, and wake `wq` after
-//!   dropping it; MSG_PEEK takes a reference under it.
-//! - Order: RTNL -> FIB/addresses -> `NL_TABLE.lock` -> `NlSock.rxq`;
+//! - `Sock.rxq` (`AF_NETLINK` `sk_rxq` class): an `SkbOwnedQueue` (spin),
+//!   thread context only, leaf. Senders (notifications under RTNL,
+//!   requests, peers, dump steps) build the skb and its `Arc` before it,
+//!   push, and wake `wq` after dropping it; MSG_PEEK takes a reference
+//!   under it.
+//! - Order: RTNL -> FIB/addresses -> `NL_TABLE.lock` -> `Sock.rxq`;
 //!   `NlSock.dump` -> RTNL (a link dump's part, Linux rtnl_dump_ifinfo)
-//!   or devices/FIB/ARP walks -> `NlSock.rxq`. A dump is never started,
+//!   or devices/FIB/ARP walks -> `Sock.rxq`. A dump is never started,
 //!   read or released with RTNL held.
 
 mod ack;
@@ -74,7 +75,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsiz
 
 use self::attr::NlBuf;
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::core::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::net::core::skb::{SkBuff, SkbCb};
 use crate::sync::Spinlock;
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{LockedBy, UniqueOwner};
@@ -361,10 +362,6 @@ pub struct NlSock {
     /// Destination (portid, group) of a connected socket (Linux
     /// NETLINK_CONNECTED, dst_portid, dst_group)
     dst: Spinlock<Option<(u32, u32)>>,
-    /// Receive queue (Linux sk_receive_queue): each message an skb in
-    /// its `Arc`, made before the lock
-    rxq: SkbQueue,
-    rmem: AtomicUsize,
     pub flags: AtomicU32,
     /// Receive queue overran (Linux NETLINK_S_CONGESTED): nothing more
     /// is queued until a reader leaves it empty (`rcv_wake`)
@@ -524,8 +521,6 @@ impl NlSock {
             portid: AtomicU32::new(0),
             groups: AtomicU64::new(0),
             dst: Spinlock::new(None),
-            rxq: SkbQueue::new(),
-            rmem: AtomicUsize::new(0),
             flags: AtomicU32::new(0),
             congested: AtomicBool::new(false),
             drops: AtomicU32::new(0),
@@ -778,23 +773,22 @@ impl NlSock {
     /// netlink_attachskb: the first skb always fits, later ones while
     /// rmem stays within rcvbuf and the socket is not congested)
     fn charge(&self, ts: usize) -> bool {
-        let before = self.rmem.fetch_add(ts, Ordering::AcqRel);
+        let before = self.sk.rmem_add(ts);
         let limit = self.sk.rcvbuf() as usize;
         if (before == 0 || before + ts <= limit) && !self.congested.load(Ordering::Acquire) {
             return true;
         }
-        self.rmem.fetch_sub(ts, Ordering::AcqRel);
+        self.sk.rmem_sub(ts);
         false
     }
 
     fn push(&self, skb: Arc<SkBuff>) {
-        self.enqueue(skb);
-        self.sk.data_ready();
+        self.sk.rxq_enqueue_charged(skb);
     }
 
     /// Queue without waking (the caller wakes after its locks)
     fn enqueue(&self, skb: Arc<SkBuff>) {
-        self.rxq.lock().push_back(skb);
+        self.sk.rxq.lock().push_back(skb);
     }
 
     /// Run the socket's attached cBPF/eBPF filter (Linux
@@ -821,7 +815,7 @@ impl NlSock {
         }
         let ts = skb.truesize();
         let Ok(skb) = try_arc_gfp(skb, Gfp::ATOMIC) else {
-            self.rmem.fetch_sub(ts, Ordering::AcqRel);
+            self.sk.rmem_sub(ts);
             self.overrun();
             return false;
         };
@@ -865,7 +859,7 @@ impl NlSock {
     /// Refund rmem charged by `attach_notify_cookie` when a registration is
     /// aborted before delivery (Linux `netlink_detachskb`).
     fn detach_rmem(&self, ts: usize) {
-        self.rmem.fetch_sub(ts, Ordering::AcqRel);
+        self.sk.rmem_sub(ts);
         self.wait.wake_all();
     }
 
@@ -908,7 +902,7 @@ impl NlSock {
     /// `charge` would admit `ts` bytes now (the wait condition must be
     /// the admission rule, or a sender spins between them)
     fn has_room(&self, ts: usize) -> bool {
-        let r = self.rmem.load(Ordering::Acquire);
+        let r = self.sk.rmem_acquire();
         (r == 0 || r + ts <= self.sk.rcvbuf() as usize) && !self.congested.load(Ordering::Acquire)
     }
 
@@ -916,7 +910,7 @@ impl NlSock {
     /// running dump does not count: it goes on only after a message was
     /// read.
     pub fn readable(&self) -> bool {
-        !self.rxq.is_empty() || self.sk.has_err()
+        !self.sk.rxq_is_empty() || self.sk.has_err()
     }
 
     pub fn has_error(&self) -> bool {
@@ -937,7 +931,7 @@ impl NlSock {
     /// that found nothing: the overrun that congested the socket may
     /// have come after the queue was emptied
     fn rcv_wake(&self) {
-        if self.rxq.is_empty() {
+        if self.sk.rxq_is_empty() {
             self.congested.store(false, Ordering::Release);
         }
         if !self.congested.load(Ordering::Acquire) {
@@ -951,21 +945,12 @@ impl NlSock {
             if let Some(e) = self.sk.take_err() {
                 return Err(e);
             }
-            if let Some(skb) = self.dequeue(peek) {
+            if let Some(skb) = self.sk.rxq_dequeue(peek) {
                 self.dump_more();
                 return Ok(skb);
             }
             timeo = self.sk.wait(timeo, || self.readable())?;
         }
-    }
-
-    fn dequeue(&self, peek: bool) -> Option<Arc<SkBuff>> {
-        if peek {
-            return self.rxq.peek();
-        }
-        let skb = self.rxq.lock().pop_front()?;
-        self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
-        Some(skb)
     }
 
     /// Start a dump (Linux netlink_dump_start): EBUSY while one runs;
@@ -1004,7 +989,7 @@ impl NlSock {
     /// memory for a part is the next read's ENOBUFS
     fn dump_more(&self) {
         let half = self.sk.rcvbuf() as usize / 2;
-        if self.rmem.load(Ordering::Acquire) <= half
+        if self.sk.rmem_acquire() <= half
             && let Err(e) = self.dump_step()
         {
             self.sk.set_err(e);
@@ -1049,7 +1034,7 @@ impl NlSock {
         let Some(st) = d.as_mut() else {
             return Ok(());
         };
-        if self.rmem.load(Ordering::Acquire) >= self.sk.rcvbuf() as usize {
+        if self.sk.rmem_acquire() >= self.sk.rcvbuf() as usize {
             return Err(KernelError::NoBufferSpace);
         }
         if st.part(self, &mut NlBuf::new(&mut buf, size)) {
@@ -1064,7 +1049,7 @@ impl NlSock {
         if self.run_filter(&mut skb)
             && let Some(p) = Arc::get_mut(&mut arc)
         {
-            self.rmem.fetch_add(skb.truesize(), Ordering::AcqRel);
+            self.sk.rmem_add(skb.truesize());
             *p = skb;
             self.enqueue(arc);
         }
@@ -1135,10 +1120,7 @@ impl NlSock {
         // back on a multicast list
         self.dead.store(true, Ordering::Release);
         self.unhash();
-        let q = self.rxq.purge();
-        let n: usize = q.iter().map(SkBuff::truesize).sum();
-        self.rmem.fetch_sub(n, Ordering::AcqRel);
-        drop(q);
+        self.sk.rxq_purge();
         self.wait.wake_all();
     }
 }
@@ -1511,8 +1493,6 @@ impl NlSock {
             portid: AtomicU32::new(1),
             groups: AtomicU64::new(groups),
             dst: Spinlock::new(None),
-            rxq: SkbQueue::new(),
-            rmem: AtomicUsize::new(0),
             flags: AtomicU32::new(0),
             congested: AtomicBool::new(false),
             drops: AtomicU32::new(0),
@@ -1535,9 +1515,7 @@ impl NlSock {
     /// Drain all queued netlink message payloads received by this socket.
     pub(crate) fn test_drain(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        let mut q = self.rxq.lock();
-        while let Some(skb) = q.pop_front() {
-            self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
+        while let Some(skb) = self.sk.rxq_dequeue(false) {
             out.push(skb.data().to_vec());
         }
         out

@@ -57,6 +57,8 @@ pub struct ConnectRoute {
     pub gso: cb::GsoMax,
     /// Extra IP header / option bytes (`IP_OPTIONS` length for v4).
     pub ext_hdr_len: u32,
+    /// Link-local interface scope to install on `sk.bound_dev_if` upon connect.
+    pub bound_dev_if: Option<u32>,
 }
 
 /// Result of [`TcpAfOps::update_pmtu`] after teaching the route table a smaller MTU.
@@ -456,6 +458,7 @@ impl TcpAfOps for Ipv4Specific {
             mtu: rt.mtu,
             gso: gso_max_v4(&rt.dev),
             ext_hdr_len: ip_opt.map_or(0, |o| u32::from(o.m.optlen)),
+            bound_dev_if: None,
         })
     }
 
@@ -649,7 +652,7 @@ fn fill_sockaddr_v6(sk: &TcpSock, peer: bool) -> Result<Vec<u8>, KernelError> {
             return Err(KernelError::NotConnected);
         }
         let d6 = a.daddr.to_v6_mapped();
-        let scope = if d6.needs_scope_id() { a.rscope } else { 0 };
+        let scope = af_inet6::iface_scope_id(d6, sk.oif());
         return Ok(af_inet6::encode_sin6(d6, a.dport, 0, scope));
     }
     let s = if a.rcv_saddr.is_any() && !a.saddr.is_any() {
@@ -658,7 +661,7 @@ fn fill_sockaddr_v6(sk: &TcpSock, peer: bool) -> Result<Vec<u8>, KernelError> {
         a.rcv_saddr
     };
     let s6 = s.to_v6_mapped();
-    let scope = if s6.needs_scope_id() { a.lscope } else { 0 };
+    let scope = af_inet6::iface_scope_id(s6, sk.oif());
     Ok(af_inet6::encode_sin6(s6, a.sport, 0, scope))
 }
 
@@ -697,11 +700,10 @@ impl TcpAfOps for Ipv6Specific {
         mut skb: Box<SkBuff>,
         confirm: &mut bool,
     ) -> Result<(), TxErr> {
-        let a = sk.addr();
         let t = sk.cur_tuple().ok_or(TxErr::Failed)?;
         let k = sk.sk.out_key(NEXTHDR_TCP, t.lport, t.rport);
         let x = Tx6 {
-            oif: sk.v6_oif(&a),
+            oif: sk.oif(),
             hops: sk.inet6.as_ref().and_then(Inet6::explicit_unicast_hops),
             tclass: sk.inet6.as_ref().map_or(0, Inet6::tclass),
             mark: k.mark,
@@ -838,18 +840,8 @@ impl TcpAfOps for Ipv6Specific {
         if d6.is_multicast() {
             return Err(KernelError::NetworkUnreachable);
         }
-        let bif = sk.oif();
-        let oif = if d6.needs_scope_id() {
-            if scope_id == 0 && bif == 0 {
-                return Err(KernelError::InvalidArgument);
-            }
-            if bif != 0 && scope_id != 0 && bif != scope_id {
-                return Err(KernelError::InvalidArgument);
-            }
-            if bif != 0 { bif } else { scope_id }
-        } else {
-            bif
-        };
+        let new_bif = af_inet6::connect_scope_dev(&sk.sk, None, d6, scope_id)?;
+        let oif = new_bif.unwrap_or_else(|| sk.oif());
         let mut k = sk.sk.out_key(NEXTHDR_TCP, sport, dport);
         k.tos = sk.inet6.as_ref().map_or(0, Inet6::tclass);
         let rt = ip6_route_output(&sk.sk.net, &k.flow6(d6, s6, oif))
@@ -867,6 +859,7 @@ impl TcpAfOps for Ipv6Specific {
             mtu: rt.mtu,
             gso: cb::GsoMax::default(),
             ext_hdr_len: 0,
+            bound_dev_if: new_bif,
         })
     }
 
@@ -903,7 +896,7 @@ impl TcpAfOps for Ipv6Specific {
         let (IpAddr::V6(s6), IpAddr::V6(d6)) = (a.saddr, a.daddr) else {
             return None;
         };
-        let oif = sk.v6_oif(&a);
+        let oif = sk.oif();
         let mut k = sk.sk.out_key(NEXTHDR_TCP, a.sport, a.dport);
         k.tos = sk.inet6.as_ref().map_or(0, Inet6::tclass);
         let fl = k.flow6(d6, s6, oif);
@@ -924,7 +917,7 @@ impl TcpAfOps for Ipv6Specific {
         let (IpAddr::V6(s6), IpAddr::V6(d6)) = (a.saddr, a.daddr) else {
             return false;
         };
-        let oif = sk.v6_oif(&a);
+        let oif = sk.oif();
         let fl = Flowi6 {
             saddr: s6,
             daddr: d6,

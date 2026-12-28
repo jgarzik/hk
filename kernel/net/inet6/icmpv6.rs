@@ -593,6 +593,7 @@ mod tests {
             table: 254,
             mtu: IPV6_MIN_MTU,
             hoplimit: 64,
+            fi: None,
         };
 
         // Packet Too Big and informational messages bypass rate limiting.

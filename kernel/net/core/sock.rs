@@ -170,8 +170,17 @@ pub struct Sock {
     pub net: NetRef,
     /// Credentials of the creator (the socket file's f_cred)
     pub cred: Arc<Cred>,
+    /// Socket lock (Linux `sk_lock`, sleeping owner + `slock` spinlock), with
+    /// per-family lockdep classes (`sk_lock` / `sk_slock`, Linux
+    /// `af_family_keys` / `af_family_slock_keys`).
+    pub lock: crate::net::core::sock_lock::SockLock,
     /// Readers, writers, connect/accept waiters and pollers
     pub wq: WaitQueue,
+    /// Receive queue (Linux `sk_receive_queue`), with a per-family lockdep
+    /// class (`sk_rxq`, matching Linux `af_family_slock_keys` separation).
+    pub rxq: crate::net::core::skb::SkbOwnedQueue,
+    /// Receive buffer bytes charged (Linux `sk_rmem_alloc`).
+    rmem_alloc: AtomicUsize,
     /// Pending error (positive errno; SO_ERROR reads and clears)
     err: AtomicI32,
     shutdown: AtomicU8,
@@ -305,7 +314,15 @@ impl Sock {
             protocol,
             net,
             cred,
+            lock: crate::net::core::sock_lock::SockLock::new_with_class(
+                crate::sync::lockdep::Class::from_named("sk_lock", u64::from(family)),
+                crate::sync::lockdep::Class::from_named("sk_slock", u64::from(family)),
+            ),
             wq: WaitQueue::new(),
+            rxq: crate::net::core::skb::SkbOwnedQueue::new_with_class(
+                crate::sync::lockdep::Class::from_named("sk_rxq", u64::from(family)),
+            ),
+            rmem_alloc: AtomicUsize::new(0),
             err: AtomicI32::new(0),
             shutdown: AtomicU8::new(0),
             rcvbuf: AtomicU32::new(BUF_DEFAULT),
@@ -380,6 +397,116 @@ impl Sock {
         // Linux sk_clone_lock: accepted child inherits listener's filter.
         *s.filter.get_mut() = p.filter.read().clone();
         s
+    }
+
+    /// Receive buffer bytes charged (Linux `sk_rmem_alloc`).
+    pub fn rmem(&self) -> usize {
+        self.rmem_alloc.load(Ordering::Relaxed)
+    }
+
+    /// Receive buffer bytes charged with `Acquire` ordering (for admission checks).
+    pub fn rmem_acquire(&self) -> usize {
+        self.rmem_alloc.load(Ordering::Acquire)
+    }
+
+    /// Charge `n` bytes to `sk_rmem_alloc`, returning the previous count.
+    pub fn rmem_add(&self, n: usize) -> usize {
+        self.rmem_alloc.fetch_add(n, Ordering::AcqRel)
+    }
+
+    /// Uncharge `n` bytes from `sk_rmem_alloc`.
+    pub fn rmem_sub(&self, n: usize) {
+        self.rmem_alloc.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    /// Publish an authoritative receive-memory total (used by TCP's receive
+    /// accounting under `Sock.lock`).
+    pub fn set_rmem(&self, n: usize) {
+        self.rmem_alloc.store(n, Ordering::Release);
+    }
+
+    /// True if `self.rxq` holds no queued skbs.
+    pub fn rxq_is_empty(&self) -> bool {
+        self.rxq.is_empty()
+    }
+
+    /// Payload length of the first skb on `self.rxq` (Linux `first_packet_length`).
+    pub fn rxq_inq(&self) -> usize {
+        self.rxq
+            .lock()
+            .first()
+            .map_or(0, crate::net::core::skb::SkBuff::len)
+    }
+
+    /// Whether `rmem_alloc < rcvbuf` (Linux `packet_rcv` / netlink admission check).
+    pub fn rxq_has_room(&self) -> bool {
+        self.rmem_acquire() < self.rcvbuf() as usize
+    }
+
+    /// Charge `skb.truesize()` to `rmem_alloc`, append `skb` to `self.rxq`,
+    /// and wake readers (`data_ready`).
+    pub fn rxq_push(&self, skb: Arc<crate::net::core::skb::SkBuff>) {
+        self.rmem_add(skb.truesize());
+        self.rxq_enqueue_charged(skb);
+    }
+
+    /// Append an already-charged `skb` to `self.rxq` and wake readers (`data_ready`).
+    pub fn rxq_enqueue_charged(&self, skb: Arc<crate::net::core::skb::SkBuff>) {
+        self.rxq.lock().push_back(skb);
+        self.data_ready();
+    }
+
+    /// Dequeue the front skb (uncharging its `truesize`), or return a cloned
+    /// reference without removing it when `peek` is true.
+    pub fn rxq_dequeue(&self, peek: bool) -> Option<Arc<crate::net::core::skb::SkBuff>> {
+        if peek {
+            return self.rxq.peek();
+        }
+        let skb = self.rxq.dequeue()?;
+        self.rmem_sub(skb.truesize());
+        Some(skb)
+    }
+
+    /// Purge all queued skbs, uncharging the exact sum of their `truesize`s
+    /// and dropping the skbs outside the queue lock.
+    pub fn rxq_purge(&self) {
+        let q = self.rxq.purge();
+        let n: usize = q.iter().map(crate::net::core::skb::SkBuff::truesize).sum();
+        if n != 0 {
+            self.rmem_sub(n);
+        }
+        drop(q);
+    }
+
+    /// Wait for and dequeue (or peek) one datagram from `self.rxq` (Linux
+    /// `__skb_recv_datagram`): returns any pending socket error first,
+    /// `WouldBlock` on non-blocking/timeout, or `Ok(None)` when `check_shutdown`
+    /// is true and `RCV_SHUTDOWN` is set.
+    pub fn rxq_recv(
+        &self,
+        flags: i32,
+        check_shutdown: bool,
+    ) -> Result<Option<Arc<crate::net::core::skb::SkBuff>>, KernelError> {
+        let mut timeo = self.rcv_timeo(flags & crate::net::msg::MSG_DONTWAIT != 0);
+        loop {
+            if let Some(e) = self.take_err() {
+                return Err(e);
+            }
+            if let Some(skb) = self.rxq_dequeue(flags & crate::net::msg::MSG_PEEK != 0) {
+                return Ok(Some(skb));
+            }
+            if timeo == 0 {
+                return Err(KernelError::WouldBlock);
+            }
+            if check_shutdown && self.shutdown() & RCV_SHUTDOWN != 0 {
+                return Ok(None);
+            }
+            timeo = self.wait(timeo, || {
+                !self.rxq_is_empty()
+                    || self.has_err()
+                    || (check_shutdown && self.shutdown() & RCV_SHUTDOWN != 0)
+            })?;
+        }
     }
 
     /// Clone the attached socket filter, if any, without holding the lock
@@ -487,19 +614,23 @@ impl Sock {
         self.flags.load(Ordering::Acquire) & f != 0
     }
 
-    /// Atomically update `SO_TIMESTAMP` / `SO_TIMESTAMPNS` flags in one CAS
-    /// (switching either off clears both, switching one on sets it and clears
-    /// the other).
+    /// Update `SO_TIMESTAMP` / `SO_TIMESTAMPNS` flags under `Sock.lock`
+    /// (switching either off clears both; switching one on sets the new bit
+    /// before clearing the old; atomic bitops preserved because
+    /// `UnixSock::listen` sets `sf::ACCEPTCONN` under `UnixSock.st`).
     fn set_timestamp_flag(&self, ns: bool, on: bool) {
-        let _ = self
-            .flags
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let mut next = cur & !(sf::TIMESTAMP | sf::TIMESTAMPNS);
-                if on {
-                    next |= if ns { sf::TIMESTAMPNS } else { sf::TIMESTAMP };
-                }
-                Some(next)
-            });
+        if on {
+            let (set, clr) = if ns {
+                (sf::TIMESTAMPNS, sf::TIMESTAMP)
+            } else {
+                (sf::TIMESTAMP, sf::TIMESTAMPNS)
+            };
+            self.flags.fetch_or(set, Ordering::AcqRel);
+            self.flags.fetch_and(!clr, Ordering::AcqRel);
+        } else {
+            self.flags
+                .fetch_and(!(sf::TIMESTAMP | sf::TIMESTAMPNS), Ordering::AcqRel);
+        }
     }
 
     pub fn set_flag(&self, f: u32, on: bool) {
@@ -696,13 +827,17 @@ impl Sock {
         self.set_flag(sf::RCVBUF_LOCK, true);
     }
 
-    /// SO_SNDBUF: as SO_RCVBUF; writers may have room now (Linux
-    /// sk_write_space)
-    fn set_sndbuf(&self, v: i32, force: bool) {
+    /// SO_SNDBUF: as SO_RCVBUF; when `wake` is true, notify writers that room
+    /// may be available now (Linux `sk_write_space`). TCP passes `wake = false`
+    /// and wakes via `TcpSock::release_cb` after `snap.store` publishes the new
+    /// `writable` bit.
+    fn set_sndbuf(&self, v: i32, force: bool, wake: bool) {
         self.sndbuf
             .store(buf_size(v, force, MIN_SNDBUF), Ordering::Release);
         self.set_flag(sf::SNDBUF_LOCK, true);
-        self.write_space();
+        if wake {
+            self.write_space();
+        }
     }
 
     /// A protocol's initial buffers (Linux tcp_init_sock: tcp_rmem[1],
@@ -712,21 +847,16 @@ impl Sock {
         self.sndbuf.store(snd, Ordering::Release);
     }
 
-    /// A protocol tuned the receive buffer from `old` to `new` (Linux
-    /// WRITE_ONCE(sk->sk_rcvbuf) under the socket lock): unless
-    /// SO_RCVBUF changed it meanwhile, which wins
-    pub fn tune_rcvbuf(&self, old: u32, new: u32) {
-        let _ = self
-            .rcvbuf
-            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed);
+    /// Store a protocol-autotuned receive buffer size under `Sock.lock`
+    /// (Linux `WRITE_ONCE(sk->sk_rcvbuf)`).
+    pub fn store_rcvbuf(&self, new: u32) {
+        self.rcvbuf.store(new, Ordering::Release);
     }
 
-    /// As `tune_rcvbuf`, the send buffer (Linux tcp_sndbuf_expand,
-    /// sk_stream_moderate_sndbuf)
-    pub fn tune_sndbuf(&self, old: u32, new: u32) {
-        let _ = self
-            .sndbuf
-            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed);
+    /// Store a protocol-autotuned send buffer size under `Sock.lock`
+    /// (Linux `WRITE_ONCE(sk->sk_sndbuf)`).
+    pub fn store_sndbuf(&self, new: u32) {
+        self.sndbuf.store(new, Ordering::Release);
     }
 
     pub fn rcvlowat(&self) -> i32 {
@@ -770,19 +900,6 @@ impl Sock {
 
     pub fn set_bound_dev_if(&self, i: u32) {
         self.bound_dev_if.store(i, Ordering::Release);
-    }
-
-    /// Atomically bind `bound_dev_if` when `privileged` (`CAP_NET_RAW`) or
-    /// currently unbound (`0`), closing the check-then-act race on unprivileged
-    /// concurrent `SO_BINDTODEVICE`.
-    fn try_set_bound_dev_if(&self, i: u32, privileged: bool) -> bool {
-        if privileged {
-            self.bound_dev_if.store(i, Ordering::Release);
-            return true;
-        }
-        self.bound_dev_if
-            .compare_exchange(0, i, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
     }
 
     fn rcvtimeo(&self) -> u64 {
@@ -1085,11 +1202,28 @@ pub fn mark_allowed() -> bool {
     cap(crate::task::CAP_NET_RAW) || cap(crate::task::CAP_NET_ADMIN)
 }
 
-/// setsockopt(SOL_SOCKET)
+/// setsockopt(SOL_SOCKET) (Linux `sk_setsockopt`: `SO_PEEK_OFF` and
+/// `SO_{RCV,SND}TIMEO_*` run without `Sock.lock`; all other options serialize
+/// under `sk.lock.lock_ops(s)`).
 pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), KernelError> {
     let sk = s.sk();
+    if opt == SO_PEEK_OFF {
+        let val = v.int()?;
+        return s.peek_off(Some(val)).map(|_| ());
+    }
+    if matches!(
+        opt,
+        SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW
+    ) {
+        // Match Linux sk_setsockopt: validate `optlen >= 4` and readable `val`
+        // (EFAULT before EINVAL on NULL/short timeval) before read_timeval.
+        let _ = v.int()?;
+        let rcv = opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW;
+        sk.set_timeo(rcv, read_timeval(v)?);
+        return Ok(());
+    }
     if opt == SO_BINDTODEVICE {
-        return bindtodevice(sk, v);
+        return bindtodevice(s, v);
     }
     if opt == SO_ATTACH_FILTER {
         // A filter would tell a TCP socket's owner the sequence numbers
@@ -1099,6 +1233,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         // Match Linux sk_attach_filter: copy_bpf_fprog_from_user runs before
         // SOCK_FILTER_LOCKED (EPERM), which runs before fprog validation.
         let (n, ptr) = crate::net::core::filter::read_fprog_hdr(v)?;
+        let _g = sk.lock.lock_ops(s);
         if sk.filter_locked() {
             return Err(KernelError::NotPermitted);
         }
@@ -1106,32 +1241,39 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         sk.set_filter(Some(f))?;
         return Ok(());
     }
+    if opt == SO_ATTACH_BPF {
+        let val = v.int()?;
+        if v.len != 4 {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Match Linux sk_attach_bpf -> __get_bpf: check SOCK_FILTER_LOCKED
+        // before bpf_prog_get_type so a bad fd on a locked socket returns EPERM.
+        // Resolve the fd and drop its FileRef OUTSIDE `Sock.lock` so a
+        // concurrent close on `val` never runs FileOps::release under `sk.lock`.
+        if sk.filter_locked() {
+            return Err(KernelError::NotPermitted);
+        }
+        let (prog, prog_type) =
+            crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;
+        if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
+            return Err(KernelError::InvalidArgument);
+        }
+        let f = try_arc(crate::net::core::filter::Filter::from_ebpf(prog))?;
+        let _g = sk.lock.lock_ops(s);
+        sk.set_filter(Some(f))?;
+        return Ok(());
+    }
     if opt == SO_DETACH_FILTER {
         let _ = v.int()?;
+        let _g = sk.lock.lock_ops(s);
         if !sk.set_filter(None)? {
             return Err(KernelError::NotFound);
         }
         return Ok(());
     }
     let val = v.int()?;
+    let _g = sk.lock.lock_ops(s);
     match opt {
-        SO_ATTACH_BPF => {
-            if v.len != 4 {
-                return Err(KernelError::InvalidArgument);
-            }
-            // Match Linux sk_attach_bpf -> __get_bpf: check SOCK_FILTER_LOCKED
-            // before bpf_prog_get_type so a bad fd on a locked socket returns EPERM.
-            if sk.filter_locked() {
-                return Err(KernelError::NotPermitted);
-            }
-            let (prog, prog_type) =
-                crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;
-            if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
-                return Err(KernelError::InvalidArgument);
-            }
-            let f = try_arc(crate::net::core::filter::Filter::from_ebpf(prog))?;
-            sk.set_filter(Some(f))?;
-        }
         SO_LOCK_FILTER => sk.lock_filter(val != 0)?,
         SO_DEBUG => {
             if val != 0 && !cap(crate::task::CAP_NET_ADMIN) {
@@ -1151,7 +1293,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
                 return Err(KernelError::NotPermitted);
             }
             if opt == SO_SNDBUF || opt == SO_SNDBUFFORCE {
-                sk.set_sndbuf(val, force);
+                sk.set_sndbuf(val, force, !sk_is_tcp(sk));
             } else {
                 sk.set_rcvbuf(val, force);
             }
@@ -1170,10 +1312,6 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             sk.set_linger(val != 0, secs);
         }
         SO_RCVLOWAT => sk.set_rcvlowat(val),
-        SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW => {
-            let rcv = opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW;
-            sk.set_timeo(rcv, read_timeval(v)?);
-        }
         SO_MARK => {
             if !mark_allowed() {
                 return Err(KernelError::NotPermitted);
@@ -1181,7 +1319,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             sk.mark.store(val as u32, Ordering::Release);
         }
         SO_INCOMING_CPU => s.set_incoming_cpu(val),
-        SO_BINDTOIFINDEX => bind_ifindex(sk, val)?,
+        SO_BINDTOIFINDEX => bind_ifindex_locked(sk, val)?,
         SO_PASSPIDFD => {
             unix_only(sk.family)?;
             sk.set_flag(sf::PASSPIDFD, val != 0);
@@ -1190,12 +1328,8 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             unix_only(sk.family)?;
             sk.set_flag(sf::NO_RIGHTS, val == 0);
         }
-        // Linux sock_setsockopt: the protocol's set_peek_off
-        SO_PEEK_OFF => {
-            return s.peek_off(Some(val)).map(|_| ());
-        }
-        // One state in two units (Linux sock_set_timestamp); switching
-        // either off ends both atomically in one CAS.
+        // One state in two units (Linux sock_set_timestamp); serialized under
+        // `Sock.lock`.
         SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
             sk.set_timestamp_flag(opt == SO_TIMESTAMPNS_OLD, val != 0);
         }
@@ -1238,9 +1372,11 @@ fn timeval_bytes(ns: u64) -> Vec<u8> {
     tv.as_bytes().to_vec()
 }
 
-/// SO_BINDTODEVICE: interface name; empty unbinds; changing an existing
-/// binding needs CAP_NET_RAW (Linux sock_bindtoindex_locked)
-fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
+/// SO_BINDTODEVICE: copy interface name and resolve device before taking
+/// `Sock.lock`; empty unbinds; changing an existing binding needs `CAP_NET_RAW`
+/// (Linux `sock_bindtoindex_locked`).
+fn bindtodevice(s: &dyn ProtoOps, v: OptIn) -> Result<(), KernelError> {
+    let sk = s.sk();
     let b = v.bytes(crate::net::uapi::IFNAMSIZ - 1)?;
     let name = core::str::from_utf8(until_nul(&b)).map_err(|_| KernelError::NoDevice)?;
     let idx = if name.is_empty() {
@@ -1251,20 +1387,22 @@ fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
             .ok_or(KernelError::NoDevice)?
             .ifindex()
     };
-    bind_ifindex(sk, idx as i32)
+    let _g = sk.lock.lock_ops(s);
+    bind_ifindex_locked(sk, idx as i32)
 }
 
-fn bind_ifindex(sk: &Sock, idx: i32) -> Result<(), KernelError> {
+/// Bind `sk.bound_dev_if` under `Sock.lock`.
+fn bind_ifindex_locked(sk: &Sock, idx: i32) -> Result<(), KernelError> {
     if idx < 0 {
         return Err(KernelError::InvalidArgument);
     }
     if idx != 0 && sk.net.dev_get_by_index(idx as u32).is_none() {
         return Err(KernelError::NoDevice);
     }
-    let privileged = cap(crate::task::CAP_NET_RAW);
-    if !sk.try_set_bound_dev_if(idx as u32, privileged) {
+    if !cap(crate::task::CAP_NET_RAW) && sk.bound_dev_if() != 0 {
         return Err(KernelError::NotPermitted);
     }
+    sk.set_bound_dev_if(idx as u32);
     Ok(())
 }
 
@@ -1404,5 +1542,63 @@ mod tests {
             unix_only(AF_NETLINK),
             Err(KernelError::OperationNotSupported)
         );
+    }
+
+    /// Shared `Sock.rxq` + `Sock.rmem_alloc`: push, peek, dequeue, and purge
+    /// account `truesize` accurately and leave zero leaked bytes.
+    #[test]
+    fn rxq_push_peek_dequeue_purge() {
+        crate::net::core::netns::net_ns_init();
+        let net = crate::net::NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let sk = Sock::with_cred(
+            net,
+            AF_INET,
+            crate::net::socket::SOCK_DGRAM,
+            0,
+            Arc::new(Cred::root()),
+        );
+        assert!(sk.rxq_is_empty());
+        assert_eq!(sk.rmem(), 0);
+        assert_eq!(sk.rxq_inq(), 0);
+
+        let make = |n: usize| {
+            let mut s = crate::net::core::skb::SkBuff::alloc(
+                0,
+                n,
+                crate::mm::alloc::page_alloc::Gfp::KERNEL,
+            )
+            .unwrap();
+            s.put(n).unwrap().fill(0xab);
+            Arc::new(*s)
+        };
+
+        let a = make(16);
+        let b = make(32);
+        let ta = a.truesize();
+        let tb = b.truesize();
+
+        sk.rxq_push(a);
+        sk.rxq_push(b);
+        assert!(!sk.rxq_is_empty());
+        assert_eq!(sk.rxq_inq(), 16);
+        assert_eq!(sk.rmem(), ta + tb);
+
+        // Peek leaves the skb queued and preserves rmem.
+        let p = sk.rxq_dequeue(true).unwrap();
+        assert_eq!(p.len(), 16);
+        assert_eq!(sk.rmem(), ta + tb);
+        drop(p);
+
+        // Dequeue pops front and uncharges its truesize.
+        let d = sk.rxq_dequeue(false).unwrap();
+        assert_eq!(d.len(), 16);
+        assert_eq!(sk.rmem(), tb);
+        assert_eq!(sk.rxq_inq(), 32);
+
+        // Purge drains remaining skbs and uncharges back to 0.
+        sk.rxq_purge();
+        assert!(sk.rxq_is_empty());
+        assert_eq!(sk.rmem(), 0);
+        assert_eq!(sk.rxq_inq(), 0);
     }
 }

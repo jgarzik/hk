@@ -79,7 +79,7 @@ impl TcpSock {
         } else {
             v.probes
         };
-        let rmem = self.snap.rmem.load(Ordering::Acquire);
+        let rmem = self.sk.rmem_acquire();
         let (saddr, daddr) = match self.sk_family {
             Family::Inet6 => (
                 IpAddr::V6(a.rcv_saddr.to_v6_mapped()),

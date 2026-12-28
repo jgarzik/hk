@@ -99,7 +99,7 @@ impl TcpSock {
     /// Send what waited, or leave it to the socket's owner (Linux
     /// tcp_tsq_handler)
     fn tsq_run(&self) {
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();

@@ -28,7 +28,7 @@ use crate::net::socket::{
     AF_INET, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
 use crate::net::uapi::{
-    IPPROTO_ICMP, IPPROTO_IP, IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP, RouteType,
+    Family, IPPROTO_ICMP, IPPROTO_IP, IPPROTO_RAW, IPPROTO_TCP, IPPROTO_UDP, RouteType,
 };
 use crate::util::error::KernelError;
 
@@ -77,21 +77,74 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
     }
 }
 
-/// Addresses and ports (network order kept as host values)
-#[derive(Clone, Copy, Debug, Default)]
+/// Family-neutral bound and connected address tuple (network order kept as
+/// host values for ports; Linux `inet_sock` + `ipv6_pinfo` address fields).
+#[derive(Clone, Copy, Debug)]
 pub struct InetAddr {
-    /// Bound receive address (Linux inet_rcv_saddr)
-    pub rcv_saddr: Ipv4Addr,
-    /// Source address for output (Linux inet_saddr)
-    pub saddr: Ipv4Addr,
-    /// Local port (0 = unbound)
+    /// Bound receive address (`IpAddr::V4` for `Family::Inet`, `IpAddr::V6`
+    /// for `Family::Inet6`, including `::` and `::ffff:a.b.c.d`; Linux
+    /// `inet_rcv_saddr` / `sk_v6_rcv_saddr`).
+    pub rcv_saddr: IpAddr,
+    /// Source address for output (Linux `inet_saddr` / `np->saddr`).
+    pub saddr: IpAddr,
+    /// Local port or protocol/identifier (0 = unbound; Linux `inet_num`).
     pub sport: u16,
-    pub daddr: Ipv4Addr,
-    /// Remote port (0 = not connected)
+    /// Connected peer address (unspecified when not connected; Linux
+    /// `inet_daddr` / `sk_v6_daddr`).
+    pub daddr: IpAddr,
+    /// Remote port (0 = not connected; Linux `inet_dport`).
     pub dport: u16,
-    /// bind() fixed the address / the port (Linux sk_userlocks)
+    /// `bind()` fixed the address / the port (Linux `sk_userlocks`).
     pub addr_lock: bool,
     pub port_lock: bool,
+}
+
+impl InetAddr {
+    pub const fn new(family: Family) -> Self {
+        let unspec = IpAddr::unspec(family);
+        Self {
+            rcv_saddr: unspec,
+            saddr: unspec,
+            sport: 0,
+            daddr: unspec,
+            dport: 0,
+            addr_lock: false,
+            port_lock: false,
+        }
+    }
+
+    /// Receive address as IPv4 (`0.0.0.0` if native IPv6; unwraps `::ffff:a.b.c.d`).
+    #[inline]
+    pub fn rcv_saddr_v4(&self) -> Ipv4Addr {
+        match self.rcv_saddr {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
+        }
+    }
+
+    /// Source address as IPv4 (`0.0.0.0` if native IPv6; unwraps `::ffff:a.b.c.d`).
+    #[inline]
+    pub fn saddr_v4(&self) -> Ipv4Addr {
+        match self.saddr {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
+        }
+    }
+
+    /// Peer address as IPv4 (`0.0.0.0` if native IPv6; unwraps `::ffff:a.b.c.d`).
+    #[inline]
+    pub fn daddr_v4(&self) -> Ipv4Addr {
+        match self.daddr {
+            IpAddr::V4(v4) => v4,
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
+        }
+    }
+}
+
+impl Default for InetAddr {
+    fn default() -> Self {
+        Self::new(Family::Inet)
+    }
 }
 
 /// IP part of a transport socket (Linux inet_sock)
@@ -128,16 +181,7 @@ pub mod ipf {
 
 impl Default for Inet {
     fn default() -> Self {
-        Self {
-            addr: Spinlock::new(InetAddr::default()),
-            ttl: AtomicI32::new(-1),
-            tos: AtomicU8::new(0),
-            flags: AtomicU32::new(ipf::MC_LOOP),
-            pmtudisc: AtomicU8::new(pmtu::WANT),
-            mc_ttl: AtomicU8::new(1),
-            id: AtomicU16::new(crate::random::get_random_u32() as u16),
-            opt: Spinlock::new(None),
-        }
+        Self::new(Family::Inet)
     }
 }
 
@@ -148,16 +192,53 @@ pub fn rt_tos2priority(tos: u8) -> u32 {
 }
 
 impl Inet {
+    pub fn new(family: Family) -> Self {
+        Self {
+            addr: Spinlock::new(InetAddr::new(family)),
+            ttl: AtomicI32::new(-1),
+            tos: AtomicU8::new(0),
+            flags: AtomicU32::new(ipf::MC_LOOP),
+            pmtudisc: AtomicU8::new(pmtu::WANT),
+            mc_ttl: AtomicU8::new(1),
+            id: AtomicU16::new(crate::random::get_random_u32() as u16),
+            opt: Spinlock::new(None),
+        }
+    }
+
     pub fn get(&self) -> InetAddr {
         *self.addr.lock()
     }
 
     /// Set the bound (receive) and source addresses (bind: before the
-    /// port is published in a table, Linux inet_bind order)
-    pub fn set_saddrs(&self, rcv: Ipv4Addr, saddr: Ipv4Addr) {
+    /// port is published in a table, Linux inet_bind / inet6_bind order)
+    pub fn set_saddrs(&self, rcv: IpAddr, saddr: IpAddr) {
         let mut a = self.addr.lock();
         a.rcv_saddr = rcv;
         a.saddr = saddr;
+    }
+
+    /// Format the local or peer address of a socket (Linux `inet_getname` /
+    /// `inet6_getname`).
+    pub fn getname(
+        &self,
+        family: Family,
+        bound_if: u32,
+        connected: bool,
+        peer: bool,
+    ) -> Result<Vec<u8>, KernelError> {
+        let a = self.get();
+        if peer {
+            if !connected || a.dport == 0 {
+                return Err(KernelError::NotConnected);
+            }
+            return Ok(encode_sockaddr(family, a.daddr, a.dport, bound_if));
+        }
+        let addr = if a.rcv_saddr.is_unspecified() {
+            a.saddr
+        } else {
+            a.rcv_saddr
+        };
+        Ok(encode_sockaddr(family, addr, a.sport, bound_if))
     }
 
     pub fn flag(&self, f: u32) -> bool {
@@ -268,7 +349,7 @@ impl Inet {
 
     /// `params` for an skb that stands for `segs` packets
     pub fn params_segs(&self, segs: u16) -> IpParams {
-        let connected = !self.get().daddr.is_unspecified();
+        let connected = !self.get().daddr.is_any();
         IpParams {
             tos: self.tos(),
             ttl: self.ttl(),
@@ -333,9 +414,7 @@ impl Inet {
             IP_HDRINCL => self.set_hdrincl(v.int_or_byte()? != 0),
             IP_TOS => {
                 let raw = v.int_or_byte()? as u8;
-                // Serialize `self.tos` and `sk.priority` under leaf `self.addr`
-                // so concurrent IP_TOS calls cannot leave them out of sync.
-                let _g = self.addr.lock();
+                // Caller holds `Sock.lock`, serializing `self.tos` and `sk.priority`.
                 let t = if sk.stype == SOCK_STREAM {
                     // ECN bits belong to TCP
                     (raw & !3) | (self.tos() & 3)
@@ -628,6 +707,26 @@ pub fn ip_recv_error(
     })
 }
 
+/// Encode `(addr, port)` as `sockaddr_in` (`Family::Inet`) or `sockaddr_in6`
+/// (`Family::Inet6`, mapping IPv4 into `::ffff:a.b.c.d` and setting
+/// `sin6_scope_id` via `ipv6_iface_scope_id`).
+pub fn encode_sockaddr(family: Family, addr: IpAddr, port: u16, bound_if: u32) -> Vec<u8> {
+    match family {
+        Family::Inet6 => {
+            let v6 = addr.to_v6_mapped();
+            let scope = crate::net::inet6::af_inet6::iface_scope_id(v6, bound_if);
+            crate::net::inet6::af_inet6::encode_sin6(v6, port, 0, scope)
+        }
+        Family::Inet | Family::Unspec => sin_bytes(
+            match addr {
+                IpAddr::V4(v4) => v4,
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
+            },
+            port,
+        ),
+    }
+}
+
 /// What the sender sees of a send that failed past building the
 /// datagram (Linux `udp_send_skb`, `raw_sendmsg`): `ENOBUFS` (a full device
 /// queue) is swallowed (`None`) unless `IP_RECVERR` asks for errors.
@@ -719,5 +818,49 @@ mod tests {
         assert_eq!(send_err(nb, true), Some(nb));
         let u = KernelError::HostUnreachable;
         assert_eq!(send_err(u, false), Some(u));
+    }
+
+    #[test]
+    fn inet_addr_family_and_v4_views() {
+        use crate::net::inet6::ipv6::Ipv6Addr;
+
+        let a4 = InetAddr::new(Family::Inet);
+        assert_eq!(a4.rcv_saddr, IpAddr::V4(Ipv4Addr(0)));
+        assert_eq!(a4.saddr, IpAddr::V4(Ipv4Addr(0)));
+        assert_eq!(a4.daddr, IpAddr::V4(Ipv4Addr(0)));
+        assert_eq!(a4.rcv_saddr_v4(), Ipv4Addr(0));
+
+        let a6 = InetAddr::new(Family::Inet6);
+        assert_eq!(a6.rcv_saddr, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        assert_eq!(a6.daddr, IpAddr::V6(Ipv6Addr::UNSPECIFIED));
+        assert_eq!(a6.rcv_saddr_v4(), Ipv4Addr(0));
+
+        let lo4 = Ipv4Addr::new(127, 0, 0, 1);
+        let mapped = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(lo4));
+        let mut a = InetAddr::new(Family::Inet6);
+        a.rcv_saddr = mapped;
+        a.saddr = IpAddr::V6(Ipv6Addr::LOOPBACK);
+        a.daddr = mapped;
+        assert_eq!(a.rcv_saddr_v4(), lo4);
+        assert_eq!(a.saddr_v4(), Ipv4Addr(0));
+        assert_eq!(a.daddr_v4(), lo4);
+    }
+
+    #[test]
+    fn params_segs_connected_id_dual_stack() {
+        use crate::net::inet6::ipv6::Ipv6Addr;
+
+        let inet = Inet::new(Family::Inet6);
+        // `::` and `::ffff:0.0.0.0` are both unconnected.
+        assert!(inet.params().id.is_none());
+        inet.addr.lock().daddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(Ipv4Addr(0)));
+        assert!(inet.params().id.is_none());
+
+        // `::ffff:127.0.0.1` is connected and advances the IP ID counter.
+        inet.addr.lock().daddr =
+            IpAddr::V6(Ipv6Addr::from_ipv4_mapped(Ipv4Addr::new(127, 0, 0, 1)));
+        let id1 = inet.params_segs(2).id.expect("connected id");
+        let id2 = inet.params_segs(1).id.expect("connected id");
+        assert_eq!(id2, id1.wrapping_add(2));
     }
 }

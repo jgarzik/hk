@@ -41,7 +41,7 @@
 //!   devices copy.
 //! - State changes are announced to RTNLGRP_NEIGH after dropping the table
 //!   and entry locks (deviating from Linux `__neigh_notify`, which notifies
-//!   under `neigh->lock`, to avoid lock nesting with `NlSock.rxq`; still
+//!   under `neigh->lock`, to avoid lock nesting with `Sock.rxq`; still
 //!   allocated `Gfp::ATOMIC` for timer/softnet callers), and an entry leaving
 //!   the table with RTM_DELNEIGH (neigh_cleanup_and_release); the messages
 //!   are built in `neigh_nl`. Proxy entries are in `pneigh`.

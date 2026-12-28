@@ -78,9 +78,6 @@ pub struct NetNamespace {
     /// IPv6 routing tables and policy routing rules
     pub fib6: crate::net::inet6::fib::Fib6,
 
-    /// IPv6 PMTU exception table
-    pub pmtu6: crate::net::inet6::route::Pmtu6Table,
-
     /// Nexthop objects (`RTM_*NEXTHOP`, `RTA_NH_ID`)
     pub nexthops: crate::net::inet::nexthop::NhTable,
 
@@ -332,7 +329,6 @@ impl NetNamespace {
             next_ifindex: AtomicU32::new(1),
             fib,
             fib6,
-            pmtu6: Default::default(),
             nexthops: crate::net::inet::nexthop::NhTable::new(),
             fnhe_genid: AtomicU32::new(0),
             nl: Default::default(),

@@ -14,9 +14,9 @@
 //!
 //! ## Locking (thread context only; see doc/LOCKING.md, Network)
 //!
-//! `TcpSock.lock` (`net::core::sock_lock::SockLock<Inner>`, Linux
-//! socket_lock_t) guards the tcp_sock state (`Inner`: the `TcpCb`,
-//! tuple, port ownership, listener link, timer slot). Socket
+//! `Sock.lock` (`net::core::sock_lock::SockLock`, Linux `socket_lock_t`)
+//! guards `TcpSock.inner: SockCell<Inner>` (the `TcpCb`, tuple, port
+//! ownership, listener link, timer slot). Socket
 //! calls own it (Linux lock_sock) across user copies and sleeps:
 //! recvmsg copies straight from the receive queue to user memory and
 //! sendmsg straight into the send queue, releasing it only while
@@ -49,7 +49,7 @@
 //! it sent to this host is received before it lets go, and input for
 //! the owned socket waits in the socket's backlog.
 //!
-//! Order: `TcpSock.lock` owner (sleeping) -> its `slock` (one socket's
+//! Order: `Sock.lock` owner (sleeping) -> its `slock` (one socket's
 //! at a time: a listener's SYN path takes none, its new child is set up
 //! under the child's own) -> `ReqSock.st` -> tables (`bhash` -> `ehash`,
 //! `lhash`) -> `Inet.addr` -> `TcpSock.queue` (listener accept queue,
@@ -97,7 +97,7 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use crate::net::core::sock_lock::{BhGuard, SockGuard, SockHooks, SockLock};
+use crate::net::core::sock_lock::{BhGuard, SockCell, SockGuard, SockHooks};
 use crate::sync::Spinlock;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
@@ -115,11 +115,11 @@ use crate::net::core::sock::{RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, Sock, W
 use crate::net::core::sock_reuseport::ReuseCb;
 use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::icmp::{IcmpErr, code, icmp_type};
-use crate::net::inet::ipv4::{self, Ipv4Addr, pmtu};
+use crate::net::inet::ipv4::{self, pmtu};
 use crate::net::inet::port::BindInfo;
 use crate::net::inet6::af_inet6::{self, Inet6, ip6f};
 use crate::net::inet6::icmpv6::{self, Icmp6Err};
-use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr};
+use crate::net::inet6::ipv6::IPV6_MIN_MTU;
 use crate::net::mib::*;
 use crate::net::socket::{AF_INET, AF_INET6, ProtoOps, SOCK_STREAM};
 use crate::net::uapi::{Family, SOL_TCP as PROTO_TCP};
@@ -198,8 +198,8 @@ fn orphan(g: &mut Inner) {
     g.orphan.get_or_insert_with(mem::Orphan::new);
 }
 
-/// What `TcpSock.lock` protects
-struct Inner {
+/// What `Sock.lock` protects for a `TcpSock`.
+pub(crate) struct Inner {
     cb: Box<TcpCb>,
     /// Hashed in ehash under this tuple
     tuple: Option<Tuple>,
@@ -222,9 +222,6 @@ struct Inner {
     fastopen_req: bool,
     /// Counted as an orphan (`cb.orphan`) until destroyed
     orphan: Option<mem::Orphan>,
-    /// The socket's SO_RCVBUF / SO_SNDBUF as `sync_caps` gave them to
-    /// `cb`: what it tunes them from (`put_caps`)
-    bufs: (u32, u32),
 }
 
 /// Linux socket_state
@@ -272,8 +269,6 @@ struct Snap {
     state: AtomicU8,
     /// Readable bytes (Linux tcp_inq)
     rcvq: AtomicUsize,
-    /// Receive memory (Linux sk_rmem_alloc: the backlog limit reads it)
-    rmem: AtomicUsize,
     /// Bytes queued for sending (Linux write_seq - snd_una)
     sndq: AtomicUsize,
     /// Linux sk_stream_is_writeable
@@ -295,9 +290,9 @@ struct Snap {
 impl Snap {
     /// Publish `c` (Release: a reader that sees a new value sees the
     /// queue it describes)
-    fn store(&self, c: &TcpCb) {
+    fn store(&self, sk: &Sock, c: &TcpCb) {
         self.rcvq.store(c.rcvq_len(), Ordering::Release);
-        self.rmem.store(c.rmem_alloc(), Ordering::Release);
+        sk.set_rmem(c.rmem_alloc());
         self.sndq.store(c.sndq_len(), Ordering::Release);
         self.writable.store(c.writable(), Ordering::Release);
         self.tfo
@@ -345,66 +340,22 @@ impl ErrView {
     }
 }
 
-/// Family-neutral bound and connected address tuple of a `TcpSock`, guarded
-/// by one leaf `Spinlock` so RCU/table lookups read a consistent snapshot.
-#[derive(Clone, Copy, Debug)]
-pub struct TcpAddr {
-    /// Bound receive address (`IpAddr::V4` for `Family::Inet`, `IpAddr::V6`
-    /// for `Family::Inet6`, including `::` and `::ffff:a.b.c.d`).
-    pub rcv_saddr: IpAddr,
-    /// Source address for output.
-    pub saddr: IpAddr,
-    /// Local port (0 = unbound).
-    pub sport: u16,
-    /// Bound link-local interface scope ID (0 when not link-local).
-    pub lscope: u32,
-    /// Connected peer address (unspecified when not connected).
-    pub daddr: IpAddr,
-    /// Remote port (0 = not connected).
-    pub dport: u16,
-    /// Connected peer link-local interface scope ID.
-    pub rscope: u32,
-    /// `bind()` fixed the address / the port (Linux `sk_userlocks`).
-    pub addr_lock: bool,
-    pub port_lock: bool,
-}
-
-impl TcpAddr {
-    pub const fn new(family: Family) -> Self {
-        let unspec = match family {
-            Family::Inet6 => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
-            Family::Inet | Family::Unspec => IpAddr::V4(Ipv4Addr(0)),
-        };
-        Self {
-            rcv_saddr: unspec,
-            saddr: unspec,
-            sport: 0,
-            lscope: 0,
-            daddr: unspec,
-            dport: 0,
-            rscope: 0,
-            addr_lock: false,
-            port_lock: false,
-        }
-    }
-}
-
 pub struct TcpSock {
     pub sk: Sock,
     /// Socket address family (`Family::Inet` for `AF_INET`, `Family::Inet6`
     /// for `AF_INET6`; Linux `sk->sk_family`). Distinct from
     /// `af_ops().wire_family()`, which is `Family::Inet` for `IPV6_MAPPED`.
     pub(crate) sk_family: Family,
+    /// Family-neutral IP options and authoritative address tuple (`inet.addr`,
+    /// Spinlock leaf).
     pub inet: Inet,
     /// IPv6 socket state (`Some` for `Family::Inet6` sockets).
     pub(crate) inet6: Option<Inet6>,
-    /// Authoritative family-neutral addresses/ports (Spinlock leaf; never
-    /// nested with `inet.addr`).
-    pub(crate) addr: Spinlock<TcpAddr>,
     /// Network-layer operations (`icsk_af_ops`), swappable between
     /// `IPV6_SPECIFIC` and `IPV6_MAPPED` on dual-stack sockets (Spinlock leaf).
     af_ops: Spinlock<&'static dyn TcpAfOps>,
-    lock: SockLock<Inner>,
+    /// Protocol state guarded by `self.sk.lock` (Linux `lock_sock` / `bh_lock_sock`).
+    inner: SockCell<Inner>,
     queue: Spinlock<Option<Accept>>,
     /// Children ready to accept (Linux sk_ack_backlog): changed under
     /// `queue` with its `ready` list (sk_acceptq_added / removed),
@@ -470,6 +421,7 @@ pub struct TcpSock {
     me: Weak<TcpSock>,
 }
 
+crate::sock_data!(TcpSock, sk, inner, Inner);
 crate::rcu_puts!(TcpSock, rcu_puts);
 
 /// The owner of a TCP socket
@@ -618,17 +570,16 @@ impl TcpSock {
         cb.opts.ca = sk.net.sysctl.tcp_ca.load(Ordering::Relaxed) as usize;
         cb.assign_cc(cb.opts.ca);
         let snap = Snap::default();
-        snap.store(&cb);
+        snap.store(&sk, &cb);
         let errv = ErrView::default();
         errv.store(cb.edges());
         try_arc_cyclic(|me| Self {
             sk,
             sk_family,
-            inet: Inet::default(),
+            inet: Inet::new(sk_family),
             inet6,
-            addr: Spinlock::new(TcpAddr::new(sk_family)),
             af_ops: Spinlock::new(af_ops),
-            lock: SockLock::new(Inner {
+            inner: SockCell::new(Inner {
                 cb,
                 tuple: None,
                 eh: None,
@@ -638,7 +589,6 @@ impl TcpSock {
                 armed: [None; 4],
                 ss: Ss::Unconnected,
                 disconnects: 0,
-                bufs: (0, 0),
                 fastopen_req: false,
             }),
             queue: Spinlock::new(None),
@@ -673,8 +623,8 @@ impl TcpSock {
         })
     }
 
-    pub(crate) fn addr(&self) -> TcpAddr {
-        *self.addr.lock()
+    pub(crate) fn addr(&self) -> af_inet::InetAddr {
+        self.inet.get()
     }
 
     pub(crate) fn af_ops(&self) -> &'static dyn TcpAfOps {
@@ -683,18 +633,6 @@ impl TcpSock {
 
     pub(crate) fn set_af_ops(&self, ops: &'static dyn TcpAfOps) {
         *self.af_ops.lock() = ops;
-    }
-
-    /// Effective output interface for an IPv6 socket (`rscope`, else `lscope`,
-    /// else `SO_BINDTODEVICE`).
-    pub(crate) fn v6_oif(&self, a: &TcpAddr) -> u32 {
-        if a.rscope != 0 {
-            a.rscope
-        } else if a.lscope != 0 {
-            a.lscope
-        } else {
-            self.oif()
-        }
     }
 
     /// Whether this socket takes the path MTU `mtu` from ICMP / ICMPv6
@@ -719,39 +657,21 @@ impl TcpSock {
         self.inet6.as_ref().is_some_and(Inet6::v6only)
     }
 
-    /// Mirror `TcpAddr` fields to `self.inet.addr` (separate leaf lock, never
-    /// nested with `self.addr` or table locks) so `sock_diag` bytecode and
-    /// `af_inet` helpers see current IPv4/port state.
-    pub(crate) fn sync_inet_addr(&self, a: &TcpAddr) {
-        let mut ia = self.inet.addr.lock();
-        ia.sport = a.sport;
-        ia.dport = a.dport;
-        ia.addr_lock = a.addr_lock;
-        ia.port_lock = a.port_lock;
-        ia.rcv_saddr = match a.rcv_saddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
-        ia.saddr = match a.saddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
-        ia.daddr = match a.daddr {
-            IpAddr::V4(v4) => v4,
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
-        };
-    }
-
     pub(crate) fn arc(&self) -> Arc<TcpSock> {
         self.me.upgrade().expect("tcp socket alive")
     }
 
-    /// Own the socket (Linux lock_sock)
+    /// Own the socket (Linux `lock_sock`); `SockHooks::on_lock` runs
+    /// `sync_caps` on both initial acquire and `Relock::unlocked` re-acquire.
     #[track_caller]
     fn lock_sock(&self) -> Guard<'_> {
-        let mut g = self.lock.lock(self);
-        self.sync_caps(&mut g);
-        g
+        crate::net::core::sock_lock::lock_data(self, self)
+    }
+
+    /// Take the bottom-half `slock` (Linux `bh_lock_sock`).
+    #[track_caller]
+    fn bh_lock(&self) -> BhGuard<'_, Inner> {
+        crate::net::core::sock_lock::bh_lock_data(self)
     }
 
     /// The state under `slock` if nobody owns the socket (Linux
@@ -766,8 +686,7 @@ impl TcpSock {
     /// set (Linux sk_rcvbuf, sk_sndbuf, sk_userlocks: socket fields the
     /// control block reads as its own)
     fn sync_caps(&self, g: &mut Inner) {
-        g.bufs = (self.sk.rcvbuf(), self.sk.sndbuf());
-        (g.cb.rcvbuf, g.cb.sndbuf) = g.bufs;
+        (g.cb.rcvbuf, g.cb.sndbuf) = (self.sk.rcvbuf(), self.sk.sndbuf());
         g.cb.userlocks = self.userlocks();
     }
 
@@ -784,15 +703,11 @@ impl TcpSock {
     }
 
     /// Store buffers the control block tuned in the socket (Linux
-    /// WRITE_ONCE(sk->sk_rcvbuf / sk_sndbuf) under the socket lock)
+    /// `WRITE_ONCE(sk->sk_rcvbuf / sk_sndbuf)` under `Sock.lock`, which
+    /// serializes with `sock_setsockopt`).
     fn put_caps(&self, g: &mut Inner) {
-        if g.cb.rcvbuf != g.bufs.0 {
-            self.sk.tune_rcvbuf(g.bufs.0, g.cb.rcvbuf);
-        }
-        if g.cb.sndbuf != g.bufs.1 {
-            self.sk.tune_sndbuf(g.bufs.1, g.cb.sndbuf);
-        }
-        g.bufs = (g.cb.rcvbuf, g.cb.sndbuf);
+        self.sk.store_rcvbuf(g.cb.rcvbuf);
+        self.sk.store_sndbuf(g.cb.sndbuf);
     }
 
     /// Linux READ_ONCE(sk->sk_state)
@@ -826,12 +741,7 @@ impl TcpSock {
                 .tcp
                 .bind(me, &self.bind_info(a.rcv_saddr), 0, range)?;
             g.bound = true;
-            let snap = {
-                let mut ad = self.addr.lock();
-                ad.sport = p;
-                *ad
-            };
-            self.sync_inet_addr(&snap);
+            self.inet.addr.lock().sport = p;
         } else if !self
             .sk
             .net
@@ -948,7 +858,8 @@ impl TcpSock {
         let twcb = TwCb::from_cb(&g.cb);
         let af_ops = self.af_ops();
         let mut tw_params = self.inet.params();
-        let tw_oif = if af_ops.wire_family() == Family::Inet6 {
+        let tw_oif = self.oif();
+        if af_ops.wire_family() == Family::Inet6 {
             let k = self.sk.out_key(0, 0, 0);
             tw_params.mark = k.mark;
             tw_params.uid = k.uid;
@@ -956,13 +867,9 @@ impl TcpSock {
                 tw_params.tos = i6.tclass();
                 tw_params.ttl = i6.explicit_unicast_hops().unwrap_or(0);
             }
-            self.v6_oif(&a)
-        } else {
-            if let Some((_, r4)) = t.v4_addrs() {
-                tw_params.opt = ipv4::TxOpt::of(self.inet.options(), r4);
-            }
-            self.oif()
-        };
+        } else if let Some((_, r4)) = t.v4_addrs() {
+            tw_params.opt = ipv4::TxOpt::of(self.inet.options(), r4);
+        }
         let tw = with_gfp(Gfp::ATOMIC, || {
             TimeWait::new(
                 Arc::clone(self.sk.net.passive()),
@@ -1022,13 +929,12 @@ impl TcpSock {
     /// Give up the local port (Linux inet_put_port: the number goes too)
     fn unbind(&self, g: &mut Inner) {
         if core::mem::take(&mut g.bound) {
-            let (port, snap) = {
-                let mut a = self.addr.lock();
+            let port = {
+                let mut a = self.inet.addr.lock();
                 let port = core::mem::take(&mut a.sport);
                 a.port_lock = false;
-                (port, *a)
+                port
             };
-            self.sync_inet_addr(&snap);
             self.sk.net.tcp.unbind(&self.arc(), port);
         }
     }
@@ -1066,7 +972,7 @@ impl TcpSock {
         if g.cb.state == TcpState::Listen {
             *self.listen_opts.lock() = g.cb.opts;
         }
-        self.snap.store(&g.cb);
+        self.snap.store(&self.sk, &g.cb);
         self.errv.store(g.cb.edges());
         w
     }
@@ -1208,7 +1114,7 @@ impl TcpSock {
         if !self.tcp_filter(&mut skb, dev) {
             return;
         }
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
@@ -1226,7 +1132,7 @@ impl TcpSock {
         let limit = (self.sk.rcvbuf() as usize)
             .saturating_add(self.sk.sndbuf() as usize / 2)
             .saturating_add(64 * 1024);
-        let rmem = self.snap.rmem.load(Ordering::Relaxed);
+        let rmem = self.sk.rmem();
         let r = b.add_backlog(skb, rmem, limit);
         // Linux sk_backlog.len, which tcp_space reads
         self.live
@@ -1309,7 +1215,7 @@ impl TcpSock {
     /// (Linux TCP_*_TIMER_DEFERRED); the timer's reference to the socket
     /// goes with the caller's `Arc`. False if it was deferred.
     fn timer_fired(&self) -> bool {
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
@@ -1334,9 +1240,14 @@ fn put_listener(p: Arc<TcpSock>) {
 }
 
 impl SockHooks<Inner> for TcpSock {
+    fn on_lock(&self, g: &mut Inner) {
+        self.sync_caps(g);
+    }
+
     /// A segment that waited for the owner (Linux sk_backlog_rcv ->
     /// tcp_v4_do_rcv; its checksum was checked on arrival)
     fn backlog_rcv(&self, g: &mut Inner, skb: Box<SkBuff>) {
+        self.sync_caps(g);
         let Some(t) = seg_of(&skb).and_then(|s| tuple_of(&skb, &s)) else {
             return;
         };
@@ -1359,9 +1270,17 @@ impl SockHooks<Inner> for TcpSock {
     /// while still owned are Linux's too (release_sock runs the backlog
     /// and release_cb before sock_release_ownership).
     fn release_cb(&self, g: &mut Inner, d: crate::net::core::sock_lock::Deferred) {
+        let prev_sndbuf = g.cb.sndbuf;
+        self.sync_caps(g);
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
         let mut out = self.out();
+        if g.cb.sndbuf > prev_sndbuf && g.cb.writable() {
+            // SO_SNDBUF/SO_SNDBUFFORCE raised the send buffer under OpsSockGuard:
+            // wake writers via stream_write_space() after finish() publishes
+            // the updated snap.writable.
+            out.wake |= cb::wake::SPACE;
+        }
         let now = monotonic_ms();
         if d.flags & deferred::TSQ != 0 {
             g.cb.tsq_write(now, &mut out);
@@ -1660,7 +1579,7 @@ impl TcpSock {
     /// ipv6_icmp_error, which asks for IPV6_RECVERR; then
     /// tcp_done_with_error); no other error is queued.
     fn icmp_err(&self, e: &TcpErr, queue: impl FnOnce()) {
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
@@ -1681,7 +1600,7 @@ impl TcpSock {
     /// do_redirect): the route learns it once `slock` is dropped, as the
     /// socket caches none. Nothing while a task owns the socket.
     fn redirected(&self, seq: Seq, e: &IcmpErr<'_>) {
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         let ours = match self.bh_get(&mut b) {
             Some(g) => self.err_fits(g, seq),
             None => {

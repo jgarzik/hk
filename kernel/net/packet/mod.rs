@@ -27,14 +27,14 @@
 //! sk_for_each_rcu), queueing GFP_ATOMIC copies; the unregister
 //! notifier, which sleeps per socket, takes a snapshot first. A
 //! released socket's list reference goes a grace period later (Linux
-//! SOCK_RCU_FREE), possibly in `rcuc/N`. Per socket: `sk_lock`
-//! (sleeping, Linux lock_sock) serializes bind and the ring options;
-//! `bind_lock` (spin, Linux po->bind_lock) guards the binding's
+//! SOCK_RCU_FREE), possibly in `rcuc/N`. Per socket: `Sock.lock`
+//! (`AF_PACKET`, sleeping, Linux lock_sock) serializes bind and the ring
+//! options; `bind_lock` (spin, Linux po->bind_lock) guards the binding's
 //! changes and the hook (RUNNING: the device tap delivers to the
 //! socket), taken by bind, the device notifiers and release:
-//! `sk_lock` -> `bind_lock`. The binding is one atomic word, read
-//! lock-free (receive, send, getname); `rxq` (an `SkbQueue`, spin leaf:
-//! frames are copied into skbs GFP_ATOMIC before it, freed after it)
+//! `Sock.lock` -> `bind_lock`. The binding is one atomic word, read
+//! lock-free (receive, send, getname); `Sock.rxq` (`AF_PACKET` `SkbOwnedQueue`,
+//! spin leaf: frames are copied into skbs GFP_ATOMIC before it, freed after it)
 //! and `filter` (`crate::sync::SpinRwLock` leaf, the `Arc` is cloned
 //! out before running it).
 //! `mclist` (sleeping `crate::sync::Mutex` leaf; Linux keeps po->mclist
@@ -162,12 +162,9 @@ pub struct PacketSock {
     /// (receive, send, getname), changed under `bind_lock` (Linux
     /// po->num, po->ifindex)
     bind: AtomicU64,
-    /// Linux lock_sock: bind and the ring options
-    sk_lock: crate::sync::Mutex<()>,
     /// Linux po->bind_lock: the binding's changes and RUNNING
     bind_lock: crate::sync::Spinlock<()>,
     flags: AtomicU32,
-    rxq: rcv::PktQueue,
     /// PACKET_STATISTICS since the last read (Linux po->stats,
     /// po->tp_drops)
     packets: AtomicU32,
@@ -231,10 +228,8 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
     let s = crate::util::kalloc::try_arc_with(|| PacketSock {
         sk: Sock::new(net.clone(), AF_PACKET, stype, protocol),
         bind: AtomicU64::new(pack(proto, 0)),
-        sk_lock: crate::sync::Mutex::new(()),
         bind_lock: crate::sync::Spinlock::new(()),
         flags: AtomicU32::new(0),
-        rxq: rcv::PktQueue::default(),
         packets: AtomicU32::new(0),
         drops: AtomicU32::new(0),
         freeze_q_cnt: AtomicU32::new(0),
@@ -422,7 +417,7 @@ impl PacketSock {
         lookup: impl Fn() -> Result<Option<Arc<NetDevice>>, KernelError>,
         proto: u16,
     ) -> Result<(), KernelError> {
-        let _sk = self.sk_lock.lock();
+        let _sk = self.sk.lock.lock_bare();
         // Declared before `g` so any looked-up NetDevice drops after
         // `bind_lock` is released.
         let dev: Option<Arc<NetDevice>>;
@@ -637,7 +632,7 @@ impl ProtoOps for PacketSock {
         opts::flush_mclist(self);
         {
             // Linux packet_release: the rings go (closing: even mapped)
-            let _sk = self.sk_lock.lock();
+            let _sk = self.sk.lock.lock_bare();
             if self.rx.lock().ring.is_some() {
                 let _ = ring::set_ring(self, &ring::Req::default(), true, false);
             }
@@ -647,7 +642,7 @@ impl ProtoOps for PacketSock {
         }
         // Linux fanout_release: the group goes with its last member
         fanout::release(self);
-        self.rxq.clear();
+        self.sk.rxq_purge();
         self.sk.purge_err();
         // Linux packet_release's sock_put: the last reference
         self.sk.free();
@@ -691,7 +686,7 @@ impl ProtoOps for PacketSock {
     /// has a filled frame
     fn poll(&self) -> u16 {
         fanout::try_clear_pressure(self);
-        let mut mask = self.rxq.poll(&self.sk, self.sk.writable());
+        let mut mask = rcv::poll(&self.sk, self.sk.writable());
         if self.ring_readable() {
             mask |= crate::io::poll::POLLIN | crate::io::poll::POLLRDNORM;
         }
@@ -717,7 +712,7 @@ impl ProtoOps for PacketSock {
     /// ioctls return `NotTty` so `sock_ioctl` falls through to `devioctl`).
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
-            SIOCINQ => self.rxq.inq(),
+            SIOCINQ => self.sk.rxq_inq(),
             SIOCOUTQ => self.sk.wmem(),
             _ => {
                 return crate::net::core::devioctl::family_ioctl(
@@ -732,7 +727,7 @@ impl ProtoOps for PacketSock {
     }
 
     fn inq(&self) -> usize {
-        self.rxq.inq()
+        self.sk.rxq_inq()
     }
 
     /// SOCK_PACKET has no setsockopt/getsockopt (Linux: EOPNOTSUPP
@@ -828,7 +823,10 @@ impl ProtoOps for PacketSock {
             // Nothing is ever queued (no TX timestamps)
             return Err(KernelError::WouldBlock);
         }
-        let f = self.rxq.recv(&self.sk, flags)?;
+        let f = self
+            .sk
+            .rxq_recv(flags, false)?
+            .ok_or(KernelError::WouldBlock)?;
         fanout::try_clear_pressure(self);
         rcv::deliver(self, m, &f, flags)
     }

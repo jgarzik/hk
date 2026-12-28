@@ -13,9 +13,9 @@
 //!
 //! Locking: the receive ring's state (`PacketSock.rx`: the ring, its
 //! head and frame ownership map; Linux sk_receive_queue.lock) is a spin
-//! leaf but for the copy queue (`rx` -> `rxq`); a frame is claimed
+//! leaf but for the copy queue (`rx` -> `Sock.rxq`); a frame is claimed
 //! under it, filled after it (the ring kept by an `Arc`), and released
-//! under it. A ring is swapped by `set_ring` under `sk_lock` and
+//! under it. A ring is swapped by `set_ring` under `Sock.lock` and
 //! `pg_vec_lock` (sleeping, Linux po->pg_vec_lock), with the socket
 //! unhooked meanwhile; never while user space maps it (`mapped`, Linux
 //! po->mapped, counted per VMA), except at the last close.
@@ -402,7 +402,7 @@ impl PacketSock {
         let frame_size = ring.frame_size as usize;
         if macoff + snaplen > frame_size {
             // Linux: a whole copy for recvmsg while SO_RCVBUF allows
-            if self.copy_thresh.load(Ordering::Acquire) != 0 && self.rxq.has_room(&self.sk) {
+            if self.copy_thresh.load(Ordering::Acquire) != 0 && self.sk.rxq_has_room() {
                 let net_off = if self.sk.stype == SOCK_DGRAM {
                     0
                 } else {
@@ -440,7 +440,7 @@ impl PacketSock {
         self.packets.fetch_add(1, Ordering::Relaxed);
         if let Some(c) = copy {
             status |= TP_STATUS_COPY;
-            self.rxq.enqueue(&self.sk, c);
+            self.sk.rxq_push(c);
         }
         drop(rx);
 
@@ -510,7 +510,7 @@ impl PacketSock {
     }
 }
 
-/// Set up (`req.block_nr` != 0) or tear down a ring, `sk_lock` held
+/// Set up (`req.block_nr` != 0) or tear down a ring, `Sock.lock` held
 /// (Linux packet_set_ring: EBUSY while mapped or when a ring exists;
 /// the socket unhooked across the swap)
 pub fn set_ring(s: &PacketSock, req: &Req, closing: bool, tx: bool) -> Result<(), KernelError> {
@@ -595,7 +595,7 @@ pub fn set_ring(s: &PacketSock, req: &Req, closing: bool, tx: bool) -> Result<()
                     super::v3::init(s, k, ring);
                 }
                 drop(rx);
-                s.rxq.clear();
+                s.sk.rxq_purge();
                 Some(old)
             }
         } else {

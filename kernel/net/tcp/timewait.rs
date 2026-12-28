@@ -21,7 +21,7 @@
 //! only unhashes the entry (Linux tw_timer_handler).
 //!
 //! Locking: `inner` is a `crate::sync::Spinlock` in the place of a
-//! socket's `TcpSock.lock` slock (thread context only; table and timer
+//! socket's `Sock.lock` slock (thread context only; table and timer
 //! locks may be taken under it). Linux reads and writes the tw fields
 //! with READ_ONCE/WRITE_ONCE and no lock; hk keeps them under `inner`
 //! (one event at a time), and transmits after unlocking.

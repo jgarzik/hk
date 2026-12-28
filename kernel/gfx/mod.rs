@@ -14,18 +14,19 @@
 //!
 //! ## Minimum ioctls for dumb buffer path
 //!
-//! - GFX_IOCTL_VERSION
-//! - GFX_IOCTL_GET_CAP
-//! - GFX_IOCTL_MODE_GETRESOURCES
-//! - GFX_IOCTL_MODE_GETCONNECTOR
-//! - GFX_IOCTL_MODE_GETENCODER
-//! - GFX_IOCTL_MODE_GETCRTC
-//! - GFX_IOCTL_MODE_SETCRTC
-//! - GFX_IOCTL_MODE_ADDFB
-//! - GFX_IOCTL_MODE_RMFB
-//! - GFX_IOCTL_MODE_CREATE_DUMB
-//! - GFX_IOCTL_MODE_MAP_DUMB
-//! - GFX_IOCTL_MODE_DESTROY_DUMB
+//! - DRM_IOCTL_VERSION
+//! - DRM_IOCTL_GET_CAP
+//! - DRM_IOCTL_MODE_GETRESOURCES
+//! - DRM_IOCTL_MODE_GETCONNECTOR
+//! - DRM_IOCTL_MODE_GETENCODER
+//! - DRM_IOCTL_MODE_GETCRTC
+//! - DRM_IOCTL_MODE_SETCRTC
+//! - DRM_IOCTL_MODE_ADDFB
+//! - DRM_IOCTL_MODE_RMFB
+//! - DRM_IOCTL_MODE_DIRTYFB
+//! - DRM_IOCTL_MODE_CREATE_DUMB
+//! - DRM_IOCTL_MODE_MAP_DUMB
+//! - DRM_IOCTL_MODE_DESTROY_DUMB
 
 extern crate alloc;
 
@@ -37,7 +38,10 @@ pub mod font;
 pub mod ioctl;
 pub mod mode;
 
-pub use self::core::{DrmConfig, DrmCore, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
+pub use self::core::{
+    DrmConfig, DrmCore, DrmFbInfo, DrmOps, DrmPlaneUpdate, DrmRect, DrmRegistration, DrmSgEntry,
+    register_drm_device,
+};
 
 use self::fb::{FramebufferInfo, get_boot_framebuffer};
 
@@ -54,24 +58,24 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 /// DRM major device number (Linux convention)
-const GFX_MAJOR: u16 = 226;
+const DRM_MAJOR: u16 = 226;
 
 /// Monotonic per-open DRM file identifier (`0` is reserved for kernel/boot objects).
 static NEXT_DRM_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Per-open-file binding to a specific [`GfxCharDevice`] instance (Linux `drm_file`).
+/// Per-open-file binding to a specific [`DrmCharDevice`] instance (Linux `drm_file`).
 ///
 /// Stored in `File::private` so `ioctl`, `mmap`, and `Drop` (per-file resource
 /// release + `lastclose`) always target the exact card instance and client file
 /// that was opened, even if that card unregisters and a new card reuses its minor.
-struct GfxOpenFile {
+struct DrmFile {
     file_id: u64,
     driver: Arc<DrmCore>,
     open_count: Arc<AtomicUsize>,
     armed: AtomicBool,
 }
 
-impl Drop for GfxOpenFile {
+impl Drop for DrmFile {
     fn drop(&mut self) {
         if self.armed.load(Ordering::Acquire) {
             self.driver.file_close(self.file_id);
@@ -85,19 +89,19 @@ impl Drop for GfxOpenFile {
 /// DRM character device wrapper
 ///
 /// Implements CharDevice for a [`DrmCore`] instance, providing ioctl dispatch.
-struct GfxCharDevice {
+struct DrmCharDevice {
     /// The underlying DRM core device
     driver: Arc<DrmCore>,
     /// Device minor number
     minor: u32,
-    /// Active open file count shared with [`GfxOpenFile`] so `lastclose()` fires
+    /// Active open file count shared with [`DrmFile`] so `lastclose()` fires
     /// only when the last fd opened on THIS card instance closes.
     open_count: Arc<AtomicUsize>,
     /// Sysfs `/sys/class/drm/cardN` and devtmpfs `/dev/dri/cardN` device.
     sysfs_dev: crate::sync::Mutex<Option<Arc<Device>>>,
 }
 
-impl GfxCharDevice {
+impl DrmCharDevice {
     /// Create a new DRM character device
     fn new(driver: Arc<DrmCore>, minor: u32) -> Result<Self, KernelError> {
         let open_count = try_arc(AtomicUsize::new(0))?;
@@ -111,15 +115,15 @@ impl GfxCharDevice {
 
     /// Resolve the `(driver, file_id)` bound to `file` during `open()`.
     fn bound_file(file: &File) -> Option<(&DrmCore, u64)> {
-        file.private_ref::<GfxOpenFile>()
+        file.private_ref::<DrmFile>()
             .map(|h| (h.driver.as_ref(), h.file_id))
     }
 }
 
-impl CharDevice for GfxCharDevice {
+impl CharDevice for DrmCharDevice {
     fn open(&self, file: &File) -> Result<(), KernelError> {
         let file_id = NEXT_DRM_FILE_ID.fetch_add(1, Ordering::Relaxed);
-        let handle = try_arc(GfxOpenFile {
+        let handle = try_arc(DrmFile {
             file_id,
             driver: Arc::clone(&self.driver),
             open_count: Arc::clone(&self.open_count),
@@ -140,7 +144,7 @@ impl CharDevice for GfxCharDevice {
     }
 
     fn release(&self, _file: &File) {
-        // `GfxOpenFile::drop` handles per-file resource release, `open_count`,
+        // `DrmFile::drop` handles per-file resource release, `open_count`,
         // and `lastclose()` deterministically on `File::drop`.
     }
 
@@ -204,20 +208,20 @@ fn drm_class() -> &'static Arc<Class> {
 }
 
 /// Global DRM device registry (thread-only sleeping lock)
-static GFX_DEVICES: RwSem<Vec<Arc<GfxCharDevice>>> = RwSem::new(Vec::new());
+static DRM_DEVICES: RwSem<Vec<Arc<DrmCharDevice>>> = RwSem::new(Vec::new());
 
-/// Register a DRM device
+/// Register a DRM character device
 ///
 /// Allocates the lowest unused DRM minor, creates character device
 /// `/dev/dri/cardN` (`226:N`), and returns the minor number.
-pub fn register_gfx_device(driver: Arc<DrmCore>) -> Result<u32, KernelError> {
-    let mut devs = GFX_DEVICES.write();
+pub(crate) fn register_drm_chardev(driver: Arc<DrmCore>) -> Result<u32, KernelError> {
+    let mut devs = DRM_DEVICES.write();
     let minor = (0u32..u32::from(u16::MAX))
         .find(|&m| !devs.iter().any(|d| d.minor == m))
         .ok_or(KernelError::OutOfMemory)?;
 
-    let chardev = try_arc(GfxCharDevice::new(driver, minor)?)?;
-    let dev_id = DevId::new(GFX_MAJOR, minor);
+    let chardev = try_arc(DrmCharDevice::new(driver, minor)?)?;
+    let dev_id = DevId::new(DRM_MAJOR, minor);
 
     devs.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
     // Register with character device subsystem
@@ -243,32 +247,32 @@ pub fn register_gfx_device(driver: Arc<DrmCore>) -> Result<u32, KernelError> {
     devs.push(chardev.clone());
     drop(devs);
 
-    crate::printkln!("gfx: registered {} (card{})", drv_name, minor);
+    crate::printkln!("drm: registered {} (card{})", drv_name, minor);
 
     Ok(minor)
 }
 
-/// Unregister a DRM driver by minor number, removing `/dev/dri/cardN` and chardev entry.
-pub fn unregister_gfx_device(minor: u32) {
-    // Keep `minor` reserved in `GFX_DEVICES` until chardev + sysfs/devtmpfs
-    // teardown complete so a concurrent `register_gfx_device` cannot reuse it early.
+/// Unregister a DRM character device by minor number, removing `/dev/dri/cardN` and chardev entry.
+pub(crate) fn unregister_drm_chardev(minor: u32) {
+    // Keep `minor` reserved in `DRM_DEVICES` until chardev + sysfs/devtmpfs
+    // teardown complete so a concurrent `register_drm_chardev` cannot reuse it early.
     let target = {
-        let devs = GFX_DEVICES.read();
+        let devs = DRM_DEVICES.read();
         devs.iter().find(|d| d.minor == minor).cloned()
     };
-    let dev_id = DevId::new(GFX_MAJOR, minor);
+    let dev_id = DevId::new(DRM_MAJOR, minor);
     crate::fs::chardev::unregister_chardev(dev_id);
     if let Some(ch) = target {
         let sys_dev = ch.sysfs_dev.lock().take();
         if let Some(d) = sys_dev {
             d.del();
         }
-        let mut devs = GFX_DEVICES.write();
+        let mut devs = DRM_DEVICES.write();
         if let Some(idx) = devs.iter().position(|d| Arc::ptr_eq(d, &ch)) {
             devs.remove(idx);
         }
         drop(devs);
-        crate::printkln!("gfx: unregistered card{}", minor);
+        crate::printkln!("drm: unregistered card{}", minor);
     }
 }
 
@@ -311,5 +315,5 @@ pub fn init() {
     if let Some(fb) = get_boot_framebuffer() {
         register_simple_framebuffer_device(fb);
     }
-    crate::printkln!("gfx: subsystem initialized");
+    crate::printkln!("drm: subsystem initialized");
 }

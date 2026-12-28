@@ -89,7 +89,7 @@ Extend the existing micro-macrokernel boundary (`DESIGN.md`, `abi/`,
   implementing the safe `hk_mod` SDK traits (`DrmOps`, `PciDriverOps`,
   `NetDevOps`, `MqOps`/`DiskOps`, `TtyOps`, `InputDevOps`, `FileSystem`),
   leaving only arch support, core subsystems, generic class cores
-  (`kernel/gfx/core.rs` `DrmCore`/`ScanoutOps` and `fbcon`), early consoles,
+  (`kernel/gfx/core.rs` `DrmCore`/`DrmOps` and `fbcon`), early consoles,
   and essential virtual filesystems in `kernel/`.
 
 ## 13. S2 — docs

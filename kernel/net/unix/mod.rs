@@ -37,7 +37,7 @@
 //!   once: a listener's before the connecting socket's (stream connect),
 //!   otherwise in ascending address order (`lock2`, Linux
 //!   unix_state_double_lock).
-//! - `rq` (an `SkbOwnedQueue`, spin): receive queue, under `st`
+//! - `sk.rxq` (`AF_UNIX` `SkbOwnedQueue`, spin): receive queue, under `st`
 //!   (senders queue while holding the receiver's `st`, so they never
 //!   queue to a dead socket); a leaf (`UnixCb.fp` aside): a message's
 //!   `Arc` is made before it, a reader takes a reference under it and
@@ -89,7 +89,7 @@ use crate::fs::path_ref::Path;
 use crate::fs::seq_file::SeqBuf;
 use crate::io::fasync::{POLL_HUP, POLL_IN};
 use crate::io::poll::{POLLOUT, POLLWRBAND, POLLWRNORM};
-use crate::net::core::skb::{SkBuff, SkbCb, SkbOwned, SkbOwnedQueue};
+use crate::net::core::skb::{SkBuff, SkbCb, SkbOwned};
 use crate::net::core::sock::{
     RCV_SHUTDOWN, SEND_SHUTDOWN, SHUTDOWN_MASK, SO_INQ, SO_PEERCRED, SO_PEERGROUPS, SO_PEERPIDFD,
     SO_RIGHTS_NOTRUNC, SOL_SOCKET, Sock, WakeHow, peercred_bytes, sf,
@@ -274,14 +274,11 @@ pub struct UnixSock {
     st: Spinlock<Option<Arc<UnixSock>>>,
     /// ESTABLISHED / CLOSE / LISTEN, written under `st`
     state: AtomicU8,
-    /// Receive queue (Linux sk_receive_queue): messages in their
-    /// `Arc`s, made before the lock
-    rq: SkbOwnedQueue,
     /// Unread bytes queued (Linux unix_sock.inq_len), changed under
-    /// `rq`'s lock
+    /// `sk.rxq`'s lock
     inq_len: AtomicUsize,
     /// The queued out-of-band skb of a stream (Linux u->oob_skb):
-    /// changed under `st` and `rq`'s lock (a leaf beneath them), read
+    /// changed under `st` and `sk.rxq`'s lock (a leaf beneath them), read
     /// under it alone by poll and SIOCATMARK; the skb it replaces or
     /// clears is dropped after the locks
     oob: Spinlock<Option<Arc<SkBuff>>>,
@@ -547,7 +544,6 @@ impl UnixSock {
             me: me.clone(),
             st: Spinlock::new(None),
             state: AtomicU8::new(CLOSE),
-            rq: SkbOwnedQueue::new(),
             inq_len: AtomicUsize::new(0),
             oob: Spinlock::new(None),
             addr: SpinRwLock::new(None),
@@ -652,7 +648,7 @@ impl UnixSock {
 
     /// Linux unix_recvq_full_lockless: more queued than the limit
     fn recvq_full(&self) -> bool {
-        self.rq.len() as u64 > u64::from(self.backlog.load(Ordering::Acquire))
+        self.sk.rxq.len() as u64 > u64::from(self.backlog.load(Ordering::Acquire))
     }
 
     /// Linux unix_writable: under a quarter of sndbuf in flight
@@ -806,7 +802,7 @@ impl UnixSock {
             let state = self.state();
             self.set_state(CLOSE);
             let oob = {
-                let _q = self.rq.lock();
+                let _q = self.sk.rxq.lock();
                 self.oob.lock().take()
             };
             (state, st.take(), path, oob)
@@ -818,7 +814,7 @@ impl UnixSock {
             if self.connected_type() {
                 // A read out-of-band skb is not unread data
                 let unread = {
-                    let q = self.rq.lock();
+                    let q = self.sk.rxq.lock();
                     match q.front() {
                         Some(h) if unix_len(&h) == 0 => q.next(&h).is_some(),
                         h => h.is_some(),
@@ -853,7 +849,7 @@ impl UnixSock {
 
     /// Take the whole receive queue off; the caller frees it unlocked
     pub(super) fn purge(&self) -> OwnedList<SkbOwned> {
-        let mut g = self.rq.lock();
+        let mut g = self.sk.rxq.lock();
         self.inq_len.store(0, Ordering::Release);
         core::mem::take(&mut *g)
     }
@@ -943,7 +939,7 @@ impl UnixSock {
             return Err(KernelError::OperationNotSupported);
         }
         let _io = self.iolock.lock();
-        let q = self.rq.lock();
+        let q = self.sk.rxq.lock();
         let Some(skb) = q.front() else {
             return Ok(false);
         };
@@ -991,7 +987,7 @@ impl UnixSock {
         }
         Ok(match self.sk.stype {
             SOCK_STREAM | SOCK_SEQPACKET => self.inq_len.load(Ordering::Acquire),
-            _ => self.rq.lock().first().map_or(0, SkBuff::len),
+            _ => self.sk.rxq.lock().first().map_or(0, SkBuff::len),
         })
     }
 }
@@ -1330,7 +1326,7 @@ fn queue(to: &UnixSock, skb: Arc<SkBuff>) {
         f.queued(&to.arc());
     }
     let len = unix_len(&skb);
-    let mut q = to.rq.lock();
+    let mut q = to.sk.rxq.lock();
     q.push_back(skb);
     to.inq_len.fetch_add(len, Ordering::AcqRel);
 }
@@ -1343,7 +1339,7 @@ fn queue_oob(to: &UnixSock, skb: Arc<SkBuff>) -> Option<Arc<SkBuff>> {
     if let Some(f) = ucb(&skb).fp.lock().as_mut() {
         f.queued(&to.arc());
     }
-    let mut q = to.rq.lock();
+    let mut q = to.sk.rxq.lock();
     let old = to.oob.lock().replace(skb.clone());
     to.inq_len.fetch_add(1, Ordering::AcqRel);
     q.push_back(skb);
@@ -1363,7 +1359,7 @@ fn tail(q: &OwnedList<SkbOwned>) -> Option<*const SkBuff> {
 /// The receive queue's last skb is `last` (Linux skb_peek_tail ==
 /// last); `last` is compared, never dereferenced
 fn tail_is(s: &UnixSock, last: Option<*const SkBuff>) -> bool {
-    tail(&s.rq.lock()) == last
+    tail(&s.sk.rxq.lock()) == last
 }
 
 /// Common receive tail: credentials and files into control messages
