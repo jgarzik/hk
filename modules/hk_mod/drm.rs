@@ -108,8 +108,9 @@ impl DrmDev {
         ops: T,
     ) -> ModResult<Self> {
         /// # Safety
-        /// `fb` must be a valid `HkDrmFbInfo` with `fb.sg[..fb.sg_len]` readable.
-        unsafe fn fb_from_raw<'a>(fb: &HkDrmFbInfo) -> DrmFbInfo<'a> {
+        /// `fb` must be a valid `HkDrmFbInfo` whose `fb.sg[..fb.sg_len]` slice
+        /// remains valid and immutable for at least the lifetime of `fb`.
+        unsafe fn fb_from_raw(fb: &HkDrmFbInfo) -> DrmFbInfo<'_> {
             let sg = if fb.sg.is_null() || fb.sg_len == 0 {
                 &[]
             } else {

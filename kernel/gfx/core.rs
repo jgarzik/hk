@@ -669,8 +669,8 @@ impl DrmCore {
             unregister_drm_chardev(m);
         }
         // 3. Disable all active CRTCs, destroy framebuffers (backing pinned across
-        //    `fb_destroy`), clear dumb handles, and detach backend ops under `self.state`.
-        let old_ops = {
+        //    `fb_destroy`), and move backing/ops out of `self.state` to drop unlocked.
+        let (fbs, fbcon_fb, dumbs, old_ops) = {
             let mut st = self.state.lock();
             for i in 0..st.crtcs.len() {
                 if st.crtcs[i].active_fb != CrtcActiveFb::None {
@@ -678,18 +678,23 @@ impl DrmCore {
                     st.crtcs[i].clear_active();
                 }
             }
-            while let Some(fb) = st.framebuffers.pop() {
+            for fb in &st.framebuffers {
                 st.call_fb_destroy(fb.fb_priv);
-                drop(fb);
             }
-            if let Some(kfb) = st.fbcon_fb.take() {
+            if let Some(kfb) = st.fbcon_fb.as_ref() {
                 st.call_fb_destroy(kfb.fb_priv);
-                drop(kfb);
             }
-            st.dumb_buffers.clear();
-            st.ops.take()
+            (
+                core::mem::take(&mut st.framebuffers),
+                st.fbcon_fb.take(),
+                core::mem::take(&mut st.dumb_buffers),
+                st.ops.take(),
+            )
         };
-        // 4. Drop backend after releasing `self.state`.
+        // 4. Drop backing regions and backend outside `self.state`.
+        drop(fbs);
+        drop(fbcon_fb);
+        drop(dumbs);
         drop(old_ops);
     }
 }
@@ -1198,9 +1203,12 @@ impl DrmCore {
                 if st.restore_fbcon_scanout() {
                     restored = true;
                 } else {
-                    // Drivers sharing the boot firmware framebuffer (`attach_fbcon == false`)
+                    // Disable CRTC 0 directly (do not retry `restore_fbcon_scanout`);
+                    // drivers sharing the boot firmware framebuffer (`fbcon_fb.is_none()`)
                     // need `fbcon_restore()` to repaint the foreground VT.
-                    restored = st.deactivate_crtc(0);
+                    let _ = st.call_crtc_disable(0);
+                    st.crtcs[0].clear_active();
+                    restored = st.fbcon_fb.is_none() && core::mem::take(&mut st.fbcon_dirty);
                 }
             }
             let mut i = 0;
@@ -1331,21 +1339,27 @@ fn attach_fbcon_scanout(dev: &Arc<DrmCore>) -> Result<u64, KernelError> {
             } else {
                 drop(st);
                 detach_scanout(tok);
-                let mut st = dev.state.lock();
-                if let Some(kfb) = st.fbcon_fb.take() {
-                    st.call_fb_destroy(kfb.fb_priv);
-                    drop(kfb);
-                }
+                let old_kfb = {
+                    let mut st = dev.state.lock();
+                    if let Some(kfb) = st.fbcon_fb.as_ref() {
+                        st.call_fb_destroy(kfb.fb_priv);
+                    }
+                    st.fbcon_fb.take()
+                };
+                drop(old_kfb);
                 Ok(0)
             }
         }
         Ok(None) | Err(_) => {
             // Never touch hardware scanout when `fbcon` did not attach.
-            let mut st = dev.state.lock();
-            if let Some(kfb) = st.fbcon_fb.take() {
-                st.call_fb_destroy(kfb.fb_priv);
-                drop(kfb);
-            }
+            let old_kfb = {
+                let mut st = dev.state.lock();
+                if let Some(kfb) = st.fbcon_fb.as_ref() {
+                    st.call_fb_destroy(kfb.fb_priv);
+                }
+                st.fbcon_fb.take()
+            };
+            drop(old_kfb);
             Ok(0)
         }
     }

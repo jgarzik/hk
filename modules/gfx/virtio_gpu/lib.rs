@@ -254,10 +254,11 @@ pub fn alloc_resource_id(next: &mut u32, active: &[GpuResource]) -> Option<u32> 
 }
 
 /// Map kernel `hk_mod::drm::format` tag to VirtIO GPU 2D format + bytes/pixel.
-pub const fn map_gpu_format(abi_fmt: u32) -> (u32, u32) {
+pub const fn map_gpu_format(abi_fmt: u32) -> Option<(u32, u32)> {
     match abi_fmt {
-        1 => (gpu_fmt::R8G8B8X8_UNORM, 4),
-        _ => (gpu_fmt::B8G8R8X8_UNORM, 4),
+        0 => Some((gpu_fmt::B8G8R8X8_UNORM, 4)),
+        1 => Some((gpu_fmt::R8G8B8X8_UNORM, 4)),
+        _ => None,
     }
 }
 
@@ -578,7 +579,7 @@ mod driver {
             if fb.width == 0 || fb.height == 0 || fb.sg.is_empty() {
                 return Err(EINVAL);
             }
-            let (gpu_format, bpp) = map_gpu_format(fb.format);
+            let (gpu_format, bpp) = map_gpu_format(fb.format).ok_or(EINVAL)?;
             let min_pitch = fb.width.checked_mul(bpp).ok_or(EINVAL)?;
             if fb.pitch < min_pitch || !fb.pitch.is_multiple_of(bpp) {
                 return Err(EINVAL);
@@ -702,7 +703,15 @@ mod driver {
                     resource_id: resource_id.to_le(),
                     padding: 0,
                 };
-                self.core.exec_nodata(&mut st, &flush)?;
+                // Once `SET_SCANOUT` has committed (`fb_changed`), ignore
+                // non-fatal `RESOURCE_FLUSH` errors (unless the device was
+                // reset/unloaded) so `DrmCore` never desynchronizes its active
+                // FB from the host scanout, matching Linux `virtgpu_plane.c`.
+                if let Err(e) = self.core.exec_nodata(&mut st, &flush)
+                    && (!update.fb_changed || self.core.unloading.load(Ordering::Acquire))
+                {
+                    return Err(e);
+                }
             }
             Ok(())
         }
@@ -940,8 +949,10 @@ mod tests {
         info.pmodes[0].enabled = 1u32.to_le();
         info.pmodes[0].r = VirtioGpuRect::new(0, 0, 32, 32);
         assert_eq!(pick_primary_mode(&info, 2), (0, 32, 32));
-        assert_eq!(map_gpu_format(0), (gpu_fmt::B8G8R8X8_UNORM, 4));
-        assert_eq!(map_gpu_format(1), (gpu_fmt::R8G8B8X8_UNORM, 4));
+        assert_eq!(map_gpu_format(0), Some((gpu_fmt::B8G8R8X8_UNORM, 4)));
+        assert_eq!(map_gpu_format(1), Some((gpu_fmt::R8G8B8X8_UNORM, 4)));
+        assert_eq!(map_gpu_format(2), None);
+        assert_eq!(map_gpu_format(3), None);
     }
 
     #[test]
