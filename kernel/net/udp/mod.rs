@@ -635,7 +635,7 @@ impl UdpSock {
         };
         self.autobind_locked(&mut g)?;
         let sport = self.addr().sport;
-        let oif = new_bif.unwrap_or_else(|| self.sk.bound_dev_if());
+        let oif = af_inet6::connect_oif(&self.sk, self.inet6(), daddr, new_bif);
         let mut k = self.sk.out_key(NEXTHDR_UDP, sport, sa.port);
         k.tos = self.inet6().tclass();
         let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, cur_saddr6, oif))?;

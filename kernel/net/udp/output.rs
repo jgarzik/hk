@@ -702,17 +702,13 @@ impl UdpSock {
             return Err(KernelError::MessageTooLong);
         }
         let gso = self.cmsg_gso(&m.control)?;
-        let base_oif = if dscope != 0 {
-            dscope
-        } else {
-            self.sk.bound_dev_if()
-        };
-        let tx_cmsg = af_inet6::tx_cmsgs(&self.sk, &self.inet, &m.control, base_oif)?;
         let daddr = if daddr.is_unspecified() {
             Ipv6Addr::LOOPBACK
         } else {
             daddr
         };
+        let base_oif = af_inet6::send_oif(&self.sk, daddr, dscope)?;
+        let tx_cmsg = af_inet6::tx_cmsgs(&self.sk, &self.inet, &m.control, base_oif)?;
         let inet6 = self.inet6();
         let oif = if tx_cmsg.oif != 0 {
             tx_cmsg.oif

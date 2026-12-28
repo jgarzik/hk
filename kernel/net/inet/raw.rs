@@ -646,17 +646,32 @@ impl RawSock {
         } else {
             daddr_raw
         };
-        let bif = self.sk.bound_dev_if();
-        if dscope != 0 && bif != 0 && dscope != bif {
-            return Err(KernelError::InvalidArgument);
-        }
-        let base_oif = if dscope != 0 { dscope } else { bif };
+        let base_oif = af_inet6::send_oif(&self.sk, daddr, dscope)?;
         let tx_cmsg = af_inet6::tx_cmsgs(&self.sk, &self.inet, &m.control, base_oif)?;
         let a = self.inet.get();
 
         let proto = self.num as u8;
         let hdrincl = self.inet.flag(ipf::HDRINCL);
         if hdrincl {
+            if flags & MSG_CONFIRM != 0 && flags & MSG_PROBE != 0 && len == 0 {
+                let oif = if tx_cmsg.oif != 0 {
+                    tx_cmsg.oif
+                } else if daddr.is_multicast() {
+                    inet6.mcast_if()
+                } else {
+                    0
+                };
+                if daddr.needs_scope_id() && oif == 0 {
+                    return Err(KernelError::InvalidArgument);
+                }
+                let laddr = tx_cmsg.saddr.unwrap_or_else(|| a.saddr.to_v6_mapped());
+                let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
+                let mut k = self.sk.out_key(proto, 0, 0);
+                (k.tos, k.mark) = (tclass, tx_cmsg.sockc.mark);
+                let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, laddr, oif))?;
+                route6::confirm_neigh(&rt);
+                return Ok(0);
+            }
             if len < IPV6_HLEN {
                 return Err(KernelError::InvalidArgument);
             }
@@ -666,7 +681,13 @@ impl RawSock {
             else {
                 return Err(KernelError::InvalidArgument);
             };
-            let oif = tx_cmsg.oif;
+            let oif = if tx_cmsg.oif != 0 {
+                tx_cmsg.oif
+            } else if hdr.dst().is_multicast() {
+                inet6.mcast_if()
+            } else {
+                0
+            };
             let rt = ip6_route_output(
                 &self.sk.net,
                 &Flowi6 {
@@ -919,6 +940,9 @@ impl ProtoOps for RawSock {
                     self.disconnect();
                     return Ok(());
                 };
+                if sa.addr.is_ipv4_mapped() {
+                    return Err(KernelError::NetworkUnreachable);
+                }
                 let daddr = if sa.addr.is_unspecified() {
                     crate::net::inet6::ipv6::Ipv6Addr::LOOPBACK
                 } else {
@@ -926,7 +950,7 @@ impl ProtoOps for RawSock {
                 };
                 let new_bif =
                     af_inet6::connect_scope_dev(&self.sk, Some(&v6.inet6), daddr, sa.scope_id)?;
-                let oif = new_bif.unwrap_or_else(|| self.sk.bound_dev_if());
+                let oif = af_inet6::connect_oif(&self.sk, &v6.inet6, daddr, new_bif);
                 let mut k = self.sk.out_key(self.proto_byte(), 0, 0);
                 k.tos = v6.inet6.tclass();
                 let rt = ip6_route_output(
@@ -1871,6 +1895,31 @@ mod tests {
         // Connected raw6 socket refuses bind() with EINVAL (Linux rawv6_bind).
         s.connect(&dst, false).unwrap();
         assert_eq!(s.bind(&dst), Err(KernelError::InvalidArgument));
+
+        // Raw6 connect rejects IPv4-mapped addresses with ENETUNREACH.
+        let v4_mapped = encode_sin6(
+            Ipv6Addr::from_ipv4_mapped(Ipv4Addr::new(127, 0, 0, 1)),
+            0,
+            0,
+            0,
+        );
+        assert_eq!(
+            s.connect(&v4_mapped, false),
+            Err(KernelError::NetworkUnreachable)
+        );
+
+        // IPV6_HDRINCL + MSG_PROBE | MSG_CONFIRM with zero-length payload
+        // succeeds before the IPv6 header length check (Linux rawv6_sendmsg).
+        s.inet.set_hdrincl(true);
+        assert_eq!(
+            send(&[], Some(dst.clone()), Vec::new(), MSG_PROBE | MSG_CONFIRM),
+            Ok(0)
+        );
+        // Without MSG_CONFIRM, zero-length MSG_PROBE falls through to header check -> EINVAL.
+        assert_eq!(
+            send(&[], Some(dst), Vec::new(), MSG_PROBE),
+            Err(KernelError::InvalidArgument)
+        );
 
         s.release();
     }

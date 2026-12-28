@@ -406,11 +406,7 @@ impl PingSock {
         } else {
             daddr_raw
         };
-        let bif = self.sk.bound_dev_if();
-        if dscope != 0 && bif != 0 && dscope != bif {
-            return Err(KernelError::InvalidArgument);
-        }
-        let base_oif = if dscope != 0 { dscope } else { bif };
+        let base_oif = af_inet6::send_oif(&self.sk, daddr, dscope)?;
         let tx_cmsg = af_inet6::tx_cmsgs(&self.sk, &self.inet, &m.control, base_oif)?;
         let oif = if tx_cmsg.oif != 0 {
             tx_cmsg.oif
@@ -642,7 +638,7 @@ impl ProtoOps for PingSock {
                 let new_bif =
                     af_inet6::connect_scope_dev(&self.sk, Some(inet6), daddr, sa.scope_id)?;
                 self.autobind_locked(&mut g)?;
-                let oif = new_bif.unwrap_or_else(|| self.sk.bound_dev_if());
+                let oif = af_inet6::connect_oif(&self.sk, inet6, daddr, new_bif);
                 let mut k = self.sk.out_key(NEXTHDR_ICMP, 0, 0);
                 k.tos = inet6.tclass();
                 let rt = ip6_route_output(

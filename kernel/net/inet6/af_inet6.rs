@@ -210,11 +210,14 @@ pub fn tx_cmsgs(
                 };
                 if !ip.is_unspecified() {
                     if !can_nonlocal_bind(&sk.net, inet) {
-                        let strict_dev = if ip.needs_scope_id() {
-                            dev.as_deref()
-                        } else {
-                            None
-                        };
+                        // Linux ip6_datagram_send_ctl: link-local and loopback
+                        // (scope <= LINKLOCAL) require the address on `dev`.
+                        let strict_dev =
+                            if ip.src_scope() <= crate::net::inet6::ipv6::scope::LINKLOCAL {
+                                dev.as_deref()
+                            } else {
+                                None
+                            };
                         if !crate::net::inet6::ifaddr::ipv6_chk_addr(&sk.net, ip, strict_dev, true)
                         {
                             return Err(KernelError::InvalidArgument);
@@ -824,6 +827,32 @@ pub fn connect_scope_dev(
     Err(KernelError::InvalidArgument)
 }
 
+/// Initial outgoing interface for a datagram/raw IPv6 send (Linux
+/// `udpv6_sendmsg` / `rawv6_sendmsg` / `ping_v6_sendmsg`): `sin6_scope_id`
+/// only applies when `daddr` requires a scope, must not conflict with
+/// `SO_BINDTODEVICE`, and otherwise falls back to `sk.bound_dev_if()`.
+pub fn send_oif(sk: &Sock, daddr: Ipv6Addr, dscope: u32) -> Result<u32, KernelError> {
+    let bif = sk.bound_dev_if();
+    let scope = if daddr.needs_scope_id() { dscope } else { 0 };
+    if scope != 0 && bif != 0 && scope != bif {
+        return Err(KernelError::InvalidArgument);
+    }
+    Ok(if scope != 0 { scope } else { bif })
+}
+
+/// Outgoing interface for routing a native IPv6 `connect(2)` (Linux
+/// `ip6_datagram_flow_key_init`): newly scoped device, else
+/// `SO_BINDTODEVICE`, else `IPV6_MULTICAST_IF` for multicast destinations.
+pub fn connect_oif(sk: &Sock, inet6: &Inet6, daddr: Ipv6Addr, new_bif: Option<u32>) -> u32 {
+    new_bif
+        .or_else(|| {
+            let bif = sk.bound_dev_if();
+            (bif != 0).then_some(bif)
+        })
+        .or_else(|| daddr.is_multicast().then(|| inet6.mcast_if()))
+        .unwrap_or(0)
+}
+
 /// Validate a user `sockaddr_in6` for `bind(2)` (Linux `__inet6_bind`).
 ///
 /// Checks address length/family, multicast policy, privileged port capability,
@@ -1026,6 +1055,27 @@ mod tests {
         sk.set_bound_dev_if(0);
         inet6.mcast_if.store(5, Ordering::Relaxed);
         assert_eq!(connect_scope_dev(&sk, Some(&inet6), ll_mc, 0), Ok(Some(5)));
+
+        // Non-link-local multicast uses IPV6_MULTICAST_IF for connect routing
+        // without mutating bound_dev_if.
+        let global_mc = Ipv6Addr::from_segments([0xff0e, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(connect_scope_dev(&sk, Some(&inet6), global_mc, 0), Ok(None));
+        assert_eq!(connect_oif(&sk, &inet6, global_mc, None), 5);
+        assert_eq!(connect_oif(&sk, &inet6, global, None), 0);
+        sk.set_bound_dev_if(3);
+        assert_eq!(connect_oif(&sk, &inet6, global_mc, None), 3);
+        assert_eq!(connect_oif(&sk, &inet6, ll, Some(7)), 7);
+
+        // send_oif: ignores sin6_scope_id for global/loopback destinations,
+        // enforces conflict check with bound_dev_if for scoped destinations.
+        assert_eq!(send_oif(&sk, global, 9), Ok(3));
+        assert_eq!(send_oif(&sk, Ipv6Addr::LOOPBACK, 9), Ok(3));
+        assert_eq!(send_oif(&sk, ll, 3), Ok(3));
+        assert_eq!(send_oif(&sk, ll, 0), Ok(3));
+        assert_eq!(send_oif(&sk, ll, 9), Err(KernelError::InvalidArgument));
+        sk.set_bound_dev_if(0);
+        assert_eq!(send_oif(&sk, global, 9), Ok(0));
+        assert_eq!(send_oif(&sk, ll, 9), Ok(9));
     }
 
     fn make_cmsg(level: i32, ty: i32, data: &[u8]) -> Vec<u8> {
@@ -1109,6 +1159,33 @@ mod tests {
                 &sk,
                 &inet,
                 &make_cmsg(SOL_IPV6, 250, &0i32.to_ne_bytes()),
+                0
+            )
+            .err(),
+            Some(KernelError::InvalidArgument)
+        );
+
+        // IPV6_PKTINFO: ::1 (scope LINKLOCAL) is rejected when specifying a
+        // different device that does not own ::1 (Linux datagram.c:871).
+        let dummy_if = {
+            let r = crate::net::core::rtnl::lock();
+            let dummy = crate::net::vdev::new_dummy(
+                alloc::string::String::from("dummy0"),
+                [0x02, 0, 0, 0, 0, 1],
+            )
+            .unwrap();
+            net.passive().register_device(&r, Arc::clone(&dummy));
+            dummy.ifindex()
+        };
+        let mut lo_on_dummy = [0u8; 20];
+        lo_on_dummy[0..16].copy_from_slice(&Ipv6Addr::LOOPBACK.0);
+        lo_on_dummy[16..20].copy_from_slice(&(dummy_if as i32).to_ne_bytes());
+        inet.set_freebind(false);
+        assert_eq!(
+            tx_cmsgs(
+                &sk,
+                &inet,
+                &make_cmsg(SOL_IPV6, IPV6_PKTINFO, &lo_on_dummy),
                 0
             )
             .err(),
