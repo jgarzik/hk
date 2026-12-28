@@ -42,7 +42,7 @@
 //! of candidates is read under the bhash locks and under RCU, and a
 //! TIME_WAIT entry's `inner` under a bhash chain (`check_established`);
 //! lhash bucket -> `REUSEPORT_LOCK`.
-//! Socket locks (`TcpSock.lock`, owner or slock) are never taken under a
+//! Socket locks (`Sock.lock`, owner or slock) are never taken under a
 //! table lock (callers may hold their own).
 
 use crate::net::mib::{INUSE_TCP, INUSE_TCP6, INUSE_TW, LINUX_MIB_TIMEWAITRECYCLED};

@@ -18,8 +18,8 @@
 //!
 //! ## Locking (thread context only)
 //!
-//! Order: `UdpSock.op` (sleeping `sync::Mutex`, Linux `lock_sock`:
-//! bind/connect/disconnect/autobind/IPV6_V6ONLY, socket calls only) -> the
+//! Order: `Sock.lock` (sleeping owner, Linux `lock_sock`:
+//! bind/connect/disconnect/autobind/setsockopt/cork, socket calls only) -> the
 //! table's slot locks (`table`) -> `Inet.addr` (Spinlock leaf);
 //! `Sock.rxq` and `Sock.errq` are separate leaves. Receive and ICMP/ICMPv6
 //! error lookups walk slots under RCU, reading each candidate's `Inet.addr`,

@@ -827,13 +827,17 @@ impl Sock {
         self.set_flag(sf::RCVBUF_LOCK, true);
     }
 
-    /// SO_SNDBUF: as SO_RCVBUF; writers may have room now (Linux
-    /// sk_write_space)
-    fn set_sndbuf(&self, v: i32, force: bool) {
+    /// SO_SNDBUF: as SO_RCVBUF; when `wake` is true, notify writers that room
+    /// may be available now (Linux `sk_write_space`). TCP passes `wake = false`
+    /// and wakes via `TcpSock::release_cb` after `snap.store` publishes the new
+    /// `writable` bit.
+    fn set_sndbuf(&self, v: i32, force: bool, wake: bool) {
         self.sndbuf
             .store(buf_size(v, force, MIN_SNDBUF), Ordering::Release);
         self.set_flag(sf::SNDBUF_LOCK, true);
-        self.write_space();
+        if wake {
+            self.write_space();
+        }
     }
 
     /// A protocol's initial buffers (Linux tcp_init_sock: tcp_rmem[1],
@@ -1211,6 +1215,9 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         opt,
         SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW
     ) {
+        // Match Linux sk_setsockopt: validate `optlen >= 4` and readable `val`
+        // (EFAULT before EINVAL on NULL/short timeval) before read_timeval.
+        let _ = v.int()?;
         let rcv = opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW;
         sk.set_timeo(rcv, read_timeval(v)?);
         return Ok(());
@@ -1234,6 +1241,28 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         sk.set_filter(Some(f))?;
         return Ok(());
     }
+    if opt == SO_ATTACH_BPF {
+        let val = v.int()?;
+        if v.len != 4 {
+            return Err(KernelError::InvalidArgument);
+        }
+        // Match Linux sk_attach_bpf -> __get_bpf: check SOCK_FILTER_LOCKED
+        // before bpf_prog_get_type so a bad fd on a locked socket returns EPERM.
+        // Resolve the fd and drop its FileRef OUTSIDE `Sock.lock` so a
+        // concurrent close on `val` never runs FileOps::release under `sk.lock`.
+        if sk.filter_locked() {
+            return Err(KernelError::NotPermitted);
+        }
+        let (prog, prog_type) =
+            crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;
+        if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
+            return Err(KernelError::InvalidArgument);
+        }
+        let f = try_arc(crate::net::core::filter::Filter::from_ebpf(prog))?;
+        let _g = sk.lock.lock_ops(s);
+        sk.set_filter(Some(f))?;
+        return Ok(());
+    }
     if opt == SO_DETACH_FILTER {
         let _ = v.int()?;
         let _g = sk.lock.lock_ops(s);
@@ -1245,23 +1274,6 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
     let val = v.int()?;
     let _g = sk.lock.lock_ops(s);
     match opt {
-        SO_ATTACH_BPF => {
-            if v.len != 4 {
-                return Err(KernelError::InvalidArgument);
-            }
-            // Match Linux sk_attach_bpf -> __get_bpf: check SOCK_FILTER_LOCKED
-            // before bpf_prog_get_type so a bad fd on a locked socket returns EPERM.
-            if sk.filter_locked() {
-                return Err(KernelError::NotPermitted);
-            }
-            let (prog, prog_type) =
-                crate::bpf::fd::get_bpf_prog_info_from_fd(crate::task::Fd::from_raw(val))?;
-            if prog_type != crate::bpf::syscall::BPF_PROG_TYPE_SOCKET_FILTER {
-                return Err(KernelError::InvalidArgument);
-            }
-            let f = try_arc(crate::net::core::filter::Filter::from_ebpf(prog))?;
-            sk.set_filter(Some(f))?;
-        }
         SO_LOCK_FILTER => sk.lock_filter(val != 0)?,
         SO_DEBUG => {
             if val != 0 && !cap(crate::task::CAP_NET_ADMIN) {
@@ -1281,7 +1293,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
                 return Err(KernelError::NotPermitted);
             }
             if opt == SO_SNDBUF || opt == SO_SNDBUFFORCE {
-                sk.set_sndbuf(val, force);
+                sk.set_sndbuf(val, force, !sk_is_tcp(sk));
             } else {
                 sk.set_rcvbuf(val, force);
             }

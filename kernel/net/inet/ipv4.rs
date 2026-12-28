@@ -674,7 +674,7 @@ impl IpParams {
 /// and send it along `rt`, fragmenting a datagram larger than the MTU
 /// when the socket's PMTU mode allows (else EMSGSIZE). Never delivers
 /// synchronously: `lo` queues to the receive backlog. Callers may hold a
-/// socket lock (TCP always does: it transmits owning `TcpSock.lock` or
+/// socket lock (TCP always does: it transmits owning `Sock.lock` or
 /// under its slock; lock order: socket -> FIB -> neighbour -> device
 /// TX -> backlog), so
 /// nothing here may take a socket lock or flush the backlog.

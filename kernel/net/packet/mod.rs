@@ -27,14 +27,14 @@
 //! sk_for_each_rcu), queueing GFP_ATOMIC copies; the unregister
 //! notifier, which sleeps per socket, takes a snapshot first. A
 //! released socket's list reference goes a grace period later (Linux
-//! SOCK_RCU_FREE), possibly in `rcuc/N`. Per socket: `sk_lock`
-//! (sleeping, Linux lock_sock) serializes bind and the ring options;
-//! `bind_lock` (spin, Linux po->bind_lock) guards the binding's
+//! SOCK_RCU_FREE), possibly in `rcuc/N`. Per socket: `Sock.lock`
+//! (`AF_PACKET`, sleeping, Linux lock_sock) serializes bind and the ring
+//! options; `bind_lock` (spin, Linux po->bind_lock) guards the binding's
 //! changes and the hook (RUNNING: the device tap delivers to the
 //! socket), taken by bind, the device notifiers and release:
-//! `sk_lock` -> `bind_lock`. The binding is one atomic word, read
-//! lock-free (receive, send, getname); `rxq` (an `SkbQueue`, spin leaf:
-//! frames are copied into skbs GFP_ATOMIC before it, freed after it)
+//! `Sock.lock` -> `bind_lock`. The binding is one atomic word, read
+//! lock-free (receive, send, getname); `Sock.rxq` (`AF_PACKET` `SkbOwnedQueue`,
+//! spin leaf: frames are copied into skbs GFP_ATOMIC before it, freed after it)
 //! and `filter` (`crate::sync::SpinRwLock` leaf, the `Arc` is cloned
 //! out before running it).
 //! `mclist` (sleeping `crate::sync::Mutex` leaf; Linux keeps po->mclist

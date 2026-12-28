@@ -205,7 +205,7 @@ impl Rt6Exceptions {
                 return None;
             }
         }
-        self.del(daddr, saddr);
+        self.del_expired(daddr, saddr, now);
         None
     }
 
@@ -227,6 +227,26 @@ impl Rt6Exceptions {
         }
     }
 
+    fn del_expired(&self, daddr: Ipv6Addr, saddr: Ipv6Addr, now: u64) {
+        let Some(chain) = self.chain(daddr, saddr) else {
+            return;
+        };
+        let mut o = RT6_EXCEPTION_LOCK.lock();
+        if let Some(gone) = chain.remove_first(
+            |e| {
+                if e.daddr != daddr || e.saddr != saddr {
+                    return false;
+                }
+                let exp = e.expires.load(Relaxed);
+                exp != 0 && exp < now
+            },
+            &mut o,
+        ) {
+            gone.defer();
+        }
+    }
+
+    #[cfg(test)]
     fn del(&self, daddr: Ipv6Addr, saddr: Ipv6Addr) {
         let Some(chain) = self.chain(daddr, saddr) else {
             return;
@@ -599,6 +619,9 @@ mod tests {
         ex.update(d, u, 1300, later, 0);
         assert_eq!(ex.find(d, u, 0), Some(1300));
         ex.update(d, u, 1450, later, 0);
+        assert_eq!(ex.find(d, u, 0), Some(1300));
+        // del_expired leaves a freshly valid entry intact.
+        ex.del_expired(d, u, monotonic_ms());
         assert_eq!(ex.find(d, u, 0), Some(1300));
         ex.del(d, u);
         assert_eq!(ex.find(d, u, 0), None);

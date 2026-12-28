@@ -49,7 +49,7 @@
 //! it sent to this host is received before it lets go, and input for
 //! the owned socket waits in the socket's backlog.
 //!
-//! Order: `TcpSock.lock` owner (sleeping) -> its `slock` (one socket's
+//! Order: `Sock.lock` owner (sleeping) -> its `slock` (one socket's
 //! at a time: a listener's SYN path takes none, its new child is set up
 //! under the child's own) -> `ReqSock.st` -> tables (`bhash` -> `ehash`,
 //! `lhash`) -> `Inet.addr` -> `TcpSock.queue` (listener accept queue,
@@ -1270,10 +1270,17 @@ impl SockHooks<Inner> for TcpSock {
     /// while still owned are Linux's too (release_sock runs the backlog
     /// and release_cb before sock_release_ownership).
     fn release_cb(&self, g: &mut Inner, d: crate::net::core::sock_lock::Deferred) {
+        let prev_sndbuf = g.cb.sndbuf;
         self.sync_caps(g);
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
         let mut out = self.out();
+        if g.cb.sndbuf > prev_sndbuf && g.cb.writable() {
+            // SO_SNDBUF/SO_SNDBUFFORCE raised the send buffer under OpsSockGuard:
+            // wake writers via stream_write_space() after finish() publishes
+            // the updated snap.writable.
+            out.wake |= cb::wake::SPACE;
+        }
         let now = monotonic_ms();
         if d.flags & deferred::TSQ != 0 {
             g.cb.tsq_write(now, &mut out);
