@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 
 use crate::export_symbol;
 use crate::gfx::fb::{PixelFormat, get_boot_framebuffer};
-use crate::gfx::{DrmConfig, DrmRegistration, ScanoutOps, SgRun, register_drm_device};
+use crate::gfx::{DrmConfig, DrmRegistration, DrmSgEntry, ScanoutOps, register_drm_device};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -82,7 +82,7 @@ impl ScanoutOps for ModScanout {
         width: u32,
         height: u32,
         format: PixelFormat,
-        sg: &[SgRun],
+        sg: &[DrmSgEntry],
     ) -> Result<(), KernelError> {
         let Some(f) = self.ops.create_resource else {
             return Ok(());

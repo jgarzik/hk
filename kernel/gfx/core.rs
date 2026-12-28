@@ -3,7 +3,7 @@
 //! Provides a hardware- and ABI-independent DRM/KMS core ([`DrmCore`]) over
 //! the safe [`ScanoutOps`] trait:
 //! - Data-driven multi-head mode objects (connectors, encoders, CRTCs) built
-//!   from [`DrmConfig`] / [`HeadConfig`] tables (1-head drivers are simply a
+//!   from [`DrmConfig`] / [`DrmHeadConfig`] tables (1-head drivers are simply a
 //!   1-element head list; multi-head GPUs work directly via the same tables).
 //! - Per-open-file dumb buffers (`SharedRegion`-backed with `VM_MIXEDMAP`
 //!   `mmap`), framebuffers (`ADDFB`/`RMFB`), `SETCRTC`, `DIRTYFB`, and
@@ -25,13 +25,13 @@ use crate::gfx::fbcon::{
     DirtyRect, FbFlushOps, attach_scanout, can_attach_scanout, detach_scanout, fbcon_restore,
 };
 use crate::gfx::ioctl::{
-    GFX_CAP_DUMB_BUFFER, GFX_CAP_PRIME, GFX_CAP_TIMESTAMP_MONOTONIC, GFX_MODE_CONNECTOR_VIRTUAL,
-    GFX_MODE_ENCODER_VIRTUAL, GfxModeFbCmd,
+    DRM_CAP_DUMB_BUFFER, DRM_CAP_PRIME, DRM_CAP_TIMESTAMP_MONOTONIC, DRM_MODE_CONNECTOR_VIRTUAL,
+    DRM_MODE_ENCODER_VIRTUAL, DrmModeFbCmd,
 };
 use crate::gfx::mode::{
-    GfxConnector, GfxCrtc, GfxEncoder, GfxFramebuffer, GfxModeInfo, GfxModeResources, GfxModeSet,
+    DrmConnector, DrmCrtc, DrmEncoder, DrmFramebuffer, DrmModeInfo, DrmModeResources, DrmModeSet,
 };
-use crate::gfx::{register_gfx_device, unregister_gfx_device};
+use crate::gfx::{register_drm_chardev, unregister_drm_chardev};
 use crate::mm::vma::shared::SharedRegion;
 use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Mutex;
@@ -47,7 +47,7 @@ const MAX_FRAMEBUFFERS: usize = 256;
 
 /// Dumb buffer descriptor returned from `CREATE_DUMB`.
 #[derive(Debug, Clone, Copy)]
-pub struct DumbBuffer {
+pub struct DrmDumbBuffer {
     /// Handle for this buffer (used in subsequent operations)
     pub handle: u32,
     /// Pitch (bytes per scanline) - may be larger than width * bpp/8
@@ -58,7 +58,7 @@ pub struct DumbBuffer {
 
 /// One physical scatter-gather run (`phys_addr`, `len` bytes) for backing memory.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SgRun {
+pub struct DrmSgEntry {
     pub phys_addr: u64,
     pub len: u32,
 }
@@ -75,7 +75,7 @@ pub trait ScanoutOps: Send + Sync + 'static {
         width: u32,
         height: u32,
         format: PixelFormat,
-        sg: &[SgRun],
+        sg: &[DrmSgEntry],
     ) -> Result<(), KernelError>;
 
     /// Destroy a backing 2D resource (`resource_id >= 1`).
@@ -99,7 +99,7 @@ pub trait ScanoutOps: Send + Sync + 'static {
 
 /// Configuration for one display head (1 connector + 1 encoder + 1 CRTC).
 #[derive(Debug, Clone)]
-pub struct HeadConfig {
+pub struct DrmHeadConfig {
     /// Hardware scanout index passed to [`ScanoutOps::set_scanout`].
     pub scanout_id: u32,
     /// Native display width in pixels.
@@ -108,15 +108,15 @@ pub struct HeadConfig {
     pub height: u32,
     /// Refresh rate in Hz (`0` defaults to `60`).
     pub refresh_hz: u32,
-    /// DRM connector type (e.g., `GFX_MODE_CONNECTOR_VIRTUAL`).
+    /// DRM connector type (e.g., `DRM_MODE_CONNECTOR_VIRTUAL`).
     pub connector_type: u32,
-    /// DRM encoder type (e.g., `GFX_MODE_ENCODER_VIRTUAL`).
+    /// DRM encoder type (e.g., `DRM_MODE_ENCODER_VIRTUAL`).
     pub encoder_type: u32,
     /// Additional display modes advertised after the preferred native mode.
-    pub extra_modes: Vec<GfxModeInfo>,
+    pub extra_modes: Vec<DrmModeInfo>,
 }
 
-impl HeadConfig {
+impl DrmHeadConfig {
     /// Construct a virtual display head with the given geometry and refresh rate.
     pub fn virtual_head(scanout_id: u32, width: u32, height: u32, refresh_hz: u32) -> Self {
         Self {
@@ -124,8 +124,8 @@ impl HeadConfig {
             width,
             height,
             refresh_hz,
-            connector_type: GFX_MODE_CONNECTOR_VIRTUAL,
-            encoder_type: GFX_MODE_ENCODER_VIRTUAL,
+            connector_type: DRM_MODE_CONNECTOR_VIRTUAL,
+            encoder_type: DRM_MODE_ENCODER_VIRTUAL,
             extra_modes: Vec::new(),
         }
     }
@@ -145,7 +145,7 @@ pub struct DrmConfig {
     /// Pixel format for dumb buffers and scanouts.
     pub format: PixelFormat,
     /// Display heads (each yields a CRTC, encoder, and connector).
-    pub heads: Vec<HeadConfig>,
+    pub heads: Vec<DrmHeadConfig>,
     /// Attach head 0 to `fbcon` if available.
     pub attach_fbcon: bool,
 }
@@ -161,7 +161,7 @@ impl DrmConfig {
         refresh_hz: u32,
         attach_fbcon: bool,
     ) -> Self {
-        let heads = alloc::vec![HeadConfig::virtual_head(0, width, height, refresh_hz)];
+        let heads = alloc::vec![DrmHeadConfig::virtual_head(0, width, height, refresh_hz)];
         Self {
             name,
             desc,
@@ -174,14 +174,14 @@ impl DrmConfig {
     }
 }
 
-/// Convert `SharedRegion::sg_runs()` into a `Vec<SgRun>`.
-fn region_to_sg(region: &SharedRegion) -> Result<Vec<SgRun>, KernelError> {
+/// Convert `SharedRegion::sg_runs()` into a `Vec<DrmSgEntry>`.
+fn region_to_sg(region: &SharedRegion) -> Result<Vec<DrmSgEntry>, KernelError> {
     let runs = region.sg_runs()?;
     let mut sg = Vec::new();
     sg.try_reserve_exact(runs.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     for (phys_addr, len) in runs {
-        sg.push(SgRun { phys_addr, len });
+        sg.push(DrmSgEntry { phys_addr, len });
     }
     Ok(sg)
 }
@@ -199,7 +199,7 @@ enum DumbBacking {
 }
 
 impl DumbBacking {
-    fn alloc(size: usize) -> Result<(Self, Vec<SgRun>), KernelError> {
+    fn alloc(size: usize) -> Result<(Self, Vec<DrmSgEntry>), KernelError> {
         #[cfg(not(test))]
         {
             let region = try_arc(SharedRegion::new_pg_vec(size)?)?;
@@ -211,7 +211,7 @@ impl DumbBacking {
             let buf = alloc::vec![0u8; size].into_boxed_slice();
             let phys_addr = buf.as_ptr() as u64;
             let len = u32::try_from(size).map_err(|_| KernelError::OutOfMemory)?;
-            Ok((Self::Host(buf), alloc::vec![SgRun { phys_addr, len }]))
+            Ok((Self::Host(buf), alloc::vec![DrmSgEntry { phys_addr, len }]))
         }
     }
 
@@ -226,12 +226,12 @@ impl DumbBacking {
 
 struct ConnectorObj {
     id: u32,
-    connector: GfxConnector,
+    connector: DrmConnector,
 }
 
 struct EncoderObj {
     id: u32,
-    encoder: GfxEncoder,
+    encoder: DrmEncoder,
 }
 
 struct CrtcObj {
@@ -241,7 +241,7 @@ struct CrtcObj {
     height: u32,
     /// Currently scanned-out host resource ID on this CRTC (`0` = disabled).
     active_scanout_res: u32,
-    crtc: GfxCrtc,
+    crtc: DrmCrtc,
 }
 
 impl CrtcObj {
@@ -272,7 +272,7 @@ struct DumbEntry {
 
 struct FbEntry {
     owner: u64,
-    fb: GfxFramebuffer,
+    fb: DrmFramebuffer,
     resource_id: u32,
 }
 
@@ -280,7 +280,7 @@ struct DrmState {
     /// Detached to `None` inside `detach()` before dropping the backend.
     ops: Option<Arc<dyn ScanoutOps>>,
     format: PixelFormat,
-    resources: GfxModeResources,
+    resources: DrmModeResources,
     connectors: Vec<ConnectorObj>,
     encoders: Vec<EncoderObj>,
     crtcs: Vec<CrtcObj>,
@@ -305,7 +305,7 @@ impl DrmState {
         res_id: u32,
         w: u32,
         h: u32,
-        sg: &[SgRun],
+        sg: &[DrmSgEntry],
     ) -> Result<(), KernelError> {
         let Some(ops) = self.ops.as_ref() else {
             return Err(KernelError::NotFound);
@@ -473,7 +473,7 @@ impl DrmCore {
             .try_reserve_exact(head_count)
             .map_err(|_| KernelError::OutOfMemory)?;
 
-        let mut resources = GfxModeResources::new();
+        let mut resources = DrmModeResources::new();
         resources
             .connector_ids
             .try_reserve_exact(head_count)
@@ -508,9 +508,9 @@ impl DrmCore {
             } else {
                 head.refresh_hz
             };
-            let primary_mode = GfxModeInfo::new(head.width, head.height, refresh);
+            let primary_mode = DrmModeInfo::new(head.width, head.height, refresh);
 
-            let mut connector = GfxConnector::new(head.connector_type, type_id);
+            let mut connector = DrmConnector::new(head.connector_type, type_id);
             connector.set_connected(primary_mode.clone());
             for extra in head.extra_modes {
                 connector.modes.push(extra);
@@ -518,11 +518,11 @@ impl DrmCore {
             connector.add_encoder(enc_id);
             connector.encoder_id = enc_id;
 
-            let mut encoder = GfxEncoder::new(head.encoder_type);
+            let mut encoder = DrmEncoder::new(head.encoder_type);
             encoder.crtc_id = crtc_id;
             encoder.possible_crtcs = 1u32 << idx;
 
-            let mut crtc = GfxCrtc::new();
+            let mut crtc = DrmCrtc::new();
             crtc.set_mode(0, primary_mode);
 
             resources.connector_ids.push(conn_id);
@@ -582,7 +582,7 @@ impl DrmCore {
         }
         // 2. Remove `/dev/dri/cardN` so no new opens can arrive.
         if let Some(m) = minor {
-            unregister_gfx_device(m);
+            unregister_drm_chardev(m);
         }
         // 3. Disable all scanouts, destroy host resources, and detach backend ops under `self.state`.
         let old_ops = {
@@ -655,14 +655,14 @@ impl DrmCore {
     /// Query a DRM capability value.
     pub fn get_cap(&self, cap: u64) -> Result<u64, KernelError> {
         match cap {
-            GFX_CAP_DUMB_BUFFER | GFX_CAP_TIMESTAMP_MONOTONIC => Ok(1),
-            GFX_CAP_PRIME => Ok(0),
+            DRM_CAP_DUMB_BUFFER | DRM_CAP_TIMESTAMP_MONOTONIC => Ok(1),
+            DRM_CAP_PRIME => Ok(0),
             _ => Ok(0),
         }
     }
 
     /// Snapshot mode resources (connectors, CRTCs, encoders, and FBs owned by `file_id`).
-    pub fn get_resources(&self, file_id: u64) -> GfxModeResources {
+    pub fn get_resources(&self, file_id: u64) -> DrmModeResources {
         let st = self.state.lock();
         let mut res = st.resources.clone();
         res.fb_ids.clear();
@@ -682,7 +682,7 @@ impl DrmCore {
     }
 
     /// Snapshot connector info by ID.
-    pub fn get_connector(&self, id: u32) -> Result<GfxConnector, KernelError> {
+    pub fn get_connector(&self, id: u32) -> Result<DrmConnector, KernelError> {
         let st = self.state.lock();
         st.connectors
             .iter()
@@ -692,7 +692,7 @@ impl DrmCore {
     }
 
     /// Snapshot encoder info by ID.
-    pub fn get_encoder(&self, id: u32) -> Result<GfxEncoder, KernelError> {
+    pub fn get_encoder(&self, id: u32) -> Result<DrmEncoder, KernelError> {
         let st = self.state.lock();
         st.encoders
             .iter()
@@ -702,7 +702,7 @@ impl DrmCore {
     }
 
     /// Snapshot CRTC info by ID.
-    pub fn get_crtc(&self, id: u32) -> Result<GfxCrtc, KernelError> {
+    pub fn get_crtc(&self, id: u32) -> Result<DrmCrtc, KernelError> {
         let st = self.state.lock();
         st.crtcs
             .iter()
@@ -713,8 +713,8 @@ impl DrmCore {
 
     /// Set CRTC mode and framebuffer owned by `file_id`
     /// (Linux `drm_mode_setcrtc` -> `drm_mode_set_config_internal`).
-    pub fn set_crtc(&self, file_id: u64, set: &GfxModeSet<'_>) -> Result<(), KernelError> {
-        let GfxModeSet {
+    pub fn set_crtc(&self, file_id: u64, set: &DrmModeSet<'_>) -> Result<(), KernelError> {
+        let DrmModeSet {
             crtc_id,
             fb_id,
             x,
@@ -780,8 +780,8 @@ impl DrmCore {
 
     /// Add a framebuffer owned by `file_id` over the dumb buffer `cmd.handle`
     /// (Linux `drm_mode_addfb`).
-    pub fn add_fb(&self, file_id: u64, cmd: &GfxModeFbCmd) -> Result<u32, KernelError> {
-        let GfxModeFbCmd {
+    pub fn add_fb(&self, file_id: u64, cmd: &DrmModeFbCmd) -> Result<u32, KernelError> {
+        let DrmModeFbCmd {
             width,
             height,
             pitch,
@@ -822,7 +822,7 @@ impl DrmCore {
         st.dumb_buffers[idx].fb_refs = st.dumb_buffers[idx].fb_refs.saturating_add(1);
         let fb_id = st.next_fb_id;
         st.next_fb_id = st.next_fb_id.wrapping_add(1).max(1);
-        let fb = GfxFramebuffer::new(fb_id, width, height);
+        let fb = DrmFramebuffer::new(fb_id, width, height);
         st.framebuffers.push(FbEntry {
             owner: file_id,
             fb,
@@ -870,7 +870,7 @@ impl DrmCore {
         width: u32,
         height: u32,
         bpp: u32,
-    ) -> Result<DumbBuffer, KernelError> {
+    ) -> Result<DrmDumbBuffer, KernelError> {
         if width == 0 || height == 0 || width > MAX_DUMB_DIM || height > MAX_DUMB_DIM {
             return Err(KernelError::InvalidArgument);
         }
@@ -944,7 +944,7 @@ impl DrmCore {
             fb_refs: 0,
             handle_closed: false,
         });
-        Ok(DumbBuffer {
+        Ok(DrmDumbBuffer {
             handle,
             pitch,
             size,
@@ -1263,7 +1263,7 @@ pub fn register_drm_device(
     if attach_fbcon {
         guard.fbcon_token = attach_fbcon_scanout(&dev)?;
     }
-    let minor = register_gfx_device(Arc::clone(&dev))?;
+    let minor = register_drm_chardev(Arc::clone(&dev))?;
     guard.minor = Some(minor);
     guard.armed = false;
     Ok(DrmRegistration {

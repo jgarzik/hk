@@ -2,14 +2,14 @@
 
 use super::*;
 use crate::gfx::ioctl::{
-    GFX_MODE_CONNECTOR_DisplayPort, GFX_MODE_CONNECTOR_HDMIA, GFX_MODE_ENCODER_TMDS,
+    DRM_MODE_CONNECTOR_DisplayPort, DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_ENCODER_TMDS,
 };
 use alloc::vec;
 use core::sync::atomic::AtomicUsize;
 
 /// An ADDFB request for a 32 bpp, depth 24 framebuffer
-fn fb_cmd(width: u32, height: u32, pitch: u32, handle: u32) -> GfxModeFbCmd {
-    GfxModeFbCmd {
+fn fb_cmd(width: u32, height: u32, pitch: u32, handle: u32) -> DrmModeFbCmd {
+    DrmModeFbCmd {
         fb_id: 0,
         width,
         height,
@@ -25,9 +25,9 @@ fn mode_set<'a>(
     fb_id: u32,
     (x, y): (u32, u32),
     connectors: &'a [u32],
-    mode: Option<&'a GfxModeInfo>,
-) -> GfxModeSet<'a> {
-    GfxModeSet {
+    mode: Option<&'a DrmModeInfo>,
+) -> DrmModeSet<'a> {
+    DrmModeSet {
         crtc_id,
         fb_id,
         x,
@@ -99,7 +99,7 @@ impl ScanoutOps for FakeScanout {
         width: u32,
         height: u32,
         format: PixelFormat,
-        sg: &[SgRun],
+        sg: &[DrmSgEntry],
     ) -> Result<(), KernelError> {
         self.events.lock().push(OpEvent::Create {
             res_id: resource_id,
@@ -164,22 +164,22 @@ fn dual_head_config() -> DrmConfig {
         date: String::from("20261222"),
         format: PixelFormat::Xrgb8888,
         heads: vec![
-            HeadConfig {
+            DrmHeadConfig {
                 scanout_id: 0,
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60,
-                connector_type: GFX_MODE_CONNECTOR_HDMIA,
-                encoder_type: GFX_MODE_ENCODER_TMDS,
-                extra_modes: vec![GfxModeInfo::new(1280, 720, 60)],
+                connector_type: DRM_MODE_CONNECTOR_HDMIA,
+                encoder_type: DRM_MODE_ENCODER_TMDS,
+                extra_modes: vec![DrmModeInfo::new(1280, 720, 60)],
             },
-            HeadConfig {
+            DrmHeadConfig {
                 scanout_id: 1,
                 width: 1280,
                 height: 800,
                 refresh_hz: 75,
-                connector_type: GFX_MODE_CONNECTOR_DisplayPort,
-                encoder_type: GFX_MODE_ENCODER_TMDS,
+                connector_type: DRM_MODE_CONNECTOR_DisplayPort,
+                encoder_type: DRM_MODE_ENCODER_TMDS,
                 extra_modes: Vec::new(),
             },
         ],
@@ -198,8 +198,8 @@ fn multi_head_resources_and_modeset_lifecycle() {
     assert_eq!(dev.desc(), "Dual-head fake DRM");
     assert_eq!(dev.version(), (1, 2, 3));
     assert_eq!(dev.date(), "20261222");
-    assert_eq!(dev.get_cap(GFX_CAP_DUMB_BUFFER), Ok(1));
-    assert_eq!(dev.get_cap(GFX_CAP_PRIME), Ok(0));
+    assert_eq!(dev.get_cap(DRM_CAP_DUMB_BUFFER), Ok(1));
+    assert_eq!(dev.get_cap(DRM_CAP_PRIME), Ok(0));
 
     // GETRESOURCES: 2 connectors, 2 encoders, 2 CRTCs, 0 FBs
     let res = dev.get_resources(1);
@@ -214,7 +214,7 @@ fn multi_head_resources_and_modeset_lifecycle() {
 
     // GETCONNECTOR for both heads + invalid ID
     let conn0 = dev.get_connector(conn0_id).unwrap();
-    assert_eq!(conn0.connector_type, GFX_MODE_CONNECTOR_HDMIA);
+    assert_eq!(conn0.connector_type, DRM_MODE_CONNECTOR_HDMIA);
     assert_eq!(conn0.connector_type_id, 1);
     assert_eq!(conn0.encoder_id, enc0_id);
     assert_eq!(conn0.encoder_ids, vec![enc0_id]);
@@ -229,7 +229,7 @@ fn multi_head_resources_and_modeset_lifecycle() {
     );
 
     let conn1 = dev.get_connector(conn1_id).unwrap();
-    assert_eq!(conn1.connector_type, GFX_MODE_CONNECTOR_DisplayPort);
+    assert_eq!(conn1.connector_type, DRM_MODE_CONNECTOR_DisplayPort);
     assert_eq!(conn1.connector_type_id, 1);
     assert_eq!(conn1.encoder_id, enc1_id);
     assert_eq!(conn1.modes.len(), 1);

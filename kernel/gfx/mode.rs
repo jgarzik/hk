@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 /// Display mode information
 #[derive(Debug, Clone)]
-pub struct GfxModeInfo {
+pub struct DrmModeInfo {
     /// Pixel clock in kHz
     pub clock: u32,
     /// Horizontal display size
@@ -42,7 +42,7 @@ pub struct GfxModeInfo {
     pub name: String,
 }
 
-impl GfxModeInfo {
+impl DrmModeInfo {
     /// A mode of `width` x `height` at `refresh` Hz for a display without
     /// timings of its own (a firmware framebuffer, a virtual head): the
     /// blanking and sync values are made up to be plausible
@@ -76,7 +76,7 @@ impl GfxModeInfo {
             vtotal,
             vrefresh: refresh,
             flags: 0,
-            type_: 1 << 3, // GFX_MODE_TYPE_PREFERRED
+            type_: 1 << 3, // DRM_MODE_TYPE_PREFERRED
             name,
         }
     }
@@ -84,7 +84,7 @@ impl GfxModeInfo {
 
 /// DRM Connector - represents a physical display output
 #[derive(Debug, Clone, Default)]
-pub struct GfxConnector {
+pub struct DrmConnector {
     /// Connector type (VGA, HDMI, DP, etc.)
     pub connector_type: u32,
     /// Connector type ID (for multiple connectors of same type)
@@ -96,7 +96,7 @@ pub struct GfxConnector {
     /// List of compatible encoder IDs
     pub encoder_ids: Vec<u32>,
     /// Available display modes
-    pub modes: Vec<GfxModeInfo>,
+    pub modes: Vec<DrmModeInfo>,
     /// Physical width in mm
     pub mm_width: u32,
     /// Physical height in mm
@@ -105,21 +105,21 @@ pub struct GfxConnector {
     pub subpixel: u32,
 }
 
-impl GfxConnector {
+impl DrmConnector {
     /// Create a new connector
     pub fn new(connector_type: u32, connector_type_id: u32) -> Self {
         Self {
             connector_type,
             connector_type_id,
-            connection: super::ioctl::GFX_MODE_DISCONNECTED,
-            // subpixel 0: GFX_MODE_SUBPIXEL_UNKNOWN
+            connection: super::ioctl::DRM_MODE_DISCONNECTED,
+            // subpixel 0: DRM_MODE_SUBPIXEL_UNKNOWN
             ..Default::default()
         }
     }
 
     /// Set connection status to connected with the given mode
-    pub fn set_connected(&mut self, mode: GfxModeInfo) {
-        self.connection = super::ioctl::GFX_MODE_CONNECTED;
+    pub fn set_connected(&mut self, mode: DrmModeInfo) {
+        self.connection = super::ioctl::DRM_MODE_CONNECTED;
         self.modes.clear();
         self.modes.push(mode);
     }
@@ -134,7 +134,7 @@ impl GfxConnector {
 
 /// DRM Encoder - converts pixel data to connector-specific format
 #[derive(Debug, Clone, Default)]
-pub struct GfxEncoder {
+pub struct DrmEncoder {
     /// Encoder type (DAC, TMDS, LVDS, etc.)
     pub encoder_type: u32,
     /// Currently attached CRTC ID (0 if none)
@@ -145,7 +145,7 @@ pub struct GfxEncoder {
     pub possible_clones: u32,
 }
 
-impl GfxEncoder {
+impl DrmEncoder {
     /// Create a new encoder
     pub fn new(encoder_type: u32) -> Self {
         Self {
@@ -157,7 +157,7 @@ impl GfxEncoder {
 
 /// DRM CRTC - display controller that scans out framebuffer
 #[derive(Debug, Clone, Default)]
-pub struct GfxCrtc {
+pub struct DrmCrtc {
     /// Currently displayed framebuffer ID (0 if none)
     pub fb_id: u32,
     /// X position in framebuffer
@@ -169,10 +169,10 @@ pub struct GfxCrtc {
     /// Whether mode is valid
     pub mode_valid: bool,
     /// Current display mode
-    pub mode: Option<GfxModeInfo>,
+    pub mode: Option<DrmModeInfo>,
 }
 
-impl GfxCrtc {
+impl DrmCrtc {
     /// Create a new CRTC
     pub fn new() -> Self {
         Self {
@@ -182,7 +182,7 @@ impl GfxCrtc {
     }
 
     /// Set the active mode and framebuffer
-    pub fn set_mode(&mut self, fb_id: u32, mode: GfxModeInfo) {
+    pub fn set_mode(&mut self, fb_id: u32, mode: DrmModeInfo) {
         self.fb_id = fb_id;
         self.mode_valid = true;
         self.mode = Some(mode);
@@ -194,18 +194,18 @@ impl GfxCrtc {
 /// `connectors`; `fb_id` 0 turns the CRTC off. `mode`, when given,
 /// becomes the CRTC's mode.
 #[derive(Debug, Clone, Copy)]
-pub struct GfxModeSet<'a> {
+pub struct DrmModeSet<'a> {
     pub crtc_id: u32,
     pub fb_id: u32,
     pub x: u32,
     pub y: u32,
     pub connectors: &'a [u32],
-    pub mode: Option<&'a GfxModeInfo>,
+    pub mode: Option<&'a DrmModeInfo>,
 }
 
 /// DRM Framebuffer - pixel buffer for display
 #[derive(Debug, Clone)]
-pub struct GfxFramebuffer {
+pub struct DrmFramebuffer {
     /// Unique framebuffer ID
     pub id: u32,
     /// Width in pixels
@@ -214,7 +214,7 @@ pub struct GfxFramebuffer {
     pub height: u32,
 }
 
-impl GfxFramebuffer {
+impl DrmFramebuffer {
     /// Create a new framebuffer
     pub fn new(id: u32, width: u32, height: u32) -> Self {
         Self { id, width, height }
@@ -223,7 +223,7 @@ impl GfxFramebuffer {
 
 /// Mode resources - collection of all mode objects
 #[derive(Debug, Clone, Default)]
-pub struct GfxModeResources {
+pub struct DrmModeResources {
     /// List of connector IDs
     pub connector_ids: Vec<u32>,
     /// List of encoder IDs
@@ -242,7 +242,7 @@ pub struct GfxModeResources {
     pub max_height: u32,
 }
 
-impl GfxModeResources {
+impl DrmModeResources {
     /// Create new empty mode resources
     pub fn new() -> Self {
         Self {

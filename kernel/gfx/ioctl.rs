@@ -7,68 +7,68 @@ use crate::util::string::until_nul;
 use alloc::string::ToString;
 
 use super::DrmCore;
-use super::mode::{GfxModeInfo, GfxModeSet};
+use super::mode::{DrmModeInfo, DrmModeSet};
 use crate::uaccess::UserPtr;
 use crate::util::error::KernelError;
 use core::mem::size_of;
 
 /// DRM ioctl base (from Linux)
-const GFX_IOCTL_BASE: u8 = b'd';
+const DRM_IOCTL_BASE: u8 = b'd';
 
 /// Build a DRM _IOWR ioctl number
-const fn gfx_iowr<T>(nr: u8) -> u32 {
-    crate::fs::IoctlCmd::iowr::<T>(GFX_IOCTL_BASE, nr).raw()
+const fn drm_iowr<T>(nr: u8) -> u32 {
+    crate::fs::IoctlCmd::iowr::<T>(DRM_IOCTL_BASE, nr).raw()
 }
 
 // DRM ioctl command numbers (Linux ABI)
 
 /// Get driver version
-const GFX_IOCTL_VERSION: u32 = gfx_iowr::<GfxVersion>(0x00);
+const DRM_IOCTL_VERSION: u32 = drm_iowr::<DrmVersion>(0x00);
 
 /// Get capabilities
-const GFX_IOCTL_GET_CAP: u32 = gfx_iowr::<GfxGetCap>(0x0c);
+const DRM_IOCTL_GET_CAP: u32 = drm_iowr::<DrmGetCap>(0x0c);
 
 /// Get mode resources
-const GFX_IOCTL_MODE_GETRESOURCES: u32 = gfx_iowr::<GfxModeCardRes>(0xa0);
+const DRM_IOCTL_MODE_GETRESOURCES: u32 = drm_iowr::<DrmModeCardRes>(0xa0);
 
 /// Get CRTC info
-const GFX_IOCTL_MODE_GETCRTC: u32 = gfx_iowr::<GfxModeCrtc>(0xa1);
+const DRM_IOCTL_MODE_GETCRTC: u32 = drm_iowr::<DrmModeCrtc>(0xa1);
 
 /// Set CRTC
-const GFX_IOCTL_MODE_SETCRTC: u32 = gfx_iowr::<GfxModeCrtc>(0xa2);
+const DRM_IOCTL_MODE_SETCRTC: u32 = drm_iowr::<DrmModeCrtc>(0xa2);
 
 /// Get encoder info
-const GFX_IOCTL_MODE_GETENCODER: u32 = gfx_iowr::<GfxModeGetEncoder>(0xa6);
+const DRM_IOCTL_MODE_GETENCODER: u32 = drm_iowr::<DrmModeGetEncoder>(0xa6);
 
 /// Get connector info
-const GFX_IOCTL_MODE_GETCONNECTOR: u32 = gfx_iowr::<GfxModeGetConnector>(0xa7);
+const DRM_IOCTL_MODE_GETCONNECTOR: u32 = drm_iowr::<DrmModeGetConnector>(0xa7);
 
 /// Add framebuffer
-const GFX_IOCTL_MODE_ADDFB: u32 = gfx_iowr::<GfxModeFbCmd>(0xae);
+const DRM_IOCTL_MODE_ADDFB: u32 = drm_iowr::<DrmModeFbCmd>(0xae);
 
 /// Remove framebuffer
-const GFX_IOCTL_MODE_RMFB: u32 = gfx_iowr::<u32>(0xaf);
+const DRM_IOCTL_MODE_RMFB: u32 = drm_iowr::<u32>(0xaf);
 
 /// Mark framebuffer regions dirty (Linux `DRM_IOCTL_MODE_DIRTYFB`)
-const GFX_IOCTL_MODE_DIRTYFB: u32 = gfx_iowr::<GfxModeFbDirtyCmd>(0xb1);
+const DRM_IOCTL_MODE_DIRTYFB: u32 = drm_iowr::<DrmModeFbDirtyCmd>(0xb1);
 
 /// Create dumb buffer
-const GFX_IOCTL_MODE_CREATE_DUMB: u32 = gfx_iowr::<GfxModeCreateDumb>(0xb2);
+const DRM_IOCTL_MODE_CREATE_DUMB: u32 = drm_iowr::<DrmModeCreateDumb>(0xb2);
 
 /// Map dumb buffer
-const GFX_IOCTL_MODE_MAP_DUMB: u32 = gfx_iowr::<GfxModeMapDumb>(0xb3);
+const DRM_IOCTL_MODE_MAP_DUMB: u32 = drm_iowr::<DrmModeMapDumb>(0xb3);
 
 /// Destroy dumb buffer
-const GFX_IOCTL_MODE_DESTROY_DUMB: u32 = gfx_iowr::<GfxModeDestroyDumb>(0xb4);
+const DRM_IOCTL_MODE_DESTROY_DUMB: u32 = drm_iowr::<DrmModeDestroyDumb>(0xb4);
 
 // Capability constants
-pub const GFX_CAP_DUMB_BUFFER: u64 = 0x1;
-pub const GFX_CAP_PRIME: u64 = 0x5;
-pub const GFX_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
+pub const DRM_CAP_DUMB_BUFFER: u64 = 0x1;
+pub const DRM_CAP_PRIME: u64 = 0x5;
+pub const DRM_CAP_TIMESTAMP_MONOTONIC: u64 = 0x6;
 
 // Connector status
-pub const GFX_MODE_CONNECTED: u32 = 1;
-pub const GFX_MODE_DISCONNECTED: u32 = 2;
+pub const DRM_MODE_CONNECTED: u32 = 1;
+pub const DRM_MODE_DISCONNECTED: u32 = 2;
 
 // Connector types (names match Linux DRM header for ABI compatibility)
 #[expect(
@@ -76,20 +76,20 @@ pub const GFX_MODE_DISCONNECTED: u32 = 2;
     reason = "Linux's spelling, DRM_MODE_CONNECTOR_DisplayPort"
 )]
 #[cfg(test)]
-pub const GFX_MODE_CONNECTOR_DisplayPort: u32 = 10;
+pub const DRM_MODE_CONNECTOR_DisplayPort: u32 = 10;
 #[cfg(test)]
-pub const GFX_MODE_CONNECTOR_HDMIA: u32 = 11;
-pub const GFX_MODE_CONNECTOR_VIRTUAL: u32 = 15;
+pub const DRM_MODE_CONNECTOR_HDMIA: u32 = 11;
+pub const DRM_MODE_CONNECTOR_VIRTUAL: u32 = 15;
 
 // Encoder types
 #[cfg(test)]
-pub const GFX_MODE_ENCODER_TMDS: u32 = 2;
-pub const GFX_MODE_ENCODER_VIRTUAL: u32 = 5;
+pub const DRM_MODE_ENCODER_TMDS: u32 = 2;
+pub const DRM_MODE_ENCODER_VIRTUAL: u32 = 5;
 
 /// DRM version structure (matches Linux ABI)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxVersion {
+struct DrmVersion {
     version_major: i32,
     version_minor: i32,
     version_patchlevel: i32,
@@ -102,7 +102,7 @@ struct GfxVersion {
     desc_len: u64,
     desc: u64, // pointer
 }
-crate::pod!(GfxVersion {
+crate::pod!(DrmVersion {
     version_major,
     version_minor,
     version_patchlevel,
@@ -118,16 +118,16 @@ crate::pod!(GfxVersion {
 /// DRM get capability structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxGetCap {
+struct DrmGetCap {
     capability: u64,
     value: u64,
 }
-crate::pod!(GfxGetCap { capability, value });
+crate::pod!(DrmGetCap { capability, value });
 
-/// Mode info structure (matches Linux gfx_mode_modeinfo)
+/// Mode info structure (matches Linux `drm_mode_modeinfo`)
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeModeinfo {
+struct DrmModeModeinfo {
     clock: u32,
     hdisplay: u16,
     hsync_start: u16,
@@ -144,7 +144,7 @@ struct GfxModeModeinfo {
     type_: u32,
     name: [u8; 32],
 }
-crate::pod!(GfxModeModeinfo {
+crate::pod!(DrmModeModeinfo {
     clock,
     hdisplay,
     hsync_start,
@@ -162,8 +162,8 @@ crate::pod!(GfxModeModeinfo {
     name
 });
 
-impl From<&GfxModeInfo> for GfxModeModeinfo {
-    fn from(m: &GfxModeInfo) -> Self {
+impl From<&DrmModeInfo> for DrmModeModeinfo {
+    fn from(m: &DrmModeInfo) -> Self {
         let mut name = [0u8; 32];
         let name_bytes = m.name.as_bytes();
         let copy_len = name_bytes.len().min(31);
@@ -192,7 +192,7 @@ impl From<&GfxModeInfo> for GfxModeModeinfo {
 /// Mode card resources structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeCardRes {
+struct DrmModeCardRes {
     fb_id_ptr: u64,
     crtc_id_ptr: u64,
     connector_id_ptr: u64,
@@ -206,7 +206,7 @@ struct GfxModeCardRes {
     min_height: u32,
     max_height: u32,
 }
-crate::pod!(GfxModeCardRes {
+crate::pod!(DrmModeCardRes {
     fb_id_ptr,
     crtc_id_ptr,
     connector_id_ptr,
@@ -224,7 +224,7 @@ crate::pod!(GfxModeCardRes {
 /// Mode CRTC structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeCrtc {
+struct DrmModeCrtc {
     set_connectors_ptr: u64,
     count_connectors: u32,
     crtc_id: u32,
@@ -233,9 +233,9 @@ struct GfxModeCrtc {
     y: u32,
     gamma_size: u32,
     mode_valid: u32,
-    mode: GfxModeModeinfo,
+    mode: DrmModeModeinfo,
 }
-crate::pod!(GfxModeCrtc {
+crate::pod!(DrmModeCrtc {
     set_connectors_ptr,
     count_connectors,
     crtc_id,
@@ -250,14 +250,14 @@ crate::pod!(GfxModeCrtc {
 /// Mode get encoder structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeGetEncoder {
+struct DrmModeGetEncoder {
     encoder_id: u32,
     encoder_type: u32,
     crtc_id: u32,
     possible_crtcs: u32,
     possible_clones: u32,
 }
-crate::pod!(GfxModeGetEncoder {
+crate::pod!(DrmModeGetEncoder {
     encoder_id,
     encoder_type,
     crtc_id,
@@ -268,7 +268,7 @@ crate::pod!(GfxModeGetEncoder {
 /// Mode get connector structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeGetConnector {
+struct DrmModeGetConnector {
     encoders_ptr: u64,
     modes_ptr: u64,
     props_ptr: u64,
@@ -286,7 +286,7 @@ struct GfxModeGetConnector {
     subpixel: u32,
     pad: u32,
 }
-crate::pod!(GfxModeGetConnector {
+crate::pod!(DrmModeGetConnector {
     encoders_ptr,
     modes_ptr,
     props_ptr,
@@ -308,7 +308,7 @@ crate::pod!(GfxModeGetConnector {
 /// Framebuffer command structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-pub struct GfxModeFbCmd {
+pub struct DrmModeFbCmd {
     pub fb_id: u32,
     pub width: u32,
     pub height: u32,
@@ -317,7 +317,7 @@ pub struct GfxModeFbCmd {
     pub depth: u32,
     pub handle: u32,
 }
-crate::pod!(GfxModeFbCmd {
+crate::pod!(DrmModeFbCmd {
     fb_id,
     width,
     height,
@@ -330,7 +330,7 @@ crate::pod!(GfxModeFbCmd {
 /// Create dumb buffer structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeCreateDumb {
+struct DrmModeCreateDumb {
     height: u32,
     width: u32,
     bpp: u32,
@@ -339,7 +339,7 @@ struct GfxModeCreateDumb {
     pitch: u32,
     size: u64,
 }
-crate::pod!(GfxModeCreateDumb {
+crate::pod!(DrmModeCreateDumb {
     height,
     width,
     bpp,
@@ -352,12 +352,12 @@ crate::pod!(GfxModeCreateDumb {
 /// Map dumb buffer structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeMapDumb {
+struct DrmModeMapDumb {
     handle: u32,
     pad: u32,
     offset: u64,
 }
-crate::pod!(GfxModeMapDumb {
+crate::pod!(DrmModeMapDumb {
     handle,
     pad,
     offset
@@ -366,33 +366,33 @@ crate::pod!(GfxModeMapDumb {
 /// Destroy dumb buffer structure
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeDestroyDumb {
+struct DrmModeDestroyDumb {
     handle: u32,
 }
-crate::pod!(GfxModeDestroyDumb { handle });
+crate::pod!(DrmModeDestroyDumb { handle });
 
 /// Clip rectangle for `DRM_IOCTL_MODE_DIRTYFB` (Linux `struct drm_clip_rect`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxClipRect {
+struct DrmClipRect {
     x1: u16,
     y1: u16,
     x2: u16,
     y2: u16,
 }
-crate::pod!(GfxClipRect { x1, y1, x2, y2 });
+crate::pod!(DrmClipRect { x1, y1, x2, y2 });
 
 /// Dirty framebuffer command (Linux `struct drm_mode_fb_dirty_cmd`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default)]
-struct GfxModeFbDirtyCmd {
+struct DrmModeFbDirtyCmd {
     fb_id: u32,
     flags: u32,
     color: u32,
     num_clips: u32,
     clips_ptr: u64,
 }
-crate::pod!(GfxModeFbDirtyCmd {
+crate::pod!(DrmModeFbDirtyCmd {
     fb_id,
     flags,
     color,
@@ -408,19 +408,19 @@ const MAX_DIRTYFB_CLIPS: usize = 256;
 const MAX_SETCRTC_CONNECTORS: usize = 64;
 
 const _: () = {
-    assert!(size_of::<GfxVersion>() == 64);
-    assert!(size_of::<GfxGetCap>() == 16);
-    assert!(size_of::<GfxModeModeinfo>() == 68);
-    assert!(size_of::<GfxModeCardRes>() == 64);
-    assert!(size_of::<GfxModeCrtc>() == 104);
-    assert!(size_of::<GfxModeGetEncoder>() == 20);
-    assert!(size_of::<GfxModeGetConnector>() == 80);
-    assert!(size_of::<GfxModeFbCmd>() == 28);
-    assert!(size_of::<GfxModeCreateDumb>() == 32);
-    assert!(size_of::<GfxModeMapDumb>() == 16);
-    assert!(size_of::<GfxModeDestroyDumb>() == 4);
-    assert!(size_of::<GfxClipRect>() == 8);
-    assert!(size_of::<GfxModeFbDirtyCmd>() == 24);
+    assert!(size_of::<DrmVersion>() == 64);
+    assert!(size_of::<DrmGetCap>() == 16);
+    assert!(size_of::<DrmModeModeinfo>() == 68);
+    assert!(size_of::<DrmModeCardRes>() == 64);
+    assert!(size_of::<DrmModeCrtc>() == 104);
+    assert!(size_of::<DrmModeGetEncoder>() == 20);
+    assert!(size_of::<DrmModeGetConnector>() == 80);
+    assert!(size_of::<DrmModeFbCmd>() == 28);
+    assert!(size_of::<DrmModeCreateDumb>() == 32);
+    assert!(size_of::<DrmModeMapDumb>() == 16);
+    assert!(size_of::<DrmModeDestroyDumb>() == 4);
+    assert!(size_of::<DrmClipRect>() == 8);
+    assert!(size_of::<DrmModeFbDirtyCmd>() == 24);
 };
 
 /// Dispatch a DRM ioctl to the appropriate handler.
@@ -434,19 +434,19 @@ pub fn dispatch_ioctl(
     arg: u64,
 ) -> Result<i64, KernelError> {
     match cmd {
-        GFX_IOCTL_VERSION => handle_version(driver, UserPtr::new(arg)),
-        GFX_IOCTL_GET_CAP => handle_get_cap(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_GETRESOURCES => handle_getresources(driver, file_id, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_GETCRTC => handle_getcrtc(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_SETCRTC => handle_setcrtc(driver, file_id, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_GETENCODER => handle_getencoder(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_GETCONNECTOR => handle_getconnector(driver, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_ADDFB => handle_addfb(driver, file_id, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_RMFB => handle_rmfb(driver, file_id, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_DIRTYFB => handle_dirtyfb(driver, file_id, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(driver, file_id, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_MAP_DUMB => handle_map_dumb(driver, file_id, UserPtr::new(arg)),
-        GFX_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_VERSION => handle_version(driver, UserPtr::new(arg)),
+        DRM_IOCTL_GET_CAP => handle_get_cap(driver, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_GETRESOURCES => handle_getresources(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_GETCRTC => handle_getcrtc(driver, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_SETCRTC => handle_setcrtc(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_GETENCODER => handle_getencoder(driver, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_GETCONNECTOR => handle_getconnector(driver, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_ADDFB => handle_addfb(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_RMFB => handle_rmfb(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_DIRTYFB => handle_dirtyfb(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_CREATE_DUMB => handle_create_dumb(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_MAP_DUMB => handle_map_dumb(driver, file_id, UserPtr::new(arg)),
+        DRM_IOCTL_MODE_DESTROY_DUMB => handle_destroy_dumb(driver, file_id, UserPtr::new(arg)),
         _ => Err(KernelError::NotTty),
     }
 }
@@ -471,8 +471,8 @@ fn write_ids(addr: u64, ids: &[u32]) -> Result<(), KernelError> {
         .map_err(|_| KernelError::BadAddress)
 }
 
-/// Handle GFX_IOCTL_VERSION
-fn handle_version(driver: &DrmCore, ptr: UserPtr<GfxVersion>) -> Result<i64, KernelError> {
+/// Handle DRM_IOCTL_VERSION
+fn handle_version(driver: &DrmCore, ptr: UserPtr<DrmVersion>) -> Result<i64, KernelError> {
     let (major, minor, patch) = driver.version();
 
     // Read current struct to get buffer pointers
@@ -517,19 +517,19 @@ fn handle_version(driver: &DrmCore, ptr: UserPtr<GfxVersion>) -> Result<i64, Ker
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_GET_CAP
-fn handle_get_cap(driver: &DrmCore, ptr: UserPtr<GfxGetCap>) -> Result<i64, KernelError> {
+/// Handle DRM_IOCTL_GET_CAP
+fn handle_get_cap(driver: &DrmCore, ptr: UserPtr<DrmGetCap>) -> Result<i64, KernelError> {
     let mut cap = read_arg(ptr)?;
     cap.value = driver.get_cap(cap.capability)?;
     write_arg(ptr, &cap)?;
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_GETRESOURCES
+/// Handle DRM_IOCTL_MODE_GETRESOURCES
 fn handle_getresources(
     driver: &DrmCore,
     file_id: u64,
-    ptr: UserPtr<GfxModeCardRes>,
+    ptr: UserPtr<DrmModeCardRes>,
 ) -> Result<i64, KernelError> {
     let mut res = read_arg(ptr)?;
     let resources = driver.get_resources(file_id);
@@ -571,8 +571,8 @@ fn handle_getresources(
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_GETCRTC
-fn handle_getcrtc(driver: &DrmCore, ptr: UserPtr<GfxModeCrtc>) -> Result<i64, KernelError> {
+/// Handle DRM_IOCTL_MODE_GETCRTC
+fn handle_getcrtc(driver: &DrmCore, ptr: UserPtr<DrmModeCrtc>) -> Result<i64, KernelError> {
     let mut crtc_cmd = read_arg(ptr)?;
     let crtc = driver.get_crtc(crtc_cmd.crtc_id)?;
 
@@ -583,18 +583,18 @@ fn handle_getcrtc(driver: &DrmCore, ptr: UserPtr<GfxModeCrtc>) -> Result<i64, Ke
     crtc_cmd.mode_valid = if crtc.mode_valid { 1 } else { 0 };
 
     if let Some(ref mode) = crtc.mode {
-        crtc_cmd.mode = GfxModeModeinfo::from(mode);
+        crtc_cmd.mode = DrmModeModeinfo::from(mode);
     }
 
     write_arg(ptr, &crtc_cmd)?;
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_SETCRTC
+/// Handle DRM_IOCTL_MODE_SETCRTC
 fn handle_setcrtc(
     driver: &DrmCore,
     file_id: u64,
-    ptr: UserPtr<GfxModeCrtc>,
+    ptr: UserPtr<DrmModeCrtc>,
 ) -> Result<i64, KernelError> {
     let crtc_cmd = read_arg(ptr)?;
 
@@ -618,7 +618,7 @@ fn handle_setcrtc(
     // Convert mode if valid
     let mode = (crtc_cmd.mode_valid != 0).then(|| modeinfo_to_drmmode(&crtc_cmd.mode));
 
-    let set = GfxModeSet {
+    let set = DrmModeSet {
         crtc_id: crtc_cmd.crtc_id,
         fb_id: crtc_cmd.fb_id,
         x: crtc_cmd.x,
@@ -629,10 +629,10 @@ fn handle_setcrtc(
     driver.set_crtc(file_id, &set).map(|()| 0)
 }
 
-/// Handle GFX_IOCTL_MODE_GETENCODER
+/// Handle DRM_IOCTL_MODE_GETENCODER
 fn handle_getencoder(
     driver: &DrmCore,
-    ptr: UserPtr<GfxModeGetEncoder>,
+    ptr: UserPtr<DrmModeGetEncoder>,
 ) -> Result<i64, KernelError> {
     let mut enc_cmd = read_arg(ptr)?;
     let encoder = driver.get_encoder(enc_cmd.encoder_id)?;
@@ -646,10 +646,10 @@ fn handle_getencoder(
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_GETCONNECTOR
+/// Handle DRM_IOCTL_MODE_GETCONNECTOR
 fn handle_getconnector(
     driver: &DrmCore,
-    ptr: UserPtr<GfxModeGetConnector>,
+    ptr: UserPtr<DrmModeGetConnector>,
 ) -> Result<i64, KernelError> {
     let mut conn_cmd = read_arg(ptr)?;
     let connector = driver.get_connector(conn_cmd.connector_id)?;
@@ -657,9 +657,9 @@ fn handle_getconnector(
     // Copy modes if buffer provided
     if conn_cmd.modes_ptr != 0 && conn_cmd.count_modes > 0 {
         let copy_count = (conn_cmd.count_modes as usize).min(connector.modes.len());
-        let base = UserPtr::<GfxModeModeinfo>::new(conn_cmd.modes_ptr);
+        let base = UserPtr::<DrmModeModeinfo>::new(conn_cmd.modes_ptr);
         for (i, mode) in connector.modes.iter().take(copy_count).enumerate() {
-            let mode_info = GfxModeModeinfo::from(mode);
+            let mode_info = DrmModeModeinfo::from(mode);
             let dst = base.offset(i).ok_or(KernelError::BadAddress)?;
             write_arg(dst, &mode_info)?;
         }
@@ -687,11 +687,11 @@ fn handle_getconnector(
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_ADDFB
+/// Handle DRM_IOCTL_MODE_ADDFB
 fn handle_addfb(
     driver: &DrmCore,
     file_id: u64,
-    ptr: UserPtr<GfxModeFbCmd>,
+    ptr: UserPtr<DrmModeFbCmd>,
 ) -> Result<i64, KernelError> {
     let mut fb_cmd = read_arg(ptr)?;
     fb_cmd.fb_id = driver.add_fb(file_id, &fb_cmd)?;
@@ -700,18 +700,18 @@ fn handle_addfb(
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_RMFB
+/// Handle DRM_IOCTL_MODE_RMFB
 fn handle_rmfb(driver: &DrmCore, file_id: u64, ptr: UserPtr<u32>) -> Result<i64, KernelError> {
     let fb_id = read_arg(ptr)?;
     driver.rm_fb(file_id, fb_id)?;
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_CREATE_DUMB
+/// Handle DRM_IOCTL_MODE_CREATE_DUMB
 fn handle_create_dumb(
     driver: &DrmCore,
     file_id: u64,
-    ptr: UserPtr<GfxModeCreateDumb>,
+    ptr: UserPtr<DrmModeCreateDumb>,
 ) -> Result<i64, KernelError> {
     let mut create = read_arg(ptr)?;
     let dumb = driver.create_dumb(file_id, create.width, create.height, create.bpp)?;
@@ -724,11 +724,11 @@ fn handle_create_dumb(
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_MAP_DUMB
+/// Handle DRM_IOCTL_MODE_MAP_DUMB
 fn handle_map_dumb(
     driver: &DrmCore,
     file_id: u64,
-    ptr: UserPtr<GfxModeMapDumb>,
+    ptr: UserPtr<DrmModeMapDumb>,
 ) -> Result<i64, KernelError> {
     let mut map = read_arg(ptr)?;
     map.offset = driver.map_dumb(file_id, map.handle)?;
@@ -737,11 +737,11 @@ fn handle_map_dumb(
     Ok(0)
 }
 
-/// Handle GFX_IOCTL_MODE_DESTROY_DUMB
+/// Handle DRM_IOCTL_MODE_DESTROY_DUMB
 fn handle_destroy_dumb(
     driver: &DrmCore,
     file_id: u64,
-    ptr: UserPtr<GfxModeDestroyDumb>,
+    ptr: UserPtr<DrmModeDestroyDumb>,
 ) -> Result<i64, KernelError> {
     let destroy = read_arg(ptr)?;
     driver.destroy_dumb(file_id, destroy.handle)?;
@@ -755,7 +755,7 @@ const DRM_MODE_FB_DIRTY_ANNOTATE_COPY: u32 = 0x01;
 fn handle_dirtyfb(
     driver: &DrmCore,
     file_id: u64,
-    ptr: UserPtr<GfxModeFbDirtyCmd>,
+    ptr: UserPtr<DrmModeFbDirtyCmd>,
 ) -> Result<i64, KernelError> {
     let cmd = read_arg(ptr)?;
     if !driver.has_fb(file_id, cmd.fb_id) {
@@ -779,7 +779,7 @@ fn handle_dirtyfb(
     clips
         .try_reserve_exact(num_clips)
         .map_err(|_| KernelError::OutOfMemory)?;
-    let base = UserPtr::<GfxClipRect>::new(cmd.clips_ptr);
+    let base = UserPtr::<DrmClipRect>::new(cmd.clips_ptr);
     for i in 0..num_clips {
         let r = base
             .offset(i)
@@ -797,14 +797,14 @@ fn handle_dirtyfb(
     Ok(0)
 }
 
-/// Convert GfxModeModeinfo to GfxModeInfo
-fn modeinfo_to_drmmode(info: &GfxModeModeinfo) -> GfxModeInfo {
+/// Convert DrmModeModeinfo to DrmModeInfo
+fn modeinfo_to_drmmode(info: &DrmModeModeinfo) -> DrmModeInfo {
     // Extract name as string
     let name = core::str::from_utf8(until_nul(&info.name))
         .unwrap_or("")
         .to_string();
 
-    GfxModeInfo {
+    DrmModeInfo {
         clock: info.clock,
         hdisplay: u32::from(info.hdisplay),
         hsync_start: u32::from(info.hsync_start),
@@ -824,7 +824,7 @@ fn modeinfo_to_drmmode(info: &GfxModeModeinfo) -> GfxModeInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::core::{DrmConfig, HeadConfig, ScanoutOps, SgRun};
+    use crate::gfx::core::{DrmConfig, DrmHeadConfig, DrmSgEntry, ScanoutOps};
     use crate::gfx::fb::PixelFormat;
     use crate::uaccess::UserMem;
     use crate::util::pod::IntoBytes;
@@ -839,7 +839,7 @@ mod tests {
             _: u32,
             _: u32,
             _: PixelFormat,
-            _: &[SgRun],
+            _: &[DrmSgEntry],
         ) -> Result<(), KernelError> {
             Ok(())
         }
@@ -868,8 +868,8 @@ mod tests {
             date: String::from("20260101"),
             format: PixelFormat::Xrgb8888,
             heads: alloc::vec![
-                HeadConfig::virtual_head(0, 1920, 1080, 60),
-                HeadConfig::virtual_head(1, 1280, 720, 60),
+                DrmHeadConfig::virtual_head(0, 1920, 1080, 60),
+                DrmHeadConfig::virtual_head(1, 1280, 720, 60),
             ],
             attach_fbcon: false,
         };
@@ -882,7 +882,7 @@ mod tests {
         // Wrong magic ('T' instead of 'd') with nr=0x00 must not match VERSION
         assert_eq!(dispatch_ioctl(&d, 1, 0x5400, 0), Err(KernelError::NotTty));
         assert_eq!(dispatch_ioctl(&d, 1, 0x0000, 0), Err(KernelError::NotTty));
-        // Wrong struct size for GFX_IOCTL_VERSION
+        // Wrong struct size for DRM_IOCTL_VERSION
         let bad_size = (3 << 30) | ((b'd' as u32) << 8) | (8 << 16);
         assert_eq!(dispatch_ioctl(&d, 1, bad_size, 0), Err(KernelError::NotTty));
     }
@@ -891,14 +891,14 @@ mod tests {
     fn setcrtc_bounds_connectors_and_checks_pointer_overflow() {
         let d = test_drm_core();
         // Oversized count_connectors must fail InvalidArgument without allocating
-        let mut req = GfxModeCrtc {
+        let mut req = DrmModeCrtc {
             count_connectors: u32::MAX,
             set_connectors_ptr: 0x1000,
             ..Default::default()
         };
         let m = UserMem::with(req.as_bytes(), 0);
         assert_eq!(
-            dispatch_ioctl(&d, 1, GFX_IOCTL_MODE_SETCRTC, m.addr()),
+            dispatch_ioctl(&d, 1, DRM_IOCTL_MODE_SETCRTC, m.addr()),
             Err(KernelError::InvalidArgument)
         );
 
@@ -907,7 +907,7 @@ mod tests {
         req.set_connectors_ptr = u64::MAX - 2;
         let m2 = UserMem::with(req.as_bytes(), 0);
         assert_eq!(
-            dispatch_ioctl(&d, 1, GFX_IOCTL_MODE_SETCRTC, m2.addr()),
+            dispatch_ioctl(&d, 1, DRM_IOCTL_MODE_SETCRTC, m2.addr()),
             Err(KernelError::BadAddress)
         );
 
@@ -915,14 +915,14 @@ mod tests {
         let expected = d.get_resources(1).connector_ids;
         assert_eq!(expected.len(), 2);
         let ids = UserMem::zeroed(8);
-        let res = GfxModeCardRes {
+        let res = DrmModeCardRes {
             connector_id_ptr: ids.addr(),
             count_connectors: 2,
             ..Default::default()
         };
         let mr = UserMem::with(res.as_bytes(), 0);
         assert_eq!(
-            dispatch_ioctl(&d, 1, GFX_IOCTL_MODE_GETRESOURCES, mr.addr()),
+            dispatch_ioctl(&d, 1, DRM_IOCTL_MODE_GETRESOURCES, mr.addr()),
             Ok(0)
         );
         assert_eq!(ids.get::<u32>(0), expected[0]);
