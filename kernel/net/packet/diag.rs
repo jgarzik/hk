@@ -142,7 +142,7 @@ impl PacketSock {
                 nb.put_u32(PACKET_DIAG_FANOUT, v)?;
             }
             if want(SHOW_MEMINFO) {
-                let m = SkMemInfo::of(&self.sk, self.rxq.rmem(), 0);
+                let m = SkMemInfo::of(&self.sk, self.sk.rmem(), 0);
                 nb.put(PACKET_DIAG_MEMINFO, m.as_bytes())?;
             }
             if want(SHOW_FILTER) {

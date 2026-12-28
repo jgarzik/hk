@@ -135,7 +135,7 @@ fn has_room(m: &PacketSock, truesize: usize) -> Room {
         m.ring_room()
     } else {
         let rcvbuf = i64::from(m.sk.rcvbuf());
-        let avail = rcvbuf - m.rxq.rmem() as i64 - truesize as i64;
+        let avail = rcvbuf - m.sk.rmem() as i64 - truesize as i64;
         if avail > rcvbuf >> 2 {
             Room::Normal
         } else if avail > 0 {

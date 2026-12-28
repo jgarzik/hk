@@ -836,11 +836,6 @@ impl<P: ListPtr<Target = SkBuff>> SkbQueue<P> {
         self.q.lock()
     }
 
-    /// The first skb, taken off (Linux skb_dequeue)
-    pub fn dequeue(&self) -> Option<P> {
-        self.q.lock().pop_front()
-    }
-
     /// Whether the queue is empty (Linux skb_queue_empty_lockless: a
     /// hint unless the caller orders it with the queueing)
     pub fn is_empty(&self) -> bool {
@@ -882,10 +877,25 @@ impl SkbOwnedQueue {
         }
     }
 
+    /// Construct an empty queue whose spinlock uses `class` for lockdep
+    /// (e.g. per-family `sk_rxq` classes on `Sock`).
+    pub fn new_with_class(class: crate::sync::lockdep::Class) -> Self {
+        Self {
+            q: Spinlock::new_with_class(OwnedList::new(), class),
+        }
+    }
+
     /// Take the lock for several steps (`push_back`, `len`, a walk)
     #[track_caller]
     pub fn lock(&self) -> SpinlockGuard<'_, OwnedList<SkbOwned>> {
         self.q.lock()
+    }
+
+    /// Splice out every queued skb so callers can inspect and drop them
+    /// outside the queue lock (Linux `skb_queue_splice_init`).
+    pub fn purge(&self) -> OwnedList<SkbOwned> {
+        let empty = OwnedList::new();
+        core::mem::replace(&mut *self.q.lock(), empty)
     }
 
     /// The first skb, taken off (Linux skb_dequeue)
@@ -985,7 +995,7 @@ mod tests {
             q.lock().push_back(skb(n));
         }
         assert_eq!(q.lock().len(), 5);
-        assert_eq!(q.dequeue().map(|s| s.len()), Some(1));
+        assert_eq!(q.lock().pop_front().map(|s| s.len()), Some(1));
         let mut gone: SkbHead<Box<SkBuff>> = SkbHead::new();
         q.lock()
             .drain_if(|s| s.len() % 2 == 0, |s| gone.push_back(s));

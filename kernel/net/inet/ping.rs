@@ -10,7 +10,7 @@
 //! the kernel writes it into every request, and echo replies are demultiplexed
 //! by `(net, family, ident)` (plus bound address and device).
 //! Both families share one family-aware RCU hash table (`PING_TABLE`) and
-//! zero-copy `dgram::RxQueue` delivery (with `filter_trim_cap`, receive memory
+//! zero-copy delivery onto `Sock.rxq` (with `filter_trim_cap`, receive memory
 //! accounting, and timestamps).
 //!
 //! ## Locking (thread context only)
@@ -19,7 +19,7 @@
 //! bind/connect/autobind/disconnect, socket calls only) -> `PING_TABLE.lock`
 //! (spin, Linux `ping_table.lock`, one for every namespace and family:
 //! identifier search and insert, removal, chain writes) -> `Inet.addr`;
-//! `RxQueue` and `Sock.errq` are separate leaves. Receive
+//! `Sock.rxq` and `Sock.errq` are separate leaves. Receive
 //! and error lookups walk a chain under RCU, take a reference to the match
 //! under the guard and queue after dropping it. A socket's table reference is
 //! released a grace period after it leaves (Linux `SOCK_RCU_FREE`), possibly
@@ -32,7 +32,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::core::csum::{csum, finish};
-use crate::net::core::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::dgram::{self, DeliverProto};
 use crate::net::core::skb::SkBuff;
 use crate::net::core::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP};
@@ -80,7 +80,6 @@ struct PingSock {
     /// Socket lock (Linux `lock_sock`, which sleeps)
     op: crate::sync::Mutex<PingOp>,
     connected: AtomicBool,
-    rxq: RxQueue,
     me: Weak<PingSock>,
     /// Link on its identifier chain (Linux `sk_node`)
     node: HNode,
@@ -121,7 +120,6 @@ fn create_v4_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
         inet6: None,
         op: crate::sync::Mutex::new(PingOp { hashed: false }),
         connected: AtomicBool::new(false),
-        rxq: RxQueue::default(),
         me: me.clone(),
         node: HNode::new(),
         rcu: RcuPuts::new(),
@@ -149,7 +147,6 @@ fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
         inet6: Some(inet6),
         op: crate::sync::Mutex::new(PingOp { hashed: false }),
         connected: AtomicBool::new(false),
-        rxq: RxQueue::default(),
         me: me.clone(),
         node: HNode::new(),
         rcu: RcuPuts::new(),
@@ -538,7 +535,7 @@ impl ProtoOps for PingSock {
             self.unhash_locked(&mut g);
         }
         self.sk.set_shutdown(SHUTDOWN_MASK);
-        self.rxq.clear();
+        self.sk.rxq_purge();
         self.sk.purge_err();
         // Linux sk_common_release's sock_put: the last reference
         self.sk.free();
@@ -676,11 +673,11 @@ impl ProtoOps for PingSock {
     }
 
     fn poll(&self) -> u16 {
-        dgram::poll(&self.sk, self.rxq.readable())
+        dgram::poll(&self.sk, !self.sk.rxq_is_empty())
     }
 
     fn inq(&self) -> usize {
-        self.rxq.inq()
+        self.sk.rxq_inq()
     }
 
     fn shutdown(&self, how: i32) -> Result<(), KernelError> {
@@ -761,7 +758,7 @@ impl ProtoOps for PingSock {
                 }),
             };
         }
-        let Some(d) = self.rxq.recv(&self.sk, flags)? else {
+        let Some(d) = self.sk.rxq_recv(flags, true)? else {
             return Ok(0);
         };
         // Linux ping_recvmsg returns what it copied for IPv4, MSG_TRUNC or not;
@@ -862,7 +859,7 @@ pub fn proc_net_icmp(
                 a.dport,
                 st,
                 0,
-                s.rxq.rmem(),
+                s.sk.rmem(),
                 0,
                 0,
                 0,
@@ -972,7 +969,7 @@ fn ping_lookup(
     Some(s.get())
 }
 
-/// Shared IPv4/IPv6 echo-reply delivery onto `dgram::RxQueue` (Linux
+/// Shared IPv4/IPv6 echo-reply delivery onto `Sock.rxq` (Linux
 /// `ping_rcv` -> `ping_queue_rcv_skb` -> `sock_queue_rcv_skb`).
 fn ping_rcv_common(net: &NetNamespace, family: Family, skb: &SkBuff) {
     if skb.len() < HDR {
@@ -999,7 +996,7 @@ fn ping_rcv_common(net: &NetNamespace, family: Family, skb: &SkBuff) {
     // A clone that cannot be allocated drops the reply (Linux ping_rcv:
     // skb_clone(GFP_ATOMIC) failure)
     if let Some(c) = skb.clone_arc_gfp(Gfp::ATOMIC) {
-        let _ = s.rxq.enqueue_arc(&s.sk, c, info, 0, 1);
+        let _ = dgram::enqueue_arc(&s.sk, c, info, 0, 1);
     }
 }
 
@@ -1162,23 +1159,22 @@ mod tests {
         // seq=6 -> dropped by cBPF filter, rmem unchanged, drops unchanged.
         let blocked = make_echo6_reply(src, dst, 0x2233, 6, b"no");
         ping6_rcv(&net, &blocked);
-        assert!(!s.rxq.readable());
-        assert_eq!(s.rxq.rmem(), 0);
+        assert!(s.sk.rxq_is_empty());
+        assert_eq!(s.sk.rmem(), 0);
         assert_eq!(s.sk.drops.load(Ordering::Relaxed), 0);
 
         // seq=7 -> accepted, charged to rmem, carries RxInfo with hop_limit=42.
         let passed = make_echo6_reply(src, dst, 0x2233, 7, b"ok!!");
         ping6_rcv(&net, &passed);
-        assert!(s.rxq.readable());
-        assert_eq!(s.rxq.inq(), ICMPV6_HLEN + 4);
-        assert!(s.rxq.rmem() >= passed.truesize());
+        assert!(!s.sk.rxq_is_empty());
+        assert_eq!(s.sk.rxq_inq(), ICMPV6_HLEN + 4);
+        assert!(s.sk.rmem() >= passed.truesize());
 
-        let got = s
-            .rxq
-            .recv(&s.sk, crate::net::msg::MSG_DONTWAIT)
-            .unwrap()
-            .unwrap();
-        assert_eq!(s.rxq.rmem(), 0);
+        let got =
+            s.sk.rxq_recv(crate::net::msg::MSG_DONTWAIT, true)
+                .unwrap()
+                .unwrap();
+        assert_eq!(s.sk.rmem(), 0);
         if let crate::net::core::skb::SkbCb::Inet(cb) = got.cb {
             assert_eq!(cb.info.saddr, IpAddr::V6(src));
             assert_eq!(cb.info.daddr, IpAddr::V6(dst));
@@ -1233,9 +1229,9 @@ mod tests {
         // IPv6 reply in net_a reaches only v6_a.
         let r6 = make_echo6_reply(Ipv6Addr::LOOPBACK, Ipv6Addr::LOOPBACK, 0x4455, 1, b"v6");
         ping6_rcv(&net_a, &r6);
-        assert!(v6_a.rxq.readable());
-        assert!(!v4_a.rxq.readable());
-        assert!(!v6_b.rxq.readable());
+        assert!(!v6_a.sk.rxq_is_empty());
+        assert!(v4_a.sk.rxq_is_empty());
+        assert!(v6_b.sk.rxq_is_empty());
 
         // IPv4 reply in net_a reaches only v4_a.
         let r4 = make_echo4_reply(
@@ -1246,8 +1242,8 @@ mod tests {
             b"v4",
         );
         ping_rcv(&net_a, &r4);
-        assert!(v4_a.rxq.readable());
-        assert!(!v6_b.rxq.readable());
+        assert!(!v4_a.sk.rxq_is_empty());
+        assert!(v6_b.sk.rxq_is_empty());
 
         // /proc/net/icmp only reports IPv4 ping sockets in net_a.
         let icmp_proc = alloc::string::String::from_utf8(
@@ -1263,7 +1259,7 @@ mod tests {
         v6_dup.release();
     }
 
-    /// Zero-copy `dgram::RxQueue` charges `truesize` and enforces `SO_RCVBUF`
+    /// Zero-copy `Sock.rxq` charges `truesize` and enforces `SO_RCVBUF`
     /// overflow drops for IPv6 ping sockets.
     #[test]
     fn ipv6_ping_rxq_rmem_accounting_and_overflow() {
@@ -1277,16 +1273,16 @@ mod tests {
         let skb = make_echo6_reply(Ipv6Addr::LOOPBACK, Ipv6Addr::LOOPBACK, 0x7788, 1, &big);
 
         ping6_rcv(&net, &skb);
-        let charged = s.rxq.rmem();
+        let charged = s.sk.rmem();
         assert!(charged > s.sk.rcvbuf() as usize);
         assert_eq!(s.sk.drops.load(Ordering::Relaxed), 0);
 
         ping6_rcv(&net, &skb);
-        assert_eq!(s.rxq.rmem(), charged);
+        assert_eq!(s.sk.rmem(), charged);
         assert_eq!(s.sk.drops.load(Ordering::Relaxed), 1);
 
         s.release();
-        assert_eq!(s.rxq.rmem(), 0);
+        assert_eq!(s.sk.rmem(), 0);
     }
 
     /// IPv6 ping sockets store addresses, identifier, and locks directly in
@@ -1377,7 +1373,7 @@ mod tests {
             Ok(echo.len())
         );
         crate::net::core::dev::netif_rx_flush_local();
-        assert!(!s.rxq.readable());
+        assert!(s.sk.rxq_is_empty());
 
         // Pending socket error is returned and cleared by sendmsg6 (take_err).
         s.sk.set_err(KernelError::HostUnreachable);

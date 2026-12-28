@@ -1074,6 +1074,12 @@ impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> OwnedList<A, P> {
     }
 }
 
+impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> Drop for OwnedList<A, P> {
+    fn drop(&mut self) {
+        while self.pop_front().is_some() {}
+    }
+}
+
 impl<A: OwnerAdapter, P: RefPtr<Target = A::Item>> Default for OwnedList<A, P> {
     fn default() -> Self {
         Self::new()

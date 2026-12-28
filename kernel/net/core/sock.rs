@@ -172,6 +172,11 @@ pub struct Sock {
     pub cred: Arc<Cred>,
     /// Readers, writers, connect/accept waiters and pollers
     pub wq: WaitQueue,
+    /// Receive queue (Linux `sk_receive_queue`), with a per-family lockdep
+    /// class (`sk_rxq`, matching Linux `af_family_slock_keys` separation).
+    pub rxq: crate::net::core::skb::SkbOwnedQueue,
+    /// Receive buffer bytes charged (Linux `sk_rmem_alloc`).
+    rmem_alloc: AtomicUsize,
     /// Pending error (positive errno; SO_ERROR reads and clears)
     err: AtomicI32,
     shutdown: AtomicU8,
@@ -306,6 +311,10 @@ impl Sock {
             net,
             cred,
             wq: WaitQueue::new(),
+            rxq: crate::net::core::skb::SkbOwnedQueue::new_with_class(
+                crate::sync::lockdep::Class::from_named("sk_rxq", u64::from(family)),
+            ),
+            rmem_alloc: AtomicUsize::new(0),
             err: AtomicI32::new(0),
             shutdown: AtomicU8::new(0),
             rcvbuf: AtomicU32::new(BUF_DEFAULT),
@@ -380,6 +389,110 @@ impl Sock {
         // Linux sk_clone_lock: accepted child inherits listener's filter.
         *s.filter.get_mut() = p.filter.read().clone();
         s
+    }
+
+    /// Receive buffer bytes charged (Linux `sk_rmem_alloc`).
+    pub fn rmem(&self) -> usize {
+        self.rmem_alloc.load(Ordering::Relaxed)
+    }
+
+    /// Receive buffer bytes charged with `Acquire` ordering (for admission checks).
+    pub fn rmem_acquire(&self) -> usize {
+        self.rmem_alloc.load(Ordering::Acquire)
+    }
+
+    /// Charge `n` bytes to `sk_rmem_alloc`, returning the previous count.
+    pub fn rmem_add(&self, n: usize) -> usize {
+        self.rmem_alloc.fetch_add(n, Ordering::AcqRel)
+    }
+
+    /// Uncharge `n` bytes from `sk_rmem_alloc`.
+    pub fn rmem_sub(&self, n: usize) {
+        self.rmem_alloc.fetch_sub(n, Ordering::AcqRel);
+    }
+
+    /// True if `self.rxq` holds no queued skbs.
+    pub fn rxq_is_empty(&self) -> bool {
+        self.rxq.is_empty()
+    }
+
+    /// Payload length of the first skb on `self.rxq` (Linux `first_packet_length`).
+    pub fn rxq_inq(&self) -> usize {
+        self.rxq
+            .lock()
+            .first()
+            .map_or(0, crate::net::core::skb::SkBuff::len)
+    }
+
+    /// Whether `rmem_alloc < rcvbuf` (Linux `packet_rcv` / netlink admission check).
+    pub fn rxq_has_room(&self) -> bool {
+        self.rmem_acquire() < self.rcvbuf() as usize
+    }
+
+    /// Charge `skb.truesize()` to `rmem_alloc`, append `skb` to `self.rxq`,
+    /// and wake readers (`data_ready`).
+    pub fn rxq_push(&self, skb: Arc<crate::net::core::skb::SkBuff>) {
+        self.rmem_add(skb.truesize());
+        self.rxq_enqueue_charged(skb);
+    }
+
+    /// Append an already-charged `skb` to `self.rxq` and wake readers (`data_ready`).
+    pub fn rxq_enqueue_charged(&self, skb: Arc<crate::net::core::skb::SkBuff>) {
+        self.rxq.lock().push_back(skb);
+        self.data_ready();
+    }
+
+    /// Dequeue the front skb (uncharging its `truesize`), or return a cloned
+    /// reference without removing it when `peek` is true.
+    pub fn rxq_dequeue(&self, peek: bool) -> Option<Arc<crate::net::core::skb::SkBuff>> {
+        if peek {
+            return self.rxq.peek();
+        }
+        let skb = self.rxq.dequeue()?;
+        self.rmem_sub(skb.truesize());
+        Some(skb)
+    }
+
+    /// Purge all queued skbs, uncharging the exact sum of their `truesize`s
+    /// and dropping the skbs outside the queue lock.
+    pub fn rxq_purge(&self) {
+        let q = self.rxq.purge();
+        let n: usize = q.iter().map(crate::net::core::skb::SkBuff::truesize).sum();
+        if n != 0 {
+            self.rmem_sub(n);
+        }
+        drop(q);
+    }
+
+    /// Wait for and dequeue (or peek) one datagram from `self.rxq` (Linux
+    /// `__skb_recv_datagram`): returns any pending socket error first,
+    /// `WouldBlock` on non-blocking/timeout, or `Ok(None)` when `check_shutdown`
+    /// is true and `RCV_SHUTDOWN` is set.
+    pub fn rxq_recv(
+        &self,
+        flags: i32,
+        check_shutdown: bool,
+    ) -> Result<Option<Arc<crate::net::core::skb::SkBuff>>, KernelError> {
+        let mut timeo = self.rcv_timeo(flags & crate::net::msg::MSG_DONTWAIT != 0);
+        loop {
+            if let Some(e) = self.take_err() {
+                return Err(e);
+            }
+            if let Some(skb) = self.rxq_dequeue(flags & crate::net::msg::MSG_PEEK != 0) {
+                return Ok(Some(skb));
+            }
+            if timeo == 0 {
+                return Err(KernelError::WouldBlock);
+            }
+            if check_shutdown && self.shutdown() & RCV_SHUTDOWN != 0 {
+                return Ok(None);
+            }
+            timeo = self.wait(timeo, || {
+                !self.rxq_is_empty()
+                    || self.has_err()
+                    || (check_shutdown && self.shutdown() & RCV_SHUTDOWN != 0)
+            })?;
+        }
     }
 
     /// Clone the attached socket filter, if any, without holding the lock
@@ -1404,5 +1517,63 @@ mod tests {
             unix_only(AF_NETLINK),
             Err(KernelError::OperationNotSupported)
         );
+    }
+
+    /// Shared `Sock.rxq` + `Sock.rmem_alloc`: push, peek, dequeue, and purge
+    /// account `truesize` accurately and leave zero leaked bytes.
+    #[test]
+    fn rxq_push_peek_dequeue_purge() {
+        crate::net::core::netns::net_ns_init();
+        let net = crate::net::NetNamespace::create(crate::ns::init_user_ns()).unwrap();
+        let sk = Sock::with_cred(
+            net,
+            AF_INET,
+            crate::net::socket::SOCK_DGRAM,
+            0,
+            Arc::new(Cred::root()),
+        );
+        assert!(sk.rxq_is_empty());
+        assert_eq!(sk.rmem(), 0);
+        assert_eq!(sk.rxq_inq(), 0);
+
+        let make = |n: usize| {
+            let mut s = crate::net::core::skb::SkBuff::alloc(
+                0,
+                n,
+                crate::mm::alloc::page_alloc::Gfp::KERNEL,
+            )
+            .unwrap();
+            s.put(n).unwrap().fill(0xab);
+            Arc::new(*s)
+        };
+
+        let a = make(16);
+        let b = make(32);
+        let ta = a.truesize();
+        let tb = b.truesize();
+
+        sk.rxq_push(a);
+        sk.rxq_push(b);
+        assert!(!sk.rxq_is_empty());
+        assert_eq!(sk.rxq_inq(), 16);
+        assert_eq!(sk.rmem(), ta + tb);
+
+        // Peek leaves the skb queued and preserves rmem.
+        let p = sk.rxq_dequeue(true).unwrap();
+        assert_eq!(p.len(), 16);
+        assert_eq!(sk.rmem(), ta + tb);
+        drop(p);
+
+        // Dequeue pops front and uncharges its truesize.
+        let d = sk.rxq_dequeue(false).unwrap();
+        assert_eq!(d.len(), 16);
+        assert_eq!(sk.rmem(), tb);
+        assert_eq!(sk.rxq_inq(), 32);
+
+        // Purge drains remaining skbs and uncharges back to 0.
+        sk.rxq_purge();
+        assert!(sk.rxq_is_empty());
+        assert_eq!(sk.rmem(), 0);
+        assert_eq!(sk.rxq_inq(), 0);
     }
 }

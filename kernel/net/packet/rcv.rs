@@ -8,7 +8,7 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::net::core::skb::{SkBuff, SkbCb, SkbQueue};
+use crate::net::core::skb::{SkBuff, SkbCb};
 use crate::util::kalloc::try_arc_gfp;
 use crate::util::rculist::RcuList;
 
@@ -19,7 +19,7 @@ use crate::net::core::dev::Tap;
 use crate::net::core::skb_data::View;
 use crate::net::core::sock::Sock;
 use crate::net::ethernet::{ETH_HLEN, PktType};
-use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
+use crate::net::msg::{MSG_TRUNC, RecvMsg};
 use crate::net::socket::SOCK_RAW;
 use crate::util::error::KernelError;
 
@@ -126,110 +126,22 @@ pub(super) fn csum_status(t: &Tap<'_>) -> u32 {
     }
 }
 
-/// A socket's receive queue, bounded by SO_RCVBUF: the copied frames
-/// as skbs, each wrapped in an `Arc` (Linux skb->users) before the
-/// lock, so queueing allocates nothing and MSG_PEEK takes a reference
-/// under the lock and copies after it
-pub struct PktQueue {
-    q: SkbQueue,
-    rmem: AtomicUsize,
-}
-
-impl Default for PktQueue {
-    fn default() -> Self {
-        Self::new()
+/// Linux `datagram_poll` (no shutdown on packet sockets), `writable` with
+/// room in the send buffer; without, the write-space `SIGIO` is armed.
+pub fn poll(sk: &Sock, writable: bool) -> u16 {
+    let mut mask = 0;
+    if writable {
+        mask |= POLLOUT | POLLWRNORM | POLLWRBAND;
+    } else {
+        sk.set_nospace();
     }
-}
-
-impl PktQueue {
-    #[track_caller]
-    pub const fn new() -> Self {
-        Self {
-            q: SkbQueue::new(),
-            rmem: AtomicUsize::new(0),
-        }
+    if sk.err_pending() {
+        mask |= POLLERR;
     }
-
-    /// Room for another frame (Linux packet_rcv: admit while rmem <
-    /// rcvbuf, checked before the copy is made)
-    pub(super) fn has_room(&self, sk: &Sock) -> bool {
-        self.rmem.load(Ordering::Acquire) < sk.rcvbuf() as usize
+    if !sk.rxq_is_empty() {
+        mask |= POLLIN | POLLRDNORM;
     }
-
-    pub(super) fn enqueue(&self, sk: &Sock, skb: Arc<SkBuff>) {
-        self.rmem.fetch_add(skb.truesize(), Ordering::AcqRel);
-        self.q.lock().push_back(skb);
-        sk.data_ready();
-    }
-
-    fn readable(&self) -> bool {
-        !self.q.is_empty()
-    }
-
-    fn dequeue(&self, peek: bool) -> Option<Arc<SkBuff>> {
-        if peek {
-            return self.q.peek();
-        }
-        let skb = self.q.dequeue()?;
-        self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
-        Some(skb)
-    }
-
-    /// Length of the next frame (SIOCINQ)
-    pub fn inq(&self) -> usize {
-        self.q.lock().front().map_or(0, SkBuff::len)
-    }
-
-    pub fn rmem(&self) -> usize {
-        self.rmem.load(Ordering::Relaxed)
-    }
-
-    /// Purge the queue, uncharging exactly what it held (a concurrent
-    /// enqueue charges before it pushes, a dequeue uncharges after it
-    /// pops: zeroing the counter would let them skew it); the frames are
-    /// freed after the lock
-    pub fn clear(&self) {
-        let q = self.q.purge();
-        let n: usize = q.iter().map(SkBuff::truesize).sum();
-        self.rmem.fetch_sub(n, Ordering::AcqRel);
-    }
-
-    /// Wait for a frame (Linux __skb_recv_datagram: a pending error
-    /// first, EAGAIN when non-blocking or on timeout)
-    pub fn recv(&self, sk: &Sock, flags: i32) -> Result<Arc<SkBuff>, KernelError> {
-        let mut timeo = sk.rcv_timeo(flags & MSG_DONTWAIT != 0);
-        loop {
-            if let Some(e) = sk.take_err() {
-                return Err(e);
-            }
-            if let Some(f) = self.dequeue(flags & MSG_PEEK != 0) {
-                return Ok(f);
-            }
-            if timeo == 0 {
-                return Err(KernelError::WouldBlock);
-            }
-            timeo = sk.wait(timeo, || self.readable() || sk.has_err())?;
-        }
-    }
-
-    /// Linux datagram_poll (no shutdown on packet sockets), `writable`
-    /// with room in the send buffer; without, the write-space SIGIO is
-    /// armed
-    pub fn poll(&self, sk: &Sock, writable: bool) -> u16 {
-        let mut mask = 0;
-        if writable {
-            mask |= POLLOUT | POLLWRNORM | POLLWRBAND;
-        } else {
-            sk.set_nospace();
-        }
-        if sk.err_pending() {
-            mask |= POLLERR;
-        }
-        if self.readable() {
-            mask |= POLLIN | POLLRDNORM;
-        }
-        mask
-    }
+    mask
 }
 
 /// Copy a frame into a receive request (Linux packet_recvmsg): data
@@ -400,7 +312,7 @@ impl PacketSock {
             return self.tpacket_rcv(t, proto, data, snap);
         }
         let sll = self.rx_sll(t, proto);
-        if !self.rxq.has_room(&self.sk) {
+        if !self.sk.rxq_has_room() {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             self.drops.fetch_add(1, Ordering::Relaxed);
             return;
@@ -424,7 +336,7 @@ impl PacketSock {
         // Counted before anyone can receive it (Linux: both under the
         // queue's lock)
         self.packets.fetch_add(1, Ordering::Release);
-        self.rxq.enqueue(&self.sk, skb);
+        self.sk.rxq_push(skb);
     }
 }
 
@@ -483,7 +395,7 @@ pub fn proc_net_packet(
             num,
             ifindex,
             u8::from(num != 0),
-            s.rxq.rmem(),
+            s.sk.rmem(),
             s.sk.cred.fsuid,
             s.sk.ino.load(Ordering::Acquire),
         );
@@ -503,11 +415,10 @@ mod tests {
         let cred = alloc::sync::Arc::new(crate::task::Cred::root());
         let net = crate::net::core::netns::init_net_ns();
         let sk = Sock::with_cred(net, AF_PACKET, SOCK_RAW, 0, cred);
-        let q = PktQueue::new();
         let out = POLLOUT | POLLWRNORM | POLLWRBAND;
-        assert_eq!(q.poll(&sk, true), out);
+        assert_eq!(poll(&sk, true), out);
         assert!(!sk.nospace());
-        assert_eq!(q.poll(&sk, false), 0);
+        assert_eq!(poll(&sk, false), 0);
         assert!(sk.nospace());
     }
 }

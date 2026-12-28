@@ -87,7 +87,7 @@ impl PacketSock {
             }
             snap = snap.min(res as usize);
         }
-        if !self.rxq.has_room(&self.sk) {
+        if !self.sk.rxq_has_room() {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -105,7 +105,7 @@ impl PacketSock {
             self.sk.drops.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        self.rxq.enqueue(&self.sk, skb);
+        self.sk.rxq_push(skb);
     }
 
     /// Linux packet_sendmsg_spkt: a whole frame to the device named in

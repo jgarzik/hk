@@ -1,27 +1,17 @@
-//! Datagram receive queue shared by ping and raw sockets (Linux
-//! net/core/datagram.c + the sk_receive_queue/sk_rmem_alloc parts of
-//! sock.c)
-//!
-//! ## Locking
-//!
-//! `RxQueue.q` is an `SkbQueue` (its spin lock a leaf, thread only:
-//! softnet enqueue, recvmsg). A datagram is the received skb itself,
-//! wrapped in an `Arc` (Linux skb->users) before the lock is taken, so
-//! queueing allocates nothing; MSG_PEEK takes a reference under the
-//! lock and copies after it. The socket is woken after it is dropped,
-//! and skbs taken off are dropped after it too.
+//! Datagram receive helpers shared by ping, raw, and UDP sockets (Linux
+//! `net/core/datagram.c` + `sock_queue_rcv_skb`).
 
 use alloc::sync::Arc;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::Ordering;
 
 use crate::io::poll::{
     POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP, POLLRDNORM, POLLWRBAND, POLLWRNORM,
 };
-use crate::net::core::skb::{InetCb, NetMeta, SkBuff, SkbCb, SkbQueue};
+use crate::net::core::skb::{InetCb, NetMeta, SkBuff, SkbCb};
 use crate::net::core::sock::{RCV_SHUTDOWN, SHUTDOWN_MASK, SO_RXQ_OVFL, SOL_SOCKET, Sock, sf};
 use crate::net::inet::af_inet::{self, Inet};
 use crate::net::inet6::af_inet6::{self, Inet6};
-use crate::net::msg::{MSG_DONTWAIT, MSG_PEEK, MSG_TRUNC, RecvMsg};
+use crate::net::msg::{MSG_TRUNC, RecvMsg};
 use crate::net::{EtherType, IpAddr, Ipv4Addr, Ipv6Addr};
 use crate::util::error::KernelError;
 
@@ -137,18 +127,6 @@ pub enum QueueErr {
     NoMem,
 }
 
-/// A socket's receive queue, bounded by SO_RCVBUF
-pub struct RxQueue {
-    q: SkbQueue,
-    rmem: AtomicUsize,
-}
-
-impl Default for RxQueue {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 /// EtherType value passed to `Sock::filter_trim_cap` for a datagram's address family.
 #[inline]
 fn filter_protocol(info: &RxInfo) -> u16 {
@@ -158,110 +136,37 @@ fn filter_protocol(info: &RxInfo) -> u16 {
     }
 }
 
-impl RxQueue {
-    #[track_caller]
-    pub const fn new() -> Self {
-        Self {
-            q: SkbQueue::new(),
-            rmem: AtomicUsize::new(0),
-        }
+/// Filter, prepare, charge, and queue an unshared `Arc<SkBuff>` onto `sk.rxq`
+/// (Linux `sock_queue_rcv_skb` / `sk_filter_trim_cap`).
+///
+/// Runs any attached classic/eBPF socket filter (`SO_ATTACH_FILTER` /
+/// `SO_ATTACH_BPF`) before checking `SO_RCVBUF`, charges `truesize` to
+/// `sk.rmem_alloc`, stamps arrival time, and wakes the socket. Returns
+/// `Ok(true)` if queued, `Ok(false)` if dropped by the socket filter, or
+/// `Err(QueueErr::RcvBuf)` on receive-buffer overflow.
+pub fn enqueue_arc(
+    sk: &Sock,
+    mut skb: Arc<SkBuff>,
+    info: RxInfo,
+    sport: u16,
+    cap: usize,
+) -> Result<bool, QueueErr> {
+    let s = Arc::get_mut(&mut skb).expect("enqueue_arc: unshared skb");
+    if !sk.filter_trim_cap(s, cap, filter_protocol(&info)) {
+        return Ok(false);
     }
-
-    /// Filter, prepare, charge, and queue an unshared `Arc<SkBuff>` built in
-    /// place via [`SkBuff::clone_arc_gfp`] (Linux `sock_queue_rcv_skb` /
-    /// `sk_filter_trim_cap`).
-    ///
-    /// Runs any attached classic/eBPF socket filter (`SO_ATTACH_FILTER` /
-    /// `SO_ATTACH_BPF`) before checking `SO_RCVBUF`, charges `truesize` to
-    /// `rmem`, stamps arrival time, and wakes the socket. Returns `Ok(true)` if
-    /// queued, `Ok(false)` if dropped by the socket filter, or `Err(QueueErr)`
-    /// on receive-buffer overflow.
-    pub fn enqueue_arc(
-        &self,
-        sk: &Sock,
-        mut skb: Arc<SkBuff>,
-        info: RxInfo,
-        sport: u16,
-        cap: usize,
-    ) -> Result<bool, QueueErr> {
-        let s = Arc::get_mut(&mut skb).expect("enqueue_arc: unshared skb");
-        if !sk.filter_trim_cap(s, cap, filter_protocol(&info)) {
-            return Ok(false);
-        }
-        if self.rmem.load(Ordering::Acquire) > sk.rcvbuf() as usize {
-            sk.drops.fetch_add(1, Ordering::Relaxed);
-            return Err(QueueErr::RcvBuf);
-        }
-        prepare(s, info, sport);
-        s.dropcount = sk.drops.load(Ordering::Relaxed);
-        s.dev = None;
-        if s.tstamp == 0 {
-            s.tstamp = now();
-        }
-        let size = s.truesize();
-        self.rmem.fetch_add(size, Ordering::AcqRel);
-        self.q.lock().push_back(skb);
-        sk.data_ready();
-        Ok(true)
+    if sk.rmem_acquire() > sk.rcvbuf() as usize {
+        sk.drops.fetch_add(1, Ordering::Relaxed);
+        return Err(QueueErr::RcvBuf);
     }
-
-    pub fn readable(&self) -> bool {
-        !self.q.is_empty()
+    prepare(s, info, sport);
+    s.dropcount = sk.drops.load(Ordering::Relaxed);
+    s.dev = None;
+    if s.tstamp == 0 {
+        s.tstamp = now();
     }
-
-    /// Next datagram: taken off, or a reference left queued if `peek`
-    fn dequeue(&self, peek: bool) -> Option<Arc<SkBuff>> {
-        if peek {
-            return self.q.peek();
-        }
-        let skb = self.q.dequeue()?;
-        self.rmem.fetch_sub(skb.truesize(), Ordering::AcqRel);
-        Some(skb)
-    }
-
-    /// Payload length of the first datagram (Linux first_packet_length)
-    pub fn inq(&self) -> usize {
-        self.q.lock().front().map_or(0, SkBuff::len)
-    }
-
-    /// Bytes charged (Linux sk_rmem_alloc)
-    pub fn rmem(&self) -> usize {
-        self.rmem.load(Ordering::Relaxed)
-    }
-
-    /// Purge the queue, uncharging exactly what it held (a concurrent
-    /// enqueue charges before it pushes, a dequeue uncharges after it
-    /// pops: zeroing the counter would let them skew it); the skbs are
-    /// dropped after the lock
-    pub fn clear(&self) {
-        let q = self.q.purge();
-        let n: usize = q.iter().map(SkBuff::truesize).sum();
-        self.rmem.fetch_sub(n, Ordering::AcqRel);
-    }
-
-    /// Wait for a datagram (Linux __skb_recv_datagram): a pending error
-    /// first; non-blocking: EAGAIN; blocking after SHUT_RD: None (recv
-    /// returns 0); timeout EAGAIN; signals per `Sock::wait`
-    pub fn recv(&self, sk: &Sock, flags: i32) -> Result<Option<Arc<SkBuff>>, KernelError> {
-        let mut timeo = sk.rcv_timeo(flags & MSG_DONTWAIT != 0);
-        loop {
-            if let Some(e) = sk.take_err() {
-                return Err(e);
-            }
-            if let Some(d) = self.dequeue(flags & MSG_PEEK != 0) {
-                return Ok(Some(d));
-            }
-            if timeo == 0 {
-                return Err(KernelError::WouldBlock);
-            }
-            if sk.shutdown() & RCV_SHUTDOWN != 0 {
-                return Ok(None);
-            }
-            timeo = sk.wait(timeo, || {
-                self.readable() || sk.has_err() || sk.shutdown() & RCV_SHUTDOWN != 0
-            })?;
-        }
-    }
+    sk.rxq_push(skb);
+    Ok(true)
 }
 
 /// Family-specific socket state passed to [`deliver`] for `msg_name`

@@ -15,7 +15,7 @@
 //!   `IPV6_HDRINCL`.
 //!
 //! Both families share one family-aware RCU hash table (`RAW_TABLE`) and
-//! zero-copy `dgram::RxQueue` delivery (with `filter_trim_cap`, receive
+//! zero-copy delivery onto `Sock.rxq` (with `filter_trim_cap`, receive
 //! memory accounting, and timestamps).
 //!
 //! ## Locking (thread context only)
@@ -27,7 +27,7 @@
 //! Delivery and ICMP-error fan-out walk a chain under RCU (Linux
 //! `raw_v4_input`, `raw6_rcv`, `raw_icmp_error`), reading each candidate's
 //! `Inet.addr` leaf (and `Raw6.icmp6_filter` leaf for ICMPv6) and queueing
-//! (`RxQueue`, `Sock.errq`: leaves) with `GFP_ATOMIC` under the guard. A
+//! (`Sock.rxq`, `Sock.errq`: leaves) with `GFP_ATOMIC` under the guard. A
 //! socket's table reference is released a grace period after it leaves (Linux
 //! `SOCK_RCU_FREE`), possibly in `rcuc/N`: its drop takes no sleeping lock.
 
@@ -38,7 +38,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 
 use crate::mm::alloc::page_alloc::Gfp;
 use crate::net::core::csum::{csum, finish};
-use crate::net::core::dgram::{self, DeliverProto, RxQueue};
+use crate::net::core::dgram::{self, DeliverProto};
 use crate::net::core::skb::{Ip6Meta, SkBuff};
 use crate::net::core::sock::{SHUTDOWN_MASK, SOL_SOCKET, Sock, sf};
 use crate::net::inet::af_inet::{self, Inet, RxInfo, SOL_IP, ipf};
@@ -126,7 +126,6 @@ struct RawSock {
     /// Protocol (Linux `inet_num`)
     num: u16,
     connected: AtomicBool,
-    rxq: RxQueue,
     /// Link on its protocol's chain (Linux `sk_node`)
     node: HNode,
     /// The table reference's deferred release (Linux `SOCK_RCU_FREE`'s
@@ -170,7 +169,6 @@ fn create_v4_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
         op: crate::sync::Mutex::new(None),
         num: protocol as u16,
         connected: AtomicBool::new(false),
-        rxq: RxQueue::default(),
         node: HNode::new(),
         rcu: RcuPuts::new(),
     })?;
@@ -220,7 +218,6 @@ fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
         op: crate::sync::Mutex::new(None),
         num: protocol as u16,
         connected: AtomicBool::new(false),
-        rxq: RxQueue::default(),
         node: HNode::new(),
         rcu: RcuPuts::new(),
     })?;
@@ -856,7 +853,7 @@ impl ProtoOps for RawSock {
         }
         raw_unhash_sk(self);
         self.sk.set_shutdown(SHUTDOWN_MASK);
-        self.rxq.clear();
+        self.sk.rxq_purge();
         self.sk.purge_err();
         // Linux sk_common_release's sock_put: the last reference
         self.sk.free();
@@ -988,12 +985,12 @@ impl ProtoOps for RawSock {
     }
 
     fn poll(&self) -> u16 {
-        dgram::poll(&self.sk, self.rxq.readable())
+        dgram::poll(&self.sk, !self.sk.rxq_is_empty())
     }
 
     fn ioctl(&self, cmd: u32, arg: u64) -> Result<i64, KernelError> {
         let v = match cmd {
-            SIOCINQ => self.rxq.inq(),
+            SIOCINQ => self.sk.rxq_inq(),
             SIOCOUTQ => 0,
             _ => return Err(KernelError::NotTty),
         };
@@ -1001,7 +998,7 @@ impl ProtoOps for RawSock {
     }
 
     fn inq(&self) -> usize {
-        self.rxq.inq()
+        self.sk.rxq_inq()
     }
 
     fn shutdown(&self, how: i32) -> Result<(), KernelError> {
@@ -1121,7 +1118,7 @@ impl ProtoOps for RawSock {
                 }
             };
         }
-        let Some(d) = self.rxq.recv(&self.sk, flags)? else {
+        let Some(d) = self.sk.rxq_recv(flags, true)? else {
             return Ok(0);
         };
         dgram::deliver(&self.sk, self.deliver_proto(), m, &d, flags)
@@ -1210,7 +1207,7 @@ pub fn proc_net_raw(
                 0,
                 st,
                 0,
-                s.rxq.rmem(),
+                s.sk.rmem(),
                 0,
                 0,
                 0,
@@ -1258,7 +1255,7 @@ pub fn proc_net_raw6(
                 m,
                 ":0000 {:02X} 00000000:{:08X} 00:00000000 00000000 {:>5}        0 {} 2 0000000000000000 {}",
                 st_num,
-                s.rxq.rmem(),
+                s.sk.rmem(),
                 s.sk.cred.euid,
                 s.sk.ino.load(Ordering::Relaxed),
                 s.sk.drops.load(Ordering::Relaxed),
@@ -1272,7 +1269,7 @@ pub fn proc_net_raw6(
 /// `inet_sk_diag_fill`, `raw_diag_get_info`).
 fn diag_entry(s: &RawSock) -> InetDiagEntry<'_> {
     let a = s.inet.get();
-    let rmem = s.rxq.rmem();
+    let rmem = s.sk.rmem();
     InetDiagEntry {
         state: if s.connected.load(Ordering::Acquire) {
             1
@@ -1448,7 +1445,7 @@ pub fn raw_deliver(net: &NetNamespace, skb: &SkBuff) -> bool {
             if raw.unpull(nhoff).is_none() {
                 return;
             }
-            let _ = s.rxq.enqueue_arc(&s.sk, c, info, 0, 1);
+            let _ = dgram::enqueue_arc(&s.sk, c, info, 0, 1);
         },
     )
 }
@@ -1482,7 +1479,7 @@ pub fn raw6_rcv(net: &NetNamespace, skb: &SkBuff) -> bool {
             let Some(c) = skb.clone_arc_gfp(Gfp::ATOMIC) else {
                 return;
             };
-            let _ = s.rxq.enqueue_arc(&s.sk, c, info, 0, 1);
+            let _ = dgram::enqueue_arc(&s.sk, c, info, 0, 1);
         },
     )
 }
@@ -1664,28 +1661,27 @@ mod tests {
         // nothing queued or charged to rmem.
         let drop_skb = make_v6_raw_skb(src, dst, 253, &[0x55, 1, 2, 3, 4, 5]);
         assert!(raw6_rcv(&net, &drop_skb));
-        assert!(!s.rxq.readable());
-        assert_eq!(s.rxq.rmem(), 0);
+        assert!(s.sk.rxq_is_empty());
+        assert_eq!(s.sk.rmem(), 0);
         assert_eq!(s.sk.drops.load(Ordering::Relaxed), 0);
 
         // Accepted packet (first byte 0xAA): queued, trimmed to 4 bytes,
         // charged to rmem, stamped, and carries RxInfo metadata.
         let pass_skb = make_v6_raw_skb(src, dst, 253, &[0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]);
         assert!(raw6_rcv(&net, &pass_skb));
-        assert!(s.rxq.readable());
-        assert_eq!(s.rxq.inq(), 4);
-        assert!(s.rxq.rmem() >= pass_skb.truesize());
+        assert!(!s.sk.rxq_is_empty());
+        assert_eq!(s.sk.rxq_inq(), 4);
+        assert!(s.sk.rmem() >= pass_skb.truesize());
 
-        let got = s
-            .rxq
-            .recv(&s.sk, crate::net::msg::MSG_DONTWAIT)
-            .unwrap()
-            .unwrap();
+        let got =
+            s.sk.rxq_recv(crate::net::msg::MSG_DONTWAIT, true)
+                .unwrap()
+                .unwrap();
         assert_eq!(got.len(), 4);
         let mut buf = [0u8; 4];
         assert!(got.view().copy_bits(0, &mut buf));
         assert_eq!(buf, [0xAA, 0xBB, 0xCC, 0xDD]);
-        assert_eq!(s.rxq.rmem(), 0);
+        assert_eq!(s.sk.rmem(), 0);
         if let crate::net::core::skb::SkbCb::Inet(cb) = got.cb {
             assert_eq!(cb.info.saddr, IpAddr::V6(src));
             assert_eq!(cb.info.daddr, IpAddr::V6(dst));
@@ -1712,17 +1708,17 @@ mod tests {
         let dst6 = Ipv6Addr::LOOPBACK;
         let skb6 = make_v6_raw_skb(src6, dst6, 253, b"hello6");
         assert!(raw6_rcv(&net_a, &skb6));
-        assert!(v6_a.rxq.readable());
-        assert!(!v4_a.rxq.readable());
-        assert!(!v6_b.rxq.readable());
+        assert!(!v6_a.sk.rxq_is_empty());
+        assert!(v4_a.sk.rxq_is_empty());
+        assert!(v6_b.sk.rxq_is_empty());
 
         let src4 = Ipv4Addr::new(127, 0, 0, 1);
         let dst4 = Ipv4Addr::new(127, 0, 0, 1);
         let skb4 = make_v4_raw_skb(src4, dst4, 253, b"hello4");
         assert!(raw_deliver(&net_a, &skb4));
-        assert!(v4_a.rxq.readable());
-        assert_eq!(v4_a.rxq.inq(), IP_HLEN_MIN + 6);
-        assert!(!v6_b.rxq.readable());
+        assert!(!v4_a.sk.rxq_is_empty());
+        assert_eq!(v4_a.sk.rxq_inq(), IP_HLEN_MIN + 6);
+        assert!(v6_b.sk.rxq_is_empty());
 
         // /proc/net/raw shows only net_a's V4 socket; /proc/net/raw6 shows only net_a's V6 socket.
         let proc4 = alloc::string::String::from_utf8(
@@ -1743,7 +1739,7 @@ mod tests {
         v6_b.release();
     }
 
-    /// Zero-copy `dgram::RxQueue` charges `truesize` and enforces `SO_RCVBUF`
+    /// Zero-copy `Sock.rxq` charges `truesize` and enforces `SO_RCVBUF`
     /// overflow drops for IPv6 raw sockets.
     #[test]
     fn ipv6_raw_rxq_rmem_accounting_and_overflow() {
@@ -1759,18 +1755,18 @@ mod tests {
 
         // First packet admitted (rmem starts at 0 <= rcvbuf) and charges truesize.
         assert!(raw6_rcv(&net, &skb));
-        let charged = s.rxq.rmem();
+        let charged = s.sk.rmem();
         assert!(charged > s.sk.rcvbuf() as usize);
         assert_eq!(s.sk.drops.load(Ordering::Relaxed), 0);
 
         // Second packet dropped due to rmem > rcvbuf; drop counter increments.
         assert!(raw6_rcv(&net, &skb));
-        assert_eq!(s.rxq.rmem(), charged);
+        assert_eq!(s.sk.rmem(), charged);
         assert_eq!(s.sk.drops.load(Ordering::Relaxed), 1);
 
         // Releasing clears the queue and uncharges rmem back to 0.
         s.release();
-        assert_eq!(s.rxq.rmem(), 0);
+        assert_eq!(s.sk.rmem(), 0);
     }
 
     /// IPv6 raw sockets store addresses and protocol directly in `Inet.addr`,
@@ -1871,7 +1867,7 @@ mod tests {
             Ok(5)
         );
         crate::net::core::dev::netif_rx_flush_local();
-        assert!(!s.rxq.readable());
+        assert!(s.sk.rxq_is_empty());
 
         // Pending socket error is returned and cleared by sendmsg6 (take_err).
         s.sk.set_err(KernelError::NetworkUnreachable);

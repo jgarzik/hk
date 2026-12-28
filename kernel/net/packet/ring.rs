@@ -402,7 +402,7 @@ impl PacketSock {
         let frame_size = ring.frame_size as usize;
         if macoff + snaplen > frame_size {
             // Linux: a whole copy for recvmsg while SO_RCVBUF allows
-            if self.copy_thresh.load(Ordering::Acquire) != 0 && self.rxq.has_room(&self.sk) {
+            if self.copy_thresh.load(Ordering::Acquire) != 0 && self.sk.rxq_has_room() {
                 let net_off = if self.sk.stype == SOCK_DGRAM {
                     0
                 } else {
@@ -440,7 +440,7 @@ impl PacketSock {
         self.packets.fetch_add(1, Ordering::Relaxed);
         if let Some(c) = copy {
             status |= TP_STATUS_COPY;
-            self.rxq.enqueue(&self.sk, c);
+            self.sk.rxq_push(c);
         }
         drop(rx);
 
@@ -595,7 +595,7 @@ pub fn set_ring(s: &PacketSock, req: &Req, closing: bool, tx: bool) -> Result<()
                     super::v3::init(s, k, ring);
                 }
                 drop(rx);
-                s.rxq.clear();
+                s.sk.rxq_purge();
                 Some(old)
             }
         } else {
