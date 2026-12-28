@@ -14,9 +14,9 @@
 //!
 //! ## Locking (thread context only; see doc/LOCKING.md, Network)
 //!
-//! `TcpSock.lock` (`net::core::sock_lock::SockLock<Inner>`, Linux
-//! socket_lock_t) guards the tcp_sock state (`Inner`: the `TcpCb`,
-//! tuple, port ownership, listener link, timer slot). Socket
+//! `Sock.lock` (`net::core::sock_lock::SockLock`, Linux `socket_lock_t`)
+//! guards `TcpSock.inner: SockCell<Inner>` (the `TcpCb`, tuple, port
+//! ownership, listener link, timer slot). Socket
 //! calls own it (Linux lock_sock) across user copies and sleeps:
 //! recvmsg copies straight from the receive queue to user memory and
 //! sendmsg straight into the send queue, releasing it only while
@@ -97,7 +97,7 @@ use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
-use crate::net::core::sock_lock::{BhGuard, SockGuard, SockHooks, SockLock};
+use crate::net::core::sock_lock::{BhGuard, SockCell, SockGuard, SockHooks};
 use crate::sync::Spinlock;
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
 
@@ -198,8 +198,8 @@ fn orphan(g: &mut Inner) {
     g.orphan.get_or_insert_with(mem::Orphan::new);
 }
 
-/// What `TcpSock.lock` protects
-struct Inner {
+/// What `Sock.lock` protects for a `TcpSock`.
+pub(crate) struct Inner {
     cb: Box<TcpCb>,
     /// Hashed in ehash under this tuple
     tuple: Option<Tuple>,
@@ -357,7 +357,8 @@ pub struct TcpSock {
     /// Network-layer operations (`icsk_af_ops`), swappable between
     /// `IPV6_SPECIFIC` and `IPV6_MAPPED` on dual-stack sockets (Spinlock leaf).
     af_ops: Spinlock<&'static dyn TcpAfOps>,
-    lock: SockLock<Inner>,
+    /// Protocol state guarded by `self.sk.lock` (Linux `lock_sock` / `bh_lock_sock`).
+    inner: SockCell<Inner>,
     queue: Spinlock<Option<Accept>>,
     /// Children ready to accept (Linux sk_ack_backlog): changed under
     /// `queue` with its `ready` list (sk_acceptq_added / removed),
@@ -423,6 +424,7 @@ pub struct TcpSock {
     me: Weak<TcpSock>,
 }
 
+crate::sock_data!(TcpSock, sk, inner, Inner);
 crate::rcu_puts!(TcpSock, rcu_puts);
 
 /// The owner of a TCP socket
@@ -580,7 +582,7 @@ impl TcpSock {
             inet: Inet::new(sk_family),
             inet6,
             af_ops: Spinlock::new(af_ops),
-            lock: SockLock::new(Inner {
+            inner: SockCell::new(Inner {
                 cb,
                 tuple: None,
                 eh: None,
@@ -663,12 +665,17 @@ impl TcpSock {
         self.me.upgrade().expect("tcp socket alive")
     }
 
-    /// Own the socket (Linux lock_sock)
+    /// Own the socket (Linux `lock_sock`); `SockHooks::on_lock` runs
+    /// `sync_caps` on both initial acquire and `Relock::unlocked` re-acquire.
     #[track_caller]
     fn lock_sock(&self) -> Guard<'_> {
-        let mut g = self.lock.lock(self);
-        self.sync_caps(&mut g);
-        g
+        crate::net::core::sock_lock::lock_data(self, self)
+    }
+
+    /// Take the bottom-half `slock` (Linux `bh_lock_sock`).
+    #[track_caller]
+    fn bh_lock(&self) -> BhGuard<'_, Inner> {
+        crate::net::core::sock_lock::bh_lock_data(self)
     }
 
     /// The state under `slock` if nobody owns the socket (Linux
@@ -1116,7 +1123,7 @@ impl TcpSock {
         if !self.tcp_filter(&mut skb, dev) {
             return;
         }
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
@@ -1217,7 +1224,7 @@ impl TcpSock {
     /// (Linux TCP_*_TIMER_DEFERRED); the timer's reference to the socket
     /// goes with the caller's `Arc`. False if it was deferred.
     fn timer_fired(&self) -> bool {
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
@@ -1242,9 +1249,14 @@ fn put_listener(p: Arc<TcpSock>) {
 }
 
 impl SockHooks<Inner> for TcpSock {
+    fn on_lock(&self, g: &mut Inner) {
+        self.sync_caps(g);
+    }
+
     /// A segment that waited for the owner (Linux sk_backlog_rcv ->
     /// tcp_v4_do_rcv; its checksum was checked on arrival)
     fn backlog_rcv(&self, g: &mut Inner, skb: Box<SkBuff>) {
+        self.sync_caps(g);
         let Some(t) = seg_of(&skb).and_then(|s| tuple_of(&skb, &s)) else {
             return;
         };
@@ -1267,6 +1279,7 @@ impl SockHooks<Inner> for TcpSock {
     /// while still owned are Linux's too (release_sock runs the backlog
     /// and release_cb before sock_release_ownership).
     fn release_cb(&self, g: &mut Inner, d: crate::net::core::sock_lock::Deferred) {
+        self.sync_caps(g);
         // The release emptied the backlog and zeroed its length
         self.live.backlog_len.store(0, Ordering::Relaxed);
         let mut out = self.out();
@@ -1568,7 +1581,7 @@ impl TcpSock {
     /// ipv6_icmp_error, which asks for IPV6_RECVERR; then
     /// tcp_done_with_error); no other error is queued.
     fn icmp_err(&self, e: &TcpErr, queue: impl FnOnce()) {
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         match self.bh_get(&mut b) {
             Some(g) => {
                 let mut out = self.out();
@@ -1589,7 +1602,7 @@ impl TcpSock {
     /// do_redirect): the route learns it once `slock` is dropped, as the
     /// socket caches none. Nothing while a task owns the socket.
     fn redirected(&self, seq: Seq, e: &IcmpErr<'_>) {
-        let mut b = self.lock.bh_lock();
+        let mut b = self.bh_lock();
         let ours = match self.bh_get(&mut b) {
             Some(g) => self.err_fits(g, seq),
             None => {

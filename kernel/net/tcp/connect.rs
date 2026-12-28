@@ -458,7 +458,7 @@ impl TcpSock {
         while let Some(c) = q.ready.pop_front() {
             // Unaccepted, so never owned (Linux WARN_ON
             // sock_owned_by_user): its slock (bh_lock_sock(child))
-            let mut b = c.lock.bh_lock();
+            let mut b = c.bh_lock();
             if let Some(g) = c.bh_get(&mut b) {
                 let mut out = c.out();
                 orphan(g);

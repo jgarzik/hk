@@ -170,6 +170,10 @@ pub struct Sock {
     pub net: NetRef,
     /// Credentials of the creator (the socket file's f_cred)
     pub cred: Arc<Cred>,
+    /// Socket lock (Linux `sk_lock`, sleeping owner + `slock` spinlock), with
+    /// per-family lockdep classes (`sk_lock` / `sk_slock`, Linux
+    /// `af_family_keys` / `af_family_slock_keys`).
+    pub lock: crate::net::core::sock_lock::SockLock,
     /// Readers, writers, connect/accept waiters and pollers
     pub wq: WaitQueue,
     /// Receive queue (Linux `sk_receive_queue`), with a per-family lockdep
@@ -310,6 +314,10 @@ impl Sock {
             protocol,
             net,
             cred,
+            lock: crate::net::core::sock_lock::SockLock::new_with_class(
+                crate::sync::lockdep::Class::from_named("sk_lock", u64::from(family)),
+                crate::sync::lockdep::Class::from_named("sk_slock", u64::from(family)),
+            ),
             wq: WaitQueue::new(),
             rxq: crate::net::core::skb::SkbOwnedQueue::new_with_class(
                 crate::sync::lockdep::Class::from_named("sk_rxq", u64::from(family)),

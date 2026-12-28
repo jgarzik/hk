@@ -320,7 +320,7 @@ impl TcpSock {
         if let Some(ip_opt) = syn_opt {
             c.inet.set_options(Some(ip_opt));
         }
-        let mut b = c.lock.bh_lock();
+        let mut b = c.bh_lock();
         // The child's buffers read as its own (sync_caps): what its
         // creation tunes is stored from them (put_caps)
         let Some(g) = c.bh_get(&mut b) else {
