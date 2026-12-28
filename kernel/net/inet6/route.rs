@@ -68,6 +68,20 @@ impl Rt6Info {
     }
 }
 
+/// Forward progress along `rt`: confirm the next hop's neighbour entry,
+/// never creating one (Linux `ip6_confirm_neigh` / `dst_confirm_neigh`);
+/// nothing for a local or multicast route without a gateway.
+pub fn confirm_neigh(rt: &Rt6Info) {
+    let key = match rt.gateway {
+        Some(gw) => gw,
+        None if matches!(rt.rtype, RouteType::Local | RouteType::Multicast) => return,
+        None => rt.daddr,
+    };
+    if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
+        tbl.confirm_key(&rt.dev, &crate::net::core::neigh::key6(key));
+    }
+}
+
 /// Learned IPv6 PMTU exception entry (Linux `rt6_exception`).
 #[derive(Clone, Copy)]
 struct Pmtu6Entry {

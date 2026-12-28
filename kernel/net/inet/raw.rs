@@ -47,7 +47,7 @@ use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_check
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
     self, ICMPV6_FILTER, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6, SOL_IPV6,
-    encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec, parse_tx_cmsg6,
+    encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
 };
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ipv6::{self, IPV6_HLEN, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum};
@@ -643,7 +643,6 @@ impl RawSock {
         if flags & MSG_OOB != 0 {
             return Err(KernelError::OperationNotSupported);
         }
-        let tx_cmsg = parse_tx_cmsg6(&m.control)?;
         let (daddr, dscope) = if let Some(a) = m.addr {
             let sa = parse_sin6(a)?;
             (sa.addr, sa.scope_id)
@@ -654,6 +653,12 @@ impl RawSock {
             let a = self.inet.get();
             (a.daddr.to_v6_mapped(), 0)
         };
+        let base_oif = if dscope != 0 {
+            dscope
+        } else {
+            self.sk.bound_dev_if()
+        };
+        let tx_cmsg = af_inet6::tx_cmsgs(&self.sk, &self.inet, &m.control, base_oif)?;
 
         let mut payload = if len > 0 {
             m.data.take(len)?
@@ -672,10 +677,7 @@ impl RawSock {
             else {
                 return Err(KernelError::InvalidArgument);
             };
-            let oif = tx_cmsg
-                .pktinfo_ifindex
-                .or((dscope != 0).then_some(dscope))
-                .unwrap_or_else(|| self.sk.bound_dev_if());
+            let oif = tx_cmsg.oif;
             let rt = ip6_route_output(
                 &self.sk.net,
                 &Flowi6 {
@@ -683,6 +685,7 @@ impl RawSock {
                     daddr: hdr.dst(),
                     oif,
                     proto: hdr.nexthdr,
+                    mark: tx_cmsg.sockc.mark,
                     ..Flowi6::default()
                 },
             )?;
@@ -690,6 +693,7 @@ impl RawSock {
             skb.put(len)
                 .ok_or(KernelError::OutOfMemory)?
                 .copy_from_slice(&payload);
+            (skb.mark, skb.priority) = (tx_cmsg.sockc.mark, tx_cmsg.sockc.priority);
             skb.mark_network_header();
             skb.dev = Some(Arc::clone(&rt.dev));
             skb.ip_protocol = hdr.nexthdr;
@@ -703,15 +707,18 @@ impl RawSock {
             return Ok(len);
         }
 
-        let oif = tx_cmsg
-            .pktinfo_ifindex
-            .or((dscope != 0).then_some(dscope))
-            .or_else(|| (daddr.is_multicast() && inet6.mcast_if() != 0).then(|| inet6.mcast_if()))
-            .unwrap_or_else(|| self.sk.bound_dev_if());
+        let oif = if tx_cmsg.oif != 0 {
+            tx_cmsg.oif
+        } else if daddr.is_multicast() {
+            inet6.mcast_if()
+        } else {
+            0
+        };
         let laddr = tx_cmsg
-            .pktinfo_addr
+            .saddr
             .unwrap_or_else(|| self.inet.get().saddr.to_v6_mapped());
-        let k = self.sk.out_key(proto, 0, 0);
+        let mut k = self.sk.out_key(proto, 0, 0);
+        k.mark = tx_cmsg.sockc.mark;
         let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, laddr, oif))?;
 
         if let Some(off) = v6.csum_offset() {

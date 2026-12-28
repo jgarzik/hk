@@ -6,13 +6,14 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicI32, AtomicU8, AtomicU32, Ordering};
 
 use crate::net::core::dgram::RxInfo;
-use crate::net::core::sock::Sock;
+use crate::net::core::sock::{SOL_SOCKET, Sock};
 use crate::net::errqueue::{EE_ORIGIN_ICMP6, EE_ORIGIN_LOCAL, ExtErr, err_skb};
 use crate::net::inet::af_inet::{self, Inet, ipf};
 use crate::net::inet::ipv4::pmtu;
 use crate::net::inet6::icmpv6::Icmp6Err;
 use crate::net::inet6::ipv6::{IPV6_DEFAULT_HOPLIMIT, Ipv6Addr};
 use crate::net::msg::{Cmsg, cmsgs};
+use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SOCK_DGRAM, SOCK_RAW, SOCK_STREAM,
 };
@@ -137,28 +138,51 @@ pub fn encode_sin6(addr: Ipv6Addr, port: u16, flowinfo: u32, scope_id: u32) -> V
     out
 }
 
-/// Per-send IPv6 cmsg overrides parsed from `SendMsg.control`.
-#[derive(Clone, Copy, Debug, Default)]
+/// Per-send IPv6 cmsg parameters (Linux `ipcm6_cookie` + `flowi6` overrides
+/// parsed by `ip6_datagram_send_ctl`).
+#[derive(Default)]
 pub struct TxCmsg6 {
-    pub pktinfo_addr: Option<Ipv6Addr>,
-    pub pktinfo_ifindex: Option<u32>,
+    /// Effective output interface index (initial `oif` or validated `IPV6_PKTINFO` ifindex).
+    pub oif: u32,
+    /// Validated source address override from `IPV6_PKTINFO`.
+    pub saddr: Option<Ipv6Addr>,
     pub hop_limit: Option<u8>,
     pub tclass: Option<u8>,
+    pub dontfrag: Option<bool>,
+    /// `SO_MARK`, `SO_PRIORITY`, `SO_TIMESTAMPING_OLD` (Linux `ipc6->sockc`).
+    pub sockc: SockCm,
 }
 
-/// Parse IPv6 control messages from `SendMsg.control`.
-pub fn parse_tx_cmsg6(control: &[u8]) -> Result<TxCmsg6, KernelError> {
-    let mut out = TxCmsg6::default();
+/// Parse and validate IPv6 and `SOL_SOCKET` control messages for a datagram
+/// or raw send (Linux `ip6_datagram_send_ctl` + `__sock_cmsg_send`).
+///
+/// `oif` is the caller's initial outgoing interface (`sin6_scope_id` or
+/// `sk.bound_dev_if`); an `IPV6_PKTINFO` ifindex must not conflict with it.
+pub fn tx_cmsgs(
+    sk: &Sock,
+    inet: &Inet,
+    control: &[u8],
+    mut oif: u32,
+) -> Result<TxCmsg6, KernelError> {
+    let mut out = TxCmsg6 {
+        oif,
+        sockc: SockCm::new(sk),
+        ..Default::default()
+    };
     if control.is_empty() {
         return Ok(out);
     }
     for item in cmsgs(control) {
         let (level, ty, data) = item?;
+        if level == SOL_SOCKET {
+            out.sockc.set(ty, data)?;
+            continue;
+        }
         if level != SOL_IPV6 {
             continue;
         }
         match ty {
-            IPV6_PKTINFO => {
+            IPV6_PKTINFO | IPV6_2292PKTINFO => {
                 if data.len() < 20 {
                     return Err(KernelError::InvalidArgument);
                 }
@@ -169,38 +193,67 @@ pub fn parse_tx_cmsg6(control: &[u8]) -> Result<TxCmsg6, KernelError> {
                 if ifindex < 0 {
                     return Err(KernelError::InvalidArgument);
                 }
-                if !ip.is_unspecified() {
-                    out.pktinfo_addr = Some(ip);
-                }
                 if ifindex > 0 {
-                    out.pktinfo_ifindex = Some(ifindex as u32);
+                    let src_idx = ifindex as u32;
+                    if oif != 0 && src_idx != oif {
+                        return Err(KernelError::InvalidArgument);
+                    }
+                    oif = src_idx;
+                    out.oif = oif;
+                }
+                let dev = if oif != 0 {
+                    Some(sk.net.dev_get_by_index(oif).ok_or(KernelError::NoDevice)?)
+                } else if ip.needs_scope_id() {
+                    return Err(KernelError::InvalidArgument);
+                } else {
+                    None
+                };
+                if !ip.is_unspecified() {
+                    if !can_nonlocal_bind(&sk.net, inet) {
+                        let strict_dev = if ip.needs_scope_id() {
+                            dev.as_deref()
+                        } else {
+                            None
+                        };
+                        if !crate::net::inet6::ifaddr::ipv6_chk_addr(&sk.net, ip, strict_dev, true)
+                        {
+                            return Err(KernelError::InvalidArgument);
+                        }
+                    }
+                    out.saddr = Some(ip);
                 }
             }
-            IPV6_HOPLIMIT => {
-                if data.len() < 4 {
+            IPV6_HOPLIMIT | IPV6_2292HOPLIMIT => {
+                let Ok(b) = <[u8; 4]>::try_from(data) else {
                     return Err(KernelError::InvalidArgument);
-                }
-                let h = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                };
+                let h = i32::from_ne_bytes(b);
                 if !(-1..=255).contains(&h) {
                     return Err(KernelError::InvalidArgument);
                 }
-                if h >= 0 {
-                    out.hop_limit = Some(h as u8);
-                }
+                out.hop_limit = (h >= 0).then_some(h as u8);
             }
             IPV6_TCLASS => {
-                if data.len() < 4 {
+                let Ok(b) = <[u8; 4]>::try_from(data) else {
                     return Err(KernelError::InvalidArgument);
-                }
-                let t = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+                };
+                let t = i32::from_ne_bytes(b);
                 if !(-1..=255).contains(&t) {
                     return Err(KernelError::InvalidArgument);
                 }
-                if t >= 0 {
-                    out.tclass = Some(t as u8);
-                }
+                out.tclass = (t >= 0).then_some(t as u8);
             }
-            _ => {}
+            IPV6_DONTFRAG => {
+                let Ok(b) = <[u8; 4]>::try_from(data) else {
+                    return Err(KernelError::InvalidArgument);
+                };
+                let df = i32::from_ne_bytes(b);
+                if !(0..=1).contains(&df) {
+                    return Err(KernelError::InvalidArgument);
+                }
+                out.dontfrag = Some(df != 0);
+            }
+            _ => return Err(KernelError::InvalidArgument),
         }
     }
     Ok(out)
@@ -973,5 +1026,93 @@ mod tests {
         sk.set_bound_dev_if(0);
         inet6.mcast_if.store(5, Ordering::Relaxed);
         assert_eq!(connect_scope_dev(&sk, Some(&inet6), ll_mc, 0), Ok(Some(5)));
+    }
+
+    fn make_cmsg(level: i32, ty: i32, data: &[u8]) -> Vec<u8> {
+        let mut c = Cmsg::new(128);
+        c.put(level, ty, data);
+        c.buf
+    }
+
+    #[test]
+    fn tx_cmsgs_validates_pktinfo_and_sockcm() {
+        let net = crate::net::net_with_lo();
+        let lo_if = net.loopback().unwrap().ifindex();
+        let sk = Sock::new(
+            net.clone(),
+            crate::net::socket::AF_INET6,
+            crate::net::socket::SOCK_DGRAM,
+            0,
+        );
+        let inet = Inet::new(crate::net::uapi::Family::Inet6);
+
+        // SO_MARK (36) + IPV6_HOPLIMIT + IPV6_DONTFRAG parsed cleanly.
+        let mut cm = Cmsg::new(128);
+        cm.put(SOL_SOCKET, 36, &0x1234u32.to_ne_bytes());
+        cm.put(SOL_IPV6, IPV6_HOPLIMIT, &33i32.to_ne_bytes());
+        cm.put(SOL_IPV6, IPV6_DONTFRAG, &1i32.to_ne_bytes());
+        let parsed = tx_cmsgs(&sk, &inet, &cm.buf, 0).unwrap();
+        assert_eq!(parsed.sockc.mark, 0x1234);
+        assert_eq!(parsed.hop_limit, Some(33));
+        assert_eq!(parsed.dontfrag, Some(true));
+
+        // IPV6_PKTINFO: local ::1 on lo accepted.
+        let mut pi = [0u8; 20];
+        pi[0..16].copy_from_slice(&Ipv6Addr::LOOPBACK.0);
+        pi[16..20].copy_from_slice(&(lo_if as i32).to_ne_bytes());
+        let pi_buf = make_cmsg(SOL_IPV6, IPV6_PKTINFO, &pi);
+        let ok = tx_cmsgs(&sk, &inet, &pi_buf, 0).unwrap();
+        assert_eq!(ok.oif, lo_if);
+        assert_eq!(ok.saddr, Some(Ipv6Addr::LOOPBACK));
+
+        // IPV6_PKTINFO: conflicting oif -> EINVAL.
+        assert_eq!(
+            tx_cmsgs(&sk, &inet, &pi_buf, lo_if + 1).err(),
+            Some(KernelError::InvalidArgument)
+        );
+
+        // IPV6_PKTINFO: nonexistent device -> ENODEV.
+        let mut bad_dev = [0u8; 20];
+        bad_dev[16..20].copy_from_slice(&999i32.to_ne_bytes());
+        assert_eq!(
+            tx_cmsgs(&sk, &inet, &make_cmsg(SOL_IPV6, IPV6_PKTINFO, &bad_dev), 0).err(),
+            Some(KernelError::NoDevice)
+        );
+
+        // IPV6_PKTINFO: link-local source without oif -> EINVAL.
+        let ll = Ipv6Addr::from_segments([0xfe80, 0, 0, 0, 0, 0, 0, 1]);
+        let mut ll_pi = [0u8; 20];
+        ll_pi[0..16].copy_from_slice(&ll.0);
+        assert_eq!(
+            tx_cmsgs(&sk, &inet, &make_cmsg(SOL_IPV6, IPV6_PKTINFO, &ll_pi), 0).err(),
+            Some(KernelError::InvalidArgument)
+        );
+
+        // IPV6_PKTINFO: non-local global source -> EINVAL unless FREEBIND.
+        let foreign = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 99]);
+        let mut foreign_pi = [0u8; 20];
+        foreign_pi[0..16].copy_from_slice(&foreign.0);
+        let foreign_buf = make_cmsg(SOL_IPV6, IPV6_PKTINFO, &foreign_pi);
+        assert_eq!(
+            tx_cmsgs(&sk, &inet, &foreign_buf, 0).err(),
+            Some(KernelError::InvalidArgument)
+        );
+        inet.set_freebind(true);
+        assert_eq!(
+            tx_cmsgs(&sk, &inet, &foreign_buf, 0).unwrap().saddr,
+            Some(foreign)
+        );
+
+        // Unknown SOL_IPV6 cmsg type -> EINVAL.
+        assert_eq!(
+            tx_cmsgs(
+                &sk,
+                &inet,
+                &make_cmsg(SOL_IPV6, 250, &0i32.to_ne_bytes()),
+                0
+            )
+            .err(),
+            Some(KernelError::InvalidArgument)
+        );
     }
 }

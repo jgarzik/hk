@@ -56,18 +56,15 @@ use crate::net::inet::port::{BindInfo, Flow};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
     self, IPV6_V6ONLY, Inet6, SOL_IPV6, encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
-    parse_tx_cmsg6,
 };
 use crate::net::inet6::icmpv6::Icmp6Err;
-use crate::net::inet6::ifaddr::ipv6_chk_addr;
 use crate::net::inet6::ipv6::{self, IPV6_MIN_MTU, Ipv6Addr, NEXTHDR_UDP};
-use crate::net::inet6::route::ip6_route_output;
+use crate::net::inet6::route::{self as route6, ip6_route_output};
 use crate::net::mib::*;
 use crate::net::msg::{
     MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_PROBE, RecvMsg, SendMsg, cmsgs,
 };
 use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
-use crate::net::sockcm::SockCm;
 use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_DGRAM, shut_bits,
 };
@@ -1401,38 +1398,27 @@ impl UdpSock {
             return Err(KernelError::MessageTooLong);
         }
         let gso = self.cmsg_gso(&m.control)?;
-        let tx_cmsg = parse_tx_cmsg6(&m.control)?;
-        let mut sockc = SockCm::new(&self.sk);
-        for r in cmsgs(&m.control) {
-            let (level, ty, d) = r?;
-            if level == SOL_SOCKET {
-                sockc.set(ty, d)?;
-            }
-        }
+        let base_oif = if dscope != 0 {
+            dscope
+        } else {
+            self.sk.bound_dev_if()
+        };
+        let tx_cmsg = af_inet6::tx_cmsgs(&self.sk, &self.inet, &m.control, base_oif)?;
         let daddr = if daddr.is_unspecified() {
             Ipv6Addr::LOOPBACK
         } else {
             daddr
         };
         let inet6 = self.inet6();
-        let oif = tx_cmsg
-            .pktinfo_ifindex
-            .or((dscope != 0).then_some(dscope))
-            .or_else(|| (daddr.is_multicast() && inet6.mcast_if() != 0).then(|| inet6.mcast_if()))
-            .unwrap_or_else(|| self.sk.bound_dev_if());
+        let oif = if tx_cmsg.oif != 0 {
+            tx_cmsg.oif
+        } else if daddr.is_multicast() {
+            inet6.mcast_if()
+        } else {
+            0
+        };
         if daddr.needs_scope_id() && oif == 0 {
             return Err(KernelError::InvalidArgument);
-        }
-        if let Some(src_req) = tx_cmsg.pktinfo_addr
-            && !src_req.is_unspecified()
-            && !af_inet6::can_nonlocal_bind(&self.sk.net, &self.inet)
-        {
-            let dev = (oif != 0)
-                .then(|| self.sk.net.dev_get_by_index(oif))
-                .flatten();
-            if !ipv6_chk_addr(&self.sk.net, src_req, dev.as_deref(), false) {
-                return Err(KernelError::InvalidArgument);
-            }
         }
 
         self.autobind()?;
@@ -1440,20 +1426,23 @@ impl UdpSock {
         // Linux udpv6_sendmsg: IPV6_PKTINFO's address if it names
         // one, else the socket's; ip6_dst_lookup_tail: a v4-mapped
         // source has no way to a native destination
-        let saddr_req = match (tx_cmsg.pktinfo_addr, a.saddr) {
-            (Some(req), _) if !req.is_unspecified() => req,
-            (_, IpAddr::V6(v6)) if v6.is_ipv4_mapped() => {
+        let saddr_req = match (tx_cmsg.saddr, a.saddr) {
+            (Some(req), _) => req,
+            (None, IpAddr::V6(v6)) if v6.is_ipv4_mapped() => {
                 return Err(KernelError::AddressFamilyNotSupported);
             }
-            (_, IpAddr::V6(v6)) => v6,
-            (_, IpAddr::V4(_)) => Ipv6Addr::UNSPECIFIED,
+            (None, IpAddr::V6(v6)) => v6,
+            (None, IpAddr::V4(_)) => Ipv6Addr::UNSPECIFIED,
         };
         let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
         let mut k = self.sk.out_key(NEXTHDR_UDP, a.sport, dport);
-        (k.tos, k.mark) = (tclass, sockc.mark);
+        (k.tos, k.mark) = (tclass, tx_cmsg.sockc.mark);
         let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, saddr_req, oif))?;
 
         if flags & MSG_PROBE != 0 {
+            if flags & MSG_CONFIRM != 0 {
+                route6::confirm_neigh(&rt);
+            }
             return Ok(len);
         }
         if let Some(e) = self.sk.take_err() {
@@ -1479,8 +1468,8 @@ impl UdpSock {
                 sport: a.sport,
                 dport,
                 gso,
-                mark: sockc.mark,
-                priority: sockc.priority,
+                mark: tx_cmsg.sockc.mark,
+                priority: tx_cmsg.sockc.priority,
                 fragsize,
                 corked: false,
             };
@@ -1497,8 +1486,8 @@ impl UdpSock {
             dport,
             hops,
             tclass,
-            mark: sockc.mark,
-            priority: sockc.priority,
+            mark: tx_cmsg.sockc.mark,
+            priority: tx_cmsg.sockc.priority,
             fragsize,
             gso,
             len: 0,
