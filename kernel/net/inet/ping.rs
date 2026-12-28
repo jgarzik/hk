@@ -15,8 +15,8 @@
 //!
 //! ## Locking (thread context only)
 //!
-//! `PingSock.op` (socket lock, sleeping `sync::Mutex` as Linux `lock_sock`:
-//! bind/connect/autobind/disconnect, socket calls only) -> `PING_TABLE.lock`
+//! `Sock.lock` (sleeping owner, Linux `lock_sock`:
+//! bind/connect/autobind/disconnect/setsockopt, socket calls only) -> `PING_TABLE.lock`
 //! (spin, Linux `ping_table.lock`, one for every namespace and family:
 //! identifier search and insert, removal, chain writes) -> `Inet.addr`;
 //! `Sock.rxq` and `Sock.errq` are separate leaves. Receive
@@ -63,8 +63,8 @@ use crate::util::rcuhlist::{HNode, RcuHList};
 /// ICMP / ICMPv6 echo header length (`struct icmphdr` / `struct icmp6hdr`).
 const HDR: usize = 8;
 
-/// Per-socket state protected by [`PingSock::op`] (Linux `lock_sock`).
-struct PingOp {
+/// Per-socket state protected by `self.sk.lock` (Linux `lock_sock`).
+pub(crate) struct PingOp {
     hashed: bool,
 }
 
@@ -77,8 +77,8 @@ struct PingSock {
     inet: Inet,
     /// IPv6 socket options and multicast memberships (`Some` iff `AF_INET6`).
     inet6: Option<Inet6>,
-    /// Socket lock (Linux `lock_sock`, which sleeps)
-    op: crate::sync::Mutex<PingOp>,
+    /// State guarded by `self.sk.lock` (Linux `lock_sock`).
+    op: crate::net::core::sock_lock::SockCell<PingOp>,
     connected: AtomicBool,
     me: Weak<PingSock>,
     /// Link on its identifier chain (Linux `sk_node`)
@@ -87,6 +87,8 @@ struct PingSock {
     /// `SOCK_RCU_FREE`'s rcu head)
     rcu: RcuPuts,
 }
+
+crate::sock_data!(PingSock, sk, op, PingOp);
 
 /// Linux `ping_init_sock`: the effective group or a supplementary group
 /// must be in `ping_group_range`.
@@ -118,7 +120,7 @@ fn create_v4_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
         family: Family::Inet,
         inet: Inet::new(Family::Inet),
         inet6: None,
-        op: crate::sync::Mutex::new(PingOp { hashed: false }),
+        op: crate::net::core::sock_lock::SockCell::new(PingOp { hashed: false }),
         connected: AtomicBool::new(false),
         me: me.clone(),
         node: HNode::new(),
@@ -145,7 +147,7 @@ fn create_v6_in(net: crate::net::NetRef) -> Result<Arc<PingSock>, KernelError> {
         family: Family::Inet6,
         inet: Inet::new(Family::Inet6),
         inet6: Some(inet6),
-        op: crate::sync::Mutex::new(PingOp { hashed: false }),
+        op: crate::net::core::sock_lock::SockCell::new(PingOp { hashed: false }),
         connected: AtomicBool::new(false),
         me: me.clone(),
         node: HNode::new(),
@@ -196,9 +198,16 @@ impl PingSock {
         Ok(id)
     }
 
+    fn lock_sock(
+        &self,
+    ) -> crate::net::core::sock_lock::SockGuard<'_, PingOp, crate::net::core::sock_lock::NoHooks>
+    {
+        crate::net::core::sock_lock::lock_data(self, &crate::net::core::sock_lock::NoHooks)
+    }
+
     /// Linux `inet_autobind` (`EAGAIN` when no identifier is free).
     fn autobind(&self) -> Result<(), KernelError> {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         self.autobind_locked(&mut g)
     }
 
@@ -220,7 +229,7 @@ impl PingSock {
 
     /// Linux `__udp_disconnect` (ping uses it too).
     fn disconnect(&self) {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
         let unspec = IpAddr::unspec(self.family);
@@ -531,7 +540,7 @@ impl ProtoOps for PingSock {
             inet6.release_mc(&self.sk.net);
         }
         {
-            let mut g = self.op.lock();
+            let mut g = self.lock_sock();
             self.unhash_locked(&mut g);
         }
         self.sk.set_shutdown(SHUTDOWN_MASK);
@@ -563,7 +572,7 @@ impl ProtoOps for PingSock {
                 (IpAddr::V6(b.addr), IpAddr::V6(b.saddr), b.port, b.scope_id)
             }
         };
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         if self.inet.get().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -598,7 +607,7 @@ impl ProtoOps for PingSock {
 
     /// Linux `inet_dgram_connect` + `__ip4_datagram_connect` / `ip6_datagram_connect`
     fn connect(&self, a: &[u8], _nonblock: bool) -> Result<(), KernelError> {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         let (laddr, daddr, dport, new_bif) = match &self.inet6 {
             None => {
                 if af_inet::sa_family(a)? == AF_UNSPEC {
@@ -695,21 +704,23 @@ impl ProtoOps for PingSock {
         let inet = &self.inet;
         match &self.inet6 {
             None => match level {
-                SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
+                SOL_IP => Some({
+                    let _g = self.lock_sock();
+                    inet.setsockopt(&self.sk, opt, v)
+                }),
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
             // Linux ipv6_setsockopt: SOL_IP is ip_setsockopt's
             Some(inet6) => match level {
-                SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
-                SOL_IPV6 => {
-                    // IPV6_V6ONLY is fixed once the socket has its
-                    // port, which `op` keeps it from getting meanwhile
-                    // (Linux ipv6_setsockopt looks at inet_num under
-                    // lock_sock)
-                    let _g = (opt == af_inet6::IPV6_V6ONLY).then(|| self.op.lock());
+                SOL_IP => Some({
+                    let _g = self.lock_sock();
+                    inet.setsockopt(&self.sk, opt, v)
+                }),
+                SOL_IPV6 => Some({
+                    let _g = self.lock_sock();
                     let num = self.inet.get().sport != 0;
-                    Some(inet6.setsockopt(&self.sk, inet, opt, v, num))
-                }
+                    inet6.setsockopt(&self.sk, inet, opt, v, num)
+                }),
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
         }

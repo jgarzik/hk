@@ -614,19 +614,23 @@ impl Sock {
         self.flags.load(Ordering::Acquire) & f != 0
     }
 
-    /// Atomically update `SO_TIMESTAMP` / `SO_TIMESTAMPNS` flags in one CAS
-    /// (switching either off clears both, switching one on sets it and clears
-    /// the other).
+    /// Update `SO_TIMESTAMP` / `SO_TIMESTAMPNS` flags under `Sock.lock`
+    /// (switching either off clears both; switching one on sets the new bit
+    /// before clearing the old; atomic bitops preserved because
+    /// `UnixSock::listen` sets `sf::ACCEPTCONN` under `UnixSock.st`).
     fn set_timestamp_flag(&self, ns: bool, on: bool) {
-        let _ = self
-            .flags
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let mut next = cur & !(sf::TIMESTAMP | sf::TIMESTAMPNS);
-                if on {
-                    next |= if ns { sf::TIMESTAMPNS } else { sf::TIMESTAMP };
-                }
-                Some(next)
-            });
+        if on {
+            let (set, clr) = if ns {
+                (sf::TIMESTAMPNS, sf::TIMESTAMP)
+            } else {
+                (sf::TIMESTAMP, sf::TIMESTAMPNS)
+            };
+            self.flags.fetch_or(set, Ordering::AcqRel);
+            self.flags.fetch_and(!clr, Ordering::AcqRel);
+        } else {
+            self.flags
+                .fetch_and(!(sf::TIMESTAMP | sf::TIMESTAMPNS), Ordering::AcqRel);
+        }
     }
 
     pub fn set_flag(&self, f: u32, on: bool) {
@@ -839,21 +843,16 @@ impl Sock {
         self.sndbuf.store(snd, Ordering::Release);
     }
 
-    /// A protocol tuned the receive buffer from `old` to `new` (Linux
-    /// WRITE_ONCE(sk->sk_rcvbuf) under the socket lock): unless
-    /// SO_RCVBUF changed it meanwhile, which wins
-    pub fn tune_rcvbuf(&self, old: u32, new: u32) {
-        let _ = self
-            .rcvbuf
-            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed);
+    /// Store a protocol-autotuned receive buffer size under `Sock.lock`
+    /// (Linux `WRITE_ONCE(sk->sk_rcvbuf)`).
+    pub fn store_rcvbuf(&self, new: u32) {
+        self.rcvbuf.store(new, Ordering::Release);
     }
 
-    /// As `tune_rcvbuf`, the send buffer (Linux tcp_sndbuf_expand,
-    /// sk_stream_moderate_sndbuf)
-    pub fn tune_sndbuf(&self, old: u32, new: u32) {
-        let _ = self
-            .sndbuf
-            .compare_exchange(old, new, Ordering::AcqRel, Ordering::Relaxed);
+    /// Store a protocol-autotuned send buffer size under `Sock.lock`
+    /// (Linux `WRITE_ONCE(sk->sk_sndbuf)`).
+    pub fn store_sndbuf(&self, new: u32) {
+        self.sndbuf.store(new, Ordering::Release);
     }
 
     pub fn rcvlowat(&self) -> i32 {
@@ -897,19 +896,6 @@ impl Sock {
 
     pub fn set_bound_dev_if(&self, i: u32) {
         self.bound_dev_if.store(i, Ordering::Release);
-    }
-
-    /// Atomically bind `bound_dev_if` when `privileged` (`CAP_NET_RAW`) or
-    /// currently unbound (`0`), closing the check-then-act race on unprivileged
-    /// concurrent `SO_BINDTODEVICE`.
-    fn try_set_bound_dev_if(&self, i: u32, privileged: bool) -> bool {
-        if privileged {
-            self.bound_dev_if.store(i, Ordering::Release);
-            return true;
-        }
-        self.bound_dev_if
-            .compare_exchange(0, i, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
     }
 
     fn rcvtimeo(&self) -> u64 {
@@ -1212,11 +1198,25 @@ pub fn mark_allowed() -> bool {
     cap(crate::task::CAP_NET_RAW) || cap(crate::task::CAP_NET_ADMIN)
 }
 
-/// setsockopt(SOL_SOCKET)
+/// setsockopt(SOL_SOCKET) (Linux `sk_setsockopt`: `SO_PEEK_OFF` and
+/// `SO_{RCV,SND}TIMEO_*` run without `Sock.lock`; all other options serialize
+/// under `sk.lock.lock_ops(s)`).
 pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), KernelError> {
     let sk = s.sk();
+    if opt == SO_PEEK_OFF {
+        let val = v.int()?;
+        return s.peek_off(Some(val)).map(|_| ());
+    }
+    if matches!(
+        opt,
+        SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW
+    ) {
+        let rcv = opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW;
+        sk.set_timeo(rcv, read_timeval(v)?);
+        return Ok(());
+    }
     if opt == SO_BINDTODEVICE {
-        return bindtodevice(sk, v);
+        return bindtodevice(s, v);
     }
     if opt == SO_ATTACH_FILTER {
         // A filter would tell a TCP socket's owner the sequence numbers
@@ -1226,6 +1226,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         // Match Linux sk_attach_filter: copy_bpf_fprog_from_user runs before
         // SOCK_FILTER_LOCKED (EPERM), which runs before fprog validation.
         let (n, ptr) = crate::net::core::filter::read_fprog_hdr(v)?;
+        let _g = sk.lock.lock_ops(s);
         if sk.filter_locked() {
             return Err(KernelError::NotPermitted);
         }
@@ -1235,12 +1236,14 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
     }
     if opt == SO_DETACH_FILTER {
         let _ = v.int()?;
+        let _g = sk.lock.lock_ops(s);
         if !sk.set_filter(None)? {
             return Err(KernelError::NotFound);
         }
         return Ok(());
     }
     let val = v.int()?;
+    let _g = sk.lock.lock_ops(s);
     match opt {
         SO_ATTACH_BPF => {
             if v.len != 4 {
@@ -1297,10 +1300,6 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             sk.set_linger(val != 0, secs);
         }
         SO_RCVLOWAT => sk.set_rcvlowat(val),
-        SO_RCVTIMEO_OLD | SO_RCVTIMEO_NEW | SO_SNDTIMEO_OLD | SO_SNDTIMEO_NEW => {
-            let rcv = opt == SO_RCVTIMEO_OLD || opt == SO_RCVTIMEO_NEW;
-            sk.set_timeo(rcv, read_timeval(v)?);
-        }
         SO_MARK => {
             if !mark_allowed() {
                 return Err(KernelError::NotPermitted);
@@ -1308,7 +1307,7 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             sk.mark.store(val as u32, Ordering::Release);
         }
         SO_INCOMING_CPU => s.set_incoming_cpu(val),
-        SO_BINDTOIFINDEX => bind_ifindex(sk, val)?,
+        SO_BINDTOIFINDEX => bind_ifindex_locked(sk, val)?,
         SO_PASSPIDFD => {
             unix_only(sk.family)?;
             sk.set_flag(sf::PASSPIDFD, val != 0);
@@ -1317,12 +1316,8 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
             unix_only(sk.family)?;
             sk.set_flag(sf::NO_RIGHTS, val == 0);
         }
-        // Linux sock_setsockopt: the protocol's set_peek_off
-        SO_PEEK_OFF => {
-            return s.peek_off(Some(val)).map(|_| ());
-        }
-        // One state in two units (Linux sock_set_timestamp); switching
-        // either off ends both atomically in one CAS.
+        // One state in two units (Linux sock_set_timestamp); serialized under
+        // `Sock.lock`.
         SO_TIMESTAMP_OLD | SO_TIMESTAMPNS_OLD => {
             sk.set_timestamp_flag(opt == SO_TIMESTAMPNS_OLD, val != 0);
         }
@@ -1365,9 +1360,11 @@ fn timeval_bytes(ns: u64) -> Vec<u8> {
     tv.as_bytes().to_vec()
 }
 
-/// SO_BINDTODEVICE: interface name; empty unbinds; changing an existing
-/// binding needs CAP_NET_RAW (Linux sock_bindtoindex_locked)
-fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
+/// SO_BINDTODEVICE: copy interface name and resolve device before taking
+/// `Sock.lock`; empty unbinds; changing an existing binding needs `CAP_NET_RAW`
+/// (Linux `sock_bindtoindex_locked`).
+fn bindtodevice(s: &dyn ProtoOps, v: OptIn) -> Result<(), KernelError> {
+    let sk = s.sk();
     let b = v.bytes(crate::net::uapi::IFNAMSIZ - 1)?;
     let name = core::str::from_utf8(until_nul(&b)).map_err(|_| KernelError::NoDevice)?;
     let idx = if name.is_empty() {
@@ -1378,20 +1375,22 @@ fn bindtodevice(sk: &Sock, v: OptIn) -> Result<(), KernelError> {
             .ok_or(KernelError::NoDevice)?
             .ifindex()
     };
-    bind_ifindex(sk, idx as i32)
+    let _g = sk.lock.lock_ops(s);
+    bind_ifindex_locked(sk, idx as i32)
 }
 
-fn bind_ifindex(sk: &Sock, idx: i32) -> Result<(), KernelError> {
+/// Bind `sk.bound_dev_if` under `Sock.lock`.
+fn bind_ifindex_locked(sk: &Sock, idx: i32) -> Result<(), KernelError> {
     if idx < 0 {
         return Err(KernelError::InvalidArgument);
     }
     if idx != 0 && sk.net.dev_get_by_index(idx as u32).is_none() {
         return Err(KernelError::NoDevice);
     }
-    let privileged = cap(crate::task::CAP_NET_RAW);
-    if !sk.try_set_bound_dev_if(idx as u32, privileged) {
+    if !cap(crate::task::CAP_NET_RAW) && sk.bound_dev_if() != 0 {
         return Err(KernelError::NotPermitted);
     }
+    sk.set_bound_dev_if(idx as u32);
     Ok(())
 }
 

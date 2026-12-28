@@ -222,9 +222,6 @@ pub(crate) struct Inner {
     fastopen_req: bool,
     /// Counted as an orphan (`cb.orphan`) until destroyed
     orphan: Option<mem::Orphan>,
-    /// The socket's SO_RCVBUF / SO_SNDBUF as `sync_caps` gave them to
-    /// `cb`: what it tunes them from (`put_caps`)
-    bufs: (u32, u32),
 }
 
 /// Linux socket_state
@@ -592,7 +589,6 @@ impl TcpSock {
                 armed: [None; 4],
                 ss: Ss::Unconnected,
                 disconnects: 0,
-                bufs: (0, 0),
                 fastopen_req: false,
             }),
             queue: Spinlock::new(None),
@@ -690,8 +686,7 @@ impl TcpSock {
     /// set (Linux sk_rcvbuf, sk_sndbuf, sk_userlocks: socket fields the
     /// control block reads as its own)
     fn sync_caps(&self, g: &mut Inner) {
-        g.bufs = (self.sk.rcvbuf(), self.sk.sndbuf());
-        (g.cb.rcvbuf, g.cb.sndbuf) = g.bufs;
+        (g.cb.rcvbuf, g.cb.sndbuf) = (self.sk.rcvbuf(), self.sk.sndbuf());
         g.cb.userlocks = self.userlocks();
     }
 
@@ -708,15 +703,11 @@ impl TcpSock {
     }
 
     /// Store buffers the control block tuned in the socket (Linux
-    /// WRITE_ONCE(sk->sk_rcvbuf / sk_sndbuf) under the socket lock)
+    /// `WRITE_ONCE(sk->sk_rcvbuf / sk_sndbuf)` under `Sock.lock`, which
+    /// serializes with `sock_setsockopt`).
     fn put_caps(&self, g: &mut Inner) {
-        if g.cb.rcvbuf != g.bufs.0 {
-            self.sk.tune_rcvbuf(g.bufs.0, g.cb.rcvbuf);
-        }
-        if g.cb.sndbuf != g.bufs.1 {
-            self.sk.tune_sndbuf(g.bufs.1, g.cb.sndbuf);
-        }
-        g.bufs = (g.cb.rcvbuf, g.cb.sndbuf);
+        self.sk.store_rcvbuf(g.cb.rcvbuf);
+        self.sk.store_sndbuf(g.cb.sndbuf);
     }
 
     /// Linux READ_ONCE(sk->sk_state)

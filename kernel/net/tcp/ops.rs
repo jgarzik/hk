@@ -19,7 +19,7 @@ use crate::net::core::sock::{
 use crate::net::core::sock_reuseport;
 use crate::net::inet::af_inet;
 use crate::net::inet::ipv4::Ipv4Addr;
-use crate::net::inet6::af_inet6::{self, IPV6_ADDRFORM, IPV6_MTU, IPV6_V6ONLY};
+use crate::net::inet6::af_inet6::{self, IPV6_ADDRFORM, IPV6_MTU};
 use crate::net::msg::{
     MSG_DONTWAIT, MSG_ERRQUEUE, MSG_FASTOPEN, MSG_MORE, MSG_OOB, MSG_PEEK, MSG_TRUNC, MSG_WAITALL,
     RecvMsg, SendMsg,
@@ -828,12 +828,30 @@ impl ProtoOps for TcpSock {
     }
 
     fn set_incoming_cpu(&self, val: i32) {
-        let _g = self.lock_sock();
+        // `sock_setsockopt` already holds `Sock.lock`.
         if self.reuse.is_none() {
             return self.sk.set_incoming_cpu(val);
         }
         self.reuse
             .set_incoming_cpu(self, val, &sock_reuseport::lock());
+    }
+
+    fn sk_backlog_rcv(
+        &self,
+        tok: &mut crate::net::core::sock_lock::ReleaseToken<'_>,
+        skb: alloc::boxed::Box<crate::net::core::skb::SkBuff>,
+    ) {
+        let g = tok.data_mut(self);
+        crate::net::core::sock_lock::SockHooks::backlog_rcv(self, g, skb);
+    }
+
+    fn sk_release_cb(
+        &self,
+        tok: &mut crate::net::core::sock_lock::ReleaseToken<'_>,
+        d: crate::net::core::sock_lock::Deferred,
+    ) {
+        let g = tok.data_mut(self);
+        crate::net::core::sock_lock::SockHooks::release_cb(self, g, d);
     }
 }
 
@@ -897,11 +915,11 @@ impl TcpSock {
         Ok(())
     }
 
-    /// SOL_IPV6 setsockopt (Linux `do_ipv6_setsockopt`), taking the socket
-    /// lock for `IPV6_V6ONLY` so it cannot race with `bind()` / `listen()`.
+    /// SOL_IPV6 setsockopt (Linux `do_ipv6_setsockopt`), serialized under
+    /// `Sock.lock`.
     pub(crate) fn set_ipv6_opt(&self, opt: i32, v: OptIn) -> Result<(), KernelError> {
         let i6 = self.inet6.as_ref().ok_or(KernelError::NoProtocolOption)?;
-        let _g = (opt == IPV6_V6ONLY).then(|| self.lock_sock());
+        let _g = self.lock_sock();
         let num = self.addr().sport != 0;
         i6.setsockopt(&self.sk, &self.inet, opt, v, num)
     }
@@ -930,6 +948,7 @@ impl TcpSock {
             });
             return Ok(());
         }
+        let _g = self.lock_sock();
         self.inet.setsockopt(&self.sk, opt, v)
     }
 

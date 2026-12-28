@@ -20,8 +20,8 @@
 //!
 //! ## Locking (thread context only)
 //!
-//! `RawSock.op` (socket lock, sleeping `sync::Mutex` as Linux `lock_sock`:
-//! bind, connect, disconnect and the IPv4 corked packet) ->
+//! `Sock.lock` (sleeping owner, Linux `lock_sock`:
+//! bind, connect, disconnect, setsockopt, and the IPv4 corked packet) ->
 //! `RAW_TABLE.lock` (spin, Linux `raw_v4_hashinfo.lock`, one for every
 //! namespace and family: chain writes) -> `Inet.addr`.
 //! Delivery and ICMP-error fan-out walk a chain under RCU (Linux
@@ -78,7 +78,7 @@ const ICMP_FILTER: i32 = 1;
 /// A packet under construction (Linux `inet->cork` and the
 /// `sk_write_queue` it fills): the first send's route and parameters, the
 /// payload of every send until one comes without `MSG_MORE`
-struct Cork {
+pub(crate) struct Cork {
     rt: route::HeldRt,
     tos: u8,
     ttl: Option<u8>,
@@ -120,9 +120,9 @@ struct RawSock {
     filter: AtomicU32,
     /// `Some` for an `AF_INET6` socket
     v6: Option<Raw6>,
-    /// Socket lock (Linux `lock_sock`, which sleeps), holding the IPv4 corked
-    /// packet (Linux `inet->cork` and `sk_write_queue`)
-    op: crate::sync::Mutex<Option<Cork>>,
+    /// IPv4 corked packet guarded by `self.sk.lock` (Linux `lock_sock`,
+    /// `inet->cork` and `sk_write_queue`).
+    op: crate::net::core::sock_lock::SockCell<Option<Cork>>,
     /// Protocol (Linux `inet_num`)
     num: u16,
     connected: AtomicBool,
@@ -132,6 +132,8 @@ struct RawSock {
     /// rcu head)
     rcu: RcuPuts,
 }
+
+crate::sock_data!(RawSock, sk, op, Option<Cork>);
 
 /// `socket(AF_INET, SOCK_RAW, protocol)` (Linux `inet_create` for raw:
 /// `EINVAL` outside `0..IPPROTO_MAX`, `EPROTONOSUPPORT` for 0, then `EPERM`
@@ -166,7 +168,7 @@ fn create_v4_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
         inet,
         filter: AtomicU32::new(0),
         v6: None,
-        op: crate::sync::Mutex::new(None),
+        op: crate::net::core::sock_lock::SockCell::new(None),
         num: protocol as u16,
         connected: AtomicBool::new(false),
         node: HNode::new(),
@@ -215,7 +217,7 @@ fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
             icmp6_filter: Spinlock::new([0; 8]),
             csum: AtomicI32::new(csum),
         }),
-        op: crate::sync::Mutex::new(None),
+        op: crate::net::core::sock_lock::SockCell::new(None),
         num: protocol as u16,
         connected: AtomicBool::new(false),
         node: HNode::new(),
@@ -226,6 +228,16 @@ fn create_v6_in(net: crate::net::NetRef, protocol: i32) -> Result<Arc<RawSock>, 
 }
 
 impl RawSock {
+    fn lock_sock(
+        &self,
+    ) -> crate::net::core::sock_lock::SockGuard<
+        '_,
+        Option<Cork>,
+        crate::net::core::sock_lock::NoHooks,
+    > {
+        crate::net::core::sock_lock::lock_data(self, &crate::net::core::sock_lock::NoHooks)
+    }
+
     fn deliver_proto(&self) -> DeliverProto<'_> {
         match &self.v6 {
             None => DeliverProto::V4(&self.inet),
@@ -388,7 +400,7 @@ impl RawSock {
         data: &[u8],
         more: bool,
     ) -> Result<(), KernelError> {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         let c = g.get_or_insert_with(new);
         let now = ipv4::IpParams {
             pmtudisc: inet.pmtudisc(),
@@ -461,7 +473,7 @@ impl RawSock {
     /// socket's address and protocol are not locked by `bind()`, so disconnect
     /// clears them and unhashes it from `RAW_TABLE`.
     fn disconnect(&self) {
-        let _g = self.op.lock();
+        let _g = self.lock_sock();
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
         {
@@ -594,13 +606,13 @@ impl RawSock {
         }
         let more = flags & MSG_MORE != 0;
         if flags & MSG_PROBE != 0 {
-            let corked = if more { None } else { self.op.lock().take() };
+            let corked = if more { None } else { self.lock_sock().take() };
             return corked.map_or(Ok(()), |c| self.push4(inet, c)).map(|()| len);
         }
         let data = m
             .data
             .take(len)
-            .inspect_err(|_| drop(self.op.lock().take()))?;
+            .inspect_err(|_| drop(self.lock_sock().take()))?;
         let now = ipv4::IpParams {
             pmtudisc: inet.pmtudisc(),
             ..Default::default()
@@ -861,7 +873,7 @@ impl ProtoOps for RawSock {
 
     /// Linux `raw_bind` / `rawv6_bind`
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
-        let _g = self.op.lock();
+        let _g = self.lock_sock();
         if self.connected.load(Ordering::Acquire) {
             return Err(KernelError::InvalidArgument);
         }
@@ -912,7 +924,7 @@ impl ProtoOps for RawSock {
 
     /// Linux `ip4_datagram_connect` / `ip6_datagram_connect` (no port)
     fn connect(&self, a: &[u8], _nonblock: bool) -> Result<(), KernelError> {
-        let _g = self.op.lock();
+        let _g = self.lock_sock();
         let (laddr, daddr, dport, new_bif) = match &self.v6 {
             None => {
                 if af_inet::sa_family(a)? == AF_UNSPEC {
@@ -1025,7 +1037,10 @@ impl ProtoOps for RawSock {
                     f[..b.len()].copy_from_slice(&b);
                     self.filter.store(u32::from_ne_bytes(f), Ordering::Relaxed);
                 })),
-                SOL_IP => Some(inet.setsockopt(&self.sk, opt, v)),
+                SOL_IP => Some({
+                    let _g = self.lock_sock();
+                    inet.setsockopt(&self.sk, opt, v)
+                }),
                 _ => Some(Err(KernelError::NoProtocolOption)),
             },
             Some(v6) => match level {
@@ -1036,7 +1051,10 @@ impl ProtoOps for RawSock {
                     Some(self.set_raw6(v6, level, opt, v))
                 }
                 // Its port is its protocol (Linux inet_num), from the start
-                SOL_IPV6 => Some(v6.inet6.setsockopt(&self.sk, inet, opt, v, true)),
+                SOL_IPV6 => Some({
+                    let _g = self.lock_sock();
+                    v6.inet6.setsockopt(&self.sk, inet, opt, v, true)
+                }),
                 SOL_ICMPV6 if opt == ICMPV6_FILTER => Some((|| {
                     if self.num != u16::from(NEXTHDR_ICMP) {
                         return Err(KernelError::OperationNotSupported);

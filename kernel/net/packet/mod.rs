@@ -162,8 +162,6 @@ pub struct PacketSock {
     /// (receive, send, getname), changed under `bind_lock` (Linux
     /// po->num, po->ifindex)
     bind: AtomicU64,
-    /// Linux lock_sock: bind and the ring options
-    sk_lock: crate::sync::Mutex<()>,
     /// Linux po->bind_lock: the binding's changes and RUNNING
     bind_lock: crate::sync::Spinlock<()>,
     flags: AtomicU32,
@@ -230,7 +228,6 @@ pub fn create(stype: i32, protocol: i32) -> Result<Arc<dyn ProtoOps>, KernelErro
     let s = crate::util::kalloc::try_arc_with(|| PacketSock {
         sk: Sock::new(net.clone(), AF_PACKET, stype, protocol),
         bind: AtomicU64::new(pack(proto, 0)),
-        sk_lock: crate::sync::Mutex::new(()),
         bind_lock: crate::sync::Spinlock::new(()),
         flags: AtomicU32::new(0),
         packets: AtomicU32::new(0),
@@ -420,7 +417,7 @@ impl PacketSock {
         lookup: impl Fn() -> Result<Option<Arc<NetDevice>>, KernelError>,
         proto: u16,
     ) -> Result<(), KernelError> {
-        let _sk = self.sk_lock.lock();
+        let _sk = self.sk.lock.lock_bare();
         // Declared before `g` so any looked-up NetDevice drops after
         // `bind_lock` is released.
         let dev: Option<Arc<NetDevice>>;
@@ -635,7 +632,7 @@ impl ProtoOps for PacketSock {
         opts::flush_mclist(self);
         {
             // Linux packet_release: the rings go (closing: even mapped)
-            let _sk = self.sk_lock.lock();
+            let _sk = self.sk.lock.lock_bare();
             if self.rx.lock().ring.is_some() {
                 let _ = ring::set_ring(self, &ring::Req::default(), true, false);
             }

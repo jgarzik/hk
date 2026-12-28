@@ -373,7 +373,7 @@ impl UdpSock {
         if !self.pending.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         if g.cork.is_none() {
             return Ok(None);
         }
@@ -400,7 +400,7 @@ impl UdpSock {
         len: usize,
         corkreq: bool,
     ) -> Result<usize, KernelError> {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         if g.cork.is_some() {
             return Err(KernelError::InvalidArgument);
         }

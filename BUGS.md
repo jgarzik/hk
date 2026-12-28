@@ -1520,12 +1520,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C6 redesign
 
-- **net: no socket lock in `Sock`** (C6). `SockLock`
-  (`net/core/sock_lock.rs`) serves TCP only; UDP, raw, ping (`op`) and
-  packet (`sk_lock`) own a mutex each, and `sock_setsockopt` takes none,
-  so `Sock` races are patched per option with CAS (`set_timestamp_flag`,
-  `tune_rcvbuf`). Linux sk_setsockopt takes sk_lock. Give `Sock` the
-  lock, fold the mutexes into it; update `doc/LOCKING.md`.
 - **fs: ramfs keeps a name map per directory beside the dcache** (C6).
   ramfs dentries are persistent, yet `RamfsInodeData.children` also maps
   name to inode under its own RwSem. Linux uses the dcache for names

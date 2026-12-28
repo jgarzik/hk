@@ -187,9 +187,26 @@ pub trait ProtoOps: Send + Sync {
     fn peek_off(&self, _set: Option<i32>) -> Result<i32, KernelError> {
         Err(KernelError::OperationNotSupported)
     }
-    /// SO_INCOMING_CPU write (Linux reuseport_update_incoming_cpu)
+    /// SO_INCOMING_CPU write (Linux `reuseport_update_incoming_cpu`);
+    /// called with `Sock.lock` held by `sock_setsockopt`.
     fn set_incoming_cpu(&self, val: i32) {
         self.sk().set_incoming_cpu(val);
+    }
+    /// Drain one backlogged skb during generic `Sock.lock` release
+    /// (`OpsSockGuard`; Linux `sk->sk_backlog_rcv`).
+    fn sk_backlog_rcv(
+        &self,
+        _tok: &mut crate::net::core::sock_lock::ReleaseToken<'_>,
+        _skb: alloc::boxed::Box<crate::net::core::skb::SkBuff>,
+    ) {
+    }
+    /// Run deferred bottom-half work during generic `Sock.lock` release
+    /// (`OpsSockGuard`; Linux `sk_prot->release_cb`).
+    fn sk_release_cb(
+        &self,
+        _tok: &mut crate::net::core::sock_lock::ReleaseToken<'_>,
+        _d: crate::net::core::sock_lock::Deferred,
+    ) {
     }
 }
 

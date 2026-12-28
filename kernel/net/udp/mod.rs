@@ -58,7 +58,7 @@ use crate::net::inet::af_inet::{self, Inet, SOL_IP};
 use crate::net::inet::ipv4::Ipv4Addr;
 use crate::net::inet::port::{BindInfo, Flow};
 use crate::net::inet::route;
-use crate::net::inet6::af_inet6::{self, IPV6_V6ONLY, Inet6, SOL_IPV6, parse_sin6_or_unspec};
+use crate::net::inet6::af_inet6::{self, Inet6, SOL_IPV6, parse_sin6_or_unspec};
 use crate::net::inet6::ipv6::{IPV6_MIN_MTU, Ipv6Addr, NEXTHDR_UDP};
 use crate::net::inet6::route::ip6_route_output;
 use crate::net::mib::*;
@@ -108,9 +108,9 @@ pub(super) mod uf {
     pub const GRO_ENABLED: u32 = 1 << 3;
 }
 
-/// Socket state protected by [`UdpSock::op`] (Linux `lock_sock`).
+/// Socket state protected by `self.sk.lock` (Linux `lock_sock`).
 #[derive(Default)]
-pub(super) struct UdpOp {
+pub(crate) struct UdpOp {
     cork: Option<Cork>,
     /// Its `hash2` hash (Linux `udp_portaddr_hash`): set when hashed and on
     /// rehash under the socket lock.
@@ -129,10 +129,10 @@ pub struct UdpSock {
     pub inet: Inet,
     /// IPv6 socket options and multicast memberships (`Some` iff `Family::Inet6`).
     inet6: Option<Inet6>,
-    /// Socket lock (Linux `lock_sock`, which sleeps): bind, connect,
+    /// State guarded by `self.sk.lock` (Linux `lock_sock`): bind, connect,
     /// disconnect, autobind, `IPV6_V6ONLY`, hash slot indices, and the
-    /// datagram being corked
-    op: crate::sync::Mutex<UdpOp>,
+    /// datagram being corked.
+    op: crate::net::core::sock_lock::SockCell<UdpOp>,
     /// A datagram is corked (Linux `up->pending`): set and cleared under
     /// `op`, read without it by sends choosing a path
     pending: AtomicBool,
@@ -166,6 +166,8 @@ impl Drop for UdpSock {
     }
 }
 
+crate::sock_data!(UdpSock, sk, op, UdpOp);
+
 /// `socket(AF_INET, SOCK_DGRAM, 0 | IPPROTO_UDP)`
 pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
     let net = crate::net::current_net_ns();
@@ -188,7 +190,7 @@ fn create_in(net: NetRef, family: Family) -> Result<Arc<UdpSock>, KernelError> {
         family,
         inet: Inet::new(family),
         inet6,
-        op: crate::sync::Mutex::new(UdpOp::default()),
+        op: crate::net::core::sock_lock::SockCell::new(UdpOp::default()),
         pending: AtomicBool::new(false),
         uflags: AtomicU32::new(0),
         gso_size: AtomicU16::new(0),
@@ -281,9 +283,17 @@ impl UdpSock {
         Ok(p)
     }
 
+    /// Own the socket lock (`Sock.lock`, Linux `lock_sock`).
+    pub(super) fn lock_sock(
+        &self,
+    ) -> crate::net::core::sock_lock::SockGuard<'_, UdpOp, crate::net::core::sock_lock::NoHooks>
+    {
+        crate::net::core::sock_lock::lock_data(self, &crate::net::core::sock_lock::NoHooks)
+    }
+
     /// Linux `inet_autobind`: an ephemeral port on the bound address
     fn autobind(&self) -> Result<(), KernelError> {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         self.autobind_locked(&mut g)
     }
 
@@ -311,7 +321,7 @@ impl UdpSock {
     /// address `bind()` did not fix reset (rehashed if the port stays),
     /// a port it did not fix released.
     fn disconnect(&self) {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         table::unhash4_on_disconnect(self, &mut g);
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
@@ -389,7 +399,7 @@ impl UdpSock {
             UDP_CORK => {
                 self.set_uflag(uf::CORK, val != 0);
                 if val == 0 {
-                    let mut g = self.op.lock();
+                    let mut g = self.lock_sock();
                     let _ = self.push(&mut g.cork);
                 }
             }
@@ -435,7 +445,7 @@ impl UdpSock {
         scope_id: u32,
         v4_mapped: bool,
     ) -> Result<(), KernelError> {
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         if self.addr().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
@@ -555,7 +565,7 @@ impl UdpSock {
             return Ok(());
         }
         let (daddr, dport) = af_inet::sin_parse(a, false)?;
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         self.autobind_locked(&mut g)?;
         let cur = self.addr();
         let rt = self.route4(
@@ -589,7 +599,7 @@ impl UdpSock {
             if self.v6only() {
                 return Err(KernelError::NetworkUnreachable);
             }
-            let mut g = self.op.lock();
+            let mut g = self.lock_sock();
             let cur = self.addr();
             // Reject if explicitly bound to a non-wildcard native IPv6 address.
             let cur_saddr4 = match cur.saddr {
@@ -627,7 +637,7 @@ impl UdpSock {
         } else {
             sa.addr
         };
-        let mut g = self.op.lock();
+        let mut g = self.lock_sock();
         let new_bif =
             af_inet6::connect_scope_dev(&self.sk, Some(self.inet6()), daddr, sa.scope_id)?;
         let cur = self.addr();
@@ -673,7 +683,7 @@ impl ProtoOps for UdpSock {
         }
         // Linux udp_destroy_sock: udp_flush_pending_frames + unhash
         {
-            let mut g = self.op.lock();
+            let mut g = self.lock_sock();
             self.flush(&mut g.cork);
             self.unhash(&mut g);
         }
@@ -743,14 +753,15 @@ impl ProtoOps for UdpSock {
         match level {
             SOL_SOCKET => None,
             SOL_UDP => Some(self.udp_setsockopt(opt, v)),
-            SOL_IP => Some(self.inet.setsockopt(&self.sk, opt, v)),
-            SOL_IPV6 if self.family == Family::Inet6 => {
-                // IPV6_V6ONLY is fixed once the socket has its port,
-                // which `op` keeps it from getting meanwhile
-                let _g = (opt == IPV6_V6ONLY).then(|| self.op.lock());
+            SOL_IP => Some({
+                let _g = self.lock_sock();
+                self.inet.setsockopt(&self.sk, opt, v)
+            }),
+            SOL_IPV6 if self.family == Family::Inet6 => Some({
+                let _g = self.lock_sock();
                 let num = self.addr().sport != 0;
-                Some(self.inet6().setsockopt(&self.sk, &self.inet, opt, v, num))
-            }
+                self.inet6().setsockopt(&self.sk, &self.inet, opt, v, num)
+            }),
             _ => Some(Err(KernelError::NoProtocolOption)),
         }
     }
@@ -845,14 +856,14 @@ impl ProtoOps for UdpSock {
     /// Linux `sk_set_peek_off` via `udp_set_peek_off`
     fn peek_off(&self, set: Option<i32>) -> Result<i32, KernelError> {
         if let Some(val) = set {
-            let _g = self.op.lock();
+            let _g = self.lock_sock();
             self.sk.set_peek_off(val);
         }
         Ok(self.sk.peek_off.load(Ordering::Relaxed))
     }
 
     fn set_incoming_cpu(&self, val: i32) {
-        let _g = self.op.lock();
+        // `sock_setsockopt` already holds `Sock.lock`.
         if self.reuse.is_none() {
             return self.sk.set_incoming_cpu(val);
         }

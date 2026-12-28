@@ -37,6 +37,7 @@ use core::ops::{Deref, DerefMut};
 
 use crate::net::core::skb::{SkBuff, SkbHead};
 use crate::net::core::sock::Sock;
+use crate::net::socket::ProtoOps;
 use crate::sync::lockdep::{self, Class};
 use crate::sync::waitqueue::{Relock, WaitQueue};
 use crate::sync::{Spinlock, SpinlockGuard};
@@ -61,6 +62,35 @@ pub trait SockHooks<T> {
     /// Work deferred while owned (`d`, Linux `sk_prot->release_cb`; called on
     /// every release, also with no flags); owned, under `slock`.
     fn release_cb(&self, _t: &mut T, _d: Deferred) {}
+}
+
+/// No-op [`SockHooks`] implementation for datagram/raw protocols that use
+/// `Sock.lock` for sleeping mutual exclusion without a bottom-half backlog.
+pub struct NoHooks;
+
+impl<T> SockHooks<T> for NoHooks {}
+
+/// Proof handed to [`ProtoOps::sk_backlog_rcv`] and [`ProtoOps::sk_release_cb`]
+/// during [`OpsSockGuard`] release. Constructible only inside [`SockLock`],
+/// allowing the protocol to recover `&mut Self::Data` safely without `unsafe`.
+pub struct ReleaseToken<'a> {
+    lock: &'a SockLock,
+}
+
+impl ReleaseToken<'_> {
+    /// Borrow `s`'s [`SockCell`] mutably during socket-lock release.
+    ///
+    /// Panics if `s` does not own the `SockLock` being released.
+    pub(crate) fn data_mut<S: HasSockData>(&mut self, s: &S) -> &mut S::Data {
+        assert!(
+            core::ptr::eq(self.lock, &raw const s.sock().lock),
+            "ReleaseToken used with wrong socket"
+        );
+        // SAFETY: `ReleaseToken` exists only while `self.lock` is owned inside
+        // `drain_with` with no overlapping borrow of `s.sock_data()`, and the
+        // pointer check above proves `s.sock().lock` is `self.lock`.
+        unsafe { &mut *s.sock_data().get() }
+    }
 }
 
 struct Slock {
@@ -232,6 +262,79 @@ impl SockLock {
         self.wq.wake_one();
         drop(s);
         lockdep::sleep_release(self.owner_id());
+    }
+
+    /// Acquire ownership with no paired `SockCell` or release hooks (for
+    /// protocols such as `AF_PACKET` that have no bottom-half backlog).
+    #[track_caller]
+    pub fn lock_bare(&self) -> BareSockGuard<'_> {
+        crate::sync::might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.owner_id(), self.class, 0, at);
+        self.acquire();
+        lockdep::sleep_push(self.owner_id(), self.class, 0, at);
+        BareSockGuard {
+            lock: self,
+            _not_send: PhantomData,
+        }
+    }
+
+    /// Acquire ownership from generic socket code (`sock_setsockopt`),
+    /// draining any protocol backlog / deferred work via
+    /// [`ProtoOps::sk_backlog_rcv`] and [`ProtoOps::sk_release_cb`] on drop.
+    #[track_caller]
+    pub fn lock_ops<'a>(&'a self, ops: &'a dyn ProtoOps) -> OpsSockGuard<'a> {
+        debug_assert!(core::ptr::eq(self, &raw const ops.sk().lock));
+        crate::sync::might_sleep();
+        let at = core::panic::Location::caller();
+        lockdep::sleep_check(self.owner_id(), self.class, 0, at);
+        self.acquire();
+        lockdep::sleep_push(self.owner_id(), self.class, 0, at);
+        OpsSockGuard {
+            lock: self,
+            ops,
+            _not_send: PhantomData,
+        }
+    }
+}
+
+/// Ownership guard with no paired protocol data or backlog hooks (`AF_PACKET`).
+#[must_use]
+pub struct BareSockGuard<'a> {
+    lock: &'a SockLock,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for BareSockGuard<'_> {
+    fn drop(&mut self) {
+        // SAFETY: this guard owns `self.lock` and releases ownership here.
+        unsafe { self.lock.release_with(|_| {}, |_| {}) };
+    }
+}
+
+/// Ownership guard acquired by generic socket code (`sock_setsockopt`);
+/// releases via [`ProtoOps::sk_backlog_rcv`] and [`ProtoOps::sk_release_cb`].
+#[must_use]
+pub struct OpsSockGuard<'a> {
+    lock: &'a SockLock,
+    ops: &'a dyn ProtoOps,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for OpsSockGuard<'_> {
+    fn drop(&mut self) {
+        let lock = self.lock;
+        let ops = self.ops;
+        let on_backlog = |skb| {
+            let mut tok = ReleaseToken { lock };
+            ops.sk_backlog_rcv(&mut tok, skb);
+        };
+        let on_release = |d| {
+            let mut tok = ReleaseToken { lock };
+            ops.sk_release_cb(&mut tok, d);
+        };
+        // SAFETY: this guard owns `self.lock` and releases ownership here.
+        unsafe { lock.release_with(on_backlog, on_release) };
     }
 }
 
@@ -518,5 +621,64 @@ mod tests {
             assert_eq!(g.on_locks, 2);
             assert!(!g.backlog_pending());
         }
+    }
+
+    impl ProtoOps for DummySock {
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+        fn sk(&self) -> &Sock {
+            &self.sk
+        }
+        fn release(&self) {}
+        fn getname(
+            &self,
+            _peer: bool,
+        ) -> Result<alloc::vec::Vec<u8>, crate::util::error::KernelError> {
+            Err(crate::util::error::KernelError::OperationNotSupported)
+        }
+        fn poll(&self) -> u16 {
+            0
+        }
+        fn sendmsg(
+            &self,
+            _m: &mut crate::net::msg::SendMsg<'_>,
+            _flags: i32,
+        ) -> Result<usize, crate::util::error::KernelError> {
+            Err(crate::util::error::KernelError::OperationNotSupported)
+        }
+        fn recvmsg(
+            &self,
+            _m: &mut crate::net::msg::RecvMsg<'_>,
+            _flags: i32,
+        ) -> Result<usize, crate::util::error::KernelError> {
+            Err(crate::util::error::KernelError::OperationNotSupported)
+        }
+        fn sk_backlog_rcv(&self, tok: &mut ReleaseToken<'_>, skb: Box<SkBuff>) {
+            let g = tok.data_mut(self);
+            SockHooks::backlog_rcv(self, g, skb);
+        }
+        fn sk_release_cb(&self, tok: &mut ReleaseToken<'_>, d: Deferred) {
+            let g = tok.data_mut(self);
+            SockHooks::release_cb(self, g, d);
+        }
+    }
+
+    #[test]
+    fn ops_sock_guard_drains_backlog_and_deferred_via_proto_ops() {
+        let s = make_dummy();
+        {
+            let _g = s.sk.lock.lock_ops(&s);
+            let mut b = bh_lock_data(&s);
+            assert!(b.get().is_none());
+            let skb = SkBuff::alloc(0, 16, Gfp::KERNEL).unwrap();
+            assert!(b.add_backlog(skb, 0, usize::MAX).is_ok());
+            b.defer_mtu(0x3, 1280);
+        }
+        let mut b = bh_lock_data(&s);
+        let d = b.get().expect("unowned after OpsSockGuard drop");
+        assert_eq!(d.backlogs, 1);
+        assert_eq!(d.last_deferred.flags, 0x3);
+        assert_eq!(d.last_deferred.mtu_info, 1280);
     }
 }

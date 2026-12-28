@@ -414,9 +414,7 @@ impl Inet {
             IP_HDRINCL => self.set_hdrincl(v.int_or_byte()? != 0),
             IP_TOS => {
                 let raw = v.int_or_byte()? as u8;
-                // Serialize `self.tos` and `sk.priority` under leaf `self.addr`
-                // so concurrent IP_TOS calls cannot leave them out of sync.
-                let _g = self.addr.lock();
+                // Caller holds `Sock.lock`, serializing `self.tos` and `sk.priority`.
                 let t = if sk.stype == SOCK_STREAM {
                     // ECN bits belong to TCP
                     (raw & !3) | (self.tos() & 3)

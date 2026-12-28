@@ -624,7 +624,7 @@ fn ipv6_udp_cork_and_msg_more_coalesce_datagram() {
     // Uncork via push (matching setsockopt(SOL_UDP, UDP_CORK, 0)).
     tx.set_uflag(uf::CORK, false);
     {
-        let mut g = tx.op.lock();
+        let mut g = tx.lock_sock();
         tx.push(&mut g.cork).unwrap();
     }
     dev::netif_rx_flush_local();
