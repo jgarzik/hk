@@ -46,19 +46,23 @@ use crate::net::inet::icmp::{self, IcmpErr, icmp_type};
 use crate::net::inet::ipv4::{self, IP_HLEN_MIN, IPPROTO_ICMP, Ipv4Addr, ip_checksum, pmtu};
 use crate::net::inet::route;
 use crate::net::inet6::af_inet6::{
-    self, ICMPV6_FILTER, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6, SOL_IPV6,
-    encode_sin6, ip6f, parse_sin6, parse_sin6_or_unspec,
+    self, ICMPV6_FILTER, IPV6_CHECKSUM, IPV6_HDRINCL, IPV6_MTU, Inet6, SOL_ICMPV6, SOL_IPV6, ip6f,
+    parse_sin6, parse_sin6_or_unspec,
 };
 use crate::net::inet6::icmpv6::Icmp6Err;
-use crate::net::inet6::ipv6::{self, IPV6_HLEN, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum};
-use crate::net::inet6::route::{Flowi6, ip6_route_output};
+use crate::net::inet6::ipv6::{
+    self, IPV6_HLEN, IPV6_MIN_MTU, Ipv6Hdr, NEXTHDR_ICMP, pseudo_header_checksum,
+};
+use crate::net::inet6::route::{self as route6, Flowi6, ip6_route_output};
 use crate::net::mib::{INUSE_RAW, INUSE_RAW6, IPSTATS_MIB_OUTDISCARDS, IPSTATS_MIB_OUTREQUESTS};
 use crate::net::msg::{MSG_CONFIRM, MSG_ERRQUEUE, MSG_MORE, MSG_OOB, MSG_PROBE, RecvMsg, SendMsg};
 use crate::net::netlink::sock_diag::{FullSock, InetDiagEntry, InetWant, Pos, SkMemInfo};
 use crate::net::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, OptIn, OptOut, ProtoOps, SIOCINQ, SIOCOUTQ, SOCK_RAW, shut_bits,
 };
-use crate::net::uapi::{Family, IPPROTO_ICMPV6, IPPROTO_MAX, IPPROTO_MH, IPPROTO_RAW, RouteType};
+use crate::net::uapi::{
+    Family, IPPROTO_ICMPV6, IPPROTO_MAX, IPPROTO_MH, IPPROTO_RAW, IPPROTO_UDP, RouteType,
+};
 use crate::net::{IpAddr, NetNamespace};
 use crate::sync::rcu::RcuPuts;
 use crate::sync::{Spinlock, UniqueOwner};
@@ -234,32 +238,16 @@ impl RawSock {
 
     /// Family-aware match (Linux `raw_v4_match` / `raw_v6_match`).
     fn matches(&self, raddr: IpAddr, laddr: IpAddr, dif: u32) -> bool {
+        if self.family == Family::Inet6 && self.num == u16::from(IPPROTO_RAW) {
+            return false;
+        }
         let dev = self.sk.bound_dev_if();
         if dev != 0 && dev != dif {
             return false;
         }
-        match (&self.v6, raddr, laddr) {
-            (None, IpAddr::V4(_), IpAddr::V4(_)) => {
-                let a = self.inet.get();
-                (a.daddr.is_unspecified() || a.daddr == raddr)
-                    && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == laddr)
-            }
-            (Some(_), IpAddr::V6(_), IpAddr::V6(_)) => {
-                if self.num == u16::from(IPPROTO_RAW) {
-                    return false;
-                }
-                let connected = self.connected.load(Ordering::Acquire);
-                let a = self.inet.get();
-                if !a.rcv_saddr.is_unspecified() && a.rcv_saddr != laddr {
-                    return false;
-                }
-                if connected && a.daddr != raddr {
-                    return false;
-                }
-                true
-            }
-            _ => false,
-        }
+        let a = self.inet.get();
+        (a.daddr.is_unspecified() || a.daddr == raddr)
+            && (a.rcv_saddr.is_unspecified() || a.rcv_saddr == laddr)
     }
 
     /// `ICMP_FILTER` drops this ICMPv4 type.
@@ -472,16 +460,16 @@ impl RawSock {
         }
     }
 
-    /// Linux `__udp_disconnect`, as `raw_prot`'s disconnect: an IPv4 raw
-    /// socket's address and protocol are not locked by `bind()`, so it leaves
-    /// the table and hears nothing more.
-    fn disconnect4(&self, inet: &Inet) {
+    /// Linux `__udp_disconnect`, shared by `raw_prot` and `rawv6_prot`: a raw
+    /// socket's address and protocol are not locked by `bind()`, so disconnect
+    /// clears them and unhashes it from `RAW_TABLE`.
+    fn disconnect(&self) {
         let _g = self.op.lock();
         self.connected.store(false, Ordering::Release);
         self.sk.set_bound_dev_if(0);
         {
-            let mut a = inet.addr.lock();
-            let u = IpAddr::unspec(Family::Inet);
+            let mut a = self.inet.addr.lock();
+            let u = IpAddr::unspec(self.family);
             a.daddr = u;
             a.dport = 0;
             a.rcv_saddr = u;
@@ -643,7 +631,7 @@ impl RawSock {
         if flags & MSG_OOB != 0 {
             return Err(KernelError::OperationNotSupported);
         }
-        let (daddr, dscope) = if let Some(a) = m.addr {
+        let (daddr_raw, dscope) = if let Some(a) = m.addr {
             let sa = parse_sin6(a)?;
             (sa.addr, sa.scope_id)
         } else {
@@ -653,18 +641,18 @@ impl RawSock {
             let a = self.inet.get();
             (a.daddr.to_v6_mapped(), 0)
         };
-        let base_oif = if dscope != 0 {
-            dscope
+        let daddr = if daddr_raw.is_unspecified() {
+            crate::net::inet6::ipv6::Ipv6Addr::LOOPBACK
         } else {
-            self.sk.bound_dev_if()
+            daddr_raw
         };
+        let bif = self.sk.bound_dev_if();
+        if dscope != 0 && bif != 0 && dscope != bif {
+            return Err(KernelError::InvalidArgument);
+        }
+        let base_oif = if dscope != 0 { dscope } else { bif };
         let tx_cmsg = af_inet6::tx_cmsgs(&self.sk, &self.inet, &m.control, base_oif)?;
-
-        let mut payload = if len > 0 {
-            m.data.take(len)?
-        } else {
-            Vec::new()
-        };
+        let a = self.inet.get();
 
         let proto = self.num as u8;
         let hdrincl = self.inet.flag(ipf::HDRINCL);
@@ -672,6 +660,7 @@ impl RawSock {
             if len < IPV6_HLEN {
                 return Err(KernelError::InvalidArgument);
             }
+            let payload = m.data.take(len)?;
             let Some(hdr) =
                 <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(&payload[..IPV6_HLEN])
             else {
@@ -689,10 +678,28 @@ impl RawSock {
                     ..Flowi6::default()
                 },
             )?;
-            let mut skb = SkBuff::alloc_tx(len, Gfp::KERNEL).ok_or(KernelError::OutOfMemory)?;
-            skb.put(len)
-                .ok_or(KernelError::OutOfMemory)?
-                .copy_from_slice(&payload);
+            let mtu = rt.dev.mtu();
+            if len > mtu as usize {
+                let e = KernelError::MessageTooLong;
+                af_inet6::ipv6_local_error(&self.sk, inet6, e, rt.daddr, a.dport, mtu);
+                return Err(e);
+            }
+            if flags & MSG_PROBE != 0 {
+                if flags & MSG_CONFIRM != 0 {
+                    route6::confirm_neigh(&rt);
+                }
+                return Ok(len);
+            }
+            if let Some(e) = self.sk.take_err() {
+                return Err(e);
+            }
+            let nobufs = || {
+                self.sk.net.mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                KernelError::NoBufferSpace
+            };
+            let mut skb = SkBuff::alloc_tx(len, Gfp::KERNEL).ok_or_else(nobufs)?;
+            skb.put(len).ok_or_else(nobufs)?.copy_from_slice(&payload);
+            skb.dst_pending_confirm = flags & MSG_CONFIRM != 0;
             (skb.mark, skb.priority) = (tx_cmsg.sockc.mark, tx_cmsg.sockc.priority);
             skb.mark_network_header();
             skb.dev = Some(Arc::clone(&rt.dev));
@@ -703,8 +710,13 @@ impl RawSock {
                 hop_limit: hdr.hop_limit,
                 tclass: hdr.tclass(),
             });
-            crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)?;
-            return Ok(len);
+            return match crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb) {
+                Ok(()) => Ok(len),
+                Err(e) => {
+                    self.sk.net.mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                    af_inet::send_err(e, inet6.flag(ip6f::RECVERR)).map_or(Ok(len), Err)
+                }
+            };
         }
 
         let oif = if tx_cmsg.oif != 0 {
@@ -714,16 +726,44 @@ impl RawSock {
         } else {
             0
         };
-        let laddr = tx_cmsg
-            .saddr
-            .unwrap_or_else(|| self.inet.get().saddr.to_v6_mapped());
+        if daddr.needs_scope_id() && oif == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let laddr = tx_cmsg.saddr.unwrap_or_else(|| a.saddr.to_v6_mapped());
+        let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
         let mut k = self.sk.out_key(proto, 0, 0);
-        k.mark = tx_cmsg.sockc.mark;
+        (k.tos, k.mark) = (tclass, tx_cmsg.sockc.mark);
         let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, laddr, oif))?;
+
+        if flags & MSG_PROBE != 0 {
+            if flags & MSG_CONFIRM != 0 {
+                route6::confirm_neigh(&rt);
+            }
+            return Ok(len);
+        }
+        if let Some(e) = self.sk.take_err() {
+            return Err(e);
+        }
+
+        let err_mtu = rt.mtu.max(IPV6_MIN_MTU);
+        let dontfrag = tx_cmsg
+            .dontfrag
+            .unwrap_or_else(|| inet6.flag(ip6f::DONTFRAG));
+        if dontfrag && IPV6_HLEN + len > err_mtu as usize {
+            let e = KernelError::MessageTooLong;
+            af_inet6::ipv6_local_error(&self.sk, inet6, e, rt.daddr, a.dport, err_mtu);
+            return Err(e);
+        }
+
+        let mut payload = if len > 0 {
+            m.data.take(len)?
+        } else {
+            Vec::new()
+        };
 
         if let Some(off) = v6.csum_offset() {
             // Linux rawv6_push_pending_frames: the packet must reach
-            // past its checksum
+            // past its checksum; UDP zero checksum becomes 0xffff.
             let at = payload
                 .get_mut(off..)
                 .and_then(|p| p.first_chunk_mut::<2>())
@@ -731,13 +771,22 @@ impl RawSock {
             *at = [0; 2];
             let init = pseudo_header_checksum(rt.saddr, daddr, proto, payload.len() as u32);
             let ck = finish(init, csum(&payload));
+            let ck = if ck == 0 && proto == IPPROTO_UDP {
+                0xffff
+            } else {
+                ck
+            };
             payload[off..][..2].copy_from_slice(&ck.to_be_bytes());
         }
 
-        let mut skb = SkBuff::alloc_tx(len, Gfp::KERNEL).ok_or(KernelError::OutOfMemory)?;
-        skb.put(len)
-            .ok_or(KernelError::OutOfMemory)?
-            .copy_from_slice(&payload);
+        let nobufs = || {
+            self.sk.net.mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+            KernelError::NoBufferSpace
+        };
+        let mut skb = SkBuff::alloc_tx(len, Gfp::KERNEL).ok_or_else(nobufs)?;
+        skb.put(len).ok_or_else(nobufs)?.copy_from_slice(&payload);
+        skb.dst_pending_confirm = flags & MSG_CONFIRM != 0;
+        (skb.mark, skb.priority) = (tx_cmsg.sockc.mark, tx_cmsg.sockc.priority);
         let hops = tx_cmsg.hop_limit.unwrap_or_else(|| {
             if daddr.is_multicast() {
                 inet6.mcast_hops()
@@ -745,8 +794,7 @@ impl RawSock {
                 inet6.unicast_hops(rt.hoplimit)
             }
         });
-        let tclass = tx_cmsg.tclass.unwrap_or_else(|| inet6.tclass());
-        ipv6::ip6_output(
+        match ipv6::ip6_output(
             &self.sk.net,
             &rt,
             skb,
@@ -757,8 +805,18 @@ impl RawSock {
                 flow_label: 0,
                 mc_loop: inet6.flag(ip6f::MC_LOOP),
             },
-        )?;
-        Ok(len)
+        ) {
+            Ok(()) => Ok(len),
+            Err(KernelError::MessageTooLong) => {
+                let e = KernelError::MessageTooLong;
+                af_inet6::ipv6_local_error(&self.sk, inet6, e, rt.daddr, a.dport, err_mtu);
+                Err(e)
+            }
+            Err(e) => {
+                self.sk.net.mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                af_inet::send_err(e, inet6.flag(ip6f::RECVERR)).map_or(Ok(len), Err)
+            }
+        }
     }
 }
 
@@ -786,10 +844,12 @@ impl ProtoOps for RawSock {
     /// Linux `raw_bind` / `rawv6_bind`
     fn bind(&self, a: &[u8]) -> Result<(), KernelError> {
         let _g = self.op.lock();
-        match &self.v6 {
+        if self.connected.load(Ordering::Acquire) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let (rcv_saddr, saddr, scope_id) = match &self.v6 {
             None => {
-                let inet = &self.inet;
-                if a.len() < af_inet::SIN_LEN || self.connected.load(Ordering::Acquire) {
+                if a.len() < af_inet::SIN_LEN {
                     return Err(KernelError::InvalidArgument);
                 }
                 let addr = Ipv4Addr::from_be_bytes([a[4], a[5], a[6], a[7]]);
@@ -799,18 +859,16 @@ impl ProtoOps for RawSock {
                         ty,
                         RouteType::Local | RouteType::Multicast | RouteType::Broadcast
                     )
-                    || inet.nonlocal_bind();
+                    || self.inet.nonlocal_bind();
                 if !ok {
                     return Err(KernelError::AddressNotAvailable);
                 }
-                let mut s = inet.addr.lock();
-                s.rcv_saddr = IpAddr::V4(addr);
-                s.saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
+                let src = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
                     IpAddr::unspec(Family::Inet)
                 } else {
                     IpAddr::V4(addr)
                 };
-                Ok(())
+                (IpAddr::V4(addr), src, 0)
             }
             Some(Raw6 { inet6, .. }) => {
                 let b = af_inet6::bind_check(
@@ -824,109 +882,85 @@ impl ProtoOps for RawSock {
                         v4_mapped: af_inet6::V4MappedBind::RejectAddrNotAvail,
                     },
                 )?;
-                if b.scope_id != 0 {
-                    self.sk.set_bound_dev_if(b.scope_id);
-                }
-                self.inet
-                    .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr));
-                Ok(())
+                (IpAddr::V6(b.addr), IpAddr::V6(b.saddr), b.scope_id)
             }
+        };
+        if scope_id != 0 {
+            self.sk.set_bound_dev_if(scope_id);
         }
+        self.inet.set_saddrs(rcv_saddr, saddr);
+        Ok(())
     }
 
     /// Linux `ip4_datagram_connect` / `ip6_datagram_connect` (no port)
     fn connect(&self, a: &[u8], _nonblock: bool) -> Result<(), KernelError> {
-        match &self.v6 {
+        let _g = self.op.lock();
+        let (laddr, daddr, dport, new_bif) = match &self.v6 {
             None => {
-                let inet = &self.inet;
                 if af_inet::sa_family(a)? == AF_UNSPEC {
-                    self.disconnect4(inet);
+                    drop(_g);
+                    self.disconnect();
                     return Ok(());
                 }
                 let (daddr, dport) = af_inet::sin_parse(a, false)?;
-                let _g = self.op.lock();
                 let rt = self.route4(
                     daddr,
-                    inet.get().saddr_v4(),
+                    self.inet.get().saddr_v4(),
                     self.sk.bound_dev_if(),
-                    inet.tos(),
+                    self.inet.tos(),
                     self.sk.mark.load(Ordering::Relaxed),
                     self.proto_byte(),
                 )?;
-                let mut s = inet.addr.lock();
-                if s.saddr.is_unspecified() {
-                    s.saddr = IpAddr::V4(rt.saddr);
-                }
-                if s.rcv_saddr.is_unspecified() {
-                    s.rcv_saddr = IpAddr::V4(rt.saddr);
-                }
-                s.daddr = IpAddr::V4(rt.daddr);
-                s.dport = dport;
-                drop(s);
-                self.connected.store(true, Ordering::Release);
-                Ok(())
+                (IpAddr::V4(rt.saddr), IpAddr::V4(rt.daddr), dport, None)
             }
             Some(v6) => {
                 let Some(sa) = parse_sin6_or_unspec(a)? else {
-                    let _g = self.op.lock();
-                    self.connected.store(false, Ordering::Release);
-                    self.sk.set_bound_dev_if(0);
-                    let mut st = self.inet.addr.lock();
-                    st.daddr = IpAddr::unspec(Family::Inet6);
-                    st.dport = 0;
+                    drop(_g);
+                    self.disconnect();
                     return Ok(());
                 };
-                let _g = self.op.lock();
+                let daddr = if sa.addr.is_unspecified() {
+                    crate::net::inet6::ipv6::Ipv6Addr::LOOPBACK
+                } else {
+                    sa.addr
+                };
                 let new_bif =
-                    af_inet6::connect_scope_dev(&self.sk, Some(&v6.inet6), sa.addr, sa.scope_id)?;
-                if let Some(bif) = new_bif {
-                    self.sk.set_bound_dev_if(bif);
-                }
-                {
-                    let mut st = self.inet.addr.lock();
-                    st.daddr = IpAddr::V6(sa.addr);
-                    st.dport = sa.port;
-                }
-                self.connected.store(true, Ordering::Release);
-                Ok(())
+                    af_inet6::connect_scope_dev(&self.sk, Some(&v6.inet6), daddr, sa.scope_id)?;
+                let oif = new_bif.unwrap_or_else(|| self.sk.bound_dev_if());
+                let mut k = self.sk.out_key(self.proto_byte(), 0, 0);
+                k.tos = v6.inet6.tclass();
+                let rt = ip6_route_output(
+                    &self.sk.net,
+                    &k.flow6(daddr, self.inet.get().saddr.to_v6_mapped(), oif),
+                )?;
+                (IpAddr::V6(rt.saddr), IpAddr::V6(daddr), sa.port, new_bif)
             }
+        };
+        if let Some(bif) = new_bif {
+            self.sk.set_bound_dev_if(bif);
         }
+        {
+            let mut s = self.inet.addr.lock();
+            if s.saddr.is_unspecified() {
+                s.saddr = laddr;
+            }
+            if s.rcv_saddr.is_unspecified() {
+                s.rcv_saddr = laddr;
+            }
+            s.daddr = daddr;
+            s.dport = dport;
+        }
+        self.connected.store(true, Ordering::Release);
+        Ok(())
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        let connected = self.connected.load(Ordering::Acquire);
-        let a = self.inet.get();
-        match &self.v6 {
-            None => {
-                if peer {
-                    // Linux inet_getname: a peer without a port is none
-                    if a.dport == 0 || !connected {
-                        return Err(KernelError::NotConnected);
-                    }
-                    return Ok(af_inet::sin_bytes(a.daddr_v4(), a.dport));
-                }
-                let addr = if a.rcv_saddr.is_unspecified() {
-                    a.saddr_v4()
-                } else {
-                    a.rcv_saddr_v4()
-                };
-                Ok(af_inet::sin_bytes(addr, a.sport))
-            }
-            Some(_) => {
-                let addr = if peer {
-                    if !connected {
-                        return Err(KernelError::NotConnected);
-                    }
-                    a.daddr.to_v6_mapped()
-                } else if a.rcv_saddr.is_unspecified() {
-                    a.saddr.to_v6_mapped()
-                } else {
-                    a.rcv_saddr.to_v6_mapped()
-                };
-                let scope = af_inet6::iface_scope_id(addr, self.sk.bound_dev_if());
-                Ok(encode_sin6(addr, 0, 0, scope))
-            }
-        }
+        self.inet.getname(
+            self.family,
+            self.sk.bound_dev_if(),
+            self.connected.load(Ordering::Acquire),
+            peer,
+        )
     }
 
     fn poll(&self) -> u16 {
@@ -1210,16 +1244,12 @@ pub fn proc_net_raw6(
     Ok(())
 }
 
-/// As `inet_diag` shows an IPv4 raw socket (Linux `inet_sk_diag_fill`,
-/// `raw_diag_get_info`).
-fn diag_entry4(s: &RawSock) -> Option<InetDiagEntry<'_>> {
-    if s.v6.is_some() {
-        return None;
-    }
-    let inet = &s.inet;
-    let a = inet.get();
+/// As `inet_diag` shows a raw socket of either family (Linux
+/// `inet_sk_diag_fill`, `raw_diag_get_info`).
+fn diag_entry(s: &RawSock) -> InetDiagEntry<'_> {
+    let a = s.inet.get();
     let rmem = s.rxq.rmem();
-    Some(InetDiagEntry {
+    InetDiagEntry {
         state: if s.connected.load(Ordering::Acquire) {
             1
         } else {
@@ -1233,36 +1263,13 @@ fn diag_entry4(s: &RawSock) -> Option<InetDiagEntry<'_>> {
         rqueue: rmem as u32,
         full: Some(FullSock {
             sk: &s.sk,
-            inet,
+            inet: &s.inet,
             mem: SkMemInfo::of(&s.sk, rmem, 0),
             raw: Some(s.num as u8),
             tcp: None,
         }),
         ..InetDiagEntry::default()
-    })
-}
-
-/// As `inet_diag` shows an IPv6 raw socket.
-fn diag_entry6(s: &RawSock) -> Option<InetDiagEntry<'_>> {
-    s.v6.as_ref()?;
-    let a = s.inet.get();
-    let rmem = s.rxq.rmem();
-    Some(InetDiagEntry {
-        state: if s.connected.load(Ordering::Acquire) {
-            1
-        } else {
-            7
-        },
-        sport: s.num,
-        saddr: a.rcv_saddr,
-        daddr: a.daddr,
-        bound_if: s.sk.bound_dev_if(),
-        mark: s.sk.mark.load(Ordering::Relaxed),
-        uid: s.sk.cred.euid.raw(),
-        ino: s.sk.ino.load(Ordering::Relaxed),
-        rqueue: rmem as u32,
-        ..InetDiagEntry::default()
-    })
+    }
 }
 
 /// Walk the raw sockets of `net` and `family` from `pos` on, under RCU
@@ -1282,15 +1289,8 @@ fn walk_diag_family(
             .iter(&g)
             .filter(|s| s.sk.net.id == net.id && s.family == family);
         for (num, s) in mine.enumerate().skip(pos.num) {
-            let entry = match family {
-                Family::Inet => diag_entry4(s),
-                Family::Inet6 => diag_entry6(s),
-                Family::Unspec => None,
-            };
-            if let Some(e) = entry
-                && want.matches(&e)
-                && !emit(&e)
-            {
+            let e = diag_entry(s);
+            if want.matches(&e) && !emit(&e) {
                 pos.num = num;
                 return;
             }
@@ -1341,7 +1341,7 @@ pub(crate) fn diag_one(
             });
         on.next()?.get()
     };
-    let e = diag_entry4(&s)?;
+    let e = diag_entry(&s);
     Some(f(&e))
 }
 
@@ -1562,6 +1562,7 @@ mod tests {
     use crate::net::EtherType;
     use crate::net::core::filter::{Filter, jmp, stmt};
     use crate::net::core::skb::Ip4Meta;
+    use crate::net::inet6::af_inet6::encode_sin6;
     use crate::net::inet6::ipv6::Ipv6Addr;
     use crate::net::socket::ProtoOps;
 
@@ -1767,11 +1768,16 @@ mod tests {
         assert_eq!(s.sk.bound_dev_if(), lo_if);
         let got_name = parse_sin6(&s.getname(false).unwrap()).unwrap();
         assert_eq!(got_name.addr, mcast);
+        assert_eq!(got_name.port, u16::from(IPPROTO_ICMPV6));
         assert_eq!(got_name.scope_id, lo_if);
-        // Disconnect clears sk.bound_dev_if (Linux __udp_disconnect).
+        // Disconnect clears sk.bound_dev_if, addresses, sport, and unhashes from RAW_TABLE.
         s.connect(&[0u8; 2], false).unwrap();
         assert_eq!(s.sk.bound_dev_if(), 0);
-        assert_eq!(parse_sin6(&s.getname(false).unwrap()).unwrap().scope_id, 0);
+        let cleared = parse_sin6(&s.getname(false).unwrap()).unwrap();
+        assert_eq!(cleared.addr, Ipv6Addr::UNSPECIFIED);
+        assert_eq!(cleared.port, 0);
+        assert_eq!(cleared.scope_id, 0);
+        assert!(!s.node.is_hashed());
 
         // IPV6_CHECKSUM set at SOL_RAW updates AtomicI32; negative disables.
         let m4 = crate::uaccess::UserMem::with(&4i32.to_ne_bytes(), 0);
@@ -1798,6 +1804,73 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(s.v6.as_ref().unwrap().csum_offset(), None);
+
+        s.release();
+    }
+
+    /// IPv6 raw `bind` while connected, `IPV6_PKTINFO` local-address validation,
+    /// `MSG_PROBE | MSG_CONFIRM`, `take_err()`, and `IPV6_DONTFRAG` + `IPV6_RECVERR`
+    /// local error (both non-hdrincl and `IPV6_HDRINCL`).
+    #[test]
+    fn ipv6_raw_sendmsg_parity_and_bind_while_connected() {
+        let _lo_guard = crate::net::core::dev::test_backlog_lock();
+        let net = crate::net::net_with_lo();
+        let s = create_v6_in(net, 253).unwrap();
+        let dst = encode_sin6(Ipv6Addr::LOOPBACK, 0, 0, 0);
+
+        let send = |data: &[u8], to: Option<Vec<u8>>, control: Vec<u8>, flags: i32| {
+            let mut src = crate::fs::iov_iter::IovSource::kernel(data);
+            let mut m = SendMsg {
+                addr: to.as_deref(),
+                data: crate::net::msg::Src::iter(&mut src),
+                control,
+            };
+            s.sendmsg(&mut m, flags)
+        };
+
+        // IPV6_PKTINFO with non-local source rejected (EINVAL) unless FREEBIND.
+        let foreign = Ipv6Addr::from_segments([0x2001, 0xdb8, 0, 0, 0, 0, 0, 77]);
+        let mut pi = [0u8; 20];
+        pi[0..16].copy_from_slice(&foreign.0);
+        let mut cm = crate::net::msg::Cmsg::new(64);
+        cm.put(SOL_IPV6, 50, &pi);
+        assert_eq!(
+            send(b"hello", Some(dst.clone()), cm.buf, 0),
+            Err(KernelError::InvalidArgument)
+        );
+
+        // MSG_PROBE | MSG_CONFIRM with SO_MARK succeeds without queuing anything.
+        let mut cm = crate::net::msg::Cmsg::new(64);
+        cm.put(SOL_SOCKET, 36, &0x99u32.to_ne_bytes());
+        assert_eq!(
+            send(b"probe", Some(dst.clone()), cm.buf, MSG_PROBE | MSG_CONFIRM),
+            Ok(5)
+        );
+        crate::net::core::dev::netif_rx_flush_local();
+        assert!(!s.rxq.readable());
+
+        // Pending socket error is returned and cleared by sendmsg6 (take_err).
+        s.sk.set_err(KernelError::NetworkUnreachable);
+        assert_eq!(
+            send(b"x", Some(dst.clone()), Vec::new(), 0),
+            Err(KernelError::NetworkUnreachable)
+        );
+        assert_eq!(s.sk.take_err(), None);
+
+        // IPV6_DONTFRAG + IPV6_RECVERR on oversized payload -> EMSGSIZE + errqueue.
+        s.v6.as_ref().unwrap().inet6.set_flag(ip6f::DONTFRAG, true);
+        s.v6.as_ref().unwrap().inet6.set_flag(ip6f::RECVERR, true);
+        let big = alloc::vec![0x55u8; 65500];
+        assert_eq!(
+            send(&big, Some(dst.clone()), Vec::new(), 0),
+            Err(KernelError::MessageTooLong)
+        );
+        assert!(s.sk.err_pending());
+        s.sk.purge_err();
+
+        // Connected raw6 socket refuses bind() with EINVAL (Linux rawv6_bind).
+        s.connect(&dst, false).unwrap();
+        assert_eq!(s.bind(&dst), Err(KernelError::InvalidArgument));
 
         s.release();
     }

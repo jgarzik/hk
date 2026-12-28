@@ -324,8 +324,6 @@ Raw IPv6 sockets (`net/inet/raw.rs`):
 - A socket with IPV6_CHECKSUM set, an ICMPv6 one always, is given
   packets whose checksum is wrong (`raw6_rcv`); Linux rawv6_rcv and
   rawv6_recvmsg verify it there and drop them.
-- A checksum that comes out as zero for a UDP packet is sent as zero
-  (`sendmsg6`); Linux rawv6_push_pending_frames sends 0xffff.
 
 Netlink (`net/netlink/`):
 - A new link is announced before and after its flags.
@@ -1528,14 +1526,6 @@ layout (file splits and moves), C6 redesign.
   `ip6_route_output`. IPv4 reads per-nexthop exceptions (`NhExceptions`)
   under RCU (Linux rt6_exception_bucket). Store IPv6 exceptions per
   route entry; update `doc/LOCKING.md`.
-- **net: ping and raw IPv6 arms are shallower copies** (C6). `PingProto`
-  and `RawProto` repeat bind, connect, disconnect and getname per
-  family; the IPv6 send paths lack MSG_PROBE/MSG_CONFIRM, `take_err`,
-  the SO_MARK cmsg and local error; `PingSock::sendmsg6` returns
-  EPROTONOSUPPORT for a non-echo type (Linux ping_common_sendmsg:
-  EINVAL); `RawSock::sendmsg6` takes an IPV6_PKTINFO source address
-  without the local-address check (Linux ip6_datagram_send_ctl). Write
-  them once over the single address tuple.
 - **net: receive queue plus rmem accounting is implemented per
   protocol** (C6). `Sock` has no receive queue or rmem, so
   `dgram::RxQueue`, `udp::rxq::UdpRxq`, `packet::rcv::PktQueue` (a near
