@@ -1520,12 +1520,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C6 redesign
 
-- **net: IPv6 PMTU cache is one spinlock on every route lookup** (C6).
-  `Pmtu6Table` (`net/inet6/route.rs`) is a per-namespace `Spinlock<Vec>`
-  scanned linearly; `effective_mtu` takes it on every
-  `ip6_route_output`. IPv4 reads per-nexthop exceptions (`NhExceptions`)
-  under RCU (Linux rt6_exception_bucket). Store IPv6 exceptions per
-  route entry; update `doc/LOCKING.md`.
 - **net: receive queue plus rmem accounting is implemented per
   protocol** (C6). `Sock` has no receive queue or rmem, so
   `dgram::RxQueue`, `udp::rxq::UdpRxq`, `packet::rcv::PktQueue` (a near

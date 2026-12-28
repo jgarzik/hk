@@ -420,6 +420,9 @@ pub struct Inet6Dev {
     /// The work that applies them, made at the device's registration
     /// (`ndisc::ra_init`): softnet only queues it
     pub(crate) ra_work: spin::Once<Arc<IrqSpinlock<crate::task::workqueue::Work>>>,
+    /// PMTU exceptions for synthesized link-local/interface-local routes on
+    /// this device (allocated lazily on first exception).
+    pub exceptions: crate::net::inet6::route::Rt6Exceptions,
 }
 
 /// `Inet6Dev.if_flags` bits (Linux `include/net/if_inet6.h`).
@@ -442,6 +445,7 @@ impl Default for Inet6Dev {
             sysctl: crate::sync::Spinlock::new(None),
             ra_queue: crate::sync::Spinlock::new(crate::net::inet6::ndisc::RaQueue::new()),
             ra_work: spin::Once::new(),
+            exceptions: crate::net::inet6::route::Rt6Exceptions::default(),
         }
     }
 }
@@ -696,6 +700,7 @@ pub fn inet6dev_up(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
 pub fn inet6dev_down(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let idev = dev.in6_dev();
     idev.clear_if_flags();
+    idev.exceptions.flush();
     net.fib6.sync_down_dev(rtnl, dev);
     if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
@@ -777,6 +782,7 @@ pub fn routed_elsewhere(net: &NetNamespace, addr: Ipv6Addr, but: Option<&NetDevi
 fn inet6dev_destroy(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>) {
     let idev = dev.in6_dev();
     idev.clear_if_flags();
+    idev.exceptions.flush();
     net.fib6.sync_down_dev(rtnl, dev);
     if let Some(tbl) = crate::net::inet6::ndisc::nd_tbl_get() {
         tbl.flush_dev(dev);
@@ -799,7 +805,10 @@ fn inet6dev_changemtu(rtnl: &RtnlGuard, net: &NetNamespace, dev: &Arc<NetDevice>
         inet6dev_down(rtnl, net, dev);
     } else {
         let idev = dev.in6_dev();
+        let orig = crate::net::inet6::devconf::mtu6(dev);
         idev.cnf.set(ci::MTU6, mtu as i32);
+        net.fib6.sync_mtu(rtnl, dev, mtu, orig);
+        idev.exceptions.update_mtu(mtu, orig);
         if dev.is_up() && idev.if_flags() & if_flags::READY == 0 {
             inet6dev_up(rtnl, net, dev);
         }
