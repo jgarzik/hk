@@ -1,14 +1,20 @@
 //! Unit tests for dual-stack UDP (`kernel/net/udp/`).
 
+use super::rx::{udp_rcv_in, udp6_rcv_in};
 use super::*;
 use crate::bpf::classic::*;
 use crate::fs::iov_iter::IovDest;
-use crate::net::core::csum::csum as raw_csum;
+use crate::mm::alloc::page_alloc::Gfp;
+use crate::net::core::csum::{csum as raw_csum, finish};
 use crate::net::core::dev;
 use crate::net::core::filter::{Filter, jmp, stmt};
-use crate::net::core::skb::{Ip4Meta, Ip6Meta};
-use crate::net::msg::{Cmsg, Dst};
-use crate::net::net_with_lo;
+use crate::net::core::skb::{Ip4Meta, Ip6Meta, SkBuff};
+use crate::net::inet::ipv4;
+use crate::net::inet6::af_inet6::{encode_sin6, ip6f, parse_sin6};
+use crate::net::inet6::ipv6;
+use crate::net::msg::{Cmsg, Dst, MSG_CONFIRM, MSG_PROBE, cmsgs};
+use crate::net::{EtherType, NetNamespace, net_with_lo};
+use alloc::boxed::Box;
 
 fn make_udp4_skb(
     saddr: Ipv4Addr,

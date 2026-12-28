@@ -1522,12 +1522,6 @@ layout (file splits and moves), C6 redesign.
 
 ### C6 redesign
 
-- **net: `net/udp/mod.rs` carries per-family twins** (C6). The cork
-  prelude, the bind commit, the connect rehash tail and skb construction
-  are copied across `sendmsg4_to`/`sendmsg6`, `bind4`/`bind6`,
-  `connect4`/`connect6` and `send_out`/`send_out6`. Linux keeps
-  per-family sendmsg: write one cork, bind commit, connect commit and
-  skb builder over the single address tuple; split the file.
 - **net: IPv6 PMTU cache is one spinlock on every route lookup** (C6).
   `Pmtu6Table` (`net/inet6/route.rs`) is a per-namespace `Spinlock<Vec>`
   scanned linearly; `effective_mtu` takes it on every
