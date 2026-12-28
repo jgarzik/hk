@@ -83,11 +83,6 @@ impl DrmRect {
         }
     }
 
-    /// True if either dimension is zero.
-    pub const fn is_empty(self) -> bool {
-        self.width == 0 || self.height == 0
-    }
-
     /// Intersect two rectangles, returning `None` if disjoint or empty.
     pub fn intersect(self, other: Self) -> Option<Self> {
         let x0 = self.x.max(other.x);

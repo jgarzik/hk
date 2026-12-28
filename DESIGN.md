@@ -106,7 +106,7 @@ resident kernel image:
   and NAPI), `kernel/tty/` (`Arc<Tty>`, `TtyCharNode`, `UartTty` serial
   core, and VTs), `kernel/input/` (`evdev`, `uinput`), `kernel/io/`
   (`epoll`, pipes, unified `IoReq` `io_uring`), and `kernel/gfx/`
-  (`DrmCore` over `ScanoutOps` plus `fbcon`).
+  (`DrmCore` over `DrmOps` plus `fbcon`).
 - **Module loader and driver ABI**: `kernel/module/` handles validation,
   relocation, lifecycle management (`init_module`, `finit_module`,
   `delete_module`), and the versioned `#[repr(C)]` kernel/driver C-ABI.

@@ -227,6 +227,32 @@ hk_mod::pod!(
     };
 );
 
+/// Tracked VirtIO GPU host 2D resource owned privately by `virtio_gpu`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GpuResource {
+    pub id: u32,
+    pub pitch: u32,
+    pub bpp: u32,
+}
+
+/// Allocate the next non-zero VirtIO GPU resource ID, skipping `0` and any
+/// currently active ID on 32-bit wraparound.
+pub fn alloc_resource_id(next: &mut u32, active: &[GpuResource]) -> Option<u32> {
+    let start = (*next).max(1);
+    let mut candidate = start;
+    loop {
+        let next_val = candidate.wrapping_add(1).max(1);
+        if !active.iter().any(|r| r.id == candidate) {
+            *next = next_val;
+            return Some(candidate);
+        }
+        candidate = next_val;
+        if candidate == start {
+            return None;
+        }
+    }
+}
+
 /// Map kernel `hk_mod::drm::format` tag to VirtIO GPU 2D format + bytes/pixel.
 pub const fn map_gpu_format(abi_fmt: u32) -> (u32, u32) {
     match abi_fmt {
@@ -266,8 +292,7 @@ mod driver {
 
     use hk_mod::dev::DeviceRef;
     use hk_mod::dma::{DmaAddr, DmaBox, Pod, dma_rmb, dma_wmb};
-    use hk_mod::drm::{DrmDev, DrmOps, format as drm_fmt};
-    use hk_mod::drv_abi::HkDrmSgEntry;
+    use hk_mod::drm::{DrmDev, DrmFbInfo, DrmOps, DrmPlaneUpdate, DrmSgEntry, format as drm_fmt};
     use hk_mod::err::{EINVAL, EIO, ENODEV, ENOMEM, ETIMEDOUT, ModResult};
     use hk_mod::sync::{Completion, IrqSpinlock, SleepMutex};
     use hk_mod::{printkln, try_arc};
@@ -277,10 +302,11 @@ mod driver {
     };
 
     use super::{
-        MAX_SCANOUTS, VirtioGpuCtrlHdr, VirtioGpuDisplayOne, VirtioGpuMemEntry, VirtioGpuRect,
-        VirtioGpuResourceAttachBacking, VirtioGpuResourceCreate2d, VirtioGpuResourceFlush,
-        VirtioGpuResourceUnref, VirtioGpuRespDisplayInfo, VirtioGpuSetScanout,
-        VirtioGpuTransferToHost2d, cmd, map_gpu_format, valid_scanout_mode,
+        GpuResource, MAX_SCANOUTS, VirtioGpuCtrlHdr, VirtioGpuDisplayOne, VirtioGpuMemEntry,
+        VirtioGpuRect, VirtioGpuResourceAttachBacking, VirtioGpuResourceCreate2d,
+        VirtioGpuResourceFlush, VirtioGpuResourceUnref, VirtioGpuRespDisplayInfo,
+        VirtioGpuSetScanout, VirtioGpuTransferToHost2d, alloc_resource_id, cmd, map_gpu_format,
+        valid_scanout_mode,
     };
 
     const CONTROLQ: u16 = 0;
@@ -292,12 +318,14 @@ mod driver {
     /// Byte offset of `virtio_gpu_config.num_scanouts` in VirtIO config space.
     const CFG_NUM_SCANOUTS: u32 = 8;
 
-    /// Serialized command buffers and tracked host resource pitches (under `SleepMutex`).
+    /// Serialized command buffers and private host resource table (under `SleepMutex`).
     struct CtrlState {
         cmd_buf: Option<DmaBox>,
         resp_buf: Option<DmaBox>,
-        /// `(resource_id, pitch_bytes, bpp)` for `TRANSFER_TO_HOST_2D` byte offsets.
-        resources: Vec<(u32, u32, u32)>,
+        /// Next private VirtIO 2D `resource_id` (`>= 1`).
+        next_res_id: u32,
+        /// Active VirtIO host 2D resources (pitch/bpp used for `TRANSFER_TO_HOST_2D`).
+        resources: Vec<GpuResource>,
     }
 
     struct GpuQueues {
@@ -430,11 +458,19 @@ mod driver {
             Ok((0, 1024, 768))
         }
 
+        fn scanout_id(&self, crtc_idx: u32) -> u32 {
+            if crtc_idx == 0 {
+                self.primary_scanout.load(Ordering::Acquire)
+            } else {
+                crtc_idx
+            }
+        }
+
         fn attach_backing(
             &self,
             st: &mut CtrlState,
             resource_id: u32,
-            sg: &[HkDrmSgEntry],
+            sg: &[DrmSgEntry],
         ) -> ModResult<()> {
             if sg.is_empty() {
                 return Err(EINVAL);
@@ -538,50 +574,67 @@ mod driver {
     }
 
     impl DrmOps for GpuDrmOps {
-        fn create_resource(
-            &self,
-            resource_id: u32,
-            width: u32,
-            height: u32,
-            format: u32,
-            sg: &[HkDrmSgEntry],
-        ) -> i32 {
-            let (gpu_format, bpp) = map_gpu_format(format);
-            let mut st = self.core.ctrl.lock();
-            if st.resources.try_reserve(1).is_err() {
-                return ENOMEM;
+        fn fb_create(&self, fb: &DrmFbInfo<'_>) -> ModResult<u64> {
+            if fb.width == 0 || fb.height == 0 || fb.sg.is_empty() {
+                return Err(EINVAL);
             }
+            let (gpu_format, bpp) = map_gpu_format(fb.format);
+            let min_pitch = fb.width.checked_mul(bpp).ok_or(EINVAL)?;
+            if fb.pitch < min_pitch || !fb.pitch.is_multiple_of(bpp) {
+                return Err(EINVAL);
+            }
+            let needed = u64::from(fb.pitch)
+                .checked_mul(u64::from(fb.height))
+                .ok_or(EINVAL)?;
+            let total: u64 = fb
+                .sg
+                .iter()
+                .fold(0u64, |acc, e| acc.saturating_add(u64::from(e.len)));
+            if total < needed {
+                return Err(EINVAL);
+            }
+            let stride_px = fb.pitch / bpp;
+
+            let mut st = self.core.ctrl.lock();
+            st.resources.try_reserve(1).map_err(|_| ENOMEM)?;
+            let resource_id = {
+                let s = &mut *st;
+                alloc_resource_id(&mut s.next_res_id, &s.resources).ok_or(ENOMEM)?
+            };
             let create = VirtioGpuResourceCreate2d {
                 hdr: VirtioGpuCtrlHdr::new(cmd::RESOURCE_CREATE_2D),
                 resource_id: resource_id.to_le(),
                 format: gpu_format.to_le(),
-                width: width.to_le(),
-                height: height.to_le(),
+                width: stride_px.to_le(),
+                height: fb.height.to_le(),
             };
-            if let Err(e) = self.core.exec_nodata(&mut st, &create) {
-                return e;
-            }
-            if let Err(e) = self.core.attach_backing(&mut st, resource_id, sg) {
+            self.core.exec_nodata(&mut st, &create)?;
+            if let Err(e) = self.core.attach_backing(&mut st, resource_id, fb.sg) {
                 let unref = VirtioGpuResourceUnref {
                     hdr: VirtioGpuCtrlHdr::new(cmd::RESOURCE_UNREF),
                     resource_id: resource_id.to_le(),
                     padding: 0,
                 };
                 let _ = self.core.exec_nodata(&mut st, &unref);
-                return e;
+                return Err(e);
             }
-            let pitch = width.saturating_mul(bpp);
-            st.resources.push((resource_id, pitch, bpp));
-            0
+            st.resources.push(GpuResource {
+                id: resource_id,
+                pitch: fb.pitch,
+                bpp,
+            });
+            Ok(u64::from(resource_id))
         }
 
-        fn destroy_resource(&self, resource_id: u32) {
+        fn fb_destroy(&self, fb_priv: u64) {
+            let Ok(resource_id) = u32::try_from(fb_priv) else {
+                return;
+            };
+            if resource_id == 0 {
+                return;
+            }
             let mut st = self.core.ctrl.lock();
-            if let Some(pos) = st
-                .resources
-                .iter()
-                .position(|&(id, _, _)| id == resource_id)
-            {
+            if let Some(pos) = st.resources.iter().position(|r| r.id == resource_id) {
                 st.resources.swap_remove(pos);
             }
             let unref = VirtioGpuResourceUnref {
@@ -592,63 +645,78 @@ mod driver {
             let _ = self.core.exec_nodata(&mut st, &unref);
         }
 
-        fn set_scanout(
-            &self,
-            scanout_id: u32,
-            resource_id: u32,
-            x: u32,
-            y: u32,
-            w: u32,
-            h: u32,
-        ) -> i32 {
-            let sid = if scanout_id == 0 {
-                self.core.primary_scanout.load(Ordering::Acquire)
-            } else {
-                scanout_id
-            };
+        fn plane_update(&self, update: &DrmPlaneUpdate<'_>) -> ModResult<()> {
+            let resource_id = u32::try_from(update.fb_priv).map_err(|_| EINVAL)?;
+            if resource_id == 0 {
+                return Err(EINVAL);
+            }
+            let sid = self.core.scanout_id(update.crtc_idx);
+            let mut st = self.core.ctrl.lock();
+            let res = st
+                .resources
+                .iter()
+                .find(|r| r.id == resource_id)
+                .copied()
+                .ok_or(EINVAL)?;
+            let has_damage = update.damage.width > 0 && update.damage.height > 0;
+            let dmg_rect = VirtioGpuRect::new(
+                update.damage.x,
+                update.damage.y,
+                update.damage.width,
+                update.damage.height,
+            );
+            // Match Linux `virtio_gpu_primary_plane_update`: transfer damaged
+            // pixels to host first, bind scanout when FB/viewport changed,
+            // then flush the damaged region to the display.
+            if has_damage {
+                let offset = u64::from(update.damage.y)
+                    .saturating_mul(u64::from(res.pitch))
+                    .saturating_add(u64::from(update.damage.x).saturating_mul(u64::from(res.bpp)));
+                let xfer = VirtioGpuTransferToHost2d {
+                    hdr: VirtioGpuCtrlHdr::new(cmd::TRANSFER_TO_HOST_2D),
+                    r: dmg_rect,
+                    offset: offset.to_le(),
+                    resource_id: resource_id.to_le(),
+                    padding: 0,
+                };
+                self.core.exec_nodata(&mut st, &xfer)?;
+            }
+            if update.fb_changed {
+                let scanout = VirtioGpuSetScanout {
+                    hdr: VirtioGpuCtrlHdr::new(cmd::SET_SCANOUT),
+                    r: VirtioGpuRect::new(
+                        update.src.x,
+                        update.src.y,
+                        update.src.width,
+                        update.src.height,
+                    ),
+                    scanout_id: sid.to_le(),
+                    resource_id: resource_id.to_le(),
+                };
+                self.core.exec_nodata(&mut st, &scanout)?;
+            }
+            if has_damage {
+                let flush = VirtioGpuResourceFlush {
+                    hdr: VirtioGpuCtrlHdr::new(cmd::RESOURCE_FLUSH),
+                    r: dmg_rect,
+                    resource_id: resource_id.to_le(),
+                    padding: 0,
+                };
+                self.core.exec_nodata(&mut st, &flush)?;
+            }
+            Ok(())
+        }
+
+        fn crtc_disable(&self, crtc_idx: u32) -> ModResult<()> {
+            let sid = self.core.scanout_id(crtc_idx);
             let mut st = self.core.ctrl.lock();
             let req = VirtioGpuSetScanout {
                 hdr: VirtioGpuCtrlHdr::new(cmd::SET_SCANOUT),
-                r: VirtioGpuRect::new(x, y, w, h),
+                r: VirtioGpuRect::new(0, 0, 0, 0),
                 scanout_id: sid.to_le(),
-                resource_id: resource_id.to_le(),
+                resource_id: 0,
             };
-            match self.core.exec_nodata(&mut st, &req) {
-                Ok(()) => 0,
-                Err(e) => e,
-            }
-        }
-
-        fn flush_2d(&self, resource_id: u32, x: u32, y: u32, w: u32, h: u32) -> i32 {
-            let mut st = self.core.ctrl.lock();
-            let (pitch, bpp) = st
-                .resources
-                .iter()
-                .find(|&&(id, _, _)| id == resource_id)
-                .map_or((w.saturating_mul(4), 4), |&(_, p, b)| (p, b));
-            let offset = u64::from(y)
-                .saturating_mul(u64::from(pitch))
-                .saturating_add(u64::from(x).saturating_mul(u64::from(bpp)));
-            let xfer = VirtioGpuTransferToHost2d {
-                hdr: VirtioGpuCtrlHdr::new(cmd::TRANSFER_TO_HOST_2D),
-                r: VirtioGpuRect::new(x, y, w, h),
-                offset: offset.to_le(),
-                resource_id: resource_id.to_le(),
-                padding: 0,
-            };
-            if let Err(e) = self.core.exec_nodata(&mut st, &xfer) {
-                return e;
-            }
-            let flush = VirtioGpuResourceFlush {
-                hdr: VirtioGpuCtrlHdr::new(cmd::RESOURCE_FLUSH),
-                r: VirtioGpuRect::new(x, y, w, h),
-                resource_id: resource_id.to_le(),
-                padding: 0,
-            };
-            match self.core.exec_nodata(&mut st, &flush) {
-                Ok(()) => 0,
-                Err(e) => e,
-            }
+            self.core.exec_nodata(&mut st, &req)
         }
     }
 
@@ -687,6 +755,7 @@ mod driver {
             CtrlState {
                 cmd_buf: Some(cmd_buf),
                 resp_buf: Some(resp_buf),
+                next_res_id: 1,
                 resources: Vec::new(),
             },
             1,
@@ -873,5 +942,31 @@ mod tests {
         assert_eq!(pick_primary_mode(&info, 2), (0, 32, 32));
         assert_eq!(map_gpu_format(0), (gpu_fmt::B8G8R8X8_UNORM, 4));
         assert_eq!(map_gpu_format(1), (gpu_fmt::R8G8B8X8_UNORM, 4));
+    }
+
+    #[test]
+    fn alloc_resource_id_wraps_skipping_zero_and_live_ids() {
+        let mut next = 1u32;
+        assert_eq!(alloc_resource_id(&mut next, &[]), Some(1));
+        assert_eq!(alloc_resource_id(&mut next, &[]), Some(2));
+
+        // Wrap across u32::MAX -> must skip 0 and live IDs 1 and 2.
+        next = u32::MAX;
+        let active = [
+            GpuResource {
+                id: 1,
+                pitch: 4,
+                bpp: 4,
+            },
+            GpuResource {
+                id: 2,
+                pitch: 4,
+                bpp: 4,
+            },
+        ];
+        assert_eq!(alloc_resource_id(&mut next, &active), Some(u32::MAX));
+        assert_eq!(next, 1);
+        assert_eq!(alloc_resource_id(&mut next, &active), Some(3));
+        assert_eq!(next, 4);
     }
 }

@@ -1,13 +1,14 @@
-//! Safe Rust wrapper around the kernel's `#[repr(C)]` 2D DRM / `fbcon` scanout ABI.
+//! Safe Rust wrapper around the kernel's `#[repr(C)]` KMS DRM / `fbcon` ABI.
 
 use alloc::boxed::Box;
 use core::ffi::c_void;
 
 use crate::drv_abi::{
-    HkBootFbInfo, HkDrmConfig, HkDrmDev, HkDrmOps, HkDrmSgEntry, hk_boot_fb_info, hk_drm_put,
-    hk_drm_register, hk_drm_unregister,
+    HK_DRM_PLANE_FB_CHANGED, HkDrmConfig, HkDrmDev, HkDrmFbInfo, HkDrmOps, HkDrmPlaneUpdate,
+    hk_boot_fb_info, hk_drm_put, hk_drm_register, hk_drm_unregister,
 };
-use crate::err::{ENODEV, ModResult};
+pub use crate::drv_abi::{HkBootFbInfo, HkDrmRect as DrmRect, HkDrmSgEntry as DrmSgEntry};
+use crate::err::{EINVAL, ENODEV, ModResult};
 use crate::try_box;
 
 /// Pixel format tags matching `kernel/module/exports/drm.rs`.
@@ -28,6 +29,28 @@ pub mod format {
     }
 }
 
+/// Borrowed framebuffer descriptor passed to [`DrmOps::fb_create`] and
+/// [`DrmOps::plane_update`].
+#[derive(Clone, Copy, Debug)]
+pub struct DrmFbInfo<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub pitch: u32,
+    pub format: u32,
+    pub sg: &'a [DrmSgEntry],
+}
+
+/// Primary-plane commit descriptor passed to [`DrmOps::plane_update`].
+#[derive(Clone, Copy, Debug)]
+pub struct DrmPlaneUpdate<'a> {
+    pub crtc_idx: u32,
+    pub fb: DrmFbInfo<'a>,
+    pub fb_priv: u64,
+    pub src: DrmRect,
+    pub damage: DrmRect,
+    pub fb_changed: bool,
+}
+
 /// Query the firmware boot framebuffer descriptor (`BOOT_FRAMEBUFFER`), if any.
 pub fn boot_fb_info() -> Option<HkBootFbInfo> {
     let mut info = HkBootFbInfo::default();
@@ -36,30 +59,28 @@ pub fn boot_fb_info() -> Option<HkBootFbInfo> {
     (rc == 0).then_some(info)
 }
 
-/// Hardware callbacks implemented by a loadable 2D DRM/KMS `.ko` driver.
+/// KMS hardware callbacks implemented by a loadable 2D DRM/KMS `.ko` driver.
 ///
 /// All methods run in sleepable thread context serialized by the kernel DRM
 /// mutex and are synchronously detached by [`DrmDev::unregister`] / `Drop`.
 pub trait DrmOps: Send + Sync + 'static {
-    /// Create a host 2D resource (`resource_id >= 1`) and attach `sg` backing runs.
-    fn create_resource(
-        &self,
-        resource_id: u32,
-        width: u32,
-        height: u32,
-        format: u32,
-        sg: &[HkDrmSgEntry],
-    ) -> i32;
+    /// Create optional driver-private state for a framebuffer, returning an
+    /// opaque `fb_priv` token. Backing pages in `fb.sg` remain pinned until
+    /// after [`DrmOps::fb_destroy`] returns.
+    fn fb_create(&self, _fb: &DrmFbInfo<'_>) -> ModResult<u64> {
+        Ok(0)
+    }
 
-    /// Destroy a host 2D resource (`RESOURCE_UNREF`).
-    fn destroy_resource(&self, resource_id: u32);
+    /// Destroy driver-private state returned by [`DrmOps::fb_create`].
+    fn fb_destroy(&self, _fb_priv: u64) {}
 
-    /// Bind `resource_id` (`0` = disable) to `scanout_id` with rect `(x, y, w, h)`.
-    fn set_scanout(&self, scanout_id: u32, resource_id: u32, x: u32, y: u32, w: u32, h: u32)
-    -> i32;
+    /// Commit a primary-plane update on `update.crtc_idx`.
+    fn plane_update(&self, update: &DrmPlaneUpdate<'_>) -> ModResult<()>;
 
-    /// Transfer damaged region `(x, y, w, h)` of `resource_id` to host and flush.
-    fn flush_2d(&self, resource_id: u32, x: u32, y: u32, w: u32, h: u32) -> i32;
+    /// Disable CRTC `crtc_idx`.
+    fn crtc_disable(&self, _crtc_idx: u32) -> ModResult<()> {
+        Ok(())
+    }
 }
 
 /// Owned handle to a registered kernel DRM/fbcon device (`/dev/dri/cardN`).
@@ -87,64 +108,103 @@ impl DrmDev {
         ops: T,
     ) -> ModResult<Self> {
         /// # Safety
-        /// `ctx` must be a live `*mut T` from `Box::into_raw`; `sg[..sg_len]` valid.
-        unsafe extern "C" fn tramp_create<T: DrmOps>(
-            ctx: *mut c_void,
-            resource_id: u32,
-            width: u32,
-            height: u32,
-            format: u32,
-            sg: *const HkDrmSgEntry,
-            sg_len: usize,
-        ) -> i32 {
-            // SAFETY: caller contract.
-            let t = unsafe { &*ctx.cast::<T>() };
-            let slice = if sg.is_null() || sg_len == 0 {
+        /// `fb` must be a valid `HkDrmFbInfo` with `fb.sg[..fb.sg_len]` readable.
+        unsafe fn fb_from_raw<'a>(fb: &HkDrmFbInfo) -> DrmFbInfo<'a> {
+            let sg = if fb.sg.is_null() || fb.sg_len == 0 {
                 &[]
             } else {
                 // SAFETY: caller contract.
-                unsafe { core::slice::from_raw_parts(sg, sg_len) }
+                unsafe { core::slice::from_raw_parts(fb.sg, fb.sg_len) }
             };
-            t.create_resource(resource_id, width, height, format, slice)
+            DrmFbInfo {
+                width: fb.width,
+                height: fb.height,
+                pitch: fb.pitch,
+                format: fb.format,
+                sg,
+            }
         }
 
         /// # Safety
-        /// `ctx` must be a live `*mut T` from `Box::into_raw`.
-        unsafe extern "C" fn tramp_destroy<T: DrmOps>(ctx: *mut c_void, resource_id: u32) {
-            // SAFETY: caller contract.
-            let t = unsafe { &*ctx.cast::<T>() };
-            t.destroy_resource(resource_id);
-        }
-
-        /// # Safety
-        /// `ctx` must be a live `*mut T` from `Box::into_raw`.
-        unsafe extern "C" fn tramp_set_scanout<T: DrmOps>(
+        /// `ctx` must be a live `*mut T` from `Box::into_raw`; `fb` readable,
+        /// `out_priv` writable.
+        unsafe extern "C" fn tramp_fb_create<T: DrmOps>(
             ctx: *mut c_void,
-            scanout_id: u32,
-            resource_id: u32,
-            x: u32,
-            y: u32,
-            w: u32,
-            h: u32,
+            fb: *const HkDrmFbInfo,
+            out_priv: *mut u64,
         ) -> i32 {
+            if ctx.is_null() || fb.is_null() || out_priv.is_null() {
+                return EINVAL;
+            }
             // SAFETY: caller contract.
             let t = unsafe { &*ctx.cast::<T>() };
-            t.set_scanout(scanout_id, resource_id, x, y, w, h)
+            // SAFETY: `fb` is non-null and readable per caller contract.
+            let raw_fb = unsafe { &*fb };
+            // SAFETY: `raw_fb.sg[..raw_fb.sg_len]` is readable per caller contract.
+            let info = unsafe { fb_from_raw(raw_fb) };
+            match t.fb_create(&info) {
+                Ok(priv_val) => {
+                    // SAFETY: `out_priv` is non-null and writable per caller contract.
+                    unsafe { *out_priv = priv_val };
+                    0
+                }
+                Err(e) => e,
+            }
         }
 
         /// # Safety
         /// `ctx` must be a live `*mut T` from `Box::into_raw`.
-        unsafe extern "C" fn tramp_flush<T: DrmOps>(
-            ctx: *mut c_void,
-            resource_id: u32,
-            x: u32,
-            y: u32,
-            w: u32,
-            h: u32,
-        ) -> i32 {
+        unsafe extern "C" fn tramp_fb_destroy<T: DrmOps>(ctx: *mut c_void, fb_priv: u64) {
+            if ctx.is_null() {
+                return;
+            }
             // SAFETY: caller contract.
             let t = unsafe { &*ctx.cast::<T>() };
-            t.flush_2d(resource_id, x, y, w, h)
+            t.fb_destroy(fb_priv);
+        }
+
+        /// # Safety
+        /// `ctx` must be a live `*mut T` from `Box::into_raw`; `update` and its
+        /// embedded SG slice must be readable.
+        unsafe extern "C" fn tramp_plane_update<T: DrmOps>(
+            ctx: *mut c_void,
+            update: *const HkDrmPlaneUpdate,
+        ) -> i32 {
+            if ctx.is_null() || update.is_null() {
+                return EINVAL;
+            }
+            // SAFETY: caller contract.
+            let t = unsafe { &*ctx.cast::<T>() };
+            // SAFETY: `update` is non-null and readable per caller contract.
+            let raw = unsafe { &*update };
+            // SAFETY: `raw.fb.sg[..raw.fb.sg_len]` is readable per caller contract.
+            let fb = unsafe { fb_from_raw(&raw.fb) };
+            let upd = DrmPlaneUpdate {
+                crtc_idx: raw.crtc_idx,
+                fb,
+                fb_priv: raw.fb_priv,
+                src: raw.src,
+                damage: raw.damage,
+                fb_changed: (raw.flags & HK_DRM_PLANE_FB_CHANGED) != 0,
+            };
+            match t.plane_update(&upd) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+
+        /// # Safety
+        /// `ctx` must be a live `*mut T` from `Box::into_raw`.
+        unsafe extern "C" fn tramp_crtc_disable<T: DrmOps>(ctx: *mut c_void, crtc_idx: u32) -> i32 {
+            if ctx.is_null() {
+                return EINVAL;
+            }
+            // SAFETY: caller contract.
+            let t = unsafe { &*ctx.cast::<T>() };
+            match t.crtc_disable(crtc_idx) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
         }
 
         /// # Safety
@@ -171,10 +231,10 @@ impl DrmDev {
         };
         let c_ops = HkDrmOps {
             ctx: Box::into_raw(boxed).cast::<c_void>(),
-            create_resource: Some(tramp_create::<T>),
-            destroy_resource: Some(tramp_destroy::<T>),
-            set_scanout: Some(tramp_set_scanout::<T>),
-            flush_2d: Some(tramp_flush::<T>),
+            fb_create: Some(tramp_fb_create::<T>),
+            fb_destroy: Some(tramp_fb_destroy::<T>),
+            plane_update: Some(tramp_plane_update::<T>),
+            crtc_disable: Some(tramp_crtc_disable::<T>),
             drop_ctx: Some(tramp_drop::<T>),
         };
         let mut minor = 0u32;

@@ -1,4 +1,4 @@
-//! 2D DRM / fbcon scanout C-ABI adapter (`kernel/module/exports/drm.rs`).
+//! 2D DRM / fbcon KMS C-ABI adapter (`kernel/module/exports/drm.rs`).
 //!
 //! Bridges the `#[repr(C)]` `HkDrmConfig` / `HkDrmOps` module ABI to the
 //! ABI-independent DRM/KMS core in [`crate::gfx::core`].
@@ -7,12 +7,12 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::export_symbol;
 use crate::gfx::fb::{PixelFormat, get_boot_framebuffer};
 use crate::gfx::{
-    DrmConfig, DrmFbInfo, DrmOps, DrmPlaneUpdate, DrmRegistration, register_drm_device,
+    DrmConfig, DrmFbInfo, DrmOps, DrmPlaneUpdate, DrmRect, DrmRegistration, DrmSgEntry,
+    register_drm_device,
 };
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
@@ -20,7 +20,7 @@ use crate::util::kalloc::{try_arc, try_box};
 use super::super::drv_abi;
 use super::set_err;
 
-// Pixel format C-ABI conversion
+// Pixel format & geometry C-ABI conversion
 
 /// Convert C-ABI pixel format tag (`0..=3`) to [`PixelFormat`].
 fn pixel_format_from_abi(tag: u32) -> Option<PixelFormat> {
@@ -43,6 +43,50 @@ const fn pixel_format_to_abi(fmt: PixelFormat) -> u32 {
     }
 }
 
+/// Convert [`DrmRect`] to its `#[repr(C)]` C-ABI representation.
+const fn rect_to_abi(r: DrmRect) -> drv_abi::HkDrmRect {
+    drv_abi::HkDrmRect {
+        x: r.x,
+        y: r.y,
+        width: r.width,
+        height: r.height,
+    }
+}
+
+/// Convert `&[DrmSgEntry]` into `&[drv_abi::HkDrmSgEntry]` and pass it to `f`.
+///
+/// Uses a 16-entry stack fast path (zero heap allocation for contiguous or
+/// lightly fragmented framebuffers) and falls back to a fallible `Vec` for
+/// longer SG lists.
+fn with_abi_sg<R>(
+    sg: &[DrmSgEntry],
+    f: impl FnOnce(&[drv_abi::HkDrmSgEntry]) -> R,
+) -> Result<R, KernelError> {
+    const STACK_CAP: usize = 16;
+    if sg.len() <= STACK_CAP {
+        let mut buf = [drv_abi::HkDrmSgEntry::default(); STACK_CAP];
+        for (dst, src) in buf.iter_mut().zip(sg.iter()) {
+            *dst = drv_abi::HkDrmSgEntry {
+                addr: src.phys_addr,
+                len: src.len,
+                _pad: 0,
+            };
+        }
+        return Ok(f(&buf[..sg.len()]));
+    }
+    let mut vec = Vec::new();
+    vec.try_reserve_exact(sg.len())
+        .map_err(|_| KernelError::OutOfMemory)?;
+    for src in sg {
+        vec.push(drv_abi::HkDrmSgEntry {
+            addr: src.phys_addr,
+            len: src.len,
+            _pad: 0,
+        });
+    }
+    Ok(f(&vec))
+}
+
 // `DrmOps` FFI adapter for `HkDrmOps`
 
 /// Safe [`DrmOps`] adapter wrapping raw `.ko` [`drv_abi::HkDrmOps`] callbacks.
@@ -51,9 +95,6 @@ const fn pixel_format_to_abi(fmt: PixelFormat) -> u32 {
 /// [`DrmCore`](crate::gfx::DrmCore) has detached all callbacks.
 struct ModDrmOps {
     ops: drv_abi::HkDrmOps,
-    /// Temporary resource-ID generator adapting legacy `HkDrmOps` until the
-    /// module C-ABI switches to KMS-native callbacks.
-    next_res_id: AtomicU32,
 }
 
 // SAFETY: `ops.ctx` is thread-safe per the `HkDrmOps` module contract and
@@ -83,110 +124,70 @@ fn drm_op_rc(rc: i32, fallback: KernelError) -> Result<(), KernelError> {
 
 impl DrmOps for ModDrmOps {
     fn fb_create(&self, fb: &DrmFbInfo<'_>) -> Result<u64, KernelError> {
-        let min_pitch = fb
-            .width
-            .checked_mul(fb.format.bytes_per_pixel())
-            .ok_or(KernelError::InvalidArgument)?;
-        if fb.pitch < min_pitch {
-            return Err(KernelError::InvalidArgument);
-        }
-        let res_id = loop {
-            let id = self.next_res_id.fetch_add(1, Ordering::Relaxed);
-            if id != 0 {
-                break id;
-            }
+        let Some(f) = self.ops.fb_create else {
+            return Ok(0);
         };
-        let Some(f) = self.ops.create_resource else {
-            return Ok(u64::from(res_id));
-        };
-        let mut abi_sg = Vec::new();
-        abi_sg
-            .try_reserve_exact(fb.sg.len())
-            .map_err(|_| KernelError::OutOfMemory)?;
-        for run in fb.sg {
-            abi_sg.push(drv_abi::HkDrmSgEntry {
-                addr: run.phys_addr,
-                len: run.len,
-                _pad: 0,
-            });
-        }
-        let fmt = pixel_format_to_abi(fb.format);
-        // SAFETY: `self.ops` is live while `ModDrmOps` is owned by `DrmCore`;
-        // `abi_sg` is valid for `abi_sg.len()` entries for the duration of `f`.
-        let rc = unsafe {
-            f(
-                self.ops.ctx,
-                res_id,
-                fb.width,
-                fb.height,
-                fmt,
-                abi_sg.as_ptr(),
-                abi_sg.len(),
-            )
-        };
-        drm_op_rc(rc, KernelError::OutOfMemory)?;
-        Ok(u64::from(res_id))
+        with_abi_sg(fb.sg, |abi_sg| {
+            let info = drv_abi::HkDrmFbInfo {
+                width: fb.width,
+                height: fb.height,
+                pitch: fb.pitch,
+                format: pixel_format_to_abi(fb.format),
+                sg: abi_sg.as_ptr(),
+                sg_len: abi_sg.len(),
+            };
+            let mut fb_priv = 0u64;
+            // SAFETY: `self.ops` is live under `DrmCore.state`; `info`, `abi_sg`,
+            // and `fb_priv` remain valid for the duration of `f`.
+            let rc = unsafe { f(self.ops.ctx, &raw const info, &raw mut fb_priv) };
+            drm_op_rc(rc, KernelError::OutOfMemory).map(|()| fb_priv)
+        })?
     }
 
     fn fb_destroy(&self, fb_priv: u64) {
-        let res_id = fb_priv as u32;
-        if res_id == 0 {
-            return;
-        }
-        if let Some(f) = self.ops.destroy_resource {
+        if let Some(f) = self.ops.fb_destroy {
             // SAFETY: `self.ops` is live under `DrmCore.state`.
-            unsafe { f(self.ops.ctx, res_id) };
+            unsafe { f(self.ops.ctx, fb_priv) };
         }
     }
 
     fn plane_update(&self, update: &DrmPlaneUpdate<'_>) -> Result<(), KernelError> {
-        if update.fb.width == 0 || update.fb.height == 0 {
-            return Err(KernelError::InvalidArgument);
-        }
-        let res_id = update.fb_priv as u32;
-        if update.fb_changed
-            && let Some(f) = self.ops.set_scanout
-        {
-            // SAFETY: `self.ops` is live under `DrmCore.state`.
-            let rc = unsafe {
-                f(
-                    self.ops.ctx,
-                    update.crtc_idx,
-                    res_id,
-                    update.src.x,
-                    update.src.y,
-                    update.src.width,
-                    update.src.height,
-                )
+        let Some(f) = self.ops.plane_update else {
+            return Ok(());
+        };
+        with_abi_sg(update.fb.sg, |abi_sg| {
+            let abi = drv_abi::HkDrmPlaneUpdate {
+                crtc_idx: update.crtc_idx,
+                flags: if update.fb_changed {
+                    drv_abi::HK_DRM_PLANE_FB_CHANGED
+                } else {
+                    0
+                },
+                fb_priv: update.fb_priv,
+                fb: drv_abi::HkDrmFbInfo {
+                    width: update.fb.width,
+                    height: update.fb.height,
+                    pitch: update.fb.pitch,
+                    format: pixel_format_to_abi(update.fb.format),
+                    sg: abi_sg.as_ptr(),
+                    sg_len: abi_sg.len(),
+                },
+                src: rect_to_abi(update.src),
+                damage: rect_to_abi(update.damage),
             };
-            drm_op_rc(rc, KernelError::InvalidArgument)?;
-        }
-        if res_id != 0
-            && !update.damage.is_empty()
-            && let Some(f) = self.ops.flush_2d
-        {
-            // SAFETY: `self.ops` is live under `DrmCore.state`.
-            let rc = unsafe {
-                f(
-                    self.ops.ctx,
-                    res_id,
-                    update.damage.x,
-                    update.damage.y,
-                    update.damage.width,
-                    update.damage.height,
-                )
-            };
-            drm_op_rc(rc, KernelError::InvalidArgument)?;
-        }
-        Ok(())
+            // SAFETY: `self.ops` is live under `DrmCore.state`; `abi` and
+            // `abi_sg` remain valid for the duration of `f`.
+            let rc = unsafe { f(self.ops.ctx, &raw const abi) };
+            drm_op_rc(rc, KernelError::InvalidArgument)
+        })?
     }
 
     fn crtc_disable(&self, crtc_idx: u32) -> Result<(), KernelError> {
-        let Some(f) = self.ops.set_scanout else {
+        let Some(f) = self.ops.crtc_disable else {
             return Ok(());
         };
         // SAFETY: `self.ops` is live under `DrmCore.state`.
-        let rc = unsafe { f(self.ops.ctx, crtc_idx, 0, 0, 0, 0, 0) };
+        let rc = unsafe { f(self.ops.ctx, crtc_idx) };
         drm_op_rc(rc, KernelError::InvalidArgument)
     }
 }
@@ -260,7 +261,6 @@ pub unsafe extern "C" fn hk_drm_register(
     let drm_ops = ModDrmOps {
         // SAFETY: caller guarantees `ops` is readable and transfers `ops.ctx` ownership.
         ops: unsafe { *ops },
-        next_res_id: AtomicU32::new(1),
     };
 
     if cfg.is_null() {
@@ -377,5 +377,26 @@ mod tests {
         }
         assert_eq!(pixel_format_from_abi(4), None);
         assert_eq!(pixel_format_from_abi(u32::MAX), None);
+    }
+
+    #[test]
+    fn with_abi_sg_covers_stack_and_heap_paths() {
+        for len in [0usize, 1, 16, 17, 32] {
+            let src: Vec<DrmSgEntry> = (0..len)
+                .map(|i| DrmSgEntry {
+                    phys_addr: 0x1000 * (i as u64 + 1),
+                    len: 4096,
+                })
+                .collect();
+            let got = with_abi_sg(&src, |abi| {
+                assert_eq!(abi.len(), len);
+                abi.iter()
+                    .map(|e| (e.addr, e.len, e._pad))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap();
+            let want: Vec<_> = src.iter().map(|e| (e.phys_addr, e.len, 0u32)).collect();
+            assert_eq!(got, want);
+        }
     }
 }

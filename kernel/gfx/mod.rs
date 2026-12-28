@@ -39,7 +39,8 @@ pub mod ioctl;
 pub mod mode;
 
 pub use self::core::{
-    DrmConfig, DrmCore, DrmFbInfo, DrmOps, DrmPlaneUpdate, DrmRegistration, register_drm_device,
+    DrmConfig, DrmCore, DrmFbInfo, DrmOps, DrmPlaneUpdate, DrmRect, DrmRegistration, DrmSgEntry,
+    register_drm_device,
 };
 
 use self::fb::{FramebufferInfo, get_boot_framebuffer};

@@ -1549,12 +1549,6 @@ layout (file splits and moves), C6 redesign.
   pass-through `paging`/`tlb` modules that re-wrap `Pte` from raw `u64`.
   Keep traits only where generic code is parameterised (`UserPteOps`,
   `SchedArch`); free functions elsewhere; finish typed `Pte`.
-- **gfx: the generic DRM core speaks virtio-gpu's vocabulary** (C6). The
-  driver seam `ScanoutOps` (`gfx/core.rs`) is create resource, attach
-  backing, set scanout, flush, with resource and scanout ids, which
-  simpledrm must imitate; Linux's seam is CRTC, plane and framebuffer
-  callbacks. Names mix `Gfx*` and `Drm*`. Rename the seam to KMS terms
-  with resource ids private to virtio_gpu; settle on the `Drm` prefix.
 
 ## Review gaps, by phase
 
