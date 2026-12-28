@@ -217,6 +217,30 @@ impl Inet {
         a.saddr = saddr;
     }
 
+    /// Format the local or peer address of a socket (Linux `inet_getname` /
+    /// `inet6_getname`).
+    pub fn getname(
+        &self,
+        family: Family,
+        bound_if: u32,
+        connected: bool,
+        peer: bool,
+    ) -> Result<Vec<u8>, KernelError> {
+        let a = self.get();
+        if peer {
+            if !connected || a.dport == 0 {
+                return Err(KernelError::NotConnected);
+            }
+            return Ok(encode_sockaddr(family, a.daddr, a.dport, bound_if));
+        }
+        let addr = if a.rcv_saddr.is_unspecified() {
+            a.saddr
+        } else {
+            a.rcv_saddr
+        };
+        Ok(encode_sockaddr(family, addr, a.sport, bound_if))
+    }
+
     pub fn flag(&self, f: u32) -> bool {
         self.flags.load(Ordering::Acquire) & f != 0
     }
@@ -683,6 +707,26 @@ pub fn ip_recv_error(
     crate::net::errqueue::recv_error(sk, m, |rx, c| {
         inet.recv_cmsgs(&sk.net, c, rx, None);
     })
+}
+
+/// Encode `(addr, port)` as `sockaddr_in` (`Family::Inet`) or `sockaddr_in6`
+/// (`Family::Inet6`, mapping IPv4 into `::ffff:a.b.c.d` and setting
+/// `sin6_scope_id` via `ipv6_iface_scope_id`).
+pub fn encode_sockaddr(family: Family, addr: IpAddr, port: u16, bound_if: u32) -> Vec<u8> {
+    match family {
+        Family::Inet6 => {
+            let v6 = addr.to_v6_mapped();
+            let scope = crate::net::inet6::af_inet6::iface_scope_id(v6, bound_if);
+            crate::net::inet6::af_inet6::encode_sin6(v6, port, 0, scope)
+        }
+        Family::Inet | Family::Unspec => sin_bytes(
+            match addr {
+                IpAddr::V4(v4) => v4,
+                IpAddr::V6(v6) => v6.to_ipv4_mapped().unwrap_or_default(),
+            },
+            port,
+        ),
+    }
 }
 
 /// What the sender sees of a send that failed past building the

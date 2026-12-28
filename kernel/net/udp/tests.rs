@@ -796,3 +796,53 @@ fn a_cork_that_cannot_grow_is_counted() {
         s.release();
     }
 }
+
+/// IPv6 UDP `MSG_PROBE | MSG_CONFIRM` routes without transmitting, unified
+/// `getname` formats both families, and `IPV6_DONTFRAG` cmsg enforces MTU.
+#[test]
+fn ipv6_udp_probe_dontfrag_cmsg_and_getname() {
+    let _lo_guard = dev::test_backlog_lock();
+    let net = net_with_lo();
+    let rx = create_in(net.clone(), Family::Inet6).unwrap();
+    rx.bind(&encode_sin6(Ipv6Addr::LOOPBACK, 0, 0, 0)).unwrap();
+    let rport = parse_sin6(&rx.getname(false).unwrap()).unwrap().port;
+    assert_ne!(rport, 0);
+
+    let tx = create_in(net.clone(), Family::Inet6).unwrap();
+    let dst = encode_sin6(Ipv6Addr::LOOPBACK, rport, 0, 0);
+    // Unconnected getpeername -> ENOTCONN.
+    assert_eq!(tx.getname(true), Err(KernelError::NotConnected));
+
+    // MSG_PROBE | MSG_CONFIRM succeeds without queuing any datagram on rx.
+    assert_eq!(
+        send_to_with(
+            &tx,
+            b"probe",
+            Some(dst.clone()),
+            Vec::new(),
+            MSG_PROBE | MSG_CONFIRM
+        ),
+        Ok(5)
+    );
+    dev::netif_rx_flush_local();
+    let mut buf = [0u8; 16];
+    assert_eq!(recv_into(&rx, &mut buf), Err(KernelError::WouldBlock));
+
+    // Connect and verify getpeername & getsockname round-trip.
+    tx.connect(&dst, false).unwrap();
+    let peer = parse_sin6(&tx.getname(true).unwrap()).unwrap();
+    assert_eq!(peer.addr, Ipv6Addr::LOOPBACK);
+    assert_eq!(peer.port, rport);
+
+    // IPV6_DONTFRAG cmsg with payload exceeding lo MTU (65536) fails EMSGSIZE.
+    let mut cm = crate::net::msg::Cmsg::new(64);
+    cm.put(SOL_IPV6, 62, &1i32.to_ne_bytes());
+    let big = alloc::vec![0xabu8; 65500];
+    assert_eq!(
+        send_to_with(&tx, &big, None, cm.buf, 0),
+        Err(KernelError::MessageTooLong)
+    );
+
+    tx.release();
+    rx.release();
+}

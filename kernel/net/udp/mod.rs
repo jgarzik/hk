@@ -126,52 +126,45 @@ struct Dgram {
     fragsize: usize,
     /// Built by `MSG_MORE` or `UDP_CORK` sends
     corked: bool,
+    /// `MSG_CONFIRM`: confirm next-hop neighbour on transmit
+    confirm: bool,
 }
 
-/// A corked IPv4 datagram (Linux `up->pending`, `up->len`, `inet->cork` and
+/// Family-specific route and IP header parameters of a corked UDP datagram.
+enum CorkRoute {
+    V4 {
+        rt: route::HeldRt,
+        /// Linux `cork->tos` (the socket's or the `IP_TOS` cmsg's)
+        tos: u8,
+        /// Linux `cork->ttl` (an `IP_TTL` cmsg's; `None`: the socket's at send)
+        ttl: Option<u8>,
+        /// Its options (Linux `cork->opt`, `ip_setup_cork`)
+        opt: Option<ipv4::TxOpt>,
+    },
+    V6 {
+        rt: route6::Rt6Info,
+        hops: u8,
+        tclass: u8,
+        dontfrag: bool,
+    },
+}
+
+/// A corked UDP datagram (Linux `up->pending`, `up->len`, `inet->cork`, and
 /// the `sk_write_queue` it fills).
-struct Cork4 {
-    rt: route::HeldRt,
+struct Cork {
+    route: CorkRoute,
     dport: u16,
-    /// Linux `cork->tos` (the socket's or the `IP_TOS` cmsg's)
-    tos: u8,
-    /// Linux `cork->ttl` (an `IP_TTL` cmsg's; `None`: the socket's at send)
-    ttl: Option<u8>,
     /// Linux `cork->mark` and `cork->priority`
     mark: u32,
     priority: u32,
     /// Linux `cork->fragsize`: the MTU when corked
     fragsize: usize,
     gso: u16,
-    /// Bytes appended, the UDP header counted (Linux `up->len`)
-    len: usize,
-    data: Vec<u8>,
     /// `MSG_CONFIRM` of the send that corked it
     confirm: bool,
-    /// Its options (Linux `cork->opt`, `ip_setup_cork`)
-    opt: Option<ipv4::TxOpt>,
-}
-
-/// A corked native IPv6 datagram (Linux `up->pending == AF_INET6`,
-/// `inet->cork.base` and `inet->cork.v6`).
-struct Cork6 {
-    rt: crate::net::inet6::route::Rt6Info,
-    dport: u16,
-    hops: u8,
-    tclass: u8,
-    mark: u32,
-    priority: u32,
-    fragsize: usize,
-    gso: u16,
     /// Bytes appended, the UDP header counted (Linux `up->len`)
     len: usize,
     data: Vec<u8>,
-}
-
-/// Pending corked UDP datagram (IPv4 or native IPv6).
-enum Cork {
-    V4(Cork4),
-    V6(Cork6),
 }
 
 /// Socket state protected by [`UdpSock::op`] (Linux `lock_sock`).
@@ -553,22 +546,65 @@ impl UdpSock {
         }
     }
 
-    /// May `len` bytes go out as `d` says, with options `opt` (Linux
-    /// `udp_send_skb`'s checks of a GSO datagram)?
-    fn gso_ok(&self, d: &Dgram, opt: &Option<TxOpt>, len: usize) -> Result<(), KernelError> {
-        let gso = usize::from(d.gso);
+    /// May `len` bytes go out as a UDP GSO datagram with network+UDP header
+    /// length `hlen` (Linux `udp_send_skb` / `udp6_send_skb`)?
+    fn gso_ok(
+        gso: u16,
+        hlen: usize,
+        fragsize: usize,
+        len: usize,
+        no_check: bool,
+    ) -> Result<(), KernelError> {
+        let gso = usize::from(gso);
         if gso == 0 {
             return Ok(());
         }
-        let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(opt) + UDP_HLEN;
-        if hlen + len.min(gso) > d.fragsize {
+        if hlen + len.min(gso) > fragsize {
             return Err(KernelError::MessageTooLong);
         }
         // Segments need their checksums
-        if len > gso * UDP_MAX_SEGMENTS || self.sk.flag(sf::NO_CHECK) {
+        if len > gso * UDP_MAX_SEGMENTS || no_check {
             return Err(KernelError::InvalidArgument);
         }
         Ok(())
+    }
+
+    /// Build a UDP skb (linear or paged GSO) with its 8-byte header, checksum
+    /// offload or zeroed checksum, mark, priority, and `MSG_CONFIRM` bit.
+    fn build_skb(
+        dev: &crate::net::NetDevice,
+        d: Dgram,
+        data: &[u8],
+        pseudo_init: Option<u32>,
+    ) -> Option<alloc::boxed::Box<SkBuff>> {
+        let gso = Gso::new(GsoType::UdpL4, d.gso, data.len());
+        let paged = gso.is_gso() && dev.features() & features::SG != 0;
+        let lin = if paged { 0 } else { data.len() };
+        let mut skb = SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL)?;
+        if !paged {
+            skb.put_slice(data)?;
+        } else if !current().task_frag.with(|f| skb.append_frags(f, data)) {
+            return None;
+        }
+        skb.gso = gso;
+        let ulen = UDP_HLEN + data.len();
+        let h = skb.push(UDP_HLEN)?;
+        h[0..2].copy_from_slice(&d.sport.to_be_bytes());
+        h[2..4].copy_from_slice(&d.dport.to_be_bytes());
+        h[4..6].copy_from_slice(&(ulen as u16).to_be_bytes());
+        match pseudo_init {
+            None => h[6..8].fill(0),
+            Some(init) => {
+                h[6..8].copy_from_slice(&pseudo(init).to_be_bytes());
+                skb.csum_partial(6);
+            }
+        }
+        if d.corked && !gso.is_gso() && !skb.checksum_help() {
+            return None;
+        }
+        skb.dst_pending_confirm = d.confirm;
+        (skb.mark, skb.priority) = (d.mark, d.priority);
+        Some(skb)
     }
 
     /// Send `data` as an IPv4 datagram, or with `gso` as datagrams of `gso`
@@ -580,7 +616,14 @@ impl UdpSock {
         data: &[u8],
         p: IpParams,
     ) -> Result<(), KernelError> {
-        self.gso_ok(&d, &p.opt, data.len())?;
+        let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(&p.opt) + UDP_HLEN;
+        Self::gso_ok(
+            d.gso,
+            hlen,
+            d.fragsize,
+            data.len(),
+            self.sk.flag(sf::NO_CHECK),
+        )?;
         let mib = &self.sk.net.mib;
         let mtu = p.err_mtu(if d.gso != 0 { IP_MAX_MTU } else { d.fragsize });
         let r = self.xmit(rt, d, data, p);
@@ -611,24 +654,6 @@ impl UdpSock {
         af_inet6::ipv6_local_error(&self.sk, self.inet6(), errno, daddr, dport, mtu);
     }
 
-    /// May `len` bytes go out as a native IPv6 GSO datagram (Linux
-    /// `udp6_send_skb`'s checks of a GSO datagram)?
-    fn gso_ok6(&self, gso: u16, fragsize: usize, len: usize) -> Result<(), KernelError> {
-        let gso = usize::from(gso);
-        if gso == 0 {
-            return Ok(());
-        }
-        let hlen = ipv6::IPV6_HLEN + UDP_HLEN;
-        if hlen + len.min(gso) > fragsize {
-            return Err(KernelError::MessageTooLong);
-        }
-        // Segments need their checksums (Linux udp6_send_skb)
-        if len > gso * UDP_MAX_SEGMENTS || self.uflag(uf::NO_CHECK6_TX) {
-            return Err(KernelError::InvalidArgument);
-        }
-        Ok(())
-    }
-
     /// Build and send one native IPv6 UDP datagram (or GSO skb when
     /// `d.gso > 0 && data.len() > d.gso`; Linux `udp_v6_send_skb`). The
     /// device's or neighbour's `ENOBUFS` is the sender's only with
@@ -636,11 +661,12 @@ impl UdpSock {
     /// `ENOBUFS` (Linux sock_alloc_send_skb through ip6_make_skb).
     fn send_out6(
         &self,
-        rt: &crate::net::inet6::route::Rt6Info,
+        rt: &route6::Rt6Info,
         d: Dgram,
         data: &[u8],
         hops: u8,
         tclass: u8,
+        dontfrag: bool,
     ) -> Result<(), KernelError> {
         let inet6 = self.inet6();
         let mib = &self.sk.net.mib;
@@ -650,47 +676,28 @@ impl UdpSock {
             KernelError::NoBufferSpace
         };
         let err_mtu = rt.mtu.max(IPV6_MIN_MTU);
-        if let Err(e) = self.gso_ok6(d.gso, d.fragsize, data.len()) {
+        if let Err(e) = Self::gso_ok(
+            d.gso,
+            ipv6::IPV6_HLEN + UDP_HLEN,
+            d.fragsize,
+            data.len(),
+            self.uflag(uf::NO_CHECK6_TX),
+        ) {
             if e == KernelError::MessageTooLong {
                 self.local_error6(e, rt.daddr, d.dport, err_mtu);
             }
             return Err(e);
         }
-        if d.gso == 0
-            && inet6.flag(ip6f::DONTFRAG)
-            && ipv6::IPV6_HLEN + UDP_HLEN + data.len() > d.fragsize
-        {
+        if d.gso == 0 && dontfrag && ipv6::IPV6_HLEN + UDP_HLEN + data.len() > d.fragsize {
             let e = KernelError::MessageTooLong;
             self.local_error6(e, rt.daddr, d.dport, err_mtu);
             return Err(e);
         }
 
-        let gso = Gso::new(GsoType::UdpL4, d.gso, data.len());
-        let paged = gso.is_gso() && rt.dev.features() & features::SG != 0;
-        let lin = if paged { 0 } else { data.len() };
-        let mut skb = SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or_else(nobufs)?;
-        if !paged {
-            skb.put_slice(data).ok_or_else(nobufs)?;
-        } else if !current().task_frag.with(|f| skb.append_frags(f, data)) {
-            return Err(nobufs());
-        }
-        skb.gso = gso;
         let ulen = UDP_HLEN + data.len();
-        let h = skb.push(UDP_HLEN).ok_or_else(nobufs)?;
-        h[0..2].copy_from_slice(&d.sport.to_be_bytes());
-        h[2..4].copy_from_slice(&d.dport.to_be_bytes());
-        h[4..6].copy_from_slice(&(ulen as u16).to_be_bytes());
-        if self.uflag(uf::NO_CHECK6_TX) {
-            h[6..8].fill(0);
-        } else {
-            let init = ipv6::pseudo_header_checksum(rt.saddr, rt.daddr, NEXTHDR_UDP, ulen as u32);
-            h[6..8].copy_from_slice(&pseudo(init).to_be_bytes());
-            skb.csum_partial(6);
-        }
-        if d.corked && !gso.is_gso() && !skb.checksum_help() {
-            return Err(nobufs());
-        }
-        (skb.mark, skb.priority) = (d.mark, d.priority);
+        let pseudo_init = (!self.uflag(uf::NO_CHECK6_TX))
+            .then(|| ipv6::pseudo_header_checksum(rt.saddr, rt.daddr, NEXTHDR_UDP, ulen as u32));
+        let skb = Self::build_skb(&rt.dev, d, data, pseudo_init).ok_or_else(nobufs)?;
 
         match ipv6::ip6_output(
             &self.sk.net,
@@ -726,6 +733,55 @@ impl UdpSock {
         }
     }
 
+    /// If a corked datagram is already pending, append `m` to it (or handle
+    /// `MSG_PROBE`) and return `Ok(Some(len))`; else return `Ok(None)`.
+    fn try_cork_append(
+        &self,
+        m: &mut SendMsg<'_>,
+        len: usize,
+        flags: i32,
+        corkreq: bool,
+    ) -> Result<Option<usize>, KernelError> {
+        if !self.pending.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let mut g = self.op.lock();
+        if g.cork.is_none() {
+            return Ok(None);
+        }
+        if flags & MSG_PROBE != 0 {
+            self.append(&mut g.cork, &[], 0, corkreq)?;
+            return Ok(Some(len));
+        }
+        let data = match m.data.take(len) {
+            Ok(d) => d,
+            Err(e) => {
+                self.flush(&mut g.cork);
+                return Err(e);
+            }
+        };
+        self.append(&mut g.cork, &data, len, corkreq)?;
+        Ok(Some(len))
+    }
+
+    /// Install a new corked datagram under `op` and append its first chunk.
+    fn start_cork(
+        &self,
+        cork: Cork,
+        data: &[u8],
+        len: usize,
+        corkreq: bool,
+    ) -> Result<usize, KernelError> {
+        let mut g = self.op.lock();
+        if g.cork.is_some() {
+            return Err(KernelError::InvalidArgument);
+        }
+        g.cork = Some(cork);
+        self.pending.store(true, Ordering::Relaxed);
+        self.append(&mut g.cork, data, len + UDP_HLEN, corkreq)?;
+        Ok(len)
+    }
+
     /// Append `data` (`ulen` bytes counted) to the corked IPv4 or IPv6
     /// datagram, sending it unless `more`.
     fn append(
@@ -735,65 +791,67 @@ impl UdpSock {
         ulen: usize,
         more: bool,
     ) -> Result<(), KernelError> {
-        let Some(cork) = g.as_mut() else {
+        let Some(c) = g.as_mut() else {
             return Err(KernelError::InvalidArgument);
         };
-        match cork {
-            Cork::V4(c) => {
+        let is_v6 = matches!(c.route, CorkRoute::V6 { .. });
+        let max = match &c.route {
+            CorkRoute::V4 { opt, .. } => {
                 let mtu = if c.gso != 0 { IP_MAX_MTU } else { c.fragsize };
                 let now = IpParams {
                     pmtudisc: self.inet.pmtudisc(),
-                    opt: c.opt,
+                    opt: *opt,
                     ..Default::default()
                 };
-                let max = if now.may_frag() { IP_MAX_MTU } else { mtu };
-                let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(&c.opt);
-                if c.len + ulen > max.saturating_sub(hlen) {
-                    let daddr = c.rt.daddr();
-                    self.flush(g);
-                    let e = KernelError::MessageTooLong;
-                    let dport = self.addr().dport;
-                    self.local_error4(e, daddr, dport, now.err_mtu(mtu));
-                    return Err(e);
-                }
-                if crate::util::kmem::try_reserve(&mut c.data, data.len()).is_err() {
-                    // Linux __ip_append_data's count, then udp_sendmsg's
-                    // of the ENOBUFS it returns
-                    let mib = &self.sk.net.mib;
-                    mib.out_discard();
-                    mib.udp.inc(UDP_MIB_SNDBUFERRORS);
-                    self.flush(g);
-                    return Err(KernelError::NoBufferSpace);
-                }
-                c.len += ulen;
-                c.data.extend_from_slice(data);
+                let limit = if now.may_frag() { IP_MAX_MTU } else { mtu };
+                let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(opt);
+                limit.saturating_sub(hlen)
             }
-            Cork::V6(c) => {
-                let max = if c.gso == 0 && self.inet6().flag(ip6f::DONTFRAG) {
+            CorkRoute::V6 { dontfrag, .. } => {
+                if c.gso == 0 && *dontfrag {
                     c.fragsize.saturating_sub(ipv6::IPV6_HLEN)
                 } else {
                     usize::from(u16::MAX)
-                };
-                if c.len + ulen > max {
-                    let (daddr, dport, mtu) = (c.rt.daddr, c.dport, c.fragsize as u32);
-                    self.flush(g);
-                    let e = KernelError::MessageTooLong;
-                    self.local_error6(e, daddr, dport, mtu);
-                    return Err(e);
                 }
-                if crate::util::kmem::try_reserve(&mut c.data, data.len()).is_err() {
-                    // Linux __ip6_append_data's count, then
-                    // udpv6_sendmsg's of the ENOBUFS it returns
-                    let mib = &self.sk.net.mib;
-                    mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
-                    mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
-                    self.flush(g);
-                    return Err(KernelError::NoBufferSpace);
-                }
-                c.len += ulen;
-                c.data.extend_from_slice(data);
             }
+        };
+        if c.len + ulen > max {
+            let e = KernelError::MessageTooLong;
+            match &c.route {
+                CorkRoute::V4 { rt, opt, .. } => {
+                    let mtu = if c.gso != 0 { IP_MAX_MTU } else { c.fragsize };
+                    let now = IpParams {
+                        pmtudisc: self.inet.pmtudisc(),
+                        opt: *opt,
+                        ..Default::default()
+                    };
+                    let (daddr, err_mtu) = (rt.daddr(), now.err_mtu(mtu));
+                    self.flush(g);
+                    self.local_error4(e, daddr, self.addr().dport, err_mtu);
+                }
+                CorkRoute::V6 { rt, .. } => {
+                    let (daddr, dport, err_mtu) = (rt.daddr, c.dport, c.fragsize as u32);
+                    self.flush(g);
+                    self.local_error6(e, daddr, dport, err_mtu);
+                }
+            }
+            return Err(e);
         }
+        if crate::util::kmem::try_reserve(&mut c.data, data.len()).is_err() {
+            // Linux __ip_append_data / __ip6_append_data, then udp{,v6}_sendmsg
+            let mib = &self.sk.net.mib;
+            if is_v6 {
+                mib.ip6.inc(IPSTATS_MIB_OUTDISCARDS);
+                mib.udp6.inc(UDP_MIB_SNDBUFERRORS);
+            } else {
+                mib.out_discard();
+                mib.udp.inc(UDP_MIB_SNDBUFERRORS);
+            }
+            self.flush(g);
+            return Err(KernelError::NoBufferSpace);
+        }
+        c.len += ulen;
+        c.data.extend_from_slice(data);
         if more {
             return Ok(());
         }
@@ -803,28 +861,36 @@ impl UdpSock {
     /// Send the corked IPv4 or IPv6 datagram (Linux `udp_push_pending_frames`
     /// / `udp_v6_push_pending_frames`).
     fn push(&self, g: &mut Option<Cork>) -> Result<(), KernelError> {
-        let Some(cork) = g.take() else {
+        let Some(c) = g.take() else {
             return Ok(());
         };
         self.pending.store(false, Ordering::Relaxed);
-        match cork {
-            Cork::V4(c) => {
+        let d = Dgram {
+            sport: self.addr().sport,
+            dport: c.dport,
+            gso: c.gso,
+            mark: c.mark,
+            priority: c.priority,
+            fragsize: c.fragsize,
+            corked: true,
+            confirm: c.confirm,
+        };
+        match c.route {
+            CorkRoute::V4 { rt, tos, ttl, opt } => {
                 let mut p = self.inet.params_segs(gso_segs(c.gso, c.data.len()));
-                p.tos = c.tos;
-                p.ttl = c.ttl.unwrap_or(p.ttl);
+                p.tos = tos;
+                p.ttl = ttl.unwrap_or(p.ttl);
                 p.confirm = c.confirm;
-                p.opt = c.opt;
-                let d = Dgram {
-                    sport: self.addr().sport,
-                    dport: c.dport,
-                    gso: c.gso,
-                    mark: c.mark,
-                    priority: c.priority,
-                    fragsize: c.fragsize,
-                    corked: true,
-                };
-                let Some(rt) = c.rt.get(&self.sk.net) else {
-                    self.gso_ok(&d, &p.opt, c.data.len())?;
+                p.opt = opt;
+                let Some(rt) = rt.get(&self.sk.net) else {
+                    let hlen = ipv4::IP_HLEN_MIN + TxOpt::len(&p.opt) + UDP_HLEN;
+                    Self::gso_ok(
+                        d.gso,
+                        hlen,
+                        d.fragsize,
+                        c.data.len(),
+                        self.sk.flag(sf::NO_CHECK),
+                    )?;
                     let mib = &self.sk.net.mib;
                     mib.ip.inc(IPSTATS_MIB_OUTREQUESTS);
                     mib.udp.inc(UDP_MIB_OUTDATAGRAMS);
@@ -832,18 +898,12 @@ impl UdpSock {
                 };
                 self.send_out(&rt, d, &c.data, p)
             }
-            Cork::V6(c) => {
-                let d = Dgram {
-                    sport: self.addr().sport,
-                    dport: c.dport,
-                    gso: c.gso,
-                    mark: c.mark,
-                    priority: c.priority,
-                    fragsize: c.fragsize,
-                    corked: true,
-                };
-                self.send_out6(&c.rt, d, &c.data, c.hops, c.tclass)
-            }
+            CorkRoute::V6 {
+                rt,
+                hops,
+                tclass,
+                dontfrag,
+            } => self.send_out6(&rt, d, &c.data, hops, tclass, dontfrag),
         }
     }
 
@@ -924,38 +984,15 @@ impl UdpSock {
             self.sk.net.mib.out_discard();
             KernelError::NoBufferSpace
         };
-        let gso = Gso::new(GsoType::UdpL4, d.gso, data.len());
-        let paged = gso.is_gso() && rt.dev.features() & features::SG != 0;
-        let lin = if paged { 0 } else { data.len() };
-        let mut skb = SkBuff::alloc_tx(UDP_HLEN + lin, Gfp::KERNEL).ok_or_else(nobufs)?;
-        if !paged {
-            skb.put_slice(data).ok_or_else(nobufs)?;
-        } else if !current().task_frag.with(|f| skb.append_frags(f, data)) {
-            return Err(nobufs());
-        }
-        skb.gso = gso;
-        let h = skb.push(UDP_HLEN).ok_or_else(nobufs)?;
-        h[0..2].copy_from_slice(&d.sport.to_be_bytes());
-        h[2..4].copy_from_slice(&d.dport.to_be_bytes());
-        h[4..6].copy_from_slice(&((UDP_HLEN + data.len()) as u16).to_be_bytes());
-        let saddr = rt.saddr;
-        if self.sk.flag(sf::NO_CHECK) {
-            h[6..8].fill(0);
-        } else {
-            let len = (UDP_HLEN + data.len()) as u16;
-            let init = ipv4::pseudo_header_checksum(saddr, rt.daddr, IPPROTO_UDP, len);
-            h[6..8].copy_from_slice(&pseudo(init).to_be_bytes());
-            skb.csum_partial(6);
-        }
-        if d.corked && !gso.is_gso() && !skb.checksum_help() {
-            return Err(nobufs());
-        }
+        let ulen = (UDP_HLEN + data.len()) as u16;
+        let pseudo_init = (!self.sk.flag(sf::NO_CHECK))
+            .then(|| ipv4::pseudo_header_checksum(rt.saddr, rt.daddr, IPPROTO_UDP, ulen));
+        let mut skb = Self::build_skb(&rt.dev, d, data, pseudo_init).ok_or_else(nobufs)?;
         {
             let m = skb.v4_or_init();
-            m.saddr = saddr;
+            m.saddr = rt.saddr;
             m.daddr = rt.daddr;
         }
-        (skb.mark, skb.priority) = (d.mark, d.priority);
         // Linux udp_send_skb: IP_RECVERR, whatever the socket's family
         let recverr = self.inet.flag(af_inet::ipf::RECVERR);
         match ipv4::ip_send_rt(&self.sk.net, rt, skb, IPPROTO_UDP, p) {
@@ -975,80 +1012,39 @@ impl UdpSock {
         }
     }
 
-    /// IPv4 bind (`Family::Inet`).
-    fn bind4(&self, a: &[u8]) -> Result<(), KernelError> {
-        let (addr, port, ty) = af_inet::bind_check(&self.sk, &self.inet, a)?;
-        let mut g = self.op.lock();
-        if self.addr().sport != 0 {
-            return Err(KernelError::InvalidArgument);
-        }
-        let no_port = port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
-        let saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
-            Ipv4Addr::default()
-        } else {
-            addr
-        };
-        self.inet.set_saddrs(IpAddr::V4(addr), IpAddr::V4(saddr));
-        let p = if no_port {
-            0
-        } else {
-            match self.get_port(&mut g, IpAddr::V4(addr), port) {
-                Ok(p) => p,
-                Err(e) => {
-                    let u = IpAddr::unspec(Family::Inet);
-                    self.inet.set_saddrs(u, u);
-                    return Err(e);
-                }
-            }
-        };
-        {
-            let mut s = self.inet.addr.lock();
-            s.sport = p;
-            s.addr_lock = !addr.is_unspecified();
-            s.port_lock = port != 0;
-        }
-        Ok(())
-    }
-
-    /// Dual-stack IPv6 bind (`Family::Inet6`, including `::`, specific IPv6,
-    /// link-local `scope_id`, and `::ffff:a.b.c.d` when `!IPV6_V6ONLY`).
-    fn bind6(&self, a: &[u8]) -> Result<(), KernelError> {
-        let inet6 = self.inet6();
-        let b = af_inet6::bind_check(
-            &self.sk,
-            &self.inet,
-            Some(inet6),
-            a,
-            af_inet6::Bind6Opts {
-                check_port: true,
-                allow_multicast: true,
-                v4_mapped: af_inet6::V4MappedBind::Allow,
-            },
-        )?;
+    /// Commit a validated IPv4 or IPv6 bind under `op` (Linux `__inet_bind` /
+    /// `__inet6_bind`).
+    fn bind_commit(
+        &self,
+        rcv_saddr: IpAddr,
+        saddr: IpAddr,
+        port: u16,
+        scope_id: u32,
+        v4_mapped: bool,
+    ) -> Result<(), KernelError> {
         let mut g = self.op.lock();
         if self.addr().sport != 0 {
             return Err(KernelError::InvalidArgument);
         }
         // Re-check IPV6_V6ONLY under `op` (serialized with setsockopt).
-        if b.addr.is_ipv4_mapped() && inet6.v6only() {
+        if v4_mapped && self.v6only() {
             return Err(KernelError::InvalidArgument);
         }
-        let no_port = b.port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
+        let no_port = port == 0 && self.inet.flag(af_inet::ipf::BIND_NO_PORT);
         let old_bif = self.sk.bound_dev_if();
-        if b.scope_id != 0 {
-            self.sk.set_bound_dev_if(b.scope_id);
+        if scope_id != 0 {
+            self.sk.set_bound_dev_if(scope_id);
         }
-        self.inet
-            .set_saddrs(IpAddr::V6(b.addr), IpAddr::V6(b.saddr));
+        self.inet.set_saddrs(rcv_saddr, saddr);
         let p = if no_port {
             0
         } else {
-            match self.get_port(&mut g, IpAddr::V6(b.addr), b.port) {
+            match self.get_port(&mut g, rcv_saddr, port) {
                 Ok(p) => p,
                 Err(e) => {
-                    let u = IpAddr::unspec(Family::Inet6);
+                    let u = self.unspec_addr();
                     self.inet.set_saddrs(u, u);
-                    if b.scope_id != 0 {
+                    if scope_id != 0 {
                         self.sk.set_bound_dev_if(old_bif);
                     }
                     return Err(e);
@@ -1058,11 +1054,85 @@ impl UdpSock {
         {
             let mut st = self.inet.addr.lock();
             st.sport = p;
-            // Every address except `::` (so `::ffff:0.0.0.0` locks).
-            st.addr_lock = !b.addr.is_unspecified();
-            st.port_lock = b.port != 0;
+            // Every address except `0.0.0.0` / `::` (so `::ffff:0.0.0.0` locks).
+            st.addr_lock = !rcv_saddr.is_unspecified();
+            st.port_lock = port != 0;
         }
         Ok(())
+    }
+
+    /// IPv4 bind (`Family::Inet`).
+    fn bind4(&self, a: &[u8]) -> Result<(), KernelError> {
+        let (addr, port, ty) = af_inet::bind_check(&self.sk, &self.inet, a)?;
+        let saddr = if matches!(ty, RouteType::Multicast | RouteType::Broadcast) {
+            Ipv4Addr::default()
+        } else {
+            addr
+        };
+        self.bind_commit(IpAddr::V4(addr), IpAddr::V4(saddr), port, 0, false)
+    }
+
+    /// Dual-stack IPv6 bind (`Family::Inet6`, including `::`, specific IPv6,
+    /// link-local `scope_id`, and `::ffff:a.b.c.d` when `!IPV6_V6ONLY`).
+    fn bind6(&self, a: &[u8]) -> Result<(), KernelError> {
+        let b = af_inet6::bind_check(
+            &self.sk,
+            &self.inet,
+            Some(self.inet6()),
+            a,
+            af_inet6::Bind6Opts {
+                check_port: true,
+                allow_multicast: true,
+                v4_mapped: af_inet6::V4MappedBind::Allow,
+            },
+        )?;
+        self.bind_commit(
+            IpAddr::V6(b.addr),
+            IpAddr::V6(b.saddr),
+            b.port,
+            b.scope_id,
+            b.addr.is_ipv4_mapped(),
+        )
+    }
+
+    /// Commit a routed IPv4, dual-stack v4-mapped, or native IPv6 connect
+    /// under `op` (update tuple, rehash `hash2` if local address changed, mark
+    /// connected, update `SO_REUSEPORT`, and insert on `hash4`).
+    fn connect_commit(
+        &self,
+        g: &mut UdpOp,
+        cur: &af_inet::InetAddr,
+        new_laddr: IpAddr,
+        daddr: IpAddr,
+        dport: u16,
+        new_bif: Option<u32>,
+    ) {
+        if let Some(bif) = new_bif {
+            self.sk.set_bound_dev_if(bif);
+        }
+        let rehash = (!cur.addr_lock || cur.rcv_saddr.is_any()) && cur.rcv_saddr != new_laddr;
+        if rehash {
+            table::unhash4_on_disconnect(self, g);
+        }
+        {
+            let mut s = self.inet.addr.lock();
+            s.daddr = daddr;
+            s.dport = dport;
+            if !s.addr_lock || s.saddr.is_any() {
+                s.saddr = new_laddr;
+            }
+            if rehash {
+                s.rcv_saddr = new_laddr;
+            }
+        }
+        if rehash {
+            table::rehash(self, g);
+        }
+        self.connected.store(true, Ordering::Release);
+        if !self.reuse.is_none() {
+            self.reuse.set_conns(&sock_reuseport::lock());
+        }
+        table::hash4(self, g);
     }
 
     /// IPv4 connect (`Family::Inet`).
@@ -1083,29 +1153,14 @@ impl UdpSock {
             self.inet.tos(),
             self.sk.mark.load(Ordering::Relaxed),
         )?;
-        let rehash = cur.rcv_saddr.is_unspecified();
-        if rehash {
-            table::unhash4_on_disconnect(self, &mut g);
-        }
-        {
-            let mut s = self.inet.addr.lock();
-            s.daddr = IpAddr::V4(rt.daddr);
-            s.dport = dport;
-            if s.saddr.is_unspecified() {
-                s.saddr = IpAddr::V4(rt.saddr);
-            }
-            if rehash {
-                s.rcv_saddr = IpAddr::V4(rt.saddr);
-            }
-        }
-        if rehash {
-            table::rehash(self, &mut g);
-        }
-        self.connected.store(true, Ordering::Release);
-        if !self.reuse.is_none() {
-            self.reuse.set_conns(&sock_reuseport::lock());
-        }
-        table::hash4(self, &mut g);
+        self.connect_commit(
+            &mut g,
+            &cur,
+            IpAddr::V4(rt.saddr),
+            IpAddr::V4(rt.daddr),
+            dport,
+            None,
+        );
         Ok(())
     }
 
@@ -1142,30 +1197,14 @@ impl UdpSock {
                 self.inet.tos(),
                 self.sk.mark.load(Ordering::Relaxed),
             )?;
-            let new_laddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.saddr));
-            let rehash = (!cur.addr_lock || cur.rcv_saddr.is_any()) && cur.rcv_saddr != new_laddr;
-            if rehash {
-                table::unhash4_on_disconnect(self, &mut g);
-            }
-            {
-                let mut s = self.inet.addr.lock();
-                s.daddr = IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.daddr));
-                s.dport = sa.port;
-                if !s.addr_lock || s.saddr.is_any() {
-                    s.saddr = new_laddr;
-                }
-                if rehash {
-                    s.rcv_saddr = new_laddr;
-                }
-            }
-            if rehash {
-                table::rehash(self, &mut g);
-            }
-            self.connected.store(true, Ordering::Release);
-            if !self.reuse.is_none() {
-                self.reuse.set_conns(&sock_reuseport::lock());
-            }
-            table::hash4(self, &mut g);
+            self.connect_commit(
+                &mut g,
+                &cur,
+                IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.saddr)),
+                IpAddr::V6(Ipv6Addr::from_ipv4_mapped(rt.daddr)),
+                sa.port,
+                None,
+            );
             return Ok(());
         }
 
@@ -1194,34 +1233,14 @@ impl UdpSock {
         let mut k = self.sk.out_key(NEXTHDR_UDP, sport, sa.port);
         k.tos = self.inet6().tclass();
         let rt = ip6_route_output(&self.sk.net, &k.flow6(daddr, cur_saddr6, oif))?;
-        if let Some(bif) = new_bif {
-            self.sk.set_bound_dev_if(bif);
-        }
-        let new_laddr = IpAddr::V6(rt.saddr);
-        let rehash =
-            (!cur.addr_lock || cur.rcv_saddr.is_unspecified()) && cur.rcv_saddr != new_laddr;
-        if rehash {
-            table::unhash4_on_disconnect(self, &mut g);
-        }
-        {
-            let mut s = self.inet.addr.lock();
-            s.daddr = IpAddr::V6(daddr);
-            s.dport = sa.port;
-            if !s.addr_lock || s.saddr.is_unspecified() {
-                s.saddr = new_laddr;
-            }
-            if rehash {
-                s.rcv_saddr = new_laddr;
-            }
-        }
-        if rehash {
-            table::rehash(self, &mut g);
-        }
-        self.connected.store(true, Ordering::Release);
-        if !self.reuse.is_none() {
-            self.reuse.set_conns(&sock_reuseport::lock());
-        }
-        table::hash4(self, &mut g);
+        self.connect_commit(
+            &mut g,
+            &cur,
+            IpAddr::V6(rt.saddr),
+            IpAddr::V6(daddr),
+            sa.port,
+            new_bif,
+        );
         Ok(())
     }
 
@@ -1239,23 +1258,8 @@ impl UdpSock {
             return Err(KernelError::MessageTooLong);
         }
         let corkreq = self.uflag(uf::CORK) || flags & MSG_MORE != 0;
-        if self.pending.load(Ordering::Relaxed) {
-            let mut g = self.op.lock();
-            if g.cork.is_some() {
-                if flags & MSG_PROBE != 0 {
-                    self.append(&mut g.cork, &[], 0, corkreq)?;
-                    return Ok(len);
-                }
-                let data = match m.data.take(len) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        self.flush(&mut g.cork);
-                        return Err(e);
-                    }
-                };
-                self.append(&mut g.cork, &data, len, corkreq)?;
-                return Ok(len);
-            }
+        if let Some(n) = self.try_cork_append(m, len, flags, corkreq)? {
+            return Ok(n);
         }
         if len > UDP_MAX {
             return Err(KernelError::MessageTooLong);
@@ -1297,11 +1301,12 @@ impl UdpSock {
         if let Some(e) = self.sk.take_err() {
             return Err(e);
         }
+        let confirm = flags & MSG_CONFIRM != 0;
         if !corkreq {
             let mut p = self.inet.params_segs(gso_segs(gso, data.len()));
             p.tos = c.tos.unwrap_or(p.tos);
             p.ttl = c.ttl.unwrap_or(p.ttl);
-            p.confirm = flags & MSG_CONFIRM != 0;
+            p.confirm = confirm;
             p.opt = opt;
             let d = Dgram {
                 sport: a.sport,
@@ -1311,6 +1316,7 @@ impl UdpSock {
                 priority: c.sockc.priority,
                 fragsize: p.mtu(&rt),
                 corked: false,
+                confirm,
             };
             self.send_out(&rt, d, &data, p)?;
             return Ok(len);
@@ -1319,27 +1325,27 @@ impl UdpSock {
             pmtudisc: self.inet.pmtudisc(),
             ..Default::default()
         };
-        let mut g = self.op.lock();
-        if g.cork.is_some() {
-            return Err(KernelError::InvalidArgument);
-        }
-        g.cork = Some(Cork::V4(Cork4 {
-            fragsize: now.mtu(&rt),
-            rt: rt.hold(),
-            dport,
-            tos: c.tos.unwrap_or(self.inet.tos()),
-            ttl: c.ttl,
-            mark: c.sockc.mark,
-            priority: c.sockc.priority,
-            gso,
-            len: 0,
-            data: Vec::new(),
-            confirm: flags & MSG_CONFIRM != 0,
-            opt,
-        }));
-        self.pending.store(true, Ordering::Relaxed);
-        self.append(&mut g.cork, &data, len + UDP_HLEN, corkreq)?;
-        Ok(len)
+        self.start_cork(
+            Cork {
+                route: CorkRoute::V4 {
+                    rt: rt.hold(),
+                    tos: c.tos.unwrap_or_else(|| self.inet.tos()),
+                    ttl: c.ttl,
+                    opt,
+                },
+                dport,
+                mark: c.sockc.mark,
+                priority: c.sockc.priority,
+                fragsize: now.mtu(&rt),
+                gso,
+                confirm,
+                len: 0,
+                data: Vec::new(),
+            },
+            &data,
+            len,
+            corkreq,
+        )
     }
 
     /// Dual-stack IPv6 send (`Family::Inet6`: native IPv6 or `::ffff:a.b.c.d`).
@@ -1352,23 +1358,8 @@ impl UdpSock {
             return Err(KernelError::MessageTooLong);
         }
         let corkreq = self.uflag(uf::CORK) || flags & MSG_MORE != 0;
-        if self.pending.load(Ordering::Relaxed) {
-            let mut g = self.op.lock();
-            if g.cork.is_some() {
-                if flags & MSG_PROBE != 0 {
-                    self.append(&mut g.cork, &[], 0, corkreq)?;
-                    return Ok(len);
-                }
-                let data = match m.data.take(len) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        self.flush(&mut g.cork);
-                        return Err(e);
-                    }
-                };
-                self.append(&mut g.cork, &data, len, corkreq)?;
-                return Ok(len);
-            }
+        if let Some(n) = self.try_cork_append(m, len, flags, corkreq)? {
+            return Ok(n);
         }
         let (daddr, dport, dscope) = if let Some(addr) = m.addr {
             let sa = parse_sin6(addr)?;
@@ -1461,6 +1452,10 @@ impl UdpSock {
                 inet6.unicast_hops(rt.hoplimit)
             }
         });
+        let dontfrag = tx_cmsg
+            .dontfrag
+            .unwrap_or_else(|| inet6.flag(ip6f::DONTFRAG));
+        let confirm = flags & MSG_CONFIRM != 0;
         let fragsize = rt.mtu.max(IPV6_MIN_MTU) as usize;
 
         if !corkreq {
@@ -1472,30 +1467,33 @@ impl UdpSock {
                 priority: tx_cmsg.sockc.priority,
                 fragsize,
                 corked: false,
+                confirm,
             };
-            self.send_out6(&rt, d, &payload, hops, tclass)?;
+            self.send_out6(&rt, d, &payload, hops, tclass, dontfrag)?;
             return Ok(len);
         }
 
-        let mut g = self.op.lock();
-        if g.cork.is_some() {
-            return Err(KernelError::InvalidArgument);
-        }
-        g.cork = Some(Cork::V6(Cork6 {
-            rt,
-            dport,
-            hops,
-            tclass,
-            mark: tx_cmsg.sockc.mark,
-            priority: tx_cmsg.sockc.priority,
-            fragsize,
-            gso,
-            len: 0,
-            data: Vec::new(),
-        }));
-        self.pending.store(true, Ordering::Relaxed);
-        self.append(&mut g.cork, &payload, len + UDP_HLEN, corkreq)?;
-        Ok(len)
+        self.start_cork(
+            Cork {
+                route: CorkRoute::V6 {
+                    rt,
+                    hops,
+                    tclass,
+                    dontfrag,
+                },
+                dport,
+                mark: tx_cmsg.sockc.mark,
+                priority: tx_cmsg.sockc.priority,
+                fragsize,
+                gso,
+                confirm,
+                len: 0,
+                data: Vec::new(),
+            },
+            &payload,
+            len,
+            corkreq,
+        )
     }
 }
 
@@ -1542,52 +1540,12 @@ impl ProtoOps for UdpSock {
     }
 
     fn getname(&self, peer: bool) -> Result<Vec<u8>, KernelError> {
-        match self.family {
-            Family::Inet | Family::Unspec => {
-                if peer {
-                    if !self.connected.load(Ordering::Acquire) {
-                        return Err(KernelError::NotConnected);
-                    }
-                    let a = self.addr();
-                    if a.dport == 0 {
-                        return Err(KernelError::NotConnected);
-                    }
-                    return Ok(af_inet::sin_bytes(
-                        a.daddr.as_v4().unwrap_or_default(),
-                        a.dport,
-                    ));
-                }
-                let a = self.addr();
-                let addr = if a.rcv_saddr.is_unspecified() {
-                    a.saddr.as_v4().unwrap_or_default()
-                } else {
-                    a.rcv_saddr.as_v4().unwrap_or_default()
-                };
-                Ok(af_inet::sin_bytes(addr, a.sport))
-            }
-            Family::Inet6 => {
-                if peer {
-                    if !self.connected.load(Ordering::Acquire) {
-                        return Err(KernelError::NotConnected);
-                    }
-                    let a = self.addr();
-                    if a.dport == 0 {
-                        return Err(KernelError::NotConnected);
-                    }
-                    let raddr = a.daddr.to_v6_mapped();
-                    let scope = af_inet6::iface_scope_id(raddr, self.sk.bound_dev_if());
-                    return Ok(encode_sin6(raddr, a.dport, 0, scope));
-                }
-                let a = self.addr();
-                let laddr = if a.rcv_saddr.is_unspecified() {
-                    a.saddr.to_v6_mapped()
-                } else {
-                    a.rcv_saddr.to_v6_mapped()
-                };
-                let scope = af_inet6::iface_scope_id(laddr, self.sk.bound_dev_if());
-                Ok(encode_sin6(laddr, a.sport, 0, scope))
-            }
-        }
+        self.inet.getname(
+            self.family,
+            self.sk.bound_dev_if(),
+            self.connected.load(Ordering::Acquire),
+            peer,
+        )
     }
 
     /// Linux `udp_poll` / `datagram_poll`
@@ -1669,24 +1627,9 @@ impl ProtoOps for UdpSock {
         if len > 0xffff {
             return Err(KernelError::MessageTooLong);
         }
-        if self.pending.load(Ordering::Relaxed) {
-            let mut g = self.op.lock();
-            if g.cork.is_some() {
-                let corkreq = self.uflag(uf::CORK) || flags & MSG_MORE != 0;
-                if flags & MSG_PROBE != 0 {
-                    self.append(&mut g.cork, &[], 0, corkreq)?;
-                    return Ok(len);
-                }
-                let data = match m.data.take(len) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        self.flush(&mut g.cork);
-                        return Err(e);
-                    }
-                };
-                self.append(&mut g.cork, &data, len, corkreq)?;
-                return Ok(len);
-            }
+        let corkreq = self.uflag(uf::CORK) || flags & MSG_MORE != 0;
+        if let Some(n) = self.try_cork_append(m, len, flags, corkreq)? {
+            return Ok(n);
         }
         let (daddr, dport) = self.dest4(m)?;
         self.sendmsg4_to(m, flags, daddr, dport)
