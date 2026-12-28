@@ -5,7 +5,7 @@ use crate::gfx::ioctl::{
     DRM_MODE_CONNECTOR_DisplayPort, DRM_MODE_CONNECTOR_HDMIA, DRM_MODE_ENCODER_TMDS,
 };
 use alloc::vec;
-use core::sync::atomic::AtomicUsize;
+use core::sync::atomic::{AtomicU64, AtomicUsize};
 
 /// An ADDFB request for a 32 bpp, depth 24 framebuffer
 fn fb_cmd(width: u32, height: u32, pitch: u32, handle: u32) -> DrmModeFbCmd {
@@ -39,43 +39,41 @@ fn mode_set<'a>(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OpEvent {
-    Create {
-        res_id: u32,
+    FbCreate {
+        fb_priv: u64,
         w: u32,
         h: u32,
+        pitch: u32,
         fmt: PixelFormat,
         sg_len: usize,
     },
-    Destroy {
-        res_id: u32,
+    FbDestroy {
+        fb_priv: u64,
     },
-    SetScanout {
-        scanout_id: u32,
-        res_id: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
+    PlaneUpdate {
+        crtc_idx: u32,
+        fb_priv: u64,
+        src: DrmRect,
+        damage: DrmRect,
+        fb_changed: bool,
     },
-    Flush {
-        res_id: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
+    CrtcDisable {
+        crtc_idx: u32,
     },
 }
 
-struct FakeScanout {
+struct FakeDrmOps {
     events: Mutex<Vec<OpEvent>>,
+    next_priv: AtomicU64,
     drops: Arc<AtomicUsize>,
 }
 
-impl FakeScanout {
+impl FakeDrmOps {
     fn new() -> (Arc<Self>, Arc<AtomicUsize>) {
         let drops = Arc::new(AtomicUsize::new(0));
         let fake = Arc::new(Self {
             events: Mutex::new(Vec::new()),
+            next_priv: AtomicU64::new(100),
             drops: Arc::clone(&drops),
         });
         (fake, drops)
@@ -86,72 +84,43 @@ impl FakeScanout {
     }
 }
 
-impl Drop for FakeScanout {
+impl Drop for FakeDrmOps {
     fn drop(&mut self) {
         self.drops.fetch_add(1, Ordering::AcqRel);
     }
 }
 
-impl ScanoutOps for FakeScanout {
-    fn create_resource(
-        &self,
-        resource_id: u32,
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-        sg: &[DrmSgEntry],
-    ) -> Result<(), KernelError> {
-        self.events.lock().push(OpEvent::Create {
-            res_id: resource_id,
-            w: width,
-            h: height,
-            fmt: format,
-            sg_len: sg.len(),
+impl DrmOps for FakeDrmOps {
+    fn fb_create(&self, fb: &DrmFbInfo<'_>) -> Result<u64, KernelError> {
+        let fb_priv = self.next_priv.fetch_add(1, Ordering::Relaxed);
+        self.events.lock().push(OpEvent::FbCreate {
+            fb_priv,
+            w: fb.width,
+            h: fb.height,
+            pitch: fb.pitch,
+            fmt: fb.format,
+            sg_len: fb.sg.len(),
+        });
+        Ok(fb_priv)
+    }
+
+    fn fb_destroy(&self, fb_priv: u64) {
+        self.events.lock().push(OpEvent::FbDestroy { fb_priv });
+    }
+
+    fn plane_update(&self, update: &DrmPlaneUpdate<'_>) -> Result<(), KernelError> {
+        self.events.lock().push(OpEvent::PlaneUpdate {
+            crtc_idx: update.crtc_idx,
+            fb_priv: update.fb_priv,
+            src: update.src,
+            damage: update.damage,
+            fb_changed: update.fb_changed,
         });
         Ok(())
     }
 
-    fn destroy_resource(&self, resource_id: u32) {
-        self.events.lock().push(OpEvent::Destroy {
-            res_id: resource_id,
-        });
-    }
-
-    fn set_scanout(
-        &self,
-        scanout_id: u32,
-        resource_id: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<(), KernelError> {
-        self.events.lock().push(OpEvent::SetScanout {
-            scanout_id,
-            res_id: resource_id,
-            x,
-            y,
-            w,
-            h,
-        });
-        Ok(())
-    }
-
-    fn flush_2d(
-        &self,
-        resource_id: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<(), KernelError> {
-        self.events.lock().push(OpEvent::Flush {
-            res_id: resource_id,
-            x,
-            y,
-            w,
-            h,
-        });
+    fn crtc_disable(&self, crtc_idx: u32) -> Result<(), KernelError> {
+        self.events.lock().push(OpEvent::CrtcDisable { crtc_idx });
         Ok(())
     }
 }
@@ -165,7 +134,6 @@ fn dual_head_config() -> DrmConfig {
         format: PixelFormat::Xrgb8888,
         heads: vec![
             DrmHeadConfig {
-                scanout_id: 0,
                 width: 1920,
                 height: 1080,
                 refresh_hz: 60,
@@ -174,7 +142,6 @@ fn dual_head_config() -> DrmConfig {
                 extra_modes: vec![DrmModeInfo::new(1280, 720, 60)],
             },
             DrmHeadConfig {
-                scanout_id: 1,
                 width: 1280,
                 height: 800,
                 refresh_hz: 75,
@@ -189,8 +156,8 @@ fn dual_head_config() -> DrmConfig {
 
 #[test]
 fn multi_head_resources_and_modeset_lifecycle() {
-    let (fake, drops) = FakeScanout::new();
-    let dev = DrmCore::new(dual_head_config(), Arc::clone(&fake) as Arc<dyn ScanoutOps>)
+    let (fake, drops) = FakeDrmOps::new();
+    let dev = DrmCore::new(dual_head_config(), Arc::clone(&fake) as Arc<dyn DrmOps>)
         .expect("DrmCore::new");
 
     // Driver metadata
@@ -261,7 +228,7 @@ fn multi_head_resources_and_modeset_lifecycle() {
     assert!(crtc1.mode_valid);
     assert_eq!(dev.get_crtc(999).unwrap_err(), KernelError::NotFound);
 
-    // CREATE_DUMB + MAP_DUMB for two buffers on client file 1
+    // CREATE_DUMB + MAP_DUMB for two buffers on client file 1 (no driver callback yet)
     assert_eq!(
         dev.create_dumb(1, 64, 64, 16).unwrap_err(),
         KernelError::InvalidArgument
@@ -270,23 +237,49 @@ fn multi_head_resources_and_modeset_lifecycle() {
     let d1 = dev.create_dumb(1, 320, 200, 32).unwrap();
     assert_eq!(d0.pitch, 640 * 4);
     assert_eq!(d1.pitch, 320 * 4);
+    assert!(fake.take_events().is_empty());
     let off0 = dev.map_dumb(1, d0.handle).unwrap();
     let off1 = dev.map_dumb(1, d1.handle).unwrap();
     assert_ne!(off0, off1);
     // Client isolation: file 2 cannot map file 1's handle
     assert_eq!(dev.map_dumb(2, d0.handle), Err(KernelError::NotFound));
 
-    // ADDFB for both buffers
+    // ADDFB for both buffers triggers `fb_create`
     let fb0 = dev
         .add_fb(1, &fb_cmd(640, 480, d0.pitch, d0.handle))
         .unwrap();
     let fb1 = dev
         .add_fb(1, &fb_cmd(320, 200, d1.pitch, d1.handle))
         .unwrap();
+    assert_eq!(
+        fake.take_events(),
+        vec![
+            OpEvent::FbCreate {
+                fb_priv: 100,
+                w: 640,
+                h: 480,
+                pitch: 640 * 4,
+                fmt: PixelFormat::Xrgb8888,
+                sg_len: 1,
+            },
+            OpEvent::FbCreate {
+                fb_priv: 101,
+                w: 320,
+                h: 200,
+                pitch: 320 * 4,
+                fmt: PixelFormat::Xrgb8888,
+                sg_len: 1,
+            },
+        ]
+    );
     assert_eq!(dev.get_resources(1).fb_ids, vec![fb0, fb1]);
     assert!(dev.get_resources(2).fb_ids.is_empty());
     assert!(dev.has_fb(1, fb0));
     assert!(!dev.has_fb(2, fb0));
+
+    // DIRTYFB on an unbound FB is a no-op
+    dev.dirty_fb(1, fb0, &[]).unwrap();
+    assert!(fake.take_events().is_empty());
 
     // Cross-wired connector/CRTC rejected with InvalidArgument
     assert_eq!(
@@ -298,9 +291,7 @@ fn multi_head_resources_and_modeset_lifecycle() {
         Err(KernelError::InvalidArgument)
     );
 
-    let _ = fake.take_events();
-
-    // SETCRTC independently on head 0 (scanout 0) and head 1 (scanout 1)
+    // SETCRTC independently on head 0 (crtc_idx 0) and head 1 (crtc_idx 1)
     dev.set_crtc(
         1,
         &mode_set(crtc0_id, fb0, (0, 0), &[conn0_id], Some(&conn0.modes[0])),
@@ -321,91 +312,84 @@ fn multi_head_resources_and_modeset_lifecycle() {
     assert_eq!(
         evs,
         vec![
-            OpEvent::SetScanout {
-                scanout_id: 0,
-                res_id: 1,
-                x: 0,
-                y: 0,
-                w: 640,
-                h: 480,
+            OpEvent::PlaneUpdate {
+                crtc_idx: 0,
+                fb_priv: 100,
+                src: DrmRect::new(0, 0, 640, 480),
+                damage: DrmRect::new(0, 0, 640, 480),
+                fb_changed: true,
             },
-            OpEvent::Flush {
-                res_id: 1,
-                x: 0,
-                y: 0,
-                w: 640,
-                h: 480,
-            },
-            OpEvent::SetScanout {
-                scanout_id: 1,
-                res_id: 2,
-                x: 10,
-                y: 20,
-                w: 310,
-                h: 180,
-            },
-            OpEvent::Flush {
-                res_id: 2,
-                x: 0,
-                y: 0,
-                w: 320,
-                h: 200,
+            OpEvent::PlaneUpdate {
+                crtc_idx: 1,
+                fb_priv: 101,
+                src: DrmRect::new(10, 20, 310, 180),
+                damage: DrmRect::new(10, 20, 310, 180),
+                fb_changed: true,
             },
         ]
     );
 
-    // DIRTYFB with clipped rects on head 1 and full flush on head 0
+    // DIRTYFB with clipped rects on head 1 (intersected with src (10,20,310,180))
+    // and full flush on head 0.
     dev.dirty_fb(1, fb1, &[(5, 10, 25, 40), (20, 30, 50, 60)])
         .unwrap();
     dev.dirty_fb(1, fb0, &[]).unwrap();
     assert_eq!(
         fake.take_events(),
         vec![
-            OpEvent::Flush {
-                res_id: 2,
-                x: 5,
-                y: 10,
-                w: 45,
-                h: 50,
+            OpEvent::PlaneUpdate {
+                crtc_idx: 1,
+                fb_priv: 101,
+                src: DrmRect::new(10, 20, 310, 180),
+                damage: DrmRect::new(10, 20, 40, 40),
+                fb_changed: false,
             },
-            OpEvent::Flush {
-                res_id: 1,
-                x: 0,
-                y: 0,
-                w: 640,
-                h: 480,
+            OpEvent::PlaneUpdate {
+                crtc_idx: 0,
+                fb_priv: 100,
+                src: DrmRect::new(0, 0, 640, 480),
+                damage: DrmRect::new(0, 0, 640, 480),
+                fb_changed: false,
             },
         ]
     );
 
-    // DESTROY_DUMB on d1 while fb1 still holds a ref must defer destroy_resource
-    dev.destroy_dumb(1, d1.handle).unwrap();
+    // Damage entirely outside crtc1's viewport is clipped away (no callback)
+    dev.dirty_fb(1, fb1, &[(0, 0, 10, 20)]).unwrap();
     assert!(fake.take_events().is_empty());
 
-    // RMFB on fb1 disables scanout 1 AND reaps d1's host resource, leaving head 0 untouched
+    // DESTROY_DUMB on d1 while fb1 is live removes handle immediately without
+    // destroying fb1's driver state until RMFB.
+    dev.destroy_dumb(1, d1.handle).unwrap();
+    assert_eq!(dev.map_dumb(1, d1.handle), Err(KernelError::NotFound));
+    assert!(fake.take_events().is_empty());
+
+    // RMFB on fb1 disables crtc 1 FIRST, then calls fb_destroy(101), leaving head 0 untouched
     dev.rm_fb(1, fb1).unwrap();
     assert_eq!(dev.get_crtc(crtc1_id).unwrap().fb_id, 0);
     assert_eq!(dev.get_crtc(crtc0_id).unwrap().fb_id, fb0);
     assert_eq!(
         fake.take_events(),
         vec![
-            OpEvent::SetScanout {
-                scanout_id: 1,
-                res_id: 0,
-                x: 0,
-                y: 0,
-                w: 0,
-                h: 0,
-            },
-            OpEvent::Destroy { res_id: 2 },
+            OpEvent::CrtcDisable { crtc_idx: 1 },
+            OpEvent::FbDestroy { fb_priv: 101 },
         ]
     );
 
-    // Teardown via detach() disables remaining active scanout (head 0),
-    // destroys remaining dumb resource (res_id 1), and drops `FakeScanout`.
+    // Teardown via detach() disables remaining active CRTC (head 0),
+    // destroys remaining FB (fb_priv 100), and drops `FakeDrmOps`.
+    let events_ref = Arc::clone(&fake);
     drop(fake);
     assert_eq!(drops.load(Ordering::Acquire), 0);
     dev.detach(0, None);
+    assert_eq!(
+        events_ref.take_events(),
+        vec![
+            OpEvent::CrtcDisable { crtc_idx: 0 },
+            OpEvent::FbDestroy { fb_priv: 100 },
+        ]
+    );
+    drop(events_ref);
     assert_eq!(drops.load(Ordering::Acquire), 1);
 
     // Subsequent operations after detach fail with NotFound
@@ -421,9 +405,59 @@ fn multi_head_resources_and_modeset_lifecycle() {
 }
 
 #[test]
-fn file_close_cleans_up_both_heads_and_dumbs() {
-    let (fake, _drops) = FakeScanout::new();
-    let dev = DrmCore::new(dual_head_config(), Arc::clone(&fake) as Arc<dyn ScanoutOps>)
+fn dirty_fb_updates_cloned_fb_on_multiple_crtcs() {
+    let (fake, _drops) = FakeDrmOps::new();
+    let dev = DrmCore::new(dual_head_config(), Arc::clone(&fake) as Arc<dyn DrmOps>)
+        .expect("DrmCore::new");
+    let res = dev.get_resources(1);
+
+    let d = dev.create_dumb(1, 640, 480, 32).unwrap();
+    let fb = dev.add_fb(1, &fb_cmd(640, 480, d.pitch, d.handle)).unwrap();
+    dev.set_crtc(
+        1,
+        &mode_set(res.crtc_ids[0], fb, (0, 0), &[res.connector_ids[0]], None),
+    )
+    .unwrap();
+    dev.set_crtc(
+        1,
+        &mode_set(
+            res.crtc_ids[1],
+            fb,
+            (100, 100),
+            &[res.connector_ids[1]],
+            None,
+        ),
+    )
+    .unwrap();
+    let _ = fake.take_events();
+
+    // Damage rect (50..200, 50..200) intersects both CRTCs differently
+    dev.dirty_fb(1, fb, &[(50, 50, 200, 200)]).unwrap();
+    assert_eq!(
+        fake.take_events(),
+        vec![
+            OpEvent::PlaneUpdate {
+                crtc_idx: 0,
+                fb_priv: 100,
+                src: DrmRect::new(0, 0, 640, 480),
+                damage: DrmRect::new(50, 50, 150, 150),
+                fb_changed: false,
+            },
+            OpEvent::PlaneUpdate {
+                crtc_idx: 1,
+                fb_priv: 100,
+                src: DrmRect::new(100, 100, 540, 380),
+                damage: DrmRect::new(100, 100, 100, 100),
+                fb_changed: false,
+            },
+        ]
+    );
+}
+
+#[test]
+fn file_close_disables_crtcs_before_destroying_fbs() {
+    let (fake, _drops) = FakeDrmOps::new();
+    let dev = DrmCore::new(dual_head_config(), Arc::clone(&fake) as Arc<dyn DrmOps>)
         .expect("DrmCore::new");
     let res = dev.get_resources(1);
 
@@ -454,33 +488,29 @@ fn file_close_cleans_up_both_heads_and_dumbs() {
     assert!(dev.get_resources(1).fb_ids.is_empty());
 
     let evs = fake.take_events();
-    assert!(evs.contains(&OpEvent::SetScanout {
-        scanout_id: 0,
-        res_id: 0,
-        x: 0,
-        y: 0,
-        w: 0,
-        h: 0,
-    }));
-    assert!(evs.contains(&OpEvent::SetScanout {
-        scanout_id: 1,
-        res_id: 0,
-        x: 0,
-        y: 0,
-        w: 0,
-        h: 0,
-    }));
-    assert!(evs.contains(&OpEvent::Destroy { res_id: 1 }));
-    assert!(evs.contains(&OpEvent::Destroy { res_id: 2 }));
+    // Both CRTCs must be disabled before either FB is destroyed.
+    let last_disable = evs
+        .iter()
+        .rposition(|e| matches!(e, OpEvent::CrtcDisable { .. }))
+        .unwrap();
+    let first_destroy = evs
+        .iter()
+        .position(|e| matches!(e, OpEvent::FbDestroy { .. }))
+        .unwrap();
+    assert!(last_disable < first_destroy, "events: {evs:?}");
+    assert!(evs.contains(&OpEvent::CrtcDisable { crtc_idx: 0 }));
+    assert!(evs.contains(&OpEvent::CrtcDisable { crtc_idx: 1 }));
+    assert!(evs.contains(&OpEvent::FbDestroy { fb_priv: 100 }));
+    assert!(evs.contains(&OpEvent::FbDestroy { fb_priv: 101 }));
 }
 
 #[test]
 fn config_validation_rejects_empty_or_oversized_heads() {
-    let (fake, drops) = FakeScanout::new();
+    let (fake, drops) = FakeDrmOps::new();
     let mut cfg = dual_head_config();
     cfg.heads.clear();
     assert_eq!(
-        DrmCore::new(cfg, Arc::clone(&fake) as Arc<dyn ScanoutOps>).err(),
+        DrmCore::new(cfg, Arc::clone(&fake) as Arc<dyn DrmOps>).err(),
         Some(KernelError::InvalidArgument)
     );
 
@@ -494,7 +524,7 @@ fn config_validation_rejects_empty_or_oversized_heads() {
         false,
     );
     assert_eq!(
-        DrmCore::new(bad_dim, fake as Arc<dyn ScanoutOps>).err(),
+        DrmCore::new(bad_dim, fake as Arc<dyn DrmOps>).err(),
         Some(KernelError::InvalidArgument)
     );
     assert_eq!(drops.load(Ordering::Acquire), 1);

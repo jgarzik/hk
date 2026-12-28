@@ -7,10 +7,13 @@ use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use crate::export_symbol;
 use crate::gfx::fb::{PixelFormat, get_boot_framebuffer};
-use crate::gfx::{DrmConfig, DrmRegistration, DrmSgEntry, ScanoutOps, register_drm_device};
+use crate::gfx::{
+    DrmConfig, DrmFbInfo, DrmOps, DrmPlaneUpdate, DrmRegistration, register_drm_device,
+};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
@@ -40,34 +43,37 @@ const fn pixel_format_to_abi(fmt: PixelFormat) -> u32 {
     }
 }
 
-// `ScanoutOps` FFI adapter for `HkDrmOps`
+// `DrmOps` FFI adapter for `HkDrmOps`
 
-/// Safe [`ScanoutOps`] adapter wrapping raw `.ko` [`drv_abi::HkDrmOps`] callbacks.
+/// Safe [`DrmOps`] adapter wrapping raw `.ko` [`drv_abi::HkDrmOps`] callbacks.
 ///
 /// Owns `ops.ctx` unconditionally and invokes `ops.drop_ctx` in [`Drop`] after
 /// [`DrmCore`](crate::gfx::DrmCore) has detached all callbacks.
-struct ModScanout {
+struct ModDrmOps {
     ops: drv_abi::HkDrmOps,
+    /// Temporary resource-ID generator adapting legacy `HkDrmOps` until the
+    /// module C-ABI switches to KMS-native callbacks.
+    next_res_id: AtomicU32,
 }
 
 // SAFETY: `ops.ctx` is thread-safe per the `HkDrmOps` module contract and
 // serialized by `DrmCore.state` across all callbacks.
-unsafe impl Send for ModScanout {}
+unsafe impl Send for ModDrmOps {}
 // SAFETY: `ops.ctx` is thread-safe per the `HkDrmOps` module contract and
 // serialized by `DrmCore.state` across all callbacks.
-unsafe impl Sync for ModScanout {}
+unsafe impl Sync for ModDrmOps {}
 
-impl Drop for ModScanout {
+impl Drop for ModDrmOps {
     fn drop(&mut self) {
         if let Some(f) = self.ops.drop_ctx {
-            // SAFETY: `ModScanout` owns `ops.ctx` and drops only after all
+            // SAFETY: `ModDrmOps` owns `ops.ctx` and drops only after all
             // callbacks have ceased.
             unsafe { f(self.ops.ctx) };
         }
     }
 }
 
-fn scanout_rc(rc: i32, fallback: KernelError) -> Result<(), KernelError> {
+fn drm_op_rc(rc: i32, fallback: KernelError) -> Result<(), KernelError> {
     if rc == 0 {
         Ok(())
     } else {
@@ -75,90 +81,113 @@ fn scanout_rc(rc: i32, fallback: KernelError) -> Result<(), KernelError> {
     }
 }
 
-impl ScanoutOps for ModScanout {
-    fn create_resource(
-        &self,
-        resource_id: u32,
-        width: u32,
-        height: u32,
-        format: PixelFormat,
-        sg: &[DrmSgEntry],
-    ) -> Result<(), KernelError> {
+impl DrmOps for ModDrmOps {
+    fn fb_create(&self, fb: &DrmFbInfo<'_>) -> Result<u64, KernelError> {
+        let min_pitch = fb
+            .width
+            .checked_mul(fb.format.bytes_per_pixel())
+            .ok_or(KernelError::InvalidArgument)?;
+        if fb.pitch < min_pitch {
+            return Err(KernelError::InvalidArgument);
+        }
+        let res_id = loop {
+            let id = self.next_res_id.fetch_add(1, Ordering::Relaxed);
+            if id != 0 {
+                break id;
+            }
+        };
         let Some(f) = self.ops.create_resource else {
-            return Ok(());
+            return Ok(u64::from(res_id));
         };
         let mut abi_sg = Vec::new();
         abi_sg
-            .try_reserve_exact(sg.len())
+            .try_reserve_exact(fb.sg.len())
             .map_err(|_| KernelError::OutOfMemory)?;
-        for run in sg {
+        for run in fb.sg {
             abi_sg.push(drv_abi::HkDrmSgEntry {
                 addr: run.phys_addr,
                 len: run.len,
                 _pad: 0,
             });
         }
-        let fmt = pixel_format_to_abi(format);
-        // SAFETY: `self.ops` is live while `ModScanout` is owned by `DrmCore`;
+        let fmt = pixel_format_to_abi(fb.format);
+        // SAFETY: `self.ops` is live while `ModDrmOps` is owned by `DrmCore`;
         // `abi_sg` is valid for `abi_sg.len()` entries for the duration of `f`.
         let rc = unsafe {
             f(
                 self.ops.ctx,
-                resource_id,
-                width,
-                height,
+                res_id,
+                fb.width,
+                fb.height,
                 fmt,
                 abi_sg.as_ptr(),
                 abi_sg.len(),
             )
         };
-        scanout_rc(rc, KernelError::OutOfMemory)
+        drm_op_rc(rc, KernelError::OutOfMemory)?;
+        Ok(u64::from(res_id))
     }
 
-    fn destroy_resource(&self, resource_id: u32) {
-        if resource_id == 0 {
+    fn fb_destroy(&self, fb_priv: u64) {
+        let res_id = fb_priv as u32;
+        if res_id == 0 {
             return;
         }
         if let Some(f) = self.ops.destroy_resource {
             // SAFETY: `self.ops` is live under `DrmCore.state`.
-            unsafe { f(self.ops.ctx, resource_id) };
+            unsafe { f(self.ops.ctx, res_id) };
         }
     }
 
-    fn set_scanout(
-        &self,
-        scanout_id: u32,
-        resource_id: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<(), KernelError> {
+    fn plane_update(&self, update: &DrmPlaneUpdate<'_>) -> Result<(), KernelError> {
+        if update.fb.width == 0 || update.fb.height == 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let res_id = update.fb_priv as u32;
+        if update.fb_changed
+            && let Some(f) = self.ops.set_scanout
+        {
+            // SAFETY: `self.ops` is live under `DrmCore.state`.
+            let rc = unsafe {
+                f(
+                    self.ops.ctx,
+                    update.crtc_idx,
+                    res_id,
+                    update.src.x,
+                    update.src.y,
+                    update.src.width,
+                    update.src.height,
+                )
+            };
+            drm_op_rc(rc, KernelError::InvalidArgument)?;
+        }
+        if res_id != 0
+            && !update.damage.is_empty()
+            && let Some(f) = self.ops.flush_2d
+        {
+            // SAFETY: `self.ops` is live under `DrmCore.state`.
+            let rc = unsafe {
+                f(
+                    self.ops.ctx,
+                    res_id,
+                    update.damage.x,
+                    update.damage.y,
+                    update.damage.width,
+                    update.damage.height,
+                )
+            };
+            drm_op_rc(rc, KernelError::InvalidArgument)?;
+        }
+        Ok(())
+    }
+
+    fn crtc_disable(&self, crtc_idx: u32) -> Result<(), KernelError> {
         let Some(f) = self.ops.set_scanout else {
             return Ok(());
         };
         // SAFETY: `self.ops` is live under `DrmCore.state`.
-        let rc = unsafe { f(self.ops.ctx, scanout_id, resource_id, x, y, w, h) };
-        scanout_rc(rc, KernelError::InvalidArgument)
-    }
-
-    fn flush_2d(
-        &self,
-        resource_id: u32,
-        x: u32,
-        y: u32,
-        w: u32,
-        h: u32,
-    ) -> Result<(), KernelError> {
-        if resource_id == 0 || w == 0 || h == 0 {
-            return Ok(());
-        }
-        let Some(f) = self.ops.flush_2d else {
-            return Ok(());
-        };
-        // SAFETY: `self.ops` is live under `DrmCore.state`.
-        let rc = unsafe { f(self.ops.ctx, resource_id, x, y, w, h) };
-        scanout_rc(rc, KernelError::InvalidArgument)
+        let rc = unsafe { f(self.ops.ctx, crtc_idx, 0, 0, 0, 0, 0) };
+        drm_op_rc(rc, KernelError::InvalidArgument)
     }
 }
 
@@ -226,11 +255,12 @@ pub unsafe extern "C" fn hk_drm_register(
         unsafe { set_err(err_out, KernelError::InvalidArgument) };
         return core::ptr::null_mut();
     }
-    // Wrap `ops` immediately in `ModScanout` so any early error automatically
+    // Wrap `ops` immediately in `ModDrmOps` so any early error automatically
     // invokes `ops.drop_ctx` via `Drop`.
-    let scanout = ModScanout {
+    let drm_ops = ModDrmOps {
         // SAFETY: caller guarantees `ops` is readable and transfers `ops.ctx` ownership.
         ops: unsafe { *ops },
+        next_res_id: AtomicU32::new(1),
     };
 
     if cfg.is_null() {
@@ -262,7 +292,7 @@ pub unsafe extern "C" fn hk_drm_register(
         c.attach_fbcon != 0,
     );
 
-    let scanout_arc: Arc<dyn ScanoutOps> = match try_arc(scanout) {
+    let ops_arc: Arc<dyn DrmOps> = match try_arc(drm_ops) {
         Ok(a) => a,
         Err(e) => {
             // SAFETY: `err_out` is null or writable (the caller's contract)
@@ -271,7 +301,7 @@ pub unsafe extern "C" fn hk_drm_register(
         }
     };
 
-    let reg = match register_drm_device(drm_cfg, scanout_arc) {
+    let reg = match register_drm_device(drm_cfg, ops_arc) {
         Ok(r) => r,
         Err(e) => {
             // SAFETY: `err_out` is null or writable (the caller's contract)

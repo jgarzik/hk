@@ -824,38 +824,16 @@ fn modeinfo_to_drmmode(info: &DrmModeModeinfo) -> DrmModeInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gfx::core::{DrmConfig, DrmHeadConfig, DrmSgEntry, ScanoutOps};
+    use crate::gfx::core::{DrmConfig, DrmHeadConfig, DrmOps, DrmPlaneUpdate};
     use crate::gfx::fb::PixelFormat;
     use crate::uaccess::UserMem;
     use crate::util::pod::IntoBytes;
     use alloc::string::String;
     use alloc::sync::Arc;
 
-    struct NoopScanout;
-    impl ScanoutOps for NoopScanout {
-        fn create_resource(
-            &self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: PixelFormat,
-            _: &[DrmSgEntry],
-        ) -> Result<(), KernelError> {
-            Ok(())
-        }
-        fn destroy_resource(&self, _: u32) {}
-        fn set_scanout(
-            &self,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-            _: u32,
-        ) -> Result<(), KernelError> {
-            Ok(())
-        }
-        fn flush_2d(&self, _: u32, _: u32, _: u32, _: u32, _: u32) -> Result<(), KernelError> {
+    struct NoopDrmOps;
+    impl DrmOps for NoopDrmOps {
+        fn plane_update(&self, _: &DrmPlaneUpdate<'_>) -> Result<(), KernelError> {
             Ok(())
         }
     }
@@ -868,12 +846,12 @@ mod tests {
             date: String::from("20260101"),
             format: PixelFormat::Xrgb8888,
             heads: alloc::vec![
-                DrmHeadConfig::virtual_head(0, 1920, 1080, 60),
-                DrmHeadConfig::virtual_head(1, 1280, 720, 60),
+                DrmHeadConfig::virtual_head(1920, 1080, 60),
+                DrmHeadConfig::virtual_head(1280, 720, 60),
             ],
             attach_fbcon: false,
         };
-        DrmCore::new(cfg, Arc::new(NoopScanout)).expect("DrmCore::new")
+        DrmCore::new(cfg, Arc::new(NoopDrmOps)).expect("DrmCore::new")
     }
 
     #[test]
