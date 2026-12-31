@@ -482,7 +482,7 @@ static PL011_CONSOLE: Pl011Console = Pl011Console {
 /// Polls the transmitter while the PL011 has no interrupt
 static POLL: TimerList = TimerList::new(poll, TIMER_HARD);
 
-fn poll(_t: &TimerList) {
+fn poll(_t: *const TimerList) {
     if UART.uart.poll_tx(&UART)
         && let Some(tty) = PL011_CONSOLE.tty.get()
     {

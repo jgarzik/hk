@@ -15,6 +15,9 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Seconds (Linux watchdog_thresh)
 static THRESH: AtomicU32 = AtomicU32::new(10);
+/// Generation counter bumped whenever `THRESH` changes so CPUs reset
+/// stale `touched` timestamps instead of firing false soft-lockup reports.
+static THRESH_GEN: AtomicU32 = AtomicU32::new(0);
 
 /// One CPU's detector state
 struct Cpu {
@@ -22,6 +25,8 @@ struct Cpu {
     touched: AtomicU64,
     /// Last time its tick queued one
     kicked: AtomicU64,
+    /// Last `THRESH_GEN` observed on this CPU
+    epoch: AtomicU32,
     /// This stall was reported
     reported: AtomicBool,
 }
@@ -30,6 +35,7 @@ crate::percpu! {
     static CPUS: Cpu = Cpu {
     touched: AtomicU64::new(0),
     kicked: AtomicU64::new(0),
+    epoch: AtomicU32::new(0),
     reported: AtomicBool::new(false),
 };
 }
@@ -37,6 +43,7 @@ crate::percpu! {
 /// `watchdog_thresh=` (Linux: 0..=60 seconds)
 pub fn set_thresh(s: u32) {
     THRESH.store(s.min(60), Ordering::Relaxed);
+    THRESH_GEN.fetch_add(1, Ordering::Release);
 }
 
 /// On the stopper: the CPU scheduled (Linux softlockup_fn)
@@ -56,14 +63,23 @@ pub fn tick() {
         return;
     }
     let c = CPUS.get(cpu);
+    let epoch = THRESH_GEN.load(Ordering::Acquire);
+    if c.epoch.load(Ordering::Relaxed) != epoch {
+        c.touched.store(0, Ordering::Relaxed);
+        c.kicked.store(0, Ordering::Relaxed);
+        c.reported.store(false, Ordering::Relaxed);
+        c.epoch.store(epoch, Ordering::Relaxed);
+    }
     let now = crate::time::monotonic_ns();
+    if c.touched.load(Ordering::Relaxed) == 0 && crate::task::sched::cpu_has_scheduler(cpu) {
+        // Arm the baseline timestamp as soon as scheduling is active on this
+        // CPU, even if the stopper slot is currently occupied.
+        c.touched.store(now, Ordering::Relaxed);
+    }
     if now.saturating_sub(c.kicked.load(Ordering::Relaxed)) >= thresh * 2 / 5
         && crate::task::sched::stop_machine::stop_one_cpu_nowait(cpu, touch)
     {
         c.kicked.store(now, Ordering::Relaxed);
-        if c.touched.load(Ordering::Relaxed) == 0 {
-            c.touched.store(now, Ordering::Relaxed);
-        }
     }
     let touched = c.touched.load(Ordering::Relaxed);
     let stuck = now.saturating_sub(touched);

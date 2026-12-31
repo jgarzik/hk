@@ -871,12 +871,7 @@ fn handle_apic_error() {
 
 /// LAPIC timer interrupt
 fn handle_lapic_timer() {
-    // Update global timekeeper (only on CPU 0 to avoid contention)
-    if super::percpu::current_cpu().id() == 0 {
-        crate::time::TIMEKEEPER.update();
-    }
-
-    // Due timers (the scheduler tick among them), the next event
+    // Due timers (the scheduler tick updates TIMEKEEPER on CPU 0 at 100 Hz)
     crate::time::hrtimer::interrupt();
 
     // Send EOI to LAPIC (must be done before any potential context switch)

@@ -371,7 +371,8 @@ impl HrQueues {
     /// monotonic now)
     fn next(&self, off: i128) -> Option<u64> {
         let head = |l: &List<HrAdapter>| l.front().map(|t| self.expiry(t));
-        let real = head(&self.real).map(|e| (i128::from(e) - off).max(0) as u64);
+        let real =
+            head(&self.real).map(|e| (i128::from(e) - off).clamp(0, i128::from(u64::MAX)) as u64);
         match (head(&self.mono), real) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
@@ -534,10 +535,11 @@ pub fn interrupt() {
     let [hard, soft] = BASES.get(cpu);
     hard.run(false);
     // Set or cleared at every interrupt: a due timer cancelled before
-    // ktimers/N ran leaves nothing to wait for
+    // ktimers/N ran leaves nothing to wait for. Only wake ktimers/N on the
+    // false -> true edge to avoid redundant wakeups under HARD IRQ load.
     let due = soft.due();
-    SOFT_ACTIVATED.get(cpu).store(due, Ordering::Relaxed);
-    if due {
+    let prev = SOFT_ACTIVATED.get(cpu).swap(due, Ordering::Relaxed);
+    if due && !prev {
         crate::time::timer::wake_ktimers(cpu);
     }
     reprogram(cpu);
@@ -554,7 +556,11 @@ pub fn soft_due(cpu: u32) -> bool {
 pub fn run_soft(cpu: u32) {
     BASES.get(cpu)[1].run(true);
     let _irq = crate::sync::local_irq_guard();
-    SOFT_ACTIVATED.get(cpu).store(false, Ordering::Relaxed);
+    // If more than MAX_RUN SOFT timers were due, keep SOFT_ACTIVATED set
+    // so ktimers/N drains them after cond_resched() without programming a
+    // 1 us hardware timer interrupt storm.
+    let still_due = BASES.get(cpu)[1].due();
+    SOFT_ACTIVATED.get(cpu).store(still_due, Ordering::Relaxed);
     reprogram(cpu);
 }
 
@@ -674,5 +680,28 @@ mod tests {
         assert_eq!(t.owner::<u64>(), &raw const val);
         // SAFETY: `val` is live on this stack frame.
         assert_eq!(unsafe { *t.owner::<u64>() }, 0xcafe_babe_u64);
+    }
+
+    #[test]
+    fn next_clamps_realtime_overflow_when_offset_negative() {
+        let base = alloc::boxed::Box::leak(alloc::boxed::Box::new(HrBase::new()));
+        let t = core::pin::pin!(HrTimer::new(noop, 0));
+        t.base.store(
+            core::ptr::from_ref::<HrBase>(base).cast_mut(),
+            Ordering::Release,
+        );
+        let mut q = base.q.lock();
+        q.set_node(
+            &t,
+            HrNode {
+                expires: u64::MAX,
+                clock: HrClock::Realtime,
+            },
+        );
+        q.insert(&t);
+        // Negative offset (realtime behind monotonic) must saturate to u64::MAX,
+        // never wrapping around to a small expiry.
+        assert_eq!(q.next(-10_000), Some(u64::MAX));
+        assert!(q.detach(&t));
     }
 }

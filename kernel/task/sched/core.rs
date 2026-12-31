@@ -1060,9 +1060,10 @@ pub fn schedule_timeout(timeout: u64) -> u64 {
 }
 
 /// A `schedule_timeout` sleep timed out (tick interrupt): wake its task
-fn process_timeout(t: &crate::time::timer::TimerList) {
-    // SAFETY: the sleeper, which deletes the timer before it returns
-    try_to_wake_up(unsafe { &*t.owner::<Task>() }, WakeMode::Any);
+fn process_timeout(t: *const crate::time::timer::TimerList) {
+    // SAFETY: `t` is pinned on the sleeper's stack (`del_timer_sync` runs
+    // before it returns) and its owner pointer is the sleeping `Task`.
+    try_to_wake_up(unsafe { &*(*t).owner::<Task>() }, WakeMode::Any);
 }
 
 /// Lock the run queue `p` is on (Linux task_rq_lock): the CPU it names

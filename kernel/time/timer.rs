@@ -46,8 +46,10 @@ use crate::task::sched::{TICK_NS, get_ticks};
 use crate::util::list::{Link, List};
 
 /// A timer callback (Linux timer_list.function); the owner is reached
-/// through `data` (or the timer's place in it)
-pub type TimerFn = fn(&TimerList);
+/// through `owner` (or the timer's place in it). Takes a raw pointer so
+/// callbacks that drop the timer's owner (such as [`ArcTimer`]) never
+/// hold a live `&TimerList` across deallocation.
+pub type TimerFn = fn(*const TimerList);
 
 /// Callback runs in the tick interrupt (Linux TIMER_IRQSAFE / hard
 /// expiry); the default is the CPU's `ktimers/N` thread
@@ -356,6 +358,9 @@ impl Wheel {
 
     /// Some timer is due by `now` (without moving `clk`)
     fn any_due(&self, now: u64) -> bool {
+        if now < self.clk {
+            return false;
+        }
         let n = now
             .saturating_sub(self.clk)
             .saturating_add(1)
@@ -404,23 +409,27 @@ impl TimerBase {
         let mut w = self.wheel.lock();
         for _ in 0..MAX_RUN {
             let Some(p) = w.due(now) else { break };
-            // SAFETY: a pending timer is live (its drop unlinks it)
-            let t = unsafe { &*p };
-            w.detach(t);
-            let nb = w.pos(t).not_before;
-            if nb != 0 && crate::time::monotonic_ns() < nb {
-                // The tick ran ahead of the clock: next jiffy
-                w.insert(t, now + 1, nb);
-                continue;
-            }
+            let func = {
+                // SAFETY: a pending timer is live (its drop unlinks it)
+                let t = unsafe { &*p };
+                w.detach(t);
+                let nb = w.pos(t).not_before;
+                if nb != 0 && crate::time::monotonic_ns() < nb {
+                    // The tick ran ahead of the clock: next jiffy
+                    w.insert(t, now + 1, nb);
+                    continue;
+                }
+                t.func
+            };
             // Linux __run_timers / expire_timers: running_timer set
             // under the lock, the lock dropped for the callback, cleared
             // once it is taken again
             w.running = p.addr();
             w.runner = runner;
             drop(w);
-            // `t` may be freed by its callback: not touched after it
-            (t.func)(t);
+            // `p` may be freed by its callback: no `&TimerList` is live
+            // across the call
+            func(p);
             w = self.wheel.lock();
             w.running = 0;
             if wake_sync {
@@ -433,14 +442,17 @@ impl TimerBase {
 }
 
 /// Advance a periodic expiry past `now` (Linux hrtimer_forward): the
-/// periods that ended (at least one) and the next expiry (None at or
-/// past KTIME_MAX: never)
+/// periods that ended (at least one) and the next expiry (None if
+/// `interval == 0` or at/past KTIME_MAX: never)
 pub fn forward(expires: u64, interval: u64, now: u64) -> (u64, Option<u64>) {
+    if interval == 0 {
+        return (1, None);
+    }
     let missed = now
         .saturating_sub(expires)
         .checked_div(interval)
         .unwrap_or(0)
-        + 1;
+        .saturating_add(1);
     let next = missed
         .checked_mul(interval)
         .and_then(|d| expires.checked_add(d))
@@ -486,6 +498,9 @@ fn run_local() {
 /// called from `hrtimer::tick_fire` and early-boot `hrtimer::interrupt` with
 /// interrupts disabled).
 pub fn update_process_times(user_tick: bool) {
+    if crate::cpu::this_id() == 0 {
+        crate::time::TIMEKEEPER.update();
+    }
     crate::task::sched::do_timer();
     crate::task::sched::account_tick(user_tick);
     run_local();
@@ -561,13 +576,16 @@ pub fn run_soft_at_for_test(cpu: u32, now_ticks: u64, now_ns: u64) -> usize {
             })
         });
         let Some(p) = found else { break };
-        // SAFETY: a pending timer is live (its drop unlinks it).
-        let t = unsafe { &*p };
-        w.detach(t);
+        let func = {
+            // SAFETY: a pending timer is live (its drop unlinks it).
+            let t = unsafe { &*p };
+            w.detach(t);
+            t.func
+        };
         w.running = p.addr();
         w.runner = Runner::Task(crate::task::current::current_tid());
         drop(w);
-        (t.func)(t);
+        func(p);
         ran += 1;
         w = soft.wheel.lock();
         w.running = 0;
@@ -708,16 +726,18 @@ impl<T> Drop for ArcTimer<T> {
 }
 
 /// An [`ArcTimer`] expired: its callback, with the arm's reference
-fn arc_timer_fire<T: Send + Sync>(t: &TimerList) {
+fn arc_timer_fire<T: Send + Sync>(t: *const TimerList) {
     // SAFETY: the base calls this only for an `ArcTimer<T>`'s timer
-    // (its `new`), the first field of a `repr(C)` struct
-    let at = unsafe { &*core::ptr::from_ref(t).cast::<ArcTimer<T>>() };
-    // SAFETY: it was pending until the base detached it, so its owner pointer
-    // is the reference its arm took (type invariant), handed over here
-    let owner = unsafe { Arc::from_raw(t.owner::<T>()) };
-    // INVARIANT: `at` and `t` are not touched once `owner` is handed
-    // over: the callback may drop the last reference
-    let func = at.func;
+    // (its `new`), the first field of a `repr(C)` struct, live while
+    // the pending arm's `Arc` reference is held until `owner` is dropped.
+    // Reading through raw pointers ensures no `&TimerList` or `&ArcTimer<T>`
+    // reference survives across `func(owner)`, which may drop the last `Arc`.
+    let (owner, func) = unsafe {
+        let at = t.cast::<ArcTimer<T>>();
+        let owner = Arc::from_raw((*t).owner::<T>());
+        let func = (&raw const (*at).func).read();
+        (owner, func)
+    };
     func(owner);
 }
 
@@ -818,9 +838,10 @@ impl Alarm {
 }
 
 /// An `Alarm`'s timer expired: its callback (the alarm is static)
-fn alarm_fire(t: &TimerList) {
-    // SAFETY: set by `arm` to the static alarm owning `t`
-    let a = unsafe { &*t.owner::<Alarm>() };
+fn alarm_fire(t: *const TimerList) {
+    // SAFETY: `t` is the static `Alarm::timer`, and its owner pointer was
+    // set by `arm` to the static `Alarm` owning `t`.
+    let a = unsafe { &*(*t).owner::<Alarm>() };
     (a.cb)(0);
 }
 
@@ -839,7 +860,7 @@ mod tests {
     use super::*;
     use core::sync::atomic::AtomicBool;
 
-    fn noop(_: &TimerList) {}
+    fn noop(_: *const TimerList) {}
 
     /// A HARD callback that runs in another CPU's tick is waited for,
     /// whatever task that tick interrupted: every CPU's idle task has
@@ -888,5 +909,49 @@ mod tests {
         assert_eq!(t.owner::<u64>(), &raw const val);
         // SAFETY: `val` is live on this stack frame.
         assert_eq!(unsafe { *t.owner::<u64>() }, 0xdead_beef_u64);
+    }
+
+    /// Regression test for ktimers RT livelock: when `due(now)` has already
+    /// advanced `clk` to `now + 1`, a past/now timer inserted into slot
+    /// `clk % WHEEL` must not make `any_due(now)` return true while `due(now)`
+    /// returns None.
+    #[test]
+    fn any_due_matches_due_when_now_before_clk() {
+        let base = Box::leak(Box::new(TimerBase::new()));
+        {
+            let mut w = base.wheel.lock();
+            w.slots = Some(box_nofail([const { List::new() }; WHEEL]));
+            w.clk = 10;
+        }
+        let t = core::pin::pin!(TimerList::new(noop, 0));
+        t.base.store(
+            core::ptr::from_ref::<TimerBase>(base).cast_mut(),
+            Ordering::Release,
+        );
+        {
+            let mut w = base.wheel.lock();
+            assert!(w.due(10).is_none());
+            assert_eq!(w.clk, 11);
+            // Timer armed for jiffy 10 while clk is already 11
+            w.insert(&t, 10, 0);
+            assert!(
+                w.due(10).is_none(),
+                "due(10) must not advance when now < clk"
+            );
+            assert!(
+                !w.any_due(10),
+                "any_due(10) must agree with due(10) when now < clk"
+            );
+            assert!(w.any_due(11), "any_due(11) must report the timer at clk=11");
+            assert!(w.detach(&t));
+        }
+    }
+
+    #[test]
+    fn forward_edge_cases() {
+        assert_eq!(forward(100, 0, 200), (1, None));
+        assert_eq!(forward(0, 1, u64::MAX), (u64::MAX, None));
+        assert_eq!(forward(100, 10, 105), (1, Some(110)));
+        assert_eq!(forward(100, 10, 125), (3, Some(130)));
     }
 }

@@ -78,12 +78,6 @@ impl ArchPerCpu {
         (&raw const *self).cast_mut()
     }
 
-    /// Logical CPU id
-    #[inline]
-    pub fn id(&self) -> u32 {
-        self.common.id()
-    }
-
     /// Mark this CPU as online
     #[inline]
     pub fn set_online(&self) {

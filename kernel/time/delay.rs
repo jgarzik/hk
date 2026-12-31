@@ -55,11 +55,15 @@ impl Clock for Monotonic {
 
     fn relax(&mut self) {
         core::hint::spin_loop();
-        self.count_ns += 1;
+        if !self.timekeeper {
+            self.count_ns = self.count_ns.saturating_add(1);
+        }
     }
 
     fn polled(&mut self) {
-        self.count_ns += 1000;
+        if !self.timekeeper {
+            self.count_ns = self.count_ns.saturating_add(1000);
+        }
     }
 }
 
@@ -98,7 +102,7 @@ pub fn poll_on(
         if ok {
             return Ok(());
         }
-        if clock.now_ns().saturating_sub(start) > timeout_ns {
+        if clock.now_ns().saturating_sub(start) >= timeout_ns {
             return if cond() { Ok(()) } else { Err(Timeout) };
         }
         if interval_us == 0 {
@@ -169,7 +173,7 @@ pub(crate) mod tests {
         let mut c = FakeClock { now: 0, step: 1000 };
         let r = poll_on(&mut c, 1000, 10, || false);
         assert_eq!(r, Err(Timeout));
-        assert!(c.now > 1_000_000 && c.now <= 1_000_000 + 20_000);
+        assert!(c.now >= 1_000_000 && c.now <= 1_000_000 + 20_000);
     }
 
     /// The condition that turns true just as time runs out still counts
@@ -185,5 +189,13 @@ pub(crate) mod tests {
             n == 3
         });
         assert_eq!(r, Ok(()));
+    }
+
+    #[test]
+    fn poll_zero_timeout_does_not_sleep_interval() {
+        let mut c = FakeClock { now: 0, step: 1 };
+        let r = poll_on(&mut c, 0, 100, || false);
+        assert_eq!(r, Err(Timeout));
+        assert_eq!(c.now, 0, "timeout_us=0 must not sleep interval_us");
     }
 }

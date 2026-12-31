@@ -101,6 +101,7 @@ fn write_cval(val: u64) {
 pub fn init() {
     // Read and cache the timer frequency
     let freq = read_frequency();
+    assert!(freq > 0, "ARM Generic Timer reported zero CNTFRQ_EL0");
     let ticks_per_ms = freq / 1000;
     TIMER_CFG.set(TimerConfig { freq, ticks_per_ms });
 
@@ -141,13 +142,8 @@ pub fn set_next_event(delta_ns: u64) {
 /// Handle timer interrupt
 ///
 /// Called from the IRQ handler when the timer fires. The interrupt
-/// handler (`hrtimer::interrupt`) programs the next event.
+/// handler (`hrtimer::interrupt`) programs the next event (and the CPU 0
+/// periodic tick updates `TIMEKEEPER`).
 pub fn handle_timer_irq() {
-    // Update global timekeeper (only on CPU 0 to avoid contention)
-    if super::percpu::current_cpu().id() == 0 {
-        crate::time::TIMEKEEPER.update();
-    }
-
-    // Due timers (the scheduler tick among them), the next event
     crate::time::hrtimer::interrupt();
 }
