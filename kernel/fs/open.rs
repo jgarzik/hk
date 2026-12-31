@@ -337,11 +337,6 @@ pub fn sys_openat2(
     how: u64,
     usize: usize,
 ) -> KernelResult<crate::task::Fd> {
-    // Linux openat2: EINVAL below the first version (copy_open_how), then
-    // E2BIG past a page
-    if usize as u64 > crate::mm::PAGE_SIZE {
-        return Err(KernelError::ArgListTooLong);
-    }
     let mut how = copy_open_how(how, usize)?;
     force_largefile(&mut how);
     do_sys_openat2(dirfd, path_ptr, &how)
@@ -357,10 +352,13 @@ pub fn force_largefile(how: &mut OpenHow) {
 
 /// The `struct open_how` of `usize` bytes at `how` (Linux openat2's and
 /// io_openat2_prep's checks and copy_struct_from_user): EINVAL below the
-/// first version, E2BIG for unknown nonzero fields, EFAULT
+/// first version, E2BIG above a page or for unknown nonzero fields, EFAULT
 pub fn copy_open_how(how: u64, usize: usize) -> KernelResult<OpenHow> {
     if usize < OPEN_HOW_SIZE_VER0 {
         return Err(KernelError::InvalidArgument);
+    }
+    if usize as u64 > crate::mm::PAGE_SIZE {
+        return Err(KernelError::ArgListTooLong);
     }
     match crate::uaccess::copy_struct_from_user::<OpenHow>(how, usize) {
         Ok(h) => Ok(h),

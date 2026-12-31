@@ -352,6 +352,7 @@ impl<'a, T> IrqSpinlockGuard<'a, T> {
 }
 
 impl<T> crate::sync::waitqueue::Relock for IrqSpinlockGuard<'_, T> {
+    #[track_caller]
     fn unlocked<R>(&mut self, f: impl FnOnce() -> R) -> R {
         let lock = self.lock;
         let me: *mut Self = self;

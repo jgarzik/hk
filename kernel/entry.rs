@@ -102,29 +102,40 @@ pub fn syscall_exit_to_user_mode(regs: &UserFrame) {
     exit_to_user_mode(regs);
 }
 
+/// Result of [`syscall_enter_from_user_mode`]: either dispatch the
+/// syscall with `nr`, or skip dispatch and keep the return register as
+/// the tracer or seccomp left it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallAction {
+    /// Dispatch syscall number `0`.
+    Run(u64),
+    /// Skip dispatch; the return register already holds the final result.
+    Skip,
+}
+
 /// The syscall entry work (Linux syscall_enter_from_user_mode,
 /// syscall_trace_enter): a PTRACE_SYSCALL entry stop, after which the
 /// tracer may have changed the syscall number and arguments in `regs`,
-/// then seccomp on what is left. Returns the number to run; u64::MAX
-/// skips the syscall, keeping the return register as the tracer or
-/// seccomp left it.
-pub fn syscall_enter_from_user_mode(regs: &UserFrame) -> u64 {
+/// then seccomp on what is left.
+pub fn syscall_enter_from_user_mode(regs: &UserFrame) -> SyscallAction {
     if crate::task::current::current().has_tif(tif::SYSCALL_TRACE) {
         crate::task::ptrace::ptrace_report_syscall(true);
         // The tracer may have changed the arguments: seccomp below and
         // the dispatch after see the same values
         regs.sync_syscall_args();
+        let nr = regs.syscall_nr();
+        if nr.cast_signed() < 0 {
+            return SyscallAction::Skip;
+        }
     }
     let nr = regs.syscall_nr();
-    if nr != u64::MAX
-        && let Some(ret) = crate::seccomp::check::secure_computing(regs, nr)
-    {
+    if let Some(ret) = crate::seccomp::check::secure_computing(regs, nr) {
         regs.set_ret(ret);
-        return u64::MAX;
+        return SyscallAction::Skip;
     }
     // Read again: a tracer's PTRACE_EVENT_SECCOMP stop may have changed
     // it (Linux syscall_trace_enter returns syscall_get_nr after seccomp)
-    regs.syscall_nr()
+    SyscallAction::Run(regs.syscall_nr())
 }
 
 /// Nothing may be held on the way to user mode: no spin lock (each

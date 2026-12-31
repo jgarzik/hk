@@ -137,6 +137,7 @@ impl<T> SeqLock<T> {
     }
 
     /// Take the write side (Linux write_seqlock)
+    #[track_caller]
     pub fn write(&self) -> SeqWriteGuard<'_, T> {
         let g = self.lock.lock();
         // SAFETY: `g` holds `self.lock`, serializing all writers of `self.seq`
@@ -146,6 +147,7 @@ impl<T> SeqLock<T> {
 
     /// Invalidate concurrent lockless readers without holding a write
     /// section (Linux write_seqlock + write_seqcount_invalidate).
+    #[track_caller]
     pub fn invalidate(&self) {
         let _g = self.lock.lock();
         // SAFETY: `_g` holds `self.lock`, serializing all writers of `self.seq`
@@ -154,6 +156,7 @@ impl<T> SeqLock<T> {
 
     /// A locking read: no writer, nor another locking reader, while
     /// held; the sequence does not move (Linux read_seqlock_excl)
+    #[track_caller]
     pub fn read_excl(&self) -> SpinlockGuard<'_, T> {
         self.lock.lock()
     }
@@ -175,6 +178,7 @@ impl<T> SeqLock<T> {
     /// so a reader always finishes. A lockless pass must be safe on a
     /// changing picture (an RCU read guard keeps what it reaches) and is
     /// trusted only if no writer ran; a raced result is dropped.
+    #[track_caller]
     pub fn read_or_lock<R>(&self, mut f: impl FnMut(Option<&T>) -> R) -> R {
         let start = self.read_begin();
         let r = f(None);

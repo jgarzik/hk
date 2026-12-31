@@ -290,10 +290,10 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
             // unmasked (Linux el0_svc). The kernel is not preemptive, so
             // an interrupt never switches tasks here (doc/LOCKING.md 7)
             super::cpu::enable_interrupts();
-            // A PTRACE_SYSCALL entry stop may change the number
-            // (NO_SYSCALL skips it) and the arguments
-            let nr = crate::entry::syscall_enter_from_user_mode(frame);
-            if nr != super::NO_SYSCALL {
+            // A PTRACE_SYSCALL entry stop or seccomp may skip or rewrite the syscall
+            if let crate::entry::SyscallAction::Run(nr) =
+                crate::entry::syscall_enter_from_user_mode(frame)
+            {
                 // Syscall number in x8, arguments in x0-x5, return value
                 // in x0
                 // The arguments seccomp checked: a tracer's change at the

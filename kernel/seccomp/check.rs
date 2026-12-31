@@ -49,8 +49,12 @@ pub fn check_syscall(
     match mode {
         SECCOMP_MODE_DISABLED => Verdict::Allow,
         SECCOMP_MODE_STRICT => {
-            // Linux compares the number as an int
-            if crate::arch::uapi::SECCOMP_STRICT.contains(&(nr as i32)) {
+            // Check full 64-bit syscall number so upper bits (e.g. 1 << 32)
+            // cannot alias onto SYS_read (0) in strict mode.
+            if i32::try_from(nr)
+                .ok()
+                .is_some_and(|n| crate::arch::uapi::SECCOMP_STRICT.contains(&n))
+            {
                 Verdict::Allow
             } else {
                 Verdict::Strict
@@ -189,4 +193,27 @@ fn kill(sig: crate::signal::Signal, thread: bool) -> ! {
         crate::task::exit::do_exit(sig.into())
     }
     crate::signal::do_group_exit(sig.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_mode_rejects_high_bits_and_neg_one() {
+        let allowed = crate::arch::uapi::SECCOMP_STRICT[0] as u64;
+        assert_eq!(
+            check_syscall(SECCOMP_MODE_STRICT, None, allowed, 0, [0; 6]),
+            Verdict::Allow
+        );
+        // Upper 32 bits set must not alias onto an allowed strict syscall.
+        assert_eq!(
+            check_syscall(SECCOMP_MODE_STRICT, None, (1u64 << 32) | allowed, 0, [0; 6]),
+            Verdict::Strict
+        );
+        assert_eq!(
+            check_syscall(SECCOMP_MODE_STRICT, None, u64::MAX, 0, [0; 6]),
+            Verdict::Strict
+        );
+    }
 }
