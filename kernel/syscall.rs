@@ -199,6 +199,9 @@ const fn table_len(entries: &[(Option<u64>, Sys)]) -> usize {
     if has_any { max + 1 } else { 0 }
 }
 
+/// Direct syscall handler function pointer (Linux `sys_call_ptr_t`).
+pub type SyscallFn = fn([u64; 6]) -> u64;
+
 /// Build a dense `[Option<Sys>; N]` lookup table at compile time, panicking if
 /// two rows assign the same syscall number.
 const fn build_table<const N: usize>(entries: &[(Option<u64>, Sys)]) -> [Option<Sys>; N] {
@@ -217,9 +220,28 @@ const fn build_table<const N: usize>(entries: &[(Option<u64>, Sys)]) -> [Option<
     table
 }
 
-/// Look up `nr` in a dense syscall table using Spectre v1 `array_index_nospec` clamping.
+/// Build a dense direct-dispatch `[Option<SyscallFn>; N]` table at compile time.
+const fn build_fn_table<const N: usize>(
+    entries: &[(Option<u64>, SyscallFn)],
+) -> [Option<SyscallFn>; N] {
+    let mut table = [None; N];
+    let mut i = 0;
+    while i < entries.len() {
+        if let Some(nr) = entries[i].0 {
+            let idx = nr as usize;
+            if table[idx].is_some() {
+                panic!("duplicate syscall number in define_syscalls!");
+            }
+            table[idx] = Some(entries[i].1);
+        }
+        i += 1;
+    }
+    table
+}
+
+/// Look up `nr` in a dense table using Spectre v1 `array_index_nospec` clamping.
 #[inline]
-fn lookup<const N: usize>(table: &[Option<Sys>; N], nr: u64) -> Option<Sys> {
+fn lookup<T: Copy, const N: usize>(table: &[Option<T>; N], nr: u64) -> Option<T> {
     let idx = usize::try_from(nr).ok()?;
     if idx >= N {
         return None;
@@ -278,23 +300,68 @@ macro_rules! define_syscalls {
             $( (opt_nr!($arm64), Sys::$variant), )*
         ];
 
+        const X86_64_FN_ENTRIES: &[(Option<u64>, SyscallFn)] = &[
+            $( (opt_nr!($x86), |a| call($handler, a)), )*
+        ];
+
+        const AARCH64_FN_ENTRIES: &[(Option<u64>, SyscallFn)] = &[
+            $( (opt_nr!($arm64), |a| call($handler, a)), )*
+        ];
+
         /// Dense x86-64 syscall lookup table (compile-time uniqueness checked).
         #[cfg_attr(
-    all(not(test), target_arch = "aarch64"),
-    expect(dead_code, reason = "x86-64 syscall numbers; host tests check both tables")
-)]
+            not(test),
+            expect(dead_code, reason = "verified by host unit tests; runtime uses X86_64_FN_TABLE")
+        )]
         pub const X86_64_SYS_TABLE: [Option<Sys>; table_len(X86_64_ENTRIES)] =
             build_table(X86_64_ENTRIES);
 
         /// Dense aarch64 syscall lookup table (compile-time uniqueness checked).
         #[cfg_attr(
-    all(not(test), target_arch = "x86_64"),
-    expect(dead_code, reason = "arm64 syscall numbers; host tests check both tables")
-)]
+            not(test),
+            expect(dead_code, reason = "verified by host unit tests; runtime uses AARCH64_FN_TABLE")
+        )]
         pub const AARCH64_SYS_TABLE: [Option<Sys>; table_len(AARCH64_ENTRIES)] =
             build_table(AARCH64_ENTRIES);
 
+        /// Direct-dispatch x86-64 syscall function-pointer table.
+        #[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(dead_code, reason = "x86-64 syscall dispatch table")
+)]
+        static X86_64_FN_TABLE: [Option<SyscallFn>; table_len(X86_64_ENTRIES)] =
+            build_fn_table(X86_64_FN_ENTRIES);
+
+        /// Direct-dispatch aarch64 syscall function-pointer table.
+        #[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(dead_code, reason = "arm64 syscall dispatch table")
+)]
+        static AARCH64_FN_TABLE: [Option<SyscallFn>; table_len(AARCH64_ENTRIES)] =
+            build_fn_table(AARCH64_FN_ENTRIES);
+
+        /// Direct Spectre-v1-safe x86-64 syscall dispatch in a single table lookup.
+        #[cfg_attr(
+    all(not(test), target_arch = "aarch64"),
+    expect(dead_code, reason = "x86-64 syscall dispatch")
+)]
+        #[inline]
+        pub fn dispatch_x86_64(nr: u64, a: [u64; 6]) -> Option<u64> {
+            lookup(&X86_64_FN_TABLE, nr).map(|f| f(a))
+        }
+
+        /// Direct Spectre-v1-safe aarch64 syscall dispatch in a single table lookup.
+        #[cfg_attr(
+    all(not(test), target_arch = "x86_64"),
+    expect(dead_code, reason = "arm64 syscall dispatch")
+)]
+        #[inline]
+        pub fn dispatch_aarch64(nr: u64, a: [u64; 6]) -> Option<u64> {
+            lookup(&AARCH64_FN_TABLE, nr).map(|f| f(a))
+        }
+
         /// Run `sys` with the raw argument registers `a`; returns the return register value.
+        #[cfg_attr(not(test), expect(dead_code, reason = "kept for arch-neutral callers/tests"))]
         pub fn dispatch(sys: Sys, a: [u64; 6]) -> u64 {
             match sys {
                 $( Sys::$variant => call($handler, a), )*
@@ -336,10 +403,10 @@ pub const fn arm64_nr_of(sys: Sys) -> u64 {
 /// Look up the architecture-independent syscall for x86-64 syscall number `nr`,
 /// clamped against Spectre v1 speculative out-of-bounds indexing.
 #[cfg_attr(
-    all(not(test), target_arch = "aarch64"),
+    not(test),
     expect(
         dead_code,
-        reason = "x86-64 syscall numbers; host tests check both tables"
+        reason = "verified by host unit tests; runtime uses dispatch_x86_64"
     )
 )]
 #[inline]
@@ -350,10 +417,10 @@ pub fn sys_of_x86_64(nr: u64) -> Option<Sys> {
 /// Look up the architecture-independent syscall for aarch64 syscall number `nr`,
 /// clamped against Spectre v1 speculative out-of-bounds indexing.
 #[cfg_attr(
-    all(not(test), target_arch = "x86_64"),
+    not(test),
     expect(
         dead_code,
-        reason = "arm64 syscall numbers; host tests check both tables"
+        reason = "verified by host unit tests; runtime uses dispatch_aarch64"
     )
 )]
 #[inline]

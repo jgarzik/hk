@@ -188,6 +188,9 @@ pub fn copy_to_user(to: u64, from: &[u8]) -> UaccessResult<usize> {
     if !Arch::access_ok(to, len) {
         return Err(UaccessError::BadAddress);
     }
+    if len == 0 {
+        return Ok(0);
+    }
 
     // Perform the copy with SMAP protection disabled
     // SAFETY: `to` passed access_ok for `len` bytes (a fault is caught
@@ -222,6 +225,9 @@ pub fn copy_from_user(to: &mut [u8], from: u64, len: usize) -> UaccessResult<usi
     if to.len() < len {
         return Err(UaccessError::Overflow);
     }
+    if len == 0 {
+        return Ok(0);
+    }
 
     // Perform the copy with SMAP protection disabled
     // SAFETY: `from` passed access_ok for `len` bytes (a fault is caught
@@ -250,6 +256,9 @@ pub fn copy_to_user_some(to: u64, from: &[u8]) -> usize {
     if !Arch::access_ok(to, from.len()) {
         return 0;
     }
+    if from.is_empty() {
+        return 0;
+    }
     // SAFETY: `to` passed access_ok for the length (a fault is caught by
     // the fixup and counted); `from` is a kernel slice; begin/end paired
     let left = unsafe {
@@ -267,6 +276,9 @@ pub fn copy_to_user_some(to: u64, from: &[u8]) -> usize {
 pub fn copy_from_user_some(to: &mut [u8], from: u64) -> usize {
     might_fault();
     if !Arch::access_ok(from, to.len()) {
+        return 0;
+    }
+    if to.is_empty() {
         return 0;
     }
     // SAFETY: as in copy_to_user_some, the other way

@@ -332,18 +332,11 @@ pub fn uaccess_fixup(rip: u64) -> Option<u64> {
         .map(|(_, _, fix)| fix as u64)
 }
 
-/// Check if SMAP is currently enabled
-///
-/// Returns true if SMAP is both supported by the CPU and enabled in CR4.
-#[inline]
+/// Check if SMAP is currently enabled (cached in boot-once [`SMAP_ON`],
+/// avoiding two `mov cr4` reads on every user-memory copy).
+#[inline(always)]
 fn smap_enabled() -> bool {
-    // Read CR4 and check SMAP bit
-    let cr4: u64;
-    // SAFETY: reading CR4 in ring 0 has no side effects.
-    unsafe {
-        ::core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-    }
-    cr4 & CR4_SMAP != 0
+    SMAP_ON.is_enabled()
 }
 
 /// Check if CPU supports SMAP

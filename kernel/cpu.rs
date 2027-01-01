@@ -127,7 +127,11 @@ impl<T> PerCpu<T> {
     /// CPU `cpu`'s copy, None if it is not a possible CPU
     #[inline]
     pub fn try_get(&self, cpu: u32) -> Option<&T> {
-        area_offset(cpu).map(|_| self.slot(cpu))
+        let off = area_offset(cpu)?;
+        let p = self.at(off);
+        // SAFETY: `area_offset(cpu)` returned `Some`, so `cpu`'s per-CPU area
+        // exists, is initialized, and is never freed.
+        Some(unsafe { &*p })
     }
 
     /// Every possible CPU's copy, with its id (Linux for_each_possible_cpu)
@@ -378,8 +382,17 @@ impl<T: LocalWord> PerCpu<T> {
     /// calling CPU (remote CPUs may only read it atomically).
     #[inline]
     pub unsafe fn this_add(&self, v: i64) {
-        // SAFETY: caller guarantees no concurrent remote writer
-        unsafe { self.this_add_return(v) };
+        #[cfg(not(test))]
+        {
+            // SAFETY: caller guarantees no concurrent remote writer; `this()`
+            // reaches this CPU's slot directly and `local_add` uses `add` (no
+            // `xadd`) on x86-64.
+            unsafe { self.this().local_add(v) };
+        }
+        #[cfg(test)]
+        {
+            let _ = self.get(0).atomic_add_return(v);
+        }
     }
 
     /// [`this_add`](Self::this_add), the word's new value (Linux
@@ -395,7 +408,7 @@ impl<T: LocalWord> PerCpu<T> {
             // SAFETY: a static per-CPU variable's word of the calling
             // CPU, which only it writes (caller's contract); nothing
             // schedules before the add
-            unsafe { self.get(this_id()).local_add_return(v) }
+            unsafe { self.this().local_add_return(v) }
         }
         #[cfg(test)]
         {

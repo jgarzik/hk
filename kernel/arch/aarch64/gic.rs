@@ -514,6 +514,23 @@ pub fn send_sgi(hwid: HwCpuId, intid: u32) {
     };
 }
 
+/// Broadcast SGI `intid` to all other PEs using `ICC_SGI1R_EL1.IRM = 1`
+/// (bit 40) in a single system-register write.
+pub fn send_sgi_all_excl_self(intid: u32) {
+    let val = (1u64 << 40) | (u64::from(intid & 0xf) << 24);
+    // SAFETY: earlier stores (queued cross-CPU calls) are ordered visible
+    // before broadcasting the SGI to all other PEs.
+    unsafe {
+        asm!(
+            "dsb ishst",
+            "msr icc_sgi1r_el1, {}",
+            "isb",
+            in(reg) val,
+            options(nostack)
+        )
+    };
+}
+
 /// Send SGI `intid` to `hwid` if the GIC has been initialized; no-op during
 /// early boot (the first timer tick drains early-boot `irq_work`).
 pub fn send_sgi_if_ready(hwid: HwCpuId, intid: u32) {

@@ -15,6 +15,11 @@ pub fn send_call_function(cpu: u32) {
     super::gic::send_sgi(mpidr(cpu), SGI_CALL_FUNCTION);
 }
 
+/// Broadcast the call-function SGI to every other PE in one register write.
+pub fn send_call_function_all_excl_self() {
+    super::gic::send_sgi_all_excl_self(SGI_CALL_FUNCTION);
+}
+
 /// Raise the reschedule SGI on `cpu` (`smp::reschedule_interrupt`)
 pub fn send_reschedule(cpu: u32) {
     super::gic::send_sgi(mpidr(cpu), SGI_RESCHEDULE);

@@ -89,11 +89,14 @@ pub fn exit_to_user_mode(regs: &UserFrame) {
 /// lock: only the thread flags and the result register are read.
 pub fn syscall_exit_to_user_mode(regs: &UserFrame) {
     let me = crate::task::current::current();
-    if me.has_tif(tif::SYSCALL_TRACE) {
+    let mut flags = me.thread_flags.load(Ordering::Acquire);
+    if flags & tif::SYSCALL_TRACE != 0 {
         // The PTRACE_SYSCALL exit stop (Linux syscall_exit_work)
         crate::task::ptrace::ptrace_report_syscall(false);
+        // A signal may have arrived during the ptrace stop.
+        flags = me.thread_flags.load(Ordering::Acquire);
     }
-    if me.has_tif(SIGNAL_WORK) || crate::signal::syscall_restarting(regs) {
+    if (flags & SIGNAL_WORK) != 0 || crate::signal::syscall_restarting(regs) {
         crate::signal::do_signal(regs);
     } else {
         regs.forget_syscall();

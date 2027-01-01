@@ -63,6 +63,9 @@ const ICR_TRIGGER_LEVEL: u32 = 0x08000;
 // ICR delivery status
 const ICR_DELIVERY_PENDING: u32 = 0x1000;
 
+// ICR destination shorthand: all CPUs excluding self (bits 19:18 = 0b11)
+const ICR_DEST_ALL_EXCL_SELF: u32 = 0x000C_0000;
+
 // Timer LVT bits
 const TIMER_MASKED: u32 = 0x10000;
 
@@ -490,6 +493,13 @@ fn choose_x2apic() -> bool {
 pub fn send_ipi(apic_id: u32, vector: u8) {
     let _irq = crate::sync::local_irq_guard();
     LocalApic::get().icr(apic_id, u32::from(vector));
+}
+
+/// Broadcast the fixed IPI `vector` to every other online CPU in a single
+/// ICR write using the `ALL_EXCL_SELF` destination shorthand.
+pub fn send_ipi_all_excl_self(vector: u8) {
+    let _irq = crate::sync::local_irq_guard();
+    LocalApic::get().icr(0, ICR_DEST_ALL_EXCL_SELF | u32::from(vector));
 }
 
 /// Send `vector` to `apic_id` if the LAPIC has been initialized; no-op during

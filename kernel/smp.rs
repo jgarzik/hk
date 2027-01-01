@@ -64,9 +64,14 @@ crate::percpu! {
     static CFD: Once<Box<[Csd]>> = Once::new();
 }
 
+/// Cache-line-aligned per-CPU queue head so remote IPI pushes do not
+/// false-share with neighboring per-CPU variables.
+#[repr(align(64))]
+struct AlignedQueue(AtomicPtr<Csd>);
+
 crate::percpu! {
     /// Per-CPU queue of calls to run there (Linux call_single_queue)
-    static QUEUE: AtomicPtr<Csd> = AtomicPtr::new(core::ptr::null_mut());
+    static QUEUE: AlignedQueue = AlignedQueue(AtomicPtr::new(core::ptr::null_mut()));
 }
 
 /// CPUs that take call-function IPIs (Linux cpu_active_mask): set by
@@ -248,7 +253,9 @@ fn smp_call_function_many_raw(mask: &CpuSet, func: fn(*const ()), info: *const (
         return;
     }
     // Every active CPU was brought up by `init`
-    let row = CFD.get(me).get().expect("smp: no call slots");
+    let row = CFD.this().get().expect("smp: no call slots");
+    let mut need_ipi = CpuSet::new();
+    let mut need_count = 0u32;
     for cpu in targets.iter() {
         let csd = &row[cpu as usize];
         // The slot's last (async) call must be done before reuse
@@ -256,8 +263,21 @@ fn smp_call_function_many_raw(mask: &CpuSet, func: fn(*const ()), info: *const (
         csd.func.store(func as usize, Ordering::Relaxed);
         csd.info.store(info.cast_mut(), Ordering::Relaxed);
         csd.locked.store(true, Ordering::Relaxed);
-        if enqueue(QUEUE.get(cpu), csd) {
-            crate::arch::ipi::send_call_function(cpu);
+        if enqueue(&QUEUE.get(cpu).0, csd) {
+            need_ipi.set(cpu);
+            need_count += 1;
+        }
+    }
+    if need_count > 0 {
+        let online = num_online_cpus();
+        // When every other online CPU needs an IPI (and >1 remote targets),
+        // one hardware broadcast write wakes all of them simultaneously.
+        if online > 2 && need_count == online - 1 {
+            crate::arch::ipi::send_call_function_all_excl_self();
+        } else {
+            for cpu in need_ipi.iter() {
+                crate::arch::ipi::send_call_function(cpu);
+            }
         }
     }
     if wait {
@@ -353,16 +373,26 @@ fn enqueue(head: &AtomicPtr<Csd>, csd: &Csd) -> bool {
     }
 }
 
-/// Spin until `csd` is free, running this CPU's queued calls meanwhile
+/// Spin until `csd` is free, running this CPU's queued calls meanwhile.
+/// Samples `monotonic_ns()` only every 4096 spins to avoid hammering the
+/// global timekeeper during IPI waits.
 fn csd_wait(csd: &Csd, me: u32, cpu: u32) {
+    if !csd.locked.load(Ordering::Acquire) {
+        return;
+    }
+    let my_q = &QUEUE.this().0;
     let mut start = 0;
     let mut reported = false;
+    let mut spins = 0u32;
     while csd.locked.load(Ordering::Acquire) {
-        poll(me);
+        if !my_q.load(Ordering::Relaxed).is_null() {
+            poll_local();
+        }
         core::hint::spin_loop();
+        spins = spins.wrapping_add(1);
         // A target that does not answer for a second is reported once
         // per wait (Linux CSD_LOCK_WAIT_DEBUG csd_lock_wait_toolong)
-        if !reported && crate::time::TIMEKEEPER.is_initialized() {
+        if !reported && (spins & 0xfff) == 0 && crate::time::TIMEKEEPER.is_initialized() {
             let now = crate::time::monotonic_ns();
             if start == 0 {
                 start = now;
@@ -381,22 +411,21 @@ fn csd_wait(csd: &Csd, me: u32, cpu: u32) {
 
 /// Run the calls queued for this CPU now, with interrupts off (the IPI
 /// handler may otherwise run calls concurrently on this CPU)
-fn poll(me: u32) {
-    if !QUEUE.get(me).load(Ordering::Relaxed).is_null() {
-        let _irq = local_irq_guard();
-        // Run callbacks under full IRQ context (interrupt_depth + lockdep)
-        // matching the call-function IPI handler so a callback taking a
-        // non-IRQ spinlock cannot evade lockdep when serviced via `poll()`.
-        let old = crate::irq::irq_enter(false);
-        let _irq_ctx = crate::util::scope::ScopeGuard::new(|()| crate::irq::irq_exit(old));
-        run_queue(me);
-    }
+#[cold]
+fn poll_local() {
+    let _irq = local_irq_guard();
+    // Run callbacks under full IRQ context (interrupt_depth + lockdep)
+    // matching the call-function IPI handler so a callback taking a
+    // non-IRQ spinlock cannot evade lockdep when serviced via `poll_local()`.
+    let old = crate::irq::irq_enter(false);
+    let _irq_ctx = crate::util::scope::ScopeGuard::new(|()| crate::irq::irq_exit(old));
+    run_queue();
 }
 
 /// Call-function IPI handler (interrupts off, arch IPI entry): run the
 /// calls queued for this CPU (Linux generic_smp_call_function_interrupt)
 pub fn call_function_interrupt() {
-    run_queue(this_id());
+    run_queue();
 }
 
 /// Reschedule IPI handler (Linux scheduler_ipi): another CPU queued a
@@ -408,10 +437,13 @@ pub fn reschedule_interrupt() {
     crate::task::current::current().set_tif(crate::task::tif::NEED_RESCHED);
 }
 
-/// Take every call queued for `me` and run them in queue order
-fn run_queue(me: u32) {
+/// Take every call queued for this CPU and run them in queue order
+fn run_queue() {
     // Acquire: pairs with the senders' Release pushes
-    let mut list = QUEUE.get(me).swap(core::ptr::null_mut(), Ordering::Acquire);
+    let mut list = QUEUE
+        .this()
+        .0
+        .swap(core::ptr::null_mut(), Ordering::Acquire);
     // LIFO to FIFO (Linux llist_reverse_order)
     let mut fifo: *mut Csd = core::ptr::null_mut();
     while !list.is_null() {

@@ -462,6 +462,7 @@ const _: () = {
     let _: unsafe fn(*mut u16, u16) = qspin::store_u16;
     let _: unsafe fn(*mut u16, u16) -> u16 = qspin::xchg_u16;
     let _: fn(u32) = ipi::send_call_function;
+    let _: fn() = ipi::send_call_function_all_excl_self;
     let _: fn(u32) = ipi::send_reschedule;
     let _: fn() = ipi::send_irq_work_self;
     let _: fn() -> ! = power::shutdown;

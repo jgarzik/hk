@@ -35,7 +35,8 @@ impl IrqFlagsOps for X86_64Arch {
     }
 
     /// Linux arch_local_irq_restore: restore IF and act as a compiler barrier
-    /// in both branches (matches aarch64 `msr daif`).
+    /// in both branches (matches aarch64 `msr daif`). When IF was already
+    /// clear, avoid a redundant microcoded `cli` instruction.
     #[inline]
     fn local_irq_restore(flags: u64) {
         if !Self::irqs_disabled_flags(flags) {
@@ -45,11 +46,7 @@ impl IrqFlagsOps for X86_64Arch {
                 core::arch::asm!("sti", options(nostack));
             }
         } else {
-            // SAFETY: interrupts were masked when `flags` was saved; `cli`
-            // enforces masking and acts as a full compiler barrier.
-            unsafe {
-                core::arch::asm!("cli", options(nostack));
-            }
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         }
     }
 
