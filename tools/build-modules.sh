@@ -99,6 +99,7 @@ MODULES=(
     "hk-mod-vxlan:hk_mod_vxlan:vxlan:drivers/net"
     "hk-mod-nf-conntrack:hk_mod_nf_conntrack:nf_conntrack:net/netfilter"
     "hk-mod-nf-tables:hk_mod_nf_tables:nf_tables:net/netfilter"
+    "hk-mod-wireguard:hk_mod_wireguard:wireguard:drivers/net/wireguard"
     "hk-mod-scsi:hk_mod_scsi:scsi:drivers/scsi"
     "hk-mod-ata:hk_mod_ata:ata:drivers/ata"
     "hk-mod-ahci:hk_mod_ahci:ahci:drivers/ata"

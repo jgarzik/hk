@@ -264,6 +264,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-wireguard"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-xhci-hcd"
 version = "0.7.0"
 dependencies = [

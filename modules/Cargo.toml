@@ -23,6 +23,7 @@ members = [
     "net/vxlan",
     "net/nf_conntrack",
     "net/nf_tables",
+    "net/wireguard",
     "virtio/virtio_abi",
     "virtio/virtio",
     "virtio/virtio_pci",
