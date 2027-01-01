@@ -443,3 +443,7 @@ check-dup:
 # Ring 0 mutation suite (tools/mutants.py): deliberate breaks must fail tests
 mutants:
 	@nice python3 -B tools/mutants.py $(MUTANT_ARGS)
+
+# Two-tier Ring 0 microbenchmark + pathological-flow suite (tools/bench_r0.py)
+bench-r0:
+	@python3 -B tools/bench_r0.py $(BENCH_ARGS)

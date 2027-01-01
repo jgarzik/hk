@@ -119,6 +119,21 @@ pub fn init() {
 /// Arm this CPU's timer to fire `interval_ms` from now and enable its
 /// interrupt (one shot: `set_next_event` re-arms it)
 pub fn start(interval_ms: u32) {
+    // Allow EL0 reads of CNTVCT_EL0 and CNTFRQ_EL0 (Linux arch_timer_enable_el0
+    // / CNTKCTL_EL1.EL0VCTEN = bit 1).
+    // SAFETY: enabling EL0VCTEN exposes only the read-only virtual counter and
+    // counter frequency to userspace, matching Linux arm64 ABI.
+    unsafe {
+        asm!(
+            "mrs {t}, cntkctl_el1",
+            "orr {t}, {t}, #(1 << 1)",
+            "msr cntkctl_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            options(nostack, nomem, preserves_flags)
+        );
+    }
+
     let ticks_per_ms = TIMER_CFG.expect("Timer not initialized").ticks_per_ms;
     let tval = ticks_per_ms * u64::from(interval_ms);
 

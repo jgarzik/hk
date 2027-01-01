@@ -540,6 +540,47 @@ pub fn wake_ktimers(cpu: u32) {
     BASES.get(cpu)[1].wq.wake_all();
 }
 
+/// Ring 0 benchmark helper: pre-allocate `n` timers on an isolated
+/// [`TimerBase`] and pass a repeatable step closure that arms all `n` timers
+/// in the same wheel slot and expires them via [`TimerBase::run`].
+pub(crate) fn with_bench_same_slot(n: usize, mut body: impl FnMut(&mut dyn FnMut() -> usize)) {
+    static FIRED: AtomicU64 = AtomicU64::new(0);
+    fn noop(_t: *const TimerList) {
+        FIRED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let base = Box::pin(TimerBase::new());
+    let slots = box_nofail([const { List::new() }; WHEEL]);
+    {
+        let mut w = base.wheel.lock();
+        w.slots = Some(slots);
+        w.clk = 1;
+    }
+    let base_ptr = core::ptr::from_ref::<TimerBase>(&base).cast_mut();
+    let mut timers = alloc::vec::Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = Box::pin(TimerList::new(noop, TIMER_HARD));
+        t.base.store(base_ptr, Ordering::Release);
+        timers.push(t);
+    }
+    let mut step = || {
+        {
+            let mut w = base.wheel.lock();
+            w.clk = 1;
+            for t in &timers {
+                w.insert(t, 1, 0);
+            }
+        }
+        let before = FIRED.load(Ordering::Relaxed);
+        base.run(1, Runner::Tick(0));
+        FIRED.load(Ordering::Relaxed).wrapping_sub(before) as usize
+    };
+    body(&mut step);
+    for t in &timers {
+        t.base.store(core::ptr::null_mut(), Ordering::Release);
+    }
+}
+
 /// Wake `del_timer_sync` / `cancel_sync` waiters on `cpu`'s SOFT base
 /// immediately after a SOFT callback clears `running = 0`.
 pub fn wake_soft_sync(cpu: u32) {

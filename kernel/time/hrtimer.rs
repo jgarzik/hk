@@ -550,6 +550,46 @@ pub fn soft_due(cpu: u32) -> bool {
     BASES.get(cpu)[1].due()
 }
 
+/// Ring 0 benchmark helper: pre-allocate `n` timers on an isolated [`HrBase`]
+/// and pass a repeatable step closure that inserts all `n` timers in ascending
+/// expiry order and detaches them all.
+pub(crate) fn with_bench_asc_cancel(n: usize, mut body: impl FnMut(&mut dyn FnMut() -> usize)) {
+    fn noop(_t: &HrTimer) {}
+
+    let base = alloc::boxed::Box::pin(HrBase::new());
+    let base_ptr = core::ptr::from_ref::<HrBase>(&base).cast_mut();
+    let mut timers = alloc::vec::Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = alloc::boxed::Box::pin(HrTimer::new(noop, 0));
+        t.base.store(base_ptr, Ordering::Release);
+        timers.push(t);
+    }
+    let mut step = || {
+        let mut removed = 0usize;
+        let mut q = base.q.lock();
+        for (i, t) in timers.iter().enumerate() {
+            q.set_node(
+                t,
+                HrNode {
+                    expires: 1_000_000 + (i as u64) * 1_000,
+                    clock: HrClock::Monotonic,
+                },
+            );
+            q.insert(t);
+        }
+        for t in &timers {
+            if q.detach(t) {
+                removed += 1;
+            }
+        }
+        removed
+    };
+    body(&mut step);
+    for t in &timers {
+        t.base.store(core::ptr::null_mut(), Ordering::Release);
+    }
+}
+
 /// Run `cpu`'s due SOFT timers (`ktimers/N` of `cpu`, process
 /// context), then program the clock event with the SOFT timers counted
 /// again (Linux hrtimer_run_softirq)

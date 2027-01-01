@@ -18,6 +18,7 @@ use crate::task::kthread::{
 use crate::task::sched::{TICK_MS, cpu_has_scheduler, get_ticks, sleep_until};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 
+pub mod bench_r0;
 mod hardware;
 mod ipi;
 mod irq;

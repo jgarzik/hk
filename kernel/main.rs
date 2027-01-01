@@ -143,7 +143,9 @@ pub(crate) fn kmain() -> ! {
 
     gfx::init();
     printkln!("KERNEL_READY");
-    if cmdline::r0_test() {
+    if cmdline::bench_r0() {
+        crate::selftest::bench_r0::run_kernel();
+    } else if cmdline::r0_test() {
         crate::selftest::run_sync();
     } else {
         crate::selftest::start();

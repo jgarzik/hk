@@ -7,6 +7,7 @@
 
 mod aio;
 mod arch;
+mod bench_r0;
 mod blk;
 mod exec;
 mod fs;
@@ -91,8 +92,10 @@ extern "C" fn rust_start() -> ! {
     loopback_up();
     println(b"");
 
-    // Run all test categories (or only the fast Ring 0 subset if `hk.r0_test`)
-    if cmdline_has(b"hk.r0_test") {
+    // Run all test categories (or Ring 0 bench / fast Ring 0 test subset)
+    if cmdline_has(b"hk.bench_r0") {
+        bench_r0::run();
+    } else if cmdline_has(b"hk.r0_test") {
         run_r0_tests();
     } else {
         run_all_tests();
