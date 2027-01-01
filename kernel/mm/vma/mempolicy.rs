@@ -656,8 +656,11 @@ impl crate::mm::pgtable::pagewalk::PteWalk for Queue {
     type Err = ();
 
     fn huge(&mut self, pmd: crate::mm::pgtable::Pmd<'_>, _: u64, _: u64) -> Result<bool, ()> {
-        use crate::mm::vma::huge_page::HUGE_PAGE_MASK;
-        self.page(crate::arch::paging::pte_addr(pmd.settled()) & !HUGE_PAGE_MASK)?;
+        // Split since the walk saw it: its 4KB entries are checked instead
+        let Some(base) = pmd.huge_frame() else {
+            return Ok(false);
+        };
+        self.page(base)?;
         Ok(true)
     }
 

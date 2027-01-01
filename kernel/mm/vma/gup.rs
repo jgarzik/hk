@@ -333,8 +333,7 @@ pub fn user_page_phys(addr: u64) -> Result<u64, KernelError> {
             let map = mm.mmap_read();
             pin_vma(&map, page, 0)?;
             let t = PgTables::new(&mm, &map);
-            if let Some(pmd) = t.pmd(page).filter(|p| p.huge()) {
-                let base = paging::pte_addr(pmd.settled()) & !HUGE_PAGE_MASK;
+            if let Some(base) = t.pmd(page).and_then(|p| p.huge_frame()) {
                 return Ok(base + (page & HUGE_PAGE_MASK));
             }
             if let Some(ptep) = t.pte(page) {
