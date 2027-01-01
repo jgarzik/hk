@@ -451,6 +451,12 @@ fn pin_locked(
     let t = PgTables::new(mm, map);
     let mut vma: Option<&Vma> = None;
     while done < len && out.segs.len() < max {
+        // Linux __get_user_pages: a long run ends on SIGKILL and lets
+        // others run
+        if crate::signal::fatal_signal_pending() {
+            return Step::Done(partial(done, KernelError::Interrupted));
+        }
+        crate::task::sched::cond_resched();
         let Some(a) = addr.checked_add(done as u64) else {
             return Step::Done(partial(done, KernelError::BadAddress));
         };

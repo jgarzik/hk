@@ -89,6 +89,9 @@ pub fn access_remote_vm_read(
     }
     let mut done = 0usize;
     while done < buf.len() {
+        // A page that keeps being dropped is retried without end (Linux
+        // __get_user_pages)
+        crate::task::sched::cond_resched();
         let addr = remote_addr + done as u64;
         let chunk = page_chunk(addr, buf.len() - done);
         let n = {
@@ -125,6 +128,9 @@ pub fn access_remote_vm_write(
     }
     let mut done = 0usize;
     while done < buf.len() {
+        // A page that keeps being dropped is retried without end (Linux
+        // __get_user_pages)
+        crate::task::sched::cond_resched();
         let addr = remote_addr + done as u64;
         let chunk = page_chunk(addr, buf.len() - done);
         let (r, writable) = {
