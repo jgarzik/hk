@@ -2407,8 +2407,9 @@ pub struct Zone {
   also when the copy fails half way, before dropping the parent's lock
   (the child cannot run yet);
   mprotect rewrites the range's PTEs (`mprotect::change_protection`),
-  then flushes the range before dropping the lock (its pages keep their
-  references); mremap's move flushes the old range the same way; a
+  then flushes those that changed for the MMU (`pte_needs_flush`, in a
+  `Gather`) before dropping the lock (its pages keep their references);
+  mremap's move flushes the old range the same way; a
   copy-on-write break flushes the page it replaces (`flush_tlb_page`)
   before dropping its reference; munmap, MADV_DONTNEED/REMOVE and exit
   clear entries into a `Gather` (`mm/pgtable/gather.rs`, Linux mmu_gather) that
@@ -2815,7 +2816,7 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   lock, sees the count, as the lock orders the two. A `Gather` holds it
   from start to end: one that ends while another runs flushes the whole
   address space (Linux tlb_finish_mmu), since an entry it found empty may
-  be the other's, not yet flushed. mprotect holds it, for writeback.
+  be the other's, not yet flushed. mprotect's tells writeback.
 - Writeback and stores through a mapping (`filemap::mkclean`, under the
   mapping's `i_mmap` lock, then each PTE lock): once it returns, a store
   to the page faults and dirties it again. So no translation that allows

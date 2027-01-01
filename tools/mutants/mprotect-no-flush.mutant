@@ -1,0 +1,8 @@
+# mprotect rewrites an entry and does not flush it: a CPU keeps writing
+# to a page that is read-only by now.
+scenario: x86_64
+fails: TLB_MPROTECT_RO_SEGV
+file: kernel/mm/vma/mprotect.rs
+replace:     paging::pte_needs_flush(old, paging::pte_modify(old, prot))
+with:     paging::pte_needs_flush(old, old)
+full: true

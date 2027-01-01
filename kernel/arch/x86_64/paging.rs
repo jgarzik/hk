@@ -123,6 +123,8 @@ impl UserPteOps for X86_64Arch {
     const TASK_SIZE: u64 = TASK_SIZE;
     const PTE_ADDR_MASK: u64 = ADDR_MASK;
     const INVERT: u64 = ADDR_MASK;
+    const NO_FLUSH: u64 = PAGE_COW | PAGE_PROTNONE | PAGE_ACCESSED;
+    const NO_FLUSH_SET: u64 = PAGE_DIRTY;
     const USER_ROOT_SLOTS: usize = KERNEL_PML4_START;
 
     #[inline]
@@ -391,6 +393,30 @@ mod tests {
         assert_eq!(A::pte_addr(A::pte_with_addr(none, 2 * PA)), 2 * PA);
         let zero = A::pte_with_addr(none, 0);
         assert_eq!((A::pte_addr(zero), zero.raw() & ADDR_MASK), (0, ADDR_MASK));
+    }
+
+    /// Linux pte_flags_need_flush
+    #[test]
+    fn needs_flush() {
+        let ro = A::mk_pte(PA, Prot::READ);
+        let rw = A::mk_pte(PA, Prot::READ | Prot::WRITE);
+        let rx = A::mk_pte(PA, Prot::READ | Prot::EXEC);
+        let none = A::pte_modify(rw, Prot::empty());
+        for (old, new) in [(rw, ro), (ro, rw), (rx, ro), (ro, rx), (rw, none)] {
+            assert!(A::pte_needs_flush(old, new), "{old:?} {new:?}");
+        }
+        assert!(A::pte_needs_flush(ro, A::pte_with_addr(ro, 2 * PA)));
+        // Nothing changed, or the MMU had no use for the old one
+        for (old, new) in [(ro, ro), (none, rw), (none, none), (Pte::new(0), rw)] {
+            assert!(!A::pte_needs_flush(old, new), "{old:?} {new:?}");
+        }
+        let with = |bit: u64| Pte::new(ro.raw() | bit);
+        let without = |bit: u64| Pte::new(ro.raw() & !bit);
+        let (d, a) = (PAGE_DIRTY, PAGE_ACCESSED);
+        assert!(A::pte_needs_flush(with(d), without(d)));
+        assert!(!A::pte_needs_flush(without(d), with(d)));
+        assert!(!A::pte_needs_flush(with(a), without(a)));
+        assert!(!A::pte_needs_flush(with(PAGE_COW), without(PAGE_COW)));
     }
 
     /// A present entry has its address as the MMU reads it
