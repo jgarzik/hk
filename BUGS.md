@@ -1399,6 +1399,11 @@ Found by reading against Linux; not reproduced unless noted.
   both arches (`mm/pgtable/ioremap.rs` changes only the module area's
   own mapping); Linux makes the alias read-only too (x86 cpa_process_alias,
   arm64 change_memory_common).
+- **No arm64 CPU errata workarounds** (Linux `cpu_errata.c`). Those that
+  break page tables on real cores: TLBI must be done twice on
+  Cortex-A76 before r3p1, all A55 and A510 before r1p2
+  (ARM64_WORKAROUND_REPEAT_TLBI); Cortex-A53 843419 needs the linker's
+  `--fix-cortex-a53-843419`. QEMU's own CPU models have none.
 - **No tagged address ABI on arm64**: PR_SET_TAGGED_ADDR_CTRL is
   missing, and mmap's family refuses a tagged address (mprotect,
   madvise, munmap, mremap, mlock, msync, mincore, mbind; Linux

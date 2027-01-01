@@ -432,11 +432,11 @@ fn mm_fault(addr: u64, access: Access) -> Result<(), VmFault> {
     crate::mm::vma::fault::handle_mm_fault(&mm, addr, access)
 }
 
-/// Unresolvable data/instruction abort from EL0 at `far` (Linux
-/// do_page_fault/do_alignment_fault): SIGSEGV for translation, access-flag
-/// and permission faults, SIGBUS for a mapping without a page there,
-/// alignment and other aborts; out of memory kills the process. The
-/// siginfo gets `far` with its tag (Linux hides it at delivery).
+/// Unresolvable data/instruction abort from EL0 at `far`: SIGSEGV for
+/// translation, access-flag and permission faults, SIGBUS for a mapping
+/// without a page there (Linux do_page_fault), else as `abort_signal`;
+/// out of memory kills the process. The siginfo gets `far` with its tag
+/// (Linux hides it at delivery).
 fn user_abort(frame: &UserFrame, esr: u64, far: u64, res: Result<(), VmFault>) {
     use crate::signal::{SIGBUS, SIGSEGV};
 
@@ -445,12 +445,18 @@ fn user_abort(frame: &UserFrame, esr: u64, far: u64, res: Result<(), VmFault>) {
         crate::mm::vma::fault::pagefault_out_of_memory();
         return;
     }
+    // An external abort's address may be unknown, its tag always is
+    // (Linux do_sea)
+    let far = match is_external_abort(esr) {
+        true if esr & ESR_FNV != 0 => 0,
+        true => Uaccess::untagged_addr(far),
+        false => far,
+    };
     let addr = Uaccess::untagged_addr(far);
-    let (sig, code) = match esr & 0x3F {
+    let (sig, code) = match abort_signal(esr) {
         _ if res == Err(VmFault::Bus) => (SIGBUS, si_code::BUS_ADRERR),
-        0x04..=0x0F => (SIGSEGV, crate::signal::segv_code(addr)),
-        0x21 => (SIGBUS, si_code::BUS_ADRALN),
-        _ => (SIGBUS, si_code::BUS_ADRERR),
+        Some(fixed) => fixed,
+        None => (SIGSEGV, crate::signal::segv_code(addr)),
     };
     printkln!(
         "User abort at ELR={:#x}, FAR={:#x}, ESR={:#x} -> signal {}",
@@ -470,9 +476,34 @@ fn user_abort(frame: &UserFrame, esr: u64, far: u64, res: Result<(), VmFault>) {
 /// ESR fields (Linux ESR_ELx_EC_MASK, IL, CM, WNR, FSC_FAULT)
 const ESR_EC_MASK: u64 = 0x3F << 26;
 const ESR_IL: u64 = 1 << 25;
+const ESR_FNV: u64 = 1 << 10;
 const ESR_CM: u64 = 1 << 8;
 const ESR_WNR: u64 = 1 << 6;
 const ESR_FSC_FAULT: u64 = 0x04;
+
+/// An external abort or parity error, of the access or of the table
+/// walk for it (Linux do_sea)
+fn is_external_abort(esr: u64) -> bool {
+    matches!(esr & 0x3F, 0x10 | 0x13..=0x18 | 0x1B..=0x1F)
+}
+
+/// The signal and si_code of a user abort that no mapping can resolve
+/// (Linux fault_info); None for a translation, access flag or
+/// permission fault, whose code the address space decides. What only
+/// broken page tables or hardware raise (an address size fault, a TLB
+/// conflict, an external abort of a table walk) kills: a handler would
+/// run on the same tables.
+fn abort_signal(esr: u64) -> Option<(crate::signal::Signal, i32)> {
+    use crate::signal::{SIGBUS, SIGKILL};
+    Some(match esr & 0x3F {
+        0x04..=0x0F | 0x2B => return None,
+        // The access itself: external, parity, granule protection,
+        // unsupported exclusive
+        0x10 | 0x18 | 0x28 | 0x35 => (SIGBUS, si_code::BUS_OBJERR),
+        0x21 => (SIGBUS, si_code::BUS_ADRALN),
+        _ => (SIGKILL, si_code::SI_KERNEL),
+    })
+}
 
 /// The ESR a user abort at `far` reports in its esr_context (Linux
 /// set_thread_esr): for a kernel (TTBR1) address, a level 0
@@ -553,6 +584,23 @@ mod tests {
         // External abort, alignment, TLB conflict
         for fsc in [0x10, 0x21, 0x30] {
             assert_eq!(fault_access(esr(EC_DABORT_LOWER, fsc)), None);
+        }
+    }
+
+    /// Linux fault_info, one of each kind
+    #[test]
+    fn signals_of_aborts() {
+        use crate::signal::{SIGBUS, SIGKILL};
+        let of = |fsc| abort_signal(esr(EC_DABORT_LOWER, fsc));
+        let kill = Some((SIGKILL, si_code::SI_KERNEL));
+        // Address size, external on a walk, TLB conflict, unknown
+        for fsc in [0x00, 0x03, 0x14, 0x17, 0x1c, 0x29, 0x30, 0x3f] {
+            assert_eq!(of(fsc), kill, "fsc {fsc:#x}");
+        }
+        assert_eq!(of(0x10), Some((SIGBUS, si_code::BUS_OBJERR)));
+        assert_eq!(of(0x21), Some((SIGBUS, si_code::BUS_ADRALN)));
+        for fsc in [0x04, 0x07, 0x09, 0x0f] {
+            assert_eq!(of(fsc), None, "fsc {fsc:#x}");
         }
     }
 }

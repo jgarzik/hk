@@ -61,6 +61,9 @@ pub mod si_code {
     /// SIGBUS: invalid alignment / nonexistent physical address
     pub const BUS_ADRALN: i32 = 1;
     pub const BUS_ADRERR: i32 = 2;
+    /// SIGBUS: hardware error of the object itself
+    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
+    pub const BUS_OBJERR: i32 = 3;
     pub const BUS_MCEERR_AR: i32 = 4;
     pub const BUS_MCEERR_AO: i32 = 5;
     pub const NSIGBUS: i32 = 5;

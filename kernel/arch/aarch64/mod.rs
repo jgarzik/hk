@@ -539,6 +539,22 @@ impl InitramfsOps for Aarch64Arch {
 /// This embeds the initramfs directly into the kernel binary.
 static EMBEDDED_INITRAMFS: &[u8] = include_bytes!("../../../target/user/initramfs-aarch64.cpio");
 
+/// Physical address of the DTB QEMU's virt machine puts at the start of
+/// RAM for an ELF kernel, if the image is in the same 2MB block: all the
+/// boot tables map without a DTB pointer
+fn qemu_elf_dtb() -> Option<u64> {
+    const RAM: u64 = 0x4000_0000;
+    const MAGIC: u32 = 0xd00d_feed;
+    let (image, _) = crate::mm::pgtable::swapper::image_range();
+    if image & !(crate::mm::vma::huge_page::HUGE_PAGE_SIZE - 1) != RAM {
+        return None;
+    }
+    // SAFETY: RAM in the image's first 2MB block, which the boot tables
+    // linear-map
+    let magic = unsafe { crate::arch::phys_to_virt(RAM).cast::<u32>().read_volatile() };
+    (u32::from_be(magic) == MAGIC).then_some(RAM)
+}
+
 /// AArch64 Kernel entry point called from boot.S
 ///
 /// dtb_ptr: Pointer to Device Tree Blob (passed in x0)
@@ -552,25 +568,16 @@ pub extern "C" fn _start_rust(dtb_ptr: u64) -> ! {
 
     // Locate the DTB first so the early PL011 base comes from
     // `/chosen/stdout-path` rather than a hard-coded address (Linux
-    // `of_setup_earlycon`). ELF boot passes x0=0 and places the DTB at RAM
-    // start; Linux Image boot passes the DTB physical address in x0.
+    // `of_setup_earlycon`): x0 has its physical address (Linux
+    // booting.rst), or is 0 when QEMU booted the ELF file, and then it is
+    // at the start of RAM.
     let dtb_pa = if dtb_ptr != 0 {
         dtb_ptr
     } else {
-        const DTB_MAGIC_BE: u32 = 0xd00dfeed;
-        // SAFETY: the candidates are in the first RAM gigabyte, which the
-        // boot tables linear-map
-        let magic = |pa: u64| unsafe {
-            ::core::ptr::read_volatile(crate::arch::phys_to_virt(pa) as *const u32)
-        };
-        [0x4000_0000, 0x4008_0000, 0x4400_0000, 0x4800_0000]
-            .into_iter()
-            .chain((0x4200_0000u64..0x6000_0000).step_by(0x1000))
-            .find(|&pa| magic(pa).swap_bytes() == DTB_MAGIC_BE)
-            .unwrap_or(0)
+        qemu_elf_dtb().unwrap_or(0)
     };
-    // SAFETY: either the bootloader's DTB pointer (x0), a scanned RAM
-    // address with valid FDT magic, or 0 (none); linear-mapped by boot tables
+    // SAFETY: the bootloader's DTB pointer (x0) or RAM's start with the
+    // FDT magic there, both linear-mapped by the boot tables; or 0 (none)
     unsafe { dtb::set_boot(dtb_pa) };
 
     let stdout_pl011 = dtb::extract_stdout_pl011();
