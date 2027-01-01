@@ -17,7 +17,8 @@ use crate::drv_abi::{
     hk_netdev_register, hk_netdev_restart, hk_netdev_running, hk_netdev_rx_packet,
     hk_netdev_tx_sent, hk_netdev_unregister, hk_netdev_weak_free, hk_netdev_weak_upgrade,
     hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free,
-    hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
+    hk_skb_head, hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to, hk_skb_put,
+    hk_skb_tx_info,
 };
 use crate::err::{ENOMEM, EOPNOTSUPP, ModResult};
 use crate::try_box;
@@ -156,6 +157,18 @@ impl Skb {
         core::mem::forget(self);
         raw
     }
+
+    pub fn into_raw_pub(self) -> *mut HkSkb {
+        self.into_raw()
+    }
+
+    pub fn as_raw(&self) -> *const HkSkb {
+        self.raw
+    }
+
+    pub fn as_raw_mut(&mut self) -> *mut HkSkb {
+        self.raw
+    }
 }
 
 impl Drop for Skb {
@@ -187,6 +200,21 @@ impl Skb {
     pub fn pad_to(&mut self, len: usize) -> bool {
         // SAFETY: `self.raw` is exclusively owned.
         unsafe { hk_skb_pad_to(self.raw, len) }
+    }
+
+    /// Read the linear head bytes (`headlen`); safe on paged skbs.
+    pub fn head(&self) -> &[u8] {
+        let n = self.tx_info().headlen as usize;
+        if n == 0 {
+            return &[];
+        }
+        // SAFETY: `self.raw` is live and `head()` holds `n` initialized bytes.
+        let p = unsafe { hk_skb_head(self.raw) };
+        if p.is_null() {
+            return &[];
+        }
+        // SAFETY: `p` points to `n` readable bytes for `&self`.
+        unsafe { core::slice::from_raw_parts(p, n) }
     }
 
     /// Its head, for writing: a private copy if a clone shares it (Linux
@@ -330,6 +358,10 @@ impl NetDevBorrow {
         }
     }
 
+    pub fn as_raw(&self) -> *const HkNetDev {
+        self.raw
+    }
+
     pub fn name(&self) -> String {
         let mut buf = [0u8; 32];
         // SAFETY: `self.raw` is live; `buf` is writable.
@@ -351,9 +383,21 @@ unsafe impl Send for NetDevRef {}
 unsafe impl Sync for NetDevRef {}
 
 impl NetDevRef {
+    /// Wrap an owned `*mut HkNetDev` returned by the kernel.
+    ///
+    /// # Safety
+    /// Caller transfers ownership of one strong `Arc<NetDevice>` reference.
+    pub const unsafe fn from_raw(raw: *mut HkNetDev) -> Self {
+        Self { raw }
+    }
+
     pub fn borrow(&self) -> NetDevBorrow {
         // SAFETY: live as long as `self`, as `NetDevBorrow` asks.
         unsafe { NetDevBorrow::from_raw(self.raw) }
+    }
+
+    pub fn as_raw(&self) -> *const HkNetDev {
+        self.raw
     }
 
     pub fn name(&self) -> String {
@@ -725,6 +769,10 @@ impl NetDevRegistration {
             return Err(err);
         }
         Ok(Self { raw })
+    }
+
+    pub fn as_raw(&self) -> *const HkNetDev {
+        self.raw
     }
 
     pub fn name(&self) -> String {

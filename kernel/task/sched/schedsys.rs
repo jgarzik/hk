@@ -294,6 +294,158 @@ pub fn sys_sched_getparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelRes
     Ok(())
 }
 
+/// Minimum `struct sched_attr` size (Linux `SCHED_ATTR_SIZE_VER0`).
+const SCHED_ATTR_SIZE_VER0: u32 = 48;
+/// Version 1 `struct sched_attr` size including uclamp fields (`SCHED_ATTR_SIZE_VER1`).
+const SCHED_ATTR_SIZE_VER1: u32 = 56;
+
+const SCHED_FLAG_RESET_ON_FORK: u64 = 0x01;
+const SCHED_FLAG_KEEP_POLICY: u64 = 0x08;
+const SCHED_FLAG_KEEP_PARAMS: u64 = 0x10;
+const SCHED_FLAG_UTIL_CLAMP_MIN: u64 = 0x20;
+const SCHED_FLAG_UTIL_CLAMP_MAX: u64 = 0x40;
+const SCHED_FLAG_KNOWN: u64 = SCHED_FLAG_RESET_ON_FORK
+    | SCHED_FLAG_KEEP_POLICY
+    | SCHED_FLAG_KEEP_PARAMS
+    | SCHED_FLAG_UTIL_CLAMP_MIN
+    | SCHED_FLAG_UTIL_CLAMP_MAX;
+
+/// Linux `struct sched_attr` (v1, 56 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UserSchedAttr {
+    size: u32,
+    sched_policy: u32,
+    sched_flags: u64,
+    sched_nice: i32,
+    sched_priority: u32,
+    sched_runtime: u64,
+    sched_deadline: u64,
+    sched_period: u64,
+    sched_util_min: u32,
+    sched_util_max: u32,
+}
+crate::pod!(UserSchedAttr {
+    size,
+    sched_policy,
+    sched_flags,
+    sched_nice,
+    sched_priority,
+    sched_runtime,
+    sched_deadline,
+    sched_period,
+    sched_util_min,
+    sched_util_max
+});
+
+/// `sched_setattr(pid, uattr, flags)` (Linux `kernel/sched/syscalls.c`).
+pub fn sys_sched_setattr(pid: i32, uattr: UserPtr<u8>, flags: u32) -> KernelResult<()> {
+    use super::entity::{PRIO_MAX, PRIO_MIN, SCHED_RESET_ON_FORK, is_rt_policy};
+    use crate::uaccess::{copy_struct_from_user, get_user, put_user};
+
+    if uattr.is_null() || pid < 0 || flags != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    let usize_field: u32 = get_user::<u32>(uattr.addr())?;
+    let usize_arg = if usize_field == 0 {
+        SCHED_ATTR_SIZE_VER0
+    } else {
+        usize_field
+    };
+    if usize_arg < SCHED_ATTR_SIZE_VER0 || usize_arg as usize > crate::mm::PAGE_SIZE as usize {
+        let _ = put_user::<u32>(uattr.addr(), SCHED_ATTR_SIZE_VER1);
+        return Err(KernelError::ArgListTooLong);
+    }
+    let mut ua = match copy_struct_from_user::<UserSchedAttr>(uattr.addr(), usize_arg as usize) {
+        Ok(v) => v,
+        Err(None) => {
+            let _ = put_user::<u32>(uattr.addr(), SCHED_ATTR_SIZE_VER1);
+            return Err(KernelError::ArgListTooLong);
+        }
+        Err(Some(e)) => return Err(e.into()),
+    };
+    if ua.sched_flags & !SCHED_FLAG_KNOWN != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    let t = sched_target(i64::from(pid))?;
+    if ua.sched_flags & SCHED_FLAG_KEEP_POLICY != 0 {
+        let cur = super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?;
+        ua.sched_policy = cur as u32;
+    }
+    if ua.sched_flags & SCHED_FLAG_KEEP_PARAMS != 0 {
+        ua.sched_nice = super::core::lookup_task_nice(&t).ok_or(KernelError::NoProcess)?;
+        ua.sched_priority =
+            super::core::lookup_task_rt_priority(&t).ok_or(KernelError::NoProcess)? as u32;
+    }
+
+    let mut policy = ua.sched_policy as i32;
+    if ua.sched_flags & SCHED_FLAG_RESET_ON_FORK != 0 {
+        policy |= SCHED_RESET_ON_FORK;
+    }
+    let prio = i32::try_from(ua.sched_priority).map_err(|_| KernelError::InvalidArgument)?;
+    let attr = SchedAttr::new(policy, prio)?;
+    if !is_rt_policy(policy) && !(PRIO_MIN..=PRIO_MAX).contains(&ua.sched_nice) {
+        return Err(KernelError::InvalidArgument);
+    }
+
+    check_setscheduler(&t, attr, current_euid())?;
+    super::core::set_task_scheduler(&t, attr)?;
+    if !is_rt_policy(policy) && (ua.sched_flags & SCHED_FLAG_KEEP_PARAMS == 0) {
+        set_one_prio(&t, ua.sched_nice, current_euid(), Ok(()))?;
+    }
+    Ok(())
+}
+
+/// `sched_getattr(pid, uattr, size, flags)` (Linux `kernel/sched/syscalls.c`).
+pub fn sys_sched_getattr(pid: i32, uattr: UserPtr<u8>, size: u32, flags: u32) -> KernelResult<()> {
+    use crate::uaccess::copy_to_user;
+    use crate::util::pod::IntoBytes;
+
+    if uattr.is_null()
+        || pid < 0
+        || flags != 0
+        || size < SCHED_ATTR_SIZE_VER0
+        || size as usize > crate::mm::PAGE_SIZE as usize
+    {
+        return Err(KernelError::InvalidArgument);
+    }
+    let t = sched_target(i64::from(pid))?;
+    let policy = super::core::lookup_task_policy(&t).ok_or(KernelError::NoProcess)?;
+    let nice = super::core::lookup_task_nice(&t).ok_or(KernelError::NoProcess)?;
+    let rt_prio = super::core::lookup_task_rt_priority(&t).ok_or(KernelError::NoProcess)?;
+    let reset = t.se.reset_on_fork();
+
+    let copy_len = (size as usize).min(core::mem::size_of::<UserSchedAttr>());
+    let out = UserSchedAttr {
+        size: copy_len as u32,
+        sched_policy: policy as u32,
+        sched_flags: if reset { SCHED_FLAG_RESET_ON_FORK } else { 0 },
+        sched_nice: nice,
+        sched_priority: rt_prio as u32,
+        sched_runtime: 0,
+        sched_deadline: 0,
+        sched_period: 0,
+        sched_util_min: 0,
+        sched_util_max: 1024,
+    };
+    copy_to_user(uattr.addr(), &out.as_bytes()[..copy_len])?;
+    if size as usize > copy_len {
+        let zeros = [0u8; 64];
+        let mut off = copy_len;
+        while off < size as usize {
+            let chunk = (size as usize - off).min(zeros.len());
+            let dst = uattr
+                .addr()
+                .checked_add(off as u64)
+                .ok_or(KernelError::BadAddress)?;
+            copy_to_user(dst, &zeros[..chunk])?;
+            off += chunk;
+        }
+    }
+    Ok(())
+}
+
 /// sched_setparam(2): a new rt priority under the task's own policy
 pub fn sys_sched_setparam(pid: i32, param_ptr: UserPtr<SchedParam>) -> KernelResult<()> {
     do_setscheduler(pid, None, param_ptr)

@@ -270,6 +270,131 @@ if [ -n "${KDIR:-}" ] && [ -n "${CONFIG:-}" ]; then
             cp "$mcache" "$ROOT/lib/modules/$mname.ko"
         fi
     done
+
+    # Stage loadable modules plus their transitive .modinfo dependencies
+    # (in dependency-first order) so differential tests for overlay, bridge,
+    # vxlan, nf_tables, wireguard, sunrpc, nfs, and iscsi_tcp run on Linux too.
+    STAGE_MOD_TREES=(
+        overlay bridge br_netfilter vxlan
+        nf_conntrack nf_tables wireguard
+        sunrpc nfs iscsi_tcp
+    )
+    MISSING_TREES=false
+    for m in "${STAGE_MOD_TREES[@]}"; do
+        if [ ! -f "$KDIR/$m.order" ]; then
+            MISSING_TREES=true
+            break
+        fi
+        while IFS= read -r dep; do
+            [ -z "$dep" ] && continue
+            [ -f "$KDIR/$dep.ko" ] || { MISSING_TREES=true; break 2; }
+        done < "$KDIR/$m.order"
+    done
+
+    if $MISSING_TREES; then
+        exec 8>"$KDIR/.fetch.lock"
+        flock 8
+        SRC_MODS=""
+        MOD_TMP=""
+        if $NATIVE && [ -d "/lib/modules/$KVER/kernel" ]; then
+            SRC_MODS="/lib/modules/$KVER/kernel"
+        else
+            MOD_TMP="$WORK/linux-mod-trees"
+            rm -rf "$MOD_TMP" && mkdir -p "$MOD_TMP"
+            if $USE_APT; then
+                fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb"
+            else
+                fetch_deb "linux-modules-$KVER" "$DEB_ARCH" "$MOD_TMP/linux-modules.deb" "$PKGVER"
+            fi
+            dpkg-deb -x "$MOD_TMP"/linux-modules*.deb "$MOD_TMP/ext"
+            SRC_MODS="$MOD_TMP/ext"
+        fi
+        python3 - "$SRC_MODS" "$KDIR" "$BUILTIN" "${STAGE_MOD_TREES[@]}" <<'PY'
+import pathlib, re, shutil, subprocess, sys
+
+src_root = pathlib.Path(sys.argv[1])
+kdir = pathlib.Path(sys.argv[2])
+builtin_path = pathlib.Path(sys.argv[3])
+roots = sys.argv[4:]
+
+def norm(name: str) -> str:
+    return name.replace("-", "_")
+
+builtin = set()
+if builtin_path.exists():
+    for line in builtin_path.read_text(errors="ignore").splitlines():
+        s = line.strip()
+        if s:
+            builtin.add(norm(pathlib.Path(s).stem))
+
+index = {}
+for p in src_root.rglob("*.ko*"):
+    name = p.name
+    for suf in (".ko.zst", ".ko.xz", ".ko"):
+        if name.endswith(suf):
+            index.setdefault(norm(name[: -len(suf)]), p)
+            break
+
+def extract_ko(mod: str) -> pathlib.Path | None:
+    key = norm(mod)
+    dst = kdir / f"{key}.ko"
+    if dst.exists():
+        return dst
+    src = index.get(key)
+    if src is None:
+        return None
+    tmp = kdir / f"{key}.ko.tmp"
+    if src.name.endswith(".zst"):
+        with open(tmp, "wb") as out:
+            subprocess.run(["zstd", "-dcq", str(src)], stdout=out, check=True)
+    elif src.name.endswith(".xz"):
+        with open(tmp, "wb") as out:
+            subprocess.run(["xz", "-dc", str(src)], stdout=out, check=True)
+    else:
+        shutil.copyfile(src, tmp)
+    tmp.replace(dst)
+    return dst
+
+def deps_of(ko: pathlib.Path) -> list[str]:
+    data = ko.read_bytes()
+    m = re.search(rb"(?:\x00|^)depends=([^\x00]*)\x00", data)
+    if not m or not m.group(1):
+        return []
+    return [d for d in m.group(1).decode("ascii", "ignore").split(",") if d]
+
+for root in roots:
+    order = []
+    seen = set()
+    def visit(mod: str):
+        key = norm(mod)
+        if key in seen or key in builtin:
+            return
+        seen.add(key)
+        ko = extract_ko(key)
+        if ko is None:
+            return
+        for d in deps_of(ko):
+            visit(d)
+        order.append(key)
+    visit(root)
+    tmp = kdir / f"{norm(root)}.order.tmp"
+    tmp.write_text("".join(f"{m}\n" for m in order))
+    tmp.replace(kdir / f"{norm(root)}.order")
+PY
+        [ -n "$MOD_TMP" ] && rm -rf "$MOD_TMP"
+        exec 8>&-
+    fi
+
+    mkdir -p "$ROOT/lib/modules"
+    for m in "${STAGE_MOD_TREES[@]}"; do
+        if [ -f "$KDIR/$m.order" ]; then
+            cp "$KDIR/$m.order" "$ROOT/lib/modules/$m.order"
+            while IFS= read -r dep; do
+                [ -z "$dep" ] && continue
+                [ -f "$KDIR/$dep.ko" ] && cp "$KDIR/$dep.ko" "$ROOT/lib/modules/$dep.ko"
+            done < "$KDIR/$m.order"
+        fi
+    done
 fi
 
 tools/cpio-test.sh tree "$ROOT"

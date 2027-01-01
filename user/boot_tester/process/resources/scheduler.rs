@@ -5,13 +5,13 @@ use crate::helpers::{print, print_num, println};
 use crate::path::Path;
 use hk_syscall::{
     IOPRIO_CLASS_BE, IOPRIO_CLASS_IDLE, IOPRIO_WHO_PGRP, IOPRIO_WHO_PROCESS, PRIO_PROCESS,
-    SCHED_FIFO, SCHED_NORMAL, SYS_SCHED_GETPARAM, SYS_SCHED_RR_GET_INTERVAL, SYS_SCHED_SETPARAM,
-    SYS_SCHED_SETSCHEDULER, SchedParam, Timespec, ioprio_prio_value, sys_exit, sys_fork,
-    sys_getcpu, sys_getppid, sys_getpriority, sys_ioprio_get, sys_ioprio_set,
+    SCHED_FIFO, SCHED_IDLE, SCHED_NORMAL, SYS_SCHED_GETPARAM, SYS_SCHED_RR_GET_INTERVAL,
+    SYS_SCHED_SETPARAM, SYS_SCHED_SETSCHEDULER, SchedAttr, SchedParam, Timespec, ioprio_prio_value,
+    sys_exit, sys_fork, sys_getcpu, sys_getppid, sys_getpriority, sys_ioprio_get, sys_ioprio_set,
     sys_sched_get_priority_max, sys_sched_get_priority_min, sys_sched_getaffinity,
-    sys_sched_getparam, sys_sched_getscheduler, sys_sched_rr_get_interval, sys_sched_setaffinity,
-    sys_sched_setscheduler, sys_setpgid, sys_setpriority, sys_setresgid, sys_setresuid, sys_wait4,
-    syscall6,
+    sys_sched_getattr, sys_sched_getparam, sys_sched_getscheduler, sys_sched_rr_get_interval,
+    sys_sched_setaffinity, sys_sched_setattr, sys_sched_setscheduler, sys_setpgid, sys_setpriority,
+    sys_setresgid, sys_setresuid, sys_wait4, syscall6,
 };
 
 const ESRCH: i64 = -3;
@@ -36,6 +36,7 @@ pub fn run_tests() {
     report_r(b"SCHED_GETPARAM_ERRNO", getparam_errno());
     report_r(b"SCHED_SETSCHEDULER_ERRNO", setscheduler_errno());
     report_r(b"SCHED_SETSCHEDULER_PRIO_PERM", setscheduler_prio_perm());
+    report_r(b"SCHED_SETATTR_GETATTR", sched_setattr_getattr());
     report_r(b"SCHED_AFFINITY_NEG_PID", sched_affinity_neg_pid());
     report_r(b"SCHED_PRIORITY_MIN_MAX", sched_priority_min_max());
     report_r(b"IOPRIO_UNSET", ioprio_unset());
@@ -667,4 +668,60 @@ fn setscheduler_prio_perm() -> R {
     let r = sys_wait4(pid, Some(&mut st), 0, None);
     check(b"wait", r == pid, r)?;
     check(b"case", st == 0, i64::from(st >> 8))
+}
+
+/// `sched_setattr(2)` and `sched_getattr(2)`: set SCHED_IDLE + restore SCHED_NORMAL + nice.
+fn sched_setattr_getattr() -> R {
+    let mut got = SchedAttr::default();
+    let sz = core::mem::size_of::<SchedAttr>() as u32;
+    let r = sys_sched_getattr(0, &mut got, sz, 0);
+    check(b"getattr init", r == 0 && got.size >= 48, r)?;
+
+    let idle = SchedAttr {
+        size: sz,
+        sched_policy: SCHED_IDLE as u32,
+        sched_flags: 0,
+        sched_nice: 0,
+        sched_priority: 0,
+        ..SchedAttr::default()
+    };
+    let r = sys_sched_setattr(0, &idle, 0);
+    check(b"setattr idle", r == 0, r)?;
+    let r = sys_sched_getattr(0, &mut got, sz, 0);
+    check(
+        b"getattr idle",
+        r == 0 && got.sched_policy == SCHED_IDLE as u32,
+        i64::from(got.sched_policy),
+    )?;
+
+    let normal = SchedAttr {
+        size: sz,
+        sched_policy: SCHED_NORMAL as u32,
+        sched_flags: 0,
+        sched_nice: 5,
+        sched_priority: 0,
+        ..SchedAttr::default()
+    };
+    let r = sys_sched_setattr(0, &normal, 0);
+    check(b"setattr normal+nice", r == 0, r)?;
+    let r = sys_sched_getattr(0, &mut got, sz, 0);
+    check(
+        b"getattr normal+nice",
+        r == 0 && got.sched_policy == SCHED_NORMAL as u32 && got.sched_nice == 5,
+        i64::from(got.sched_nice),
+    )?;
+
+    let restore = SchedAttr {
+        size: sz,
+        sched_policy: SCHED_NORMAL as u32,
+        sched_nice: 0,
+        ..SchedAttr::default()
+    };
+    let r = sys_sched_setattr(0, &restore, 0);
+    check(b"restore normal", r == 0, r)?;
+
+    let r = sys_sched_setattr(0, &restore, 1);
+    check(b"bad flags", r == EINVAL, r)?;
+    let r = sys_sched_getattr(0, &mut got, 16, 0);
+    check(b"short size", r == EINVAL, r)
 }

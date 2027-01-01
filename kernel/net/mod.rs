@@ -52,6 +52,7 @@ pub mod inet;
 pub mod inet6;
 pub mod mib;
 pub mod msg;
+pub mod netfilter;
 pub mod netlink;
 pub mod packet;
 pub mod proc;

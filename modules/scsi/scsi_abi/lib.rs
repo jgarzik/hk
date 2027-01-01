@@ -531,6 +531,8 @@ macro_rules! scsi_syms {
                 host: *mut $crate::HkScsiHost,
                 parent: *const $crate::__hk_mod::drv_abi::HkDevice,
             ) -> i32;
+            unsafe fn hk_scsi_host_no(host: *const $crate::HkScsiHost) -> u32;
+            unsafe fn hk_scsi_host_dev(host: *const $crate::HkScsiHost) -> *const $crate::__hk_mod::drv_abi::HkDevice;
             unsafe fn hk_scsi_host_scan(host: *mut $crate::HkScsiHost) -> i32;
             unsafe fn hk_scsi_host_remove(host: *mut $crate::HkScsiHost);
             unsafe fn hk_scsi_host_put(host: *mut $crate::HkScsiHost);

@@ -122,7 +122,7 @@ impl PktCb {
 pub(super) fn csum_status(t: &Tap<'_>) -> u32 {
     match t.ip_summed {
         Summed::Partial(_) => TP_STATUS_CSUMNOTREADY,
-        Summed::None => 0,
+        Summed::None | Summed::Unnecessary => 0,
     }
 }
 

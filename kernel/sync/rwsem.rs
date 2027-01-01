@@ -627,7 +627,7 @@ impl<T: ?Sized> RwSem<T> {
     /// Shared acquire with an explicit lockdep nesting subclass
     /// (Linux `down_read_nested`).
     #[track_caller]
-    fn down_read_nested(&self, subclass: u8) {
+    pub(crate) fn down_read_nested(&self, subclass: u8) {
         might_sleep();
         let at = core::panic::Location::caller();
         lockdep::sleep_check(self.addr(), self.class, subclass, at);
@@ -657,7 +657,7 @@ impl<T: ?Sized> RwSem<T> {
     /// Exclusive acquire with an explicit lockdep nesting subclass
     /// (Linux `down_write_nested`).
     #[track_caller]
-    fn down_write_nested(&self, subclass: u8) {
+    pub(crate) fn down_write_nested(&self, subclass: u8) {
         might_sleep();
         let at = core::panic::Location::caller();
         lockdep::sleep_check(self.addr(), self.class, subclass, at);

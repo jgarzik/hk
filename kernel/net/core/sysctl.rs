@@ -661,11 +661,44 @@ pub struct DevDir {
     pub ctls: &'static [DevCtl],
 }
 
-/// A network sysctl file: a namespace-wide one, or one of a per-device
-/// directory with what that directory stands for
+/// A dynamically registered integer network sysctl (for loadable `.ko`
+/// modules such as `br_netfilter.ko`).
+pub struct DynNetCtl {
+    pub path: String,
+    pub mode: u16,
+    val: AtomicI32,
+    lo: i32,
+    hi: i32,
+    gone: AtomicBool,
+}
+
+impl DynNetCtl {
+    pub fn get(&self) -> i32 {
+        self.val.load(Ordering::Acquire)
+    }
+
+    pub fn is_gone(&self) -> bool {
+        self.gone.load(Ordering::Acquire)
+    }
+
+    fn read(&self) -> crate::sysctl::CtlVal {
+        crate::sysctl::CtlVal::Ints(vec![i64::from(self.val.load(Ordering::Acquire))])
+    }
+
+    fn store_ints(&self, v: &[i64]) -> Result<(), KernelError> {
+        let x = v.first().copied().ok_or(KernelError::InvalidArgument)?;
+        range(x, i64::from(self.lo), i64::from(self.hi))?;
+        self.val.store(x as i32, Ordering::Release);
+        Ok(())
+    }
+}
+
+/// A network sysctl file: a namespace-wide one, a dynamic module sysctl,
+/// or one of a per-device directory with what that directory stands for
 #[derive(Clone)]
 pub enum CtlRef {
     Net(&'static NetCtl),
+    Dyn(Arc<DynNetCtl>),
     Dev(&'static DevCtl, Sel),
 }
 
@@ -674,6 +707,7 @@ impl CtlRef {
     pub fn mode_in(&self, net: &NetNamespace) -> u16 {
         match self {
             Self::Net(c) => c.mode_in(net),
+            Self::Dyn(c) => c.mode,
             Self::Dev(c, _) => c.mode,
         }
     }
@@ -683,15 +717,25 @@ impl CtlRef {
         matches!(self, Self::Net(c) if c.is_text())
     }
 
-    /// A device's file whose device was unregistered or renamed
+    /// A device's or dynamic module's file that was unregistered
     pub fn gone(&self) -> bool {
-        matches!(self, Self::Dev(_, s) if s.gone())
+        match self {
+            Self::Dev(_, s) => s.gone(),
+            Self::Dyn(c) => c.is_gone(),
+            Self::Net(_) => false,
+        }
     }
 
     /// In use in `net`
     pub fn grab(&self) -> Result<CtlGrab, KernelError> {
         Ok(match self {
             Self::Net(c) => CtlGrab::Net(c),
+            Self::Dyn(c) => {
+                if c.is_gone() {
+                    return Err(KernelError::NotFound);
+                }
+                CtlGrab::Dyn(Arc::clone(c))
+            }
             Self::Dev(c, s) => CtlGrab::Dev(c, s.grab()?),
         })
     }
@@ -700,6 +744,7 @@ impl CtlRef {
 /// A [`CtlRef`] in use
 pub enum CtlGrab {
     Net(&'static NetCtl),
+    Dyn(Arc<DynNetCtl>),
     Dev(&'static DevCtl, Target),
 }
 
@@ -707,6 +752,7 @@ impl CtlGrab {
     pub fn read(&self, n: &NetNamespace) -> crate::sysctl::CtlVal {
         match self {
             Self::Net(c) => c.read(n),
+            Self::Dyn(c) => c.read(),
             Self::Dev(c, t) => crate::sysctl::CtlVal::Ints((c.show)(n, t)),
         }
     }
@@ -714,6 +760,7 @@ impl CtlGrab {
     pub fn store_ints(&self, n: &NetNamespace, v: &[i64]) -> Result<(), KernelError> {
         match self {
             Self::Net(c) => c.store_ints(n, v),
+            Self::Dyn(c) => c.store_ints(v),
             Self::Dev(c, t) => (c.store)(n, t, v),
         }
     }
@@ -721,7 +768,7 @@ impl CtlGrab {
     pub fn store_text(&self, n: &NetNamespace, s: &str) -> Result<(), KernelError> {
         match self {
             Self::Net(c) => c.store_text(n, s),
-            Self::Dev(..) => Err(KernelError::InvalidArgument),
+            Self::Dyn(..) | Self::Dev(..) => Err(KernelError::InvalidArgument),
         }
     }
 }
@@ -850,6 +897,46 @@ static CORE_INIT_CTLS: &[NetCtl] = &[
 static NET_TABLES: SpinRwLock<[Option<&'static [NetCtl]>; 8]> = SpinRwLock::new([None; 8]);
 static INIT_TABLES: SpinRwLock<[Option<&'static [NetCtl]>; 8]> = SpinRwLock::new([None; 8]);
 static DEV_DIR_TABLE: SpinRwLock<[Option<&'static DevDir>; 8]> = SpinRwLock::new([None; 8]);
+static DYN_NET_CTLS: crate::sync::RwSem<Vec<Arc<DynNetCtl>>> = crate::sync::RwSem::new(Vec::new());
+
+/// Register a dynamic integer sysctl under `/proc/sys/net/...` (e.g.
+/// `"net/bridge/bridge-nf-call-iptables"`).
+pub fn register_dyn_int(
+    path: String,
+    default: i32,
+    lo: i32,
+    hi: i32,
+) -> Result<Arc<DynNetCtl>, KernelError> {
+    let ctl = crate::util::kalloc::try_arc(DynNetCtl {
+        path,
+        mode: 0o644,
+        val: AtomicI32::new(default),
+        lo,
+        hi,
+        gone: AtomicBool::new(false),
+    })?;
+    let mut g = DYN_NET_CTLS.write();
+    if g.iter().any(|c| c.path == ctl.path) {
+        return Err(KernelError::AlreadyExists);
+    }
+    g.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    g.push(Arc::clone(&ctl));
+    Ok(ctl)
+}
+
+/// Unregister a dynamic integer sysctl previously registered via [`register_dyn_int`].
+pub fn unregister_dyn_int(ctl: &Arc<DynNetCtl>) {
+    ctl.gone.store(true, Ordering::Release);
+    let mut g = DYN_NET_CTLS.write();
+    if let Some(pos) = g.iter().position(|c| Arc::ptr_eq(c, ctl)) {
+        g.remove(pos);
+    }
+}
+
+/// Snapshot of currently registered dynamic module net sysctls.
+pub fn dyn_registered() -> Vec<Arc<DynNetCtl>> {
+    DYN_NET_CTLS.read().clone()
+}
 
 /// Register a per-namespace sysctl table (idempotent by slice pointer).
 pub fn register_table(table: &'static [NetCtl]) {

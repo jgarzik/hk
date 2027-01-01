@@ -1,0 +1,17 @@
+[package]
+name = "hk-mod-bridge"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loadable IEEE 802.1D Ethernet bridge module (bridge.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

@@ -71,6 +71,21 @@ pub unsafe extern "C" fn hk_skb_data(skb: *const HkSkb) -> *const u8 {
 }
 export_symbol!(hk_skb_data);
 
+/// Return a pointer to the linear head bytes of `skb` (`HkSkbTx::headlen`
+/// bytes); safe on paged skbs where [`hk_skb_data`] would panic.
+///
+/// # Safety
+/// `skb` must be a valid `*const HkSkb`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_skb_head(skb: *const HkSkb) -> *const u8 {
+    if skb.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: caller contract.
+    unsafe { &*skb.cast::<SkBuff>() }.head().as_ptr()
+}
+export_symbol!(hk_skb_head);
+
 /// Return the packet length in bytes of `skb`.
 ///
 /// # Safety
@@ -971,3 +986,33 @@ pub unsafe extern "C" fn hk_napi_destroy(napi: *mut HkNapi) {
     }
 }
 export_symbol!(hk_napi_destroy);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::alloc::page_alloc::Gfp;
+    use crate::mm::alloc::page_frag::PageFrag;
+
+    #[test]
+    fn skb_head_handles_paged_skbs_without_panicking() {
+        let mut skb = SkBuff::alloc(0, 16, Gfp::KERNEL).expect("alloc skb");
+        skb.put(4)
+            .expect("put header")
+            .copy_from_slice(&[0x45, 0x00, 0x00, 0x28]);
+        let mut pf = PageFrag::new();
+        assert!(skb.append_frags(&mut pf, b"paged-tcp-payload"));
+        assert!(skb.len() > skb.headlen());
+
+        let raw = core::ptr::from_ref(skb.as_ref()).cast::<HkSkb>();
+        // SAFETY: `raw` points to the live `skb` above.
+        let head_ptr = unsafe { hk_skb_head(raw) };
+        let mut tx = HkSkbTx::default();
+        // SAFETY: `raw` is live and `tx` is writable.
+        unsafe { hk_skb_tx_info(raw, &raw mut tx) };
+        assert_eq!(tx.headlen, 4);
+        assert!(!head_ptr.is_null());
+        // SAFETY: `head_ptr` points to `tx.headlen` initialized bytes.
+        let head = unsafe { core::slice::from_raw_parts(head_ptr, tx.headlen as usize) };
+        assert_eq!(head, &[0x45, 0x00, 0x00, 0x28]);
+    }
+}

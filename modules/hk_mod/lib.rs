@@ -35,8 +35,10 @@ pub mod hash;
 pub mod input;
 pub mod ioport;
 pub mod irq;
+pub mod ksock;
 pub mod kstrtox;
 pub mod net;
+pub mod net_ext;
 pub mod pci;
 pub mod pod;
 pub mod string;
@@ -242,6 +244,11 @@ impl<T: Send> ModuleSlot<T> {
     pub fn store(&self, state: T) {
         let old = self.with_lock(|slot| slot.replace(state));
         drop(old);
+    }
+
+    /// Borrow the stored state briefly under the internal spinlock.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.with_lock(|slot| slot.as_ref().map(f))
     }
 
     /// Take and drop the stored module registration state outside the lock.

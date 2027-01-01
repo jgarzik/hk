@@ -276,6 +276,24 @@ pub struct HkInputDev {
     _opaque: [u8; 0],
 }
 
+/// Opaque borrowed netlink socket (`&NlSock`) passed to netlink handlers.
+#[repr(C)]
+pub struct HkNlSock {
+    _opaque: [u8; 0],
+}
+
+/// Opaque owned kernel socket (`Arc<dyn ProtoOps>`).
+#[repr(C)]
+pub struct HkKSock {
+    _opaque: [u8; 0],
+}
+
+/// Opaque owned dynamic integer network sysctl (`Arc<DynNetCtl>`).
+#[repr(C)]
+pub struct HkNetSysctl {
+    _opaque: [u8; 0],
+}
+
 // ============================================================================
 // Constants
 // ============================================================================
@@ -981,6 +999,182 @@ pub struct HkBootFbInfo {
 pub struct HkDrmDev {
     _opaque: [u8; 0],
 }
+
+// ============================================================================
+// Virtual netdev, RTNL link ops, Netfilter, Genetlink, UDP encap, iSCSI NL
+// ============================================================================
+
+/// Receive handler return values (Linux `rx_handler_result_t`).
+pub const HK_RX_HANDLER_CONSUMED: u32 = 0;
+pub const HK_RX_HANDLER_ANOTHER: u32 = 1;
+pub const HK_RX_HANDLER_PASS: u32 = 2;
+
+/// Virtual link-layer header type for [`HkVirtNetDevOps::link_type`].
+pub const HK_LINK_INFO_ETHER: u8 = 0;
+pub const HK_LINK_INFO_NONE: u8 = 1;
+
+/// Netfilter protocol families (Linux `NFPROTO_*`).
+pub const HK_NFPROTO_INET: u8 = 1;
+pub const HK_NFPROTO_IPV4: u8 = 2;
+pub const HK_NFPROTO_ARP: u8 = 3;
+pub const HK_NFPROTO_BRIDGE: u8 = 7;
+pub const HK_NFPROTO_IPV6: u8 = 10;
+
+/// Netfilter hook points (Linux `NF_INET_*` / `NF_BR_*`).
+pub const HK_NF_INET_PRE_ROUTING: u8 = 0;
+pub const HK_NF_INET_LOCAL_IN: u8 = 1;
+pub const HK_NF_INET_FORWARD: u8 = 2;
+pub const HK_NF_INET_LOCAL_OUT: u8 = 3;
+pub const HK_NF_INET_POST_ROUTING: u8 = 4;
+
+/// Netfilter verdicts (Linux `NF_*`).
+pub const HK_NF_DROP: u32 = 0;
+pub const HK_NF_ACCEPT: u32 = 1;
+pub const HK_NF_STOLEN: u32 = 2;
+
+/// Per-skb conntrack state tags.
+pub const HK_NF_CT_NONE: u8 = 0;
+pub const HK_NF_CT_NEW: u8 = 1;
+pub const HK_NF_CT_ESTABLISHED: u8 = 2;
+pub const HK_NF_CT_RELATED: u8 = 3;
+pub const HK_NF_CT_INVALID: u8 = 4;
+
+/// Genetlink operation capability flags (Linux `GENL_*`).
+pub const HK_GENL_CMD_CAP_DO: u32 = 0x02;
+pub const HK_GENL_CMD_CAP_DUMP: u32 = 0x04;
+pub const HK_GENL_UNS_ADMIN_PERM: u32 = 0x10;
+
+/// Context passed to a registered Netfilter hook callback.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkNfHookState {
+    pub pf: u8,
+    pub hook: u8,
+    pub _pad: [u8; 2],
+    pub netns_id: u64,
+    pub in_ifindex: u32,
+    pub out_ifindex: u32,
+    pub in_dev: *const HkNetDev,
+    pub out_dev: *const HkNetDev,
+}
+
+/// Netfilter hook callback signature.
+pub type HkNfHookFn =
+    extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb, state: *const HkNfHookState) -> u32;
+
+/// `NETLINK_NETFILTER` subsystem handler callback signature.
+pub type HkNfnlHandlerFn = extern "C" fn(
+    ctx: *mut c_void,
+    nl_sock: *const HkNlSock,
+    netns_id: u64,
+    portid: u32,
+    data: *const u8,
+    len: usize,
+) -> i32;
+
+/// `NETLINK_ISCSI` kernel handler callback signature.
+pub type HkIscsiNlFn = extern "C" fn(
+    ctx: *mut c_void,
+    nl_sock: *const HkNlSock,
+    netns_id: u64,
+    portid: u32,
+    data: *const u8,
+    len: usize,
+) -> i32;
+
+/// Port receive handler callback (Linux `rx_handler_func_t`).
+pub type HkRxHandlerFn = unsafe extern "C" fn(ctx: *mut c_void, skb: *mut HkSkb) -> u32;
+
+/// Kernel UDP encapsulation receive callback (`vxlan`, `wireguard`).
+pub type HkUdpEncapFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    skb: *mut HkSkb,
+    src_family: u16,
+    src_addr: *const u8,
+    src_port: u16,
+    dst_addr: *const u8,
+    dst_port: u16,
+) -> i32;
+
+/// Dynamic RTNL link kind operations (Linux `struct rtnl_link_ops`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkRtnlLinkOps {
+    pub ctx: *mut c_void,
+    /// Allocate a virtual `NetDevice` (without registering it; RTNL is held).
+    /// Must store the owned `*mut HkNetDev` (from `hk_netdev_alloc_rtnl`) into
+    /// `*dev_out` and return 0, or return negative errno.
+    pub newlink: unsafe extern "C" fn(
+        ctx: *mut c_void,
+        netns_id: u64,
+        name: *const u8,
+        name_len: usize,
+        mac: *const u8,
+        has_mac: bool,
+        info_data: *const u8,
+        info_data_len: usize,
+        dev_out: *mut *mut HkNetDev,
+    ) -> i32,
+    /// Optional `RTM_NEWLINK` `IFLA_INFO_DATA` update on an existing link.
+    pub changelink: Option<
+        unsafe extern "C" fn(
+            ctx: *mut c_void,
+            dev: *const HkNetDev,
+            info_data: *const u8,
+            info_data_len: usize,
+        ) -> i32,
+    >,
+    /// Optional `RTM_DELLINK` pre-unregister notification under RTNL.
+    pub dellink: Option<unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev)>,
+}
+
+/// Extended operations table for a loadable virtual network device (`bridge`,
+/// `vxlan`, `wireguard`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HkVirtNetDevOps {
+    pub ops: HkNetDevOps,
+    pub link_kind: *const u8,
+    pub link_kind_len: usize,
+    /// `HK_LINK_INFO_ETHER` or `HK_LINK_INFO_NONE`.
+    pub link_type: u8,
+    pub _pad: [u8; 7],
+    pub add_slave: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev, slave: *const HkNetDev) -> i32,
+    >,
+    pub del_slave: Option<
+        unsafe extern "C" fn(ctx: *mut c_void, dev: *const HkNetDev, slave: *const HkNetDev) -> i32,
+    >,
+    /// Optional callback writing `IFLA_INFO_DATA` attribute bytes into `buf[..cap]`,
+    /// returning the number of bytes written.
+    pub fill_link_info:
+        Option<unsafe extern "C" fn(ctx: *mut c_void, buf: *mut u8, cap: usize) -> usize>,
+}
+
+/// Generic netlink command descriptor for a dynamic family.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkGenlOp {
+    pub cmd: u8,
+    pub _pad: [u8; 3],
+    pub flags: u32,
+}
+
+/// Generic netlink handler callback for a dynamic module family.
+///
+/// Return `0` on success (kernel sends ACK if `NLM_F_ACK`), `> 0` if a dump
+/// was completed/started (suppressing extra ACK), or `< 0` for negative errno.
+pub type HkGenlHandlerFn = unsafe extern "C" fn(
+    ctx: *mut c_void,
+    nl_sock: *const HkNlSock,
+    netns_id: u64,
+    portid: u32,
+    seq: u32,
+    cmd: u8,
+    nl_flags: u16,
+    attrs: *const u8,
+    attrs_len: usize,
+) -> i32;
 
 /// 2D rectangle in framebuffer pixel coordinates.
 #[repr(C)]

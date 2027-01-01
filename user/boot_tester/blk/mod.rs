@@ -12,6 +12,7 @@ mod dio_stack;
 mod dioalign;
 mod disk;
 pub(crate) mod dsync;
+mod iscsi;
 mod limits;
 mod mmap_dirty;
 mod nvme;
@@ -42,5 +43,6 @@ pub fn run_tests() {
 pub fn drivers() {
     ahci::run_tests();
     scsi::run_tests();
+    iscsi::run_tests();
     nvme::run_tests();
 }

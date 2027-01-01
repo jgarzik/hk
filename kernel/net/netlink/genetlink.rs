@@ -196,23 +196,82 @@ impl GenlFamily {
     }
 }
 
+/// A dynamic generic netlink family registered by a loadable `.ko` module.
+pub struct DynGenlFamily {
+    pub name: alloc::string::String,
+    pub version: u8,
+    pub id: u16,
+    pub mcgrp_offset: u32,
+    pub ops: Vec<hk_abi::drv::HkGenlOp>,
+    pub mcast_groups: Vec<alloc::string::String>,
+    pub handler: hk_abi::drv::HkGenlHandlerFn,
+    pub ctx: *mut core::ffi::c_void,
+}
+
+// SAFETY: module callback pointers stay valid until `unregister_dynamic`.
+unsafe impl Send for DynGenlFamily {}
+// SAFETY: handler synchronizes internally.
+unsafe impl Sync for DynGenlFamily {}
+
+#[derive(Clone)]
+enum FamilyRef {
+    Static(&'static GenlFamily),
+    Dynamic(Arc<DynGenlFamily>),
+}
+
+impl FamilyRef {
+    fn id(&self) -> u16 {
+        match self {
+            Self::Static(f) => f.id(),
+            Self::Dynamic(f) => f.id,
+        }
+    }
+
+    fn name(&self) -> &str {
+        match self {
+            Self::Static(f) => f.name,
+            Self::Dynamic(f) => &f.name,
+        }
+    }
+
+    fn version(&self) -> u8 {
+        match self {
+            Self::Static(f) => f.version,
+            Self::Dynamic(f) => f.version,
+        }
+    }
+
+    fn owns_group(&self, group: u32) -> bool {
+        match self {
+            Self::Static(f) => (0..f.mcast_groups.len()).any(|i| f.group(i) == group),
+            Self::Dynamic(f) => {
+                let n = f.mcast_groups.len() as u32;
+                group >= f.mcgrp_offset && group < f.mcgrp_offset + n
+            }
+        }
+    }
+}
+
 /// The families, by number, and the groups taken (Linux genl_fam_idr
 /// and mc_groups, under cb_lock)
 struct Families {
-    v: Vec<&'static GenlFamily>,
+    v: Vec<FamilyRef>,
     groups: u64,
+    next_id: u16,
 }
 
-/// Families are never unregistered, so what is found stays after the
-/// lock is dropped
 static FAMILIES: RwSem<Families> = RwSem::new(Families {
     v: Vec::new(),
     // 0 and 1, and those of numbers with a fixed family
     groups: 0x3 | 0x7 << GENL_ID_CTRL,
+    next_id: GENL_START_ALLOC,
 });
 
 /// `n` free groups in a row; the socket has 64
 fn free_groups(used: u64, n: usize) -> Option<u32> {
+    if n == 0 {
+        return Some(0);
+    }
     let want = 1u64.checked_shl(n as u32)?.wrapping_sub(1);
     (0..=64 - n as u32).find(|&i| used & (want << i) == 0)
 }
@@ -220,26 +279,81 @@ fn free_groups(used: u64, n: usize) -> Option<u32> {
 /// Linux genl_register_family
 pub fn register(fam: &'static GenlFamily) -> Result<(), KernelError> {
     let mut f = FAMILIES.write();
-    if f.v.iter().any(|o| o.name == fam.name) {
+    if f.v.iter().any(|o| o.name() == fam.name) {
         return Err(KernelError::AlreadyExists);
     }
     let (id, first) = if core::ptr::eq(fam, &raw const CTRL_FAMILY) {
         (GENL_ID_CTRL, GENL_ID_CTRL.into())
     } else {
-        let last = f.v.last().map_or(0, |o| o.id());
         let n = fam.mcast_groups.len();
         let first = free_groups(f.groups, n).ok_or(KernelError::OutOfMemory)?;
-        f.groups |= ((1 << n) - 1) << first;
-        ((last + 1).max(GENL_START_ALLOC), first)
+        if n > 0 {
+            f.groups |= ((1u64 << n) - 1) << first;
+        }
+        let id = f.next_id;
+        if id > GENL_MAX_ID {
+            return Err(KernelError::NoSpace);
+        }
+        f.next_id = id + 1;
+        (id, first)
     };
-    if id > GENL_MAX_ID {
-        return Err(KernelError::NoSpace);
-    }
     f.v.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
     fam.id.store(id, Ordering::Relaxed);
     fam.mcgrp_offset.store(first, Ordering::Relaxed);
-    f.v.push(fam);
+    f.v.push(FamilyRef::Static(fam));
     Ok(())
+}
+
+/// Register a dynamic generic netlink family from a loadable `.ko` module.
+pub fn register_dynamic(
+    name: alloc::string::String,
+    version: u8,
+    ops: Vec<hk_abi::drv::HkGenlOp>,
+    mcast_groups: Vec<alloc::string::String>,
+    handler: hk_abi::drv::HkGenlHandlerFn,
+    ctx: *mut core::ffi::c_void,
+) -> Result<(u16, u32), KernelError> {
+    let mut f = FAMILIES.write();
+    if f.v.iter().any(|o| o.name() == name) {
+        return Err(KernelError::AlreadyExists);
+    }
+    let n = mcast_groups.len();
+    let first = free_groups(f.groups, n).ok_or(KernelError::OutOfMemory)?;
+    let id = f.next_id;
+    if id > GENL_MAX_ID {
+        return Err(KernelError::NoSpace);
+    }
+    let dyn_fam = crate::util::kalloc::try_arc(DynGenlFamily {
+        name,
+        version,
+        id,
+        mcgrp_offset: first,
+        ops,
+        mcast_groups,
+        handler,
+        ctx,
+    })?;
+    f.v.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    if n > 0 {
+        f.groups |= ((1u64 << n) - 1) << first;
+    }
+    f.next_id = id + 1;
+    f.v.push(FamilyRef::Dynamic(dyn_fam));
+    Ok((id, first))
+}
+
+/// Unregister a dynamic generic netlink family by its family ID.
+pub fn unregister_dynamic(id: u16) {
+    let mut f = FAMILIES.write();
+    let Some(pos) = f.v.iter().position(|o| o.id() == id) else {
+        return;
+    };
+    if let FamilyRef::Dynamic(d) = f.v.remove(pos) {
+        let n = d.mcast_groups.len();
+        if n > 0 {
+            f.groups &= !(((1u64 << n) - 1) << d.mcgrp_offset);
+        }
+    }
 }
 
 /// Register the controller, before any other family (Linux genl_init)
@@ -247,13 +361,13 @@ pub fn init() {
     register(&CTRL_FAMILY).expect("the first family");
 }
 
-fn find(f: impl Fn(&GenlFamily) -> bool) -> Option<&'static GenlFamily> {
-    FAMILIES.read().v.iter().copied().find(|x| f(x))
+fn find(f: impl Fn(&FamilyRef) -> bool) -> Option<FamilyRef> {
+    FAMILIES.read().v.iter().find(|x| f(x)).cloned()
 }
 
 /// A family owns multicast group `group` (Linux genl_bind)
 pub fn owns_group(group: u32) -> bool {
-    find(|f| (0..f.mcast_groups.len()).any(|i| f.group(i) == group)).is_some()
+    find(|f| f.owns_group(group)).is_some()
 }
 
 /// Kernel receiver for NETLINK_GENERIC (Linux genl_rcv)
@@ -293,28 +407,75 @@ fn rcv_msg(
     let fam = find(|f| f.id() == h.ty).ok_or(KernelError::NotFound)?;
     let p = &msg[NLMSG_HDRLEN..];
     let gh = GenlHdr::parse(p).ok_or(KernelError::InvalidArgument)?;
-    header_check(fam, h, gh, ext)?;
-    let dump = h.flags & NLM_F_DUMP == NLM_F_DUMP;
-    let op = fam.op(gh.cmd.into());
-    let (pol, level) = match op {
-        Some(o) if dump => (o.dumpit, STRICT),
-        Some(o) => (o.doit, o.level),
-        None => (None, STRICT),
-    };
-    let (Some(op), Some(pol)) = (op, pol) else {
-        return Err(KernelError::OperationNotSupported);
-    };
-    if op.flags & GENL_UNS_ADMIN_PERM != 0 && !sk.net_capable(crate::task::CAP_NET_ADMIN, explicit)
-    {
-        return Err(KernelError::NotPermitted);
+    match fam {
+        FamilyRef::Static(fam) => {
+            header_check(fam, h, gh, ext)?;
+            let dump = h.flags & NLM_F_DUMP == NLM_F_DUMP;
+            let op = fam.op(gh.cmd.into());
+            let (pol, level) = match op {
+                Some(o) if dump => (o.dumpit, STRICT),
+                Some(o) => (o.doit, o.level),
+                None => (None, STRICT),
+            };
+            let (Some(op), Some(pol)) = (op, pol) else {
+                return Err(KernelError::OperationNotSupported);
+            };
+            if op.flags & GENL_UNS_ADMIN_PERM != 0
+                && !sk.net_capable(crate::task::CAP_NET_ADMIN, explicit)
+            {
+                return Err(KernelError::NotPermitted);
+            }
+            (fam.dispatch)(&GenlInfo {
+                sk,
+                h,
+                cmd: gh.cmd,
+                attrs: Attrs::checked(&p[GENL_HDRLEN..], pol, level, ext)?,
+                ext,
+            })
+        }
+        FamilyRef::Dynamic(fam) => {
+            let dump = h.flags & NLM_F_DUMP == NLM_F_DUMP;
+            let op = fam
+                .ops
+                .iter()
+                .find(|o| o.cmd == gh.cmd)
+                .ok_or(KernelError::OperationNotSupported)?;
+            let need_cap = if dump {
+                GENL_CMD_CAP_DUMP
+            } else {
+                GENL_CMD_CAP_DO
+            };
+            if op.flags & need_cap == 0 {
+                return Err(KernelError::OperationNotSupported);
+            }
+            if op.flags & GENL_UNS_ADMIN_PERM != 0
+                && !sk.net_capable(crate::task::CAP_NET_ADMIN, explicit)
+            {
+                return Err(KernelError::NotPermitted);
+            }
+            let attrs = &p[GENL_HDRLEN..];
+            let nl_ptr = core::ptr::from_ref(&**sk).cast::<hk_abi::drv::HkNlSock>();
+            // SAFETY: module handler stays valid while `fam` is registered.
+            let rc = unsafe {
+                (fam.handler)(
+                    fam.ctx,
+                    nl_ptr,
+                    sk.net().id,
+                    sk.portid(),
+                    h.seq,
+                    gh.cmd,
+                    h.flags,
+                    attrs.as_ptr(),
+                    attrs.len(),
+                )
+            };
+            if rc < 0 {
+                Err(crate::module::errno_to_err(rc))
+            } else {
+                Ok(rc > 0)
+            }
+        }
     }
-    (fam.dispatch)(&GenlInfo {
-        sk,
-        h,
-        cmd: gh.cmd,
-        attrs: Attrs::checked(&p[GENL_HDRLEN..], pol, level, ext)?,
-        ext,
-    })
 }
 
 static FAMILY_POLICY: Policy = Policy::new(&table::<{ CTRL_ATTR_FAMILY_NAME as usize + 1 }>(&[
@@ -362,7 +523,7 @@ fn ctrl_dispatch(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
     if !r.is_dump() {
         let fam = family_of(r)?;
         let mut v = nlmsg_new(FAMILY_MSG)?;
-        fill_info(&mut NlBuf::new(&mut v, FAMILY_MSG), fam, to, 0)?;
+        fill_info(&mut NlBuf::new(&mut v, FAMILY_MSG), &fam, to, 0)?;
         r.sk.unicast(kernel_skb(v, 0));
         return Ok(false);
     }
@@ -377,21 +538,29 @@ fn ctrl_dispatch(r: &GenlInfo<'_>) -> Result<bool, KernelError> {
 
 /// The family a request names; with both attributes the name counts
 /// (Linux ctrl_getfamily)
-fn family_of(r: &GenlInfo<'_>) -> Result<&'static GenlFamily, KernelError> {
-    let found = if let Some(n) = r.attrs.str(CTRL_ATTR_FAMILY_NAME, GENL_NAMSIZ.into())? {
-        find(|f| f.name == n)
-    } else if let Some(id) = r.attrs.u16(CTRL_ATTR_FAMILY_ID)? {
-        find(|f| f.id() == id)
-    } else {
-        return Err(KernelError::InvalidArgument);
-    };
-    found.ok_or(KernelError::NotFound)
+fn family_of(r: &GenlInfo<'_>) -> Result<FamilyRef, KernelError> {
+    if let Some(n) = r.attrs.str(CTRL_ATTR_FAMILY_NAME, GENL_NAMSIZ.into())? {
+        if let Some(f) = find(|f| f.name() == n) {
+            return Ok(f);
+        }
+        let alias = alloc::format!("net-pf-16-proto-16-family-{n}");
+        let _ = crate::module::request_module(&alias);
+        if let Some(f) = find(|f| f.name() == n) {
+            return Ok(f);
+        }
+        let _ = crate::module::request_module(n);
+        return find(|f| f.name() == n).ok_or(KernelError::NotFound);
+    }
+    if let Some(id) = r.attrs.u16(CTRL_ATTR_FAMILY_ID)? {
+        return find(|f| f.id() == id).ok_or(KernelError::NotFound);
+    }
+    Err(KernelError::InvalidArgument)
 }
 
 /// Describe `fam` (Linux ctrl_fill_info)
 fn fill_info(
     nb: &mut NlBuf<'_>,
-    fam: &GenlFamily,
+    fam: &FamilyRef,
     to: (u32, u32),
     flags: u16,
 ) -> Result<(), KernelError> {
@@ -400,32 +569,57 @@ fn fill_info(
     nb.msg_close(m, r)
 }
 
-fn fill_family(nb: &mut NlBuf<'_>, fam: &GenlFamily) -> Result<(), KernelError> {
-    nb.put_str(CTRL_ATTR_FAMILY_NAME, fam.name)?;
+fn fill_family(nb: &mut NlBuf<'_>, fam: &FamilyRef) -> Result<(), KernelError> {
+    nb.put_str(CTRL_ATTR_FAMILY_NAME, fam.name())?;
     nb.put_u16(CTRL_ATTR_FAMILY_ID, fam.id())?;
-    nb.put_u32(CTRL_ATTR_VERSION, fam.version.into())?;
+    nb.put_u32(CTRL_ATTR_VERSION, fam.version().into())?;
     nb.put_u32(CTRL_ATTR_HDRSIZE, 0)?;
     // Each operation has its own policy
     nb.put_u32(CTRL_ATTR_MAXATTR, 0)?;
-    let ops = nb.nest_start(CTRL_ATTR_OPS)?;
-    for (i, op) in (1..).zip(fam.ops) {
-        let n = nb.nest_start(i)?;
-        nb.put_u32(CTRL_ATTR_OP_ID, op.cmd.into())?;
-        nb.put_u32(CTRL_ATTR_OP_FLAGS, op.caps())?;
-        nb.nest_end(n)?;
+    match fam {
+        FamilyRef::Static(f) => {
+            let ops = nb.nest_start(CTRL_ATTR_OPS)?;
+            for (i, op) in (1..).zip(f.ops) {
+                let n = nb.nest_start(i)?;
+                nb.put_u32(CTRL_ATTR_OP_ID, op.cmd.into())?;
+                nb.put_u32(CTRL_ATTR_OP_FLAGS, op.caps())?;
+                nb.nest_end(n)?;
+            }
+            nb.nest_end(ops)?;
+            if f.mcast_groups.is_empty() {
+                return Ok(());
+            }
+            let groups = nb.nest_start(CTRL_ATTR_MCAST_GROUPS)?;
+            for (i, name) in f.mcast_groups.iter().enumerate() {
+                let n = nb.nest_start(i as u16 + 1)?;
+                nb.put_u32(CTRL_ATTR_MCAST_GRP_ID, f.group(i))?;
+                nb.put_str(CTRL_ATTR_MCAST_GRP_NAME, name)?;
+                nb.nest_end(n)?;
+            }
+            nb.nest_end(groups)
+        }
+        FamilyRef::Dynamic(f) => {
+            let ops = nb.nest_start(CTRL_ATTR_OPS)?;
+            for (i, op) in (1u16..).zip(&f.ops) {
+                let n = nb.nest_start(i)?;
+                nb.put_u32(CTRL_ATTR_OP_ID, op.cmd.into())?;
+                nb.put_u32(CTRL_ATTR_OP_FLAGS, op.flags)?;
+                nb.nest_end(n)?;
+            }
+            nb.nest_end(ops)?;
+            if f.mcast_groups.is_empty() {
+                return Ok(());
+            }
+            let groups = nb.nest_start(CTRL_ATTR_MCAST_GROUPS)?;
+            for (i, name) in f.mcast_groups.iter().enumerate() {
+                let n = nb.nest_start(i as u16 + 1)?;
+                nb.put_u32(CTRL_ATTR_MCAST_GRP_ID, f.mcgrp_offset + i as u32)?;
+                nb.put_str(CTRL_ATTR_MCAST_GRP_NAME, name)?;
+                nb.nest_end(n)?;
+            }
+            nb.nest_end(groups)
+        }
     }
-    nb.nest_end(ops)?;
-    if fam.mcast_groups.is_empty() {
-        return Ok(());
-    }
-    let groups = nb.nest_start(CTRL_ATTR_MCAST_GROUPS)?;
-    for (i, name) in fam.mcast_groups.iter().enumerate() {
-        let n = nb.nest_start(i as u16 + 1)?;
-        nb.put_u32(CTRL_ATTR_MCAST_GRP_ID, fam.group(i))?;
-        nb.put_str(CTRL_ATTR_MCAST_GRP_NAME, name)?;
-        nb.nest_end(n)?;
-    }
-    nb.nest_end(groups)
 }
 
 struct CtrlDump {
@@ -436,10 +630,10 @@ struct CtrlDump {
 impl DumpCb for CtrlDump {
     fn fill(&mut self, _sk: &NlSock, nb: &mut NlBuf<'_>) -> Result<bool, KernelError> {
         loop {
-            let Some(fam) = FAMILIES.read().v.get(self.idx).copied() else {
+            let Some(fam) = FAMILIES.read().v.get(self.idx).cloned() else {
                 return Ok(true);
             };
-            let r = fill_info(nb, fam, self.to, NLM_F_MULTI);
+            let r = fill_info(nb, &fam, self.to, NLM_F_MULTI);
             if !fit(nb, r)? {
                 return Ok(false);
             }
@@ -462,9 +656,12 @@ impl PolicyDump {
     /// Linux ctrl_dumppolicy_start
     fn new(r: &GenlInfo<'_>, to: (u32, u32)) -> Result<Self, KernelError> {
         // Here the number counts, not the name
-        let fam = match r.attrs.u16(CTRL_ATTR_FAMILY_ID)? {
+        let fam_ref = match r.attrs.u16(CTRL_ATTR_FAMILY_ID)? {
             Some(id) => find(|f| f.id() == id).ok_or(KernelError::NotFound)?,
             None => family_of(r)?,
+        };
+        let FamilyRef::Static(fam) = fam_ref else {
+            return Err(KernelError::OperationNotSupported);
         };
         let ops = match r.attrs.u32(CTRL_ATTR_OP)? {
             None => fam.ops,

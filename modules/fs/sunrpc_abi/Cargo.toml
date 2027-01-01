@@ -1,0 +1,17 @@
+[package]
+name = "hk-sunrpc-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Shared C ABI and XDR helpers between sunrpc.ko and RPC clients (nfs.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

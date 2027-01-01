@@ -248,10 +248,9 @@ enum FcPhase {
     Create,
     /// Superblock created; waiting for `fsmount(2)`.
     AwaitingMount,
-    /// Reconfiguring an existing mount via `fspick(2)` + `FSCONFIG_CMD_RECONFIGURE`.
+    /// Reconfiguring an existing mount via `fspick(2)` or post-`fsmount(2)`
+    /// `FSCONFIG_CMD_RECONFIGURE`.
     Reconfigure,
-    /// `fsmount(2)` consumed the superblock.
-    Done,
     /// Creation failed; context cannot be reused.
     Failed,
 }
@@ -932,11 +931,18 @@ pub fn sys_fsmount(fs_fd: crate::task::Fd, flags: u32, attr_flags: u32) -> Kerne
             Some(s) if !s.is_empty() => s.into(),
             _ => b"none".as_slice().into(),
         };
-        st.phase = FcPhase::Done;
         (sb, mount_root, devname)
     };
 
     let mnt = create_detached_mount(sb, mount_root, mnt_flags, devname)?;
+    {
+        let mut st = fc.state.lock();
+        st.sb_flags = mnt.sb.flags();
+        st.sb_flags_mask = 0;
+        st.options.clear();
+        st.pick_mnt = Some(mnt.clone());
+        st.phase = FcPhase::Reconfigure;
+    }
     let root = mnt.root.clone();
     install_opath_fd(Path::new(mnt, root), flags & FSMOUNT_CLOEXEC != 0)
 }

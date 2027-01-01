@@ -120,6 +120,23 @@ pub(crate) struct UdpOp {
     pub(super) lrpa_hash: u32,
 }
 
+/// UDP encapsulation receive callback (Linux `udp_sock.encap_rcv`).
+///
+/// Called with an owned `*mut HkSkb` whose data starts at the UDP payload,
+/// plus peer/local address metadata. Return `0` if consumed (handler took
+/// ownership of `skb`), `> 0` to pass back to normal UDP queueing, or `< 0`
+/// on drop/error (handler freed `skb`).
+#[derive(Clone, Copy)]
+pub struct UdpEncapRcv {
+    pub func: hk_abi::drv::HkUdpEncapFn,
+    pub ctx: *mut core::ffi::c_void,
+}
+
+// SAFETY: module callback stays valid until cleared via `set_encap_rcv(None)`.
+unsafe impl Send for UdpEncapRcv {}
+// SAFETY: callback is invoked concurrently from softnet RX threads.
+unsafe impl Sync for UdpEncapRcv {}
+
 /// A UDP socket of either family (`AF_INET` or `AF_INET6`).
 pub struct UdpSock {
     sk: Sock,
@@ -142,6 +159,8 @@ pub struct UdpSock {
     gso_size: AtomicU16,
     /// `UDP_ENCAP` (Linux `encap_type`)
     encap_type: AtomicU16,
+    /// Optional kernel tunnel encapsulation receive hook (VXLAN, WireGuard).
+    encap_rcv: crate::sync::SpinRwLock<Option<UdpEncapRcv>>,
     /// Connected (Linux `TCP_ESTABLISHED` state for datagram sockets)
     connected: AtomicBool,
     rxq: UdpRxq,
@@ -180,7 +199,7 @@ pub fn create6() -> Result<Arc<dyn ProtoOps>, KernelError> {
     Ok(create_in(net, Family::Inet6)?)
 }
 
-fn create_in(net: NetRef, family: Family) -> Result<Arc<UdpSock>, KernelError> {
+pub(crate) fn create_in(net: NetRef, family: Family) -> Result<Arc<UdpSock>, KernelError> {
     let (af, inet6) = match family {
         Family::Inet6 => (AF_INET6, Some(Inet6::new(&net))),
         Family::Inet | Family::Unspec => (AF_INET, None),
@@ -195,6 +214,7 @@ fn create_in(net: NetRef, family: Family) -> Result<Arc<UdpSock>, KernelError> {
         uflags: AtomicU32::new(0),
         gso_size: AtomicU16::new(0),
         encap_type: AtomicU16::new(0),
+        encap_rcv: crate::sync::SpinRwLock::new(None),
         connected: AtomicBool::new(false),
         rxq: UdpRxq::default(),
         link: NullsLink::new(),
@@ -238,6 +258,22 @@ impl UdpSock {
 
     pub(super) fn uflag(&self, f: u32) -> bool {
         self.uflags.load(Ordering::Relaxed) & f != 0
+    }
+
+    /// Install or clear a kernel UDP tunnel receive hook (VXLAN, WireGuard).
+    pub fn set_encap_rcv(&self, encap: Option<UdpEncapRcv>) {
+        *self.encap_rcv.write() = encap;
+        self.encap_type
+            .store(u16::from(encap.is_some()), Ordering::Release);
+    }
+
+    /// Configure `IPV6_V6ONLY` on an `AF_INET6` UDP socket (kernel callers).
+    pub fn set_v6only(&self, on: bool) -> Result<(), KernelError> {
+        let Some(i6) = self.inet6.as_ref() else {
+            return Err(KernelError::OperationNotSupported);
+        };
+        i6.set_flag(af_inet6::ip6f::V6ONLY, on);
+        Ok(())
     }
 
     fn set_uflag(&self, f: u32, on: bool) {

@@ -165,6 +165,10 @@ pub struct SkBuff {
     pub mark: u32,
     /// Packet priority (`SO_PRIORITY`, preserved across same-netns loopback)
     pub priority: u32,
+    /// Netfilter conntrack state (`NF_CT_*`, set by `nf_conntrack.ko`).
+    pub nf_ct_state: u8,
+    /// Netfilter conntrack flags (e.g., NAT applied).
+    pub nf_ct_flags: u8,
     /// Per-layer data of a queued skb (Linux skb->cb)
     pub cb: SkbCb,
 }
@@ -720,6 +724,8 @@ impl SkBuff {
             peeked: core::sync::atomic::AtomicBool::new(false),
             mark: self.mark,
             priority: self.priority,
+            nf_ct_state: self.nf_ct_state,
+            nf_ct_flags: self.nf_ct_flags,
             cb: self.cb.dup(),
         }
     }

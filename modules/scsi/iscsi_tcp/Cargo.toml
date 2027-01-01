@@ -1,0 +1,18 @@
+[package]
+name = "hk-mod-iscsi-tcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loadable RFC 3720 iSCSI-over-TCP initiator module (iscsi_tcp.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-scsi-abi = { path = "../scsi_abi" }
+
+[lints]
+workspace = true

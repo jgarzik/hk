@@ -65,6 +65,35 @@ pub struct HkFsHandle {
     _opaque: [u8; 0],
 }
 
+/// Opaque handle to a pinned kernel VFS `Path` (`MountRef` + `DentryRef`),
+/// used by stackable filesystems such as `overlay.ko`.
+#[repr(C)]
+pub struct HkVfsPath {
+    _opaque: [u8; 0],
+}
+
+/// Metadata snapshot of a kernel VFS path (`hk_vfs_path_stat`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HkVfsStat {
+    pub ino: u64,
+    pub size: u64,
+    pub rdev: u64,
+    pub nlink: u32,
+    pub mode: u16,
+    pub _pad: u16,
+    pub uid: u32,
+    pub gid: u32,
+    pub atime: HkTimespec,
+    pub mtime: HkTimespec,
+    pub ctime: HkTimespec,
+}
+
+/// Callback invoked for each entry yielded by `hk_vfs_readdir`.
+/// Returns `true` to continue iteration or `false` to stop early.
+pub type HkVfsReaddirCb =
+    extern "C" fn(ctx: *mut c_void, name: *const u8, name_len: usize, ino: u64, dtype: u8) -> bool;
+
 /// Timestamp across the module boundary (matches `kernel::time::Timespec`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -345,6 +374,14 @@ pub struct HkFsOps {
     /// Returns: `> 0` if `dst[..len]` was populated, `0` to fall back to `mpage_read_folio`, `< 0` on error.
     pub read_inline_page:
         Option<extern "C" fn(inode: *const HkInode, index: u64, dst: *mut u8, len: usize) -> i32>,
+    /// Optional direct file read for non-block-device filesystems (`overlay`, `nfs`, `rpc_pipefs`).
+    /// Returns bytes read (`>= 0`) or negative errno.
+    pub read_file:
+        Option<extern "C" fn(file: *const HkFile, pos: u64, dst: *mut u8, len: usize) -> isize>,
+    /// Optional direct file write for non-block-device filesystems (`overlay`, `nfs`, `rpc_pipefs`).
+    /// Returns bytes written (`>= 0`) or negative errno.
+    pub write_file:
+        Option<extern "C" fn(file: *const HkFile, pos: u64, src: *const u8, len: usize) -> isize>,
 
     // --- Directory & inode operations ---
     pub lookup: Option<
@@ -504,6 +541,8 @@ impl HkFsOps {
             pre_write: None,
             fsync: None,
             read_inline_page: None,
+            read_file: None,
+            write_file: None,
             lookup: None,
             readdir: None,
             create: None,

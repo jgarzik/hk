@@ -58,7 +58,7 @@
 //!   or devices/FIB/ARP walks -> `Sock.rxq`. A dump is never started,
 //!   read or released with RTNL held.
 
-mod ack;
+pub(crate) mod ack;
 pub mod attr;
 mod diag;
 pub mod genetlink;
@@ -93,6 +93,8 @@ pub use crate::net::uapi::AF_NETLINK;
 pub const NETLINK_ROUTE: i32 = 0;
 const NETLINK_USERSOCK: i32 = 2;
 const NETLINK_SOCK_DIAG: i32 = 4;
+pub const NETLINK_ISCSI: i32 = 8;
+pub const NETLINK_NETFILTER: i32 = 12;
 pub const NETLINK_KOBJECT_UEVENT: i32 = 15;
 pub const NETLINK_GENERIC: i32 = 16;
 pub const SOL_NETLINK: i32 = 270;
@@ -327,12 +329,114 @@ static GENL: NlProto = NlProto {
     owned: Some(genetlink::owns_group),
 };
 
+static NETFILTER: NlProto = NlProto {
+    ngroups: 32,
+    nonroot_send: false,
+    nonroot_recv: false,
+    input: Some(crate::net::netfilter::netlink::rcv),
+    owned: None,
+};
+
+static ISCSI: NlProto = NlProto {
+    ngroups: 32,
+    nonroot_send: false,
+    nonroot_recv: false,
+    input: Some(iscsi_nl_rcv),
+    owned: None,
+};
+
+/// Pluggable callback registered by `iscsi_tcp.ko` for `NETLINK_ISCSI`.
+pub type IscsiNlFn = extern "C" fn(
+    ctx: *mut core::ffi::c_void,
+    nl_sock: *const hk_abi::drv::HkNlSock,
+    netns_id: u64,
+    portid: u32,
+    data: *const u8,
+    len: usize,
+) -> i32;
+
+#[derive(Clone, Copy)]
+struct IscsiNlEntry {
+    func: IscsiNlFn,
+    ctx: *mut core::ffi::c_void,
+}
+
+// SAFETY: module handler stays valid until `unregister_iscsi_handler`.
+unsafe impl Send for IscsiNlEntry {}
+// SAFETY: handler synchronizes internally.
+unsafe impl Sync for IscsiNlEntry {}
+
+static ISCSI_NL_HANDLER: crate::sync::SpinRwLock<Option<IscsiNlEntry>> =
+    crate::sync::SpinRwLock::new(None);
+
+/// Register the `NETLINK_ISCSI` kernel handler (called by `iscsi_tcp.ko`).
+pub fn register_iscsi_handler(
+    func: IscsiNlFn,
+    ctx: *mut core::ffi::c_void,
+) -> Result<(), KernelError> {
+    let mut g = ISCSI_NL_HANDLER.write();
+    if g.is_some() {
+        return Err(KernelError::Busy);
+    }
+    *g = Some(IscsiNlEntry { func, ctx });
+    Ok(())
+}
+
+/// Unregister the `NETLINK_ISCSI` kernel handler.
+pub fn unregister_iscsi_handler() {
+    *ISCSI_NL_HANDLER.write() = None;
+}
+
+fn iscsi_nl_rcv(sk: &Arc<NlSock>, data: &[u8], explicit: bool, _creds: &Creds) {
+    let Some(h) = attr::Hdr::parse(data) else {
+        return;
+    };
+    let ext = ExtAck::default();
+    if !sk.net_capable(crate::task::CAP_NET_ADMIN, explicit) {
+        ack::ack(sk, &h, data, -KernelError::NotPermitted.errno(), &ext);
+        return;
+    }
+    let mut entry = *ISCSI_NL_HANDLER.read();
+    if entry.is_none() {
+        let _ = crate::module::request_module("iscsi_tcp");
+        entry = *ISCSI_NL_HANDLER.read();
+    }
+    let Some(entry) = entry else {
+        ack::ack(sk, &h, data, -KernelError::NoDevice.errno(), &ext);
+        return;
+    };
+    let nl_ptr = core::ptr::from_ref(&**sk).cast::<hk_abi::drv::HkNlSock>();
+    let rc = (entry.func)(
+        entry.ctx,
+        nl_ptr,
+        sk.net().id,
+        sk.portid(),
+        data.as_ptr(),
+        data.len(),
+    );
+    if rc < 0 {
+        ack::ack(sk, &h, data, rc, &ext);
+    } else if h.flags & NLM_F_ACK != 0 {
+        ack::ack(sk, &h, data, 0, &ext);
+    }
+}
+
+/// Unicast a kernel-originated netlink message to `portid` in `net`.
+pub fn unicast_pid(net: &NetNamespace, protocol: i32, portid: u32, data: Vec<u8>) -> bool {
+    let Some(sk) = NlNet::get(net, protocol, portid) else {
+        return false;
+    };
+    sk.unicast(kernel_skb(data, 0))
+}
+
 /// The protocol of socket(AF_NETLINK, _, `protocol`)
 fn proto(protocol: i32) -> Option<&'static NlProto> {
     match protocol {
         NETLINK_ROUTE => Some(&ROUTE),
         NETLINK_USERSOCK => Some(&USERSOCK),
         NETLINK_SOCK_DIAG => Some(&SOCK_DIAG),
+        NETLINK_ISCSI => Some(&ISCSI),
+        NETLINK_NETFILTER => Some(&NETFILTER),
         NETLINK_KOBJECT_UEVENT => Some(&UEVENT),
         NETLINK_GENERIC => Some(&GENL),
         _ => None,

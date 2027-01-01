@@ -18,12 +18,15 @@ pub(crate) mod fs_bridge;
 pub(super) mod input;
 pub(super) mod io;
 pub(super) mod irq;
+pub(super) mod ksock;
 pub(super) mod net;
+pub(super) mod net_ext;
 pub(super) mod pci;
 pub(super) mod sync;
 pub(super) mod task;
 pub(super) mod time;
 pub(super) mod tty;
+pub(super) mod vfs;
 
 use alloc::boxed::Box;
 use alloc::string::String;

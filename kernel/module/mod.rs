@@ -129,7 +129,7 @@ pub static MODULE_CTLS: &[Ctl] = &[
 
 /// Convert a positive or negative Linux errno from a `.ko` module into `KernelError`.
 #[inline]
-pub(in crate::module) fn errno_to_err(rc: i32) -> KernelError {
+pub(crate) fn errno_to_err(rc: i32) -> KernelError {
     KernelError::from_errno(rc.unsigned_abs() as i32).unwrap_or(KernelError::Io)
 }
 
