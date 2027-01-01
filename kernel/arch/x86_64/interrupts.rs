@@ -300,6 +300,56 @@ pub fn load_idt() {
     }
 }
 
+/// Verify via `sidt` that the live hardware IDT on this CPU binds #DB, NMI,
+/// #DF, and #MC to their dedicated IST stacks (`IST_DB` defends CVE-2018-8897).
+pub fn verify_ist_gates() -> Result<(), (&'static str, u64)> {
+    let mut idtr = IdtPointer { limit: 0, base: 0 };
+    // SAFETY: `sidt` writes the 10-byte `IdtPointer` into our local struct.
+    unsafe {
+        ::core::arch::asm!("sidt [{}]", in(reg) &raw mut idtr, options(nostack));
+    }
+    let expected_base = IDT_TABLE.0.get() as u64;
+    let base = idtr.base;
+    if base != expected_base {
+        return Err(("ist_gates", 1));
+    }
+    // SAFETY: `IDT_TABLE` is initialized once at boot and immutable thereafter.
+    let idt = unsafe { &*IDT_TABLE.0.get() };
+    let checks: [(usize, u8, u64); 4] = [
+        (
+            1,
+            super::cpu::IST_DB,
+            entry::exception_handler_1 as *const () as u64,
+        ),
+        (
+            2,
+            super::cpu::IST_NMI,
+            entry::exception_handler_2 as *const () as u64,
+        ),
+        (
+            8,
+            super::cpu::IST_DOUBLE_FAULT,
+            entry::exception_handler_8 as *const () as u64,
+        ),
+        (
+            18,
+            super::cpu::IST_MCE,
+            entry::exception_handler_18 as *const () as u64,
+        ),
+    ];
+    for (vec, want_ist, want_handler) in checks {
+        let e = idt[vec];
+        let got_ist = e.ist & 0x7;
+        let got_handler = u64::from(e.offset_low)
+            | (u64::from(e.offset_mid) << 16)
+            | (u64::from(e.offset_high) << 32);
+        if got_ist != want_ist || got_handler != want_handler {
+            return Err(("ist_gates", ((vec as u64) << 8) | u64::from(got_ist)));
+        }
+    }
+    Ok(())
+}
+
 /// Enable interrupts
 #[inline]
 pub fn enable() {

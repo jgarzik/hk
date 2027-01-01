@@ -58,3 +58,16 @@ pub(super) fn printk_hardirq() -> TestResult {
     }
     Ok(())
 }
+
+/// On x86-64, verify via `sidt` that #DB, NMI, #DF, and #MC gates use their
+/// dedicated IST stacks (`IST_DB` defends CVE-2018-8897).
+pub(super) fn ist_gates() -> TestResult {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::x86_64::interrupts::verify_ist_gates()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        Ok(())
+    }
+}

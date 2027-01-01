@@ -106,7 +106,6 @@ def check_caught(
 def build_env(parallel_workers: int, timeout_s: int) -> dict[str, str]:
     env = dict(os.environ)
     env["BOOT_TEST_TIMEOUT"] = str(timeout_s)
-    env.setdefault("CARGO_PROFILE_RELEASE_LTO", "thin")
     if parallel_workers > 1:
         env.setdefault("CARGO_BUILD_JOBS", "2")
     return env
@@ -138,6 +137,121 @@ def run_host_mutant(
     return check_caught(fields, proc.returncode == 0, out)
 
 
+def build_x86_iso(wt: Path, cmdline: str, env: dict[str, str]) -> tuple[bool, str]:
+    """Build only hk-kernel (x86-64) and assemble the ISO reusing prebuilt user/modules."""
+    b = subprocess.run(
+        [
+            "cargo",
+            "build",
+            "-p",
+            "hk-kernel",
+            "--target",
+            "x86_64-unknown-none",
+            "--release",
+        ],
+        cwd=wt / "kernel",
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if b.returncode != 0:
+        return False, f"build failed:\n{b.stderr[-1000:]}"
+
+    elf = wt / "target" / "x86_64-unknown-none" / "release" / "kernel"
+    symvers = wt / "target" / "x86_64-unknown-none" / "Module.symvers"
+    crc = subprocess.run(
+        [sys.executable, "tools/genmodcrc.py", "patch-kernel", str(elf), "--symvers", str(symvers)],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if crc.returncode != 0:
+        return False, f"genmodcrc failed:\n{crc.stderr[-1000:]}"
+
+    iso_boot = wt / "target" / "iso" / "boot"
+    grub_dir = iso_boot / "grub"
+    grub_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["objcopy", "--strip-debug", str(elf), str(iso_boot / "kernel")],
+        cwd=wt,
+        check=True,
+        capture_output=True,
+    )
+    initramfs = iso_boot / "initramfs.cpio"
+    with initramfs.open("wb") as out:
+        for part in (
+            wt / "target" / "user" / "initramfs-x86_64.cpio",
+            wt / "target" / "modules" / "x86_64" / "modules.cpio",
+        ):
+            out.write(part.read_bytes())
+
+    grub_cfg = (wt / "boot" / "grub.cfg").read_text()
+    extra = f" virtio_blk.poll_queues=1 {cmdline}".rstrip()
+    lines = []
+    for line in grub_cfg.splitlines():
+        if "multiboot2 /boot/kernel " in line:
+            line = line + extra
+        lines.append(line)
+    (grub_dir / "grub.cfg").write_text("\n".join(lines) + "\n")
+
+    iso_path = wt / "target" / "hk-x86_64.iso"
+    mk = subprocess.run(
+        ["grub-mkrescue", "-o", str(iso_path), str(wt / "target" / "iso")],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if mk.returncode != 0:
+        return False, f"grub-mkrescue failed:\n{mk.stderr[-1000:]}"
+    return True, ""
+
+
+def build_arm_image(wt: Path, env: dict[str, str]) -> tuple[bool, str]:
+    """Build only hk-kernel (aarch64) Image reusing prebuilt user-arm/modules-arm."""
+    b = subprocess.run(
+        [
+            "cargo",
+            "build",
+            "-p",
+            "hk-kernel",
+            "--target",
+            "aarch64-unknown-none-softfloat",
+            "--release",
+        ],
+        cwd=wt / "kernel",
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if b.returncode != 0:
+        return False, f"build-arm failed:\n{b.stderr[-1000:]}"
+
+    elf = wt / "target" / "aarch64-unknown-none-softfloat" / "release" / "kernel"
+    img = wt / "target" / "aarch64-unknown-none-softfloat" / "release" / "Image"
+    symvers = wt / "target" / "aarch64-unknown-none-softfloat" / "Module.symvers"
+    crc = subprocess.run(
+        [sys.executable, "tools/genmodcrc.py", "patch-kernel", str(elf), "--symvers", str(symvers)],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if crc.returncode != 0:
+        return False, f"genmodcrc failed:\n{crc.stderr[-1000:]}"
+    oc = subprocess.run(
+        ["aarch64-linux-gnu-objcopy", "-O", "binary", str(elf), str(img)],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if oc.returncode != 0:
+        return False, f"objcopy failed:\n{oc.stderr[-1000:]}"
+    return True, ""
+
+
 def run_boot_mutant(
     name: str, fields: dict[str, str], wt: Path, env: dict[str, str]
 ) -> tuple[bool, str]:
@@ -147,35 +261,14 @@ def run_boot_mutant(
     log_dir.mkdir(parents=True, exist_ok=True)
     run_env = dict(env)
     run_env["QEMU_LOG_DIR"] = str(log_dir)
-    if fields.get("full", "").lower() != "true":
-        run_env["HK_CMDLINE"] = "hk.r0_test"
+    cmdline = "" if fields.get("full", "").lower() == "true" else "hk.r0_test"
+    if cmdline:
+        run_env["HK_CMDLINE"] = f"virtio_blk.poll_queues=1 {cmdline}"
 
     if arch == "x86_64":
-        # Build kernel + package ISO reusing prebuilt user/modules from main repo
-        b = subprocess.run(
-            ["make", "--no-print-directory", "build"],
-            cwd=wt,
-            capture_output=True,
-            text=True,
-            env=run_env,
-        )
-        if b.returncode != 0:
-            return False, f"build failed:\n{b.stderr[-1000:]}"
-        iso = subprocess.run(
-            [
-                "make",
-                "--no-print-directory",
-                "iso",
-                "NOBUILD=1",
-                f"HK_CMDLINE={run_env.get('HK_CMDLINE', '')}",
-            ],
-            cwd=wt,
-            capture_output=True,
-            text=True,
-            env=run_env,
-        )
-        if iso.returncode != 0:
-            return False, f"iso failed:\n{iso.stderr[-1000:]}"
+        ok_b, err = build_x86_iso(wt, cmdline, run_env)
+        if not ok_b:
+            return False, err
         timeout = int(run_env["BOOT_TEST_TIMEOUT"])
         subprocess.run(
             ["./run-qemu.sh", "-t", "-T", str(timeout)],
@@ -186,15 +279,9 @@ def run_boot_mutant(
         )
         serial_path = log_dir / "serial.log"
     else:
-        b = subprocess.run(
-            ["make", "--no-print-directory", "build-arm"],
-            cwd=wt,
-            capture_output=True,
-            text=True,
-            env=run_env,
-        )
-        if b.returncode != 0:
-            return False, f"build-arm failed:\n{b.stderr[-1000:]}"
+        ok_b, err = build_arm_image(wt, run_env)
+        if not ok_b:
+            return False, err
         timeout = int(run_env["BOOT_TEST_TIMEOUT"])
         subprocess.run(
             ["./run-qemu.sh", "--arch", "arm", "-t", "-T", str(timeout)],

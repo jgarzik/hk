@@ -5,4 +5,4 @@ filter: seccomp::check::tests::strict_mode_rejects_high_bits_and_neg_one
 fails: strict_mode_rejects_high_bits_and_neg_one
 file: kernel/seccomp/check.rs
 replace:             if i32::try_from(nr)
-with:             if Some(nr as i32)
+with:             if Ok::<i32, ()>(nr as i32)
