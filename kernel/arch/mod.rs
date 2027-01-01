@@ -223,7 +223,6 @@ pub mod paging {
 
     pub const PAGE_SHIFT: u32 = arch_imp::PAGE_SHIFT;
     pub const TASK_SIZE: u64 = <CurrentArch as UserPteOps>::TASK_SIZE;
-    pub const PTE_ADDR_MASK: u64 = <CurrentArch as UserPteOps>::PTE_ADDR_MASK;
     pub const STACK_TOP: u64 = arch_imp::STACK_TOP;
     pub const ELF_ET_DYN_BASE: u64 = arch_imp::ELF_ET_DYN_BASE;
     pub const VMALLOC_START: u64 = arch_imp::VMALLOC_START;
@@ -305,6 +304,11 @@ pub mod paging {
     #[inline]
     pub fn pte_addr(pte: u64) -> u64 {
         <CurrentArch as UserPteOps>::pte_addr(Pte::new(pte))
+    }
+
+    #[inline]
+    pub fn pte_with_addr(pte: u64, phys: u64) -> u64 {
+        <CurrentArch as UserPteOps>::pte_with_addr(Pte::new(pte), phys).raw()
     }
 
     #[inline]
@@ -621,10 +625,33 @@ pub trait UserPteOps: Sized {
     /// aarch64: reserved empty TTBR0 table).
     fn kernel_root() -> u64;
 
+    /// The bits that a leaf entry not present to the MMU, but not empty
+    /// (`PROT_NONE`, swap), holds inverted. Where a CPU may speculate
+    /// through such an entry into the L1 cache (x86 L1TF), its address
+    /// bits are inverted, so that they name no RAM (Linux
+    /// pgtable-invert.h).
+    const INVERT: u64 = 0;
+
+    /// What `e` has inverted: `INVERT`, or nothing
+    #[inline]
+    fn inverted(e: Pte) -> u64 {
+        if e.0 == 0 || Self::is_hw_present(e) {
+            return 0;
+        }
+        Self::INVERT
+    }
+
     /// Physical address carried by descriptor `e`.
     #[inline]
     fn pte_addr(e: Pte) -> u64 {
-        e.0 & Self::PTE_ADDR_MASK
+        (e.0 ^ Self::inverted(e)) & Self::PTE_ADDR_MASK
+    }
+
+    /// `e` mapping the page at `phys` instead, all else unchanged.
+    #[inline]
+    fn pte_with_addr(e: Pte, phys: u64) -> Pte {
+        let addr = (phys ^ Self::inverted(e)) & Self::PTE_ADDR_MASK;
+        Pte((e.0 & !Self::PTE_ADDR_MASK) | addr)
     }
 
     /// Whether upper-level entry `e` points to a child page table (not empty

@@ -389,7 +389,7 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     }
     // The parent's entry with the child's page: its protection (a
     // protnone entry stays protnone), dirty and accessed bits
-    dp.store((pte & !paging::PTE_ADDR_MASK) | new, Ordering::Release);
+    dp.store(paging::pte_with_addr(pte, new), Ordering::Release);
 }
 
 /// Copy the parent PTE `sp` into the child's `dp` (Linux

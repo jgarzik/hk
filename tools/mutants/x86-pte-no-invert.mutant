@@ -1,0 +1,7 @@
+# PROT_NONE and swap entries with plain address bits: a CPU with L1TF can
+# read the page they name out of the L1 cache.
+scenario: host
+fails: protnone_names_no_ram
+file: kernel/arch/x86_64/paging.rs
+replace:     const INVERT: u64 = ADDR_MASK;
+with:     const INVERT: u64 = 0;

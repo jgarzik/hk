@@ -902,7 +902,7 @@ fn wp_locked(
     // SAFETY: the new frame is ours; `old` stays mapped and referenced
     unsafe { crate::mm::alloc::folio::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
     paging::sync_page(new_phys, paging::pte_exec(pte));
-    let entry = own((pte & !paging::PTE_ADDR_MASK) | new_phys);
+    let entry = own(paging::pte_with_addr(pte, new_phys));
     if !replace_pte(mm, &t, addr, pte, entry) {
         drop(t);
         return Ok(false);

@@ -1381,10 +1381,6 @@ Found by reading against Linux; not reproduced unless noted.
   (`mm/vma/mprotect.rs`); reclaim once per page, both for cleared
   young bits (`mm/vma/rmap.rs` `clear_young_one`; none on x86 in Linux)
   and for unmapped pages (`try_to_unmap`; Linux TTU_BATCH_FLUSH).
-- **L1TF**: PROT_NONE and swap entries keep real address bits
-  (x86 `paging.rs`, `mm/reclaim/swap/swap_entry.rs`); Linux inverts them
-  (pgtable-invert.h) and limits the swap size (max_swapfile_size).
-  Haswell, so the Dell target, is affected.
 - **No kernel page-table isolation** (Meltdown; Linux pti.c,
   entry_64.S): kernel memory is mapped while user code runs. Haswell
   is affected. Needs a second top-level table and entry trampolines,
