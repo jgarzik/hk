@@ -73,6 +73,10 @@ fn memblock_init() {
     let (start, end) = image_range();
     mb.reserve(start, end - start);
     multiboot2::boot_ranges(|_, s, e| mb.reserve(s, e.saturating_sub(s)));
+    // It may be in RAM; before the first allocation, as all in use
+    if let Some(fb) = multiboot2::get_framebuffer() {
+        mb.reserve(fb.phys_addr, fb.size);
+    }
 }
 
 /// Build the kernel page table and switch to it, dropping the boot

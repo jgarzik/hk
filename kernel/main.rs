@@ -102,7 +102,7 @@ fn init_numa_topology() {
 
 /// Discover the boot framebuffer from firmware (multiboot2 tag on
 /// x86-64, DT simple-framebuffer on aarch64): stored in
-/// BOOT_FRAMEBUFFER, its memory reserved
+/// BOOT_FRAMEBUFFER (`kmap::init` reserved its memory)
 fn discover_boot_framebuffer() {
     use gfx::fb::BOOT_FRAMEBUFFER;
 
@@ -115,9 +115,6 @@ fn discover_boot_framebuffer() {
             info.size,
             info.pitch
         );
-
-        // Keep it from the frame allocator (when it is in RAM)
-        mm::alloc::memblock::reserve(info.phys_addr, info.size);
 
         // Store for later use by graphics subsystem
         BOOT_FRAMEBUFFER.call_once(|| info);

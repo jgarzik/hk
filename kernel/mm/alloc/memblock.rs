@@ -375,11 +375,6 @@ impl Memblock {
 /// The boot memory map
 pub static MEMBLOCK: Spinlock<Memblock> = Spinlock::new(Memblock::new());
 
-/// Mark [base, base + size) in use
-pub fn reserve(base: u64, size: u64) {
-    MEMBLOCK.lock().reserve(base, size);
-}
-
 /// Allocate and reserve `size` bytes (zeroed by the caller if needed);
 /// panics when boot memory is exhausted, like Linux memblock_alloc
 /// callers that cannot run without it

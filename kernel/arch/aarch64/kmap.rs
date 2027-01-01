@@ -94,6 +94,7 @@ fn memblock_init() {
     }
     let (start, end) = crate::mm::pgtable::swapper::image_range();
     let initrd = dtb::extract_initramfs();
+    let framebuffer = dtb::extract_simple_framebuffer();
     let mut mb = MEMBLOCK.lock();
     mb.reserve(start, end - start);
     if let Some(n) = dtb::total_size() {
@@ -101,6 +102,10 @@ fn memblock_init() {
     }
     if let Some(i) = initrd {
         mb.reserve(i.start, i.end.saturating_sub(i.start));
+    }
+    // It may be in RAM; before the first allocation, as all in use
+    if let Some(fb) = framebuffer {
+        mb.reserve(fb.phys_addr, fb.size);
     }
     dtb::for_each_firmware_reserved(|r| {
         let (base, end) = (r.base, r.base.saturating_add(r.size));
