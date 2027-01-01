@@ -20,7 +20,7 @@ Linux: `Documentation/arch/x86/x86_64/mm.rst`.
 | `ffffffff80000000 - ...` | image | kernel image (`__START_KERNEL_map`, -2 GB) |
 | `ffffffffc0000000 - ffffffffc3ffffff` | 64 MB | loadable `.ko` modules (`MODULES_VADDR`) |
 
-- **Kernel image**: GRUB loads it at physical 1 MB; it is linked at
+- **Kernel image**: GRUB loads it at physical 16 MB; it is linked at
   `0xffffffff80000000 + physical` (the kernel code model). Text is
   read-only and executable, rodata read-only, data and bss writable;
   nothing is both writable and executable (`arch/x86_64/kmap.rs`).

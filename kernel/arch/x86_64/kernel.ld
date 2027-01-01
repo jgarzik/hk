@@ -1,17 +1,19 @@
 /* Kernel linker script for x86-64
  *
- * GRUB loads the image at physical 1MB. The 32-bit boot stub and its
- * page tables are linked there (virtual == physical, they run before
- * paging and from the boot identity map); everything else is linked
- * at __START_KERNEL_map + physical (-2GB, the kernel code model) and
- * loaded at the physical address (AT). Linux: arch/x86/kernel/vmlinux.lds.S
+ * GRUB loads the image at physical 16MB, as Linux's PHYSICAL_START:
+ * firmware keeps ranges for itself lower down (OVMF: ACPI NVS at 8MB).
+ * The 32-bit boot stub and its page tables are linked there (virtual ==
+ * physical, they run before paging and from the boot identity map);
+ * everything else is linked at __START_KERNEL_map + physical (-2GB, the
+ * kernel code model) and loaded at the physical address (AT). Linux:
+ * arch/x86/kernel/vmlinux.lds.S
  */
 
 OUTPUT_FORMAT("elf64-x86-64")
 OUTPUT_ARCH(i386:x86-64)
 ENTRY(_start32)
 
-KERNEL_PHYS = 1M;
+KERNEL_PHYS = 16M;
 KERNEL_MAP = 0xffffffff80000000;
 
 SECTIONS
