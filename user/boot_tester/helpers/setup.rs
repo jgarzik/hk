@@ -63,6 +63,41 @@ pub fn run_modprobe(arg: &CStr) -> bool {
     st == 0
 }
 
+/// Ensure loadable module `name` is loaded on both `hk` (`modprobe`) and
+/// reference Linux (staged `/lib/modules/<name>.order` + `.ko` files).
+pub fn ensure_module(name: &CStr) -> bool {
+    if !host_mode() {
+        return run_modprobe(name);
+    }
+    let name_b = name.to_bytes();
+    let order_path: Path<128> = Path::new()
+        .with(b"/lib/modules/")
+        .with(name_b)
+        .with(b".order");
+    let mut buf = [0u8; 1024];
+    let n = read_file(&order_path, &mut buf);
+    let load_one = |m: &[u8]| -> bool {
+        let kp: Path<128> = Path::new().with(b"/lib/modules/").with(m).with(b".ko");
+        let fd = sys_open(&kp, O_RDONLY, 0);
+        if fd < 0 {
+            return false;
+        }
+        let r = sys_finit_module(fd as i32, c"", 0);
+        let _ = sys_close(fd as u64);
+        // 0 = loaded, -17 (EEXIST) = already loaded
+        r == 0 || r == -17
+    };
+    if n > 0 {
+        for line in buf[..n as usize].split(|&b| b == b'\n') {
+            if !line.is_empty() && !load_one(line) {
+                return false;
+            }
+        }
+        return true;
+    }
+    load_one(name_b)
+}
+
 fn proc_modules_lines() -> usize {
     let mut buf = [0u8; 4096];
     let n = read_file(c"/proc/modules", &mut buf);
