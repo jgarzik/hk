@@ -302,6 +302,11 @@ pub mod paging {
     }
 
     #[inline]
+    pub fn pte_needs_flush(old: u64, new: u64) -> bool {
+        <CurrentArch as UserPteOps>::pte_needs_flush(Pte::new(old), Pte::new(new))
+    }
+
+    #[inline]
     pub fn pte_addr(pte: u64) -> u64 {
         <CurrentArch as UserPteOps>::pte_addr(Pte::new(pte))
     }
@@ -648,6 +653,25 @@ pub trait UserPteOps: Sized {
     /// bits are inverted, so that they name no RAM (Linux
     /// pgtable-invert.h).
     const INVERT: u64 = 0;
+
+    /// Bits of a leaf entry whose change needs no TLB flush: those only
+    /// software reads, and an accessed bit that may go stale.
+    const NO_FLUSH: u64 = 0;
+
+    /// Bits that need no TLB flush when they are set: the MMU sets them
+    /// itself where a TLB lacks them.
+    const NO_FLUSH_SET: u64 = 0;
+
+    /// The leaf entry `old` became `new`: a TLB may hold it in a way that
+    /// must go (Linux pte_needs_flush). Not if the MMU could not use
+    /// `old`, nor for the bits above. A right gained counts too: it
+    /// saves each CPU a spurious fault.
+    #[inline]
+    fn pte_needs_flush(old: Pte, new: Pte) -> bool {
+        let usable = Self::is_hw_present(old) || Self::is_huge_pmd(old);
+        let quiet = Self::NO_FLUSH | (Self::NO_FLUSH_SET & !old.0);
+        usable && (old.0 ^ new.0) & !quiet != 0
+    }
 
     /// What `e` has inverted: `INVERT`, or nothing
     #[inline]

@@ -35,6 +35,9 @@ ROOT = Path(__file__).resolve().parent.parent
 MUTANTS = ROOT / "tools" / "mutants"
 WORKTREES = ROOT / "target" / "mutant-worktrees"
 
+# The whole boot_tester (make check's own limit)
+FULL_BOOT_TIMEOUT = 600
+
 sys.path.insert(0, str(ROOT / "tools"))
 import check_boot  # noqa: E402
 
@@ -96,11 +99,19 @@ def check_caught(
         if not ok:
             return True, "caught (scenario failed as expected)"
         return False, "SURVIVED (scenario unexpectedly passed)"
-    if fails in output and not ok:
+    # Its name alone is not enough: it is also in "NAME:OK"
+    lines = output.splitlines()
+    if not ok and any(fails in line and "FAIL" in line for line in lines):
         return True, f"caught ({fails} failed)"
     if not ok:
-        return True, f"caught (failed before/beyond {fails})"
+        return False, f"NOT CAUGHT (something else failed, not {fails})"
     return False, f"SURVIVED ({fails} did not fail)"
+
+
+def boot_timeout(fields: dict[str, str], fast: int) -> int:
+    """Seconds for a boot: `fast` covers hk.r0_test only."""
+    full = fields.get("full", "").lower() == "true"
+    return FULL_BOOT_TIMEOUT if full else fast
 
 
 def build_env(parallel_workers: int, timeout_s: int) -> dict[str, str]:
@@ -333,7 +344,7 @@ def run_one(
     fields = parse(MUTANTS / f"{name}.mutant")
     source = wt / fields["file"]
     original = source.read_bytes()
-    env = build_env(parallel_workers, timeout_s)
+    env = build_env(parallel_workers, boot_timeout(fields, timeout_s))
     try:
         source.write_text(mutate(original.decode(), fields, name))
         if fields["scenario"] == "host":
@@ -362,7 +373,8 @@ def ensure_prereqs(names: list[str]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--jobs", "-j", type=int, default=default_jobs())
-    ap.add_argument("--timeout", "-T", type=int, default=45)
+    ap.add_argument("--timeout", "-T", type=int, default=45,
+                    help="seconds for an hk.r0_test boot")
     ap.add_argument("names", nargs="*")
     args = ap.parse_args()
 

@@ -416,16 +416,18 @@ impl Pmd<'_> {
     }
 
     /// Make its 2MB page writable or not and executable or not, under
-    /// the page_table_lock `l` (Linux change_huge_pmd); false if it maps
-    /// no 2MB page. A compare-and-swap: the MMU may set accessed/dirty
-    /// bits meanwhile. The caller flushes the TLB.
+    /// the page_table_lock `l` (Linux change_huge_pmd). A
+    /// compare-and-swap: the MMU may set accessed/dirty bits meanwhile.
+    /// Returns whether the caller is to flush it from the TLB: not if it
+    /// maps no 2MB page.
     pub(super) fn set_prot(&self, l: &PtLock<'_>, writable: bool, executable: bool) -> bool {
         assert_eq!(l.pgd(), self.pgd, "page_table_lock of another mm");
+        let change = |v| paging::pmd_mkprot(v, writable, executable);
         self.slot
             .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-                paging::pmd_huge(v).then(|| paging::pmd_mkprot(v, writable, executable))
+                paging::pmd_huge(v).then(|| change(v))
             })
-            .is_ok()
+            .is_ok_and(|old| paging::pte_needs_flush(old, change(old)))
     }
 
     /// Install the filled PTE table `pt` in the entry, emptied (and

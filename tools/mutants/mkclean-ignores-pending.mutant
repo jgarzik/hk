@@ -4,5 +4,5 @@ scenario: x86_64
 fails: BLK_CLEAN_MPROTECT
 file: kernel/mm/cache/filemap.rs
 replace:         if cleaned || flush_pending(&mm) {
-with:         if cleaned {
+with:         if cleaned || flush_pending(&mm) && false {
 full: true

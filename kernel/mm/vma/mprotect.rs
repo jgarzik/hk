@@ -1,12 +1,13 @@
 //! Changing the protection of mapped pages (Linux mm/mprotect.c)
 //!
 //! mprotect rewrites the entries already mapped in its range under the
-//! mm lock (Linux change_protection), then flushes the TLB of the range
-//! before the lock is dropped. A page left with no access (PROT_NONE)
-//! keeps its frame in a protnone entry (`paging::pte_modify`): every
-//! access faults (SIGSEGV, SEGV_ACCERR, from the VMA), the page stays
-//! referenced, fork shares it, munmap and exit free it, and a later
-//! mprotect restores access with the data intact.
+//! mm lock (Linux change_protection), then flushes the TLB of those that
+//! changed (`Gather`) before the lock is dropped. A page left with no
+//! access (PROT_NONE) keeps its frame in a protnone entry
+//! (`paging::pte_modify`): every access faults (SIGSEGV, SEGV_ACCERR,
+//! from the VMA), the page stays referenced, fork shares it, munmap and
+//! exit free it, and a later mprotect restores access with the data
+//! intact.
 
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -17,8 +18,9 @@ use super::{Prot, VmFlags, Vma};
 use crate::FRAME_ALLOCATOR;
 use crate::arch::paging;
 use crate::fs::File;
+use crate::mm::pgtable::gather::Gather;
 use crate::mm::pgtable::pagewalk::{PteWalk, walk_pte_range};
-use crate::mm::pgtable::{PgTables, Pmd, tlb};
+use crate::mm::pgtable::{PgTables, Pmd};
 use crate::mm::{Mm, offset_in_page, page_align};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -56,18 +58,25 @@ fn split_huge(
 
 /// Give the mapped pages of [start, end), part of one VMA, the
 /// protection `prot` (Linux change_protection), in `t`, the tables of
-/// `mm`, after `split_huge`: a 2MB page left whole is changed in place,
-/// every mapped 4KB entry rewritten under its table's PTE lock. The
-/// caller flushes the TLB of the range.
-fn change_protection(mm: &Mm, t: PgTables<'_>, start: u64, end: u64, prot: Prot, up: WriteUpgrade) {
-    struct Change<'a> {
-        mm: &'a Mm,
+/// `tlb`'s address space, after `split_huge`: a 2MB page left whole is
+/// changed in place, every mapped 4KB entry rewritten under its table's
+/// PTE lock. Those that need a flush go to `tlb`.
+fn change_protection(
+    tlb: &mut Gather<'_>,
+    t: PgTables<'_>,
+    start: u64,
+    end: u64,
+    prot: Prot,
+    up: WriteUpgrade,
+) {
+    struct Change<'g, 'a> {
+        tlb: &'g mut Gather<'a>,
         prot: Prot,
         up: WriteUpgrade,
     }
-    impl PteWalk for Change<'_> {
+    impl PteWalk for Change<'_, '_> {
         type Err = core::convert::Infallible;
-        fn huge(&mut self, pmd: Pmd<'_>, _: u64, _: u64) -> Result<bool, Self::Err> {
+        fn huge(&mut self, pmd: Pmd<'_>, addr: u64, _: u64) -> Result<bool, Self::Err> {
             // Wholly inside and accessible (`split_huge`); never shared
             let pmdval = pmd.get();
             let (w, x) = (
@@ -77,15 +86,20 @@ fn change_protection(mm: &Mm, t: PgTables<'_>, start: u64, end: u64, prot: Prot,
             if x && !paging::pte_exec(pmdval) {
                 sync_huge(paging::pte_addr(pmdval) & !(HUGE_PAGE_SIZE - 1));
             }
-            pmd.set_prot(&crate::mm::pgtable::ptl::pt_lock(self.mm), w, x);
+            let l = crate::mm::pgtable::ptl::pt_lock(self.tlb.mm());
+            if pmd.set_prot(&l, w, x) {
+                self.tlb.flush_huge(addr);
+            }
             Ok(true)
         }
-        fn pte(&mut self, e: &AtomicU64, _: u64) -> Result<(), Self::Err> {
-            change_pte(e, self.prot, self.up);
+        fn pte(&mut self, e: &AtomicU64, addr: u64) -> Result<(), Self::Err> {
+            if change_pte(e, self.prot, self.up) {
+                self.tlb.flush_page(addr);
+            }
             Ok(())
         }
     }
-    let _ = walk_pte_range(t, start, end, &mut Change { mm, prot, up });
+    let _ = walk_pte_range(t, start, end, &mut Change { tlb, prot, up });
 }
 
 /// Which entries a protection change with PROT_WRITE makes writable
@@ -115,11 +129,13 @@ pub(super) fn sync_huge(phys: u64) {
 }
 
 /// Rewrite the entry `pte` for `prot` if it maps a page, its PTE lock
-/// held; writable as `up` allows
-fn change_pte(pte: &AtomicU64, prot: Prot, up: WriteUpgrade) {
+/// held; writable as `up` allows. Returns whether the old one is to be
+/// flushed from the TLB.
+#[must_use]
+fn change_pte(pte: &AtomicU64, prot: Prot, up: WriteUpgrade) -> bool {
     let old = pte.load(Ordering::Acquire);
     if !paging::pte_present(old) {
-        return; // none, or a swap entry: the fault uses the VMA's prot
+        return false; // none, or a swap entry: the fault uses the VMA's prot
     }
     if prot.contains(Prot::EXEC) && !paging::pte_exec(old) {
         // Becomes executable: instruction caches see its data
@@ -142,15 +158,10 @@ fn change_pte(pte: &AtomicU64, prot: Prot, up: WriteUpgrade) {
     };
     // Under the PTE lock only the MMU changes the entry (accessed /
     // dirty bits, each set once): the update ends after a few attempts
-    let mut cur = old;
-    while let Err(now) = pte.compare_exchange(
-        cur,
-        paging::pte_modify(cur, prot),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    ) {
-        cur = now;
-    }
+    let old = pte.update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        paging::pte_modify(cur, prot)
+    });
+    paging::pte_needs_flush(old, paging::pte_modify(old, prot))
 }
 
 /// mprotect's file checks (Linux VM_MAYWRITE, decided at mmap): the
@@ -217,13 +228,12 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KernelResult<()> {
     // Each VMA in the range in turn (Linux mprotect_fixup): split at the
     // range edges, take the new protection, and have the PTEs it maps
     // rewritten to match, all under this one mm lock hold (a fault or
-    // fork never sees a VMA and its entries disagree). The TLB of the
-    // range is flushed before the lock is dropped, also on an error.
-    // Until then whoever looks at an entry (writeback) is told of it.
-    let pending = tlb::FlushPending::new(&mm);
-    let r = mprotect_vmas(&mut map, &mm, start, end, prot);
-    tlb::flush_tlb_mm_range(&mm, start, end, crate::mm::PAGE_SHIFT, false);
-    drop(pending);
+    // fork never sees a VMA and its entries disagree). What changed is
+    // flushed before the lock is dropped, also on an error. Until then
+    // the gather tells whoever looks at an entry (writeback) of it.
+    let mut tlb = Gather::new(&mm);
+    let r = mprotect_vmas(&mut map, &mut tlb, start, end, prot);
+    drop(tlb);
     #[cfg(feature = "mmcheck")]
     crate::mm::check::verify(&mm, &map, "mprotect");
     drop(map);
@@ -303,7 +313,7 @@ fn prot_allowed(vma: &Vma, prot: Prot) -> Result<(), KernelError> {
 /// VMAs already done are complete, the rest untouched.
 fn mprotect_vmas(
     mm: &mut crate::mm::VmaMap,
-    owner: &Mm,
+    tlb: &mut Gather<'_>,
     start: u64,
     end: u64,
     prot: Prot,
@@ -316,7 +326,7 @@ fn mprotect_vmas(
             r = Err(KernelError::OutOfMemory);
             break;
         };
-        match mprotect_fixup(mm, owner, vma_start, addr, end, prot) {
+        match mprotect_fixup(mm, tlb, vma_start, addr, end, prot) {
             Ok((s, e)) => {
                 modified.push(s);
                 addr = e;
@@ -340,7 +350,7 @@ fn mprotect_vmas(
 /// Returns its `(start, end)`.
 fn mprotect_fixup(
     mm: &mut crate::mm::VmaMap,
-    owner: &Mm,
+    tlb: &mut Gather<'_>,
     mut vma_start: u64,
     addr: u64,
     end: u64,
@@ -366,7 +376,7 @@ fn mprotect_fixup(
         (false, _) => WriteUpgrade::Private,
     };
     let (s, e) = vma.range();
-    let t = PgTables::new(owner, mm);
-    change_protection(owner, t, s, e, prot, up);
+    let t = PgTables::new(tlb.mm(), mm);
+    change_protection(tlb, t, s, e, prot, up);
     Ok((s, e))
 }

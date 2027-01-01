@@ -178,6 +178,7 @@ fn leaf_attrs(flags: PageFlags) -> u64 {
 impl UserPteOps for Aarch64Arch {
     const TASK_SIZE: u64 = TASK_SIZE;
     const PTE_ADDR_MASK: u64 = ADDR_MASK;
+    const NO_FLUSH: u64 = PAGE_COW | PTE_PROTNONE;
     const USER_ROOT_SLOTS: usize = ENTRIES_PER_TABLE;
 
     #[inline]
@@ -485,3 +486,34 @@ impl RawPageTable {
 
 /// AArch64 user page table backed by the shared 4-level walker.
 pub type Aarch64PageTable = crate::mm::pgtable::UserPageTable<Aarch64Arch>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::Prot;
+
+    type A = Aarch64Arch;
+    const PA: u64 = 0x1_2345_6000;
+
+    /// Linux arm64 __pte_flags_need_flush
+    #[test]
+    fn needs_flush() {
+        let ro = A::mk_pte(PA, Prot::READ);
+        let rw = A::mk_pte(PA, Prot::READ | Prot::WRITE);
+        let none = A::pte_modify(rw, Prot::empty());
+        for (old, new) in [(rw, ro), (ro, rw), (rw, none)] {
+            assert!(A::pte_needs_flush(old, new), "{old:?} {new:?}");
+        }
+        // Nothing changed, or the MMU had no use for the old one
+        for (old, new) in [(ro, ro), (none, rw), (Pte::new(0), rw)] {
+            assert!(!A::pte_needs_flush(old, new), "{old:?} {new:?}");
+        }
+        let cow = Pte::new(ro.raw() ^ PAGE_COW);
+        assert!(!A::pte_needs_flush(ro, cow));
+
+        // A 2MB block
+        let block = |e: Pte| Pte::new(e.raw() & !0b11 | DESC_BLOCK);
+        assert!(A::pte_needs_flush(block(rw), block(ro)));
+        assert!(!A::pte_needs_flush(block(rw), block(rw)));
+    }
+}

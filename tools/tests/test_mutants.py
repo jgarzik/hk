@@ -43,6 +43,11 @@ class TestMutants(unittest.TestCase):
         fields = {"fails": "MOV_SS_DB"}
         self.assertTrue(mutants.check_caught(fields, False, "MOV_SS_DB:FAIL")[0])
         self.assertFalse(mutants.check_caught(fields, True, "MOV_SS_DB:OK")[0])
+        # Another test's failure, or a boot cut short, proves nothing
+        for log in ("MOV_SS_DB:OK\nOTHER:FAIL", "MOV_SS_DB:OK", ""):
+            self.assertFalse(mutants.check_caught(fields, False, log)[0])
+        host = "test sync::tests::MOV_SS_DB ... FAILED"
+        self.assertTrue(mutants.check_caught(fields, False, host)[0])
         self.assertTrue(
             mutants.check_caught({"fails": "scenario"}, False, "PANIC")[0]
         )

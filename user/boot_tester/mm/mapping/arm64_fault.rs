@@ -17,6 +17,7 @@
 use crate::harness::{R, check, report_r};
 use crate::signal::delivery::fault_signals::{After, MAGIC1, MAGIC2};
 use crate::signal::delivery::fault_signals::{fault_seen, install_with, reset, run_fault};
+use crate::signal::jobctl::{kill_reap, wait_within};
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, SA_EXPOSE_TAGBITS, SIGSEGV,
     SYS_GETRANDOM, Space, load, sys_exit, sys_fork, sys_wait4, syscall6,
@@ -42,9 +43,25 @@ fn map(vm: &mut Space, len: u64, prot: u32) -> Result<u64, (&'static [u8], i64)>
     Ok(p.cast_unsigned())
 }
 
+/// A child's load at `addr` ends: a kernel that maps the page, but for
+/// a CPU that does not ignore the tag, has it fault for ever
+fn load_ends(addr: u64) -> R {
+    let pid = sys_fork();
+    if pid == 0 {
+        sys_exit(load(addr));
+    }
+    let mut st = 0i32;
+    let r = wait_within(pid, &mut st, 0);
+    if r == 0 {
+        kill_reap(pid);
+    }
+    check(b"tagged load ends", r == pid && st == 0, st.into())
+}
+
 fn access() -> R {
     let mut vm = Space::new();
     let p = map(&mut vm, 2 * PAGE, PROT_READ | PROT_WRITE)?;
+    load_ends(p | TAG)?;
     // The first page comes in by a load, the second by a store
     check(b"fresh page", load(p | TAG) == 0, 0)?;
     // SAFETY: words of the mapping above

@@ -67,7 +67,8 @@ impl FlushRange {
     }
 }
 
-/// An unmap in progress on one address space (Linux struct mmu_gather)
+/// An unmap, or a change of protection, in progress on one address space
+/// (Linux struct mmu_gather)
 pub struct Gather<'a> {
     mm: &'a Mm,
     /// Held until the last flush is done
@@ -138,6 +139,19 @@ impl<'a> Gather<'a> {
         self.range
             .add(va, crate::mm::vma::huge_page::HUGE_PAGE_SIZE, PMD_SHIFT);
         self.push(Leaf::Huge(phys));
+    }
+
+    /// The 4KB entry at `va` changed and still maps its page (Linux
+    /// tlb_flush_pte_range)
+    pub fn flush_page(&mut self, va: u64) {
+        self.range.add(va, PAGE_SIZE, PAGE_SHIFT);
+    }
+
+    /// The 2MB entry at `va` changed and still maps its page (Linux
+    /// tlb_flush_pmd_range)
+    pub fn flush_huge(&mut self, va: u64) {
+        self.range
+            .add(va, crate::mm::vma::huge_page::HUGE_PAGE_SIZE, PMD_SHIFT);
     }
 
     /// The user tables were detached: free them, and what they still
