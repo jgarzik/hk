@@ -46,6 +46,9 @@ class TestMutants(unittest.TestCase):
         # Another test's failure, or a boot cut short, proves nothing
         for log in ("MOV_SS_DB:OK\nOTHER:FAIL", "MOV_SS_DB:OK", ""):
             self.assertFalse(mutants.check_caught(fields, False, log)[0])
+        msg = mutants.check_caught(fields, False, "MOV_SS_DB:OK\nOTHER:FAIL 3")[1]
+        self.assertIn("OTHER:FAIL 3", msg)
+        self.assertNotIn("MOV_SS_DB:OK", msg)
         host = "test sync::tests::MOV_SS_DB ... FAILED"
         self.assertTrue(mutants.check_caught(fields, False, host)[0])
         self.assertTrue(

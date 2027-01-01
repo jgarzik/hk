@@ -90,6 +90,13 @@ def mutate(text: str, fields: dict[str, str], name: str) -> str:
     return "\n".join(lines)
 
 
+def evidence(lines: list[str]) -> str:
+    """What did fail: a few FAIL or panic lines, else the last line."""
+    bad = [line for line in lines if "FAIL" in line or "PANIC" in line]
+    shown = list(dict.fromkeys(bad))[:4] or lines[-1:]
+    return "; ".join(line.strip()[:120] for line in shown)
+
+
 def check_caught(
     fields: dict[str, str], ok: bool, output: str
 ) -> tuple[bool, str]:
@@ -104,7 +111,7 @@ def check_caught(
     if not ok and any(fails in line and "FAIL" in line for line in lines):
         return True, f"caught ({fails} failed)"
     if not ok:
-        return False, f"NOT CAUGHT (something else failed, not {fails})"
+        return False, f"NOT CAUGHT (not by {fails}): {evidence(lines)}"
     return False, f"SURVIVED ({fails} did not fail)"
 
 
