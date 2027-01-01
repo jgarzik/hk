@@ -464,12 +464,17 @@ struct NftGlobal {
     /// Fixed-capacity snapshot array read by packet hooks under brief SpinLock
     /// (cloning an `Arc` performs zero heap allocation).
     snapshots: SpinLock<Vec<Option<NetnsSlot>>>,
+    /// Number of netns slots with at least one table (atomic packet fast-path).
+    active_rulesets: AtomicU32,
     genid: AtomicU32,
     _hooks: Vec<NfHookReg>,
 }
 
 impl NftGlobal {
     fn get_snapshot(&self, netns_id: u64) -> Option<Arc<NetnsRuleset>> {
+        if self.active_rulesets.load(Ordering::Acquire) == 0 {
+            return None;
+        }
         let g = self.snapshots.lock();
         g.iter()
             .flatten()
@@ -480,7 +485,7 @@ impl NftGlobal {
     fn set_snapshot(&self, netns_id: u64, rs: Arc<NetnsRuleset>) -> ModResult<()> {
         let old = {
             let mut g = self.snapshots.lock();
-            if let Some(slot) = g.iter_mut().flatten().find(|s| s.netns_id == netns_id) {
+            let old = if let Some(slot) = g.iter_mut().flatten().find(|s| s.netns_id == netns_id) {
                 Some(core::mem::replace(&mut slot.ruleset, rs))
             } else if let Some(empty) = g.iter_mut().find(|s| s.is_none()) {
                 *empty = Some(NetnsSlot {
@@ -490,7 +495,14 @@ impl NftGlobal {
                 None
             } else {
                 return Err(ENOMEM);
-            }
+            };
+            let active = g
+                .iter()
+                .flatten()
+                .filter(|s| !s.ruleset.tables.is_empty())
+                .count() as u32;
+            self.active_rulesets.store(active, Ordering::Release);
+            old
         };
         drop(old);
         Ok(())
@@ -1457,6 +1469,7 @@ fn nft_init() -> ModResult<NftReg> {
     STATE.store(NftGlobal {
         commit_lock,
         snapshots,
+        active_rulesets: AtomicU32::new(0),
         genid: AtomicU32::new(1),
         _hooks: hooks,
     });

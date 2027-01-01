@@ -14,6 +14,7 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 use core::ffi::c_void;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use hk_mod::drv_abi::{
     HK_NF_ACCEPT, HK_NF_CT_ESTABLISHED, HK_NF_CT_INVALID, HK_NF_CT_NEW, HK_NF_CT_RELATED,
@@ -75,6 +76,26 @@ impl CtTuple {
             dst_port: dp,
         }
     }
+
+    /// Order-independent hash so `orig` and un-NAT'd `reply` map to the exact
+    /// same primary hash bucket (TCP, UDP, and ICMP/ICMPv6 alike).
+    fn sym_hash(&self) -> usize {
+        let ip_h = |ip: &[u8; 16]| -> u64 {
+            let lo = u64::from_ne_bytes([ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]]);
+            let hi =
+                u64::from_ne_bytes([ip[8], ip[9], ip[10], ip[11], ip[12], ip[13], ip[14], ip[15]]);
+            lo.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ hi.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+        };
+        let mut h = self.netns_id.wrapping_mul(0x94d0_49bb_1331_11eb);
+        h ^= u64::from(self.family) << 8 | u64::from(self.proto);
+        h ^= ip_h(&self.src_ip) ^ ip_h(&self.dst_ip);
+        h ^= u64::from(self.src_port).wrapping_mul(0x517c_c1b7_2722_0a95)
+            ^ u64::from(self.dst_port).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        h as usize
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -98,14 +119,18 @@ struct CtEntry {
     nat: NatInfo,
 }
 
+const CT_PROBE_LEN: usize = 16;
+
 struct CtTable {
     entries: Vec<Option<CtEntry>>,
+    nat_count: u32,
 }
 
 impl CtTable {
     fn try_new() -> ModResult<Self> {
         Ok(Self {
             entries: try_vec(CT_TABLE_CAP, None)?,
+            nat_count: 0,
         })
     }
 
@@ -115,44 +140,80 @@ impl CtTable {
         now_ns: u64,
         tcp_flags: u8,
     ) -> (u8, bool, NatInfo) {
+        let mask = CT_TABLE_CAP - 1;
+        let start = tuple.sym_hash() & mask;
         let mut free_idx = None;
-        let mut oldest_idx = 0usize;
+        let mut oldest_idx = start;
         let mut oldest_exp = u64::MAX;
 
-        for (i, slot) in self.entries.iter_mut().enumerate() {
-            if let Some(e) = slot {
-                if e.expires_ns <= now_ns {
-                    *slot = None;
+        // O(1) symmetric hash probe for normal (un-NAT'd) orig/reply flows.
+        for step in 0..CT_PROBE_LEN {
+            let i = (start + step) & mask;
+            match &mut self.entries[i] {
+                Some(e) => {
+                    if e.expires_ns <= now_ns {
+                        if e.nat.has_snat || e.nat.has_dnat {
+                            self.nat_count = self.nat_count.saturating_sub(1);
+                        }
+                        self.entries[i] = None;
+                        if free_idx.is_none() {
+                            free_idx = Some(i);
+                        }
+                        continue;
+                    }
+                    if e.orig == tuple {
+                        e.expires_ns = now_ns.saturating_add(timeout_for(
+                            tuple.proto,
+                            e.seen_reply,
+                            tcp_flags,
+                        ));
+                        let st = if e.seen_reply {
+                            HK_NF_CT_ESTABLISHED
+                        } else {
+                            HK_NF_CT_NEW
+                        };
+                        return (st, false, e.nat);
+                    }
+                    if e.reply == tuple {
+                        e.seen_reply = true;
+                        e.expires_ns =
+                            now_ns.saturating_add(timeout_for(tuple.proto, true, tcp_flags));
+                        return (HK_NF_CT_ESTABLISHED, true, e.nat);
+                    }
+                    if e.expires_ns < oldest_exp {
+                        oldest_exp = e.expires_ns;
+                        oldest_idx = i;
+                    }
+                }
+                None => {
                     if free_idx.is_none() {
                         free_idx = Some(i);
                     }
-                    continue;
                 }
-                if e.orig == tuple {
-                    e.expires_ns =
-                        now_ns.saturating_add(timeout_for(tuple.proto, e.seen_reply, tcp_flags));
-                    let st = if e.seen_reply {
-                        HK_NF_CT_ESTABLISHED
-                    } else {
-                        HK_NF_CT_NEW
-                    };
-                    return (st, false, e.nat);
-                }
-                if e.reply == tuple {
+            }
+        }
+
+        // Only scan the full table when NAT entries exist (NAT rewrites the
+        // reply tuple's IP/port so its hash differs from `orig`).
+        if self.nat_count > 0 {
+            for slot in &mut self.entries {
+                if let Some(e) = slot
+                    && e.expires_ns > now_ns
+                    && e.reply == tuple
+                {
                     e.seen_reply = true;
                     e.expires_ns = now_ns.saturating_add(timeout_for(tuple.proto, true, tcp_flags));
                     return (HK_NF_CT_ESTABLISHED, true, e.nat);
                 }
-                if e.expires_ns < oldest_exp {
-                    oldest_exp = e.expires_ns;
-                    oldest_idx = i;
-                }
-            } else if free_idx.is_none() {
-                free_idx = Some(i);
             }
         }
 
         let target = free_idx.unwrap_or(oldest_idx);
+        if let Some(old) = &self.entries[target]
+            && (old.nat.has_snat || old.nat.has_dnat)
+        {
+            self.nat_count = self.nat_count.saturating_sub(1);
+        }
         let reply = tuple.reply();
         self.entries[target] = Some(CtEntry {
             orig: tuple,
@@ -164,9 +225,15 @@ impl CtTable {
         (HK_NF_CT_NEW, false, NatInfo::default())
     }
 
-    fn set_snat(&mut self, orig: CtTuple, new_ip: [u8; 4], new_port: u16) {
-        for e in self.entries.iter_mut().flatten() {
-            if e.orig == orig {
+    fn set_snat(&mut self, orig: CtTuple, new_ip: [u8; 4], new_port: u16) -> bool {
+        let mask = CT_TABLE_CAP - 1;
+        let start = orig.sym_hash() & mask;
+        for step in 0..CT_PROBE_LEN {
+            let i = (start + step) & mask;
+            if let Some(e) = &mut self.entries[i]
+                && e.orig == orig
+            {
+                let was_nat = e.nat.has_snat || e.nat.has_dnat;
                 e.nat.has_snat = true;
                 e.nat.snat_ip = new_ip;
                 e.nat.snat_port = if new_port != 0 {
@@ -180,14 +247,24 @@ impl CtTable {
                 if matches!(orig.proto, IPPROTO_TCP | IPPROTO_UDP) {
                     e.reply.dst_port = e.nat.snat_port;
                 }
-                return;
+                if !was_nat {
+                    self.nat_count = self.nat_count.saturating_add(1);
+                }
+                return true;
             }
         }
+        false
     }
 
-    fn set_dnat(&mut self, orig: CtTuple, new_ip: [u8; 4], new_port: u16) {
-        for e in self.entries.iter_mut().flatten() {
-            if e.orig == orig {
+    fn set_dnat(&mut self, orig: CtTuple, new_ip: [u8; 4], new_port: u16) -> bool {
+        let mask = CT_TABLE_CAP - 1;
+        let start = orig.sym_hash() & mask;
+        for step in 0..CT_PROBE_LEN {
+            let i = (start + step) & mask;
+            if let Some(e) = &mut self.entries[i]
+                && e.orig == orig
+            {
+                let was_nat = e.nat.has_snat || e.nat.has_dnat;
                 e.nat.has_dnat = true;
                 e.nat.dnat_ip = new_ip;
                 e.nat.dnat_port = if new_port != 0 {
@@ -201,21 +278,36 @@ impl CtTable {
                 if matches!(orig.proto, IPPROTO_TCP | IPPROTO_UDP) {
                     e.reply.src_port = e.nat.dnat_port;
                 }
-                return;
+                if !was_nat {
+                    self.nat_count = self.nat_count.saturating_add(1);
+                }
+                return true;
             }
         }
+        false
     }
 
     fn lookup_existing(&self, tuple: &CtTuple, now_ns: u64) -> Option<(bool, CtEntry)> {
-        for e in self.entries.iter().flatten() {
-            if e.expires_ns <= now_ns {
-                continue;
+        let mask = CT_TABLE_CAP - 1;
+        let start = tuple.sym_hash() & mask;
+        for step in 0..CT_PROBE_LEN {
+            let i = (start + step) & mask;
+            if let Some(e) = &self.entries[i]
+                && e.expires_ns > now_ns
+            {
+                if &e.orig == tuple {
+                    return Some((false, *e));
+                }
+                if &e.reply == tuple {
+                    return Some((true, *e));
+                }
             }
-            if &e.orig == tuple {
-                return Some((false, *e));
-            }
-            if &e.reply == tuple {
-                return Some((true, *e));
+        }
+        if self.nat_count > 0 {
+            for e in self.entries.iter().flatten() {
+                if e.expires_ns > now_ns && &e.reply == tuple {
+                    return Some((true, *e));
+                }
             }
         }
         None
@@ -416,6 +508,7 @@ fn rewrite_ipv4_nat(pkt: &mut [u8], is_src: bool, new_ip: [u8; 4], new_port: u16
 
 struct CtState {
     table: SpinLock<CtTable>,
+    nat_active: AtomicU32,
     _hooks: Vec<NfHookReg>,
 }
 
@@ -431,6 +524,13 @@ extern "C" fn ct_hook_in_out(
     }
     // SAFETY: kernel passes valid borrowed `state`.
     let st = unsafe { *state };
+    // Fast path: skip POST_ROUTING lookup when no NAT translations exist.
+    let has_nat = STATE
+        .with(|s| s.nat_active.load(Ordering::Acquire) != 0)
+        .unwrap_or(false);
+    if !has_nat {
+        return HK_NF_ACCEPT;
+    }
     // SAFETY: borrow `raw_skb` without taking drop ownership.
     let mut skb = core::mem::ManuallyDrop::new(unsafe { Skb::from_raw(raw_skb) });
     let min_hdr = if st.pf == HK_NFPROTO_IPV6 { 48 } else { 40 };
@@ -494,6 +594,13 @@ extern "C" fn ct_hook_post_routing(
     if st.pf != HK_NFPROTO_IPV4 {
         return HK_NF_ACCEPT;
     }
+    // Fast path: skip POST_ROUTING lookup when no NAT translations exist.
+    let has_nat = STATE
+        .with(|s| s.nat_active.load(Ordering::Acquire) != 0)
+        .unwrap_or(false);
+    if !has_nat {
+        return HK_NF_ACCEPT;
+    }
     // SAFETY: borrow `raw_skb` without taking drop ownership.
     let mut skb = core::mem::ManuallyDrop::new(unsafe { Skb::from_raw(raw_skb) });
     let pull_len = 40.min(skb.len());
@@ -552,9 +659,11 @@ pub unsafe extern "C" fn hk_ct_apply_nat4(
     STATE.with(|s| {
         let mut tbl = s.table.lock();
         if is_snat {
-            tbl.set_snat(tuple, ip4, new_port);
-        } else {
-            tbl.set_dnat(tuple, ip4, new_port);
+            if tbl.set_snat(tuple, ip4, new_port) {
+                s.nat_active.fetch_add(1, Ordering::Release);
+            }
+        } else if tbl.set_dnat(tuple, ip4, new_port) {
+            s.nat_active.fetch_add(1, Ordering::Release);
         }
     });
     if let Some(buf) = skb.head_mut() {
@@ -609,6 +718,7 @@ fn ct_init() -> ModResult<CtReg> {
     }?);
     STATE.store(CtState {
         table,
+        nat_active: AtomicU32::new(0),
         _hooks: hooks,
     });
     Ok(CtReg)
@@ -657,6 +767,19 @@ mod tests {
         let (st3, is_rep3, _) = tbl.find_or_insert(orig, 3000, 0x10);
         assert_eq!(st3, HK_NF_CT_ESTABLISHED);
         assert!(!is_rep3);
+
+        // Symmetric hash puts orig and reply in the exact same bucket.
+        assert_eq!(orig.sym_hash(), reply.sym_hash());
+
+        // SNAT rewrites reply dst; fallback scan still finds the NAT'd reply.
+        assert!(tbl.set_snat(orig, [192, 168, 1, 1], 40000));
+        let mut nat_rep = reply;
+        nat_rep.dst_ip[..4].copy_from_slice(&[192, 168, 1, 1]);
+        nat_rep.dst_port = 40000;
+        let (st4, is_rep4, nat) = tbl.find_or_insert(nat_rep, 4000, 0x10);
+        assert_eq!(st4, HK_NF_CT_ESTABLISHED);
+        assert!(is_rep4);
+        assert!(nat.has_snat);
     }
 
     #[test]
