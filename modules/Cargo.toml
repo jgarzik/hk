@@ -9,6 +9,7 @@ members = [
     "fs/jbd2_abi",
     "fs/jbd2",
     "fs/ext4",
+    "fs/overlay",
     "block/brd",
     "block/virtio_blk",
     "nvme",

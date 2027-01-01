@@ -3664,6 +3664,14 @@ pages truncate drops first (`truncate_setsize` before `fat_free`),
 which discards their mapped buffers (block_invalidate_folio), so no
 buffer names a freed cluster.
 
+**overlay copy-up and inode layer locks** (`modules/fs/overlay/lib.rs`):
+`OvlSb.copy_up_lock` (module `SleepMutex`, class 1) serializes upper-layer
+materialization and ancestor directory creation across a mount;
+`OvlInode.state` (module `SleepMutex`, class 2) guards an inode's upper/lower
+`VfsPath` handles, opaque flag, and relative path. Strict order:
+`OvlSb.copy_up_lock` -> `OvlInode.state`, never inverted and never held across
+underlying VFS I/O (paths are cloned out before calling `VfsPath` methods).
+
 **vfat mmu_private** (`VfatInode.mmu_private`, Linux mmu_private):
 the bytes allocated and initialized, changed only under the inode's
 `i_rwsem` (cont_write_begin's zeroing and fat_get_block's allocation
