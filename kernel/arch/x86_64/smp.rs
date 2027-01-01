@@ -213,6 +213,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     // GDT), then the shared IDT
     cpu::load_tables(boot_cpu_id);
     super::interrupts::load_idt();
+    cpu::enable_mce();
 
     // Same FP/SIMD and PAT setup as the BSP (CR4.OSXSAVE/XCR0 and IA32_PAT are per CPU)
     super::fpu::init_cpu(false);

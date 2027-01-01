@@ -518,6 +518,7 @@ pub fn early_init() {
 
     // Initialize IDT (with IST entries for DF/NMI)
     interrupts::init_idt();
+    cpu::enable_mce();
 
     // Initialize syscall MSRs (STAR, LSTAR, SFMASK)
     syscall::init();

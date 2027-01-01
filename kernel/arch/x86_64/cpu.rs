@@ -131,6 +131,25 @@ pub fn enable_pge() {
     }
 }
 
+/// Take machine checks as exceptions on this CPU (CR4.MCE; Linux
+/// mcheck_cpu_init), once its IDT is loaded: without it an
+/// uncorrectable error resets the machine with no message
+pub fn enable_mce() {
+    const CR4_MCE: u64 = 1 << 6;
+    let (_, _, _, edx) = cpuid(0x1, 0);
+    // MCE and MCA
+    if edx & (1 << 7) == 0 || edx & (1 << 14) == 0 {
+        return;
+    }
+    // SAFETY: vector 18 has its handler and stack (the caller's order)
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= CR4_MCE;
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    }
+}
+
 /// Enable the NX (No-Execute) bit in page tables
 ///
 /// This sets EFER.NXE which allows the use of the NX bit in page table entries.

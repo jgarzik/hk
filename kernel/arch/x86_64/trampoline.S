@@ -69,9 +69,8 @@ ap_pm32:
     movl (__ap_data_pml4 - __trampoline_start + 0x8000), %eax
     movl %eax, %cr3
 
-    /* Enable PAE (CR4.PAE = bit 5) */
-    movl %cr4, %eax
-    orl $(1 << 5), %eax
+    /* CR4: PAE (bit 5) alone, as boot.S */
+    movl $(1 << 5), %eax
     movl %eax, %cr4
 
     /* Enable long mode (EFER.LME = bit 8) and NX (EFER.NXE = bit 11) */

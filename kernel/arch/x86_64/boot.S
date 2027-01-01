@@ -125,9 +125,9 @@ _start32:
     movl $boot_pml4, %eax
     movl %eax, %cr3
 
-    /* PAE */
-    movl %cr4, %eax
-    orl $0x20, %eax
+    /* PAE, and nothing the firmware set: what else the kernel uses is
+     * turned on for each CPU later (early_init, ap_entry) */
+    movl $0x20, %eax
     movl %eax, %cr4
 
     /* EFER: long mode + NX (the kernel tables use NX) */
