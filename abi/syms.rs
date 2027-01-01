@@ -750,13 +750,14 @@ macro_rules! hk_syms_drv_net_ext {
     };
 }
 
-/// Exported kernel socket symbols from `kernel/module/exports/ksock.rs` (15 symbols).
+/// Exported kernel socket symbols from `kernel/module/exports/ksock.rs` (16 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_ksock {
     ($($mode:tt)+) => {
         $crate::__hk_syms_expand! {
             $($mode)+;
             unsafe fn hk_ksock_create(netns_id: u64, family: i32, stype: i32, proto: i32, err_out: *mut i32) -> *mut $crate::drv::HkKSock;
+            unsafe fn hk_ksock_from_fd(fd: i32, err_out: *mut i32) -> *mut $crate::drv::HkKSock;
             unsafe fn hk_ksock_close(sock: *mut $crate::drv::HkKSock);
             unsafe fn hk_ksock_bind(sock: *const $crate::drv::HkKSock, addr: *const u8, addr_len: usize) -> i32;
             unsafe fn hk_ksock_connect(sock: *const $crate::drv::HkKSock, addr: *const u8, addr_len: usize, nonblock: bool) -> i32;
@@ -839,7 +840,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 465);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 466);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 466);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 467);
     }
 }

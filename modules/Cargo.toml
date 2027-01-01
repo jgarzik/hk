@@ -32,6 +32,7 @@ members = [
     "virtio/virtio_pci",
     "scsi/scsi_abi",
     "scsi/scsi",
+    "scsi/iscsi_tcp",
     "ata/ata_abi",
     "ata/ata",
     "ata/ahci",

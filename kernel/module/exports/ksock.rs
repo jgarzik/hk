@@ -23,6 +23,9 @@ use super::set_err;
 
 struct KernelSock {
     ops: Arc<dyn ProtoOps>,
+    /// Retained file reference for sockets adopted via `hk_ksock_from_fd`
+    /// (`None` for kernel-created sockets that must invoke `ops.release()`).
+    _file: Option<crate::fs::file::FileRef>,
 }
 
 /// Create a kernel-space TCP or UDP socket in network namespace `netns_id`
@@ -67,7 +70,7 @@ pub unsafe extern "C" fn hk_ksock_create(
             return core::ptr::null_mut();
         }
     };
-    match try_box(KernelSock { ops }) {
+    match try_box(KernelSock { ops, _file: None }) {
         Ok(b) => Box::into_raw(b).cast::<HkKSock>(),
         Err(e) => {
             // SAFETY: `err_out` contract.
@@ -78,7 +81,41 @@ pub unsafe extern "C" fn hk_ksock_create(
 }
 export_symbol!(hk_ksock_create);
 
-/// Release and free a kernel socket created by `hk_ksock_create`.
+/// Adopt a connected socket from the current task's file descriptor `fd`
+/// (Linux `sockfd_lookup`, used by `iscsi_tcp.ko` on `ISCSI_UEVENT_BIND_CONN`).
+///
+/// # Safety
+/// `err_out` must be null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_ksock_from_fd(fd: i32, err_out: *mut i32) -> *mut HkKSock {
+    let file = match crate::task::fdtable::fget(crate::task::Fd::from_raw(fd)) {
+        Ok(f) => f,
+        Err(e) => {
+            // SAFETY: `err_out` contract.
+            unsafe { set_err(err_out, e) };
+            return core::ptr::null_mut();
+        }
+    };
+    let Some(ops) = crate::net::socket::sock_of(&file) else {
+        // SAFETY: `err_out` contract.
+        unsafe { set_err(err_out, KernelError::NotSocket) };
+        return core::ptr::null_mut();
+    };
+    match try_box(KernelSock {
+        ops,
+        _file: Some(file),
+    }) {
+        Ok(b) => Box::into_raw(b).cast::<HkKSock>(),
+        Err(e) => {
+            // SAFETY: `err_out` contract.
+            unsafe { set_err(err_out, e) };
+            core::ptr::null_mut()
+        }
+    }
+}
+export_symbol!(hk_ksock_from_fd);
+
+/// Release and free a kernel socket created by `hk_ksock_create` or `hk_ksock_from_fd`.
 ///
 /// # Safety
 /// `sock` must be null or an owned `*mut HkKSock`.
@@ -92,7 +129,9 @@ pub unsafe extern "C" fn hk_ksock_close(sock: *mut HkKSock) {
     if let Some(udp_sk) = ks.ops.as_any().downcast_ref::<UdpSock>() {
         udp_sk.set_encap_rcv(None);
     }
-    ks.ops.release();
+    if ks._file.is_none() {
+        ks.ops.release();
+    }
 }
 export_symbol!(hk_ksock_close);
 

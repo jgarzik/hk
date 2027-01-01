@@ -112,6 +112,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-iscsi-tcp"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+ "hk-scsi-abi",
+]
+
+[[package]]
 name = "hk-mod-jbd2"
 version = "0.7.0"
 dependencies = [

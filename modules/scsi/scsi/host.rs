@@ -312,6 +312,40 @@ pub unsafe extern "C" fn hk_scsi_host_add(host: *mut HkScsiHost, parent: *const 
 }
 hk_mod::export_symbol!(hk_scsi_host_add);
 
+/// Return the assigned host number (`hostN`) for `host`.
+///
+/// # Safety
+/// `host` must be a valid pointer from `hk_scsi_host_alloc`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_scsi_host_no(host: *const HkScsiHost) -> u32 {
+    if host.is_null() {
+        return 0;
+    }
+    // SAFETY: borrow `ScsiHostDev` without altering refcount.
+    let shost = unsafe { &*host.cast::<ScsiHostDev>() };
+    shost.host_no()
+}
+hk_mod::export_symbol!(hk_scsi_host_no);
+
+/// Return a borrowed pointer to the host's generic sysfs device (`shost_gendev`).
+///
+/// # Safety
+/// `host` must be a valid pointer from `hk_scsi_host_alloc` after `hk_scsi_host_add`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_scsi_host_dev(host: *const HkScsiHost) -> *const HkDevice {
+    if host.is_null() {
+        return core::ptr::null();
+    }
+    // SAFETY: borrow `ScsiHostDev` without altering refcount.
+    let shost = unsafe { &*host.cast::<ScsiHostDev>() };
+    shost
+        .shost_gendev
+        .lock()
+        .as_ref()
+        .map_or(core::ptr::null(), DeviceRef::as_ptr)
+}
+hk_mod::export_symbol!(hk_scsi_host_dev);
+
 /// Scan all targets and LUNs on `host`.
 ///
 /// # Safety

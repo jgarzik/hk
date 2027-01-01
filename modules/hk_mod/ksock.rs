@@ -4,9 +4,9 @@ use core::ffi::c_void;
 
 use crate::drv_abi::{
     HkKSock, HkUdpEncapFn, hk_ksock_bind, hk_ksock_close, hk_ksock_connect, hk_ksock_create,
-    hk_ksock_getname, hk_ksock_poll, hk_ksock_recv, hk_ksock_recvfrom, hk_ksock_send,
-    hk_ksock_sendto, hk_ksock_set_reuseaddr, hk_ksock_set_timeout_ms, hk_ksock_set_udp_encap,
-    hk_ksock_set_v6only, hk_ksock_shutdown,
+    hk_ksock_from_fd, hk_ksock_getname, hk_ksock_poll, hk_ksock_recv, hk_ksock_recvfrom,
+    hk_ksock_send, hk_ksock_sendto, hk_ksock_set_reuseaddr, hk_ksock_set_timeout_ms,
+    hk_ksock_set_udp_encap, hk_ksock_set_v6only, hk_ksock_shutdown,
 };
 use crate::err::{ENOMEM, ModResult, check};
 
@@ -52,6 +52,17 @@ impl KSock {
         let mut err = 0i32;
         // SAFETY: `err` is writable.
         let raw = unsafe { hk_ksock_create(netns_id, family, stype, proto, &raw mut err) };
+        if raw.is_null() {
+            return Err(if err != 0 { err } else { ENOMEM });
+        }
+        Ok(Self { raw })
+    }
+
+    /// Adopt a connected socket from the current task's file descriptor `fd`.
+    pub fn from_fd(fd: i32) -> ModResult<Self> {
+        let mut err = 0i32;
+        // SAFETY: `err` is writable.
+        let raw = unsafe { hk_ksock_from_fd(fd, &raw mut err) };
         if raw.is_null() {
             return Err(if err != 0 { err } else { ENOMEM });
         }
