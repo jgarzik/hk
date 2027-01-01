@@ -38,6 +38,8 @@ via `define_syscalls!` (typed argument decoding and Spectre v1
 - [x] sched_setscheduler
 - [x] sched_getparam
 - [x] sched_setparam
+- [x] sched_getattr
+- [x] sched_setattr
 - [x] sched_get_priority_max
 - [x] sched_get_priority_min
 - [x] sched_rr_get_interval

@@ -61,6 +61,18 @@ pub fn sys_sched_setparam(pid: i64, param: &SchedParam) -> i64 {
 }
 
 #[inline(always)]
+pub fn sys_sched_setattr(pid: i64, attr: &SchedAttr, flags: u32) -> i64 {
+    // SAFETY: live reference to SchedAttr
+    unsafe { syscall!(SYS_SCHED_SETATTR, pid, attr, flags) }
+}
+
+#[inline(always)]
+pub fn sys_sched_getattr(pid: i64, attr: &mut SchedAttr, size: u32, flags: u32) -> i64 {
+    // SAFETY: live mutable reference to SchedAttr
+    unsafe { syscall!(SYS_SCHED_GETATTR, pid, attr, size, flags) }
+}
+
+#[inline(always)]
 pub fn sys_sched_getaffinity(pid: i64, mask: impl Dst) -> i64 {
     let (ptr, len) = mask.raw();
     // SAFETY: `Dst`'s contract covers the mask

@@ -660,10 +660,12 @@ define_syscalls! {
     SchedGetPriorityMax  => (146, 125, crate::task::sched::schedsys::sys_sched_get_priority_max),
     SchedGetPriorityMin  => (147, 126, crate::task::sched::schedsys::sys_sched_get_priority_min),
     SchedGetaffinity     => (204, 123, crate::task::sched::schedsys::sys_sched_getaffinity),
+    SchedGetattr         => (315, 275, crate::task::sched::schedsys::sys_sched_getattr),
     SchedGetparam        => (143, 121, crate::task::sched::schedsys::sys_sched_getparam),
     SchedGetscheduler    => (145, 120, crate::task::sched::schedsys::sys_sched_getscheduler),
     SchedRrGetInterval   => (148, 127, crate::task::sched::schedsys::sys_sched_rr_get_interval),
     SchedSetaffinity     => (203, 122, crate::task::sched::schedsys::sys_sched_setaffinity),
+    SchedSetattr         => (314, 274, crate::task::sched::schedsys::sys_sched_setattr),
     SchedSetparam        => (142, 118, crate::task::sched::schedsys::sys_sched_setparam),
     SchedSetscheduler    => (144, 119, crate::task::sched::schedsys::sys_sched_setscheduler),
     SchedYield           => ( 24, 124, crate::task::sched::schedsys::sys_sched_yield),
@@ -763,7 +765,7 @@ mod tests {
     #[test]
     fn x86_64_table_parity() {
         let count = X86_64_SYS_TABLE.iter().filter(|e| e.is_some()).count();
-        assert_eq!(count, 324);
+        assert_eq!(count, 326);
         assert_eq!(X86_64_SYS_TABLE.len(), 471);
 
         // Arch-trap-frame/hardware syscalls stay in arch/x86_64/syscall.rs
@@ -844,7 +846,7 @@ mod tests {
     #[test]
     fn aarch64_table_parity() {
         let count = AARCH64_SYS_TABLE.iter().filter(|e| e.is_some()).count();
-        assert_eq!(count, 289);
+        assert_eq!(count, 291);
         assert_eq!(AARCH64_SYS_TABLE.len(), 471);
 
         // rt_sigreturn stays in arch/aarch64/syscall.rs

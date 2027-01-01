@@ -315,6 +315,22 @@ pub struct SchedParam {
     pub sched_priority: i32,
 }
 
+/// sched_attr structure for sched_setattr/sched_getattr (v1, 56 bytes)
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SchedAttr {
+    pub size: u32,
+    pub sched_policy: u32,
+    pub sched_flags: u64,
+    pub sched_nice: i32,
+    pub sched_priority: u32,
+    pub sched_runtime: u64,
+    pub sched_deadline: u64,
+    pub sched_period: u64,
+    pub sched_util_min: u32,
+    pub sched_util_max: u32,
+}
+
 // ============================================================================
 // Clock constants
 // ============================================================================

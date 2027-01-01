@@ -152,6 +152,9 @@ pub struct ShmemSb {
     mode: u16,
     uid: Uid,
     gid: Gid,
+    /// Quota mount flags (Linux CONFIG_TMPFS_QUOTA, fixed at mount)
+    usrquota: bool,
+    grpquota: bool,
 }
 
 impl SuperBlockData for ShmemSb {}
@@ -185,6 +188,8 @@ impl ShmemSb {
             mode: o.mode.unwrap_or(0o1777),
             uid: o.uid.unwrap_or(fs_ids().0),
             gid: o.gid.unwrap_or(fs_ids().1),
+            usrquota: o.usrquota,
+            grpquota: o.grpquota,
         })
     }
 
@@ -261,6 +266,9 @@ impl ShmemSb {
         if o.noswap && !st.noswap {
             return Err(KernelError::InvalidArgument);
         }
+        if (o.usrquota && !self.usrquota) || (o.grpquota && !self.grpquota) {
+            return Err(KernelError::InvalidArgument);
+        }
         if let Some(n) = o.blocks {
             a.max_blocks.store(n, Ordering::Relaxed);
         }
@@ -305,6 +313,12 @@ impl ShmemSb {
         if noswap {
             s.push_str(",noswap");
         }
+        if self.usrquota {
+            s.push_str(",usrquota");
+        }
+        if self.grpquota {
+            s.push_str(",grpquota");
+        }
         out.extend_from_slice(s.as_bytes());
     }
 }
@@ -321,6 +335,8 @@ struct Opts {
     gid: Option<Gid>,
     inode64: Option<bool>,
     noswap: bool,
+    usrquota: bool,
+    grpquota: bool,
 }
 
 /// A uid or gid option: -1 is not a valid id (Linux make_kuid)
@@ -405,10 +421,29 @@ fn parse(data: &[u8]) -> Result<Opts, KernelError> {
             b"uid" => o.uid = Some(id(val()?).ok_or(bad)?),
             b"gid" => o.gid = Some(id(val()?).ok_or(bad)?),
             b"huge" if val()? == b"never" => {}
-            b"inode32" | b"inode64" | b"noswap" if v.is_some() => return Err(bad),
+            b"inode32" | b"inode64" | b"noswap" | b"quota" | b"usrquota" | b"grpquota"
+                if v.is_some() =>
+            {
+                return Err(bad);
+            }
             b"inode32" => o.inode64 = Some(false),
             b"inode64" => o.inode64 = Some(true),
             b"noswap" => o.noswap = true,
+            b"quota" => {
+                o.usrquota = true;
+                o.grpquota = true;
+            }
+            b"usrquota" => o.usrquota = true,
+            b"grpquota" => o.grpquota = true,
+            b"usrquota_block_hardlimit"
+            | b"usrquota_inode_hardlimit"
+            | b"grpquota_block_hardlimit"
+            | b"grpquota_inode_hardlimit" => {
+                let (_, rest) = memparse(val()?);
+                if !rest.is_empty() {
+                    return Err(bad);
+                }
+            }
             _ => return Err(bad),
         }
     }
@@ -626,6 +661,16 @@ mod tests {
         assert!(parse(b"huge=always").is_err());
         assert!(parse(b"huge=never,noswap").unwrap().noswap);
         assert!(parse(b"noswap=1").is_err());
+        let q = parse(b"mode=01777,usrquota,grpquota").unwrap();
+        assert!(q.usrquota && q.grpquota);
+        assert!(parse(b"quota").unwrap().usrquota);
+        assert!(parse(b"quota").unwrap().grpquota);
+        assert!(parse(b"usrquota=1").is_err());
+        assert!(parse(b"grpquota=1").is_err());
+        assert!(parse(b"quota=1").is_err());
+        assert!(parse(b"usrquota_block_hardlimit=16M,usrquota_inode_hardlimit=1024").is_ok());
+        assert!(parse(b"grpquota_block_hardlimit=8M,grpquota_inode_hardlimit=512").is_ok());
+        assert!(parse(b"usrquota_block_hardlimit=").is_err());
         assert_eq!(
             split_opts(b"a,,b,1").collect::<Vec<_>>(),
             [&b"a"[..], b"b,1"]

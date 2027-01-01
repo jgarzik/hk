@@ -281,6 +281,45 @@ pub fn run_tests() {
     }
     print(b"MOUNT_API_FSPICK:OK\n");
 
+    // 2b. Post-fsmount fsconfig(SET_FLAG "ro") + FSCONFIG_CMD_RECONFIGURE on original fs_fd
+    //     (exact systemd 259 credentials fs sequence), plus double-fsmount EBUSY.
+    let fc2 = sys_fsopen(c"tmpfs", FSOPEN_CLOEXEC);
+    if fc2 < 0 {
+        fail(b"MOUNT_API_POST_FSMOUNT_RECONF", b"fsopen", fc2);
+        return;
+    }
+    let r = sys_fsconfig(fc2 as i32, FSCONFIG_CMD_CREATE, None, None, 0);
+    let mfd2 = sys_fsmount(fc2 as i32, FSMOUNT_CLOEXEC, 0);
+    if r != 0 || mfd2 < 0 {
+        sys_close(fc2 as u64);
+        fail(
+            b"MOUNT_API_POST_FSMOUNT_RECONF",
+            b"create_mount",
+            if r != 0 { r } else { mfd2 },
+        );
+        return;
+    }
+    let dup = sys_fsmount(fc2 as i32, FSMOUNT_CLOEXEC, 0);
+    let r_ro = sys_fsconfig(fc2 as i32, FSCONFIG_SET_FLAG, Some(c"ro"), None, 0);
+    let r_rc = sys_fsconfig(fc2 as i32, FSCONFIG_CMD_RECONFIGURE, None, None, 0);
+    sys_close(fc2 as u64);
+    sys_close(mfd2 as u64);
+    if dup != -16 || r_ro != 0 || r_rc != 0 {
+        fail(
+            b"MOUNT_API_POST_FSMOUNT_RECONF",
+            b"reconf",
+            if dup != -16 {
+                dup
+            } else if r_ro != 0 {
+                r_ro
+            } else {
+                r_rc
+            },
+        );
+        return;
+    }
+    print(b"MOUNT_API_POST_FSMOUNT_RECONF:OK\n");
+
     // 3. open_tree(OPEN_TREE_CLONE) + mount_setattr(RDONLY) + move_mount
     // First test an abandoned clone fd closes cleanly without attaching.
     let drop_fd = sys_open_tree(
