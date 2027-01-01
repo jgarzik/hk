@@ -206,14 +206,18 @@ mod tests {
 
     /// L1TF: whatever slot a swap header can name, the PTE's address bits
     /// name no RAM. An affected CPU's L1 cache compares 44 address bits
-    /// (Linux override_cache_bits), and RAM is below half of that.
-    #[cfg(target_arch = "x86_64")]
+    /// (Linux override_cache_bits), and RAM is below half of that. An arch
+    /// that inverts nothing (`INVERT`) has no such CPU.
     #[test]
     fn swap_pte_names_no_ram() {
         for offset in [0, 1, 63, 64, 1 << 20, u64::from(u32::MAX)] {
             let pte = SwapEntry::new(31, offset).to_pte();
             let addr = pte & <CurrentArch as UserPteOps>::PTE_ADDR_MASK;
-            assert!(addr & (1 << 43) != 0, "offset {offset}: {addr:#x}");
+            let inverts = <CurrentArch as UserPteOps>::INVERT != 0;
+            assert!(
+                !inverts || addr & (1 << 43) != 0,
+                "offset {offset}: {addr:#x}"
+            );
             assert_eq!(SwapEntry::from_pte(pte).offset(), offset);
         }
     }
