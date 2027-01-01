@@ -156,6 +156,18 @@ impl Skb {
         core::mem::forget(self);
         raw
     }
+
+    pub fn into_raw_pub(self) -> *mut HkSkb {
+        self.into_raw()
+    }
+
+    pub fn as_raw(&self) -> *const HkSkb {
+        self.raw
+    }
+
+    pub fn as_raw_mut(&mut self) -> *mut HkSkb {
+        self.raw
+    }
 }
 
 impl Drop for Skb {
@@ -330,6 +342,10 @@ impl NetDevBorrow {
         }
     }
 
+    pub fn as_raw(&self) -> *const HkNetDev {
+        self.raw
+    }
+
     pub fn name(&self) -> String {
         let mut buf = [0u8; 32];
         // SAFETY: `self.raw` is live; `buf` is writable.
@@ -351,9 +367,21 @@ unsafe impl Send for NetDevRef {}
 unsafe impl Sync for NetDevRef {}
 
 impl NetDevRef {
+    /// Wrap an owned `*mut HkNetDev` returned by the kernel.
+    ///
+    /// # Safety
+    /// Caller transfers ownership of one strong `Arc<NetDevice>` reference.
+    pub const unsafe fn from_raw(raw: *mut HkNetDev) -> Self {
+        Self { raw }
+    }
+
     pub fn borrow(&self) -> NetDevBorrow {
         // SAFETY: live as long as `self`, as `NetDevBorrow` asks.
         unsafe { NetDevBorrow::from_raw(self.raw) }
+    }
+
+    pub fn as_raw(&self) -> *const HkNetDev {
+        self.raw
     }
 
     pub fn name(&self) -> String {
@@ -725,6 +753,10 @@ impl NetDevRegistration {
             return Err(err);
         }
         Ok(Self { raw })
+    }
+
+    pub fn as_raw(&self) -> *const HkNetDev {
+        self.raw
     }
 
     pub fn name(&self) -> String {

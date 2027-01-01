@@ -700,6 +700,27 @@ fn cleanup_net() {
     crate::sync::rcu::rcu_barrier();
 }
 
+/// Look up a live network namespace by its `id` (`0` returns the current
+/// task's namespace).
+pub fn find_net_ns_by_id(id: u64) -> Option<NetRef> {
+    if id == 0 {
+        return Some(crate::net::current_net_ns());
+    }
+    let init = init_net_ns();
+    if init.id == id {
+        return Some(init);
+    }
+    let l = NET_NAMESPACE_LIST.read();
+    for w in l.iter() {
+        if let Some(n) = w.upgrade()
+            && n.id == id
+        {
+            return n.maybe_get();
+        }
+    }
+    None
+}
+
 /// Active references to the live network namespaces, for work that
 /// takes `NET_NAMESPACE_LIST` again (registering sysfs devices sends
 /// uevents)

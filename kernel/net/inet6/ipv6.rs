@@ -565,6 +565,30 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
         hop_limit: hdr.hop_limit,
         tclass: hdr.tclass(),
     });
+    let Some(mut skb) = crate::net::netfilter::nf_hook(
+        &crate::net::netfilter::NfHookState {
+            pf: crate::net::netfilter::NFPROTO_IPV6,
+            hook: crate::net::netfilter::NF_INET_PRE_ROUTING,
+            net: &net,
+            in_dev: Some(&dev),
+            out_dev: None,
+        },
+        skb,
+    ) else {
+        return;
+    };
+    let (hdr, saddr, daddr) = if skb.may_pull(IPV6_HLEN)
+        && let Some(h) = <Ipv6Hdr as crate::util::pod::FromBytes>::ref_from(skb.head()).copied()
+    {
+        let (s, d) = (h.src(), h.dst());
+        if let Some(m) = skb.v6_mut() {
+            m.saddr = s;
+            m.daddr = d;
+        }
+        (h, s, d)
+    } else {
+        (hdr, saddr, daddr)
+    };
 
     match ip6_route_input(
         &net,
@@ -575,8 +599,34 @@ pub fn ipv6_rcv(mut skb: Box<SkBuff>) {
         hdr.flow_label(),
         looped,
     ) {
-        Input6::Local => ip6_local_deliver(&net, &dev, hdr, skb),
-        Input6::Forward(rt) => ip6_forward(&net, &dev, hdr, &rt, skb),
+        Input6::Local => {
+            if let Some(skb) = crate::net::netfilter::nf_hook(
+                &crate::net::netfilter::NfHookState {
+                    pf: crate::net::netfilter::NFPROTO_IPV6,
+                    hook: crate::net::netfilter::NF_INET_LOCAL_IN,
+                    net: &net,
+                    in_dev: Some(&dev),
+                    out_dev: None,
+                },
+                skb,
+            ) {
+                ip6_local_deliver(&net, &dev, hdr, skb);
+            }
+        }
+        Input6::Forward(rt) => {
+            if let Some(skb) = crate::net::netfilter::nf_hook(
+                &crate::net::netfilter::NfHookState {
+                    pf: crate::net::netfilter::NFPROTO_IPV6,
+                    hook: crate::net::netfilter::NF_INET_FORWARD,
+                    net: &net,
+                    in_dev: Some(&dev),
+                    out_dev: Some(&rt.dev),
+                },
+                skb,
+            ) {
+                ip6_forward(&net, &dev, hdr, &rt, skb);
+            }
+        }
         Input6::Drop => {
             net.mib.ip6.inc(IPSTATS_MIB_INADDRERRORS);
         }
@@ -974,9 +1024,25 @@ fn ip6_finish_output2(
             return Ok(());
         }
     }
+    let Some(mut skb) = crate::net::netfilter::nf_hook(
+        &crate::net::netfilter::NfHookState {
+            pf: crate::net::netfilter::NFPROTO_IPV6,
+            hook: crate::net::netfilter::NF_INET_POST_ROUTING,
+            net,
+            in_dev: None,
+            out_dev: Some(&rt.dev),
+        },
+        skb,
+    ) else {
+        return Ok(());
+    };
     net.mib
         .ip6
         .upd_po(IPSTATS_MIB_OUTPKTS, IPSTATS_MIB_OUTOCTETS, skb.len());
+    if rt.dev.link().dev_type == crate::net::core::device::ARPHRD_NONE {
+        skb.protocol = EtherType::Ipv6;
+        return crate::net::core::dev::dev_queue_xmit(skb);
+    }
     crate::net::inet6::ndisc::output(&rt.dev, rt.nexthop(), skb)
 }
 
@@ -1109,6 +1175,18 @@ pub fn ip6_output(
         hop_limit,
         tclass,
     });
+    let Some(skb) = crate::net::netfilter::nf_hook(
+        &crate::net::netfilter::NfHookState {
+            pf: crate::net::netfilter::NFPROTO_IPV6,
+            hook: crate::net::netfilter::NF_INET_LOCAL_OUT,
+            net,
+            in_dev: None,
+            out_dev: Some(&rt.dev),
+        },
+        skb,
+    ) else {
+        return Ok(());
+    };
     ip6_finish_output2(net, rt, skb, hop_limit, mc_loop)
 }
 

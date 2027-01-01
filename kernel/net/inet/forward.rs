@@ -121,6 +121,19 @@ pub fn ip_forward(net: &NetNamespace, mut skb: Box<SkBuff>, rt: &Rtable, redirec
         };
         skb.v4_or_init().dst = Some(dst);
     }
+    let in_dev = skb.dev.clone();
+    let Some(skb) = crate::net::netfilter::nf_hook(
+        &crate::net::netfilter::NfHookState {
+            pf: crate::net::netfilter::NFPROTO_IPV4,
+            hook: crate::net::netfilter::NF_INET_FORWARD,
+            net,
+            in_dev: in_dev.as_deref(),
+            out_dev: Some(&rt.dev),
+        },
+        skb,
+    ) else {
+        return;
+    };
     let src = source(&skb);
     // An error is counted where it happens (FragFails, the device's
     // drops); nobody here waits for it

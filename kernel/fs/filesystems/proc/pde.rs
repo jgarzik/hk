@@ -407,7 +407,7 @@ pub(super) fn instantiate_pde(
             set_data(
                 &inode,
                 ProcfsInodeData::Sysctl(proc_sysctl::SysctlData::Dir {
-                    dir: "net",
+                    dir: alloc::borrow::Cow::Borrowed("net"),
                     net: None,
                     sel: None,
                 }),

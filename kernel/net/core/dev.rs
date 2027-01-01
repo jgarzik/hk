@@ -732,58 +732,103 @@ pub fn netif_rx_flush_sent() {
 /// Deliver a received frame to the protocol handlers (Linux
 /// `netif_receive_skb` / `__netif_receive_skb_core`). Thread context.
 ///
-/// `skb.dev` must be set; `skb.data()` starts at the Ethernet header.
+/// `skb.dev` must be set; `skb.data()` starts at the Ethernet header (or L3
+/// header for `ARPHRD_NONE` devices).
 pub fn netif_receive_skb(mut skb: Box<SkBuff>) {
-    let Some(dev) = skb.dev.clone() else {
-        return;
-    };
     // This CPU's softnet (Linux __this_cpu_inc(softnet_data.processed));
     // use atomic fetch_add because preemptible softnet/N can be preempted
     // by netif_rx_flush_local() on the same CPU.
     this_softnet().processed.fetch_add(1, Ordering::Relaxed);
-    if !dev.is_up() {
-        // Closed device (a frame raced with dev_close)
-        dev.stats.inc_rx_dropped();
-        return;
-    }
 
-    if skb.pkt_type == PktType::Loopback {
-        // It starts at its network header, and no tap takes it (Linux
-        // packet_rcv drops PACKET_LOOPBACK)
-        return match ptype_lookup(skb.protocol.to_be()) {
+    loop {
+        let Some(dev) = skb.dev.clone() else {
+            return;
+        };
+        if !dev.is_up() {
+            // Closed device (a frame raced with dev_close)
+            dev.stats.inc_rx_dropped();
+            return;
+        }
+
+        if skb.pkt_type == PktType::Loopback {
+            // It starts at its network header, and no tap takes it (Linux
+            // packet_rcv drops PACKET_LOOPBACK)
+            return match ptype_lookup(skb.protocol.to_be()) {
+                Some(handler) => handler(skb),
+                None => dev.stats.inc_rx_nohandler(),
+            };
+        }
+
+        if dev.link().dev_type == crate::net::core::device::ARPHRD_NONE {
+            if !skb.may_pull(1) {
+                dev.stats.inc_rx_errors();
+                return;
+            }
+            let ethertype = match skb.head()[0] >> 4 {
+                4 => ETH_P_IP,
+                6 => ETH_P_IPV6,
+                _ => {
+                    dev.stats.inc_rx_nohandler();
+                    return;
+                }
+            };
+            skb.protocol = ethernet::EtherType::from_be(ethertype);
+            skb.pkt_type = PktType::Host;
+            skb.mark_network_header();
+            return match ptype_lookup(ethertype) {
+                Some(handler) => handler(skb),
+                None => dev.stats.inc_rx_nohandler(),
+            };
+        }
+
+        if let Some(rh) = dev.rx_handler() {
+            let raw = Box::into_raw(skb).cast::<hk_abi::drv::HkSkb>();
+            // SAFETY: `rh` is registered on `dev` until unregistered.
+            let rc = unsafe { (rh.func)(rh.ctx, raw) };
+            match rc {
+                hk_abi::drv::HK_RX_HANDLER_CONSUMED => return,
+                hk_abi::drv::HK_RX_HANDLER_ANOTHER => {
+                    // SAFETY: handler did not consume `raw` and updated `skb.dev`.
+                    skb = unsafe { Box::from_raw(raw.cast::<SkBuff>()) };
+                    continue;
+                }
+                _ => {
+                    // SAFETY: handler did not consume `raw`.
+                    skb = unsafe { Box::from_raw(raw.cast::<SkBuff>()) };
+                }
+            }
+        }
+
+        let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
+            dev.stats.inc_rx_errors();
+            return;
+        };
+
+        // Taps (AF_PACKET) see every frame, including other hosts' frames
+        if let Some(frame) = skb.mac_view() {
+            deliver_taps(&Tap {
+                dev: &dev,
+                frame,
+                pkt_type: skb.pkt_type,
+                owner: 0,
+                ip_summed: skb.ip_summed,
+                csum_start: skb.csum_from_mac(),
+                gso: skb.gso,
+                mark: skb.mark,
+                priority: skb.priority,
+                protocol: None,
+            });
+        }
+
+        if skb.pkt_type == PktType::OtherHost {
+            // Not addressed to us (Linux drops these in the protocol handlers)
+            return;
+        }
+
+        return match ptype_lookup(ethertype) {
             Some(handler) => handler(skb),
             None => dev.stats.inc_rx_nohandler(),
         };
-    }
-    let Some(ethertype) = ethernet::eth_type_trans(&mut skb, &dev) else {
-        dev.stats.inc_rx_errors();
-        return;
-    };
-
-    // Taps (AF_PACKET) see every frame, including other hosts' frames
-    if let Some(frame) = skb.mac_view() {
-        deliver_taps(&Tap {
-            dev: &dev,
-            frame,
-            pkt_type: skb.pkt_type,
-            owner: 0,
-            ip_summed: skb.ip_summed,
-            csum_start: skb.csum_from_mac(),
-            gso: skb.gso,
-            mark: skb.mark,
-            priority: skb.priority,
-            protocol: None,
-        });
-    }
-
-    if skb.pkt_type == PktType::OtherHost {
-        // Not addressed to us (Linux drops these in the protocol handlers)
-        return;
-    }
-
-    match ptype_lookup(ethertype) {
-        Some(handler) => handler(skb),
-        None => dev.stats.inc_rx_nohandler(),
     }
 }
 
@@ -1166,6 +1211,11 @@ pub fn unregister_netdevice(rtnl: &RtnlGuard, dev: &Arc<NetDevice>) {
         return;
     }
     let peer = dev.detach_peer();
+    if let Some(master) = dev.master() {
+        let _ = master.del_slave(rtnl, dev);
+        dev.set_master(rtnl, None);
+    }
+    let _ = dev.set_rx_handler(None);
     dev_close(rtnl, &net, dev);
     net.unlist_device(rtnl, dev);
     dev.detach_ops(rtnl);
@@ -1435,6 +1485,11 @@ pub fn dev_change_net_namespace(
     let new_ifindex = target.alloc_ifindex_prefer(rtnl, dev.ifindex());
 
     // Close device and flush all old-namespace state.
+    if let Some(master) = dev.master() {
+        let _ = master.del_slave(rtnl, dev);
+        dev.set_master(rtnl, None);
+    }
+    let _ = dev.set_rx_handler(None);
     dev_close(rtnl, &old_net, dev);
     old_net.unlist_device(rtnl, dev);
     call_netdevice_notifiers(rtnl, &old_net, dev, NetdevEvent::Unregister);

@@ -9,6 +9,7 @@
 //! `sysctl_is_seen`), and becomes invalid once its namespace starts
 //! unregistering.
 
+use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -22,7 +23,9 @@ use crate::fs::file::{DirContext, DirEntry, File, FileOps, RwFlags, WRITE_CHUNK}
 use crate::fs::inode::{FileType, Found, Inode, InodeMode, InodeRef, current_time};
 use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::fs::seq_file::copy_slice_at;
-use crate::net::core::sysctl::{CtlRef, DevDir, NetCtlEntry, Sel, dev_dirs, registered};
+use crate::net::core::sysctl::{
+    CtlRef, DevDir, NetCtlEntry, Sel, dev_dirs, dyn_registered, registered,
+};
 use crate::net::{NetNamespace, NetRef};
 use crate::sysctl::{Entry, Perm};
 use crate::task::Cred;
@@ -37,7 +40,7 @@ pub enum SysctlData {
     File(Entry),
     /// A `/proc/sys/net` directory (`net: None` for the root `/proc/sys/net`).
     Dir {
-        dir: &'static str,
+        dir: Cow<'static, str>,
         net: Option<NetDir>,
         sel: Option<Sel>,
     },
@@ -131,7 +134,7 @@ fn sysctl_permission(
 enum Child {
     File(CtlRef),
     /// A subdirectory, by its path below `/proc/sys`.
-    Dir(&'static str),
+    Dir(Cow<'static, str>),
     /// One name of a per-device directory (`all`, `default`, or a device).
     DevDir(&'static DevDir, Sel),
 }
@@ -171,10 +174,33 @@ fn children(net: Option<&NetNamespace>, dir: &str, sel: Option<&Sel>) -> BTreeMa
             (None, Some(c)) => (rest, Child::File(CtlRef::Net(c))),
             (split, _) => {
                 let name = split.map_or(rest, |(n, _)| n);
-                (name, Child::Dir(&path[..dir.len() + 1 + name.len()]))
+                (
+                    name,
+                    Child::Dir(Cow::Borrowed(&path[..dir.len() + 1 + name.len()])),
+                )
             }
         };
         m.entry(String::from(child.0)).or_insert(child.1);
+    }
+    for dyn_ctl in dyn_registered() {
+        let Some(rest) = dyn_ctl
+            .path
+            .strip_prefix(dir)
+            .and_then(|r| r.strip_prefix('/'))
+        else {
+            continue;
+        };
+        match rest.split_once('/') {
+            None => {
+                m.entry(String::from(rest))
+                    .or_insert(Child::File(CtlRef::Dyn(dyn_ctl)));
+            }
+            Some((name, _)) => {
+                let sub = String::from(&dyn_ctl.path[..dir.len() + 1 + name.len()]);
+                m.entry(String::from(name))
+                    .or_insert(Child::Dir(Cow::Owned(sub)));
+            }
+        }
     }
     if let (Some(net), Some(d)) = (net, dev_dir(dir)) {
         dev_names(net, d, &mut m);
@@ -208,7 +234,7 @@ fn current_net_id() -> u64 {
 
 fn lookup_entry(
     parent: &Inode,
-    dir: &'static str,
+    dir: &str,
     net: Option<&NetDir>,
     sel: Option<&Sel>,
     name: &str,
@@ -303,7 +329,7 @@ fn make_inode(
             set_data(
                 &i,
                 ProcfsInodeData::Sysctl(SysctlData::Dir {
-                    dir: d.path,
+                    dir: Cow::Borrowed(d.path),
                     net: Some(nd),
                     sel: Some(sel),
                 }),
@@ -323,7 +349,7 @@ fn make_inode(
 fn fill_cache(
     file: &File,
     inode: &Inode,
-    dir: &'static str,
+    dir: &str,
     net: Option<&NetDir>,
     sel: Option<&Sel>,
     name: &str,

@@ -252,6 +252,54 @@ pub(super) fn queue_rcv(net: &NetNamespace, s: &UdpSock, mut skb: SkBuff, is_v6:
 /// `udp_queue_rcv_one_skb`).
 fn queue_rcv_one(net: &NetNamespace, s: &UdpSock, mut skb: SkBuff, is_v6: bool) {
     let mib = if is_v6 { &net.mib.udp6 } else { &net.mib.udp };
+    if s.encap_type.load(Ordering::Acquire) != 0
+        && let Some(encap) = *s.encap_rcv.read()
+    {
+        let (family, src_bytes, sport, dst_bytes, dport) = match skb.cb {
+            SkbCb::Inet(cb) => match (cb.info.saddr, cb.info.daddr) {
+                (crate::net::IpAddr::V4(sa), crate::net::IpAddr::V4(da)) => {
+                    let mut s16 = [0u8; 16];
+                    let mut d16 = [0u8; 16];
+                    s16[..4].copy_from_slice(&sa.octets());
+                    d16[..4].copy_from_slice(&da.octets());
+                    (crate::net::uapi::AF_INET, s16, cb.sport, d16, cb.info.dport)
+                }
+                _ => (
+                    crate::net::uapi::AF_INET6,
+                    cb.info.saddr_v6().octets(),
+                    cb.sport,
+                    cb.info.daddr_v6().octets(),
+                    cb.info.dport,
+                ),
+            },
+            _ => (0, [0; 16], 0, [0; 16], 0),
+        };
+        let Ok(boxed) = crate::util::kalloc::try_box_gfp(skb, Gfp::ATOMIC) else {
+            mib.inc(UDP_MIB_MEMERRORS);
+            return;
+        };
+        let raw = Box::into_raw(boxed).cast::<hk_abi::drv::HkSkb>();
+        // SAFETY: `encap` is valid while registered on `s`; `raw` is a boxed `SkBuff`.
+        let rc = unsafe {
+            (encap.func)(
+                encap.ctx,
+                raw,
+                family,
+                src_bytes.as_ptr(),
+                sport,
+                dst_bytes.as_ptr(),
+                dport,
+            )
+        };
+        if rc <= 0 {
+            if rc < 0 {
+                mib.inc(UDP_MIB_INERRORS);
+            }
+            return;
+        }
+        // SAFETY: positive return means handler did not consume `raw`.
+        skb = *unsafe { Box::from_raw(raw.cast::<SkBuff>()) };
+    }
     // Linux udp_queue_rcv_one_skb -> sk_filter_trim_cap(sk, skb, sizeof(udphdr)):
     // filter sees the UDP header at offset 0 and never trims below UDP_HLEN;
     // drops jump to `drop:` which increments UDP_MIB_INERRORS and sk_drops.

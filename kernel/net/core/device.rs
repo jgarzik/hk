@@ -23,6 +23,8 @@ pub mod flags {
     pub const IFF_BROADCAST: u32 = 1 << 1;
     /// Loopback interface
     pub const IFF_LOOPBACK: u32 = 1 << 3;
+    /// Point-to-point link
+    pub const IFF_POINTOPOINT: u32 = 1 << 4;
     /// Resources allocated
     pub const IFF_RUNNING: u32 = 1 << 6;
     /// No ARP protocol
@@ -96,6 +98,20 @@ pub mod addr_assign {
 /// Link-layer types (Linux ARPHRD_*)
 pub const ARPHRD_ETHER: u16 = 1;
 const ARPHRD_LOOPBACK: u16 = 772;
+/// No link-layer header (L3 tunnel such as WireGuard; Linux `ARPHRD_NONE`).
+pub const ARPHRD_NONE: u16 = 65534;
+
+/// Registered receive handler on a port device (Linux `dev->rx_handler`).
+#[derive(Clone, Copy)]
+pub struct RxHandler {
+    pub func: unsafe extern "C" fn(*mut core::ffi::c_void, *mut hk_abi::drv::HkSkb) -> u32,
+    pub ctx: *mut core::ffi::c_void,
+}
+
+// SAFETY: module rx_handler stays valid until unregistered via `set_rx_handler(None)`.
+unsafe impl Send for RxHandler {}
+// SAFETY: rx_handler is invoked concurrently from softnet RX threads.
+unsafe impl Sync for RxHandler {}
 
 /// Network device operations implemented by drivers (Linux `net_device_ops`).
 pub trait NetDeviceOps: Send + Sync {
@@ -162,6 +178,24 @@ pub trait NetDeviceOps: Send + Sync {
     /// non-deletable hardware/loopback devices (Linux `rtnl_link_ops.kind`).
     fn link_kind(&self) -> Option<&'static str> {
         None
+    }
+
+    /// Dynamic virtual link kind name for loadable `rtnl_link_ops` modules.
+    fn link_kind_owned(&self) -> Option<String> {
+        None
+    }
+
+    /// Optional `IFLA_INFO_DATA` attributes appended inside `IFLA_LINKINFO`.
+    fn fill_link_info(&self, _out: &mut alloc::vec::Vec<u8>) {}
+
+    /// Enslave `slave` to this master device (Linux `ndo_add_slave`, RTNL held).
+    fn add_slave(&self, _dev: &Arc<NetDevice>, _slave: &Arc<NetDevice>) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
+    }
+
+    /// Release `slave` from this master device (Linux `ndo_del_slave`, RTNL held).
+    fn del_slave(&self, _dev: &Arc<NetDevice>, _slave: &Arc<NetDevice>) -> Result<(), KernelError> {
+        Err(KernelError::OperationNotSupported)
     }
 
     /// Underlying/peer link index (Linux `ndo_get_iflink`), if distinct from
@@ -320,6 +354,14 @@ impl LinkInfo {
         txqlen: 1000,
         min_mtu: 0,
     };
+    /// L3 point-to-point tunnel with no MAC header (e.g. WireGuard).
+    pub const NONE: LinkInfo = LinkInfo {
+        dev_type: ARPHRD_NONE,
+        flags: flags::IFF_POINTOPOINT | flags::IFF_NOARP,
+        broadcast: [0; 6],
+        txqlen: 1000,
+        min_mtu: 68,
+    };
 }
 
 /// Network device (Linux struct net_device)
@@ -366,9 +408,17 @@ pub struct NetDevice {
     /// dev_deactivate): after it no driver callback runs.
     ops: SpinRwLock<Option<Arc<dyn NetDeviceOps>>>,
 
-    /// Virtual link kind (e.g. `"dummy"`, `"veth"`), retained past `detach_ops`
-    /// so `RTM_DELLINK` still reports `IFLA_INFO_KIND`.
-    link_kind: Option<&'static str>,
+    /// Virtual link kind (e.g. `"dummy"`, `"veth"`, `"bridge"`), retained past
+    /// `detach_ops` so `RTM_DELLINK` still reports `IFLA_INFO_KIND`.
+    link_kind: Option<Arc<str>>,
+
+    /// Master device this port is enslaved to (e.g. bridge); leaf `SpinRwLock`,
+    /// written under RTNL.
+    master: SpinRwLock<Option<Weak<NetDevice>>>,
+
+    /// Optional port receive handler (e.g. bridge RX); leaf `SpinRwLock`,
+    /// written under RTNL, read on RX path.
+    rx_handler: SpinRwLock<Option<RxHandler>>,
 
     /// Largest MTU the driver supports (Linux max_mtu; 0 = no limit)
     max_mtu: u32,
@@ -519,7 +569,10 @@ impl NetDevice {
         let tso_max_segs = ops.tso_max_segs();
         let features =
             crate::net::core::features::DevFeatures::new(ops.features(), ops.fixed_features());
-        let link_kind = ops.link_kind();
+        let link_kind = ops
+            .link_kind()
+            .map(Arc::<str>::from)
+            .or_else(|| ops.link_kind_owned().map(|s| Arc::<str>::from(s.as_str())));
         let flags = link.flags;
         let (txqlen, bcast) = (link.txqlen, mac_word(&link.broadcast));
         Self {
@@ -533,6 +586,8 @@ impl NetDevice {
             flags: AtomicU32::new(flags),
             ops: SpinRwLock::new(Some(ops)),
             link_kind,
+            master: SpinRwLock::new(None),
+            rx_handler: SpinRwLock::new(None),
             max_mtu,
             features,
             stats: NetDeviceStats::default(),
@@ -599,8 +654,73 @@ impl NetDevice {
     }
 
     /// Virtual link kind (Linux `rtnl_link_ops.kind`), if any
-    pub fn link_kind(&self) -> Option<&'static str> {
-        self.link_kind
+    pub fn link_kind(&self) -> Option<&str> {
+        self.link_kind.as_deref()
+    }
+
+    /// Optional `IFLA_INFO_DATA` bytes from the driver's ops.
+    pub fn fill_link_info(&self, out: &mut alloc::vec::Vec<u8>) {
+        if let Some(ops) = self.ops() {
+            ops.fill_link_info(out);
+        }
+    }
+
+    /// Master device this port is enslaved to, if any.
+    pub fn master(&self) -> Option<Arc<NetDevice>> {
+        self.master.read().as_ref().and_then(Weak::upgrade)
+    }
+
+    /// Master device ifindex (0 if not enslaved).
+    pub fn master_ifindex(&self) -> u32 {
+        self.master().map_or(0, |m| m.ifindex())
+    }
+
+    /// Record or clear this device's master (RTNL held).
+    pub fn set_master(
+        &self,
+        _rtnl: &crate::net::core::rtnl::RtnlGuard,
+        master: Option<&Arc<NetDevice>>,
+    ) {
+        let old = core::mem::replace(&mut *self.master.write(), master.map(Arc::downgrade));
+        drop(old);
+    }
+
+    /// Enslave `slave` to `self` via `NetDeviceOps::add_slave` (RTNL held).
+    pub fn add_slave(
+        self: &Arc<Self>,
+        _rtnl: &crate::net::core::rtnl::RtnlGuard,
+        slave: &Arc<NetDevice>,
+    ) -> Result<(), KernelError> {
+        self.ops()
+            .ok_or(KernelError::NoDevice)?
+            .add_slave(self, slave)
+    }
+
+    /// Release `slave` from `self` via `NetDeviceOps::del_slave` (RTNL held).
+    pub fn del_slave(
+        self: &Arc<Self>,
+        _rtnl: &crate::net::core::rtnl::RtnlGuard,
+        slave: &Arc<NetDevice>,
+    ) -> Result<(), KernelError> {
+        self.ops()
+            .ok_or(KernelError::NoDevice)?
+            .del_slave(self, slave)
+    }
+
+    /// Current port receive handler, if registered.
+    pub fn rx_handler(&self) -> Option<RxHandler> {
+        *self.rx_handler.read()
+    }
+
+    /// Register or clear this device's port receive handler (Linux
+    /// `netdev_rx_handler_register` / `netdev_rx_handler_unregister`).
+    pub fn set_rx_handler(&self, handler: Option<RxHandler>) -> Result<(), KernelError> {
+        let mut g = self.rx_handler.write();
+        if handler.is_some() && g.is_some() {
+            return Err(KernelError::Busy);
+        }
+        *g = handler;
+        Ok(())
     }
 
     /// Linked interface index (Linux `dev_get_iflink`): peer's ifindex for

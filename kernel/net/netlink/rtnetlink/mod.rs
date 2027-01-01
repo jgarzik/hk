@@ -9,7 +9,7 @@
 //! [`DumpCursor`] (and [`MultiFamilyCursor`] for generic `AF_UNSPEC`
 //! multi-family dumps) from the key where the previous part ended.
 
-mod link;
+pub(crate) mod link;
 mod neigh;
 mod policy;
 mod rule;

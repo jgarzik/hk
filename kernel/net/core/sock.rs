@@ -910,7 +910,7 @@ impl Sock {
         self.sndtimeo.load(Ordering::Acquire)
     }
 
-    fn set_timeo(&self, rcv: bool, ns: u64) {
+    pub(crate) fn set_timeo(&self, rcv: bool, ns: u64) {
         let t = if rcv { &self.rcvtimeo } else { &self.sndtimeo };
         t.store(ns, Ordering::Release);
     }

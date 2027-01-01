@@ -102,22 +102,82 @@ const ETH_ALEN: usize = 6;
 pub(super) const IFINFOMSG_LEN: usize = 16;
 
 /// What a link dump lists (Linux `link_dump_filtered`)
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct LinkFilter {
     /// IFLA_MASTER: an ifindex (0: any; u32::MAX, Linux -1: no master)
     master: u32,
-    /// IFLA_INFO_KIND, one of `LINK_KINDS`
-    kind: Option<&'static str>,
+    /// IFLA_INFO_KIND
+    kind: Option<alloc::string::String>,
 }
 
-/// The kinds with link ops (Linux `rtnl_link_ops_get`)
+/// Built-in link kinds (`dummy`, `veth`).
 const LINK_KINDS: [&str; 2] = ["dummy", "veth"];
 
+/// Dynamic `rtnl_link_ops` registered by loadable `.ko` modules (`bridge`,
+/// `vxlan`, `wireguard`, etc.).
+#[derive(Clone)]
+pub struct DynLinkOps {
+    pub kind: alloc::string::String,
+    pub ops: hk_abi::drv::HkRtnlLinkOps,
+}
+
+// SAFETY: module link ops pointers stay valid until `unregister_link_ops`.
+unsafe impl Send for DynLinkOps {}
+// SAFETY: callbacks synchronize internally under RTNL.
+unsafe impl Sync for DynLinkOps {}
+
+static RTNL_LINK_OPS: crate::sync::SpinRwLock<Vec<DynLinkOps>> =
+    crate::sync::SpinRwLock::new(Vec::new());
+
+/// Register dynamic RTNL link operations for `kind` (e.g. `"bridge"`, `"vxlan"`, `"wireguard"`).
+pub fn register_link_ops(
+    kind: alloc::string::String,
+    ops: hk_abi::drv::HkRtnlLinkOps,
+) -> Result<(), KernelError> {
+    if LINK_KINDS.contains(&kind.as_str()) {
+        return Err(KernelError::AlreadyExists);
+    }
+    let mut tbl = RTNL_LINK_OPS.write();
+    if tbl.iter().any(|e| e.kind == kind) {
+        return Err(KernelError::AlreadyExists);
+    }
+    tbl.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    tbl.push(DynLinkOps { kind, ops });
+    Ok(())
+}
+
+/// Unregister dynamic RTNL link operations for `kind`.
+pub fn unregister_link_ops(kind: &str) {
+    let mut tbl = RTNL_LINK_OPS.write();
+    if let Some(pos) = tbl.iter().position(|e| e.kind == kind) {
+        tbl.remove(pos);
+    }
+}
+
+fn find_link_ops(kind: &str) -> Option<DynLinkOps> {
+    RTNL_LINK_OPS
+        .read()
+        .iter()
+        .find(|e| e.kind == kind)
+        .cloned()
+}
+
+fn is_known_kind(kind: &str) -> bool {
+    LINK_KINDS.contains(&kind) || RTNL_LINK_OPS.read().iter().any(|e| e.kind == kind)
+}
+
 impl LinkFilter {
-    /// hk devices have no master
     fn matches(&self, d: &NetDevice) -> bool {
-        (self.master == 0 || self.master == u32::MAX)
-            && (self.kind.is_none() || d.link_kind() == self.kind)
+        let m_ok = match self.master {
+            0 => true,
+            u32::MAX => d.master_ifindex() == 0,
+            m => d.master_ifindex() == m,
+        };
+        let k_ok = match self.kind.as_deref() {
+            None => true,
+            Some(k) => d.link_kind() == Some(k),
+        };
+        m_ok && k_ok
     }
 
     /// IFLA_LINKINFO `b`'s kind; one nobody knows does not filter
@@ -126,8 +186,11 @@ impl LinkFilter {
         let Ok(li) = Attrs::parse(b, IFLA_INFO_MAX) else {
             return;
         };
-        let name = li.str(IFLA_INFO_KIND, 32).unwrap_or(None);
-        self.kind = LINK_KINDS.into_iter().find(|k| Some(*k) == name);
+        if let Some(name) = li.str(IFLA_INFO_KIND, 32).unwrap_or(None)
+            && is_known_kind(name)
+        {
+            self.kind = Some(alloc::string::String::from(name));
+        }
     }
 }
 
@@ -407,7 +470,7 @@ pub(super) fn newlink(
         return Err(KernelError::InvalidArgument);
     }
     let net = sk.net();
-    let r = rtnl::lock();
+    let mut r = rtnl::lock();
     // When creating, the device is looked up in the target namespace
     let create = h.flags & NLM_F_CREATE != 0;
     let dnet = match &tgt {
@@ -432,12 +495,30 @@ pub(super) fn newlink(
         if h.flags & NLM_F_REPLACE != 0 {
             return Err(KernelError::OperationNotSupported);
         }
-        // No device implements changelink (IFLA_INFO_DATA) or slave ops
-        // (IFLA_INFO_SLAVE_DATA)
-        if let Some(li) = &linkinfo
-            && (li.has(IFLA_INFO_DATA) || li.has(IFLA_INFO_SLAVE_DATA))
-        {
-            return Err(KernelError::OperationNotSupported);
+        if let Some(li) = &linkinfo {
+            if li.has(IFLA_INFO_SLAVE_DATA) {
+                return Err(KernelError::OperationNotSupported);
+            }
+            if let Some(data) = li.get(IFLA_INFO_DATA) {
+                let kind = dev.link_kind().ok_or(KernelError::OperationNotSupported)?;
+                let dyn_ops = find_link_ops(kind).ok_or(KernelError::OperationNotSupported)?;
+                let change_fn = dyn_ops
+                    .ops
+                    .changelink
+                    .ok_or(KernelError::OperationNotSupported)?;
+                // SAFETY: `dev` is live under RTNL; `data` is a valid slice.
+                let rc = unsafe {
+                    change_fn(
+                        dyn_ops.ops.ctx,
+                        Arc::as_ptr(&dev).cast::<hk_abi::drv::HkNetDev>(),
+                        data.as_ptr(),
+                        data.len(),
+                    )
+                };
+                if rc < 0 {
+                    return Err(crate::module::errno_to_err(rc));
+                }
+            }
         }
         return do_setlink(
             &r,
@@ -484,7 +565,27 @@ pub(super) fn newlink(
     match kind {
         "dummy" => create_dummy(&r, &np, nl, ext),
         "veth" => create_veth(&r, &np, nl, ext),
-        _ => Err(KernelError::OperationNotSupported),
+        _ => {
+            let mut dyn_ops = find_link_ops(kind);
+            if dyn_ops.is_none() {
+                // Release RTNL before invoking usermode modprobe.
+                drop(r);
+                let alias = alloc::format!("rtnl-link-{kind}");
+                let _ = crate::module::request_module(&alias);
+                if find_link_ops(kind).is_none() {
+                    let _ = crate::module::request_module(kind);
+                }
+                r = rtnl::lock();
+                if specified && link_dev(dnet, &ifm, &a)?.is_some() {
+                    return Err(KernelError::AlreadyExists);
+                }
+                dyn_ops = find_link_ops(kind);
+            }
+            let Some(dyn_ops) = dyn_ops else {
+                return Err(KernelError::OperationNotSupported);
+            };
+            create_dynamic(&r, &dyn_ops, &np, nl, ext)
+        }
     }
 }
 
@@ -515,8 +616,19 @@ pub(super) fn dellink(
     let r = rtnl::lock();
     if specified {
         let dev = link_dev(net, &ifm, &a)?.ok_or(KernelError::NoDevice)?;
-        if dev.link_kind().is_none() {
+        let Some(kind) = dev.link_kind() else {
             return Err(KernelError::OperationNotSupported);
+        };
+        if let Some(dyn_ops) = find_link_ops(kind)
+            && let Some(del_fn) = dyn_ops.ops.dellink
+        {
+            // SAFETY: `dev` is live under RTNL.
+            unsafe {
+                del_fn(
+                    dyn_ops.ops.ctx,
+                    Arc::as_ptr(&dev).cast::<hk_abi::drv::HkNetDev>(),
+                )
+            };
         }
         crate::net::core::dev::unregister_netdevice(&r, &dev);
         drop(dev);
@@ -580,15 +692,14 @@ fn apply_create_attrs(
         addr_assign::RANDOM
     };
     dev.store_mac(&dev.mac(), assign);
-    // Reject unsupported attributes matching do_setlink BEFORE registering,
-    // so failed creation leaves no device behind (Linux rtnl_newlink_create).
+    // Reject nonexistent master BEFORE registering so failed creation leaves
+    // no device behind; actual enslaving runs after registration once `dev`
+    // has its ifindex.
     if let Some(m) = a.u32(IFLA_MASTER)?
         && m != 0
+        && net.dev_get_by_index(m).is_none()
     {
-        return Err(match net.dev_get_by_index(m) {
-            Some(_) => KernelError::OperationNotSupported,
-            None => KernelError::InvalidArgument,
-        });
+        return Err(KernelError::InvalidArgument);
     }
     if a.u8(IFLA_CARRIER)?.is_some() {
         return Err(KernelError::OperationNotSupported);
@@ -678,6 +789,97 @@ struct NewlinkParams<'a> {
     linkinfo: &'a Attrs<'a>,
 }
 
+/// Apply optional `IFLA_MASTER` to a newly registered or existing device.
+fn apply_master(
+    r: &RtnlGuard,
+    net: &NetNamespace,
+    dev: &Arc<NetDevice>,
+    a: &Attrs<'_>,
+) -> Result<bool, KernelError> {
+    let Some(m) = a.u32(IFLA_MASTER)? else {
+        return Ok(false);
+    };
+    if m == 0 {
+        if let Some(cur) = dev.master() {
+            cur.del_slave(r, dev)?;
+            dev.set_master(r, None);
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let master = net
+        .dev_get_by_index(m)
+        .ok_or(KernelError::InvalidArgument)?;
+    if let Some(cur) = dev.master() {
+        if Arc::ptr_eq(&cur, &master) {
+            return Ok(false);
+        }
+        return Err(KernelError::Busy);
+    }
+    if Arc::ptr_eq(&master, dev) {
+        return Err(KernelError::InvalidArgument);
+    }
+    master.add_slave(r, dev)?;
+    dev.set_master(r, Some(&master));
+    Ok(true)
+}
+
+/// Create and register a dynamic module link (`bridge`, `vxlan`, `wireguard`, etc.).
+fn create_dynamic(
+    r: &RtnlGuard,
+    dyn_ops: &DynLinkOps,
+    p: &NewlinkParams<'_>,
+    nl: NlInfo,
+    ext: &ExtAck,
+) -> Result<(), KernelError> {
+    let (tnet, ifm, a, li) = (p.net, p.ifm, p.tb, p.linkinfo);
+    let default_tmpl = alloc::format!("{}%d", dyn_ops.kind);
+    let tmpl = a
+        .str(IFLA_IFNAME, IFNAMSIZ)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&default_tmpl);
+    let name = tnet.dev_get_valid_name(tmpl)?;
+    let has_mac = a.has(IFLA_ADDRESS);
+    let mac = if has_mac {
+        parse_create_mac(a)?
+    } else {
+        crate::net::ethernet::eth_hw_addr_random()
+    };
+    let info_data = li.get(IFLA_INFO_DATA).unwrap_or(&[]);
+    let mut raw_dev: *mut hk_abi::drv::HkNetDev = core::ptr::null_mut();
+    // SAFETY: RTNL is held; pointers are valid for the duration of the call.
+    let rc = unsafe {
+        (dyn_ops.ops.newlink)(
+            dyn_ops.ops.ctx,
+            tnet.id,
+            name.as_ptr(),
+            name.len(),
+            mac.as_ptr(),
+            has_mac,
+            info_data.as_ptr(),
+            info_data.len(),
+            &raw mut raw_dev,
+        )
+    };
+    if rc < 0 {
+        return Err(crate::module::errno_to_err(rc));
+    }
+    if raw_dev.is_null() {
+        return Err(KernelError::OutOfMemory);
+    }
+    // SAFETY: `newlink` returned an owned `Arc<NetDevice>` via `hk_netdev_alloc_rtnl`.
+    let dev = unsafe { Arc::from_raw(raw_dev.cast::<NetDevice>()) };
+    apply_create_attrs(r, tnet, &dev, a, ext)?;
+    tnet.passive()
+        .register_device_at(r, Arc::clone(&dev), ifm.index)?;
+    if let Err(e) = apply_master(r, tnet, &dev, a) {
+        crate::net::core::dev::unregister_netdevice(r, &dev);
+        return Err(e);
+    }
+    configure_created_link(r, tnet, &dev, ifm, nl)
+        .inspect_err(|_| crate::net::core::dev::unregister_netdevice(r, &dev))
+}
+
 /// Create and register a `dummy` link (Linux `dummy_link_ops`).
 fn create_dummy(
     r: &RtnlGuard,
@@ -696,6 +898,10 @@ fn create_dummy(
     apply_create_attrs(r, tnet, &dev, a, ext)?;
     tnet.passive()
         .register_device_at(r, Arc::clone(&dev), ifm.index)?;
+    if let Err(e) = apply_master(r, tnet, &dev, a) {
+        crate::net::core::dev::unregister_netdevice(r, &dev);
+        return Err(e);
+    }
     configure_created_link(r, tnet, &dev, ifm, nl)
         .inspect_err(|_| crate::net::core::dev::unregister_netdevice(r, &dev))
 }
@@ -931,13 +1137,8 @@ fn do_setlink(
         }
         crate::net::core::dev::dev_change_flags(r, active_net, dev, f)?;
     }
-    if let Some(m) = a.u32(IFLA_MASTER)?
-        && m != 0
-    {
-        return Err(match active_net.dev_get_by_index(m) {
-            Some(_) => OperationNotSupported,
-            None => InvalidArgument,
-        });
+    if apply_master(r, active_net, dev, a)? {
+        notify = true;
     }
     if let Some(on) = a.u8(IFLA_CARRIER)? {
         dev.change_carrier(on != 0)?;
@@ -1075,7 +1276,7 @@ fn if_nlmsg_size(dev: &NetDevice) -> usize {
         + dev.ifalias().map_or(0, |al| attr_size(al.len() + 1))
         + dev
             .link_kind()
-            .map_or(0, |k| NLA_HDRLEN + attr_size(k.len() + 1))
+            .map_or(0, |k| NLA_HDRLEN + attr_size(k.len() + 1) + 256)
 }
 
 /// Build a standalone `RTM_NEWLINK`/`RTM_DELLINK` message for `dev` into a
@@ -1148,9 +1349,18 @@ fn fill_link(
         if iflink != dev.ifindex() {
             nb.put_u32(IFLA_LINK, iflink)?;
         }
+        let master = dev.master_ifindex();
+        if master != 0 {
+            nb.put_u32(IFLA_MASTER, master)?;
+        }
         if let Some(kind) = dev.link_kind() {
             let off = nb.nest_start(IFLA_LINKINFO | NLA_F_NESTED)?;
             nb.put_str(IFLA_INFO_KIND, kind)?;
+            let mut info_data = Vec::new();
+            dev.fill_link_info(&mut info_data);
+            if !info_data.is_empty() {
+                nb.put(IFLA_INFO_DATA | NLA_F_NESTED, &info_data)?;
+            }
             nb.nest_end(off)?;
         }
         let perm = dev.perm_mac();

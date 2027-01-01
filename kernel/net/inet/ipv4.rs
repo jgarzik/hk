@@ -186,6 +186,18 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     let Some(ihl) = ip_rcv_core(&net, &mut skb) else {
         return;
     };
+    let Some(mut skb) = crate::net::netfilter::nf_hook(
+        &crate::net::netfilter::NfHookState {
+            pf: crate::net::netfilter::NFPROTO_IPV4,
+            hook: crate::net::netfilter::NF_INET_PRE_ROUTING,
+            net: &net,
+            in_dev: Some(&dev),
+            out_dev: None,
+        },
+        skb,
+    ) else {
+        return;
+    };
     let (saddr, daddr) = {
         let h = skb.head();
         (
@@ -193,6 +205,10 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
             Ipv4Addr::from_be_bytes([h[16], h[17], h[18], h[19]]),
         )
     };
+    if let Some(m) = skb.v4_mut() {
+        m.saddr = saddr;
+        m.daddr = daddr;
+    }
     // Linux skb_valid_dst: what lo loops back keeps its output route: a
     // broadcast or an address the sender's lookup found local, or a
     // packet we pass on
@@ -271,6 +287,18 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     }
     let fo = u16::from_be_bytes([skb.head()[6], skb.head()[7]]);
     if fo & 0x3fff == 0 {
+        let Some(skb) = crate::net::netfilter::nf_hook(
+            &crate::net::netfilter::NfHookState {
+                pf: crate::net::netfilter::NFPROTO_IPV4,
+                hook: crate::net::netfilter::NF_INET_LOCAL_IN,
+                net: &net,
+                in_dev: Some(&dev),
+                out_dev: None,
+            },
+            skb,
+        ) else {
+            return;
+        };
         return ip_local_deliver(skb);
     }
     // Linux ip_local_deliver -> ip_defrag
@@ -279,6 +307,18 @@ pub fn ip_rcv(mut skb: Box<SkBuff>) {
     skb.gso = crate::net::core::gso::Gso::default();
     if let Defrag::Whole(whole) = net.frags.add(&net, skb, frag::User::LocalDeliver) {
         net.mib.ip.inc(IPSTATS_MIB_REASMOKS);
+        let Some(whole) = crate::net::netfilter::nf_hook(
+            &crate::net::netfilter::NfHookState {
+                pf: crate::net::netfilter::NFPROTO_IPV4,
+                hook: crate::net::netfilter::NF_INET_LOCAL_IN,
+                net: &net,
+                in_dev: Some(&dev),
+                out_dev: None,
+            },
+            whole,
+        ) else {
+            return;
+        };
         ip_local_deliver(whole);
     }
 }
@@ -750,6 +790,33 @@ pub fn ip_output(
         m.daddr = rt.daddr;
         m.forwarded
     };
+    if !forwarded {
+        let Some(s) = crate::net::netfilter::nf_hook(
+            &crate::net::netfilter::NfHookState {
+                pf: crate::net::netfilter::NFPROTO_IPV4,
+                hook: crate::net::netfilter::NF_INET_LOCAL_OUT,
+                net,
+                in_dev: None,
+                out_dev: Some(&rt.dev),
+            },
+            skb,
+        ) else {
+            return Ok(());
+        };
+        skb = s;
+    }
+    let Some(skb) = crate::net::netfilter::nf_hook(
+        &crate::net::netfilter::NfHookState {
+            pf: crate::net::netfilter::NFPROTO_IPV4,
+            hook: crate::net::netfilter::NF_INET_POST_ROUTING,
+            net,
+            in_dev: None,
+            out_dev: Some(&rt.dev),
+        },
+        skb,
+    ) else {
+        return Ok(());
+    };
     // Only an output route of ours has ip_mc_output (Linux
     // __mkroute_output); a broadcast passing through is not for us
     // (__mkroute_input: ip_output)
@@ -938,8 +1005,13 @@ fn neigh_output(
     next_hop: Ipv4Addr,
     skb: Box<SkBuff>,
 ) -> Result<(), KernelError> {
-    use crate::net::core::device::flags::IFF_NOARP;
+    use crate::net::core::device::{ARPHRD_NONE, flags::IFF_NOARP};
     use crate::net::uapi::RouteType;
+    if dev.link().dev_type == ARPHRD_NONE {
+        let mut skb = skb;
+        skb.protocol = ethernet::EtherType::Ipv4;
+        return crate::net::core::dev::dev_queue_xmit(skb);
+    }
     if dev.is_loopback() || dev.get_flags() & IFF_NOARP != 0 {
         return ip_finish_output(skb, dev.mac());
     }

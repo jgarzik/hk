@@ -429,33 +429,41 @@ type Guard<'a> = SockGuard<'a, Inner, TcpSock>;
 
 /// socket(AF_INET, SOCK_STREAM, 0)
 pub fn create() -> Result<Arc<dyn ProtoOps>, KernelError> {
-    let sk = Sock::new(
-        crate::net::current_net_ns(),
-        AF_INET,
-        SOCK_STREAM,
-        PROTO_TCP,
-    );
-    // Linux tcp_init_sock: tcp_rmem[1], tcp_wmem[1]
-    let rmem = sk.net.sysctl.tcp_rmem[1].load(Ordering::Relaxed).max(1) as u32;
-    let wmem = sk.net.sysctl.tcp_wmem[1].load(Ordering::Relaxed).max(1) as u32;
-    sk.init_bufs(rmem, wmem);
-    Ok(TcpSock::new(sk)?)
+    create_in(crate::net::current_net_ns(), Family::Inet)
 }
 
 /// socket(AF_INET6, SOCK_STREAM, 0)
 pub fn create6() -> Result<Arc<dyn ProtoOps>, KernelError> {
-    let net = crate::net::current_net_ns();
-    let sk = Sock::new(net.clone(), AF_INET6, SOCK_STREAM, PROTO_TCP);
-    let rmem = sk.net.sysctl.tcp_rmem[1].load(Ordering::Relaxed).max(1) as u32;
-    let wmem = sk.net.sysctl.tcp_wmem[1].load(Ordering::Relaxed).max(1) as u32;
-    sk.init_bufs(rmem, wmem);
-    let inet6 = Inet6::new(&net);
-    Ok(TcpSock::new_in(
-        sk,
-        Family::Inet6,
-        Some(inet6),
-        &IPV6_SPECIFIC,
-    )?)
+    create_in(crate::net::current_net_ns(), Family::Inet6)
+}
+
+/// Create a TCP socket in a specific network namespace (kernel callers).
+pub(crate) fn create_in(
+    net: crate::net::NetRef,
+    family: Family,
+) -> Result<Arc<dyn ProtoOps>, KernelError> {
+    match family {
+        Family::Inet6 => {
+            let sk = Sock::new(net.clone(), AF_INET6, SOCK_STREAM, PROTO_TCP);
+            let rmem = sk.net.sysctl.tcp_rmem[1].load(Ordering::Relaxed).max(1) as u32;
+            let wmem = sk.net.sysctl.tcp_wmem[1].load(Ordering::Relaxed).max(1) as u32;
+            sk.init_bufs(rmem, wmem);
+            let inet6 = Inet6::new(&net);
+            Ok(TcpSock::new_in(
+                sk,
+                Family::Inet6,
+                Some(inet6),
+                &IPV6_SPECIFIC,
+            )?)
+        }
+        Family::Inet | Family::Unspec => {
+            let sk = Sock::new(net, AF_INET, SOCK_STREAM, PROTO_TCP);
+            let rmem = sk.net.sysctl.tcp_rmem[1].load(Ordering::Relaxed).max(1) as u32;
+            let wmem = sk.net.sysctl.tcp_wmem[1].load(Ordering::Relaxed).max(1) as u32;
+            sk.init_bufs(rmem, wmem);
+            Ok(TcpSock::new(sk)?)
+        }
+    }
 }
 
 /// Connection knobs from the namespace's sysctls

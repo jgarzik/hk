@@ -692,6 +692,88 @@ macro_rules! hk_syms_vfs {
     };
 }
 
+/// Exported extended networking, RTNL link, Netfilter, Netlink, and sysctl
+/// symbols from `kernel/module/exports/net_ext.rs` (46 symbols).
+#[macro_export]
+macro_rules! hk_syms_drv_net_ext {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_skb_push(skb: *mut $crate::drv::HkSkb, len: usize) -> *mut u8;
+            unsafe fn hk_skb_pull(skb: *mut $crate::drv::HkSkb, len: usize) -> bool;
+            unsafe fn hk_skb_unpull(skb: *mut $crate::drv::HkSkb, len: usize) -> bool;
+            unsafe fn hk_skb_trim(skb: *mut $crate::drv::HkSkb, len: usize) -> bool;
+            unsafe fn hk_skb_clone(skb: *const $crate::drv::HkSkb, gfp_atomic: bool) -> *mut $crate::drv::HkSkb;
+            unsafe fn hk_skb_linearize(skb: *mut $crate::drv::HkSkb) -> bool;
+            unsafe fn hk_skb_set_dev(skb: *mut $crate::drv::HkSkb, dev: *const $crate::drv::HkNetDev);
+            unsafe fn hk_skb_dev(skb: *const $crate::drv::HkSkb) -> *mut $crate::drv::HkNetDev;
+            unsafe fn hk_skb_ct_state(skb: *const $crate::drv::HkSkb) -> u8;
+            unsafe fn hk_skb_set_ct_state(skb: *mut $crate::drv::HkSkb, state: u8);
+            unsafe fn hk_skb_ct_flags(skb: *const $crate::drv::HkSkb) -> u8;
+            unsafe fn hk_skb_set_ct_flags(skb: *mut $crate::drv::HkSkb, flags: u8);
+            unsafe fn hk_skb_mark(skb: *const $crate::drv::HkSkb) -> u32;
+            unsafe fn hk_skb_set_mark(skb: *mut $crate::drv::HkSkb, mark: u32);
+            unsafe fn hk_skb_dev_queue_xmit(skb: *mut $crate::drv::HkSkb) -> i32;
+            unsafe fn hk_skb_netif_rx(skb: *mut $crate::drv::HkSkb) -> bool;
+            unsafe fn hk_skb_set_protocol(skb: *mut $crate::drv::HkSkb, proto_be: u16);
+            unsafe fn hk_skb_protocol(skb: *const $crate::drv::HkSkb) -> u16;
+            unsafe fn hk_skb_set_csum_unnecessary(skb: *mut $crate::drv::HkSkb);
+            unsafe fn hk_netdev_alloc_rtnl(name: *const u8, name_len: usize, mac: *const u8, ops: *const $crate::drv::HkVirtNetDevOps, err_out: *mut i32) -> *mut $crate::drv::HkNetDev;
+            unsafe fn hk_netdev_ifindex(dev: *const $crate::drv::HkNetDev) -> u32;
+            unsafe fn hk_netdev_netns_id(dev: *const $crate::drv::HkNetDev) -> u64;
+            unsafe fn hk_netdev_mac(dev: *const $crate::drv::HkNetDev, out: *mut u8);
+            unsafe fn hk_netdev_mtu(dev: *const $crate::drv::HkNetDev) -> u32;
+            unsafe fn hk_netdev_is_up(dev: *const $crate::drv::HkNetDev) -> bool;
+            unsafe fn hk_netdev_get_by_index(netns_id: u64, ifindex: u32) -> *mut $crate::drv::HkNetDev;
+            unsafe fn hk_netdev_get_by_name(netns_id: u64, name: *const u8, name_len: usize) -> *mut $crate::drv::HkNetDev;
+            unsafe fn hk_netdev_primary_ipv4(dev: *const $crate::drv::HkNetDev, addr_out: *mut u8) -> bool;
+            unsafe fn hk_netdev_set_rx_handler(dev: *const $crate::drv::HkNetDev, cb: Option<$crate::drv::HkRxHandlerFn>, ctx: *mut core::ffi::c_void) -> i32;
+            unsafe fn hk_rtnl_register_link_ops(kind: *const u8, kind_len: usize, ops: *const $crate::drv::HkRtnlLinkOps) -> i32;
+            unsafe fn hk_rtnl_unregister_link_ops(kind: *const u8, kind_len: usize);
+            unsafe fn hk_nf_register_hook(pf: u8, hook: u8, priority: i32, func: $crate::drv::HkNfHookFn, ctx: *mut core::ffi::c_void, err_out: *mut i32) -> u64;
+            safe fn hk_nf_unregister_hook(id: u64) -> bool;
+            unsafe fn hk_nf_hook_run(pf: u8, hook: u8, netns_id: u64, in_dev: *const $crate::drv::HkNetDev, out_dev: *const $crate::drv::HkNetDev, skb: *mut $crate::drv::HkSkb) -> u32;
+            unsafe fn hk_nfnl_register_subsys(subsys_id: u8, handler: $crate::drv::HkNfnlHandlerFn, ctx: *mut core::ffi::c_void) -> i32;
+            safe fn hk_nfnl_unregister_subsys(subsys_id: u8);
+            unsafe fn hk_nl_unicast(nl_sock: *const $crate::drv::HkNlSock, data: *const u8, len: usize) -> i32;
+            unsafe fn hk_nl_unicast_pid(netns_id: u64, protocol: i32, portid: u32, data: *const u8, len: usize) -> i32;
+            unsafe fn hk_nl_broadcast(netns_id: u64, protocol: i32, group: u32, data: *const u8, len: usize) -> i32;
+            unsafe fn hk_genl_register_family(name: *const u8, name_len: usize, version: u8, ops: *const $crate::drv::HkGenlOp, ops_len: usize, handler: $crate::drv::HkGenlHandlerFn, ctx: *mut core::ffi::c_void, id_out: *mut u16) -> i32;
+            safe fn hk_genl_unregister_family(family_id: u16);
+            unsafe fn hk_iscsi_nl_register(handler: $crate::drv::HkIscsiNlFn, ctx: *mut core::ffi::c_void) -> i32;
+            safe fn hk_iscsi_nl_unregister();
+            unsafe fn hk_net_sysctl_register_int(path: *const u8, path_len: usize, default_val: i32, lo: i32, hi: i32, err_out: *mut i32) -> *mut $crate::drv::HkNetSysctl;
+            unsafe fn hk_net_sysctl_get(ctl: *const $crate::drv::HkNetSysctl) -> i32;
+            unsafe fn hk_net_sysctl_unregister(ctl: *mut $crate::drv::HkNetSysctl);
+        }
+    };
+}
+
+/// Exported kernel socket symbols from `kernel/module/exports/ksock.rs` (15 symbols).
+#[macro_export]
+macro_rules! hk_syms_drv_ksock {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_ksock_create(netns_id: u64, family: i32, stype: i32, proto: i32, err_out: *mut i32) -> *mut $crate::drv::HkKSock;
+            unsafe fn hk_ksock_close(sock: *mut $crate::drv::HkKSock);
+            unsafe fn hk_ksock_bind(sock: *const $crate::drv::HkKSock, addr: *const u8, addr_len: usize) -> i32;
+            unsafe fn hk_ksock_connect(sock: *const $crate::drv::HkKSock, addr: *const u8, addr_len: usize, nonblock: bool) -> i32;
+            unsafe fn hk_ksock_getname(sock: *const $crate::drv::HkKSock, peer: bool, buf: *mut u8, cap: usize) -> isize;
+            unsafe fn hk_ksock_send(sock: *const $crate::drv::HkKSock, data: *const u8, len: usize, flags: i32) -> isize;
+            unsafe fn hk_ksock_sendto(sock: *const $crate::drv::HkKSock, data: *const u8, len: usize, flags: i32, addr: *const u8, addr_len: usize) -> isize;
+            unsafe fn hk_ksock_recv(sock: *const $crate::drv::HkKSock, buf: *mut u8, len: usize, flags: i32) -> isize;
+            unsafe fn hk_ksock_recvfrom(sock: *const $crate::drv::HkKSock, buf: *mut u8, len: usize, flags: i32, addr_out: *mut u8, addr_cap: *mut usize) -> isize;
+            unsafe fn hk_ksock_poll(sock: *const $crate::drv::HkKSock) -> u16;
+            unsafe fn hk_ksock_shutdown(sock: *const $crate::drv::HkKSock, how: i32) -> i32;
+            unsafe fn hk_ksock_set_timeout_ms(sock: *const $crate::drv::HkKSock, recv_ms: u64, send_ms: u64);
+            unsafe fn hk_ksock_set_udp_encap(sock: *const $crate::drv::HkKSock, cb: Option<$crate::drv::HkUdpEncapFn>, ctx: *mut core::ffi::c_void) -> i32;
+            unsafe fn hk_ksock_set_v6only(sock: *const $crate::drv::HkKSock, v6only: bool) -> i32;
+            unsafe fn hk_ksock_set_reuseaddr(sock: *const $crate::drv::HkKSock, on: bool) -> i32;
+        }
+    };
+}
+
 /// Convenience macro emitting `unsafe extern "C"` imports for all driver and
 /// firmware symbols imported by `modules/hk_mod/drv_abi.rs`.
 #[macro_export]
@@ -711,6 +793,8 @@ macro_rules! hk_syms_drv_all {
         $crate::hk_syms_drv_blk!(@extern_imports);
         $crate::hk_syms_drv_tty!(@extern_imports);
         $crate::hk_syms_drv_net!(@extern_imports);
+        $crate::hk_syms_drv_net_ext!(@extern_imports);
+        $crate::hk_syms_drv_ksock!(@extern_imports);
         $crate::hk_syms_drv_input!(@extern_imports);
         $crate::hk_syms_drv_drm!(@extern_imports);
         $crate::hk_syms_firmware!(@extern_imports);
@@ -738,6 +822,8 @@ pub const HK_IMPORTED_SYM_COUNT: usize = crate::hk_syms_core!(@count)
     + crate::hk_syms_drv_blk!(@count)
     + crate::hk_syms_drv_tty!(@count)
     + crate::hk_syms_drv_net!(@count)
+    + crate::hk_syms_drv_net_ext!(@count)
+    + crate::hk_syms_drv_ksock!(@count)
     + crate::hk_syms_drv_input!(@count)
     + crate::hk_syms_drv_drm!(@count);
 
@@ -752,7 +838,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 403);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 404);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 464);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 465);
     }
 }

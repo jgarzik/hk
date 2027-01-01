@@ -26,5 +26,7 @@ hk_abi::hk_syms_drv_file!(@verify_exports(super::exports::file));
 hk_abi::hk_syms_drv_blk!(@verify_exports(super::exports::blk));
 hk_abi::hk_syms_drv_tty!(@verify_exports(super::exports::tty));
 hk_abi::hk_syms_drv_net!(@verify_exports(super::exports::net));
+hk_abi::hk_syms_drv_net_ext!(@verify_exports(super::exports::net_ext));
+hk_abi::hk_syms_drv_ksock!(@verify_exports(super::exports::ksock));
 hk_abi::hk_syms_drv_input!(@verify_exports(super::exports::input));
 hk_abi::hk_syms_drv_drm!(@verify_exports(super::exports::drm));
