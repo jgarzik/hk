@@ -337,8 +337,8 @@ fn fault(
     }
     if paging::pte_present(pte) {
         if !paging::pte_young(pte) {
-            // Access Flag fault (arm64 AF cleared by LRU aging): restore
-            // young bit. No flush: such an entry is never cached
+            // Access Flag fault (an arm64 CPU that does not set the flag
+            // itself, AF cleared by LRU aging): restore young bit. No flush: such an entry is never cached
             let l = ptep.lock();
             let cur = l.get(addr);
             if paging::pte_present(cur) && !paging::pte_young(cur) {
@@ -401,7 +401,7 @@ fn huge_fault(
     let pmd = pmdp.get();
     if paging::pmd_huge(pmd) {
         if !paging::pte_young(pmd) {
-            // Access Flag fault (arm64, AF cleared by MADV_COLD)
+            // Access Flag fault, as for a 4KB page; AF cleared by MADV_COLD
             pmdp.mkyoung(&crate::mm::pgtable::ptl::pt_lock(mm));
             return Some(Ok(()));
         }
