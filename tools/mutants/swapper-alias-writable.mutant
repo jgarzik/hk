@@ -1,0 +1,7 @@
+# Kernel text writable through the direct map: a stray or hostile write
+# there changes code that its own mapping protects.
+scenario: x86_64
+fails: direct_map_ro
+file: kernel/mm/pgtable/swapper.rs
+replace:         map_range(PAGE_OFFSET, text, sdata, ro, none);
+with:         map_range(PAGE_OFFSET, text, sdata, rw, none);
