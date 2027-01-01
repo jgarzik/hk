@@ -423,22 +423,59 @@ pub fn d_iput(inode: &Inode) {
 
 /// Deliver `mask` (`IN_ATTRIB`, `IN_MODIFY`, `IN_ACCESS`, ...) to every watch
 /// on `inode` interested in any bit of `mask` (Linux `fsnotify_inode`).
-/// Fast-path returns immediately without allocating when `inode` has no watches.
+/// Fast-path returns immediately without allocating when `inode` has no watches,
+/// and never allocates while holding the `inode.fsnotify.list` spinlock.
 pub fn notify_inode(inode: &Inode, mask: u32) {
     if mask == 0 || inode.fsnotify.is_empty() {
         return;
     }
-    let targets: Vec<(Weak<Inotify>, i32)> = {
+    const INLINE_CAP: usize = 8;
+    let mut inline: [Option<(Weak<Inotify>, i32)>; INLINE_CAP] = core::array::from_fn(|_| None);
+    let mut inline_len = 0usize;
+    let mut overflow: Vec<(Weak<Inotify>, i32)> = Vec::new();
+    let mut need = 0usize;
+    {
         let list = inode.fsnotify.list.lock();
         if list.is_empty() {
             return;
         }
-        list.iter().map(|m| (m.group.clone(), m.wd)).collect()
-    };
+        if list.len() <= INLINE_CAP {
+            for (dst, m) in inline.iter_mut().zip(list.iter()) {
+                *dst = Some((m.group.clone(), m.wd));
+            }
+            inline_len = list.len();
+        } else {
+            need = list.len();
+        }
+    }
+    if need > 0 {
+        loop {
+            overflow.clear();
+            if overflow.try_reserve(need).is_err() {
+                return;
+            }
+            let list = inode.fsnotify.list.lock();
+            if list.len() <= overflow.capacity() {
+                for m in list.iter() {
+                    overflow.push((m.group.clone(), m.wd));
+                }
+                break;
+            }
+            need = list.len();
+        }
+    }
     let isdir = if inode.mode().is_dir() { IN_ISDIR } else { 0 };
-    for (group, wd) in targets {
-        if let Some(g) = group.upgrade() {
-            g.deliver_watch(wd, inode, mask, isdir);
+    if inline_len > 0 {
+        for (group, wd) in inline[..inline_len].iter_mut().filter_map(Option::take) {
+            if let Some(g) = group.upgrade() {
+                g.deliver_watch(wd, inode, mask, isdir);
+            }
+        }
+    } else {
+        for (group, wd) in overflow {
+            if let Some(g) = group.upgrade() {
+                g.deliver_watch(wd, inode, mask, isdir);
+            }
         }
     }
 }
