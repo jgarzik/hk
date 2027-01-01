@@ -1554,9 +1554,9 @@ pub struct RbRootCached<A: RbAdapter> {
     _a: PhantomData<fn() -> A>,
 }
 
-// SAFETY: the tree itself only dereferences links under `&self`/`&mut self`;
-// Send/Sync follow the contained item type, matching `util::list::List`.
-unsafe impl<A: RbAdapter> Send for RbRootCached<A> where A::Item: Send {}
+// SAFETY: non-owning intrusive container sharing `&A::Item` references across
+// threads requires `A::Item: Sync` (matching `util::list::List`).
+unsafe impl<A: RbAdapter> Send for RbRootCached<A> where A::Item: Sync {}
 // SAFETY: as above.
 unsafe impl<A: RbAdapter> Sync for RbRootCached<A> where A::Item: Sync {}
 
@@ -1624,7 +1624,7 @@ impl<A: RbAdapter> RbRootCached<A> {
                 slot = unsafe { &raw mut (*cur).right };
             }
         }
-        debug_assert!(A::node(item).claim(), "rbtree: item already linked");
+        assert!(A::node(item).claim(), "rbtree: item already linked");
         // SAFETY: `item` is live and pinned (caller's contract).
         let l = unsafe { rb_link::<A>(core::ptr::from_ref(item)) };
         // SAFETY: `l` is unlinked and `slot` is an empty child/root slot.

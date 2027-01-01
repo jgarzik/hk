@@ -336,24 +336,18 @@ impl HrQueues {
     /// returns `true` if `t` became the earliest timer on its clock tree.
     fn insert(&mut self, t: &HrTimer) -> bool {
         let HrNode { expires: e, clock } = self.node(t);
-        let became_earliest = match clock {
-            HrClock::Realtime => {
-                // SAFETY: `self` is locked; `t` is pinned and unlinked, and every
-                // existing item in `self.real` belongs to this base.
-                unsafe {
-                    let real_ptr = &raw mut self.real;
-                    (*real_ptr).insert_by(t, |_, existing| e < existing.node.get(self).expires)
-                }
-            }
-            HrClock::Monotonic => {
-                // SAFETY: `self` is locked; `t` is pinned and unlinked, and every
-                // existing item in `self.mono` belongs to this base.
-                unsafe {
-                    let mono_ptr = &raw mut self.mono;
-                    (*mono_ptr).insert_by(t, |_, existing| e < existing.node.get(self).expires)
-                }
-            }
+        // Borrow a disjoint field as the `LockedCell` proof token so `&mut`
+        // on the tree does not overlap `&self`.
+        let token = &self.running;
+        let tree = match clock {
+            HrClock::Realtime => &mut self.real,
+            HrClock::Monotonic => &mut self.mono,
         };
+        // SAFETY: `self` is locked (`token` borrows `self.running`, disjoint
+        // from `tree`); `t` is pinned and unlinked, and every existing item in
+        // `tree` belongs to this base.
+        let became_earliest =
+            unsafe { tree.insert_by(t, |_, existing| e < existing.node.get(token).expires) };
         t.pending.store(true, Ordering::Release);
         became_earliest
     }
@@ -579,14 +573,23 @@ pub fn interrupt() {
     hard.run(false);
     // Set or cleared at every interrupt: a due timer cancelled before
     // ktimers/N ran leaves nothing to wait for. Only wake ktimers/N on the
-    // false -> true edge to avoid redundant wakeups under HARD IRQ load.
+    // false -> true edge; `ktimers/N` also checks `soft_activated(cpu)` in
+    // its `wait_event` predicate so it never sleeps with `SOFT_ACTIVATED`
+    // left set.
     let due = soft.due();
-    let prev = SOFT_ACTIVATED.get(cpu).swap(due, Ordering::Relaxed);
+    let prev = SOFT_ACTIVATED.get(cpu).swap(due, Ordering::AcqRel);
     if due && !prev {
         crate::time::timer::wake_ktimers(cpu);
     }
     IN_HRTIRQ.get(cpu).store(false, Ordering::Relaxed);
     reprogram(cpu);
+}
+
+/// True while `SOFT_ACTIVATED` is set on `cpu` (`ktimers/N` must run
+/// `run_soft(cpu)` to clear it and reprogram the clock event even if the
+/// triggering timer was cancelled in the meantime).
+pub fn soft_activated(cpu: u32) -> bool {
+    SOFT_ACTIVATED.get(cpu).load(Ordering::Acquire)
 }
 
 /// A SOFT timer of `cpu` is due (`ktimers/N`)
@@ -644,7 +647,7 @@ pub fn run_soft(cpu: u32) {
     // so ktimers/N drains them after cond_resched() without programming a
     // 1 us hardware timer interrupt storm.
     let still_due = BASES.get(cpu)[1].due();
-    SOFT_ACTIVATED.get(cpu).store(still_due, Ordering::Relaxed);
+    SOFT_ACTIVATED.get(cpu).store(still_due, Ordering::Release);
     reprogram(cpu);
 }
 

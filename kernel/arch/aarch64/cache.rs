@@ -207,10 +207,11 @@ pub fn clean_inval_pou(addr: *const u8, len: usize) {
     let need_dc = ctr & CTR_IDC == 0;
     let need_ic = ctr & CTR_DIC == 0;
     if !need_dc && !need_ic {
-        // ARMv8 ARM B2.4.4 / Linux caches_clean_inval_pou: when both IDC and
-        // DIC are set, only an ISB is required for I/D coherence.
-        // SAFETY: instruction synchronization barrier only.
-        unsafe { asm!("isb", options(nostack, preserves_flags)) };
+        // ARMv8 ARM B2.4.4 / Linux caches_clean_inval_pou: even with IDC=1
+        // and DIC=1, a DSB ISHST is required to make prior instruction writes
+        // visible to the PoU before the ISB.
+        // SAFETY: store and instruction synchronization barriers only.
+        unsafe { asm!("dsb ishst", "isb", options(nostack, preserves_flags)) };
         return;
     }
     let dline = 4usize << ((ctr >> 16) & 0xf);
@@ -225,6 +226,10 @@ pub fn clean_inval_pou(addr: *const u8, len: usize) {
         }
         // SAFETY: barrier ordering DC CVAU before IC IVAU / fetch
         unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
+    } else {
+        // SAFETY: ARMv8 ARM B2.4.4: with IDC=1, order prior instruction
+        // stores to PoU before IC invalidation.
+        unsafe { asm!("dsb ishst", options(nostack, preserves_flags)) };
     }
     if need_ic {
         if (ctr >> 14) & 0b11 != L1IP_PIPT || len > IC_LINES_MAX {

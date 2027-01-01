@@ -631,7 +631,9 @@ fn ktimers(cpu: u32) {
     let soft = &BASES.get(cpu)[1];
     loop {
         soft.wq.wait_event(|| {
-            soft.wheel.lock().any_due(get_ticks()) || crate::time::hrtimer::soft_due(cpu)
+            soft.wheel.lock().any_due(get_ticks())
+                || crate::time::hrtimer::soft_due(cpu)
+                || crate::time::hrtimer::soft_activated(cpu)
         });
         soft.run(
             get_ticks(),

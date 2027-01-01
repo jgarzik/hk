@@ -41,8 +41,8 @@
 /* Clean SCTLR_EL1 values (Linux INIT_SCTLR_EL1_MMU_{OFF,ON}):
  * RES1 bits [29:28,23:22,20,11] = 0x30D00800; clears A, WXN, EE, E0E */
 .equ SCTLR_EL1_RES1, 0x30D00800
-/* M (0) | C (2) | SA (3) | SA0 (4) | I (12) | DZE (14) | UCT (15) | UCI (26) */
-.equ SCTLR_EL1_ON,   0x34D0D01D
+/* RES1 (incl. EOS bit 11) | M (0) | C (2) | SA (3) | SA0 (4) | I (12) | DZE (14) | UCT (15) | UCI (26) */
+.equ SCTLR_EL1_ON,   0x34D0D81D
 
 .section .text.boot
 .global _start
