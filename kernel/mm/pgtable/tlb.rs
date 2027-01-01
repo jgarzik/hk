@@ -25,10 +25,13 @@
 //! - The other CPUs of the cpumask get the flush by IPI
 //!   (`smp_call_function_many`, waiting): their handler does the same.
 //!
+//! A page fault that installs an entry, or adds rights to one, flushes no
+//! other CPU ([`fix_spurious_fault`]): at worst that one faults too.
+//!
 //! Generations order flushes: a CPU whose `loaded_gen` already covers
 //! a flush skips it; one more than one generation behind flushes all.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::arch::CurrentArch;
 use crate::cpu::this_id;
@@ -55,6 +58,9 @@ pub struct MmContext {
     pub cpumask: CpuMask,
     /// Bumped by every flush (Linux context.tlb_gen)
     pub tlb_gen: AtomicU64,
+    /// Changes under way whose flush is still to come ([`FlushPending`];
+    /// Linux mm->tlb_flush_pending)
+    flush_pending: AtomicU32,
     /// Arch state (arm64: the ASID)
     pub arch: ArchCtx,
 }
@@ -64,9 +70,48 @@ impl MmContext {
         Self {
             cpumask: CpuMask::new(),
             tlb_gen: AtomicU64::new(0),
+            flush_pending: AtomicU32::new(0),
             arch: arch::new_ctx(),
         }
     }
+}
+
+/// Entries of an address space are being changed, and flushed only after
+/// their PTE locks are dropped (Linux inc_tlb_flush_pending): made before
+/// the first change, dropped after the flush.
+///
+/// Whoever finds an entry changed, under its PTE lock, sees the count
+/// too: it was raised before that lock was taken to change the entry. The
+/// count falls only once the flush is complete.
+#[must_use]
+pub struct FlushPending<'a>(&'a Mm);
+
+impl<'a> FlushPending<'a> {
+    pub fn new(mm: &'a Mm) -> Self {
+        mm.context().flush_pending.fetch_add(1, Ordering::AcqRel);
+        Self(mm)
+    }
+
+    /// Another change is under way too, maybe of the same entries (Linux
+    /// mm_tlb_flush_nested)
+    pub fn nested(&self) -> bool {
+        self.0.context().flush_pending.load(Ordering::Acquire) > 1
+    }
+}
+
+impl Drop for FlushPending<'_> {
+    fn drop(&mut self) {
+        self.0
+            .context()
+            .flush_pending
+            .fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// An entry of `mm` whose PTE lock the caller holds may still be in some
+/// TLB as it was before its last change (Linux mm_tlb_flush_pending)
+pub fn flush_pending(mm: &Mm) -> bool {
+    mm.context().flush_pending.load(Ordering::Acquire) != 0
 }
 
 /// One CPU's TLB state (Linux cpu_tlbstate). Written by its own CPU
@@ -148,6 +193,14 @@ pub fn flush_tlb_mm_range(mm: &Mm, start: u64, end: u64, stride_shift: u32, free
 pub fn flush_tlb_page(mm: &Mm, va: u64) {
     let va = page_align_down(va);
     flush_tlb_mm_range(mm, va, va + crate::mm::PAGE_SIZE, PAGE_SHIFT, false);
+}
+
+/// The entry for `va` of `mm` allows the access that faulted, or does
+/// now: drop this CPU's older translation, if the fault left it (Linux
+/// flush_tlb_fix_spurious_fault). For an entry that only gained rights:
+/// one that lost any, or maps another page, needs [`flush_tlb_page`].
+pub fn fix_spurious_fault(mm: &Mm, va: u64) {
+    arch::fix_spurious_fault(&mm.context().arch, va);
 }
 
 /// Flush all of `mm`, paging-structure caches included

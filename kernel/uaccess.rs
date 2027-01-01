@@ -111,6 +111,13 @@ pub trait UaccessArch {
             .is_some_and(|end| end <= Self::TASK_SIZE)
     }
 
+    /// The address a user pointer refers to, without the tag the CPU
+    /// ignores in it (Linux untagged_addr; arm64 TCR_EL1.TBI0). A
+    /// syscall's pointer may have none: `access_ok` takes it as it is.
+    fn untagged_addr(addr: u64) -> u64 {
+        addr
+    }
+
     /// Enable user memory access (for SMAP-enabled CPUs)
     ///
     /// On x86_64 with SMAP, this executes `stac` to set the AC flag.

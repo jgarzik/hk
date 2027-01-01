@@ -77,7 +77,7 @@ pub fn deposit(pmd: &Pmd<'_>, l: &PtLock<'_>, pt: u64) {
     let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
-    ptp.set_deposit_next(head.deposit_head());
+    ptp.set_next_table(head.deposit_head());
     head.set_deposit_head((pt >> PAGE_SHIFT) + 1);
 }
 
@@ -95,7 +95,7 @@ fn withdraw(pmd: &Pmd<'_>, l: &PtLock<'_>) -> Option<u64> {
     let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
         .expect("page table outside RAM")
         .as_pgtable();
-    head.set_deposit_head(ptp.take_deposit_next());
+    head.set_deposit_head(ptp.take_next_table());
     Some(pt)
 }
 
@@ -111,7 +111,7 @@ pub fn free_deposits(table: u64) {
         let ptp = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(pt))
             .expect("page table outside RAM")
             .as_pgtable();
-        v = ptp.take_deposit_next();
+        v = ptp.take_next_table();
         // SAFETY: `pt` was a deposited page-table frame detached from its
         // PMD deposit list and is no longer referenced anywhere.
         drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(pt) });

@@ -76,10 +76,11 @@ SECTIONS
         . = ALIGN(4K);
         __per_cpu_area0 = .;
         . += __per_cpu_end - __per_cpu_start;
+        /* Whole pages: boot.S invalidates it from the data cache */
+        . = ALIGN(4K);
         __bss_end = .;
     }
 
-    . = ALIGN(4K);
     __kernel_end = .;
     __kernel_size = __kernel_end - __kernel_start;
 

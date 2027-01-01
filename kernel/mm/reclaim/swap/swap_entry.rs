@@ -18,8 +18,18 @@
 //! ```
 //!
 //! This allows up to 32 swap devices with up to 2^53 pages each.
+//!
+//! On x86 the bits where a present entry has its address are inverted
+//! (`UserPteOps::INVERT`, L1TF): a small offset then looks like an
+//! address far above RAM. Linux limits the swap size so that this holds
+//! (max_swapfile_size); the swap header's 32-bit page count does here.
 
 use core::fmt;
+
+use crate::arch::{CurrentArch, UserPteOps};
+
+/// The bits of a swap PTE that are inverted
+const INVERT: u64 = <CurrentArch as UserPteOps>::INVERT;
 
 /// Maximum number of swap devices supported
 pub const MAX_SWAPFILES: usize = 32;
@@ -109,7 +119,7 @@ impl SwapEntry {
     pub fn to_pte(self) -> u64 {
         // Shift entry left by 1 to leave room for present bit (0)
         // Add swap marker in high bits
-        (self.0 << 1) | Self::SWAP_MARKER
+        ((self.0 << 1) | Self::SWAP_MARKER) ^ INVERT
     }
 
     /// Create a swap entry from a PTE value (meaningful only for a swap
@@ -117,7 +127,7 @@ impl SwapEntry {
     #[inline]
     pub fn from_pte(pte: u64) -> Self {
         // Remove swap marker and shift right to get original entry
-        Self((pte & !Self::SWAP_MARKER_MASK) >> 1)
+        Self(((pte ^ INVERT) & !Self::SWAP_MARKER_MASK) >> 1)
     }
 
     /// Check if a PTE value contains a swap entry
@@ -137,8 +147,7 @@ impl SwapEntry {
             return false;
         }
         // Must have non-zero swap data
-        let entry_data = (pte & !Self::SWAP_MARKER_MASK) >> 1;
-        entry_data != 0
+        Self::from_pte(pte).is_valid()
     }
 }
 
@@ -192,8 +201,25 @@ mod tests {
 
         // Null entry's PTE should not be detected as swap
         // (it has the marker but zero data)
-        let pte = SwapEntry::SWAP_MARKER; // Just marker, no data
-        assert!(!SwapEntry::is_swap_pte(pte));
+        assert!(!SwapEntry::is_swap_pte(null.to_pte()));
+    }
+
+    /// L1TF: whatever slot a swap header can name, the PTE's address bits
+    /// name no RAM. An affected CPU's L1 cache compares 44 address bits
+    /// (Linux override_cache_bits), and RAM is below half of that. An arch
+    /// that inverts nothing (`INVERT`) has no such CPU.
+    #[test]
+    fn swap_pte_names_no_ram() {
+        for offset in [0, 1, 63, 64, 1 << 20, u64::from(u32::MAX)] {
+            let pte = SwapEntry::new(31, offset).to_pte();
+            let addr = pte & <CurrentArch as UserPteOps>::PTE_ADDR_MASK;
+            let inverts = <CurrentArch as UserPteOps>::INVERT != 0;
+            assert!(
+                !inverts || addr & (1 << 43) != 0,
+                "offset {offset}: {addr:#x}"
+            );
+            assert_eq!(SwapEntry::from_pte(pte).offset(), offset);
+        }
     }
 
     #[test]

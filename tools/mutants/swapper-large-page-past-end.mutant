@@ -1,0 +1,7 @@
+# A large page past the end of a range of RAM: what follows is mapped
+# write-back, device memory included.
+scenario: host
+fails: pages_of_a_range
+file: kernel/mm/pgtable/swapper.rs
+replace:     let fits = |shift: u32| p.is_multiple_of(1 << shift) && end - p >= 1 << shift;
+with:     let fits = |shift: u32| p.is_multiple_of(1 << shift);

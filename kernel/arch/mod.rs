@@ -223,7 +223,6 @@ pub mod paging {
 
     pub const PAGE_SHIFT: u32 = arch_imp::PAGE_SHIFT;
     pub const TASK_SIZE: u64 = <CurrentArch as UserPteOps>::TASK_SIZE;
-    pub const PTE_ADDR_MASK: u64 = <CurrentArch as UserPteOps>::PTE_ADDR_MASK;
     pub const STACK_TOP: u64 = arch_imp::STACK_TOP;
     pub const ELF_ET_DYN_BASE: u64 = arch_imp::ELF_ET_DYN_BASE;
     pub const VMALLOC_START: u64 = arch_imp::VMALLOC_START;
@@ -305,6 +304,11 @@ pub mod paging {
     #[inline]
     pub fn pte_addr(pte: u64) -> u64 {
         <CurrentArch as UserPteOps>::pte_addr(Pte::new(pte))
+    }
+
+    #[inline]
+    pub fn pte_with_addr(pte: u64, phys: u64) -> u64 {
+        <CurrentArch as UserPteOps>::pte_with_addr(Pte::new(pte), phys).raw()
     }
 
     #[inline]
@@ -412,6 +416,11 @@ pub mod tlb {
         freed_tables: bool,
     ) -> bool {
         <CurrentArch as TlbOps>::flush_mm_range(ctx, start, end, shift, freed_tables)
+    }
+
+    #[inline]
+    pub fn fix_spurious_fault(ctx: &ArchCtx, va: u64) {
+        <CurrentArch as TlbOps>::fix_spurious_fault(ctx, va);
     }
 
     #[inline]
@@ -608,6 +617,18 @@ pub trait UserPteOps: Sized {
         drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(phys) });
     }
 
+    /// Link the detached table `phys` to the one before it on a list
+    /// (`pgtable::TableList`), `next` as [`Self::take_next_table`]
+    /// returns it.
+    fn set_next_table(phys: u64, next: u64) {
+        crate::mm::pgtable::table_page(phys).set_next_table(next);
+    }
+
+    /// Take the link that [`Self::set_next_table`] stored with `phys`.
+    fn take_next_table(phys: u64) -> u64 {
+        crate::mm::pgtable::table_page(phys).take_next_table()
+    }
+
     /// Free any page tables deposited for 2MB splits on the PMD table `phys`.
     fn free_pmd_deposits(phys: u64) {
         crate::mm::vma::huge_page::free_deposits(phys);
@@ -621,10 +642,33 @@ pub trait UserPteOps: Sized {
     /// aarch64: reserved empty TTBR0 table).
     fn kernel_root() -> u64;
 
+    /// The bits that a leaf entry not present to the MMU, but not empty
+    /// (`PROT_NONE`, swap), holds inverted. Where a CPU may speculate
+    /// through such an entry into the L1 cache (x86 L1TF), its address
+    /// bits are inverted, so that they name no RAM (Linux
+    /// pgtable-invert.h).
+    const INVERT: u64 = 0;
+
+    /// What `e` has inverted: `INVERT`, or nothing
+    #[inline]
+    fn inverted(e: Pte) -> u64 {
+        if e.0 == 0 || Self::is_hw_present(e) {
+            return 0;
+        }
+        Self::INVERT
+    }
+
     /// Physical address carried by descriptor `e`.
     #[inline]
     fn pte_addr(e: Pte) -> u64 {
-        e.0 & Self::PTE_ADDR_MASK
+        (e.0 ^ Self::inverted(e)) & Self::PTE_ADDR_MASK
+    }
+
+    /// `e` mapping the page at `phys` instead, all else unchanged.
+    #[inline]
+    fn pte_with_addr(e: Pte, phys: u64) -> Pte {
+        let addr = (phys ^ Self::inverted(e)) & Self::PTE_ADDR_MASK;
+        Pte((e.0 & !Self::PTE_ADDR_MASK) | addr)
     }
 
     /// Whether upper-level entry `e` points to a child page table (not empty
@@ -780,6 +824,12 @@ pub trait TlbOps {
         shift: u32,
         freed_tables: bool,
     ) -> bool;
+
+    /// The entry for `va` of the address space on this CPU has more rights
+    /// than a translation this CPU may still have: drop that one, if the
+    /// fault itself did not (Linux flush_tlb_fix_spurious_fault). Another
+    /// CPU's goes when it faults there.
+    fn fix_spurious_fault(ctx: &Self::ArchCtx, va: u64);
 
     /// Hardware-broadcast flush of kernel range `[start, end)`; returns `true`
     /// if handled in hardware, `false` if IPI shootdown is required.
@@ -1053,6 +1103,11 @@ pub trait CpuOps {
     /// This is the STI;HLT pattern on x86-64, which ensures no interrupt
     /// window between enabling and halting.
     fn enable_and_halt();
+
+    /// The registers that decide how this CPU translates, caches and
+    /// checks memory: the same on every CPU. The first is 0 if this CPU
+    /// has the fixed part as boot code sets it (x86 CR0, arm64 SCTLR_EL1).
+    fn control_state() -> [u64; 4];
 
     /// Wait for a cross-CPU boot/synchronization event (aarch64 `wfe`;
     /// spin hint elsewhere).
@@ -1418,10 +1473,22 @@ pub trait ModuleArchOps {
 pub trait KmapOps: IoremapOps {
     /// Kernel image virtual minus physical address (`pa_symbol`)
     const KIMAGE_OFFSET: u64;
-    /// Page-table pages in the static boot pool
-    const POOL_PAGES: usize;
-    /// A 2MB leaf entry mapping `pa` with `prot`
-    fn mk_pmd(pa: u64, prot: u64) -> u64;
+    /// Start of the direct map: physical 0 (Linux PAGE_OFFSET)
+    const PAGE_OFFSET: u64;
+    /// Size of the window for the direct map (RAM past it goes unused)
+    const DIRECT_SPAN: u64;
+    /// The direct map has all of physical [0, this), RAM or not (x86:
+    /// the first MB, as Linux init_mem_mapping); the image is above it
+    const DIRECT_LOW: u64;
+    /// Kept in the TLB when the address space changes, for mappings that
+    /// stay (x86 _PAGE_GLOBAL; arm64 kernel entries are global as such)
+    const PROT_GLOBAL: u64;
+    /// The CPU has 1GB pages
+    fn gb_pages() -> bool;
+    /// A 2MB or 1GB leaf entry mapping `pa` with `prot`
+    fn mk_block(pa: u64, prot: u64) -> u64;
+    /// The kernel may write through the leaf entry `e`
+    fn pte_kwrite(e: u64) -> bool;
     /// Make kernel table writes visible to the walker before the first
     /// access (arm64 `dsb ishst; isb`)
     fn kmap_sync() {}
@@ -1534,18 +1601,6 @@ pub trait ArchBusOps {
 }
 
 // Kernel Init Unification Traits
-
-/// Memory layout and region discovery operations
-///
-/// How each architecture reports physical memory (Linux setup_arch:
-/// e820__memblock_setup on x86, arm64_memblock_init on arm64)
-pub trait MemoryLayoutOps {
-    /// Add every firmware RAM range the kernel can reach through the
-    /// direct map to memblock and reserve what boot already uses there
-    /// (kernel image, boot modules, DTB, initrd, firmware-reserved
-    /// ranges)
-    fn memblock_init();
-}
 
 /// Initramfs/boot module discovery operations
 ///

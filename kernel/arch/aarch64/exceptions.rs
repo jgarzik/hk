@@ -6,9 +6,10 @@ use crate::printkln;
 use core::arch::asm;
 
 use super::Aarch64TrapFrame;
-use crate::arch::UserFrame;
+use crate::arch::{Uaccess, UserFrame};
 use crate::mm::vma::fault::{Access, VmFault};
 use crate::signal::{Signal, Trap, TrapSet, si_code};
+use crate::uaccess::UaccessArch;
 
 // Exception classes (ESR_EL1[31:26])
 const EC_UNKNOWN: u64 = 0x00;
@@ -52,7 +53,6 @@ pub fn init() {
 #[unsafe(no_mangle)]
 extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
     let ec = (esr >> 26) & 0x3F; // Exception class
-    let iss = esr & 0x1FFFFFF; // Instruction specific syndrome
 
     match ec {
         EC_DABORT_SAME => {
@@ -70,7 +70,8 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
             // uaccess or with PAN set would either demand-page on a wild
             // kernel pointer or livelock infinitely on a present user page.
             const PSR_PAN_BIT: u64 = 1 << 22;
-            if far >> 48 == 0
+            let addr = Uaccess::untagged_addr(far);
+            if addr < super::paging::TASK_SIZE
                 && frame.spsr & PSR_PAN_BIT == 0
                 && let Some(fixup) = super::uaccess::uaccess_fixup(frame.elr)
             {
@@ -81,7 +82,7 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
                     super::cpu::enable_interrupts();
                 }
                 let resolve = !crate::uaccess::pagefault_disabled();
-                if resolve && fault_access(iss, false).is_some_and(|a| mm_fault(far, a).is_ok()) {
+                if resolve && fault_access(esr).is_some_and(|a| mm_fault(addr, a).is_ok()) {
                     return;
                 }
                 // Unresolvable fault inside a user-copy routine: resume at its
@@ -341,42 +342,7 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
             crate::entry::syscall_exit_to_user_mode(frame);
             return;
         }
-        EC_DABORT_LOWER => {
-            let far: u64;
-            // SAFETY: reading `far_el1` in an EL0 data abort handler returns
-            // the faulting virtual address without side effects.
-            unsafe {
-                asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
-            }
-
-            // FAR is read: IRQs on for the fault (Linux el0_da)
-            super::cpu::enable_interrupts();
-            // A kernel (TTBR1) address is never resolved: its table
-            // indices would alias a user address in TTBR0
-            let res = match fault_access(iss, false) {
-                Some(a) if far < super::paging::TASK_SIZE => mm_fault(far, a),
-                _ => Err(VmFault::Segv),
-            };
-            if res.is_err() {
-                user_abort(frame, esr, far, iss & 0x3F, res);
-            }
-        }
-        EC_IABORT_LOWER => {
-            let far: u64;
-            // SAFETY: reading `far_el1` in an EL0 instruction abort handler
-            // returns the faulting virtual address without side effects.
-            unsafe {
-                asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
-            }
-            super::cpu::enable_interrupts();
-            let res = match fault_access(iss, true) {
-                Some(a) if far < super::paging::TASK_SIZE => mm_fault(far, a),
-                _ => Err(VmFault::Segv),
-            };
-            if res.is_err() {
-                user_abort(frame, esr, far, iss & 0x3F, res);
-            }
-        }
+        EC_DABORT_LOWER | EC_IABORT_LOWER => el0_abort(frame, esr),
         EC_SOFTSTP_LOWER => {
             super::cpu::enable_interrupts();
             super::ptrace::el0_softstep(frame);
@@ -416,38 +382,62 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
     crate::entry::exit_to_user_mode(frame);
 }
 
-/// The access of a data or instruction abort to resolve (Linux
-/// do_translation_fault / do_page_fault): a translation fault, or a
-/// permission fault on a write (copy-on-write); None for faults the mm
-/// cannot resolve (alignment, access flag, read permission, ...)
-fn fault_access(iss: u64, insn: bool) -> Option<Access> {
-    let dfsc = iss & 0x3F;
-    let write = !insn && iss & (1 << 6) != 0; // WnR
+/// A data or instruction abort from EL0 (Linux el0_da, el0_ia)
+fn el0_abort(frame: &UserFrame, esr: u64) {
+    let far: u64;
+    // SAFETY: reading `far_el1` in an EL0 abort handler returns the
+    // faulting virtual address without side effects.
+    unsafe {
+        asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
+    }
+    // FAR is read: IRQs on for the fault
+    super::cpu::enable_interrupts();
+
+    let addr = Uaccess::untagged_addr(far);
+    // A kernel (TTBR1) address is never resolved: its table indices
+    // would alias a user address in TTBR0
+    let res = match fault_access(esr) {
+        Some(a) if addr < super::paging::TASK_SIZE => mm_fault(addr, a),
+        _ => Err(VmFault::Segv),
+    };
+    if res.is_err() {
+        user_abort(frame, esr, far, res);
+    }
+}
+
+/// The access of a data or instruction abort that the mm may resolve
+/// (Linux do_translation_fault, do_page_fault): a translation, access
+/// flag or permission fault. Whether the access is allowed is for the
+/// VMA to say: the CPU may have used a translation that mprotect has
+/// replaced. A cache maintenance instruction reads, although its abort
+/// has WnR set (Linux is_write_abort). None for any other abort
+/// (alignment, external, ...).
+fn fault_access(esr: u64) -> Option<Access> {
+    let insn = matches!(esr >> 26 & 0x3F, EC_IABORT_LOWER | EC_IABORT_SAME);
+    let write = esr & (ESR_WNR | ESR_CM) == ESR_WNR;
     let access = match (insn, write) {
         (true, _) => Access::Exec,
         (false, true) => Access::Write,
         (false, false) => Access::Read,
     };
-    match dfsc {
-        0x04..=0x07 => Some(access),
-        // Access Flag fault (level 1..3): PTE AF bit cleared by LRU aging
-        0x09..=0x0B => Some(access),
-        0x0C..=0x0F if write => Some(access),
+    match esr & 0x3F {
+        0x04..=0x07 | 0x09..=0x0B | 0x0C..=0x0F => Some(access),
         _ => None,
     }
 }
 
-/// Resolve a fault on the user address `far` in the current address space
-fn mm_fault(far: u64, access: Access) -> Result<(), VmFault> {
+/// Resolve a fault on the user address `addr` in the current address space
+fn mm_fault(addr: u64, access: Access) -> Result<(), VmFault> {
     let mm = crate::mm::current_mm().ok_or(VmFault::Segv)?;
-    crate::mm::vma::fault::handle_mm_fault(&mm, far, access)
+    crate::mm::vma::fault::handle_mm_fault(&mm, addr, access)
 }
 
-/// Unresolvable data/instruction abort from EL0 at `far` (Linux
-/// do_page_fault/do_alignment_fault): SIGSEGV for translation, access-flag
-/// and permission faults, SIGBUS for a mapping without a page there,
-/// alignment and other aborts; out of memory kills the process
-fn user_abort(frame: &UserFrame, esr: u64, far: u64, fsc: u64, res: Result<(), VmFault>) {
+/// Unresolvable data/instruction abort from EL0 at `far`: SIGSEGV for
+/// translation, access-flag and permission faults, SIGBUS for a mapping
+/// without a page there (Linux do_page_fault), else as `abort_signal`;
+/// out of memory kills the process. The siginfo gets `far` with its tag
+/// (Linux hides it at delivery).
+fn user_abort(frame: &UserFrame, esr: u64, far: u64, res: Result<(), VmFault>) {
     use crate::signal::{SIGBUS, SIGSEGV};
 
     if res == Err(VmFault::Oom) {
@@ -455,11 +445,18 @@ fn user_abort(frame: &UserFrame, esr: u64, far: u64, fsc: u64, res: Result<(), V
         crate::mm::vma::fault::pagefault_out_of_memory();
         return;
     }
-    let (sig, code) = match fsc {
+    // An external abort's address may be unknown, its tag always is
+    // (Linux do_sea)
+    let far = match is_external_abort(esr) {
+        true if esr & ESR_FNV != 0 => 0,
+        true => Uaccess::untagged_addr(far),
+        false => far,
+    };
+    let addr = Uaccess::untagged_addr(far);
+    let (sig, code) = match abort_signal(esr) {
         _ if res == Err(VmFault::Bus) => (SIGBUS, si_code::BUS_ADRERR),
-        0x04..=0x0F => (SIGSEGV, crate::signal::segv_code(far)),
-        0x21 => (SIGBUS, si_code::BUS_ADRALN),
-        _ => (SIGBUS, si_code::BUS_ADRERR),
+        Some(fixed) => fixed,
+        None => (SIGSEGV, crate::signal::segv_code(addr)),
     };
     printkln!(
         "User abort at ELR={:#x}, FAR={:#x}, ESR={:#x} -> signal {}",
@@ -470,21 +467,43 @@ fn user_abort(frame: &UserFrame, esr: u64, far: u64, fsc: u64, res: Result<(), V
     );
     let trap = TrapSet::All(Trap {
         trapno: 0,
-        error: abort_signal_esr(far, esr),
-        addr: far,
+        error: abort_signal_esr(addr, esr),
+        addr,
     });
     user_fault(frame, sig, code, far, trap);
 }
 
-/// Deliver a synchronous fault signal (force_sig_fault) for the user
-/// context in `frame`, the task's pt_regs: a handler runs when this
-/// exception returns
 /// ESR fields (Linux ESR_ELx_EC_MASK, IL, CM, WNR, FSC_FAULT)
 const ESR_EC_MASK: u64 = 0x3F << 26;
 const ESR_IL: u64 = 1 << 25;
+const ESR_FNV: u64 = 1 << 10;
 const ESR_CM: u64 = 1 << 8;
 const ESR_WNR: u64 = 1 << 6;
 const ESR_FSC_FAULT: u64 = 0x04;
+
+/// An external abort or parity error, of the access or of the table
+/// walk for it (Linux do_sea)
+fn is_external_abort(esr: u64) -> bool {
+    matches!(esr & 0x3F, 0x10 | 0x13..=0x18 | 0x1B..=0x1F)
+}
+
+/// The signal and si_code of a user abort that no mapping can resolve
+/// (Linux fault_info); None for a translation, access flag or
+/// permission fault, whose code the address space decides. What only
+/// broken page tables or hardware raise (an address size fault, a TLB
+/// conflict, an external abort of a table walk) kills: a handler would
+/// run on the same tables.
+fn abort_signal(esr: u64) -> Option<(crate::signal::Signal, i32)> {
+    use crate::signal::{SIGBUS, SIGKILL};
+    Some(match esr & 0x3F {
+        0x04..=0x0F | 0x2B => return None,
+        // The access itself: external, parity, granule protection,
+        // unsupported exclusive
+        0x10 | 0x18 | 0x28 | 0x35 => (SIGBUS, si_code::BUS_OBJERR),
+        0x21 => (SIGBUS, si_code::BUS_ADRALN),
+        _ => (SIGKILL, si_code::SI_KERNEL),
+    })
+}
 
 /// The ESR a user abort at `far` reports in its esr_context (Linux
 /// set_thread_esr): for a kernel (TTBR1) address, a level 0
@@ -511,6 +530,9 @@ fn notify_die(esr: u64) -> TrapSet {
     })
 }
 
+/// Deliver a synchronous fault signal (force_sig_fault) for the user
+/// context in `frame`, the task's pt_regs: a handler runs when this
+/// exception returns
 fn user_fault(frame: &UserFrame, sig: Signal, code: i32, addr: u64, trap: TrapSet) {
     super::cpu::enable_interrupts();
     crate::signal::force_sig_fault(sig, code, addr, trap, frame);
@@ -526,4 +548,59 @@ extern "C" fn handle_el0_irq(frame: &UserFrame) {
     // Back to user mode: its pending work first (Linux
     // irqentry_exit_to_user_mode)
     crate::entry::exit_to_user_mode(frame);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn esr(ec: u64, iss: u64) -> u64 {
+        ec << 26 | ESR_IL | iss
+    }
+
+    #[test]
+    fn untagged_addr_drops_a_user_tag() {
+        let user = 0x0000_7fff_1234_5678;
+        assert_eq!(Uaccess::untagged_addr(user), user);
+        assert_eq!(Uaccess::untagged_addr(user | 0xab << 56), user);
+        // Bits below the tag are not ignored by the CPU
+        let odd = user | 1 << 50;
+        assert_eq!(Uaccess::untagged_addr(odd | 0xff << 56), odd);
+        let kernel = 0xffff_8000_0000_1000;
+        assert_eq!(Uaccess::untagged_addr(kernel), kernel);
+    }
+
+    #[test]
+    fn fault_access_leaves_permissions_to_the_vma() {
+        for fsc in [0x04, 0x07, 0x09, 0x0b, 0x0d, 0x0f] {
+            let da = |iss| fault_access(esr(EC_DABORT_LOWER, iss | fsc));
+            assert_eq!(da(0), Some(Access::Read), "fsc {fsc:#x}");
+            assert_eq!(da(ESR_WNR), Some(Access::Write), "fsc {fsc:#x}");
+            let cm = da(ESR_WNR | ESR_CM);
+            assert_eq!(cm, Some(Access::Read), "fsc {fsc:#x}");
+            let ia = fault_access(esr(EC_IABORT_LOWER, fsc));
+            assert_eq!(ia, Some(Access::Exec), "fsc {fsc:#x}");
+        }
+        // External abort, alignment, TLB conflict
+        for fsc in [0x10, 0x21, 0x30] {
+            assert_eq!(fault_access(esr(EC_DABORT_LOWER, fsc)), None);
+        }
+    }
+
+    /// Linux fault_info, one of each kind
+    #[test]
+    fn signals_of_aborts() {
+        use crate::signal::{SIGBUS, SIGKILL};
+        let of = |fsc| abort_signal(esr(EC_DABORT_LOWER, fsc));
+        let kill = Some((SIGKILL, si_code::SI_KERNEL));
+        // Address size, external on a walk, TLB conflict, unknown
+        for fsc in [0x00, 0x03, 0x14, 0x17, 0x1c, 0x29, 0x30, 0x3f] {
+            assert_eq!(of(fsc), kill, "fsc {fsc:#x}");
+        }
+        assert_eq!(of(0x10), Some((SIGBUS, si_code::BUS_OBJERR)));
+        assert_eq!(of(0x21), Some((SIGBUS, si_code::BUS_ADRALN)));
+        for fsc in [0x04, 0x07, 0x09, 0x0f] {
+            assert_eq!(of(fsc), None, "fsc {fsc:#x}");
+        }
+    }
 }

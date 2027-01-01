@@ -14,6 +14,10 @@
  *   ap_data_apic_id:    u32 - Hardware APIC ID
  */
 
+/* PE MP ET NE WP AM PG, all else clear (cpu.rs CR0_STATE) */
+.equ CR0_STATE, 0x80050033
+.equ CR0_PG, 0x80000000
+
 .section .trampoline, "ax"
 .code16
 
@@ -41,9 +45,9 @@ __trampoline_start:
     /* Load our temporary GDT for protected mode transition */
     lgdt (ap_gdt_desc - __trampoline_start + 0x8000)
 
-    /* Enable protected mode (CR0.PE = bit 0) */
-    movl %cr0, %eax
-    orl $0x1, %eax
+    /* Protected mode. CR0 is set whole: INIT leaves CD and NW as they
+     * were, which may be caches off (Linux trampoline_64.S) */
+    movl $(CR0_STATE & ~CR0_PG), %eax
     movl %eax, %cr0
 
     /* Far jump to 32-bit protected mode code (selector 0x08 = code segment) */
@@ -65,9 +69,8 @@ ap_pm32:
     movl (__ap_data_pml4 - __trampoline_start + 0x8000), %eax
     movl %eax, %cr3
 
-    /* Enable PAE (CR4.PAE = bit 5) */
-    movl %cr4, %eax
-    orl $(1 << 5), %eax
+    /* CR4: PAE (bit 5) alone, as boot.S */
+    movl $(1 << 5), %eax
     movl %eax, %cr4
 
     /* Enable long mode (EFER.LME = bit 8) and NX (EFER.NXE = bit 11) */
@@ -76,9 +79,8 @@ ap_pm32:
     orl $((1 << 8) | (1 << 11)), %eax  /* Set LME and NXE bits */
     wrmsr
 
-    /* Enable paging (CR0.PG = bit 31) - this activates long mode */
-    movl %cr0, %eax
-    orl $((1 << 31) | (1 << 16)), %eax   /* PG + WP */
+    /* Enable paging: this activates long mode */
+    movl $CR0_STATE, %eax
     movl %eax, %cr0
 
     /* Far jump to 64-bit long mode code (selector 0x18 = 64-bit code segment) */

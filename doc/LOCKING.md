@@ -2156,11 +2156,12 @@ pub struct Zone {
 
 **Location:** `mm/alloc/memblock.rs`
 
-- `MEMBLOCK` (`Spinlock`, leaf): RAM, reserved and no-map ranges, used
-  only on the boot CPU before SMP, in thread context (the arch fills it,
-  early allocations take from it, the free ranges go to the frame
-  allocator). `FRAME_ALLOCATOR` may be taken under it (handing the
-  free ranges over); nothing else is.
+- `MEMBLOCK` (`Spinlock`, leaf): RAM, reserved and no-map ranges, in
+  thread context. Changed only on the boot CPU before SMP (the arch
+  fills it, early allocations take from it, the free ranges go to the
+  frame allocator); after that only the boot self-test
+  `swapper::selftest` reads it, with SMP up. `FRAME_ALLOCATOR` may be
+  taken under it (handing the free ranges over); nothing else is.
 
 #### struct page (vmemmap)
 
@@ -2225,9 +2226,10 @@ pub struct Zone {
   them). Readers: /proc (maps, cmdline, environ, status figures),
   mincore, msync, populate, get_mempolicy MPOL_F_ADDR and the
   futex node lookup (`Vma.mempolicy`, which mbind sets under it for
-  writing), remote reads (ptrace PEEK,
-  process_vm_readv), `segv_code`; every other user, the fault path
-  included, takes it for writing. `dup_mm` holds the parent's mm lock for writing while
+  writing), remote access (ptrace PEEK and POKE, process_vm_*),
+  `segv_code`, and what changes page tables but no VMA: faults
+  (writing only to grow a stack) and madvise advice that leaves the
+  VMAs as they are; every other user takes it for writing. `dup_mm` holds the parent's mm lock for writing while
   it copies VMAs and page tables, and the child's for writing nested
   in it (Linux dup_mmap's mmap_write_lock_nested: the child is
   reachable by no one else, so it never waits; its tables are borrowed
@@ -2351,7 +2353,8 @@ pub struct Zone {
   change, copy-on-write break-before-make included; a remote write's
   `unshare_for_write`; the reverse map's `try_to_unmap`; swapoff's
   `unuse_pte`); remote copies through a frame hold it too
-  (`remote::with_frame`, so a racing zap cannot free it meanwhile).
+  (`remote::with_leaf`, so a racing zap cannot free it meanwhile), and
+  a remote write judges under it whether the page is the mapping's own.
   Range operations go through the one walker, `pagewalk::walk_pte_range`
   (Linux walk_page_range): it takes each PTE table's lock once for all
   of the table's entries in the range, and hands 2MB entries to a
@@ -2393,14 +2396,16 @@ pub struct Zone {
   under the write-held mmap_lock), a copy-on-write break retries its
   page allocation without the lock. A holder may flush other CPUs' TLBs: their waiters spin with
   interrupts on (syscalls and faults run with them on, 7.5) and answer
-  the IPI, as in Linux. Deviation: the PTE lock is a bare lock word in
-  the table's struct page (Linux: a `spinlock_t` in the ptdesc).
+  the IPI, as in Linux. The PTE lock is a queued spin lock (1.1) in the
+  table's struct page (Linux: a `spinlock_t` in the ptdesc), so faults
+  on one table are served in order.
 - TLB after a PTE loses permission or its page: flushed before the mm
   lock is released and before the old frame can be freed or written
   through by another process, always in the address space that changed
   (`mm::tlb`, see TLB Flushing below): fork write-protects the parent's
-  private PTEs and flushes each VMA's range (`flush_tlb_mm_range`)
-  before dropping the parent's lock (the child cannot run yet);
+  private PTEs and flushes its address space once (`flush_tlb_mm`),
+  also when the copy fails half way, before dropping the parent's lock
+  (the child cannot run yet);
   mprotect rewrites the range's PTEs (`mprotect::change_protection`),
   then flushes the range before dropping the lock (its pages keep their
   references); mremap's move flushes the old range the same way; a
@@ -2791,6 +2796,35 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   (`smp_call_function_many`, Cross-CPU Calls: the wait answers this
   CPU's own queue, so it may run with interrupts off), their handler
   doing the same `flush_func`.
+- A page fault flushes other CPUs only for an entry that lost a right or
+  maps another page (`fault.rs` `replace_pte`: cleared, flushed, then
+  written). An entry that was not valid is cached by no CPU, so
+  installing it, restoring a PROT_NONE one or setting its young bit
+  flushes nothing. An entry that only gained rights (a page reused in
+  place, a huge page's too), or already had them, is a matter for the
+  CPU that faulted (`fix_spurious_fault`, Linux
+  flush_tlb_fix_spurious_fault: nothing on x86, where the fault drops
+  the translation; a local `tlbi vale1` on arm64): another CPU with the
+  old translation faults too, and ends here. So whatever takes a right
+  away must flush before it drops the PTE's or the mm's lock: no later
+  fault does it.
+- A change flushed only after its PTE locks are dropped is counted
+  meanwhile (`MmContext.flush_pending`, held by `tlb::FlushPending`;
+  Linux mm->tlb_flush_pending): raised before the first entry changes,
+  lowered after the flush. Whoever finds an entry changed, under its PTE
+  lock, sees the count, as the lock orders the two. A `Gather` holds it
+  from start to end: one that ends while another runs flushes the whole
+  address space (Linux tlb_finish_mmu), since an entry it found empty may
+  be the other's, not yet flushed. mprotect holds it, for writeback.
+- Writeback and stores through a mapping (`filemap::mkclean`, under the
+  mapping's `i_mmap` lock, then each PTE lock): once it returns, a store
+  to the page faults and dirties it again. So no translation that allows
+  one may outlive it unseen. A zap that clears a writable entry of a page
+  cache page flushes before it drops the PTE lock (`memory::Zap`, Linux
+  zap_pte_range's force_flush); munmap takes its VMAs off the `i_mmap`
+  chains only after that (`VmaMap::gather_range`, `remove_gathered`);
+  mremap holds `i_mmap` for writing until it has flushed; and for any
+  other entry `mkclean` flushes if a flush is pending.
 - arm64 ASIDs (`arch/aarch64/asid.rs`, `arch/aarch64/tlb.rs`, Linux
   arch/arm64/mm/context.c): `MmContext.arch.id` (AtomicU64,
   generation | ASID, Release/Acquire), per-CPU `CPU_ASIDS: PerCpu<AsidCpuSlot>`
@@ -2942,8 +2976,10 @@ layout in `doc/MEMORY.md`
   unmapped guard page, handed out by `vmalloc::VMAP` (`LazyVmap`,
   spin-leaf `map` named `vmalloc:0`, thread context; bitmap updates
   only, no mapping, flush or allocation under it). `alloc` needs a
-  context that may sleep (`in_atomic` false, else it fails); it maps
-  single frames outside `VMAP.map`. `free` unmaps and frees the pages
+  context that may sleep (`in_atomic` false, else it fails), or early
+  boot: its one thread runs with interrupts off but is no atomic context
+  (`early_boot`), and takes `VMAP.map`, `VMAP.flush` and `KTABLES`
+  uncontended. It maps single frames outside `VMAP.map`. `free` unmaps and frees the pages
   with a local flush and marks them dirty in `VMAP` (interrupts may be
   off); from an interrupt handler it instead pushes the block on a
   lock-free list in its own first bytes, freed by the next `alloc`.
@@ -7366,7 +7402,7 @@ this is the interrupt-safety invariant:
 | `SigHand.siglock` | signal/mod.rs | `Spinlock` | Linux sighand->siglock: `Task.sighand` and thread list changes, sends, thread walks; owns `Task.sig`, `SignalStruct.jobctl`, and `SignalStruct.shared` (after TASKLIST; 3.7) |
 | `Task.alloc_lock` | task/mod.rs | `Spinlock` | A task's mm, files, fs, nsproxy, comm, mempolicy, io_context, sysvsem (Linux task_lock; under TASKLIST, over SigHand.siglock) |
 | `FsStruct.seq` | fs/fsstruct.rs | `SeqLock` | Root, cwd, umask (leaf; Linux fs->seq): writers and reference-taking readers lock, RCU walks read root/pwd under its sequence |
-| `MEMBLOCK` | mm/alloc/memblock.rs | `Spinlock` | Boot memory map (boot CPU, before SMP) |
+| `MEMBLOCK` | mm/alloc/memblock.rs | `Spinlock` | Boot memory map (changed on the boot CPU before SMP; read by a boot self-test after) |
 | `PidNamespace.bacct` | task/acct.rs | `Acct` (its `Spinlock`) | A pid namespace's process accounting file (Linux pid_namespace->bacct; leaf, thread context: cloned out, the record written and an old file released with no lock held; an exit walks its namespace and each parent, one lock at a time; taken out at the namespace's zap, after its other tasks are gone) |
 | All VFS locks | fs/ | `Spinlock` / `SpinRwLock` / sleeping | Inodes, dentries, mounts |
 | Descriptor tables (`Files.table`) | task/fdtable.rs | `Spinlock` | Per-task fd tables |
@@ -7504,8 +7540,8 @@ Features present in Linux that differ or remain unimplemented in hk:
 | Threaded IRQs | IRQ handlers in thread context | Not implemented | All IRQs run in interrupt context |
 | lockdep | Runtime deadlock detection | Full lockdep (1.5): transitive BFS cycle detection across spin, `IrqSpinlock`/`IrqRwLock`, and per-task sleeping locks, IRQ-safety and atomic-sleep/alloc checks (`make check LOCKDEP=1`) | Fixed BSS table bounds (classes/edges); no dynamic lock-class freeing on module unload |
 | RCU | Read-Copy-Update (preemptible/tree) | Non-preemptible classic RCU (`sync/rcu.rs`, 1.4.2): `read_lock`, `synchronize`, `call_rcu`, `kfree_rcu`, `put_rcu`, `rcu_barrier` | Non-preemptible kernel makes classic RCU exact; no SRCU or preemptible RCU |
-| Lazy TLB, PCID, global pages | kernel threads keep the last user mm; PCID tags; PGE | Kernel threads load the kernel table; every x86 CR3 write flushes all (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
-| PTE locks | `spinlock_t` in the page-table page (ptdesc) | A lock word in the table's struct page (lockdep-tracked as one class) | Test-and-set rather than ticket/qspinlock |
+| Lazy TLB, PCID, global pages | kernel threads keep the last user mm; PCID tags; PGE | Kernel threads load the kernel table; every x86 CR3 write flushes all but the global entries, those of the kernel image and direct map (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
+| PTE locks | `spinlock_t` in the page-table page (ptdesc) | Queued spin lock in the table's struct page (lockdep-tracked as one class) | Same |
 
 ### Implications
 

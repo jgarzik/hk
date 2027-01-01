@@ -1,0 +1,7 @@
+# The other CPUs without CR0.WP: kernel writes go through read-only user
+# PTEs there, past COW.
+scenario: x86_64
+fails: ctl_fixed
+file: kernel/arch/x86_64/trampoline.S
+replace: .equ CR0_STATE, 0x80050033
+with: .equ CR0_STATE, 0x80040033

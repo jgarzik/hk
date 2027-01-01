@@ -360,6 +360,15 @@ impl Pmd<'_> {
         paging::pmd_huge(self.get())
     }
 
+    /// The frame of the 2MB page it maps once no split is under way, if
+    /// any. One load decides both: between `huge()` and a second look a
+    /// split may have put a page table there, which is no page.
+    #[inline]
+    pub fn huge_frame(&self) -> Option<u64> {
+        let v = self.settled();
+        paging::pmd_huge(v).then(|| paging::pte_addr(v) & !HUGE_PAGE_MASK)
+    }
+
     /// The first address of its 2MB region
     #[inline]
     pub fn addr(&self) -> u64 {
@@ -449,6 +458,13 @@ pub(crate) fn detach_user(mm: &Mm, map: &mut VmaMap) -> UserTables {
     // entry and no table user, and `map` is borrowed mutably; the
     // gather frees the tables after its full flush
     unsafe { walker::detach_user::<CurrentArch>(mm.pgd()) }
+}
+
+/// The struct page of the table frame `table`, as a page table's
+pub(crate) fn table_page(table: u64) -> crate::mm::alloc::page::PgtablePage<'static> {
+    phys_to_page(crate::mm::PhysAddr::new(table))
+        .expect("page table outside RAM")
+        .as_pgtable()
 }
 
 /// Fill the PTE table `pt` with the 512 4KB entries of the 2MB entry `pmd`.

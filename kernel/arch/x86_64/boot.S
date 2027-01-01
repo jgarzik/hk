@@ -14,6 +14,8 @@
  * has no low mapping; boot_pml4 then serves as the AP trampoline table.
  */
 
+/* PE MP ET NE WP AM PG, all else clear (cpu.rs CR0_STATE) */
+.equ CR0_STATE, 0x80050033
 .equ PML4_DIRECT, 273                  /* PAGE_OFFSET >> 39 & 511 */
 .equ PTE_TABLE, 0x03                    /* present + writable */
 .equ PTE_LARGE, 0x83                    /* present + writable + 2MB */
@@ -123,9 +125,9 @@ _start32:
     movl $boot_pml4, %eax
     movl %eax, %cr3
 
-    /* PAE */
-    movl %cr4, %eax
-    orl $0x20, %eax
+    /* PAE, and nothing the firmware set: what else the kernel uses is
+     * turned on for each CPU later (early_init, ap_entry) */
+    movl $0x20, %eax
     movl %eax, %cr4
 
     /* EFER: long mode + NX (the kernel tables use NX) */
@@ -134,9 +136,8 @@ _start32:
     orl $0x900, %eax
     wrmsr
 
-    /* PG + WP (kernel writes honor R/O user PTEs, for COW) */
-    movl %cr0, %eax
-    orl $0x80010000, %eax
+    /* CR0 whole, whatever the firmware left in it (cpu.rs CR0_STATE) */
+    movl $CR0_STATE, %eax
     movl %eax, %cr0
 
     lgdt gdt64_ptr

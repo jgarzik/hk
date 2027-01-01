@@ -11,6 +11,8 @@
 //!   SEGV_ACCERR (the fault must not map a page there)
 //! - FAULT_SIGILL: ud2 / udf -> SIGILL (ILL_ILLOPN on x86, ILL_ILLOPC on arm64)
 //! - FAULT_SIGFPE: x86 integer divide by zero -> SIGFPE FPE_INTDIV
+//! - FAULT_SIGBUS_ALIGN (x86): a misaligned load with RFLAGS.AC set ->
+//!   SIGBUS BUS_ADRALN, no address (CR0.AM is on)
 //! - FAULT_SIGTRAP: int3 / brk -> SIGTRAP
 //! - FAULT_BLOCKED_KILL: fault with SIGSEGV blocked (handler installed) kills
 //!   the task with SIGSEGV
@@ -30,6 +32,8 @@
 //!   live) kills the task with SIGSEGV, the kernel survives
 
 use crate::harness::{fail_num, pass};
+#[cfg(target_arch = "x86_64")]
+use crate::helpers::skip;
 use crate::helpers::{print, print_num, println};
 use crate::thread::Words;
 use hk_syscall::Space;
@@ -48,6 +52,8 @@ const ILL_ILLOPN: i32 = 2;
 const ILL_ILLOPC: i32 = 1;
 #[cfg(target_arch = "x86_64")]
 const FPE_INTDIV: i32 = 1;
+#[cfg(target_arch = "x86_64")]
+const BUS_ADRALN: i32 = 1;
 #[cfg(target_arch = "x86_64")]
 const SI_KERNEL: i32 = 0x80;
 #[cfg(target_arch = "aarch64")]
@@ -222,7 +228,11 @@ pub(crate) fn reset() {
 }
 
 pub(crate) fn install(sig: u32) -> bool {
-    let action = SigAction::info(fault_handler, 0);
+    install_with(sig, 0)
+}
+
+pub(crate) fn install_with(sig: u32, flags: u64) -> bool {
+    let action = SigAction::info(fault_handler, flags);
     sys_rt_sigaction(sig, Some(&action), None) == 0
 }
 
@@ -467,6 +477,71 @@ fn sigfpe() -> u64 {
     )
 }
 
+/// RFLAGS.AC
+#[cfg(target_arch = "x86_64")]
+const FLAG_AC: u64 = 1 << 18;
+
+/// Turn alignment checking on or off for this thread
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+fn align_check(on: bool) {
+    let set = if on { FLAG_AC } else { 0 };
+    // SAFETY: changes RFLAGS.AC only, on this thread's own stack
+    unsafe {
+        core::arch::asm!(
+            "pushfq",
+            "and qword ptr [rsp], {clear}",
+            "or [rsp], {set}",
+            "popfq",
+            clear = const !(FLAG_AC as i64),
+            set = in(reg) set,
+        );
+    }
+}
+
+/// `fault_handler` without alignment checking, here and after it: the
+/// compiler's own accesses need not be aligned
+///
+/// # Safety
+/// The kernel runs it as an `InfoHandler`.
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" fn align_handler(signo: i32, info: &SigInfo, ucp: *mut u8) {
+    align_check(false);
+    // SAFETY: the kernel's ucontext for this handler
+    unsafe {
+        let eflags = ucp.add(UC_EFL).cast::<u64>();
+        eflags.write(eflags.read() & !FLAG_AC);
+        fault_handler(signo, info, ucp);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn sigbus_align() -> u64 {
+    let action = SigAction::info(align_handler, 0);
+    if sys_rt_sigaction(hk_syscall::SIGBUS, Some(&action), None) != 0 {
+        return 9;
+    }
+    let words = [0u64; 2];
+    let odd = words.as_ptr() as u64 + 1;
+    align_check(true);
+    let a = run_fault!("mov eax, [rdi]", odd);
+    align_check(false);
+    verify(
+        b"FAULT_SIGBUS_ALIGN",
+        &a,
+        hk_syscall::SIGBUS,
+        BUS_ADRALN,
+        0,
+        a.fault_pc,
+    )
+}
+
+/// Whether the CPU is QEMU's TCG (its CPUID signature, "TCGTCGTCGTCG")
+#[cfg(target_arch = "x86_64")]
+fn tcg() -> bool {
+    core::arch::x86_64::__cpuid(0x4000_0000).ebx == u32::from_le_bytes(*b"TCGT")
+}
+
 fn sigtrap() -> u64 {
     if !install(SIGTRAP) {
         return 9;
@@ -536,6 +611,12 @@ pub fn run_tests() {
     in_child(b"FAULT_SIGILL", sigill);
     #[cfg(target_arch = "x86_64")]
     in_child(b"FAULT_SIGFPE", sigfpe);
+    #[cfg(target_arch = "x86_64")]
+    if tcg() {
+        skip(b"FAULT_SIGBUS_ALIGN", b"QEMU TCG has no alignment check");
+    } else {
+        in_child(b"FAULT_SIGBUS_ALIGN", sigbus_align);
+    }
     in_child(b"FAULT_SIGTRAP", sigtrap);
     in_child(b"FAULT_LAST_TRAP", last_trap);
     in_child(b"FAULT_KERNEL_ADDR", kernel_addr);

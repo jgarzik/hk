@@ -1,6 +1,42 @@
 use super::TestResult;
 use crate::mm::PAGE_SIZE;
 
+/// Every CPU translates, caches and checks memory alike, with the fixed
+/// control register as boot code sets it: nothing of the firmware's or
+/// of a CPU's reset state is left (caches off, no write protection)
+pub(super) fn control_registers() -> TestResult {
+    use crate::arch::{CpuOps, CurrentArch};
+    use core::sync::atomic::{AtomicU64, Ordering};
+
+    struct Check {
+        want: [u64; 4],
+        odd: [AtomicU64; 4],
+    }
+    fn compare(c: &Check) {
+        let have = CurrentArch::control_state();
+        for ((odd, want), have) in c.odd.iter().zip(c.want).zip(have) {
+            odd.fetch_or(want ^ have, Ordering::Relaxed);
+        }
+    }
+
+    let mut want = CurrentArch::control_state();
+    want[0] = 0;
+    let check = Check {
+        want,
+        odd: [const { AtomicU64::new(0) }; 4],
+    };
+    crate::smp::on_each_cpu_ref(compare, &check);
+
+    const NAMES: [&str; 4] = ["ctl_fixed", "ctl_1", "ctl_2", "ctl_3"];
+    for (name, odd) in NAMES.into_iter().zip(&check.odd) {
+        match odd.load(Ordering::Relaxed) {
+            0 => {}
+            bits => return Err((name, bits)),
+        }
+    }
+    Ok(())
+}
+
 /// Verify write-combining attribute tables (x86 IA32_PAT / arm64 MAIR_EL1),
 /// `ioremap_wc` mapping/unmapping, and bulk `IoMem` copies on real hardware.
 pub(super) fn ioremap_wc() -> TestResult {

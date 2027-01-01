@@ -382,10 +382,13 @@ check-gfx:
 	python3 -B tools/check-gfx.py
 
 # x86 boot tests with RAM above 4GB (DMA addressing); by hand, not in
-# the gate. The second has a 32-bit NIC and little RAM it can reach
+# the gate. The second has a 32-bit NIC and little RAM it can reach, the
+# third boot tables sized for much RAM, and no 1GB pages (needs KVM)
 check-bigmem:
 	@$(MAKE) check QEMU_MEM=6G
 	@$(MAKE) check QEMU_MEM=6G NIC=e1000 QEMU_EXTRA="-machine max-ram-below-4g=512M"
+	@$(MAKE) check QEMU_MEM=64G QEMU_CPU=host,-pdpe1gb \
+		QEMU_EXTRA="-object memory-backend-ram,id=big,size=64G,reserve=off -machine memory-backend=big"
 
 test-debian:
 	cd tools && python3 -B -m unittest discover -s tests

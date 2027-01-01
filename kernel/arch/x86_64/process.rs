@@ -2,6 +2,7 @@
 //! arch/x86/kernel/process_64.c), iopl and ioperm (ioport.c); the arch
 //! thread state hooks
 
+use super::cpu::CR4_TSD;
 use super::percpu::{
     self, ARCH_GET_CPUID, ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_CPUID, ARCH_SET_FS, ARCH_SET_GS,
     read_fs_base, write_fs_base,
@@ -10,9 +11,6 @@ use crate::task::current::current;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-
-/// CR4.TSD (Time Stamp Disable): Ring 3 `rdtsc`/`rdtscp` raises #GP -> SIGSEGV
-const CR4_TSD: u64 = 1 << 2;
 
 /// Toggle `CR4.TSD` on this CPU to enforce `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)`.
 fn write_cr4_tsd(disable: bool) {

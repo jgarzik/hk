@@ -1,0 +1,7 @@
+# CR0 without AM on the boot CPU: a user's RFLAGS.AC checks nothing, and
+# the boot CPU runs with another CR0 than the rest.
+scenario: x86_64
+fails: ctl_fixed
+file: kernel/arch/x86_64/boot.S
+replace: .equ CR0_STATE, 0x80050033
+with: .equ CR0_STATE, 0x80010033

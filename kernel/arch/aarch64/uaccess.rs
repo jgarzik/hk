@@ -75,6 +75,12 @@ pub struct Aarch64Uaccess;
 impl UaccessArch for Aarch64Uaccess {
     const TASK_SIZE: u64 = super::paging::TASK_SIZE;
 
+    /// Bit 55 says which half the address is in; a user address loses
+    /// its top byte, a kernel one stays as it is
+    fn untagged_addr(addr: u64) -> u64 {
+        addr & ((addr << 8).cast_signed() >> 8).cast_unsigned()
+    }
+
     /// Begin user access (clear PSTATE.PAN if FEAT_PAN is active).
     #[inline(always)]
     unsafe fn user_access_begin() {

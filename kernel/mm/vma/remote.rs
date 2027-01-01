@@ -89,6 +89,9 @@ pub fn access_remote_vm_read(
     }
     let mut done = 0usize;
     while done < buf.len() {
+        // A page that keeps being dropped is retried without end (Linux
+        // __get_user_pages)
+        crate::task::sched::cond_resched();
         let addr = remote_addr + done as u64;
         let chunk = page_chunk(addr, buf.len() - done);
         let n = {
@@ -125,6 +128,9 @@ pub fn access_remote_vm_write(
     }
     let mut done = 0usize;
     while done < buf.len() {
+        // A page that keeps being dropped is retried without end (Linux
+        // __get_user_pages)
+        crate::task::sched::cond_resched();
         let addr = remote_addr + done as u64;
         let chunk = page_chunk(addr, buf.len() - done);
         let (r, writable) = {
@@ -158,21 +164,44 @@ pub fn access_remote_vm_write(
     Ok(done)
 }
 
-/// Run `f` on the physical address `addr` maps to in `mm` (None if
-/// unmapped; `t`: its tables), with the page-table lock of its entry
-/// held, so a racing zap (MADV_DONTNEED) or copy-on-write break cannot
-/// free the frame while `f` copies through it
-fn with_frame<R>(mm: &Mm, t: PgTables<'_>, addr: u64, f: impl FnOnce(u64) -> R) -> Option<R> {
+/// What maps an address, seen with the page-table lock of its entry held
+struct Leaf {
+    /// The physical address mapped
+    phys: u64,
+    /// Its 4KB entry; None if a 2MB page maps it
+    pte: Option<u64>,
+}
+
+impl Leaf {
+    /// In a private mapping: the page is this mapping's alone, so a
+    /// write through it reaches no one else (a 2MB page is never shared)
+    fn owned(&self) -> bool {
+        self.pte.is_none_or(exclusive)
+    }
+}
+
+/// Run `f` on what maps `addr` in `mm` (None if unmapped; `t`: its
+/// tables), with the page-table lock of its entry held, so a racing zap
+/// (MADV_DONTNEED) or copy-on-write break cannot free the frame while
+/// `f` copies through it. Only what `f` is given holds: what an earlier
+/// look at the tables found may have changed.
+fn with_leaf<R>(mm: &Mm, t: PgTables<'_>, addr: u64, f: impl FnOnce(Leaf) -> R) -> Option<R> {
     loop {
         if let Some(p) = t.pte(addr) {
             let l = p.lock();
-            return frame_of(l.get(addr), addr).map(f);
+            let pte = l.get(addr);
+            let phys = frame_of(pte, addr)?;
+            return Some(f(Leaf {
+                phys,
+                pte: Some(pte),
+            }));
         }
         // No 4KB table: a 2MB page or nothing, both stable under the
-        // page_table_lock unless a split installed a table meanwhile
+        // page_table_lock unless a split or a fault installed a table
+        // meanwhile
         let _l = pt_lock(mm);
         if t.pte(addr).is_none() {
-            return t.translate(addr).map(f);
+            return t.translate(addr).map(|phys| f(Leaf { phys, pte: None }));
         }
     }
 }
@@ -181,9 +210,9 @@ fn with_frame<R>(mm: &Mm, t: PgTables<'_>, addr: u64, f: impl FnOnce(u64) -> R) 
 /// bytes read, 0 if not mapped
 fn read_pages(mm: &Mm, t: PgTables<'_>, addr: u64, buf: &mut [u8]) -> Result<usize, KernelError> {
     let n = buf.len();
-    Ok(with_frame(mm, t, addr, |phys| {
+    Ok(with_leaf(mm, t, addr, |leaf| {
         // SAFETY: a mapped frame, kept by the held page-table lock
-        unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(phys), buf.as_mut_ptr(), n) };
+        unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(leaf.phys), buf.as_mut_ptr(), n) };
         n
     })
     .unwrap_or(0))
@@ -242,9 +271,9 @@ fn write_tracked(
     buf: &[u8],
 ) -> Result<Wrote, KernelError> {
     let mut folio = None;
-    let r = with_frame(mm, t, addr, |phys| {
-        let r = copy_to_frame(phys, buf);
-        let p = page_align_down(phys);
+    let r = with_leaf(mm, t, addr, |leaf| {
+        let r = copy_to_frame(leaf.phys, buf);
+        let p = page_align_down(leaf.phys);
         if r.is_ok() && crate::FRAME_ALLOCATOR.incref(p) {
             // SAFETY: `p` is a live mapped page-cache frame and we just
             // acquired one reference via `incref`.
@@ -283,8 +312,9 @@ fn exclusive(pte: u64) -> bool {
 }
 
 /// Copy `buf` to page `addr` under the entry's page-table lock; with
-/// `private`, only if the 4KB entry is `exclusive` (a 2MB page is never
-/// shared)
+/// `private`, only through an entry whose page is the mapping's own,
+/// judged under that same lock: a racing read fault may have put a
+/// page-cache page there since `unshare_for_write` found nothing
 fn write_frame(
     mm: &Mm,
     t: PgTables<'_>,
@@ -292,18 +322,13 @@ fn write_frame(
     buf: &[u8],
     private: bool,
 ) -> Result<Wrote, KernelError> {
-    if private && let Some(p) = t.pte(addr) {
-        let l = p.lock();
-        let pte = l.get(addr);
-        let Some(phys) = frame_of(pte, addr) else {
-            return Ok(Wrote::Absent);
-        };
-        if !exclusive(pte) {
+    with_leaf(mm, t, addr, |leaf| {
+        if private && !leaf.owned() {
             return Ok(Wrote::Shared);
         }
-        return copy_to_frame(phys, buf);
-    }
-    with_frame(mm, t, addr, |phys| copy_to_frame(phys, buf)).unwrap_or(Ok(Wrote::Absent))
+        copy_to_frame(leaf.phys, buf)
+    })
+    .unwrap_or(Ok(Wrote::Absent))
 }
 
 /// Copy `buf` into the frame at `phys`: an ordinary frame only (Linux

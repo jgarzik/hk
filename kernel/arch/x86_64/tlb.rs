@@ -99,6 +99,10 @@ impl crate::arch::TlbOps for super::X86_64Arch {
         flush_mm_range(ctx, start, end, shift, freed_tables)
     }
 
+    /// The fault dropped the translation itself (SDM 4.10.4.1)
+    #[inline]
+    fn fix_spurious_fault(_ctx: &Self::ArchCtx, _va: u64) {}
+
     #[inline]
     fn flush_kernel_range(start: u64, end: u64) -> bool {
         flush_kernel_range(start, end)

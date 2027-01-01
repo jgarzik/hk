@@ -22,6 +22,13 @@ infallible, so each one is investigated, not written off.
   pollable operations go to io-wq. A fix would not count
   `pf::IO_WORKER` tasks in `quick`.
 
+- **Tests that fail on Linux 7.0** and pass on 6.8 and hk, seen with
+  `make check-linux` on a host whose own kernel is 7.0 (not looked
+  into: a changed rule to follow, or a test that assumes too much):
+  DEVTMPFS_TMPFS (size dropped), VFAT_SWAPFILE_IO (swapon is EINVAL)
+  and with it VFAT_SWAPON_FULL, UNIX_GC_DGRAM, UNIX_GC_STREAM_OOB and
+  UNIX_GC_LISTENER (not all freed), NL_DUMP_TOOBIG (route does not fit),
+  NDISC_RA_AUTO_ROUTE (route stays).
 - **IO_URING_IOPOLL_READ on Linux 7.0** (`user/boot_tester/uring/iopoll.rs`):
   -95 (EOPNOTSUPP) on Ubuntu 26.04's 7.0 kernel
   (`LINUX_RELEASE=resolute ./tools/linux-boot-tester.sh`); passes on 6.8
@@ -1290,6 +1297,11 @@ commands do.
   quirks). Automatic `REQUEST SENSE` runs on `CHECK CONDITION`, but
   past a Bulk-Only reset there is no port reset (Linux
   `usb_stor_port_reset`, `usb_reset_device`) or SCSI error handler.
+- LOCKDEP boots report `STACK:FAIL` while the hubs are enumerated, on both
+  arches: the deepest task has less than the 4096 bytes wanted left of
+  its 16 KB kernel stack (plain builds keep more than 5 KB). Linux
+  enumerates a hub's devices from a work item (`hub_event`), so its
+  stack does not grow with the depth of the tree.
 - ftdi_sio: single-port output-only driver for the FT232 (0403:6001):
   exposes `/dev/ttyUSB0` (major 188, minor 0), registers as console
   `ttyUSB0`, and applies baud rate and data format via `set_termios`,
@@ -1351,14 +1363,46 @@ skips its `/proc/self/mem` writes when the open fails.
   pci_assign_unassigned_resources): it can land on the ECAM region
   (q35: 0xe0000000) or on another device's BAR.
 
+## Page-table gaps
+
+**Location**: `arch/*/{paging,tlb,kmap}.rs`, `mm/pgtable/`, `mm/vma/`
+
+Found by reading against Linux; not reproduced unless noted.
+
+- **Flushes Linux batches or skips**: mprotect the whole range even if
+  no entry lost a permission (`mm/vma/mprotect.rs`); reclaim once per
+  page, both for cleared
+  young bits (`mm/vma/rmap.rs` `clear_young_one`; none on x86 in Linux)
+  and for unmapped pages (`try_to_unmap`; Linux TTU_BATCH_FLUSH).
+- **No kernel page-table isolation** (Meltdown; Linux pti.c,
+  entry_64.S): kernel memory is mapped while user code runs. Haswell
+  is affected. Needs a second top-level table and entry trampolines,
+  and PCID to be affordable: a phase of its own.
+- **The direct map's alias of module text and rodata is writable** on
+  both arches (`mm/pgtable/ioremap.rs` changes only the module area's
+  own mapping); Linux makes the alias read-only too (x86 cpa_process_alias,
+  arm64 change_memory_common).
+- **No arm64 CPU errata workarounds** (Linux `cpu_errata.c`). Those that
+  break page tables on real cores: TLBI must be done twice on
+  Cortex-A76 before r3p1, all A55 and A510 before r1p2
+  (ARM64_WORKAROUND_REPEAT_TLBI); Cortex-A53 843419 needs the linker's
+  `--fix-cortex-a53-843419`. QEMU's own CPU models have none.
+- **No tagged address ABI on arm64**: PR_SET_TAGGED_ADDR_CTRL is
+  missing, and mmap's family refuses a tagged address (mprotect,
+  madvise, munmap, mremap, mlock, msync, mincore, mbind; Linux
+  untagged_addr, whatever the prctl says).
+- **Coarse locks**: the page_table_lock is one per mm (Linux split PMD
+  locks), a fault takes the mmap_lock and keeps it across I/O (Linux
+  per-VMA locks), and `wp_locked` copies the page under the PTE lock
+  (Linux copies before taking it).
+
 ## TLB gaps
 
 **Location**: `arch/x86_64/tlb.rs`, `mm/pgtable/tlb.rs`, `arch/aarch64/`
 
-- x86 has no PCID and no global pages (CR4.PGE clear): every CR3 write
-  drops the whole TLB, kernel entries included (Linux: PCID-tagged
-  ASIDs per CPU, _PAGE_GLOBAL kernel mappings), and no lazy TLB mode
-  for kernel threads (Linux switch_mm_irqs_off leaves the old mm loaded).
+- x86 has no PCID: every CR3 write drops all non-global translations
+  (Linux: PCID-tagged ASIDs per CPU), and no lazy TLB mode for kernel
+  threads (Linux switch_mm_irqs_off leaves the old mm loaded).
 - No ranged or broadcast invalidation hardware: arm64 FEAT_TLBIRANGE
   (Linux __flush_tlb_range_op), AMD INVLPGB/TLBSYNC (Linux
   invlpgb_flush_user_nr_nosync) and Intel RAR; every remote flush is

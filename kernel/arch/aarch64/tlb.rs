@@ -46,6 +46,12 @@ impl ArchCtx {
 /// TCR_EL1.AS: 16-bit ASIDs
 const TCR_AS: u64 = 1 << 36;
 
+/// The ASID width ID_AA64MMFR0_EL1.ASIDBits tells of (Linux
+/// get_cpu_asid_bits)
+fn asid_width(mmfr0: u64) -> u32 {
+    if (mmfr0 >> 4) & 0xf == 0b0010 { 16 } else { 8 }
+}
+
 /// Per-CPU ASID setup (each CPU, before any user address space runs
 /// there): 16-bit ASIDs when ID_AA64MMFR0_EL1.ASIDBits says so (the
 /// boot CPU decides for all), then a local flush of the old tagging
@@ -53,7 +59,7 @@ pub fn init_cpu() {
     let mmfr0: u64;
     // SAFETY: reads an ID register
     unsafe { asm!("mrs {}, id_aa64mmfr0_el1", out(reg) mmfr0, options(nomem, nostack)) };
-    let wide = (mmfr0 >> 4) & 0xf == 0b0010;
+    let wide = asid_width(mmfr0) == 16;
     static SIZED: AtomicBool = AtomicBool::new(false);
     if !SIZED.swap(true, Ordering::Relaxed) {
         // LOCKDEP builds use 31 ASIDs only (more than CPUs, as a
@@ -61,13 +67,20 @@ pub fn init_cpu() {
         // generation over again and again on real switches
         let bits = if cfg!(feature = "lockdep") {
             5
-        } else if wide {
-            16
         } else {
-            8
+            asid_width(mmfr0)
         };
         ASIDS.set_bits(bits);
     }
+    // ASIDs in use cannot get narrower: two address spaces would be one
+    // here (Linux verify_cpu_asid_bits panics too)
+    assert!(
+        asid_width(mmfr0) >= ASIDS.bits(),
+        "CPU{}: smaller ASID size ({}) than boot CPU ({})",
+        crate::cpu::this_id(),
+        asid_width(mmfr0),
+        ASIDS.bits()
+    );
     if wide {
         // SAFETY: only the ASID width changes; flushed below
         unsafe {
@@ -151,6 +164,14 @@ pub fn flush_mm_range(ctx: &ArchCtx, start: u64, end: u64, shift: u32, tables: b
     // SAFETY: barriers only
     unsafe { asm!("dsb ish", "isb", options(nostack)) };
     true
+}
+
+/// Drop this CPU's last-level translation of `va` in the address space of
+/// `ctx` (Linux flush_tlb_fix_spurious_fault: a local flush)
+pub fn fix_spurious_fault(ctx: &ArchCtx, va: u64) {
+    let op = ctx.asid() | tlbi_va(va);
+    // SAFETY: TLB maintenance only
+    unsafe { asm!("dsb nshst", "tlbi vale1, {}", "dsb nsh", "isb", in(reg) op, options(nostack)) };
 }
 
 /// Broadcast-invalidate every user translation of an address space (its
@@ -291,6 +312,11 @@ impl crate::arch::TlbOps for super::Aarch64Arch {
         freed_tables: bool,
     ) -> bool {
         flush_mm_range(ctx, start, end, shift, freed_tables)
+    }
+
+    #[inline]
+    fn fix_spurious_fault(ctx: &Self::ArchCtx, va: u64) {
+        fix_spurious_fault(ctx, va);
     }
 
     #[inline]

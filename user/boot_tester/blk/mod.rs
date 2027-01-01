@@ -3,6 +3,7 @@
 mod ahci;
 mod bdev_excl;
 mod bufhead;
+mod clean_race;
 pub(crate) mod dio;
 mod dio_alias;
 pub(crate) mod dio_bench;
@@ -35,6 +36,7 @@ pub fn run_tests() {
     bdev_excl::run_tests();
     dio_stack::run_tests();
     mmap_dirty::run_tests();
+    clean_race::run_tests();
     dio_nowait::run_tests();
     writeback::run_tests();
     dio_bench::run_tests();

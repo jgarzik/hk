@@ -1,0 +1,8 @@
+# A gather that ends while another runs does not flush for it: a second
+# MADV_DONTNEED of a page returns before any TLB forgot the page.
+scenario: x86_64
+fails: TLB_DONTNEED_THREADS
+file: kernel/mm/pgtable/gather.rs
+replace:         if self.pending.nested() {
+with:         if false && self.pending.nested() {
+full: true

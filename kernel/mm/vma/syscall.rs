@@ -439,7 +439,7 @@ pub(crate) fn munmap_locked(
     start: u64,
     end: u64,
 ) -> KernelResult<Vec<Arc<Vma>>> {
-    let removed = mm.remove_range(start, end)?;
+    let removed = mm.gather_range(start, end)?;
     for vma in &removed {
         let pages = vma.size() / PAGE_SIZE;
         mm.sub_total_vm(pages);
@@ -455,6 +455,9 @@ pub(crate) fn munmap_locked(
         let (vs, ve) = vma.range();
         super::memory::zap_range(&mut tlb, t, vs.max(start), ve.min(end));
     }
+    // Only now off the reverse-map chains: writeback of a page that a
+    // thread can still store to must find its entry
+    mm.remove_gathered(&removed);
     super::memory::free_pgtables(mm, &mut tlb, start, end);
     drop(tlb);
     #[cfg(feature = "mmcheck")]

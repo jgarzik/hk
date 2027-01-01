@@ -477,18 +477,31 @@ fn drain_deferred() {
     }
 }
 
-/// `size` bytes, page-aligned, from a context that may sleep; null if
-/// the area or memory is exhausted or the context is atomic. With
+/// The one thread of early boot: interrupts are off until the scheduler
+/// starts, but it is no atomic context (Linux start_kernel, whose large
+/// hash tables come from vmalloc too)
+fn early_boot() -> bool {
+    use crate::system_state::{SystemState, system_state};
+    system_state() == SystemState::Booting
+        && crate::arch::preempt_count() == 0
+        && !crate::sync::in_interrupt()
+}
+
+/// `size` bytes, page-aligned, from a context that may sleep or early
+/// boot; null if the area or memory is exhausted or the context is
+/// atomic. With
 /// `Gfp::NOFAIL` in `gfp` (the heap's allocations that have no error
 /// path) only an atomic context gets null: the pages are NOFAIL, and
 /// the area and the page tables are tried again a tick later until
 /// they are had (Linux __vmalloc_node_range, __vmalloc_area_node).
 pub fn alloc(size: usize, gfp: crate::mm::alloc::page_alloc::Gfp) -> *mut u8 {
     use crate::mm::alloc::page_alloc::Gfp;
-    if crate::sync::in_atomic() || size == 0 {
+    let boot = early_boot();
+    if size == 0 || crate::sync::in_atomic() && !boot {
         return core::ptr::null_mut();
     }
-    let nofail = gfp.contains(Gfp::NOFAIL);
+    // No one frees memory during boot: waiting would not help
+    let nofail = gfp.contains(Gfp::NOFAIL) && !boot;
     let pages = size.div_ceil(PAGE_SIZE as usize);
     // More than the machine has, or than the area holds: no wait makes
     // it fit (Linux __vmalloc_node_range: "exceeds total pages")

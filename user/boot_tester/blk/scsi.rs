@@ -261,31 +261,45 @@ fn reads(what: &'static [u8], p: &CStr, want: &[u8]) -> R {
     check(what, &b[..n] == want, i64::from(b[0]))
 }
 
-/// QEMU's disks all have a volatile write cache and no FUA
+/// The 0 or 1 in the file `p`
+fn flag(what: &'static [u8], p: &CStr) -> Result<i64, (&'static [u8], i64)> {
+    let mut b = [0u8; 8];
+    match read_file(p, &mut b) {
+        2 if b[1] == b'\n' && matches!(b[0], b'0' | b'1') => Ok(i64::from(b[0] - b'0')),
+        n => Err((what, n)),
+    }
+}
+
+/// QEMU's disks all have a volatile write cache. Whether its USB disks do
+/// FUA depends on its version, so the disks and their queues must agree
+/// on how many do.
 fn cache_type() -> R {
     ahci_disk().ok_or((&b"no ahci disk"[..], 0))?;
-    let (mut r, mut disks) = (Ok(()), 0);
+    let (mut r, mut disks, mut disk_fua) = (Ok(()), 0, 0);
     each_entry(c"/sys/class/scsi_disk", &mut |name, _| {
         if r.is_ok() && !name.starts_with(b".") {
             let file = |f| path(&[b"/sys/class/scsi_disk/", name, f]);
             disks += 1;
             r = reads(b"cache_type", &file(b"/cache_type"), b"write back\n")
-                .and_then(|()| reads(b"FUA", &file(b"/FUA"), b"0\n"));
+                .and_then(|()| flag(b"FUA", &file(b"/FUA")))
+                .map(|n| disk_fua += n);
         }
     });
     r?;
     check(b"scsi_disk devices", disks > 0, disks)?;
-    let (mut r, mut queues) = (Ok(()), 0);
+    let (mut r, mut queues, mut queue_fua) = (Ok(()), 0, 0);
     each_entry(c"/sys/block", &mut |name, _| {
         if r.is_ok() && name.starts_with(b"sd") {
             let file = |f| path(&[b"/sys/block/", name, b"/queue/", f]);
             queues += 1;
             r = reads(b"write_cache", &file(b"write_cache"), b"write back\n")
-                .and_then(|()| reads(b"fua", &file(b"fua"), b"0\n"));
+                .and_then(|()| flag(b"fua", &file(b"fua")))
+                .map(|n| queue_fua += n);
         }
     });
     r?;
-    check(b"as many disks", queues == disks, queues)
+    check(b"as many disks", queues == disks, queues)?;
+    check(b"as many with FUA", queue_fua == disk_fua, queue_fua)
 }
 
 /// Write `mark` to the kernel's log and run `f`: whether the log after it

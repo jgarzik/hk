@@ -1,0 +1,6 @@
+# The other CPUs without CR4.MCE: a machine check there resets the
+# machine with no message, and CR4 differs between CPUs.
+scenario: x86_64
+fails: ctl_1
+file: kernel/arch/x86_64/smp.rs
+remove:     cpu::enable_mce();

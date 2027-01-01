@@ -7,7 +7,6 @@
 //! walkers only through the lifetime-pinned handles in [`super`] (`PgTables`,
 //! `Pte`, `Pmd`, `Dir`, `PgPrune`).
 
-use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -219,6 +218,50 @@ pub(crate) unsafe fn split_table<A: UserPteOps>(pt: u64, pmd: Pte) -> u64 {
     base
 }
 
+/// Detached page tables waiting to be freed, linked through their own struct
+/// pages (Linux ptdesc `pt_list`): tearing down never allocates, whatever
+/// memory is left.
+///
+/// # Invariants
+/// Each frame came from `A::alloc_table_frame`, is in no table and on no
+/// other list, and belongs to this one.
+pub(super) struct TableList<A: UserPteOps = CurrentArch> {
+    /// The last one added; 0 if none (never a table: frame 0 is reserved)
+    head: u64,
+    _arch: PhantomData<A>,
+}
+
+impl<A: UserPteOps> TableList<A> {
+    pub(super) const fn new() -> Self {
+        // INVARIANT: no frame
+        Self {
+            head: 0,
+            _arch: PhantomData,
+        }
+    }
+
+    /// Add the table frame `phys`.
+    ///
+    /// # Safety
+    /// `phys` came from `A::alloc_table_frame` and was just taken out of its
+    /// parent table; it is the list's from here.
+    pub(super) unsafe fn push(&mut self, phys: u64) {
+        A::set_next_table(phys, self.head);
+        // INVARIANT: the caller's guarantee
+        self.head = phys;
+    }
+
+    /// Take the table added last, the caller's from here.
+    pub(super) fn pop(&mut self) -> Option<u64> {
+        let phys = core::mem::take(&mut self.head);
+        if phys == 0 {
+            return None;
+        }
+        self.head = A::take_next_table(phys);
+        Some(phys)
+    }
+}
+
 /// The user page tables of an address space, detached from its top-level table
 /// by [`detach_user`].
 ///
@@ -227,8 +270,7 @@ pub(crate) unsafe fn split_table<A: UserPteOps>(pt: u64, pmd: Pte) -> u64 {
 /// walks once the caller flushes them, owned by this value along with every
 /// table under it.
 pub struct UserTables<A: UserPteOps = CurrentArch> {
-    top: Vec<u64>,
-    _arch: PhantomData<A>,
+    top: TableList<A>,
 }
 
 /// Detach the user half from top-level table `root` (Linux `exit_mmap`:
@@ -243,29 +285,28 @@ pub struct UserTables<A: UserPteOps = CurrentArch> {
 /// handle to them lives or is made later), and the caller frees them only after
 /// flushing all CPUs.
 pub(crate) unsafe fn detach_user<A: UserPteOps>(root: u64) -> UserTables<A> {
-    let mut top = Vec::new();
-    for i in 0..A::USER_ROOT_SLOTS {
+    let mut top = TableList::new();
+    // From the last, so that they are freed from the first
+    for i in (0..A::USER_ROOT_SLOTS).rev() {
         debug_assert!(A::is_user_root_slot(i));
         // SAFETY: an entry of the live root (the caller's guarantee),
         // only accessed atomically.
         let raw =
             unsafe { AtomicU64::from_ptr(slot::<A>(root, i as u64)) }.swap(0, Ordering::AcqRel);
         if let Some(child) = A::table_of(Pte::new(raw)) {
-            top.push(child);
+            // SAFETY: a table of the root, just taken out of it
+            unsafe { top.push(child) };
         }
     }
     A::detach_user_barrier();
     // INVARIANT: the user tables, detached and owned by this value.
-    UserTables {
-        top,
-        _arch: PhantomData,
-    }
+    UserTables { top }
 }
 
 impl<A: UserPteOps> UserTables<A> {
     /// Release each user leaf (to `put`) and free every detached table frame.
-    pub fn free(self, put: &mut dyn FnMut(Leaf)) {
-        for t in self.top {
+    pub fn free(mut self, put: &mut dyn FnMut(Leaf)) {
+        while let Some(t) = self.top.pop() {
             free_level::<A>(t, 2, put);
         }
     }

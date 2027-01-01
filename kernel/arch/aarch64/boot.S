@@ -36,8 +36,9 @@
  * device-nGnRnE (0x00), Attr2 normal non-cacheable (0x44, MT_NORMAL_NC) */
 .equ MAIR_VALUE, 0x004400ff
 /* TCR base (without IPS bits [34:32], filled from ID_AA64MMFR0_EL1.PARange):
- * T0SZ=T1SZ=16 (48-bit), 4KB granules, inner-shareable WB walks */
-.equ TCR_BASE, 0x0B5103510
+ * T0SZ=T1SZ=16 (48-bit), 4KB granules, inner-shareable WB walks;
+ * TBI0 (37): the top byte of a user address is the program's own */
+.equ TCR_BASE, 0x20B5103510
 /* Clean SCTLR_EL1 values (Linux INIT_SCTLR_EL1_MMU_{OFF,ON}):
  * RES1 bits [29:28,23:22,20,11] = 0x30D00800; clears A, WXN, EE, E0E */
 .equ SCTLR_EL1_RES1, 0x30D00800
@@ -148,6 +149,7 @@ real_start:
 .Lbss_done:
 
     bl      create_boot_tables
+    bl      inval_bss
     adrp    x0, boot_l0
     bl      enable_mmu
 
@@ -283,6 +285,32 @@ create_boot_tables:
     add     x2, x2, #1
     str     x3, [x4, x2, lsl #3]
 .Lmap_dtb_done:
+    dsb     sy
+    ret
+
+/*
+ * Invalidate the data cache over the BSS, the boot tables in it, to the
+ * point of coherency. They were just written with the MMU off, straight
+ * to memory: a line the firmware left, or one the CPU fetched on its own
+ * since, would hide that once the MMU is on (Linux head.S
+ * primary_entry, dcache_inval_poc). Whole pages (kernel.ld), so nothing
+ * else shares a line. Clobbers x0-x3.
+ */
+inval_bss:
+    dmb     sy
+    mrs     x2, ctr_el0
+    ubfx    x2, x2, #16, #4         /* DminLine: log2 of the words */
+    mov     x3, #4
+    lsl     x2, x3, x2
+    adrp    x0, __bss_start
+    add     x0, x0, :lo12:__bss_start
+    adrp    x1, __bss_end
+    add     x1, x1, :lo12:__bss_end
+.Linval_line:
+    dc      ivac, x0
+    add     x0, x0, x2
+    cmp     x0, x1
+    b.lo    .Linval_line
     dsb     sy
     ret
 

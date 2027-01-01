@@ -12,9 +12,15 @@
 //! per batch instead of one per page. Each flush is one generation of
 //! the address space (`mm::pgtable::tlb`): a CPU already past it skips it, one
 //! that missed several flushes everything once.
+//!
+//! Gathers of one address space may overlap (MADV_DONTNEED holds the
+//! mmap_lock for reading). One that finds an entry cleared by another has
+//! nothing to gather for it, yet must not end before it is flushed: it
+//! then flushes the whole address space itself (`tlb::FlushPending`).
 
 use super::UserTables;
 use super::tlb::{self, PMD_SHIFT};
+use super::walker::TableList;
 use crate::arch::Leaf;
 use crate::mm::{Mm, PAGE_SHIFT, PAGE_SIZE};
 use crate::util::kmem::KVec;
@@ -64,6 +70,8 @@ impl FlushRange {
 /// An unmap in progress on one address space (Linux struct mmu_gather)
 pub struct Gather<'a> {
     mm: &'a Mm,
+    /// Held until the last flush is done
+    pending: tlb::FlushPending<'a>,
     range: FlushRange,
     /// Page tables were detached: paging-structure caches must go too
     freed_tables: bool,
@@ -84,7 +92,7 @@ pub struct Gather<'a> {
     tables: Option<UserTables>,
     /// Emptied page-table frames unlinked by munmap, freed after the
     /// flush (Linux tlb_remove_table)
-    table_frames: alloc::vec::Vec<u64>,
+    table_frames: TableList,
 }
 
 impl<'a> Gather<'a> {
@@ -92,6 +100,7 @@ impl<'a> Gather<'a> {
     pub fn new(mm: &'a Mm) -> Self {
         Self {
             mm,
+            pending: tlb::FlushPending::new(mm),
             range: FlushRange::EMPTY,
             freed_tables: false,
             full: false,
@@ -100,7 +109,7 @@ impl<'a> Gather<'a> {
             batches: alloc::vec::Vec::new(),
             active: 0,
             tables: None,
-            table_frames: alloc::vec::Vec::new(),
+            table_frames: TableList::new(),
         }
     }
 
@@ -149,7 +158,8 @@ impl<'a> Gather<'a> {
     pub unsafe fn remove_table(&mut self, va: u64, size: u64, phys: u64) {
         self.freed_tables = true;
         self.range.add(va, size, PMD_SHIFT);
-        self.table_frames.push(phys);
+        // SAFETY: the caller's guarantee
+        unsafe { self.table_frames.push(phys) };
     }
 
     fn push(&mut self, leaf: Leaf) {
@@ -208,15 +218,22 @@ impl<'a> Gather<'a> {
         true
     }
 
-    /// Flush the TLB for what was gathered, then release it (Linux
-    /// tlb_flush_mmu)
-    pub fn flush(&mut self) {
+    /// Flush the TLB for what was gathered, which stays gathered (Linux
+    /// tlb_flush_mmu_tlbonly)
+    pub fn flush_tlb_only(&mut self) {
         let r = core::mem::replace(&mut self.range, FlushRange::EMPTY);
+        let freed_tables = core::mem::take(&mut self.freed_tables);
         if self.full {
             tlb::flush_tlb_mm(self.mm);
         } else if !r.is_empty() {
-            tlb::flush_tlb_mm_range(self.mm, r.start, r.end, r.shift, self.freed_tables);
+            tlb::flush_tlb_mm_range(self.mm, r.start, r.end, r.shift, freed_tables);
         }
+    }
+
+    /// Flush the TLB for what was gathered, then release it (Linux
+    /// tlb_flush_mmu)
+    pub fn flush(&mut self) {
+        self.flush_tlb_only();
         // Linux tlb_batch_pages_flush: every batch from the local one,
         // then the first active again
         for &leaf in &self.local[..self.n] {
@@ -229,7 +246,7 @@ impl<'a> Gather<'a> {
             }
         }
         self.active = 0;
-        for t in self.table_frames.drain(..) {
+        while let Some(t) = self.table_frames.pop() {
             // SAFETY: a table frame given to `remove_table` (its
             // contract: unlinked, ours), freed once as it leaves the
             // list, after the flush above dropped every cached walk
@@ -244,6 +261,9 @@ impl<'a> Gather<'a> {
 impl Drop for Gather<'_> {
     /// Linux tlb_finish_mmu
     fn drop(&mut self) {
+        if self.pending.nested() {
+            self.full = true;
+        }
         self.flush();
     }
 }

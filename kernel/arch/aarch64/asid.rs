@@ -104,7 +104,8 @@ impl<'a> AsidAlloc<'a> {
         self.generation.store(1 << bits, Ordering::Relaxed);
     }
 
-    fn bits(&self) -> u32 {
+    /// The ASID width
+    pub fn bits(&self) -> u32 {
         self.bits.load(Ordering::Relaxed) as u32
     }
 

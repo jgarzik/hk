@@ -35,6 +35,39 @@ pub fn hw_id() -> HwCpuId {
     read_mpidr() & MPIDR_HWID_BITMASK
 }
 
+/// SCTLR_EL1 as boot.S loads it on every CPU (its SCTLR_EL1_ON)
+const SCTLR_EL1_ON: u64 = 0x34D0_D81D;
+/// SCTLR_EL1.SPAN: exceptions leave PSTATE.PAN alone; clear where the
+/// kernel uses PAN
+const SCTLR_SPAN: u64 = 1 << 23;
+
+/// Registers that decide how this CPU translates, caches and checks
+/// memory (see `CpuOps::control_state`)
+pub fn control_state() -> [u64; 4] {
+    let (sctlr, tcr, mair, cpacr): (u64, u64, u64, u64);
+    // SAFETY: reads EL1 control registers, no side effects
+    unsafe {
+        asm!(
+            "mrs {}, sctlr_el1",
+            "mrs {}, tcr_el1",
+            "mrs {}, mair_el1",
+            "mrs {}, cpacr_el1",
+            out(reg) sctlr,
+            out(reg) tcr,
+            out(reg) mair,
+            out(reg) cpacr,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let span = if super::uaccess::pan_enabled() {
+        0
+    } else {
+        SCTLR_SPAN
+    };
+    let want = SCTLR_EL1_ON & !SCTLR_SPAN | span;
+    [sctlr ^ want, tcr, mair, cpacr]
+}
+
 /// The boot CPU's features: FP/SIMD access and PAN. Called from
 /// `early_init` on the boot page tables, at EL1 (an entry at EL2 is not
 /// handled: BUGS.md).

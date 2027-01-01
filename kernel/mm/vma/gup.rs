@@ -333,8 +333,7 @@ pub fn user_page_phys(addr: u64) -> Result<u64, KernelError> {
             let map = mm.mmap_read();
             pin_vma(&map, page, 0)?;
             let t = PgTables::new(&mm, &map);
-            if let Some(pmd) = t.pmd(page).filter(|p| p.huge()) {
-                let base = paging::pte_addr(pmd.settled()) & !HUGE_PAGE_MASK;
+            if let Some(base) = t.pmd(page).and_then(|p| p.huge_frame()) {
                 return Ok(base + (page & HUGE_PAGE_MASK));
             }
             if let Some(ptep) = t.pte(page) {
@@ -452,6 +451,12 @@ fn pin_locked(
     let t = PgTables::new(mm, map);
     let mut vma: Option<&Vma> = None;
     while done < len && out.segs.len() < max {
+        // Linux __get_user_pages: a long run ends on SIGKILL and lets
+        // others run
+        if crate::signal::fatal_signal_pending() {
+            return Step::Done(partial(done, KernelError::Interrupted));
+        }
+        crate::task::sched::cond_resched();
         let Some(a) = addr.checked_add(done as u64) else {
             return Step::Done(partial(done, KernelError::BadAddress));
         };

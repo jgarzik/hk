@@ -12,11 +12,11 @@
 //! page that is only partly no-map is mapped but not free, as Linux has
 //! it. The page allocator is
 //! built from them: every free range (memory minus reserved) is handed
-//! to it once at boot (Linux memblock_free_all), and memblock is not used
-//! afterwards.
+//! to it once at boot (Linux memblock_free_all). Afterwards memblock no
+//! longer changes; a boot self-test (`swapper::selftest`) still reads it.
 //!
-//! Locking: `MEMBLOCK` is a `Spinlock` leaf, taken only on the boot
-//! CPU before SMP (thread context, never in IRQ context).
+//! Locking: `MEMBLOCK` is a `Spinlock` leaf, taken in thread context
+//! only: on the boot CPU before SMP, and by that self-test.
 
 use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Spinlock;
@@ -39,10 +39,6 @@ impl Range {
     }
 
     /// The whole pages inside it (empty if there are none)
-    #[cfg_attr(
-        all(not(test), not(target_arch = "aarch64")),
-        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
-    )]
     fn inner(self) -> Self {
         let (base, end) = inner(self.base, self.size());
         Self { base, end }
@@ -100,10 +96,6 @@ impl RangeSet {
     /// Remove [base, end) (splitting a range that straddles it), in
     /// place. False if a split found the set full (the set is then
     /// unchanged).
-    #[cfg_attr(
-        all(not(test), not(target_arch = "x86_64")),
-        expect(dead_code, reason = "direct-map limit trim is x86-64 only")
-    )]
     pub fn remove(&mut self, base: u64, end: u64) -> bool {
         if base >= end {
             return true;
@@ -225,14 +217,12 @@ pub enum NomapError {
     Full,
 }
 
-/// RAM and reserved ranges, plus the highest address early allocations
-/// may use (Linux memblock.current_limit)
+/// RAM and reserved ranges
 pub struct Memblock {
     pub memory: RangeSet,
     pub reserved: RangeSet,
     /// Ranges left out of the linear map (Linux MEMBLOCK_NOMAP)
     nomap: RangeSet,
-    limit: u64,
 }
 
 impl Memblock {
@@ -241,7 +231,6 @@ impl Memblock {
             memory: RangeSet::new(),
             reserved: RangeSet::new(),
             nomap: RangeSet::new(),
-            limit: u64::MAX,
         }
     }
 
@@ -260,10 +249,6 @@ impl Memblock {
     /// Forget RAM at [base, base + size) (e.g. past the direct map); if
     /// a split finds the set full, that RAM stays unused as well: the
     /// whole range straddling the hole is dropped
-    #[cfg_attr(
-        all(not(test), not(target_arch = "x86_64")),
-        expect(dead_code, reason = "direct-map limit trim is x86-64 only")
-    )]
     pub fn remove(&mut self, base: u64, size: u64) {
         let (b, e) = outer(base, size);
         if !self.memory.remove(b, e) {
@@ -272,10 +257,6 @@ impl Memblock {
     }
 
     /// Remove every memory range meeting [b, e) whole
-    #[cfg_attr(
-        all(not(test), not(target_arch = "x86_64")),
-        expect(dead_code, reason = "direct-map limit trim is x86-64 only")
-    )]
     fn drop_straddling(&mut self, b: u64, e: u64) {
         let m = &mut self.memory;
         let mut kept = 0;
@@ -324,35 +305,23 @@ impl Memblock {
 
     /// Call `f(base, end)` for every RAM range of the linear map (memory
     /// minus nomap), in address order (Linux for_each_mem_range)
-    #[cfg_attr(
-        all(not(test), not(target_arch = "aarch64")),
-        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
-    )]
     fn for_each_mapped(&self, mut f: impl FnMut(u64, u64)) {
         for &m in self.memory.ranges() {
             for_each_minus(m, self.nomap.ranges(), Range::inner, &mut f);
         }
     }
 
-    /// The first RAM range of the linear map that starts at or after
-    /// `from` (for a caller that allocates between two)
-    #[cfg_attr(
-        all(not(test), not(target_arch = "aarch64")),
-        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
-    )]
+    /// The first RAM range of the linear map at or after `from`, cut off
+    /// there (for a caller that allocates between two)
     pub fn next_mapped(&self, from: u64) -> Option<Range> {
         let mut found = None;
         self.for_each_mapped(|base, end| {
-            if found.is_none() && base >= from {
+            if found.is_none() && end > from {
+                let base = base.max(from);
                 found = Some(Range { base, end });
             }
         });
         found
-    }
-
-    /// Early allocations stay below `limit` (what the direct map covers)
-    pub fn set_limit(&mut self, limit: u64) {
-        self.limit = limit;
     }
 
     /// Call `f(base, end)` for every free range (the pages of memory that
@@ -368,20 +337,19 @@ impl Memblock {
     }
 
     /// Allocate `size` bytes aligned to `align` (a power of two), top
-    /// down below the limit, and reserve them (Linux memblock_phys_alloc)
+    /// down, and reserve them (Linux memblock_phys_alloc)
     pub fn alloc(&mut self, size: u64, align: u64) -> Option<u64> {
         self.alloc_below(size, align, u64::MAX)
     }
 
-    /// `alloc` ending at or below `end` too (Linux memblock_alloc_low,
+    /// `alloc` ending at or below `below` (Linux memblock_alloc_low,
     /// memblock_phys_alloc_range)
-    pub fn alloc_below(&mut self, size: u64, align: u64, end: u64) -> Option<u64> {
+    pub fn alloc_below(&mut self, size: u64, align: u64, below: u64) -> Option<u64> {
         // Free ranges come in address order: the last that fits is the
         // highest (no buffer of them on the boot stack)
-        let limit = self.limit.min(end);
         let mut found = None;
         self.for_each_free(|base, end| {
-            if let Some(top) = end.min(limit).checked_sub(size).map(|t| t & !(align - 1))
+            if let Some(top) = end.min(below).checked_sub(size).map(|t| t & !(align - 1))
                 && top >= base
             {
                 found = Some(top);
@@ -406,16 +374,6 @@ impl Memblock {
 
 /// The boot memory map
 pub static MEMBLOCK: Spinlock<Memblock> = Spinlock::new(Memblock::new());
-
-/// Report RAM at [base, base + size)
-pub fn add(base: u64, size: u64) {
-    MEMBLOCK.lock().add(base, size);
-}
-
-/// Mark [base, base + size) in use
-pub fn reserve(base: u64, size: u64) {
-    MEMBLOCK.lock().reserve(base, size);
-}
 
 /// Allocate and reserve `size` bytes (zeroed by the caller if needed);
 /// panics when boot memory is exhausted, like Linux memblock_alloc
@@ -534,7 +492,9 @@ mod tests {
         assert_eq!(m.memory.total(), 0x20000);
         let next = |from| m.next_mapped(from).map(|r| (r.base, r.end));
         assert_eq!(next(0), Some((0x10000, 0x13000)));
-        assert_eq!(next(0x12000), Some((0x14000, 0x1f000)));
+        // From inside a range, and from its end
+        assert_eq!(next(0x12000), Some((0x12000, 0x13000)));
+        assert_eq!(next(0x13000), Some((0x14000, 0x1f000)));
         assert_eq!(next(0x50000), None);
     }
 
@@ -554,6 +514,22 @@ mod tests {
         // Early allocations stay clear of it
         assert_eq!(m.alloc(0x6000, 0x1000), Some(0x1a000));
         assert_eq!(m.alloc(0x6000, 0x1000), Some(0x12000));
+    }
+
+    /// A reservation inside a no-map range leaves all of it unmapped
+    /// (the firmware's framebuffer in its carve-out)
+    #[test]
+    fn reserve_inside_nomap() {
+        let mut m = Memblock::new();
+        m.add(0x10000, 0x10000);
+        assert_eq!(m.mark_nomap(0x14000, 0x8000), Ok(()));
+        m.reserve(0x18000, 0x2000);
+        let (mut mapped, mut free) = (Vec::new(), Vec::new());
+        m.for_each_mapped(|b, e| mapped.push((b, e)));
+        m.for_each_free(|b, e| free.push((b, e)));
+        assert_eq!(mapped, [(0x10000, 0x14000), (0x1c000, 0x20000)]);
+        assert_eq!(free, mapped);
+        assert_eq!(m.alloc(0x5000, 0x1000), None);
     }
 
     /// Regions that meet inside a page do not collide (Linux checks
@@ -595,10 +571,9 @@ mod tests {
     }
 
     #[test]
-    fn alloc_top_down_below_limit() {
+    fn alloc_top_down() {
         let mut m = Memblock::new();
-        m.add(0x100000, 0x400000);
-        m.set_limit(0x300000);
+        m.add(0x100000, 0x200000);
         let a = m.alloc(0x2000, 0x1000).unwrap();
         assert_eq!(a, 0x2fe000);
         let b = m.alloc(0x1000, 0x10000).unwrap();
@@ -609,7 +584,7 @@ mod tests {
         assert!(m.alloc_below(0x1000, 0x1000, 0x100fff).is_none());
         let mut free = 0;
         m.for_each_free(|b, e| free += e - b);
-        assert_eq!(free, 0x400000 - 0x4000);
+        assert_eq!(free, 0x200000 - 0x4000);
     }
 
     #[test]

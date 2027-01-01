@@ -1,0 +1,8 @@
+# TCR_EL1.TBI0 clear: a tagged user address is a level 0 translation
+# fault, which the untagged address in the handler never resolves.
+scenario: aarch64
+fails: TAGGED_ACCESS
+file: kernel/arch/aarch64/boot.S
+replace: .equ TCR_BASE, 0x20B5103510
+with: .equ TCR_BASE, 0x0B5103510
+full: true

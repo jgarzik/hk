@@ -122,6 +122,7 @@ fn phys_to_virt_table_const(phys: u64) -> *const RawPageTable {
 impl UserPteOps for X86_64Arch {
     const TASK_SIZE: u64 = TASK_SIZE;
     const PTE_ADDR_MASK: u64 = ADDR_MASK;
+    const INVERT: u64 = ADDR_MASK;
     const USER_ROOT_SLOTS: usize = KERNEL_PML4_START;
 
     #[inline]
@@ -205,9 +206,10 @@ impl UserPteOps for X86_64Arch {
 
     #[cfg(feature = "mmcheck")]
     #[inline]
-    fn pte_global(_e: Pte) -> bool {
-        // CR4.PGE is off and user entries never set G
-        false
+    fn pte_global(e: Pte) -> bool {
+        // CR4.PGE is on (the kernel image and direct map use G): a user
+        // entry with it would outlive a CR3 switch
+        e.0 & PAGE_GLOBAL != 0
     }
 
     #[inline]
@@ -252,11 +254,12 @@ impl UserPteOps for X86_64Arch {
 
     fn pte_modify(e: Pte, prot: crate::mm::Prot) -> Pte {
         use crate::mm::Prot;
-        let keep = e.0 & !(PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_PROTNONE);
+        const PROT: u64 = PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_PROTNONE;
+        let (addr, keep) = (Self::pte_addr(e), e.0 & !(ADDR_MASK | PROT));
         if prot.is_empty() {
-            return Pte::new(keep | PAGE_PROTNONE | PAGE_NO_EXECUTE);
+            return Pte::new(keep | (addr ^ Self::INVERT) | PAGE_PROTNONE | PAGE_NO_EXECUTE);
         }
-        let mut out = keep | PAGE_PRESENT;
+        let mut out = keep | addr | PAGE_PRESENT;
         if prot.contains(Prot::WRITE) && e.0 & PAGE_COW == 0 {
             out |= PAGE_WRITABLE;
         }
@@ -326,11 +329,6 @@ impl PageTableEntry {
     pub const fn empty() -> Self {
         Self(0)
     }
-
-    /// Set the entry
-    pub fn set(&mut self, phys_addr: u64, flags: u64) {
-        self.0 = (phys_addr & ADDR_MASK) | flags;
-    }
 }
 
 /// A page table (PML4, PDPT, PD, or PT)
@@ -361,3 +359,45 @@ impl RawPageTable {
 
 /// x86-64 user page table backed by the shared 4-level walker.
 pub type X86_64PageTable = crate::mm::pgtable::UserPageTable<X86_64Arch>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mm::Prot;
+
+    type A = X86_64Arch;
+    const PA: u64 = 0x1_2345_6000;
+
+    /// L1TF: a PROT_NONE entry's own address bits name no RAM, and the
+    /// entry still tells its page
+    #[test]
+    fn protnone_names_no_ram() {
+        for prot in [
+            Prot::READ,
+            Prot::READ | Prot::WRITE,
+            Prot::READ | Prot::EXEC,
+        ] {
+            let e = A::mk_pte(PA, prot);
+            let none = A::pte_modify(e, Prot::empty());
+            assert_eq!(none, A::pte_modify(none, Prot::empty()));
+            assert!(A::pte_protnone(none) && !A::is_hw_present(none));
+            assert_eq!(none.raw() & ADDR_MASK, !PA & ADDR_MASK);
+            assert_eq!(A::pte_addr(none), PA);
+            assert_eq!(A::pte_modify(none, prot), e);
+        }
+        let none = A::mk_pte(PA, Prot::empty());
+        assert_eq!(none.raw() & ADDR_MASK, !PA & ADDR_MASK);
+        // A fork's copy of the page, and frame 0
+        assert_eq!(A::pte_addr(A::pte_with_addr(none, 2 * PA)), 2 * PA);
+        let zero = A::pte_with_addr(none, 0);
+        assert_eq!((A::pte_addr(zero), zero.raw() & ADDR_MASK), (0, ADDR_MASK));
+    }
+
+    /// A present entry has its address as the MMU reads it
+    #[test]
+    fn present_address_is_plain() {
+        let e = A::mk_pte(PA, Prot::READ);
+        assert_eq!(e.raw() & ADDR_MASK, PA);
+        assert_eq!(A::pte_with_addr(e, 2 * PA), A::mk_pte(2 * PA, Prot::READ));
+    }
+}

@@ -11,6 +11,8 @@
 //! - rt_sigaction() - get default action
 //! - rt_sigaction() EINVAL - invalid signal
 //! - rt_sigaction() SIGKILL - can't change
+//! - SIGACTION_FLAGS: a flag the kernel does not know is dropped
+//!   (SA_UNSUPPORTED), SA_EXPOSE_TAGBITS is known
 //! - Test: CLONE_CLEAR_SIGHAND - reset handlers after clone
 //! - Test: rt_sigtimedwait() - wait for signal with timeout
 //! - Test: sigaltstack() - alternate signal stack
@@ -19,16 +21,16 @@
 //! - Test: rt_tgsigqueueinfo() wrong tgid - thread group validation (ESRCH)
 //! - Test: rt_sigsuspend() - wait for signal with temp mask
 
-use crate::harness::{fail_num, pass};
+use crate::harness::{fail_num, pass, verdict_detail};
 use crate::helpers::{print, print_num, println};
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use hk_syscall::{
-    CLONE_ARGS_SIZE_VER0, CLONE_CLEAR_SIGHAND, CloneArgs, SIG_BLOCK, SIG_DFL, SIG_SETMASK,
-    SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGPIPE, SIGUSR1, sys_clone, sys_clone3, sys_close, sys_exit,
-    sys_fork, sys_getpid, sys_gettid, sys_kill, sys_pipe, sys_read, sys_rt_sigaction,
-    sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigqueueinfo, sys_rt_sigsuspend,
-    sys_rt_sigtimedwait, sys_rt_tgsigqueueinfo, sys_sigaltstack, sys_tgkill, sys_tkill, sys_wait4,
-    sys_write,
+    CLONE_ARGS_SIZE_VER0, CLONE_CLEAR_SIGHAND, CloneArgs, SA_EXPOSE_TAGBITS, SA_UNSUPPORTED,
+    SIG_BLOCK, SIG_DFL, SIG_SETMASK, SIG_UNBLOCK, SIGCHLD, SIGKILL, SIGPIPE, SIGUSR1, sys_clone,
+    sys_clone3, sys_close, sys_exit, sys_fork, sys_getpid, sys_gettid, sys_kill, sys_pipe,
+    sys_read, sys_rt_sigaction, sys_rt_sigpending, sys_rt_sigprocmask, sys_rt_sigqueueinfo,
+    sys_rt_sigsuspend, sys_rt_sigtimedwait, sys_rt_tgsigqueueinfo, sys_sigaltstack, sys_tgkill,
+    sys_tkill, sys_wait4, sys_write,
 };
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, Map, PROT_READ, PROT_WRITE, SYS_RT_SIGACTION, SYS_RT_SIGSUSPEND,
@@ -51,6 +53,7 @@ pub fn run_tests() {
     test_sigaction_same_buffer();
     test_sigaction_einval();
     test_sigaction_sigkill();
+    test_sigaction_flags();
     test_clone_clear_sighand();
     test_sigtimedwait();
     test_sigaltstack();
@@ -227,6 +230,20 @@ fn test_sigaction_same_buffer() {
         print_num(now.handler() as i64);
         println(b"");
     }
+}
+
+/// sigaction drops the flags the kernel does not know
+fn test_sigaction_flags() {
+    extern "C" fn handler(_sig: i32) {}
+    let known = SigAction::new(handler, SA_EXPOSE_TAGBITS);
+    let set = sys_rt_sigaction(SIGUSR1, Some(&known.with(SA_UNSUPPORTED)), None);
+    let mut got = SigAction::DFL;
+    let r = sys_rt_sigaction(SIGUSR1, Some(&SigAction::DFL), Some(&mut got));
+    verdict_detail(
+        b"SIGACTION_FLAGS",
+        set == 0 && r == 0 && got == known,
+        set * 1000 + r,
+    );
 }
 
 /// rt_sigaction() with invalid signal should fail

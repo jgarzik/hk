@@ -5,6 +5,7 @@ use crate::arch::PageFlags;
 use crate::mm::Prot;
 use alloc::boxed::Box;
 use alloc::vec;
+use alloc::vec::Vec;
 use spin::Mutex;
 
 /// Heap-backed 4KB-aligned mock page-table arena for host unit tests.
@@ -17,6 +18,8 @@ struct ArenaState {
     allocated: Vec<u64>,
     freed: Vec<u64>,
     deposits_freed: Vec<u64>,
+    /// (table, next) of the tables on a `TableList`
+    next: Vec<(u64, u64)>,
     barriers: usize,
 }
 
@@ -26,6 +29,7 @@ impl ArenaState {
             allocated: Vec::new(),
             freed: Vec::new(),
             deposits_freed: Vec::new(),
+            next: Vec::new(),
             barriers: 0,
         }
     }
@@ -39,6 +43,7 @@ fn reset_arena() {
     a.allocated.clear();
     a.freed.clear();
     a.deposits_freed.clear();
+    a.next.clear();
     a.barriers = 0;
 }
 
@@ -58,6 +63,16 @@ fn arena_free(phys: u64) {
             MockTable,
         >(phys as usize)))
     };
+}
+
+fn arena_set_next(phys: u64, next: u64) {
+    ARENA.lock().next.push((phys, next));
+}
+
+fn arena_take_next(phys: u64) -> u64 {
+    let mut a = ARENA.lock();
+    let i = a.next.iter().position(|&(t, _)| t == phys);
+    a.next.swap_remove(i.expect("table on no list")).1
 }
 
 fn arena_free_deposits(phys: u64) {
@@ -91,6 +106,12 @@ impl UserPteOps for MockX86 {
     }
     unsafe fn free_table_frame(phys: u64) {
         arena_free(phys);
+    }
+    fn set_next_table(phys: u64, next: u64) {
+        arena_set_next(phys, next);
+    }
+    fn take_next_table(phys: u64) -> u64 {
+        arena_take_next(phys)
     }
     fn free_pmd_deposits(phys: u64) {
         arena_free_deposits(phys);
@@ -247,6 +268,12 @@ impl UserPteOps for MockArm64 {
     }
     unsafe fn free_table_frame(phys: u64) {
         arena_free(phys);
+    }
+    fn set_next_table(phys: u64, next: u64) {
+        arena_set_next(phys, next);
+    }
+    fn take_next_table(phys: u64) -> u64 {
+        arena_take_next(phys)
     }
     fn free_pmd_deposits(phys: u64) {
         arena_free_deposits(phys);
@@ -613,6 +640,23 @@ fn run_no_entry<A: UserPteOps>() {
     unsafe { A::free_table_frame(root) };
     let a = ARENA.lock();
     assert_eq!(a.allocated.len(), a.freed.len());
+}
+
+/// Tables come back from a list once each, the last one added first
+#[test]
+fn table_list_links_through_the_tables() {
+    let _guard = TEST_LOCK.lock();
+    reset_arena();
+    let t: Vec<u64> = (0..3).filter_map(|_| arena_alloc()).collect();
+    let mut l = TableList::<MockX86>::new();
+    for &p in &t {
+        // SAFETY: a fresh table frame, in no table
+        unsafe { l.push(p) };
+    }
+    let back: Vec<u64> = core::iter::from_fn(|| l.pop()).collect();
+    assert_eq!(back, [t[2], t[1], t[0]]);
+    assert!(l.pop().is_none() && ARENA.lock().next.is_empty());
+    t.into_iter().for_each(arena_free);
 }
 
 #[test]

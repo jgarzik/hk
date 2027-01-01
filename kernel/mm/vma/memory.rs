@@ -94,12 +94,23 @@ pub(crate) fn exit_mmap(mm: &Mm) {
 /// TASK_SIZE is a bug (clamped).
 pub fn zap_range(tlb: &mut Gather<'_>, t: PgTables<'_>, start: u64, end: u64) {
     assert_eq!(tlb.mm().pgd(), t.pgd(), "zap: tables of another mm");
-    let _ = walk_pte_range(t, start, end, &mut Zap { tlb });
+    let _ = walk_pte_range(t, start, end, &mut Zap { tlb, dirty: false });
 }
 
 /// `zap_range`'s walk
 struct Zap<'g, 'a> {
     tlb: &'g mut Gather<'a>,
+    /// This table had an entry of `maps_dirty_file`
+    dirty: bool,
+}
+
+/// The present entry `pte` lets a store reach a page cache page. Such a
+/// page is dirty: hk dirties it when it maps it writable (Linux:
+/// pte_dirty, and not folio_test_anon).
+fn maps_dirty_file(pte: u64) -> bool {
+    paging::pte_write(pte)
+        && phys_to_page(crate::mm::PhysAddr::new(paging::pte_addr(pte)))
+            .is_some_and(|p| !p.is_anon())
 }
 
 impl PteWalk for Zap<'_, '_> {
@@ -123,10 +134,27 @@ impl PteWalk for Zap<'_, '_> {
         Ok(false)
     }
 
+    /// A table's entries, flushed before its PTE lock is dropped if a
+    /// dirty page cache page was among them (Linux zap_pte_range,
+    /// force_flush): writeback, which looks at the entry under that lock
+    /// (`filemap::mkclean`), takes an empty one to mean that no CPU can
+    /// store to the page any more
+    fn ptes(&mut self, r: &PteRange<'_>) -> Result<(), Self::Err> {
+        self.dirty = false;
+        for (addr, e) in r.iter() {
+            self.pte(e, addr)?;
+        }
+        if self.dirty {
+            self.tlb.flush_tlb_only();
+        }
+        Ok(())
+    }
+
     /// Clear the 4KB entry; what it held goes to the gather
     fn pte(&mut self, e: &AtomicU64, addr: u64) -> Result<(), Self::Err> {
         let pte = e.swap(0, Ordering::AcqRel);
         if paging::pte_present(pte) {
+            self.dirty |= maps_dirty_file(pte);
             self.tlb.mm().add_rss(-1);
             self.tlb.remove_page(addr, paging::pte_addr(pte));
         } else if SwapEntry::is_swap_pte(pte) {
@@ -236,15 +264,15 @@ pub fn next_swap_pte(t: PgTables<'_>, addr: u64, end: u64, ty: u8) -> Option<u64
 /// device's write still lands in the page the parent sees. A swap PTE is
 /// copied with another slot reference (`swap::swap_duplicate`). A 2MB
 /// page is split first so that its 4KB pages are copied one by one.
-/// Returns whether a parent PTE lost write permission (its TLB needs a
-/// flush).
+/// Parent entries may have lost their write permission, also if it fails:
+/// the caller flushes the parent's TLB.
 pub fn copy_page_range(
     dst: PgTables<'_>,
     dst_mm: &Arc<Mm>,
     src: PgTables<'_>,
     src_mm: &Mm,
     vma: &Vma,
-) -> KernelResult<bool> {
+) -> KernelResult<()> {
     assert_eq!(src_mm.pgd(), src.pgd(), "tables of another mm");
     let mut c = CopyRange {
         dst,
@@ -252,14 +280,13 @@ pub fn copy_page_range(
         src_mm,
         vma,
         cow: !vma.is_shared(),
-        wp: false,
         spare: None,
     };
     let (vma_start, vma_end) = vma.range();
     let mut from = vma_start;
     loop {
         match walk_pte_range(src, from, vma_end, &mut c) {
-            Ok(()) => break Ok(c.wp),
+            Ok(()) => break Ok(()),
             // A pinned page needs a copy: allocate it with no lock but
             // the mm locks held (it may reclaim), charged to the
             // forking task's memory cgroup, and go on from there (Linux
@@ -293,7 +320,6 @@ struct CopyRange<'a> {
     src_mm: &'a Mm,
     vma: &'a Vma,
     cow: bool,
-    wp: bool,
     /// A page for the next pinned page's copy
     spare: Option<crate::mm::alloc::folio::OwnedFrame>,
 }
@@ -338,7 +364,7 @@ impl PteWalk for CopyRange<'_> {
             if SwapEntry::is_swap_pte(se.load(Ordering::Acquire)) {
                 crate::mm::prepare_for_swap_entries(self.dst_mm);
             }
-            self.wp |= copy_pte(self.dst_mm, d.entry(a), se, self.cow).map_err(|_| CopyErr::Oom)?;
+            copy_pte(self.dst_mm, d.entry(a), se, self.cow).map_err(|_| CopyErr::Oom)?;
         }
         Ok(())
     }
@@ -389,16 +415,16 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
     }
     // The parent's entry with the child's page: its protection (a
     // protnone entry stays protnone), dirty and accessed bits
-    dp.store((pte & !paging::PTE_ADDR_MASK) | new, Ordering::Release);
+    dp.store(paging::pte_with_addr(pte, new), Ordering::Release);
 }
 
 /// Copy the parent PTE `sp` into the child's `dp` (Linux
 /// copy_present_pte / copy_nonpresent_pte), both PTE locks held; true
 /// if the parent's entry was write-protected
-fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<bool> {
+fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<()> {
     let mut pte = sp.load(Ordering::Acquire);
     if pte == 0 {
-        return Ok(false);
+        return Ok(());
     }
     if !paging::pte_present(pte) {
         if SwapEntry::is_swap_pte(pte) {
@@ -411,7 +437,7 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
             dp.store(pte, Ordering::Release);
             dst_mm.add_swap(1);
         }
-        return Ok(false);
+        return Ok(());
     }
     let mut child = pte;
     if cow {
@@ -442,5 +468,5 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
     }
     dp.store(child, Ordering::Release);
     dst_mm.add_rss(1);
-    Ok(child != pte && paging::pte_write(pte))
+    Ok(())
 }

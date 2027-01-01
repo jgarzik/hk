@@ -24,7 +24,7 @@ use crate::FRAME_ALLOCATOR;
 use crate::arch::{PageFlags, paging, phys_to_virt};
 use crate::fs::{File, FileRef};
 use crate::mm::alloc::page_alloc::Gfp;
-use crate::mm::pgtable::tlb::flush_tlb_page;
+use crate::mm::pgtable::tlb::{fix_spurious_fault, flush_tlb_page};
 use crate::mm::pgtable::{NoEntry, PgTables, Pte, PteTable};
 use crate::mm::{Mm, PAGE_SIZE, SwapEntry, VmaMap, page_align_down};
 use crate::util::error::KernelError;
@@ -331,21 +331,18 @@ fn fault(
         // (which allows this access): restore it, read-only, and retry
         // (a write then goes through do_wp_page; write implies read)
         let prot = (area.prot - Prot::WRITE) | Prot::READ;
-        let l = ptep.lock();
-        if l.set(addr, pte, paging::pte_modify(pte, prot)) {
-            flush_tlb_page(mm, addr);
-        }
-        drop(l);
+        // No CPU caches a translation that was not valid: no flush
+        ptep.lock().set(addr, pte, paging::pte_modify(pte, prot));
         return Ok(());
     }
     if paging::pte_present(pte) {
         if !paging::pte_young(pte) {
-            // Access Flag fault (arm64 AF cleared by LRU aging): restore young bit
+            // Access Flag fault (arm64 AF cleared by LRU aging): restore
+            // young bit. No flush: such an entry is never cached
             let l = ptep.lock();
             let cur = l.get(addr);
             if paging::pte_present(cur) && !paging::pte_young(cur) {
                 let _ = l.set(addr, cur, paging::pte_mkyoung(cur));
-                flush_tlb_page(mm, addr);
             }
             drop(l);
             return Ok(());
@@ -357,7 +354,7 @@ fn fault(
             return Err(VmFault::Segv);
         }
         // Spurious: another CPU resolved it, or a stale TLB entry
-        flush_tlb_page(mm, addr);
+        fix_spurious_fault(mm, addr);
         return Ok(());
     }
     // A swap slot, a file page or a new page: the reads may sleep, with
@@ -412,7 +409,7 @@ fn huge_fault(
         if access == Access::Exec && !paging::pte_exec(pmd) {
             return Some(Err(VmFault::Segv));
         }
-        flush_tlb_page(mm, addr);
+        fix_spurious_fault(mm, addr);
         return Some(Ok(()));
     }
     if pmd == 0 && area.thp {
@@ -649,9 +646,10 @@ fn do_fault(
     } else {
         area.prot
     };
-    // Held across the rmap add and the flush (Linux do_anonymous_page
-    // / finish_fault under the PTL): a reverse-map walk never sees the
-    // entry without its page's rmap
+    // Held across the rmap add (Linux do_anonymous_page / finish_fault
+    // under the PTL): a reverse-map walk never sees the entry without
+    // its page's rmap. No flush: the entry was not present, and no CPU
+    // caches that
     let l = ptep.lock();
     if !area.shared && mm.unstable() {
         drop(l);
@@ -673,7 +671,6 @@ fn do_fault(
     if !area.shared && !wp {
         set_exclusive(page);
     }
-    flush_tlb_page(mm, addr);
     drop(l);
     mm.add_rss(1);
     Ok(())
@@ -771,7 +768,6 @@ fn map_swap_page(
     } else {
         super::rmap::page_add_file_rmap(page);
     }
-    flush_tlb_page(mm, addr);
     mm.add_rss(1);
     mm.add_swap(-1);
     Ok(())
@@ -892,7 +888,10 @@ fn wp_locked(
             if !area.shared {
                 set_exclusive(old);
             }
-            flush_tlb_page(mm, addr);
+            // The same page with more rights: a CPU with the read-only
+            // translation faults, and its own fault drops it (Linux
+            // wp_page_reuse, ptep_set_access_flags)
+            fix_spurious_fault(mm, addr);
         }
         return Ok(changed);
     }
@@ -902,7 +901,7 @@ fn wp_locked(
     // SAFETY: the new frame is ours; `old` stays mapped and referenced
     unsafe { crate::mm::alloc::folio::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
     paging::sync_page(new_phys, paging::pte_exec(pte));
-    let entry = own((pte & !paging::PTE_ADDR_MASK) | new_phys);
+    let entry = own(paging::pte_with_addr(pte, new_phys));
     if !replace_pte(mm, &t, addr, pte, entry) {
         drop(t);
         return Ok(false);

@@ -11,8 +11,8 @@
 //!   mapped, split, cleared or given a new protection (Linux pmd_lock
 //!   without split PMD locks).
 //! - the PTE lock ([`table_lock`]; `pgtable::PteTable` holds it) of each PTE table
-//!   page, a lock word in its struct page (`Page.ptl`, Linux ptdesc
-//!   ptl): every software change of a 4KB entry, whatever the mmap_lock
+//!   page, a queued spin lock in its struct page (`Page.ptl`, Linux
+//!   ptdesc ptl): every software change of a 4KB entry, whatever the mmap_lock
 //!   mode, from reading the entry to the last change that depends on it
 //!   (break-before-make included). Range operations take it once per
 //!   table (`pagewalk::walk_pte_range`).
@@ -38,15 +38,14 @@
 //! (x86: IPIs): waiters spin with interrupts on (syscalls and faults
 //! run with them on) and answer the IPI, as in Linux.
 
-use core::sync::atomic::{AtomicU32, Ordering};
-
 use crate::mm::Mm;
 use crate::mm::alloc::page::Page;
 use crate::mm::alloc::sparse::phys_to_page;
+use crate::sync::qspinlock::QSpinLock;
 
 /// The PTE lock of a page-table page, held until dropped
 pub struct PteLock {
-    word: &'static AtomicU32,
+    lock: &'static QSpinLock,
 }
 
 /// Lockdep class shared by every PTE lock (one source location, like
@@ -61,7 +60,7 @@ fn class() -> &'static core::panic::Location<'static> {
 pub fn table_lock(table: u64) -> PteLock {
     let page: &'static Page =
         phys_to_page(crate::mm::PhysAddr::new(table)).expect("page table outside RAM");
-    let word = page.as_pgtable().ptl();
+    let lock = page.as_pgtable().ptl();
     // A spin lock like Linux spin_lock: no preemption, and in_atomic()
     // for what runs under it, so an allocation there never enters
     // direct reclaim (whose reverse-map walk takes PTE locks: this one
@@ -69,27 +68,22 @@ pub fn table_lock(table: u64) -> PteLock {
     preempt_disable();
     #[cfg(feature = "lockdep")]
     crate::sync::lockdep::acquire(
-        core::ptr::from_ref(word) as usize,
+        core::ptr::from_ref(lock) as usize,
         crate::sync::lockdep::Class::Kernel(class()),
         core::panic::Location::caller(),
         true,
     );
-    while word
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        while word.load(Ordering::Relaxed) != 0 {
-            core::hint::spin_loop();
-        }
-    }
-    PteLock { word }
+    lock.lock();
+    PteLock { lock }
 }
 
 impl Drop for PteLock {
     fn drop(&mut self) {
-        self.word.store(0, Ordering::Release);
+        // SAFETY: locked by `table_lock`, whose guard this is, with
+        // preemption off since: on this CPU
+        unsafe { self.lock.unlock() };
         #[cfg(feature = "lockdep")]
-        crate::sync::lockdep::release(core::ptr::from_ref(self.word) as usize);
+        crate::sync::lockdep::release(core::ptr::from_ref(self.lock) as usize);
         preempt_enable();
     }
 }

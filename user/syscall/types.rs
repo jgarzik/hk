@@ -601,6 +601,11 @@ pub const SA_RESTART: u64 = 0x10000000;
 pub const SA_NODEFER: u64 = 0x40000000;
 pub const SA_RESETHAND: u64 = 0x80000000;
 pub const SA_RESTORER: u64 = 0x04000000;
+/// No kernel supports it: sigaction gives it back cleared where unknown
+/// flags are dropped
+pub const SA_UNSUPPORTED: u64 = 0x400;
+/// si_addr keeps the tag in the address's top byte
+pub const SA_EXPOSE_TAGBITS: u64 = 0x800;
 
 // ============================================================================
 // UTS name structure

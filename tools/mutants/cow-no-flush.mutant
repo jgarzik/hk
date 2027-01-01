@@ -1,0 +1,7 @@
+# A copy-on-write break that does not flush: other threads go on reading
+# the page it replaced.
+scenario: x86_64
+fails: TLB_COW_THREADS
+file: kernel/mm/vma/fault.rs
+remove:     flush_tlb_page(mm, addr);
+full: true
