@@ -545,6 +545,8 @@ pub fn run_tests() {
     df_entry();
     #[cfg(target_arch = "x86_64")]
     bad_iret();
+    #[cfg(target_arch = "x86_64")]
+    mov_ss_db();
 }
 
 /// x86 ucontext: uc_mcontext.rip (uc_flags, uc_link, uc_stack, then
@@ -585,6 +587,45 @@ fn bad_iret() {
         pass(b"BAD_IRET");
     } else {
         fail_num(b"BAD_IRET:FAIL status ", i64::from(status));
+    }
+}
+
+/// MOV_SS_DB (CVE-2018-8897): `popfq` (TF=1) -> `mov ss` -> `syscall`
+/// delivers a deferred `#DB` at `syscall_entry` while CPL == 0 and user
+/// GS is still live. With `IST_DB` + paranoid GS handling, the kernel
+/// absorbs the entry `#DB`, completes `getpid`, and returns to Ring 3
+/// where the child dies of `SIGTRAP`.
+#[cfg(target_arch = "x86_64")]
+fn mov_ss_db() {
+    let pid = sys_fork();
+    if pid == 0 {
+        let mut r: u64;
+        // SAFETY: `mov ss` reloads the current valid user SS selector;
+        // `syscall` invokes read-only SYS_getpid (39).
+        unsafe {
+            core::arch::asm!(
+                "mov {ss_reg:x}, ss",
+                "mov eax, 39",
+                "pushfq",
+                "or qword ptr [rsp], 0x100",
+                "popfq",
+                "mov ss, {ss_reg:x}",
+                "syscall",
+                "nop",
+                ss_reg = out(reg) _,
+                out("rax") r,
+                out("rcx") _,
+                out("r11") _,
+            );
+        }
+        sys_exit(r & 0x7f);
+    }
+    let mut status: i32 = 0;
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
+    if r == pid && status & 0x7f == SIGTRAP as i32 {
+        pass(b"MOV_SS_DB");
+    } else {
+        fail_num(b"MOV_SS_DB:FAIL status ", i64::from(status));
     }
 }
 

@@ -281,13 +281,16 @@ impl LocalApic {
         (self.version() >> 16) & 0xFF
     }
 
-    /// Send an INIT IPI to another processor: asserted, then
-    /// deasserted (Linux wakeup_secondary_cpu_via_init)
+    /// Send an INIT IPI to another processor: asserted, then deasserted
+    /// in xAPIC mode (Intel SDM Vol. 3A 10.12.9 forbids INIT level
+    /// de-assert in x2APIC mode, where it raises #GP).
     pub fn send_init(&self, apic_id: u32) {
         self.icr(apic_id, ICR_INIT | ICR_LEVEL_ASSERT | ICR_TRIGGER_LEVEL);
         self.wait_icr_idle();
-        self.icr(apic_id, ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL);
-        self.wait_icr_idle();
+        if matches!(self.regs, Regs::Mmio(_)) {
+            self.icr(apic_id, ICR_INIT | ICR_LEVEL_DEASSERT | ICR_TRIGGER_LEVEL);
+            self.wait_icr_idle();
+        }
     }
 
     /// Send a Startup IPI (SIPI) to another processor

@@ -1672,14 +1672,6 @@ clocksource. Linux marks it unstable (check_system_tsc_reliable,
 mark_tsc_unstable, the clocksource watchdog) and falls back to HPET or
 the ACPI PM timer, which hk lacks.
 
-## `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` is not enforced
-
-**Location**: `task/prctl.rs` (`prctl_tsc`), `arch/x86_64/`
-
-`PR_SET_TSC` stores the preference and `PR_GET_TSC` reads it back, but
-`CR4.TSD` is never toggled on context switch (Linux `set_tsc_mode` /
-`switch_to_bitmap`), so `RDTSC` does not raise `SIGSEGV`.
-
 ## adjtimex does not steer the clock
 
 **Location**: `time/time_syscall.rs`, `time/mod.rs`

@@ -19,7 +19,9 @@
 //! tables come from a static pool (the frame allocator does not exist yet).
 
 use crate::arch::{IoremapOps, KmapOps};
-use crate::mm::pgtable::swapper::{idx, next, pa_symbol, set_direct_end, swapper, swapper_phys};
+use crate::mm::pgtable::swapper::{
+    ent, idx, next, pa_symbol, set_direct_end, swapper, swapper_phys, try_pool_page,
+};
 use crate::util::bitmap;
 
 use super::X86_64Arch;
@@ -128,6 +130,23 @@ fn direct_pages(ram: &dyn RamMap, gb: bool, cap: u64, mut page: impl FnMut(u64, 
     }
 }
 
+/// Descend one page-table level using the boot pool, returning `None` if the
+/// pool is exhausted (so `map_direct` caps cleanly instead of panicking).
+///
+/// # Safety
+/// `table` is a live boot page table during single-CPU early boot and `i < 512`.
+unsafe fn try_next(table: *mut RawPageTable, i: usize) -> Option<*mut RawPageTable> {
+    // SAFETY: caller guarantees `table` is live and `i < 512`.
+    unsafe {
+        let e = ent(table, i);
+        if !X86_64Arch::pte_present(*e) {
+            let pa = try_pool_page()?;
+            *e = X86_64Arch::mk_table(pa);
+        }
+        Some(phys_to_virt_table(X86_64Arch::pte_addr(*e)))
+    }
+}
+
 /// Direct map every 2MB chunk that holds RAM, with 1GB pages where a
 /// whole gigabyte is RAM and the CPU allows it. Past the page-table
 /// pool's reach nothing is mapped, and memblock drops that RAM
@@ -136,21 +155,30 @@ fn direct_pages(ram: &dyn RamMap, gb: bool, cap: u64, mut page: impl FnMut(u64, 
 /// # Safety
 /// As [`next`] for `pml4`.
 unsafe fn map_direct(pml4: *mut RawPageTable, ram: &dyn RamMap) {
-    // Each gigabyte may need a PD; keep a reserve for image and vmalloc
-    let cap = ((POOL_PAGES as u64 - 16) * SZ_1G).min(ram.top().next_multiple_of(SZ_2M));
+    let cap = ram.top().next_multiple_of(SZ_2M);
     let flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE;
     let mut end = 0;
+    let mut exhausted = false;
     direct_pages(ram, gbpages(), cap, |p, huge_gb| {
+        if exhausted {
+            return;
+        }
         let va = PAGE_OFFSET + p;
-        // SAFETY: `pml4` and the tables `next` returns are boot tables
-        // (this fn's contract, `next`'s), single CPU
+        // SAFETY: `pml4` and the tables `try_next` returns are boot tables
+        // (this fn's contract), single CPU
         unsafe {
-            let pdpt = next(pml4, idx(va, 39));
+            let Some(pdpt) = try_next(pml4, idx(va, 39)) else {
+                exhausted = true;
+                return;
+            };
             if huge_gb {
                 (*pdpt).entry_mut(idx(va, 30)).set(p, flags | PAGE_HUGE);
                 end = p + SZ_1G;
             } else {
-                let pd = next(pdpt, idx(va, 30));
+                let Some(pd) = try_next(pdpt, idx(va, 30)) else {
+                    exhausted = true;
+                    return;
+                };
                 (*pd).entry_mut(idx(va, 21)).set(p, flags | PAGE_HUGE);
                 end = p + SZ_2M;
             }
@@ -206,12 +234,12 @@ pub unsafe fn init() {
     // uses (nostack: no stack use; memory ordering kept, no nomem)
     unsafe {
         let pml4 = swapper();
-        map_direct(pml4, &BootRam);
+        // Map the kernel image and preallocate vmalloc/vmemmap PDPTs first
+        // so `map_direct` can safely consume any remaining pool pages.
         map_image(pml4);
-        // vmalloc/ioremap and vmemmap PDPTs: present before any address
-        // space copies the kernel half
         next(pml4, idx(VMALLOC_START, 39));
         next(pml4, idx(VMEMMAP_START, 39));
+        map_direct(pml4, &BootRam);
         core::arch::asm!("mov cr3, {}", in(reg) swapper_phys(), options(nostack));
     }
 }

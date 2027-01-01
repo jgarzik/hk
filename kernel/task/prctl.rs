@@ -233,8 +233,8 @@ fn prctl_tsc(
     if mode != PR_TSC_ENABLE && mode != PR_TSC_SIGSEGV {
         return Err(KernelError::InvalidArgument);
     }
-    // Stored only: CR4.TSD is not switched (BUGS.md)
     me.with_private_mut(|p| p.tsc_mode = mode as u8);
+    crate::arch::set_tsc_mode(mode == PR_TSC_SIGSEGV);
     Ok(0)
 }
 

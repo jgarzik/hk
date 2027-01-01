@@ -143,11 +143,13 @@ pub use x86_64::ptrace;
 // flush_thread, arch_exit_to_user_mode_work)
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::fpsimd::{
-    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, thread_switch,
+    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, set_tsc_mode,
+    thread_switch,
 };
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::process::{
-    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, thread_switch,
+    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, set_tsc_mode,
+    thread_switch,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -471,6 +473,7 @@ const _: () = {
     let _: unsafe fn(&crate::task::Task, Option<u64>) -> crate::util::error::KernelResult<()> =
         dup_thread;
     let _: fn(u32) = exit_to_user_mode_work;
+    let _: fn(bool) = set_tsc_mode;
 };
 
 bitflags! {

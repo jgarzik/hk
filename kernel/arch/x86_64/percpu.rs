@@ -167,17 +167,19 @@ pub fn init_bsp_late(apic_id: u32) {
 /// Initialize per-CPU data for an AP
 ///
 /// Called by the AP after it has set up its GDT and stack.
-/// Returns the CPU ID assigned to this AP.
-pub fn init_ap(apic_id: u32) -> u32 {
-    // Atomically claim the next CPU ID
-    let cpu_id = CPU_COUNT.fetch_add(1, Ordering::SeqCst);
+/// Initialize per-CPU data for an Application Processor `cpu_id`.
+///
+/// Uses the logical `cpu_id` assigned by the BSP before sending SIPI so a
+/// late AP wakeup can never collide on `CPU_COUNT` or reuse another CPU's TSS.
+pub fn init_ap(cpu_id: u32, apic_id: u32) -> u32 {
     assert!((cpu_id as usize) < NR_CPUS, "Too many CPUs");
+    CPU_COUNT.fetch_max(cpu_id + 1, Ordering::SeqCst);
 
     let percpu = get_percpu(cpu_id);
     percpu.init(cpu_id, apic_id);
 
     // Set GS base to point to our per-CPU data; no user GS base yet
-    // SAFETY: this CPU's block (the id claimed above) in the static
+    // SAFETY: this CPU's block (`cpu_id` assigned by the BSP) in the static
     // per-CPU array
     unsafe { set_gs_base(percpu.as_ptr() as u64) };
     write_user_gsbase(0);
@@ -269,6 +271,20 @@ const MSR_FS_BASE: u32 = 0xC0000100;
 /// `do_arch_prctl_64`, `putreg`)
 pub fn fs_base_ok(addr: u64) -> bool {
     addr < crate::arch::x86_64::paging::TASK_SIZE
+}
+
+/// Load the null selector into FS before writing `MSR_FS_BASE` (Linux
+/// `loadsegment(fs, 0)`): clears any non-null selector that would reload
+/// a descriptor base instead of using `MSR_FS_BASE`.
+pub fn load_user_fs_null() {
+    // SAFETY: loading null selector (0) into FS is always valid in 64-bit mode.
+    unsafe {
+        ::core::arch::asm!(
+            "mov fs, {0:x}",
+            in(reg) 0u32,
+            options(nostack, preserves_flags)
+        );
+    }
 }
 
 /// Set the FS base register (user TLS pointer)

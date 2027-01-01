@@ -46,9 +46,12 @@ __switch_to_asm:
     /* Load next task's RSP */
     movq    %rsi, %rsp
 
-    /* Kernel stack of entries from user mode (TSS.RSP0, top_of_stack) */
+    /* Kernel stack of entries from user mode (TSS.RSP0, top_of_stack).
+     * %rsp is 8 mod 16 after 6 pushes; align to 16 before `call` per SysV ABI. */
     movq    %rdx, %rdi
+    subq    $8, %rsp
     call    set_kernel_stack
+    addq    $8, %rsp
 
     /* Restore callee-saved registers from new stack */
     popq    %r15
@@ -76,9 +79,12 @@ __switch_to_asm_first:
     /* Load next task's RSP */
     movq    %rdi, %rsp
 
-    /* Kernel stack of entries from user mode (TSS.RSP0, top_of_stack) */
+    /* Kernel stack of entries from user mode (TSS.RSP0, top_of_stack).
+     * %rsp is 8 mod 16; align to 16 before `call` per SysV ABI. */
     movq    %rsi, %rdi
+    subq    $8, %rsp
     call    set_kernel_stack
+    addq    $8, %rsp
 
     /* Restore callee-saved registers from new stack */
     popq    %r15

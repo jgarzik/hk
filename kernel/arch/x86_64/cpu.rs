@@ -16,13 +16,15 @@ use ::core::sync::atomic::Ordering;
 
 /// IST indices (1-based as used in IDT): the exceptions that must not
 /// run on the interrupted stack (it may be the one that overflowed, or
-/// not yet the kernel's: Linux DOUBLE_FAULT_STACK, NMI_STACK, MCE_STACK)
+/// not yet the kernel's: Linux DOUBLE_FAULT_STACK, NMI_STACK, MCE_STACK,
+/// DB_STACK)
 pub const IST_DOUBLE_FAULT: u8 = 1;
 pub const IST_NMI: u8 = 2;
 pub const IST_MCE: u8 = 3;
+pub const IST_DB: u8 = 4;
 
 /// IST stacks per CPU (one per index above)
-const IST_COUNT: usize = 3;
+const IST_COUNT: usize = 4;
 
 pub(crate) use super::msr::cpuid;
 use super::msr::{rdmsr, wrmsr};
@@ -313,15 +315,17 @@ pub fn init_gdt() {
     });
     set_ist(0, tops);
     load_tables(0);
-    // FS and GS hold the kernel data selector (their bases are set by
-    // MSR later: GS is the per-CPU base, FS the user TLS)
-    // SAFETY: `KERNEL_DATA_SELECTOR` is a valid ring-0 data segment in the
-    // GDT just loaded by `load_tables(0)`.
+    // Clear FS and GS selectors to null in 64-bit mode (their bases are set
+    // by MSR later: GS is the per-CPU base, FS the user TLS; leaving DPL=0
+    // KERNEL_DATA_SELECTOR in user-visible segment regs breaks user code
+    // saving/restoring them).
+    // SAFETY: loading the null selector (0) into FS and GS is always valid
+    // in 64-bit mode.
     unsafe {
         ::core::arch::asm!(
-            "mov fs, {ds:x}",
-            "mov gs, {ds:x}",
-            ds = in(reg) u32::from(KERNEL_DATA_SELECTOR),
+            "mov fs, {zero:x}",
+            "mov gs, {zero:x}",
+            zero = in(reg) 0u32,
             options(nostack, preserves_flags)
         );
     }
@@ -372,18 +376,21 @@ unsafe fn load_gdt_raw(limit: u16, base: u64) {
             options(nostack)
         );
 
-        // Reload segment registers
+        // Reload segment registers: null selector in DS/ES (64-bit mode
+        // ignores their base/limit, and Ring 3 must not inherit DPL=0
+        // KERNEL_DATA_SELECTOR), KERNEL_DATA_SELECTOR in SS.
         ::core::arch::asm!(
             "push {cs}",
             "lea {tmp}, [rip + 2f]",
             "push {tmp}",
             "retfq",
             "2:",
-            "mov ds, {ds:x}",
-            "mov es, {ds:x}",
+            "mov ds, {zero:x}",
+            "mov es, {zero:x}",
             "mov ss, {ds:x}",
             cs = in(reg) u64::from(KERNEL_CODE_SELECTOR),
             ds = in(reg) u32::from(KERNEL_DATA_SELECTOR),
+            zero = in(reg) 0u32,
             // Written before `ds` is read: a register of its own
             tmp = out(reg) _,
             options(preserves_flags)

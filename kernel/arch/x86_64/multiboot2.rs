@@ -169,7 +169,12 @@ pub fn get_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
     let width = le32(t, 20)?;
     let height = le32(t, 24)?;
     let (bpp, fb_type) = (*t.get(28)?, *t.get(29)?);
-    if fb_type != FRAMEBUFFER_TYPE_RGB {
+    if fb_type != FRAMEBUFFER_TYPE_RGB || addr == 0 || width == 0 || height == 0 || pitch == 0 {
+        return None;
+    }
+    let bytes_per_pixel = u64::from(bpp / 8);
+    let min_pitch = u64::from(width).checked_mul(bytes_per_pixel)?;
+    if bytes_per_pixel == 0 || u64::from(pitch) < min_pitch {
         return None;
     }
     let color = t.get(32..38)?;
@@ -201,7 +206,8 @@ pub fn get_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
         );
         return None;
     };
-    let size = u64::from(pitch) * u64::from(height);
+    let size = u64::from(pitch).checked_mul(u64::from(height))?;
+    addr.checked_add(size)?;
     Some(FramebufferInfo::new(
         addr, size, width, height, pitch, format,
     ))

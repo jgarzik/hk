@@ -162,7 +162,7 @@ macro_rules! idt_stub {
 
 // Exceptions (Linux idtentry; err = 1: the CPU pushes an error code)
 idt_stub!(exception_handler_0, 0, 0, idt_common); // Divide Error
-idt_stub!(exception_handler_1, 1, 0, idt_common); // Debug
+idt_stub!(exception_handler_1, 1, 0, db_common); // Debug (IST_DB, CVE-2018-8897)
 idt_stub!(exception_handler_2, 2, 0, paranoid_common); // NMI
 idt_stub!(exception_handler_3, 3, 0, idt_common); // Breakpoint
 idt_stub!(exception_handler_4, 4, 0, idt_common); // Overflow
@@ -259,6 +259,44 @@ pub fn vector_stub(vector: u8) -> u64 {
     (&raw const idt_vector_stubs) as u64 + u64::from(vector) * 16
 }
 
+/// Debug exception (#DB, vector 1) entry on `IST_DB` (mitigating
+/// CVE-2018-8897: `mov ss; syscall` delivers #DB at `syscall_entry` with
+/// CPL=0, attacker RSP, and user GS base):
+/// - If from Ring 0 (`CS & 3 == 0`), stay on `IST_DB` and use
+///   `paranoid_common` (checks `MSR_GS_BASE` sign bit, keeps IRQs off,
+///   skips `exit_to_user_mode`).
+/// - If from Ring 3 (`CS & 3 == 3`), `swapgs`, copy the 7-qword entry
+///   frame off `IST_DB` onto the task's normal kernel stack
+///   (`gs:[top_of_stack]`), and continue in `idt_common_post_swapgs` so
+///   `SIGTRAP` delivery and `exit_to_user_mode` run off the IST stack.
+///
+/// # Safety
+/// Only jumped to from `exception_handler_1` via the `IST_DB` IDT gate.
+#[unsafe(naked)]
+unsafe extern "C" fn db_common() {
+    core::arch::naked_asm!(
+        "test byte ptr [rsp + 24], 3",
+        "jz {paranoid}",
+        "swapgs",
+        "push rax",
+        "mov rax, rsp",
+        "mov rsp, gs:[{top}]",
+        "push qword ptr [rax + 56]",
+        "push qword ptr [rax + 48]",
+        "push qword ptr [rax + 40]",
+        "push qword ptr [rax + 32]",
+        "push qword ptr [rax + 24]",
+        "push qword ptr [rax + 16]",
+        "push qword ptr [rax + 8]",
+        "mov rax, [rax]",
+        "mov edi, 1",
+        "jmp {post_swapgs}",
+        paranoid = sym paranoid_common,
+        top = const core::mem::offset_of!(ArchPerCpu, top_of_stack),
+        post_swapgs = sym idt_common_post_swapgs,
+    );
+}
+
 /// Common IDT entry: interrupts are off (interrupt gates); from user
 /// mode (saved CS RPL 3) the kernel GS base comes first. Stack on entry:
 /// [rdi, orig_ax, ip, cs, flags, sp, ss]; edi = vector.
@@ -272,6 +310,20 @@ unsafe extern "C" fn idt_common() {
         "jz 1f",
         "swapgs",
         "1:",
+        "jmp {post_swapgs}",
+        post_swapgs = sym idt_common_post_swapgs,
+    );
+}
+
+/// Continuation of `idt_common` (and Ring 3 `db_common`) once the kernel
+/// GS base is active and the 7-qword stub frame is on the task's kernel
+/// stack.
+///
+/// # Safety
+/// Only jumped to from `idt_common` or `db_common`.
+#[unsafe(naked)]
+unsafe extern "C" fn idt_common_post_swapgs() {
+    core::arch::naked_asm!(
         // Interrupt gates leave DF and AC as the interrupted code had
         // them (user `std`/`stac`): forward string instructions, SMAP in
         // force (Linux error_entry: cld, ASM_CLAC)

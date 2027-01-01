@@ -11,21 +11,22 @@ pub fn clock_freq() -> u64 {
     hz()
 }
 
-/// Read the current TSC value (ordered with `lfence`, Linux `rdtsc_ordered`).
+/// Read the current TSC value using `rdtscp`, which is architecturally
+/// ordered with respect to prior loads on both Intel and pre-Zen3 AMD CPUs
+/// (`cpu::check_cpu_features` mandates `RDTSCP` at boot).
 #[inline]
 pub fn read_tsc() -> u64 {
     let low: u32;
     let high: u32;
-    // SAFETY: `lfence; rdtsc` is an architectural timestamp counter read
-    // with no memory side effects.
+    // SAFETY: `rdtscp` is verified present in `cpu::check_cpu_features` and
+    // reads the timestamp counter (and `IA32_TSC_AUX` into ecx) with no
+    // memory side effects.
     unsafe {
-        // lfence: not before earlier loads (Linux rdtsc_ordered), so
-        // a timekeeper read never sees a count older than its base
         ::core::arch::asm!(
-            "lfence",
-            "rdtsc",
+            "rdtscp",
             out("eax") low,
             out("edx") high,
+            out("ecx") _,
             options(nostack, preserves_flags)
         );
     }

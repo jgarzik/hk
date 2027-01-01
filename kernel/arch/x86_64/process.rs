@@ -9,7 +9,37 @@ use super::percpu::{
 use crate::task::current::current;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
-use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+
+/// CR4.TSD (Time Stamp Disable): Ring 3 `rdtsc`/`rdtscp` raises #GP -> SIGSEGV
+const CR4_TSD: u64 = 1 << 2;
+
+/// Toggle `CR4.TSD` on this CPU to enforce `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)`.
+fn write_cr4_tsd(disable: bool) {
+    // SAFETY: updating only `CR4.TSD` (bit 2) toggles Ring 3 access to
+    // `rdtsc`/`rdtscp` without affecting kernel execution or paging.
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+        if disable {
+            cr4 |= CR4_TSD;
+        } else {
+            cr4 &= !CR4_TSD;
+        }
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack));
+    }
+}
+
+/// Apply `PR_SET_TSC` mode to the current task and CPU (`CR4.TSD`).
+pub fn set_tsc_mode(sigsegv: bool) {
+    let _irq = crate::sync::local_irq_guard();
+    let me = current();
+    let prev = me.thread.tsc_disabled();
+    if prev != sigsegv {
+        me.thread.set_tsc_disabled(sigsegv);
+        write_cr4_tsd(sigsegv);
+    }
+}
 
 /// arch_prctl(code, addr): architecture-specific thread state
 ///
@@ -35,6 +65,7 @@ pub fn sys_arch_prctl(code: i32, addr: u64) -> KernelResult<i64> {
             if !percpu::fs_base_ok(addr) {
                 return Err(KernelError::NotPermitted);
             }
+            percpu::load_user_fs_null();
             current().thread.set_fsbase(addr);
             write_fs_base(addr);
             Ok(0)
@@ -143,6 +174,8 @@ pub struct ThreadStruct {
     /// User GS base (`ARCH_SET_GS`, `mov gs`), saved on switch-out and
     /// loaded on switch-in; inherited across fork, cleared on exec.
     gsbase: AtomicU64,
+    /// `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` active (`CR4.TSD` set while running).
+    tsc_disabled: AtomicBool,
 }
 
 impl ThreadStruct {
@@ -152,6 +185,7 @@ impl ThreadStruct {
             iopl_emul: AtomicU8::new(0),
             fsbase: AtomicU64::new(0),
             gsbase: AtomicU64::new(0),
+            tsc_disabled: AtomicBool::new(false),
         }
     }
 
@@ -190,11 +224,24 @@ impl ThreadStruct {
     pub fn set_gsbase(&self, base: u64) {
         self.gsbase.store(base, Ordering::Relaxed);
     }
+
+    /// True if `CR4.TSD` must be set while this task runs (`PR_TSC_SIGSEGV`).
+    #[inline]
+    pub fn tsc_disabled(&self) -> bool {
+        self.tsc_disabled.load(Ordering::Relaxed)
+    }
+
+    /// Set whether `CR4.TSD` is enabled for this task.
+    #[inline]
+    pub fn set_tsc_disabled(&self, disabled: bool) {
+        self.tsc_disabled.store(disabled, Ordering::Relaxed);
+    }
 }
 
 /// The arch part of a context switch (Linux `__switch_to`): save the
 /// outgoing user task's live FS and GS bases (user code may have changed
-/// them without a syscall) and load `next`'s.
+/// them without a syscall), load `next`'s, and update `CR4.TSD` if the
+/// `PR_SET_TSC` mode differs.
 ///
 /// # Safety
 /// Interrupts are off, `current` is the outgoing task, and the switch to
@@ -207,11 +254,16 @@ pub unsafe fn thread_switch(next: &crate::task::Task) {
     }
     write_fs_base(next.thread.fsbase());
     percpu::write_user_gsbase(next.thread.gsbase());
+    let prev_tsd = prev.thread.tsc_disabled();
+    let next_tsd = next.thread.tsc_disabled();
+    if prev_tsd != next_tsd {
+        write_cr4_tsd(next_tsd);
+    }
 }
 
 /// A fork/clone child's thread state: inherit `iopl_emul`, user FS base
-/// (or set it from `CLONE_SETTLS`), and user GS base; the FP state goes
-/// below its pt_regs (`fpu::save_for_clone_child`).
+/// (or set it from `CLONE_SETTLS`), user GS base, and `PR_SET_TSC` mode;
+/// the FP state goes below its pt_regs (`fpu::save_for_clone_child`).
 ///
 /// # Safety
 /// `child` was made by the running task and has not run.
@@ -225,9 +277,11 @@ pub unsafe fn dup_thread(child: &crate::task::Task, tls: Option<u64>) -> KernelR
         }
         None => read_fs_base(),
     };
+    let me = current();
     child.thread.set_fsbase(fsbase);
     child.thread.set_gsbase(percpu::read_user_gsbase());
-    child.thread.set_iopl_emul(current().thread.iopl_emul());
+    child.thread.set_iopl_emul(me.thread.iopl_emul());
+    child.thread.set_tsc_disabled(me.thread.tsc_disabled());
     Ok(())
 }
 
@@ -239,6 +293,7 @@ pub fn flush_thread() {
     let me = current();
     me.thread.set_fsbase(0);
     me.thread.set_gsbase(0);
+    percpu::load_user_fs_null();
     write_fs_base(0);
     percpu::load_user_gs_null();
     percpu::write_user_gsbase(0);

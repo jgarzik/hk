@@ -145,9 +145,11 @@ fn populate_idt(idt: &mut [IdtEntry; IDT_ENTRIES]) {
             entry::exception_handler_0 as *const () as u64,
             GATE_INTERRUPT,
         );
-        idt[1].set_handler(
+        // #DB uses IST_DB to defend against CVE-2018-8897 (mov ss; syscall)
+        idt[1].set_handler_with_ist(
             entry::exception_handler_1 as *const () as u64,
             GATE_INTERRUPT,
+            super::cpu::IST_DB,
         );
         // NMI uses IST2 for safety
         idt[2].set_handler_with_ist(
@@ -473,46 +475,76 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
 
     // Page faults: demand paging, copy-on-write, swap-in (mm/vma/fault.rs)
     if vector == 14 {
-        // CR2 is read: interrupts back on if the faulting context had
-        // them (Linux do_user_addr_fault), so a fault that sleeps (the
-        // mmap_lock, file I/O) does not hold them off
-        if rflags & 0x200 != 0 {
-            enable();
-        }
-        let Err(err) = handle_page_fault(error_code, cr2) else {
-            return; // resolved: retry the access
-        };
-        // Error code bit 2: user mode access
-        if error_code & 4 != 0 {
-            // Error code bit 3: reserved bit violation
-            let bus = error_code & 8 != 0 || err == VmFault::Bus;
-            enable();
-            if err == VmFault::Oom {
-                crate::mm::vma::fault::pagefault_out_of_memory();
+        let user = error_code & 4 != 0;
+        // Kernel SMEP (instruction fetch) or SMAP (user-address access with
+        // RFLAGS.AC == 0) violation must die immediately; calling
+        // handle_mm_fault on a present user page would return Ok(()) and
+        // cause an infinite #PF hard lockup.
+        let smep_violation = !user && (error_code & 0x10 != 0);
+        let smap_violation = !user
+            && cr2 < super::paging::TASK_SIZE
+            && super::uaccess::SMAP_ON.is_enabled()
+            && (rflags & (1 << 18) == 0);
+        if !smep_violation && !smap_violation {
+            // CR2 is read: interrupts back on if the faulting context had
+            // them (Linux do_user_addr_fault), so a fault that sleeps (the
+            // mmap_lock, file I/O) does not hold them off
+            if rflags & 0x200 != 0 {
+                enable();
+            }
+            let Err(err) = handle_page_fault(error_code, cr2) else {
+                return; // resolved: retry the access
+            };
+            // Error code bit 2: user mode access
+            if user {
+                // Error code bit 3: reserved bit violation
+                let bus = error_code & 8 != 0 || err == VmFault::Bus;
+                enable();
+                if err == VmFault::Oom {
+                    crate::mm::vma::fault::pagefault_out_of_memory();
+                    return;
+                }
+                let (sig, code) = if bus {
+                    (crate::signal::SIGBUS, si_code::BUS_ADRERR)
+                } else {
+                    (crate::signal::SIGSEGV, crate::signal::segv_code(cr2))
+                };
+                let trap = TrapSet::All(Trap {
+                    trapno: 14,
+                    error: pf_signal_error(cr2, error_code),
+                    addr: cr2,
+                });
+                user_fault(uframe, sig, code, cr2, trap);
                 return;
             }
-            let (sig, code) = if bus {
-                (crate::signal::SIGBUS, si_code::BUS_ADRERR)
-            } else {
-                (crate::signal::SIGSEGV, crate::signal::segv_code(cr2))
-            };
-            let trap = TrapSet::All(Trap {
-                trapno: 14,
-                error: pf_signal_error(cr2, error_code),
-                addr: cr2,
-            });
-            user_fault(uframe, sig, code, cr2, trap);
-            return;
-        }
-        // Kernel-mode fault inside a user-copy routine (out of memory
-        // included, Linux kernelmode_fixup_or_oops): resume at its
-        // fixup, which reports the uncopied bytes (-> EFAULT)
-        if let Some(fixup) = super::uaccess::uaccess_fixup(rip) {
-            // SAFETY: a field store
-            unsafe { uframe.with(|r| r.rip = fixup) };
-            return;
+            // Kernel-mode fault inside a user-copy routine (out of memory
+            // included, Linux kernelmode_fixup_or_oops): resume at its
+            // fixup, which reports the uncopied bytes (-> EFAULT)
+            if let Some(fixup) = super::uaccess::uaccess_fixup(rip) {
+                // SAFETY: a field store
+                unsafe { uframe.with(|r| r.rip = fixup) };
+                return;
+            }
+            // Disable interrupts again before falling through to fatal handler
+            <super::X86_64Arch as crate::arch::CpuOps>::disable_interrupts();
         }
         // Kernel mode fault - fall through to fatal handler
+    }
+
+    // Kernel-mode #DB on IST_DB (Linux exc_debug_kernel): clear DR6, and
+    // absorb a deferred single-step trap from `mov ss; syscall` landing at
+    // `syscall_entry` (CVE-2018-8897).
+    if vector == 1 && cs & 3 == 0 {
+        const DR6_RESERVED: u64 = 0xffff_0ff0;
+        // SAFETY: resetting DR6 in the #DB handler clears sticky status bits.
+        unsafe {
+            ::core::arch::asm!("mov dr6, {}", in(reg) DR6_RESERVED, options(nomem, nostack, preserves_flags));
+        }
+        if rip == super::entry::syscall_entry as *const () as u64 {
+            // SAFETY: clearing TF in the saved frame prevents re-trapping.
+            unsafe { uframe.with(|r| r.rflags &= !(1 << 8)) };
+            return;
+        }
     }
 
     // An NMI in user mode is not the task's doing: nothing to deliver
@@ -528,10 +560,21 @@ fn handle_exception(uframe: &UserFrame, vector: u64) {
         use crate::signal::{SIGBUS, SIGFPE, SIGILL, SIGSEGV, SIGTRAP};
         // Linux arch/x86/kernel/traps.c: signal, si_code, si_addr
         let (sig, code, addr) = match vector {
-            0 => (SIGFPE, si_code::FPE_INTDIV, rip),    // #DE
-            1 => (SIGTRAP, si_code::TRAP_TRACE, rip),   // #DB
-            3 => (SIGTRAP, si_code::SI_KERNEL, 0),      // #BP (int3)
-            6 => (SIGILL, si_code::ILL_ILLOPN, rip),    // #UD
+            0 => (SIGFPE, si_code::FPE_INTDIV, rip), // #DE
+            1 => {
+                const DR6_RESERVED: u64 = 0xffff_0ff0;
+                // SAFETY: clearing sticky DR6 status bits on user #DB.
+                unsafe {
+                    ::core::arch::asm!(
+                        "mov dr6, {}",
+                        in(reg) DR6_RESERVED,
+                        options(nomem, nostack, preserves_flags)
+                    );
+                }
+                (SIGTRAP, si_code::TRAP_TRACE, rip)
+            } // #DB
+            3 => (SIGTRAP, si_code::SI_KERNEL, 0),   // #BP (int3)
+            6 => (SIGILL, si_code::ILL_ILLOPN, rip), // #UD
             11 | 12 => (SIGBUS, si_code::SI_KERNEL, 0), // #NP, #SS
             16 | 19 => {
                 // #MF, #XM: code from the unmasked exception flags
@@ -760,6 +803,10 @@ fn irq_stack_next(stack: &core::ops::Range<u64>) -> Option<core::ops::Range<u64>
 /// faults are disabled (a spinlock is held: the copy's fixup reports
 /// EFAULT). Kernel-half addresses are never resolved.
 fn handle_page_fault(ec: u64, addr: u64) -> Result<(), VmFault> {
+    if ec & 8 != 0 {
+        // Reserved-bit violation (PF_RSVD): never treat as spurious demand fault
+        return Err(VmFault::Bus);
+    }
     let user = ec & 4 != 0;
     if addr >= crate::arch::x86_64::paging::TASK_SIZE || (!user && pagefault_disabled()) {
         return Err(VmFault::Segv);

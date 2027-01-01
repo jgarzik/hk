@@ -636,12 +636,55 @@ fn test_tsc_mode() {
         return;
     }
 
-    // Set back to ENABLE
+    // Verify PR_TSC_SIGSEGV actually faults RDTSC with SIGSEGV (including
+    // after a context switch via sched_yield)
+    let pid = sys_fork();
+    if pid == 0 {
+        // Inherited PR_TSC_SIGSEGV across fork; yield to exercise switch_to
+        let _ = hk_syscall::sys_sched_yield();
+        let lo: u32;
+        let hi: u32;
+        // SAFETY: RDTSC is a read-only counter instruction expected to
+        // raise #GP -> SIGSEGV when CR4.TSD is set.
+        unsafe {
+            core::arch::asm!(
+                "rdtsc",
+                out("eax") lo,
+                out("edx") hi,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        let _ = (lo, hi);
+        sys_exit(0);
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    if (st & 0x7f) != 11 {
+        print(b"PRCTL_TSC:FAIL: child did not die with SIGSEGV, st=");
+        print_num(i64::from(st));
+        println(b"");
+        let _ = sys_prctl(PR_SET_TSC, PR_TSC_ENABLE as u64, 0, 0, 0);
+        return;
+    }
+
+    // Set back to ENABLE and confirm RDTSC succeeds again
     let ret = sys_prctl(PR_SET_TSC, PR_TSC_ENABLE as u64, 0, 0, 0);
     if ret != 0 {
         fail_num(b"PRCTL_TSC:FAIL: set ENABLE returned ", ret);
         return;
     }
+    let lo: u32;
+    let hi: u32;
+    // SAFETY: RDTSC is re-enabled via PR_TSC_ENABLE.
+    unsafe {
+        core::arch::asm!(
+            "rdtsc",
+            out("eax") lo,
+            out("edx") hi,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let _ = (lo, hi);
 
     pass(b"PRCTL_TSC");
 }
