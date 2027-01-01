@@ -103,6 +103,10 @@ impl crate::arch::TlbOps for super::X86_64Arch {
     #[inline]
     fn fix_spurious_fault(_ctx: &Self::ArchCtx, _va: u64) {}
 
+    /// Not worth an IPI: a switch of address space drops it soon
+    #[inline]
+    fn flush_young(_ctx: &Self::ArchCtx, _va: u64) {}
+
     #[inline]
     fn flush_kernel_range(start: u64, end: u64) -> bool {
         flush_kernel_range(start, end)

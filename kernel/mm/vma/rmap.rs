@@ -233,7 +233,7 @@ pub unsafe fn folio_referenced_anon(phys: u64) -> (usize, bool) {
             return false;
         }
         if clear_young_one(t.entry(addr), pte, phys) {
-            crate::mm::pgtable::tlb::flush_tlb_page(mm, addr);
+            crate::mm::pgtable::tlb::flush_tlb_young(mm, addr);
             referenced += 1;
         }
         true
@@ -284,7 +284,7 @@ pub fn folio_referenced_file(
             break;
         }
         if clear_young_one(t.entry(addr), pte, phys) {
-            crate::mm::pgtable::tlb::flush_tlb_page(&mm, addr);
+            crate::mm::pgtable::tlb::flush_tlb_young(&mm, addr);
             referenced += 1;
             if snap.exec {
                 exec = true;

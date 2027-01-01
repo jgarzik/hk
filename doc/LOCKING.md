@@ -2612,7 +2612,10 @@ pub struct Zone {
     `opts.ignore_references` (`MADV_PAGEOUT`) uniformly for anon, shmem,
     and file pages; otherwise checks PTE accessed bits
     (`folio_referenced_anon`: `AnonVmaRoot.rwsem` read -> PTE lock;
-    `folio_referenced_file`: `i_mmap` read -> PTE lock).
+    `folio_referenced_file`: `i_mmap` read -> PTE lock). A bit cleared
+    is not flushed from the TLB on x86, and not waited for on arm64
+    (`flush_tlb_young`, Linux ptep_clear_flush_young): a CPU that keeps
+    the translation may make a page in use look idle, no more.
   - Unmap (`try_to_unmap` / `try_to_unmap_file`): anon allocates a swap
     slot and inserts into the swap cache (`add_to_swap`: cache lock, then
     slot counts) before replacing PTEs with swap entries; file and shmem

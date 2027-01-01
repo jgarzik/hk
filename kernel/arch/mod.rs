@@ -429,6 +429,11 @@ pub mod tlb {
     }
 
     #[inline]
+    pub fn flush_young(ctx: &ArchCtx, va: u64) {
+        <CurrentArch as TlbOps>::flush_young(ctx, va);
+    }
+
+    #[inline]
     pub fn flush_kernel_range(start: u64, end: u64) -> bool {
         <CurrentArch as TlbOps>::flush_kernel_range(start, end)
     }
@@ -854,6 +859,12 @@ pub trait TlbOps {
     /// fault itself did not (Linux flush_tlb_fix_spurious_fault). Another
     /// CPU's goes when it faults there.
     fn fix_spurious_fault(ctx: &Self::ArchCtx, va: u64);
+
+    /// The entry for `va` of `ctx`'s address space lost its accessed bit,
+    /// nothing else (the flush of Linux ptep_clear_flush_young). A CPU
+    /// that keeps the translation does not set the bit again, so the page
+    /// may look idle: that is all, so nothing need be waited for.
+    fn flush_young(ctx: &Self::ArchCtx, va: u64);
 
     /// Hardware-broadcast flush of kernel range `[start, end)`; returns `true`
     /// if handled in hardware, `false` if IPI shootdown is required.

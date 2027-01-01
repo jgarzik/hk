@@ -174,6 +174,18 @@ pub fn fix_spurious_fault(ctx: &ArchCtx, va: u64) {
     unsafe { asm!("dsb nshst", "tlbi vale1, {}", "dsb nsh", "isb", in(reg) op, options(nostack)) };
 }
 
+/// Broadcast-invalidate the last-level translation of `va` in the address
+/// space of `ctx`, and do not wait for it: the next barrier of a switch
+/// does (Linux __ptep_clear_flush_young, TLBF_NOSYNC)
+fn flush_young(ctx: &ArchCtx, va: u64) {
+    // As in `flush_mm_range`: the entry's store before the ASID is read
+    // SAFETY: memory barrier only
+    unsafe { asm!("dsb ish", options(nostack)) };
+    let op = ctx.asid() | tlbi_va(va);
+    // SAFETY: TLB maintenance only
+    unsafe { asm!("tlbi vale1is, {}", in(reg) op, options(nostack)) };
+}
+
 /// Broadcast-invalidate every user translation of an address space (its
 /// ASID; Linux flush_tlb_mm)
 fn flush_mm(ctx: &ArchCtx) {
@@ -317,6 +329,11 @@ impl crate::arch::TlbOps for super::Aarch64Arch {
     #[inline]
     fn fix_spurious_fault(ctx: &Self::ArchCtx, va: u64) {
         fix_spurious_fault(ctx, va);
+    }
+
+    #[inline]
+    fn flush_young(ctx: &Self::ArchCtx, va: u64) {
+        flush_young(ctx, va);
     }
 
     #[inline]

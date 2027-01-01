@@ -203,6 +203,13 @@ pub fn fix_spurious_fault(mm: &Mm, va: u64) {
     arch::fix_spurious_fault(&mm.context().arch, va);
 }
 
+/// The entry for `va` of `mm` lost its accessed bit, and nothing else
+/// (Linux ptep_clear_flush_young): a hint, complete at some later time,
+/// or nothing at all (x86)
+pub fn flush_tlb_young(mm: &Mm, va: u64) {
+    arch::flush_young(&mm.context().arch, va);
+}
+
 /// Flush all of `mm`, paging-structure caches included
 pub fn flush_tlb_mm(mm: &Mm) {
     flush_tlb_mm_range(mm, 0, FLUSH_ALL, PAGE_SHIFT, true);

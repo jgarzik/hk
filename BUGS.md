@@ -1369,9 +1369,9 @@ skips its `/proc/self/mem` writes when the open fails.
 
 Found by reading against Linux; not reproduced unless noted.
 
-- **Flushes Linux batches or skips**: reclaim once per page, both for
-  cleared young bits (`mm/vma/rmap.rs` `clear_young_one`; none on x86 in Linux)
-  and for unmapped pages (`try_to_unmap`; Linux TTU_BATCH_FLUSH).
+- **Reclaim flushes the TLB once per unmapped page** (`mm/vma/rmap.rs`
+  `try_to_unmap`, `try_to_unmap_file`), an IPI each on x86; Linux
+  batches them (TTU_BATCH_FLUSH).
 - **No kernel page-table isolation** (Meltdown; Linux pti.c,
   entry_64.S): kernel memory is mapped while user code runs. Haswell
   is affected. Needs a second top-level table and entry trampolines,
