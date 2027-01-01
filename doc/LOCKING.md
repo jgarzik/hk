@@ -2225,9 +2225,10 @@ pub struct Zone {
   them). Readers: /proc (maps, cmdline, environ, status figures),
   mincore, msync, populate, get_mempolicy MPOL_F_ADDR and the
   futex node lookup (`Vma.mempolicy`, which mbind sets under it for
-  writing), remote reads (ptrace PEEK,
-  process_vm_readv), `segv_code`; every other user, the fault path
-  included, takes it for writing. `dup_mm` holds the parent's mm lock for writing while
+  writing), remote access (ptrace PEEK and POKE, process_vm_*),
+  `segv_code`, and what changes page tables but no VMA: faults
+  (writing only to grow a stack) and madvise advice that leaves the
+  VMAs as they are; every other user takes it for writing. `dup_mm` holds the parent's mm lock for writing while
   it copies VMAs and page tables, and the child's for writing nested
   in it (Linux dup_mmap's mmap_write_lock_nested: the child is
   reachable by no one else, so it never waits; its tables are borrowed

@@ -205,9 +205,10 @@ impl UserPteOps for X86_64Arch {
 
     #[cfg(feature = "mmcheck")]
     #[inline]
-    fn pte_global(_e: Pte) -> bool {
-        // CR4.PGE is off and user entries never set G
-        false
+    fn pte_global(e: Pte) -> bool {
+        // CR4.PGE is on (the kernel image and direct map use G): a user
+        // entry with it would outlive a CR3 switch
+        e.0 & PAGE_GLOBAL != 0
     }
 
     #[inline]

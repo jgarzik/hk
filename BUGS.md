@@ -22,6 +22,13 @@ infallible, so each one is investigated, not written off.
   pollable operations go to io-wq. A fix would not count
   `pf::IO_WORKER` tasks in `quick`.
 
+- **Tests that fail on Linux 7.0** and pass on 6.8 and hk, seen with
+  `make check-linux` on a host whose own kernel is 7.0 (not looked
+  into: a changed rule to follow, or a test that assumes too much):
+  DEVTMPFS_TMPFS (size dropped), VFAT_SWAPFILE_IO (swapon is EINVAL)
+  and with it VFAT_SWAPON_FULL, UNIX_GC_DGRAM, UNIX_GC_STREAM_OOB and
+  UNIX_GC_LISTENER (not all freed), NL_DUMP_TOOBIG (route does not fit),
+  NDISC_RA_AUTO_ROUTE (route stays).
 - **IO_URING_IOPOLL_READ on Linux 7.0** (`user/boot_tester/uring/iopoll.rs`):
   -95 (EOPNOTSUPP) on Ubuntu 26.04's 7.0 kernel
   (`LINUX_RELEASE=resolute ./tools/linux-boot-tester.sh`); passes on 6.8
@@ -1351,14 +1358,62 @@ skips its `/proc/self/mem` writes when the open fails.
   pci_assign_unassigned_resources): it can land on the ECAM region
   (q35: 0xe0000000) or on another device's BAR.
 
+## Page-table gaps
+
+**Location**: `arch/*/{paging,tlb,kmap}.rs`, `mm/pgtable/`, `mm/vma/`
+
+Found by reading against Linux; not reproduced unless noted.
+
+- **Every fault flushes every CPU of the mm** (`mm/vma/fault.rs`
+  `do_fault`, `map_swap_page`, `wp_locked` in place, the young,
+  protnone and spurious cases): `flush_tlb_page` under the PTE lock,
+  an IPI to each CPU on x86. Linux flushes nothing for an entry that
+  was not present, and at most this CPU for a spurious fault
+  (flush_tlb_fix_spurious_fault); only a replaced page needs it.
+- **Flushes Linux batches or skips**: fork once per VMA
+  (`mm/mm_types.rs` `dup_mm`; Linux dup_mmap once at the end);
+  mprotect the whole range even if no entry lost a permission
+  (`mm/vma/mprotect.rs`); reclaim once per page, both for cleared
+  young bits (`mm/vma/rmap.rs` `clear_young_one`; none on x86 in Linux)
+  and for unmapped pages (`try_to_unmap`; Linux TTU_BATCH_FLUSH).
+- **L1TF**: PROT_NONE and swap entries keep real address bits
+  (x86 `paging.rs`, `mm/reclaim/swap/swap_entry.rs`); Linux inverts them
+  (pgtable-invert.h) and limits the swap size (max_swapfile_size).
+  Haswell, so the Dell target, is affected.
+- **No kernel page-table isolation** (Meltdown; Linux pti.c,
+  entry_64.S): kernel memory is mapped while user code runs. Haswell
+  is affected. Needs a second top-level table and entry trampolines,
+  and PCID to be affordable: a phase of its own.
+- **The linear map's alias of kernel text and rodata is writable**
+  on both arches (`kmap.rs` `map_direct`, `map_linear`); Linux makes
+  it read-only (mark_rodata_ro, mark_linear_text_alias_ro).
+- **The x86 direct map rounds to 2MB** (`arch/x86_64/kmap.rs`
+  `map_direct`): a 2MB chunk with some RAM is mapped write-back whole,
+  reserved ranges and device memory in it included (Linux uses 4KB
+  pages at the edges).
+- **Boot page tables come from a fixed pool** (`mm/pgtable/swapper.rs`
+  `POOL_PAGES`): an x86 CPU without 1GB pages drops the RAM it cannot
+  map, and arm64 panics (Linux takes them from memblock).
+- **CR0 is only added to** (`arch/x86_64/boot.S`, `trampoline.S`): CD
+  and NW stay as the firmware left them (Linux loads CR0_STATE).
+- **arm64 tagged user pointers fault** (`arch/aarch64/boot.S`:
+  TCR_EL1.TBI0 is clear; Linux sets it, and untags FAR in the fault
+  handlers). There is no PR_SET_TAGGED_ADDR_CTRL either.
+- **arm64 refuses a permission fault on a read or fetch at once**
+  (`arch/aarch64/exceptions.rs` `fault_access`): one that raced an
+  mprotect granting it is a SIGSEGV, where Linux looks at the VMA.
+- **Coarse locks**: the page_table_lock is one per mm (Linux split PMD
+  locks), a fault takes the mmap_lock and keeps it across I/O (Linux
+  per-VMA locks), and `wp_locked` copies the page under the PTE lock
+  (Linux copies before taking it).
+
 ## TLB gaps
 
 **Location**: `arch/x86_64/tlb.rs`, `mm/pgtable/tlb.rs`, `arch/aarch64/`
 
-- x86 has no PCID and no global pages (CR4.PGE clear): every CR3 write
-  drops the whole TLB, kernel entries included (Linux: PCID-tagged
-  ASIDs per CPU, _PAGE_GLOBAL kernel mappings), and no lazy TLB mode
-  for kernel threads (Linux switch_mm_irqs_off leaves the old mm loaded).
+- x86 has no PCID: every CR3 write drops all non-global translations
+  (Linux: PCID-tagged ASIDs per CPU), and no lazy TLB mode for kernel
+  threads (Linux switch_mm_irqs_off leaves the old mm loaded).
 - No ranged or broadcast invalidation hardware: arm64 FEAT_TLBIRANGE
   (Linux __flush_tlb_range_op), AMD INVLPGB/TLBSYNC (Linux
   invlpgb_flush_user_nr_nosync) and Intel RAR; every remote flush is
