@@ -2393,8 +2393,12 @@ pub struct Zone {
   (frees under it are fine). Allocations that must not fail are made first: fork
   and mremap allocate the destination tables before the source's PTE
   lock (`PteWalk::prepare`, mremap's prep walk reads entries unlocked
-  under the write-held mmap_lock), a copy-on-write break retries its
-  page allocation without the lock. A holder may flush other CPUs' TLBs: their waiters spin with
+  under the write-held mmap_lock). A copy-on-write break references the
+  old page under the PTE lock, drops the lock, allocates the new page and
+  copies, then takes it again and switches the entry only if it is still
+  the same (`fault::wp_page_copy`, Linux): the reference keeps the page's
+  other mappings from taking it for their own and writing to it
+  meanwhile. A holder may flush other CPUs' TLBs: their waiters spin with
   interrupts on (syscalls and faults run with them on, 7.5) and answer
   the IPI, as in Linux. The PTE lock is a queued spin lock (1.1) in the
   table's struct page (Linux: a `spinlock_t` in the ptdesc), so faults

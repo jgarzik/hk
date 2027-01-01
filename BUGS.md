@@ -1390,9 +1390,8 @@ Found by reading against Linux; not reproduced unless noted.
   madvise, munmap, mremap, mlock, msync, mincore, mbind; Linux
   untagged_addr, whatever the prctl says).
 - **Coarse locks**: the page_table_lock is one per mm (Linux split PMD
-  locks), a fault takes the mmap_lock and keeps it across I/O (Linux
-  per-VMA locks), and `wp_locked` copies the page under the PTE lock
-  (Linux copies before taking it).
+  locks), and a fault takes the mmap_lock and keeps it across I/O
+  (Linux per-VMA locks).
 
 ## TLB gaps
 

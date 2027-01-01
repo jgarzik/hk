@@ -800,7 +800,7 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
     // across mkclean and clearing the dirty bit, so it never sees the
     // PTE writable but the page still clean (a later write would be
     // lost). The PTE's page is referenced first (it may be unmapped
-    // meanwhile; wp_locked rechecks the entry).
+    // meanwhile; wp_reuse rechecks the entry).
     if area.shared
         && let Some(inode) = area.file.as_ref().and_then(|f| f.mapping_inode())
         && inode.i_op().maps_cache()
@@ -819,8 +819,7 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
         let folio =
             unsafe { crate::mm::alloc::folio::Folio::from_raw(crate::mm::PhysAddr::new(phys)) };
         let guard = folio.lock();
-        let r = wp_locked(mm, ptep, pte, addr, area, &mut None);
-        let updated = matches!(r, Ok(true));
+        let updated = matches!(wp_reuse(mm, ptep, pte, addr, area), Wp::Reused);
         if updated {
             crate::mm::cache::filemap::dirty_page(inode.i_mapping(), phys);
         }
@@ -829,49 +828,43 @@ fn do_wp_page(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Resul
         if updated {
             crate::mm::cache::writeback::balance_dirty_pages(&inode);
         }
-        return r.map(|_| ());
+        return Ok(());
     }
-    let mut spare = None;
-    loop {
-        match wp_locked(mm, ptep, pte, addr, area, &mut spare) {
-            // A copy needs a page: allocated without the PTE lock, then
-            // the entry is checked again (Linux do_wp_page unlocks, and
-            // wp_page_copy allocates before taking it again)
-            Err(VmFault::Retry) => {
-                spare = Some(
-                    alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon)
-                        .ok_or(VmFault::Oom)?,
-                )
-            }
-            r => return r.map(|_| ()),
-        }
+    match wp_reuse(mm, ptep, pte, addr, area) {
+        Wp::Reused | Wp::Changed => Ok(()),
+        Wp::Copy(old) => wp_page_copy(mm, ptep, pte, addr, area, &old),
     }
 }
 
-/// `do_wp_page` under the PTE lock; returns `Ok(true)` if the PTE was
-/// updated, `Ok(false)` if the PTE changed concurrently, or `Err(Retry)`
-/// when a spare page is needed (nothing is allocated under the lock).
-fn wp_locked(
-    mm: &Mm,
-    ptep: Pte<'_>,
-    pte: u64,
-    addr: u64,
-    area: &Area,
-    spare: &mut Option<crate::mm::alloc::folio::OwnedFrame>,
-) -> Result<bool, VmFault> {
+/// What a write fault on a write-protected page comes to
+enum Wp {
+    /// The entry is writable now
+    Reused,
+    /// The entry changed concurrently: the access is retried
+    Changed,
+    /// The page is shared copy-on-write: this one, referenced
+    Copy(crate::mm::alloc::folio::Folio),
+}
+
+/// The entry for this mapping's own page, writable only if the mapping
+/// is (a forced remote write into a read-only one: Linux maybe_mkwrite)
+fn mkwrite_own(e: u64, area: &Area) -> u64 {
+    let e = paging::pte_mkwrite(e);
+    if area.prot.contains(Prot::WRITE) {
+        e
+    } else {
+        paging::pte_wrprotect(e)
+    }
+}
+
+/// Make the page of `pte` writable in place, under the PTE lock, if the
+/// mapping is shared or the page its own (Linux do_wp_page up to
+/// wp_page_copy)
+fn wp_reuse(mm: &Mm, ptep: Pte<'_>, pte: u64, addr: u64, area: &Area) -> Wp {
     let t = ptep.lock();
     if t.get(addr) != pte {
-        return Ok(false); // changed meanwhile: the access is retried
+        return Wp::Changed;
     }
-    // This mapping's own page, writable only if the mapping is (a
-    // forced remote write into a read-only one: Linux maybe_mkwrite)
-    let own = |e: u64| {
-        if area.prot.contains(Prot::WRITE) {
-            paging::pte_mkwrite(e)
-        } else {
-            paging::pte_wrprotect(paging::pte_mkwrite(e))
-        }
-    };
     let old = paging::pte_addr(pte);
     if !area.shared && FRAME_ALLOCATOR.refcount(old) > 1 {
         reuse_swap_page(old);
@@ -882,29 +875,56 @@ fn wp_locked(
     // The mapping's own page, pinned or not, is reused in place (Linux
     // wp_can_reuse_anon_folio, PageAnonExclusive)
     let excl = !area.shared && crate::mm::alloc::page::reusable(crate::mm::PhysAddr::new(old));
-    if area.shared || excl || FRAME_ALLOCATOR.refcount(old) <= 1 {
-        let changed = t.set(addr, pte, own(pte));
-        if changed {
-            if !area.shared {
-                set_exclusive(old);
-            }
-            // The same page with more rights: a CPU with the read-only
-            // translation faults, and its own fault drops it (Linux
-            // wp_page_reuse, ptep_set_access_flags)
-            fix_spurious_fault(mm, addr);
+    if !area.shared && !excl && FRAME_ALLOCATOR.refcount(old) > 1 {
+        // Mapped here, so it has a reference to add to
+        if !FRAME_ALLOCATOR.incref(old) {
+            return Wp::Changed;
         }
-        return Ok(changed);
+        // SAFETY: the reference just taken, on a live page
+        return Wp::Copy(unsafe {
+            crate::mm::alloc::folio::Folio::from_raw(crate::mm::PhysAddr::new(old))
+        });
     }
-    let new = spare.take().ok_or(VmFault::Retry)?;
+    if !t.set(addr, pte, mkwrite_own(pte, area)) {
+        return Wp::Changed;
+    }
+    if !area.shared {
+        set_exclusive(old);
+    }
+    // The same page with more rights: a CPU with the read-only
+    // translation faults, and its own fault drops it (Linux
+    // wp_page_reuse, ptep_set_access_flags)
+    fix_spurious_fault(mm, addr);
+    Wp::Reused
+}
+
+/// Give the mapping its own copy of `page`, which `pte` maps (Linux
+/// wp_page_copy). Allocated and copied without the PTE lock, so that
+/// faults on the table's other pages go on; then the entry is checked
+/// again, and the copy dropped if it changed. Nobody writes to `page`
+/// meanwhile: it is shared copy-on-write, and the caller's reference
+/// keeps every mapping of it from taking it for its own.
+fn wp_page_copy(
+    mm: &Mm,
+    ptep: Pte<'_>,
+    pte: u64,
+    addr: u64,
+    area: &Area,
+    page: &crate::mm::alloc::folio::Folio,
+) -> Result<(), VmFault> {
+    let new = alloc_user_charged(crate::mm::memcontrol::ChargeKind::Anon).ok_or(VmFault::Oom)?;
     let new_phys = new.phys_u64();
-    // `old` stays mapped (and referenced) until the PTE is switched
-    // SAFETY: the new frame is ours; `old` stays mapped and referenced
-    unsafe { crate::mm::alloc::folio::copy_page(new.phys(), crate::mm::PhysAddr::new(old)) };
+    let old = paging::pte_addr(pte);
+    // SAFETY: the new frame is ours; `page` is referenced
+    unsafe { crate::mm::alloc::folio::copy_page(new.phys(), page.phys()) };
     paging::sync_page(new_phys, paging::pte_exec(pte));
-    let entry = own(paging::pte_with_addr(pte, new_phys));
+    let entry = mkwrite_own(paging::pte_with_addr(pte, new_phys), area);
+
+    let t = ptep.lock();
     if !replace_pte(mm, &t, addr, pte, entry) {
+        // Changed meanwhile: the access is retried
         drop(t);
-        return Ok(false);
+        return Ok(());
     }
     let _ = new.into_raw_u64();
     if area.anon_private() {
@@ -912,12 +932,13 @@ fn wp_locked(
     } else {
         super::rmap::page_add_file_rmap(new_phys);
     }
-    if !area.shared {
-        set_exclusive(new_phys);
-    }
+    set_exclusive(new_phys);
     super::rmap::page_remove_rmap(old);
     FRAME_ALLOCATOR.decref(old);
-    Ok(true)
+    drop(t);
+    // Its swap slot, if this was the last to need it
+    crate::mm::reclaim::swap::swap_state::free_swap_cache(old);
+    Ok(())
 }
 
 /// A write fault on a swap-cache page: drop it from the cache if no
