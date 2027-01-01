@@ -236,15 +236,15 @@ pub fn next_swap_pte(t: PgTables<'_>, addr: u64, end: u64, ty: u8) -> Option<u64
 /// device's write still lands in the page the parent sees. A swap PTE is
 /// copied with another slot reference (`swap::swap_duplicate`). A 2MB
 /// page is split first so that its 4KB pages are copied one by one.
-/// Returns whether a parent PTE lost write permission (its TLB needs a
-/// flush).
+/// Parent entries may have lost their write permission, also if it fails:
+/// the caller flushes the parent's TLB.
 pub fn copy_page_range(
     dst: PgTables<'_>,
     dst_mm: &Arc<Mm>,
     src: PgTables<'_>,
     src_mm: &Mm,
     vma: &Vma,
-) -> KernelResult<bool> {
+) -> KernelResult<()> {
     assert_eq!(src_mm.pgd(), src.pgd(), "tables of another mm");
     let mut c = CopyRange {
         dst,
@@ -252,14 +252,13 @@ pub fn copy_page_range(
         src_mm,
         vma,
         cow: !vma.is_shared(),
-        wp: false,
         spare: None,
     };
     let (vma_start, vma_end) = vma.range();
     let mut from = vma_start;
     loop {
         match walk_pte_range(src, from, vma_end, &mut c) {
-            Ok(()) => break Ok(c.wp),
+            Ok(()) => break Ok(()),
             // A pinned page needs a copy: allocate it with no lock but
             // the mm locks held (it may reclaim), charged to the
             // forking task's memory cgroup, and go on from there (Linux
@@ -293,7 +292,6 @@ struct CopyRange<'a> {
     src_mm: &'a Mm,
     vma: &'a Vma,
     cow: bool,
-    wp: bool,
     /// A page for the next pinned page's copy
     spare: Option<crate::mm::alloc::folio::OwnedFrame>,
 }
@@ -338,7 +336,7 @@ impl PteWalk for CopyRange<'_> {
             if SwapEntry::is_swap_pte(se.load(Ordering::Acquire)) {
                 crate::mm::prepare_for_swap_entries(self.dst_mm);
             }
-            self.wp |= copy_pte(self.dst_mm, d.entry(a), se, self.cow).map_err(|_| CopyErr::Oom)?;
+            copy_pte(self.dst_mm, d.entry(a), se, self.cow).map_err(|_| CopyErr::Oom)?;
         }
         Ok(())
     }
@@ -395,10 +393,10 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
 /// Copy the parent PTE `sp` into the child's `dp` (Linux
 /// copy_present_pte / copy_nonpresent_pte), both PTE locks held; true
 /// if the parent's entry was write-protected
-fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<bool> {
+fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<()> {
     let mut pte = sp.load(Ordering::Acquire);
     if pte == 0 {
-        return Ok(false);
+        return Ok(());
     }
     if !paging::pte_present(pte) {
         if SwapEntry::is_swap_pte(pte) {
@@ -411,7 +409,7 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
             dp.store(pte, Ordering::Release);
             dst_mm.add_swap(1);
         }
-        return Ok(false);
+        return Ok(());
     }
     let mut child = pte;
     if cow {
@@ -442,5 +440,5 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
     }
     dp.store(child, Ordering::Release);
     dst_mm.add_rss(1);
-    Ok(child != pte && paging::pte_write(pte))
+    Ok(())
 }

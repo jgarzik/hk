@@ -2402,8 +2402,9 @@ pub struct Zone {
   lock is released and before the old frame can be freed or written
   through by another process, always in the address space that changed
   (`mm::tlb`, see TLB Flushing below): fork write-protects the parent's
-  private PTEs and flushes each VMA's range (`flush_tlb_mm_range`)
-  before dropping the parent's lock (the child cannot run yet);
+  private PTEs and flushes its address space once (`flush_tlb_mm`),
+  also when the copy fails half way, before dropping the parent's lock
+  (the child cannot run yet);
   mprotect rewrites the range's PTEs (`mprotect::change_protection`),
   then flushes the range before dropping the lock (its pages keep their
   references); mremap's move flushes the old range the same way; a

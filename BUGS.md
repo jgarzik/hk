@@ -1369,10 +1369,9 @@ skips its `/proc/self/mem` writes when the open fails.
 
 Found by reading against Linux; not reproduced unless noted.
 
-- **Flushes Linux batches or skips**: fork once per VMA
-  (`mm/mm_types.rs` `dup_mm`; Linux dup_mmap once at the end);
-  mprotect the whole range even if no entry lost a permission
-  (`mm/vma/mprotect.rs`); reclaim once per page, both for cleared
+- **Flushes Linux batches or skips**: mprotect the whole range even if
+  no entry lost a permission (`mm/vma/mprotect.rs`); reclaim once per
+  page, both for cleared
   young bits (`mm/vma/rmap.rs` `clear_young_one`; none on x86 in Linux)
   and for unmapped pages (`try_to_unmap`; Linux TTU_BATCH_FLUSH).
 - **No kernel page-table isolation** (Meltdown; Linux pti.c,

@@ -9,7 +9,7 @@ use core::sync::atomic::{
 
 use super::pgtable;
 use super::vma;
-use super::{PAGE_SHIFT, PAGE_SIZE, VmFlags, Vma, VmaMap, mmap_base};
+use super::{PAGE_SIZE, VmFlags, Vma, VmaMap, mmap_base};
 use crate::sync::{RwSem, RwSemReadGuard, RwSemWriteGuard, Spinlock};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::kalloc::{try_arc, try_arc_cyclic};
@@ -473,15 +473,11 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
                 break;
             }
         };
-        let (v_start, v_end) = v.range();
+        let v_start = v.start();
         if vma_needs_copy(&v) {
             let dst = pgtable::PgTables::new(&child, &map);
             let src = pgtable::PgTables::new(parent, &guard);
-            res = vma::memory::copy_page_range(dst, child.arc(), src, parent, &v).map(|wp| {
-                if wp {
-                    pgtable::tlb::flush_tlb_mm_range(parent, v_start, v_end, PAGE_SHIFT, false);
-                }
-            });
+            res = vma::memory::copy_page_range(dst, child.arc(), src, parent, &v);
         }
         map.insert_fork_node(node, v_start, v);
         if res.is_err() {
@@ -489,6 +485,10 @@ pub fn dup_mm(parent: &MmRef, pgd: u64) -> KernelResult<MmRef> {
         }
     }
     drop(map);
+    // The entries write-protected, once for all the VMAs, and also if the
+    // copy failed half way: a later fork, which finds them protected,
+    // relies on it (Linux dup_mmap)
+    pgtable::tlb::flush_tlb_mm(parent);
     drop(guard);
     // A fork child's address space holds the same secrets (Linux
     // dup_mmap copies mm->flags)

@@ -1,0 +1,6 @@
+# fork write-protects the parent's entries but does not flush them.
+scenario: x86_64
+fails: TLB_FORK_ENOMEM
+file: kernel/mm/mm_types.rs
+remove:     pgtable::tlb::flush_tlb_mm(parent);
+full: true
