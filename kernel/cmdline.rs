@@ -247,6 +247,7 @@ const BOOT_PARAMS: &[BootParam] = &[
     param("watchdog_thresh", setup_watchdog_thresh),
     param("trace_event", crate::trace::setup_trace_event),
     param("tp_printk", crate::trace::setup_tp_printk),
+    param("hk.r0_test", setup_r0_test),
     reserved("root"),
     reserved("rootfstype"),
     reserved("rootwait"),
@@ -305,6 +306,18 @@ fn setup_watchdog_thresh(val: Option<&str>) {
     {
         crate::time::watchdog::set_thresh(s);
     }
+}
+
+static R0_TEST: AtomicBool = AtomicBool::new(false);
+
+fn setup_r0_test(_val: Option<&str>) {
+    R0_TEST.store(true, Ordering::Release);
+}
+
+/// True when `hk.r0_test` was passed on the kernel command line (fast Ring 0
+/// verification mode for `tools/mutants.py`).
+pub fn r0_test() -> bool {
+    R0_TEST.load(Ordering::Acquire)
 }
 
 /// Compare two kernel/module parameter names treating `-` and `_` as

@@ -1,0 +1,5 @@
+# Skipping write_cr4_tsd leaves prctl(PR_SET_TSC, PR_TSC_SIGSEGV) unenforced.
+scenario: x86_64
+fails: PRCTL_TSC
+file: kernel/arch/x86_64/process.rs
+remove:         write_cr4_tsd(sigsegv);

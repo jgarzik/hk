@@ -70,6 +70,11 @@ const TESTS: &[fn() -> TestResult] = &[
     hardware::firmware,
 ];
 
+/// Run the self-test suite synchronously on the current thread (`hk.r0_test`).
+pub fn run_sync() {
+    selftest_thread();
+}
+
 /// Start the self-test thread
 pub fn start() {
     let cpu = if cpu_has_scheduler(1) { 1 } else { 0 };

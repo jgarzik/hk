@@ -1,0 +1,66 @@
+"""Unit tests for tools/mutants.py parser, mutator, and mutant specs."""
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TOOLS_DIR = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(TOOLS_DIR))
+import mutants  # noqa: E402
+
+
+class TestMutants(unittest.TestCase):
+    def test_parse_and_mutate_replace(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "sample.mutant"
+            p.write_text(
+                "# Sample mutant\n"
+                "scenario: host\n"
+                "fails: my_test\n"
+                "file: kernel/foo.rs\n"
+                "replace:     let x = 1;\n"
+                "with:     let x = 2;\n"
+            )
+            f = mutants.parse(p)
+            self.assertEqual(f["scenario"], "host")
+            self.assertEqual(f["fails"], "my_test")
+            out = mutants.mutate("fn f() {\n    let x = 1;\n}\n", f, "sample")
+            self.assertEqual(out, "fn f() {\n    let x = 2;\n}\n")
+
+    def test_mutate_remove_occurrence(self):
+        fields = {
+            "scenario": "x86_64",
+            "fails": "scenario",
+            "file": "a.rs",
+            "remove": "x",
+            "occurrence": "2",
+        }
+        out = mutants.mutate("x\ny\nx\nz", fields, "occ")
+        self.assertEqual(out, "x\ny\nz")
+
+    def test_check_caught(self):
+        fields = {"fails": "MOV_SS_DB"}
+        self.assertTrue(mutants.check_caught(fields, False, "MOV_SS_DB:FAIL")[0])
+        self.assertFalse(mutants.check_caught(fields, True, "MOV_SS_DB:OK")[0])
+        self.assertTrue(
+            mutants.check_caught({"fails": "scenario"}, False, "PANIC")[0]
+        )
+        self.assertFalse(
+            mutants.check_caught({"fails": "scenario"}, True, "BOOT_COMPLETE")[0]
+        )
+
+    def test_all_repo_mutants_parse_and_match_source(self):
+        root = TOOLS_DIR.parent
+        files = sorted((TOOLS_DIR / "mutants").glob("*.mutant"))
+        self.assertGreater(len(files), 0, "expected Ring 0 mutants")
+        for p in files:
+            fields = mutants.parse(p)
+            src = root / fields["file"]
+            self.assertTrue(src.exists(), f"{p.name}: missing {fields['file']}")
+            mutated = mutants.mutate(src.read_text(), fields, p.stem)
+            self.assertNotEqual(mutated, src.read_text(), f"{p.name}: no-op")
+
+
+if __name__ == "__main__":
+    unittest.main()

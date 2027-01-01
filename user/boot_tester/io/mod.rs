@@ -28,3 +28,8 @@ pub fn events() {
 pub fn faults() {
     fault::faults();
 }
+
+/// Fast Ring 0 subset for `hk.r0_test` (uaccess boundary and fault tests).
+pub fn r0_tests() {
+    fault::r0_tests();
+}

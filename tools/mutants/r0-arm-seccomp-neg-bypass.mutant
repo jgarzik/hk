@@ -1,0 +1,7 @@
+# Skipping syscall dispatch on u64::MAX on aarch64 leaks the caller's x0
+# instead of returning -ENOSYS (and bypasses seccomp).
+scenario: aarch64
+fails: SECCOMP_NEG_NR
+file: kernel/entry.rs
+replace:     if let Some(ret) = crate::seccomp::check::secure_computing(regs, nr) {
+with:     if nr != u64::MAX && let Some(ret) = crate::seccomp::check::secure_computing(regs, nr) {

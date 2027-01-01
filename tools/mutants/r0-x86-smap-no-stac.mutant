@@ -1,0 +1,6 @@
+# Omitting stac in x86-64 user_access_begin must trigger an immediate SMAP
+# violation panic rather than silently succeeding or livelocking.
+scenario: x86_64
+fails: scenario
+file: kernel/arch/x86_64/uaccess.rs
+remove:                 ::core::arch::asm!("stac", options(nostack));

@@ -1,0 +1,8 @@
+# Omitting the `now < self.clk` guard in Wheel::any_due causes RT ktimers/N
+# to spin at 100% CPU whenever a past/now timer lands in slot clk % WHEEL.
+scenario: host
+filter: time::timer::tests::any_due_matches_due_when_now_before_clk
+fails: any_due_matches_due_when_now_before_clk
+file: kernel/time/timer.rs
+replace:         if now < self.clk {
+with:         if false && now < self.clk {

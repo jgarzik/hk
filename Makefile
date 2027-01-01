@@ -31,7 +31,7 @@ KERNEL_FEATURES += $(if $(OVERFLOW),--config profile.release.overflow-checks=tru
 MACHINE ?=
 
 .PHONY: all build debug user modules modules-debug modules-arm iso iso-debug run run-debug test check clean info help vfat-image disk-image
-.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt fmt-check list-machines gate check-stress unsafe-stats unsafe-check check-dup check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm
+.PHONY: test-debian test-arm build-arm run-arm check-arm check-linux check-linux-arm check-linux-ci check-linux-arm-ci check-debian check-debian-arm check-debian-linux check-debian-linux-arm check-debian-size check-debian-size-arm user-arm clippy clippy-arm fmt fmt-check list-machines gate check-stress unsafe-stats unsafe-check check-dup check-bigmem check-uefi check-dell check-gfx check-apps check-apps-arm check-apps-systemd check-apps-systemd-arm mutants
 
 # Default: build everything (kernel, user binaries, ISO)
 all: iso
@@ -439,3 +439,7 @@ unsafe-check:
 # cross-file Rust code duplication report (tools/check-dup.py)
 check-dup:
 	@python3 -B tools/check-dup.py $(DUP_FLAGS)
+
+# Ring 0 mutation suite (tools/mutants.py): deliberate breaks must fail tests
+mutants:
+	@nice python3 -B tools/mutants.py $(MUTANT_ARGS)

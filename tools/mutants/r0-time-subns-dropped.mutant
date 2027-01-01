@@ -1,0 +1,8 @@
+# Dropping TimeKeeper sub-nanosecond fractional remainder breaks strict
+# cross-CPU monotonicity and introduces negative clock drift across updates.
+scenario: host
+filter: time::tests::timekeeper_update_strictly_monotonic_and_drift_free
+fails: timekeeper_update_strictly_monotonic_and_drift_free
+file: kernel/time/mod.rs
+replace:         self.mono_sub_ns.store(new_sub, Ordering::Relaxed);
+with:         self.mono_sub_ns.store(0, Ordering::Relaxed);

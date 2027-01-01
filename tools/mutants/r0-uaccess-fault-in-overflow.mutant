@@ -1,0 +1,8 @@
+# Reverting fault_in_readable to saturating_add makes u64::MAX return 0
+# ("all pages present"), risking infinite loops in atomic uaccess callers.
+scenario: host
+filter: uaccess::tests::fault_in_and_atomic_overflow_bounds
+fails: fault_in_and_atomic_overflow_bounds
+file: kernel/uaccess.rs
+replace:     let Some(end) = addr.checked_add(len as u64) else {
+with:     let Some(end) = Some(addr.saturating_add(len as u64)) else {

@@ -1,0 +1,6 @@
+# Omitting the canonical RIP check in sysret_ok causes a kernel-mode #GP on
+# SYSRETQ with user RSP (BAD_IRET / non-canonical sigreturn).
+scenario: x86_64
+fails: BAD_IRET
+file: kernel/arch/x86_64/entry.rs
+remove:         && r.rip < super::paging::TASK_SIZE

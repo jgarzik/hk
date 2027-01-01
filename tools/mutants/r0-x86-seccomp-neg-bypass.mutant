@@ -1,0 +1,7 @@
+# Treating u64::MAX as a skipped syscall lets unprivileged tasks bypass
+# seccomp filters and strict mode with syscall(-1).
+scenario: x86_64
+fails: SECCOMP_NEG_NR
+file: kernel/entry.rs
+replace:     if let Some(ret) = crate::seccomp::check::secure_computing(regs, nr) {
+with:     if nr != u64::MAX && let Some(ret) = crate::seccomp::check::secure_computing(regs, nr) {

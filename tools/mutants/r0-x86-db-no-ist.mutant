@@ -1,0 +1,7 @@
+# Routing x86-64 #DB (vector 1) through idt_common instead of db_common
+# reintroduces CVE-2018-8897 (mov ss; syscall runs with user GS in Ring 0).
+scenario: x86_64
+fails: MOV_SS_DB
+file: kernel/arch/x86_64/entry.rs
+replace: idt_stub!(exception_handler_1, 1, 0, db_common); // Debug (IST_DB, CVE-2018-8897)
+with: idt_stub!(exception_handler_1, 1, 0, idt_common); // Debug (mutated)

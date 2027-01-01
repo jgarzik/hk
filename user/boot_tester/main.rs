@@ -91,8 +91,12 @@ extern "C" fn rust_start() -> ! {
     loopback_up();
     println(b"");
 
-    // Run all test categories
-    run_all_tests();
+    // Run all test categories (or only the fast Ring 0 subset if `hk.r0_test`)
+    if cmdline_has(b"hk.r0_test") {
+        run_r0_tests();
+    } else {
+        run_all_tests();
+    }
 
     // Print final marker
     println(b"");
@@ -120,6 +124,32 @@ extern "C" fn rust_start() -> ! {
 fn panic(info: &PanicInfo<'_>) -> ! {
     helpers::print_panic(info);
     sys_exit(1);
+}
+
+/// Return true if `/proc/cmdline` contains the whitespace-separated word `flag`.
+fn cmdline_has(flag: &[u8]) -> bool {
+    let fd = hk_syscall::sys_open(c"/proc/cmdline", hk_syscall::O_RDONLY, 0);
+    if fd < 0 {
+        return false;
+    }
+    let mut buf = [0u8; 512];
+    let n = hk_syscall::sys_read(fd as u64, &mut buf);
+    hk_syscall::sys_close(fd as u64);
+    if n <= 0 {
+        return false;
+    }
+    buf[..n as usize]
+        .split(|&b| b == b' ' || b == b'\n' || b == b'\t')
+        .any(|w| w == flag)
+}
+
+/// Fast Ring 0 verification subset (`hk.r0_test` on the kernel command line):
+/// exercises fault/trap/exception, uaccess, seccomp entry, and prctl/CR4.TSD
+/// in a few seconds for rapid Ring 0 mutation testing (`tools/mutants.py`).
+fn run_r0_tests() {
+    signal::r0_tests();
+    io::r0_tests();
+    process::r0_tests();
 }
 
 /// Init-only checks precede stress and driver lifecycle tests. Keep disk

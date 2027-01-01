@@ -1,0 +1,8 @@
+# Ignoring /psci method="smc" in the DTB breaks PSCI on EL3-firmware boards.
+scenario: host
+arch: aarch64
+filter: arch::aarch64::dtb::tests::psci_conduit_method_parsing
+fails: psci_conduit_method_parsing
+file: kernel/arch/aarch64/dtb/mod.rs
+replace:             .then(|| n.property("method").and_then(|p| p.as_str()))
+with:             .then(|| Some("hvc"))
