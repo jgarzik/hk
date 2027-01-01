@@ -1369,12 +1369,6 @@ skips its `/proc/self/mem` writes when the open fails.
 
 Found by reading against Linux; not reproduced unless noted.
 
-- **Every fault flushes every CPU of the mm** (`mm/vma/fault.rs`
-  `do_fault`, `map_swap_page`, `wp_locked` in place, the young,
-  protnone and spurious cases): `flush_tlb_page` under the PTE lock,
-  an IPI to each CPU on x86. Linux flushes nothing for an entry that
-  was not present, and at most this CPU for a spurious fault
-  (flush_tlb_fix_spurious_fault); only a replaced page needs it.
 - **Flushes Linux batches or skips**: fork once per VMA
   (`mm/mm_types.rs` `dup_mm`; Linux dup_mmap once at the end);
   mprotect the whole range even if no entry lost a permission

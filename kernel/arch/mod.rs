@@ -419,6 +419,11 @@ pub mod tlb {
     }
 
     #[inline]
+    pub fn fix_spurious_fault(ctx: &ArchCtx, va: u64) {
+        <CurrentArch as TlbOps>::fix_spurious_fault(ctx, va);
+    }
+
+    #[inline]
     pub fn flush_kernel_range(start: u64, end: u64) -> bool {
         <CurrentArch as TlbOps>::flush_kernel_range(start, end)
     }
@@ -807,6 +812,12 @@ pub trait TlbOps {
         shift: u32,
         freed_tables: bool,
     ) -> bool;
+
+    /// The entry for `va` of the address space on this CPU has more rights
+    /// than a translation this CPU may still have: drop that one, if the
+    /// fault itself did not (Linux flush_tlb_fix_spurious_fault). Another
+    /// CPU's goes when it faults there.
+    fn fix_spurious_fault(ctx: &Self::ArchCtx, va: u64);
 
     /// Hardware-broadcast flush of kernel range `[start, end)`; returns `true`
     /// if handled in hardware, `false` if IPI shootdown is required.

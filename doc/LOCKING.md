@@ -2793,6 +2793,18 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   (`smp_call_function_many`, Cross-CPU Calls: the wait answers this
   CPU's own queue, so it may run with interrupts off), their handler
   doing the same `flush_func`.
+- A page fault flushes other CPUs only for an entry that lost a right or
+  maps another page (`fault.rs` `replace_pte`: cleared, flushed, then
+  written). An entry that was not valid is cached by no CPU, so
+  installing it, restoring a PROT_NONE one or setting its young bit
+  flushes nothing. An entry that only gained rights (a page reused in
+  place, a huge page's too), or already had them, is a matter for the
+  CPU that faulted (`fix_spurious_fault`, Linux
+  flush_tlb_fix_spurious_fault: nothing on x86, where the fault drops
+  the translation; a local `tlbi vale1` on arm64): another CPU with the
+  old translation faults too, and ends here. So whatever takes a right
+  away must flush before it drops the PTE's or the mm's lock: no later
+  fault does it.
 - arm64 ASIDs (`arch/aarch64/asid.rs`, `arch/aarch64/tlb.rs`, Linux
   arch/arm64/mm/context.c): `MmContext.arch.id` (AtomicU64,
   generation | ASID, Release/Acquire), per-CPU `CPU_ASIDS: PerCpu<AsidCpuSlot>`

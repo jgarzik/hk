@@ -166,6 +166,14 @@ pub fn flush_mm_range(ctx: &ArchCtx, start: u64, end: u64, shift: u32, tables: b
     true
 }
 
+/// Drop this CPU's last-level translation of `va` in the address space of
+/// `ctx` (Linux flush_tlb_fix_spurious_fault: a local flush)
+pub fn fix_spurious_fault(ctx: &ArchCtx, va: u64) {
+    let op = ctx.asid() | tlbi_va(va);
+    // SAFETY: TLB maintenance only
+    unsafe { asm!("dsb nshst", "tlbi vale1, {}", "dsb nsh", "isb", in(reg) op, options(nostack)) };
+}
+
 /// Broadcast-invalidate every user translation of an address space (its
 /// ASID; Linux flush_tlb_mm)
 fn flush_mm(ctx: &ArchCtx) {
@@ -304,6 +312,11 @@ impl crate::arch::TlbOps for super::Aarch64Arch {
         freed_tables: bool,
     ) -> bool {
         flush_mm_range(ctx, start, end, shift, freed_tables)
+    }
+
+    #[inline]
+    fn fix_spurious_fault(ctx: &Self::ArchCtx, va: u64) {
+        fix_spurious_fault(ctx, va);
     }
 
     #[inline]

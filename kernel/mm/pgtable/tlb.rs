@@ -25,6 +25,9 @@
 //! - The other CPUs of the cpumask get the flush by IPI
 //!   (`smp_call_function_many`, waiting): their handler does the same.
 //!
+//! A page fault that installs an entry, or adds rights to one, flushes no
+//! other CPU ([`fix_spurious_fault`]): at worst that one faults too.
+//!
 //! Generations order flushes: a CPU whose `loaded_gen` already covers
 //! a flush skips it; one more than one generation behind flushes all.
 
@@ -148,6 +151,14 @@ pub fn flush_tlb_mm_range(mm: &Mm, start: u64, end: u64, stride_shift: u32, free
 pub fn flush_tlb_page(mm: &Mm, va: u64) {
     let va = page_align_down(va);
     flush_tlb_mm_range(mm, va, va + crate::mm::PAGE_SIZE, PAGE_SHIFT, false);
+}
+
+/// The entry for `va` of `mm` allows the access that faulted, or does
+/// now: drop this CPU's older translation, if the fault left it (Linux
+/// flush_tlb_fix_spurious_fault). For an entry that only gained rights:
+/// one that lost any, or maps another page, needs [`flush_tlb_page`].
+pub fn fix_spurious_fault(mm: &Mm, va: u64) {
+    arch::fix_spurious_fault(&mm.context().arch, va);
 }
 
 /// Flush all of `mm`, paging-structure caches included
