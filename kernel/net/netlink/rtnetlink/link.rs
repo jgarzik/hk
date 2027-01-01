@@ -976,6 +976,12 @@ fn create_veth(
     peer_net
         .passive()
         .register_device_at(r, Arc::clone(&peer), peer_ifm.index)?;
+    if let Some(pa) = peer_attrs.as_ref()
+        && let Err(e) = apply_master(r, peer_net, &peer, pa)
+    {
+        crate::net::core::dev::unregister_netdevice(r, &peer);
+        return Err(e);
+    }
     if let Err(e) = configure_created_link(r, peer_net, &peer, &peer_ifm, NlInfo::default()) {
         crate::net::core::dev::unregister_netdevice(r, &peer);
         return Err(e);
@@ -1013,6 +1019,10 @@ fn create_veth(
     peer.linkwatch_init();
     dev.linkwatch_init();
 
+    if let Err(e) = apply_master(r, tnet, &dev, a) {
+        crate::net::core::dev::unregister_netdevice(r, &dev);
+        return Err(e);
+    }
     configure_created_link(r, tnet, &dev, ifm, nl)
         .inspect_err(|_| crate::net::core::dev::unregister_netdevice(r, &dev))
 }
