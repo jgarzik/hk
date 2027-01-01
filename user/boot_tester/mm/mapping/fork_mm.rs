@@ -33,6 +33,10 @@
 //!   (mapping grown by mremap) is harmless
 //! - SHMEM_MREMAP_DONTUNMAP: after mremap(MREMAP_DONTUNMAP) of shared
 //!   anonymous memory both ranges map the same pages
+//! - SHMEM_MREMAP_DUPLICATE: mremap of shared memory with an old length
+//!   of 0 maps its pages once more and leaves the old mapping; it cannot
+//!   stay in place (ENOMEM without MREMAP_MAYMOVE), and private memory
+//!   is EINVAL
 //! - SHMEM_BEYOND_SIZE: shared anonymous memory keeps the size it was
 //!   mapped with: a page past it (mapping grown by mremap) is SIGBUS
 //! - FORK_PRIVATE_COW: a MAP_PRIVATE page is copy-on-write: neither side
@@ -107,6 +111,8 @@ const BEFORE: u64 = 0x1111_0000_0000_0001;
 const CHILD: u64 = 0x2222_0000_0000_0002;
 const PARENT: u64 = 0x3333_0000_0000_0003;
 const SIGSEGV: i32 = 11;
+const ENOMEM: i64 = -12;
+const EINVAL: i64 = -22;
 const SIGBUS: i64 = 7;
 const RW: u32 = PROT_READ | PROT_WRITE;
 
@@ -117,6 +123,7 @@ pub fn run_tests() {
     shmem_dontneed();
     shmem_beyond_size();
     shmem_dontunmap();
+    shmem_duplicate();
     shmem_remove_shared();
     shmem_remove_past_size();
     private_cow();
@@ -564,6 +571,46 @@ fn shmem_dontunmap() {
         vm.munmap(q, PAGE);
         code
     });
+}
+
+/// mremap with an old length of 0: the second of two pages mapped again
+fn duplicate(vm: &mut Space, p: u64) -> i64 {
+    let at = p + PAGE;
+    put(vm, at, BEFORE);
+    if vm.mremap(at, 0, PAGE, 0, 0) != ENOMEM {
+        return 1;
+    }
+    let q = vm.mremap(at, 0, PAGE, MREMAP_MAYMOVE, 0);
+    if q < 0 {
+        return 1000 + q;
+    }
+    let q = q as u64;
+    put(vm, q + 8, CHILD);
+    let same = get(vm, q) == BEFORE && get(vm, at + 8) == CHILD;
+    vm.munmap(q, PAGE);
+    if !same {
+        return 2;
+    }
+    // The old mapping is as it was
+    i64::from(get(vm, at) != BEFORE) * 3
+}
+
+fn shmem_duplicate() {
+    const NAME: &[u8] = b"SHMEM_MREMAP_DUPLICATE";
+    let mut vm = Space::new();
+    let p = map(&mut vm, 2 * PAGE, MAP_SHARED);
+    let private = map(&mut vm, PAGE, MAP_PRIVATE);
+    if p == 0 || private == 0 {
+        return report_code(NAME, -1);
+    }
+    let code = if vm.mremap(private, 0, PAGE, MREMAP_MAYMOVE, 0) != EINVAL {
+        4
+    } else {
+        duplicate(&mut vm, p)
+    };
+    vm.munmap(p, 2 * PAGE);
+    vm.munmap(private, PAGE);
+    report_code(NAME, code);
 }
 
 fn shmem_remove_shared() {

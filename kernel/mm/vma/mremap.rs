@@ -136,7 +136,9 @@ impl PteWalk for Move<'_> {
 /// mremap syscall: resize or move an existing mapping (realloc() uses it
 /// for large allocations). `old_addr` must be page-aligned; `new_addr`
 /// is read only with MREMAP_FIXED. Returns the mapping's address, which
-/// may be new.
+/// may be new. An `old_len` of 0 leaves the old mapping alone and maps
+/// the same object again from `old_addr` on; only a shared mapping can be
+/// duplicated so (Linux check_prep_vma).
 pub fn sys_mremap(
     old_addr: u64,
     old_len: u64,
@@ -154,6 +156,9 @@ pub fn sys_mremap(
     let mut mm_guard = mm.mmap_write_killable()?;
 
     let vma = mm_guard.find_vma(old_addr).ok_or(KernelError::BadAddress)?;
+    if p.old_len == 0 && !vma.is_shared() {
+        return Err(KernelError::InvalidArgument);
+    }
     let (vma_start, vma_end) = vma.range();
     let kept = old_addr + p.old_len.min(p.new_len);
     if vma_end < kept {
@@ -258,7 +263,7 @@ fn validate_mremap_args(
     }
     let old_len = page_align(old_len);
     let new_len = page_align(new_len);
-    if old_len == 0 || old_addr.checked_add(old_len).is_none() {
+    if old_addr.checked_add(old_len).is_none() {
         return Err(KernelError::InvalidArgument);
     }
     if fixed {
@@ -335,7 +340,11 @@ fn mremap_move_range(
             .find_free_region(new_len)
             .ok_or(KernelError::OutOfMemory)?
     };
-    move_mapping(mm_guard, mm, from, (target, new_len), dontunmap, gone)?;
+    if from.1 == 0 {
+        dup_mapping(mm_guard, from.0, (target, new_len))?;
+    } else {
+        move_mapping(mm_guard, mm, from, (target, new_len), dontunmap, gone)?;
+    }
     Ok(target)
 }
 
@@ -391,11 +400,33 @@ fn move_vma_prep(
     mm.split_at_checked(old_addr + old_len)?;
     let old = mm.find_vma_exact(old_addr).ok_or(KernelError::BadAddress)?;
     let file = old.file().cloned();
-    let new_vma = mm.insert_prepare(old.clone_for_move(new_addr, new_addr + new_len)?)?;
+    let new_vma =
+        mm.insert_prepare(old.clone_for_move(old_addr, new_addr, new_addr + new_len)?)?;
     if let Some(f) = file {
         f.f_op.mremap(&f, owner, new_addr, new_len)?;
     }
     Ok(new_vma)
+}
+
+/// Map the object that the shared VMA at `old_addr` maps there once more,
+/// at the free range `to` (address, length; Linux move_vma with an
+/// `old_len` of 0: a copy of the VMA, and no entry to move). Pages come in
+/// by faults. EFAULT if MREMAP_FIXED has just unmapped the old VMA.
+fn dup_mapping(
+    mm: &mut crate::mm::VmaMap,
+    old_addr: u64,
+    (new_addr, new_len): (u64, u64),
+) -> KernelResult<()> {
+    let old = mm.find_vma(old_addr).ok_or(KernelError::BadAddress)?;
+    let copy = old.clone_for_move(old_addr, new_addr, new_addr + new_len)?;
+    let copy = mm.insert_prepare(copy)?;
+    if copy.is_locked() {
+        mm.add_locked_vm(new_len / PAGE_SIZE);
+    }
+    mm.insert_commit(copy);
+    mm.add_total_vm(new_len / PAGE_SIZE);
+    mm.merge_adjacent(new_addr);
+    Ok(())
 }
 
 /// Move the old range `from` (address, length) to `to` (address, new
