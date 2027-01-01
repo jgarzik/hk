@@ -122,21 +122,10 @@ fn xsetbv(xcr0: u64) {
     }
 }
 
-/// Enable FP/SIMD for this CPU (CR0.MP, CR4.OSFXSR/OSXMMEXCPT[/OSXSAVE],
-/// XCR0). The BSP (`bsp == true`) also probes the features and save size
+/// Enable FP/SIMD for this CPU (CR4.OSFXSR/OSXMMEXCPT[/OSXSAVE], XCR0;
+/// CR0 is as boot code set it, `cpu::CR0_STATE`). The BSP (`bsp == true`) also probes the features and save size
 /// used everywhere; APs must run this after the BSP did.
 pub fn init_cpu(bsp: bool) {
-    // SAFETY: clearing CR0.EM/TS and setting CR0.MP/NE enables native x87/SSE
-    // and native #MF reporting in ring 0 during CPU initialization.
-    unsafe {
-        let mut cr0: u64;
-        core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
-        cr0 &= !(1 << 2); // EM: no emulation
-        cr0 &= !(1 << 3); // TS: no lazy #NM
-        cr0 |= 1 << 1; // MP
-        cr0 |= 1 << 5; // NE: native x87 #MF (avoid legacy FERR#/IRQ13)
-        core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack));
-    }
     let mut cr4 = read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT;
 
     if bsp {

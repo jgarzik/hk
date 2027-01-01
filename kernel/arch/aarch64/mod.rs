@@ -168,6 +168,10 @@ impl Arch for Aarch64Arch {
 // CpuOps trait implementation
 
 impl CpuOps for Aarch64Arch {
+    fn control_state() -> [u64; 4] {
+        cpu::control_state()
+    }
+
     #[inline]
     fn enable_interrupts() {
         cpu::enable_interrupts();

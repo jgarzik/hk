@@ -1054,6 +1054,11 @@ pub trait CpuOps {
     /// window between enabling and halting.
     fn enable_and_halt();
 
+    /// The registers that decide how this CPU translates, caches and
+    /// checks memory: the same on every CPU. The first is 0 if this CPU
+    /// has the fixed part as boot code sets it (x86 CR0, arm64 SCTLR_EL1).
+    fn control_state() -> [u64; 4];
+
     /// Wait for a cross-CPU boot/synchronization event (aarch64 `wfe`;
     /// spin hint elsewhere).
     #[inline]

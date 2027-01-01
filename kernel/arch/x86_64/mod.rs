@@ -52,6 +52,10 @@ pub struct X86_64Arch;
 // CpuOps trait implementation
 
 impl CpuOps for X86_64Arch {
+    fn control_state() -> [u64; 4] {
+        cpu::control_state()
+    }
+
     #[inline]
     fn enable_interrupts() {
         // SAFETY: `sti` enables maskable interrupts in ring 0; omitting `nomem`

@@ -68,6 +68,7 @@ const TESTS: &[fn() -> TestResult] = &[
     irq::irq_stack,
     irq::printk_hardirq,
     irq::ist_gates,
+    hardware::control_registers,
     hardware::ioremap_wc,
     hardware::firmware,
 ];

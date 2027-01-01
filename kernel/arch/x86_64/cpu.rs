@@ -41,6 +41,34 @@ const MSR_IA32_PAT: u32 = 0x277;
 /// Keeps PWT=0,PCD=0 as WB, PWT=1,PCD=0 as WC, and PWT=1,PCD=1 as UC.
 const PAT_LINUX_LAYOUT: u64 = 0x0407_0506_0007_0106;
 
+/// CR0 of every CPU (Linux CR0_STATE), loaded whole by boot.S and
+/// trampoline.S: protection, paging, write protection in ring 0 (WP),
+/// native x87 (MP, NE, ET; no EM, no TS), alignment checks for a user
+/// that sets RFLAGS.AC (AM), caches on (no CD, no NW)
+const CR0_STATE: u64 = 0x8005_0033;
+
+/// CR4.TSD: `rdtsc` faults in ring 3. Follows the running task
+/// (`PR_SET_TSC`).
+pub const CR4_TSD: u64 = 1 << 2;
+
+/// Registers that decide how this CPU translates, caches and checks
+/// memory (see `CpuOps::control_state`)
+pub fn control_state() -> [u64; 4] {
+    let (cr0, cr4): (u64, u64);
+    // SAFETY: reads two control registers in ring 0, no side effects
+    unsafe {
+        core::arch::asm!(
+            "mov {}, cr0",
+            "mov {}, cr4",
+            out(reg) cr0,
+            out(reg) cr4,
+            options(nomem, nostack, preserves_flags)
+        );
+    }
+    let efer = rdmsr(MSR_EFER);
+    [cr0 ^ CR0_STATE, cr4 & !CR4_TSD, efer, rdmsr(MSR_IA32_PAT)]
+}
+
 /// Check required CPU features, panic if missing
 pub fn check_cpu_features() {
     // Check extended CPUID support
