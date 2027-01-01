@@ -1634,6 +1634,11 @@ Tag = roadmap phase (doc/ROADMAP.md).
   to the listener's backlog under load) or the listing missing an entry
   that is in the table. To tell: on failure print the missing port and
   whether its close saw the peer's FIN.
+- **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, seen once,
+  on a busy host): Slab grew 1004 kB for the second 1000 entries, where
+  1 KB each is allowed and LOCKDEP boots otherwise show about 850.
+  `meminfo` Slab counts every cache, so other slab users add to it. To
+  tell: read the TIME_WAIT caches' own counts from `/proc/slabinfo`.
 - **tcp orphan-cache host unit test flake** (`make test`, a minority
   of runs): `net::tcp::mem::tests::orphan_cache_from_timer` fails one
   of its `ORPHAN_CACHE` comparisons, off by one. The test reads the

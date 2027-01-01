@@ -104,9 +104,11 @@ struct Zap<'g, 'a> {
     dirty: bool,
 }
 
-/// The present entry `pte` lets a store reach a page cache page. Such a
+/// The present entry `pte` may let a store reach a page cache page. Such a
 /// page is dirty: hk dirties it when it maps it writable (Linux:
-/// pte_dirty, and not folio_test_anon).
+/// pte_dirty, and not folio_test_anon). Also true of a private file
+/// mapping's own copies, which are not marked anonymous: for them the
+/// early flush is only not needed.
 fn maps_dirty_file(pte: u64) -> bool {
     paging::pte_write(pte)
         && phys_to_page(crate::mm::PhysAddr::new(paging::pte_addr(pte)))
