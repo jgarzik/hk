@@ -25,6 +25,7 @@ use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
 use super::sparse::phys_to_page;
 use crate::mm::addr::PhysAddr;
 use crate::mm::vma::anon_vma::AnonVma;
+use crate::sync::qspinlock::QSpinLock;
 use crate::sync::rcu::RcuHead;
 
 // Page flags (typed bitflags stored atomically for lock-free access)
@@ -126,7 +127,7 @@ pub struct Page {
     /// Slab: objects in use
     inuse: AtomicU32,
     /// Page-table page: its split PTE lock (Linux ptdesc ptl; `mm::pgtable::ptl`)
-    ptl: AtomicU32,
+    ptl: QSpinLock,
 }
 
 const _: () = assert!(core::mem::size_of::<Page>() == 64);
@@ -162,7 +163,7 @@ impl Page {
             prev: AtomicU64::new(0),
             private: AtomicU64::new(0),
             inuse: AtomicU32::new(0),
-            ptl: AtomicU32::new(0),
+            ptl: QSpinLock::new(),
         }
     }
 
@@ -955,7 +956,9 @@ impl<'a> SlabPage<'a> {
         self.0.prev.store(0, Ordering::Relaxed);
         self.0.private.store(0, Ordering::Relaxed);
         self.0.inuse.store(0, Ordering::Relaxed);
-        self.0.ptl.store(0, Ordering::Relaxed);
+        // SAFETY: a slab page's, which no one locks; its bytes held the
+        // `RcuHead` until now
+        unsafe { self.0.ptl.reset() };
     }
 
     /// Clear slab metadata and `PageFlags::SLAB` before returning the block to
@@ -1036,16 +1039,16 @@ impl<'a> LruPage<'a> {
     }
 }
 
-/// Page-table page view of a [`Page`]: owns the split PTE lock word (`ptl`)
+/// Page-table page view of a [`Page`]: owns the split PTE lock (`ptl`)
 /// and table list links (`private` heads a PMD page's deposited PTE tables,
 /// `next` links a deposited or a detached table).
 #[derive(Clone, Copy)]
 pub(crate) struct PgtablePage<'a>(&'a Page);
 
 impl<'a> PgtablePage<'a> {
-    /// Split PTE spinlock word (Linux `ptdesc::ptl`).
+    /// Split PTE spin lock (Linux `ptdesc::ptl`).
     #[inline]
-    pub(crate) fn ptl(self) -> &'a AtomicU32 {
+    pub(crate) fn ptl(self) -> &'a QSpinLock {
         &self.0.ptl
     }
 
@@ -1308,7 +1311,7 @@ mod tests {
         let tp = Page::new();
         tp.clear_flag(PageFlags::RESERVED);
         let pt = tp.as_pgtable();
-        assert_eq!(pt.ptl().load(Ordering::Relaxed), 0);
+        assert!(!pt.ptl().is_locked());
         pt.set_deposit_head(42);
         assert_eq!(pt.deposit_head(), 42);
         assert_eq!(pt.take_deposit_head(), 42);

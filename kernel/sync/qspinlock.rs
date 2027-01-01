@@ -206,6 +206,15 @@ impl QSpinLock {
         self.val.as_ptr().cast::<u16>().wrapping_add(1)
     }
 
+    /// Make the lock free whatever its word holds: the memory was in use
+    /// for something else.
+    ///
+    /// # Safety
+    /// No one holds the lock, waits for it or may take it meanwhile.
+    pub unsafe fn reset(&self) {
+        self.val.store(0, Ordering::Relaxed);
+    }
+
     /// Held (Linux queued_spin_is_locked)
     #[inline]
     pub fn is_locked(&self) -> bool {

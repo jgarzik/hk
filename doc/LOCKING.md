@@ -2395,8 +2395,9 @@ pub struct Zone {
   under the write-held mmap_lock), a copy-on-write break retries its
   page allocation without the lock. A holder may flush other CPUs' TLBs: their waiters spin with
   interrupts on (syscalls and faults run with them on, 7.5) and answer
-  the IPI, as in Linux. Deviation: the PTE lock is a bare lock word in
-  the table's struct page (Linux: a `spinlock_t` in the ptdesc).
+  the IPI, as in Linux. The PTE lock is a queued spin lock (1.1) in the
+  table's struct page (Linux: a `spinlock_t` in the ptdesc), so faults
+  on one table are served in order.
 - TLB after a PTE loses permission or its page: flushed before the mm
   lock is released and before the old frame can be freed or written
   through by another process, always in the address space that changed
@@ -7519,7 +7520,7 @@ Features present in Linux that differ or remain unimplemented in hk:
 | lockdep | Runtime deadlock detection | Full lockdep (1.5): transitive BFS cycle detection across spin, `IrqSpinlock`/`IrqRwLock`, and per-task sleeping locks, IRQ-safety and atomic-sleep/alloc checks (`make check LOCKDEP=1`) | Fixed BSS table bounds (classes/edges); no dynamic lock-class freeing on module unload |
 | RCU | Read-Copy-Update (preemptible/tree) | Non-preemptible classic RCU (`sync/rcu.rs`, 1.4.2): `read_lock`, `synchronize`, `call_rcu`, `kfree_rcu`, `put_rcu`, `rcu_barrier` | Non-preemptible kernel makes classic RCU exact; no SRCU or preemptible RCU |
 | Lazy TLB, PCID, global pages | kernel threads keep the last user mm; PCID tags; PGE | Kernel threads load the kernel table; every x86 CR3 write flushes all (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
-| PTE locks | `spinlock_t` in the page-table page (ptdesc) | A lock word in the table's struct page (lockdep-tracked as one class) | Test-and-set rather than ticket/qspinlock |
+| PTE locks | `spinlock_t` in the page-table page (ptdesc) | Queued spin lock in the table's struct page (lockdep-tracked as one class) | Same |
 
 ### Implications
 
