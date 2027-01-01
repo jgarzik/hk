@@ -1632,6 +1632,15 @@ Tag = roadmap phase (doc/ROADMAP.md).
   to the listener's backlog under load) or the listing missing an entry
   that is in the table. To tell: on failure print the missing port and
   whether its close saw the peer's FIN.
+- **SWAPOFF_MAJFLT flake** (real Linux 6.8, arm64 under TCG in CI, seen
+  once): `SWAPOFF_MAJFLT:FAIL got 1`
+  (`user/boot_tester/mm/reclaim/swapout.rs` `swapoff_swapped`). The
+  test wants no major fault of the process across swapoff, which reads
+  in more than 1000 pages; one was counted, so not those. Cause
+  unknown: maybe a page of the test itself, swapped out or retried
+  (Linux counts a retried fault as major, `mm_account_fault`). To tell:
+  read the count twice with no swapoff in between, and print
+  `/proc/vmstat` pgmajfault beside it.
 - **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, seen once,
   on a busy host): Slab grew 1004 kB for the second 1000 entries, where
   1 KB each is allowed and LOCKDEP boots otherwise show about 850.
