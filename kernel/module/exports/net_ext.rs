@@ -16,7 +16,7 @@ use crate::net::core::netns;
 use crate::net::core::skb::SkBuff;
 use crate::net::core::sysctl::{self as net_sysctl, DynNetCtl};
 use crate::net::ethernet::EtherType;
-use crate::net::netfilter::{self, NfHookState};
+use crate::net::netfilter;
 use crate::net::netlink::{self, NlSock, genetlink, rtnetlink};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box_gfp};
@@ -797,25 +797,13 @@ pub unsafe extern "C" fn hk_nf_hook_run(
     if skb.is_null() {
         return HK_NF_DROP;
     }
-    let Some(net) = netns::find_net_ns_by_id(netns_id) else {
-        return HK_NF_ACCEPT;
-    };
     // SAFETY: caller contract.
     let s = unsafe { &mut *skb.cast::<SkBuff>() };
     // SAFETY: caller contract.
     let in_d = (!in_dev.is_null()).then(|| unsafe { &*in_dev.cast::<NetDevice>() });
     // SAFETY: caller contract.
     let out_d = (!out_dev.is_null()).then(|| unsafe { &*out_dev.cast::<NetDevice>() });
-    netfilter::nf_hook_mut(
-        &NfHookState {
-            pf,
-            hook,
-            net: &net,
-            in_dev: in_d,
-            out_dev: out_d,
-        },
-        s,
-    )
+    netfilter::nf_hook_mut_id(pf, hook, netns_id, in_d, out_d, s)
 }
 export_symbol!(hk_nf_hook_run);
 

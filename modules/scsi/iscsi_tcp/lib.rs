@@ -20,6 +20,8 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::fmt::Write as _;
+#[cfg(not(test))]
+use core::sync::atomic::AtomicI32;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use hk_mod::define_module;
@@ -566,7 +568,31 @@ impl IscsiSession {
     }
 }
 
+#[cfg(not(test))]
+struct ScsiExecJob {
+    sess_addr: usize,
+    lun: u8,
+    cmd: HkScsiCmd,
+    comp_addr: usize,
+    rc: AtomicI32,
+    done: Completion,
+}
+
+#[cfg(not(test))]
+// SAFETY: `iscsi_scsi_execute` waits on `done` before returning, so the raw
+// pointers to `IscsiSession`, `HkScsiCmd.data`, and `HkScsiCompletion` remain
+// exclusively valid across the hand-off to the `iscsi-tx` worker thread.
+unsafe impl Send for ScsiExecJob {}
+#[cfg(not(test))]
+// SAFETY: same as `Send`.
+unsafe impl Sync for ScsiExecJob {}
+
 /// SCSI midlayer `execute` trampoline for an `IscsiSession`.
+///
+/// Offloads execution to `iscsi-tx` (`tx_wq`) so `cmd_lock` / `tx_lock` / TCP
+/// `sk_lock` are never acquired under page-cache `Page.lock` (breaking the
+/// `Page.lock -> sk_lock -> mmap_lock -> Page.lock` cycle, matching Linux
+/// `iscsi_xmitworker`).
 ///
 /// # Safety
 /// `ctx` is an `Arc<IscsiSession>` pointer; `cmd` and `comp_out` are valid.
@@ -587,11 +613,49 @@ unsafe extern "C" fn iscsi_scsi_execute(
         comp.host_status = host_status::DID_BAD_TARGET;
         return 0;
     }
-    // SAFETY: `ctx` is live while SCSI host is attached; `cmd` is valid.
-    let sess = unsafe { &*ctx.cast::<IscsiSession>() };
     // SAFETY: `cmd` is readable.
     let c = unsafe { *cmd };
-    sess.execute_scsi(lun, &c, comp)
+    let Ok(done) = Completion::try_new() else {
+        comp.host_status = host_status::DID_ERROR;
+        return ENOMEM;
+    };
+    let Ok(job) = try_arc(ScsiExecJob {
+        sess_addr: ctx as usize,
+        lun,
+        cmd: c,
+        comp_addr: comp_out as usize,
+        rc: AtomicI32::new(0),
+        done,
+    }) else {
+        comp.host_status = host_status::DID_ERROR;
+        return ENOMEM;
+    };
+    let jw = Arc::clone(&job);
+    let Ok(work) = Work::try_new(move || {
+        // SAFETY: caller blocks on `jw.done.wait()` until after `complete()`.
+        let sess = unsafe { &*(jw.sess_addr as *const IscsiSession) };
+        // SAFETY: `comp_addr` is exclusively borrowed until `complete()`.
+        let comp = unsafe { &mut *(jw.comp_addr as *mut HkScsiCompletion) };
+        let rc = sess.execute_scsi(jw.lun, &jw.cmd, comp);
+        jw.rc.store(rc, Ordering::Release);
+        jw.done.complete();
+    }) else {
+        comp.host_status = host_status::DID_ERROR;
+        return ENOMEM;
+    };
+    let queued = STATE
+        .with(|g| {
+            g.tx_wq.queue(&work);
+            true
+        })
+        .unwrap_or(false);
+    if !queued {
+        comp.host_status = host_status::DID_NO_CONNECT;
+        return 0;
+    }
+    job.done.wait();
+    drop(work);
+    job.rc.load(Ordering::Acquire)
 }
 
 /// # Safety
@@ -611,6 +675,7 @@ unsafe extern "C" fn iscsi_scsi_drop_ctx(ctx: *mut c_void) {
 struct IscsiGlobal {
     owner: ModuleOwner,
     wq: Workqueue,
+    tx_wq: Workqueue,
     _cls_transport: Class,
     _dev_tcp: DeviceRef,
     cls_host: Class,
@@ -1410,6 +1475,7 @@ impl Drop for IscsiReg {
 fn iscsi_init() -> ModResult<IscsiReg> {
     let owner = ModuleOwner::capture()?;
     let wq = Workqueue::try_new("iscsi-rx", HK_WQ_UNBOUND)?;
+    let tx_wq = Workqueue::try_new("iscsi-tx", HK_WQ_UNBOUND)?;
     let cls_transport = Class::register_simple("iscsi_transport", Some(&owner))?;
     let cls_host = Class::register_simple("iscsi_host", Some(&owner))?;
     let cls_session = Class::register_simple("iscsi_session", Some(&owner))?;
@@ -1439,6 +1505,7 @@ fn iscsi_init() -> ModResult<IscsiReg> {
     STATE.store(IscsiGlobal {
         owner,
         wq,
+        tx_wq,
         _cls_transport: cls_transport,
         _dev_tcp: dev_tcp,
         cls_host,

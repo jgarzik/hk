@@ -139,6 +139,11 @@ pub unsafe extern "C" fn hk_vfs_lookup_path(
 }
 export_symbol!(hk_vfs_lookup_path);
 
+/// Lockdep nesting subclasses for stacked-filesystem underlying inodes
+/// (Linux `I_MUTEX_PARENT` / `I_MUTEX_CHILD` beneath overlay's subclass 0).
+const STACKED_LOCK: u8 = 2;
+const STACKED_LOCK_CHILD: u8 = 3;
+
 /// Look up a single child component `name[..len]` inside directory `parent`.
 ///
 /// # Safety
@@ -166,7 +171,7 @@ pub unsafe extern "C" fn hk_vfs_lookup_child(
         unsafe { set_err_opt(err_out, KernelError::NotDirectory) };
         return core::ptr::null_mut();
     }
-    let _g = dir.lock_shared();
+    let _g = dir.lock_shared_nested(STACKED_LOCK);
     match lookup_one(&p.dentry, slice_ro(name, len), LookupBits::empty()) {
         Ok(child) => {
             if child.is_negative() {
@@ -312,7 +317,7 @@ pub unsafe extern "C" fn hk_vfs_write_file(
     let mut iov = IovSource::kernel(slice_ro(src, len));
     match file
         .f_op
-        .write_iter(&file, &mut iov, Some(pos), RwFlags::empty())
+        .write_iter(&file, &mut iov, Some(pos), RwFlags::STACKED)
     {
         Ok(n) => n as isize,
         Err(e) => e.to_errno_neg() as isize,
@@ -336,7 +341,7 @@ unsafe fn create_in_dir(
             return Err(KernelError::NotDirectory);
         }
         let _w = dir_p.mnt.want_write()?;
-        let _g = dir.lock();
+        let _g = dir.lock_nested(STACKED_LOCK);
         lookup_excl(&dir_p.dentry, name, LookupBits::CREATE | LookupBits::EXCL)?;
         let d = Dentry::prealloc(&dir_p.dentry, name)?;
         let inode = f(&dir)?;
@@ -491,10 +496,10 @@ fn remove_in_dir(dir_p: &Path, name: &[u8], is_dir: bool) -> Result<(), KernelEr
         return Err(KernelError::NotDirectory);
     }
     let _w = dir_p.mnt.want_write()?;
-    let _g = dir.lock();
+    let _g = dir.lock_nested(STACKED_LOCK);
     let dentry = lookup_one(&dir_p.dentry, name, LookupBits::empty())?;
     let target = dentry.get_inode().ok_or(KernelError::NotFound)?;
-    let _tg = target.lock();
+    let _tg = target.lock_nested(STACKED_LOCK_CHILD);
     if is_dir {
         dir.i_op().rmdir(&dir, name, &dentry)?;
     } else {
@@ -561,11 +566,17 @@ pub unsafe extern "C" fn hk_vfs_rename(
     let nn = slice_ro(new_name, new_len);
     let same = core::ptr::eq(&raw const *od, &raw const *nd);
     let (_g1, _g2) = if same {
-        (od.lock(), None)
+        (od.lock_nested(STACKED_LOCK), None)
     } else if core::ptr::from_ref(&*od).addr() < core::ptr::from_ref(&*nd).addr() {
-        (od.lock(), Some(nd.lock()))
+        (
+            od.lock_nested(STACKED_LOCK),
+            Some(nd.lock_nested(STACKED_LOCK_CHILD)),
+        )
     } else {
-        (nd.lock(), Some(od.lock()))
+        (
+            nd.lock_nested(STACKED_LOCK),
+            Some(od.lock_nested(STACKED_LOCK_CHILD)),
+        )
     };
     let old_d = match lookup_one(&op.dentry, on, LookupBits::empty()) {
         Ok(d) => d,
@@ -610,7 +621,7 @@ pub unsafe extern "C" fn hk_vfs_setattr(path: *const HkVfsPath, attr: *const HkI
     };
     // SAFETY: `attr` is non-null and readable per caller contract.
     let ia = hk_to_iattr(unsafe { &*attr });
-    let _g = inode.lock();
+    let _g = inode.lock_nested(STACKED_LOCK);
     err_to_i32(inode.i_op().setattr(&inode, &ia))
 }
 export_symbol!(hk_vfs_setattr);
@@ -668,7 +679,7 @@ pub unsafe extern "C" fn hk_vfs_setxattr(
         Ok(w) => w,
         Err(e) => return e.to_errno_neg(),
     };
-    let _g = inode.lock();
+    let _g = inode.lock_nested(STACKED_LOCK);
     err_to_i32(inode.i_op().setxattr(
         &inode,
         slice_ro(name, name_len),
@@ -723,7 +734,7 @@ pub unsafe extern "C" fn hk_vfs_removexattr(
         Ok(w) => w,
         Err(e) => return e.to_errno_neg(),
     };
-    let _g = inode.lock();
+    let _g = inode.lock_nested(STACKED_LOCK);
     err_to_i32(inode.i_op().removexattr(&inode, slice_ro(name, name_len)))
 }
 export_symbol!(hk_vfs_removexattr);
@@ -759,7 +770,7 @@ pub unsafe extern "C" fn hk_vfs_readdir(
     let Some(inode) = file.get_inode() else {
         return KernelError::NotFound.to_errno_neg();
     };
-    let _g = inode.lock_shared();
+    let _g = inode.lock_shared_nested(STACKED_LOCK);
     err_to_i32(file.f_op.readdir(&file, &mut dctx))
 }
 export_symbol!(hk_vfs_readdir);

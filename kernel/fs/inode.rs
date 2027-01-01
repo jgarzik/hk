@@ -1809,12 +1809,30 @@ impl Inode {
         InodeLock(self)
     }
 
+    /// Take i_rwsem for writing with an explicit lockdep nesting subclass
+    /// (Linux `inode_lock_nested`, e.g., stacked filesystem lower/upper inodes).
+    #[inline]
+    #[track_caller]
+    pub fn lock_nested(&self, subclass: u8) -> InodeLock<'_> {
+        self.i_rwsem.down_write_nested(subclass);
+        InodeLock(self)
+    }
+
     /// Take i_rwsem shared (Linux inode_lock_shared): lookup and readdir
     /// exclude directory changes but not each other
     #[inline]
     #[track_caller]
     pub fn lock_shared(&self) -> InodeLockShared<'_> {
         self.i_rwsem.down_read();
+        InodeLockShared(self)
+    }
+
+    /// Take i_rwsem shared with an explicit lockdep nesting subclass
+    /// (Linux `inode_lock_shared_nested`).
+    #[inline]
+    #[track_caller]
+    pub fn lock_shared_nested(&self, subclass: u8) -> InodeLockShared<'_> {
+        self.i_rwsem.down_read_nested(subclass);
         InodeLockShared(self)
     }
 }

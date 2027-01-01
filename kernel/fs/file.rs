@@ -150,6 +150,10 @@ bitflags::bitflags! {
         const NOAPPEND = 1 << 5;
         /// O_DIRECT: bypass the page cache
         const DIRECT = 1 << 17;
+        /// Internal stacked-filesystem write (`hk_vfs_write_file`): lock the
+        /// underlying inode's `i_rwsem` at nested lockdep subclass 2 beneath
+        /// the outer overlay inode's `i_rwsem` (subclass 0).
+        const STACKED = 1 << 31;
     }
 }
 
@@ -1812,7 +1816,11 @@ pub fn generic_file_write_iter(
 ) -> Result<usize, KernelError> {
     let inode = file.get_inode().ok_or(KernelError::BadFd)?;
     let append = flags.contains(RwFlags::APPEND);
-    let lock = inode.lock();
+    let lock = if flags.contains(RwFlags::STACKED) {
+        inode.lock_nested(2)
+    } else {
+        inode.lock()
+    };
     let (pos, n) = (|| {
         // An active swap file (Linux generic_write_checks:
         // IS_SWAPFILE), checked under i_rwsem: swapon sets it there

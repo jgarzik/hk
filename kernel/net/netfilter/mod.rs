@@ -169,8 +169,16 @@ pub fn has_hooks() -> bool {
 /// Invoke all hooks matching `pf` (and `NFPROTO_INET` when `pf` is IPv4 or
 /// IPv6) at `hook` in ascending priority order on a borrowed `SkBuff`.
 ///
+/// Safe in atomic context (never acquires sleeping locks or allocates).
 /// Returns `NF_ACCEPT`, `NF_DROP`, or `NF_STOLEN`.
-pub fn nf_hook_mut(state: &NfHookState<'_>, skb: &mut SkBuff) -> u32 {
+pub fn nf_hook_mut_id(
+    pf: u8,
+    hook: u8,
+    netns_id: u64,
+    in_dev: Option<&NetDevice>,
+    out_dev: Option<&NetDevice>,
+    skb: &mut SkBuff,
+) -> u32 {
     if !has_hooks() {
         return NF_ACCEPT;
     }
@@ -188,10 +196,10 @@ pub fn nf_hook_mut(state: &NfHookState<'_>, skb: &mut SkBuff) -> u32 {
     let mut count = 0usize;
     {
         let hooks = NF_HOOKS.read();
-        let match_inet = state.pf == NFPROTO_IPV4 || state.pf == NFPROTO_IPV6;
+        let match_inet = pf == NFPROTO_IPV4 || pf == NFPROTO_IPV6;
         for h in hooks.as_slice() {
-            if h.hook == state.hook
-                && (h.pf == state.pf || (match_inet && h.pf == NFPROTO_INET))
+            if h.hook == hook
+                && (h.pf == pf || (match_inet && h.pf == NFPROTO_INET))
                 && count < matched.len()
             {
                 matched[count] = *h;
@@ -204,18 +212,14 @@ pub fn nf_hook_mut(state: &NfHookState<'_>, skb: &mut SkBuff) -> u32 {
     }
 
     let c_state = hk_abi::drv::HkNfHookState {
-        pf: state.pf,
-        hook: state.hook,
+        pf,
+        hook,
         _pad: [0; 2],
-        netns_id: state.net.id,
-        in_ifindex: state.in_dev.map_or(0, NetDevice::ifindex),
-        out_ifindex: state.out_dev.map_or(0, NetDevice::ifindex),
-        in_dev: state
-            .in_dev
-            .map_or(core::ptr::null(), |d| core::ptr::from_ref(d).cast()),
-        out_dev: state
-            .out_dev
-            .map_or(core::ptr::null(), |d| core::ptr::from_ref(d).cast()),
+        netns_id,
+        in_ifindex: in_dev.map_or(0, NetDevice::ifindex),
+        out_ifindex: out_dev.map_or(0, NetDevice::ifindex),
+        in_dev: in_dev.map_or(core::ptr::null(), |d| core::ptr::from_ref(d).cast()),
+        out_dev: out_dev.map_or(core::ptr::null(), |d| core::ptr::from_ref(d).cast()),
     };
 
     for entry in &matched[..count] {
@@ -226,6 +230,21 @@ pub fn nf_hook_mut(state: &NfHookState<'_>, skb: &mut SkBuff) -> u32 {
         }
     }
     NF_ACCEPT
+}
+
+/// Invoke all hooks matching `pf` (and `NFPROTO_INET` when `pf` is IPv4 or
+/// IPv6) at `hook` in ascending priority order on a borrowed `SkBuff`.
+///
+/// Returns `NF_ACCEPT`, `NF_DROP`, or `NF_STOLEN`.
+pub fn nf_hook_mut(state: &NfHookState<'_>, skb: &mut SkBuff) -> u32 {
+    nf_hook_mut_id(
+        state.pf,
+        state.hook,
+        state.net.id,
+        state.in_dev,
+        state.out_dev,
+        skb,
+    )
 }
 
 /// Invoke all hooks matching `pf` (and `NFPROTO_INET` when `pf` is IPv4 or

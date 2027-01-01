@@ -435,23 +435,25 @@ fn exists_in_lowers(dir_oi: &OvlInode, name: &[u8]) -> bool {
 
 /// Remove whiteout entries inside `upper_dir` so `rmdir` can succeed cleanly.
 fn purge_upper_whiteouts(upper_dir: &VfsPath) -> ModResult<()> {
-    let mut whiteouts: Vec<Vec<u8>> = Vec::new();
+    // Collect candidates first so `lookup_child` never re-acquires `upper_dir`
+    // `i_rwsem` while `readdir` holds it shared.
+    let mut candidates: Vec<Vec<u8>> = Vec::new();
     upper_dir.readdir(|name, _ino, dtype| {
         if name == b"." || name == b".." {
             return true;
         }
-        if (dtype == DT_CHR || dtype == DT_UNKNOWN)
-            && let Ok(child) = upper_dir.lookup_child(name)
-            && let Ok(st) = child.stat()
-            && is_whiteout(&st)
-            && whiteouts.try_reserve(1).is_ok()
-        {
-            whiteouts.push(Vec::from(name));
+        if (dtype == DT_CHR || dtype == DT_UNKNOWN) && candidates.try_reserve(1).is_ok() {
+            candidates.push(Vec::from(name));
         }
         true
     })?;
-    for w in whiteouts {
-        upper_dir.unlink(&w)?;
+    for name in candidates {
+        if let Ok(child) = upper_dir.lookup_child(&name)
+            && let Ok(st) = child.stat()
+            && is_whiteout(&st)
+        {
+            upper_dir.unlink(&name)?;
+        }
     }
     Ok(())
 }
@@ -465,15 +467,21 @@ fn merged_dir_entries(
     let mut seen: BTreeMap<Vec<u8>, Option<(u64, u8)>> = BTreeMap::new();
 
     if let Some(up) = upper {
+        let mut raw: Vec<(Vec<u8>, u64, u8)> = Vec::new();
         up.readdir(|name, ino, dtype| {
             if name == b"." || name == b".." {
                 return true;
             }
-            let key = Vec::from(name);
+            if raw.try_reserve(1).is_ok() {
+                raw.push((Vec::from(name), ino, dtype));
+            }
+            true
+        })?;
+        for (key, ino, dtype) in raw {
             let mut is_wh = false;
             let mut final_dtype = dtype;
             if (dtype == DT_CHR || dtype == DT_UNKNOWN)
-                && let Ok(child) = up.lookup_child(name)
+                && let Ok(child) = up.lookup_child(&key)
                 && let Ok(st) = child.stat()
             {
                 is_wh = is_whiteout(&st);
@@ -484,24 +492,29 @@ fn merged_dir_entries(
             } else {
                 seen.insert(key, Some((ino, final_dtype)));
             }
-            true
-        })?;
+        }
     }
 
     if !opaque {
         for low in lowers {
+            let mut raw: Vec<(Vec<u8>, u64, u8)> = Vec::new();
             low.readdir(|name, ino, dtype| {
                 if name == b"." || name == b".." {
                     return true;
                 }
-                let key = Vec::from(name);
+                if raw.try_reserve(1).is_ok() {
+                    raw.push((Vec::from(name), ino, dtype));
+                }
+                true
+            })?;
+            for (key, ino, dtype) in raw {
                 if seen.contains_key(&key) {
-                    return true;
+                    continue;
                 }
                 let mut is_wh = false;
                 let mut final_dtype = dtype;
                 if (dtype == DT_CHR || dtype == DT_UNKNOWN)
-                    && let Ok(child) = low.lookup_child(name)
+                    && let Ok(child) = low.lookup_child(&key)
                     && let Ok(st) = child.stat()
                 {
                     is_wh = is_whiteout(&st);
@@ -512,8 +525,7 @@ fn merged_dir_entries(
                 } else {
                     seen.insert(key, Some((ino, final_dtype)));
                 }
-                true
-            })?;
+            }
         }
     }
 
