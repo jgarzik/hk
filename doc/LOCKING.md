@@ -2351,7 +2351,8 @@ pub struct Zone {
   change, copy-on-write break-before-make included; a remote write's
   `unshare_for_write`; the reverse map's `try_to_unmap`; swapoff's
   `unuse_pte`); remote copies through a frame hold it too
-  (`remote::with_frame`, so a racing zap cannot free it meanwhile).
+  (`remote::with_leaf`, so a racing zap cannot free it meanwhile), and
+  a remote write judges under it whether the page is the mapping's own.
   Range operations go through the one walker, `pagewalk::walk_pte_range`
   (Linux walk_page_range): it takes each PTE table's lock once for all
   of the table's entries in the range, and hands 2MB entries to a
