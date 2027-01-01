@@ -206,7 +206,6 @@ class Elf64:
 # DWARF DIE parser (via `readelf --debug-dump=info`)
 # ---------------------------------------------------------------------------
 
-RE_CU = re.compile(r"^\s*Compilation Unit @ offset (?:0x)?([0-9a-fA-F]+):")
 RE_DIE = re.compile(r"^\s*<(\d+)><([0-9a-fA-F]+)>:\s+Abbrev Number:\s+\d+\s+\((DW_TAG_\w+)\)")
 RE_ATTR = re.compile(r"^\s*<[0-9a-fA-F]+>\s+(DW_AT_\w+)\s*:\s*(.*)$")
 RE_REF = re.compile(r"<0x([0-9a-fA-F]+)>")
@@ -232,116 +231,135 @@ def parse_dwarf_type_sigs(elf_path: Path, target_syms: set[str]) -> dict[str, st
     if not target_syms:
         return {}
     proc = subprocess.Popen(
-        ["readelf", "--debug-dump=info", "--dwarf-depth=6", str(elf_path)],
+        ["readelf", "--debug-dump=info", str(elf_path)],
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
         errors="replace",
     )
     assert proc.stdout is not None
-
-    # Parse per-CU DIE tables so memory stays bounded even on huge kernels.
-    sigs: dict[str, str] = {}
-    cu_dies: dict[int, dict] = {}
-    cu_stack: list[tuple[int, int]] = []  # (depth, die_offset)
-    cur_die = None
-    cu_matches = False
-
-    def flush_cu():
-        nonlocal cu_dies, cu_stack, cu_matches
-        if not cu_matches:
-            cu_dies.clear()
-            cu_stack.clear()
-            return
-        for die in cu_dies.values():
-            if die["tag"] != "DW_TAG_subprogram":
-                continue
-            sym = die["attrs"].get("DW_AT_linkage_name") or die["attrs"].get("DW_AT_name")
-            if sym in target_syms and sym not in sigs:
-                # Prefer concrete definitions with parameters/types over empty declarations.
-                sig = _format_subprogram(cu_dies, die)
-                sigs[sym] = sig
-        cu_dies.clear()
-        cu_stack.clear()
-        cu_matches = False
-
-    for line in proc.stdout:
-        if RE_CU.match(line):
-            flush_cu()
-            cur_die = None
-            continue
-        m = RE_DIE.match(line)
-        if m:
-            depth = int(m.group(1))
-            off = int(m.group(2), 16)
-            tag = m.group(3)
-            die = {"off": off, "tag": tag, "attrs": {}, "children": []}
-            cu_dies[off] = die
-            while cu_stack and cu_stack[-1][0] >= depth:
-                cu_stack.pop()
-            if cu_stack:
-                cu_dies[cu_stack[-1][1]]["children"].append(off)
-            cu_stack.append((depth, off))
-            cur_die = die
-            continue
-        if cur_die is None:
-            continue
-        am = RE_ATTR.match(line)
-        if not am:
-            continue
-        attr = am.group(1)
-        raw = am.group(2).strip()
-        if attr in ("DW_AT_name", "DW_AT_linkage_name"):
-            s = _extract_attr_str(raw)
-            cur_die["attrs"][attr] = s
-            if cur_die["tag"] == "DW_TAG_subprogram" and s in target_syms:
-                cu_matches = True
-        elif attr in ("DW_AT_type", "DW_AT_abstract_origin", "DW_AT_specification"):
-            rm = RE_REF.search(raw)
-            if rm:
-                cur_die["attrs"][attr] = int(rm.group(1), 16)
-        elif attr in (
-            "DW_AT_byte_size",
-            "DW_AT_data_member_location",
-            "DW_AT_encoding",
-            "DW_AT_const_value",
-            "DW_AT_count",
-            "DW_AT_upper_bound",
-            "DW_AT_alignment",
-        ):
-            cur_die["attrs"][attr] = _extract_int(raw)
-
-    flush_cu()
+    sigs = type_sigs(proc.stdout, target_syms)
     proc.wait()
     return sigs
 
 
-def _format_subprogram(dies: dict[int, dict], die: dict) -> str:
-    # Follow abstract_origin / specification if present
-    origin = dies.get(die["attrs"].get("DW_AT_abstract_origin", -1))
-    if origin is None:
-        origin = dies.get(die["attrs"].get("DW_AT_specification", -1))
-    ret_ref = die["attrs"].get("DW_AT_type")
-    if ret_ref is None and origin is not None:
-        ret_ref = origin["attrs"].get("DW_AT_type")
-    ret_s = _format_type(dies, ret_ref, set()) if ret_ref is not None else "void"
+# DIEs a signature is made of, whichever unit holds them
+TYPE_TAGS = frozenset(
+    f"DW_TAG_{t}"
+    for t in (
+        "array_type",
+        "base_type",
+        "const_type",
+        "enumeration_type",
+        "pointer_type",
+        "structure_type",
+        "subroutine_type",
+        "typedef",
+        "union_type",
+        "volatile_type",
+    )
+)
 
-    params = []
-    for cid in die["children"]:
-        c = dies[cid]
-        if c["tag"] == "DW_TAG_formal_parameter":
-            tref = c["attrs"].get("DW_AT_type")
-            if tref is None and "DW_AT_abstract_origin" in c["attrs"]:
-                ao = dies.get(c["attrs"]["DW_AT_abstract_origin"])
-                if ao is not None:
-                    tref = ao["attrs"].get("DW_AT_type")
-            params.append(_format_type(dies, tref, set()))
+# DIEs that matter only as children of a type or an exported function
+PART_TAGS = frozenset(
+    f"DW_TAG_{t}"
+    for t in ("enumerator", "formal_parameter", "member", "subrange_type", "variant_part")
+)
+
+REF_ATTRS = ("DW_AT_type", "DW_AT_abstract_origin", "DW_AT_specification")
+INT_ATTRS = (
+    "DW_AT_byte_size",
+    "DW_AT_data_member_location",
+    "DW_AT_encoding",
+    "DW_AT_const_value",
+    "DW_AT_count",
+    "DW_AT_upper_bound",
+)
+
+
+def _set_attr(die: dict, attr: str, raw: str):
+    """Store an attribute that signatures use, as readelf printed it."""
+    if attr in ("DW_AT_name", "DW_AT_linkage_name"):
+        die["attrs"][attr] = _extract_attr_str(raw)
+    elif attr in REF_ATTRS:
+        rm = RE_REF.search(raw)
+        if rm:
+            die["attrs"][attr] = int(rm.group(1), 16)
+    elif attr in INT_ATTRS:
+        die["attrs"][attr] = _extract_int(raw)
+
+
+def _exported_sym(die: dict, target_syms: set[str]) -> str | None:
+    """The exported function a DW_TAG_subprogram describes, if it does."""
+    if die["tag"] != "DW_TAG_subprogram":
+        return None
+    names = (die["attrs"].get("DW_AT_linkage_name"), die["attrs"].get("DW_AT_name"))
+    return next((n for n in names if n in target_syms), None)
+
+
+def read_dies(dump, target_syms: set[str]) -> tuple[dict[int, dict], dict[str, dict]]:
+    """Read `readelf --debug-dump=info` lines: all types by offset, and the
+    DIE of each exported function.
+
+    A type may be in another compilation unit than its user (link-time
+    optimization shares them), so those of the whole file are kept. The
+    bulk of it, functions that are not exported, is dropped on the way.
+    """
+    dies: dict[int, dict] = {}
+    funcs: dict[str, dict] = {}
+    stack: list[dict] = []  # the DIEs that enclose the next one
+    cur = None
+    for line in dump:
+        m = RE_DIE.match(line)
+        if not m:
+            am = RE_ATTR.match(line) if cur else None
+            if am:
+                _set_attr(cur, am.group(1), am.group(2).strip())
+            continue
+        depth, off, tag = int(m.group(1)), int(m.group(2), 16), m.group(3)
+        # The attributes of the one before are complete
+        if cur and (sym := _exported_sym(cur, target_syms)):
+            funcs.setdefault(sym, cur)
+            cur["kept"] = True
+        del stack[depth:]
+        parent = stack[-1] if stack else None
+        part = tag in PART_TAGS and parent is not None and parent["kept"]
+        kept = tag in TYPE_TAGS or part
+        cur = {"off": off, "tag": tag, "attrs": {}, "children": [], "kept": kept}
+        stack.append(cur)
+        if kept:
+            dies[off] = cur
+        if part:
+            parent["children"].append(off)
+    if cur and (sym := _exported_sym(cur, target_syms)):
+        funcs.setdefault(sym, cur)
+    return dies, funcs
+
+
+def type_sigs(dump, target_syms: set[str]) -> dict[str, str]:
+    """The canonical ABI string of each of `target_syms` that `dump` has."""
+    dies, funcs = read_dies(dump, target_syms)
+    return {sym: _format_subprogram(dies, die) for sym, die in funcs.items()}
+
+
+def _format_subprogram(dies: dict[int, dict], die: dict) -> str:
+    # An exported function describes itself: a type it would take from
+    # another DIE must not turn into `void` unseen
+    args = [dies[c] for c in die["children"]]
+    args = [c for c in args if c["tag"] == "DW_TAG_formal_parameter"]
+    origins = {"DW_AT_abstract_origin", "DW_AT_specification"}
+    if origins & die["attrs"].keys() or any("DW_AT_type" not in c["attrs"] for c in args):
+        raise RuntimeError(f"exported function <{die['off']:#x}> is not complete")
+    ret_s = _format_type(dies, die["attrs"].get("DW_AT_type"), set())
+    params = [_format_type(dies, c["attrs"]["DW_AT_type"], set()) for c in args]
     return f"fn({','.join(params)})->{ret_s}"
 
 
 def _format_type(dies: dict[int, dict], ref: int | None, visiting: set[int]) -> str:
-    if ref is None or ref not in dies:
+    if ref is None:
         return "void"
+    if ref not in dies:
+        raise RuntimeError(f"DWARF type <{ref:#x}> not found")
     if ref in visiting:
         d = dies[ref]
         return f"rec({d['attrs'].get('DW_AT_name', f'#{ref:x}')})"
