@@ -1640,6 +1640,14 @@ Tag = roadmap phase (doc/ROADMAP.md).
   (Linux counts a retried fault as major, `mm_account_fault`). To tell:
   read the count twice with no swapoff in between, and print
   `/proc/vmstat` pgmajfault beside it.
+- **NDISC_DAD_STOP flake** (real Linux 6.8, x86 KVM, seen once):
+  `NDISC_DAD_STOP:FAIL flags got 192` (`user/boot_tester/net/ndisc_ns.rs`
+  `dad_stop`). The address stayed tentative without IFA_F_DADFAILED:
+  the other node's claim was not taken for a duplicate within the
+  test's wait. Cause unknown; Linux ignores a claim that comes before
+  its DAD work has started or after it has ended
+  (`addrconf_dad_failure` looks at the state). To tell: print how long
+  after the address was added the claim went out.
 - **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, seen once,
   on a busy host): Slab grew 1004 kB for the second 1000 entries, where
   1 KB each is allowed and LOCKDEP boots otherwise show about 850.
