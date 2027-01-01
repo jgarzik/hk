@@ -345,6 +345,22 @@ impl UserPteOps for Aarch64Arch {
         Pte::new(e.0 | AP_EL0_RO | PAGE_COW)
     }
 
+    /// Order zeroing writes to `new_table` visible to hardware table walkers
+    /// (`dsb ishst`) before publishing the table descriptor into `slot`
+    /// (ARMv8 ARM D8.14.1).
+    #[inline]
+    unsafe fn install_table_entry(slot: &AtomicU64, new_table: u64) -> bool {
+        // SAFETY: store barrier only, ordering table zeroing before publish.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+        slot.compare_exchange(
+            0,
+            Self::mk_table(new_table).raw(),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+    }
+
     /// Install filled L3 table `pt` into the invalid (broken and flushed) L2
     /// entry `pmd` (Linux `pmd_populate`): ARM64 break-before-make "make"
     /// orders the table's entries visible before the table descriptor.
@@ -372,13 +388,13 @@ impl UserPteOps for Aarch64Arch {
         unsafe { asm!("dsb ishst", options(nostack)) };
     }
 
-    /// Clean newly written page to PoU, and invalidate icaches if executable
-    /// (Linux `__sync_icache_dcache`).
+    /// Make a newly written page coherent with instruction caches when
+    /// executable (Linux `__sync_icache_dcache`). Non-executable data pages
+    /// in Inner Shareable Normal WBWA RAM are already data-cache coherent
+    /// across CPUs and require no PoC clean on page fault.
     fn sync_page(phys: u64, exec: bool) {
         if exec {
             Self::sync_icache(phys, PAGE_SIZE as usize);
-        } else {
-            super::cache::cache_clean_range(phys_to_virt(phys), PAGE_SIZE as usize);
         }
     }
 

@@ -48,7 +48,7 @@ pub fn init(cpu: u32) -> bool {
 /// Top of this CPU's IRQ stack, 0 before it has one
 #[inline]
 pub fn top() -> u64 {
-    IRQ_STACK.get(crate::cpu::this_id()).load(Ordering::Relaxed)
+    IRQ_STACK.this().load(Ordering::Relaxed)
 }
 
 /// `sp` is on the stack whose top is `top` (0: none)

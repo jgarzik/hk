@@ -17,7 +17,7 @@ use alloc::sync::Arc;
 use super::entity::KthreadClass;
 use super::entity::{self, Class, ClassQueues, SeRq};
 use crate::arch::CurrentArch;
-use crate::arch::{ContextOps, CpuOps, PerCpuOps};
+use crate::arch::{ContextOps, CpuOps, FpuSwitch, PerCpuOps};
 use crate::printkln;
 use crate::sync::IrqSpinlock;
 use crate::task::current::{current, current_tid};
@@ -916,10 +916,11 @@ fn context_switch_locked(
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
 
+    let fpu_switch = FpuSwitch::for_task_flags(prev.flags());
     // SAFETY: both frames are under the rq lock we hold
     unsafe {
         switch_mm(next_mm);
-        CurrentArch::context_switch(prev.se.ctx(), n.se.ctx(), next_kstack);
+        CurrentArch::context_switch(prev.se.ctx(), n.se.ctx(), next_kstack, fpu_switch);
     }
     // Back on `prev`, holding the rq lock of the CPU it runs on now
     // (taken by the task that switched to it there), which need not be
@@ -1060,9 +1061,10 @@ pub fn schedule_timeout(timeout: u64) -> u64 {
 }
 
 /// A `schedule_timeout` sleep timed out (tick interrupt): wake its task
-fn process_timeout(t: &crate::time::timer::TimerList) {
-    // SAFETY: the sleeper, which deletes the timer before it returns
-    try_to_wake_up(unsafe { &*t.owner::<Task>() }, WakeMode::Any);
+fn process_timeout(t: *const crate::time::timer::TimerList) {
+    // SAFETY: `t` is pinned on the sleeper's stack (`del_timer_sync` runs
+    // before it returns) and its owner pointer is the sleeping `Task`.
+    try_to_wake_up(unsafe { &*(*t).owner::<Task>() }, WakeMode::Any);
 }
 
 /// Lock the run queue `p` is on (Linux task_rq_lock): the CPU it names

@@ -31,8 +31,9 @@ struct ModTimer {
     ctx: DropCtx,
 }
 
-fn mod_timer_trampoline(t: &TimerList) {
-    let p = t.owner::<ModTimer>();
+fn mod_timer_trampoline(t: *const TimerList) {
+    // SAFETY: `t` is the live `ModTimer::timer` field for this callback.
+    let p = unsafe { (*t).owner::<ModTimer>() };
     if !p.is_null() {
         // SAFETY: `p` is the pinned `ModTimer` whose `TimerList` is `t`.
         let mt = unsafe { &*p };

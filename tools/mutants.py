@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Mutation checks: break Ring 0 on purpose and require a test to fail.
+
+Each file in `tools/mutants/*.mutant` describes one deliberate break:
+
+    # Why this break matters.
+    scenario: x86_64        # host | x86_64 | aarch64
+    fails: MOV_SS_DB        # test name token or `scenario`
+    file: kernel/arch/x86_64/entry.rs
+    replace: idt_stub!(exception_handler_1, 1, 0, db_common);
+    with: idt_stub!(exception_handler_1, 1, 0, idt_common);
+
+Optional fields:
+    occurrence: N           # 1-based matching line (default 1)
+    filter: <substr>        # cargo test filter for `scenario: host`
+    arch: aarch64           # host test arch (`x86_64` default, or `aarch64`)
+    full: true              # run full boot_tester instead of fast hk.r0_test
+
+Usage: mutants.py [--jobs N] [name...]   (default: every mutant)
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MUTANTS = ROOT / "tools" / "mutants"
+WORKTREES = ROOT / "target" / "mutant-worktrees"
+
+sys.path.insert(0, str(ROOT / "tools"))
+import check_boot  # noqa: E402
+
+
+def default_jobs() -> int:
+    """Bounded worker count (~25% of host CPUs) so the host stays responsive."""
+    env = os.environ.get("MUTANT_JOBS")
+    if env:
+        return max(1, int(env))
+    cpus = os.cpu_count() or 1
+    return min(4, max(1, cpus // 4))
+
+
+def parse(path: Path) -> dict[str, str]:
+    """Parse one `.mutant` specification file."""
+    fields: dict[str, str] = {}
+    for line in path.read_text().splitlines():
+        if line.startswith("#") or not line.strip():
+            continue
+        key, _, value = line.partition(":")
+        fields[key] = value[1:] if value.startswith(" ") else value
+    missing = {"scenario", "fails", "file"} - fields.keys()
+    if missing or ("remove" in fields) == ("replace" in fields):
+        raise ValueError(
+            f"{path.name}: needs scenario, fails, file and one of remove/replace"
+        )
+    if "replace" in fields and "with" not in fields:
+        raise ValueError(f"{path.name}: replace needs with")
+    if fields["scenario"] not in ("host", "x86_64", "aarch64"):
+        raise ValueError(f"{path.name}: invalid scenario {fields['scenario']!r}")
+    return fields
+
+
+def mutate(text: str, fields: dict[str, str], name: str) -> str:
+    """Apply the mutation in `fields` to `text` and return the mutated text."""
+    target = fields.get("remove", fields.get("replace", ""))
+    lines = text.split("\n")
+    matches = [i for i, line in enumerate(lines) if line == target]
+    occurrence = int(fields.get("occurrence", "1"))
+    if len(matches) < occurrence:
+        raise ValueError(
+            f"{name}: {fields['file']} has {len(matches)} lines equal to "
+            f"{target!r}, not {occurrence}"
+        )
+    at = matches[occurrence - 1]
+    if "remove" in fields:
+        lines[at : at + 1] = []
+    else:
+        lines[at : at + 1] = [fields["with"]]
+    return "\n".join(lines)
+
+
+def check_caught(
+    fields: dict[str, str], ok: bool, output: str
+) -> tuple[bool, str]:
+    """Determine whether a mutant was caught by the expected test/failure."""
+    fails = fields["fails"]
+    if fails == "scenario":
+        if not ok:
+            return True, "caught (scenario failed as expected)"
+        return False, "SURVIVED (scenario unexpectedly passed)"
+    if fails in output and not ok:
+        return True, f"caught ({fails} failed)"
+    if not ok:
+        return True, f"caught (failed before/beyond {fails})"
+    return False, f"SURVIVED ({fails} did not fail)"
+
+
+def build_env(parallel_workers: int, timeout_s: int) -> dict[str, str]:
+    env = dict(os.environ)
+    env["BOOT_TEST_TIMEOUT"] = str(timeout_s)
+    if parallel_workers > 1:
+        env.setdefault("CARGO_BUILD_JOBS", "2")
+    return env
+
+
+def run_host_mutant(
+    name: str, fields: dict[str, str], wt: Path, env: dict[str, str]
+) -> tuple[bool, str]:
+    """Run a `scenario: host` mutant via cargo test."""
+    test_arch = fields.get("arch", "x86_64")
+    cmd = ["cargo", "test", "-p", "hk-kernel"]
+    run_env = dict(env)
+    if test_arch == "aarch64":
+        run_env.pop("QEMU_CPU", None)
+        run_env["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER"] = (
+            "aarch64-linux-gnu-gcc"
+        )
+        run_env["QEMU_LD_PREFIX"] = "/usr/aarch64-linux-gnu"
+        cmd += ["--target", "aarch64-unknown-linux-gnu"]
+    filt = fields.get("filter", "")
+    if filt:
+        cmd.append(filt)
+    proc = subprocess.run(
+        cmd, cwd=wt / "kernel", capture_output=True, text=True, env=run_env
+    )
+    out = proc.stdout + "\n" + proc.stderr
+    if proc.returncode != 0 and "could not compile" in out:
+        return False, f"did not compile:\n{proc.stderr[-1000:]}"
+    return check_caught(fields, proc.returncode == 0, out)
+
+
+def build_x86_iso(wt: Path, cmdline: str, env: dict[str, str]) -> tuple[bool, str]:
+    """Build only hk-kernel (x86-64) and assemble the ISO reusing prebuilt user/modules."""
+    b = subprocess.run(
+        [
+            "cargo",
+            "build",
+            "-p",
+            "hk-kernel",
+            "--target",
+            "x86_64-unknown-none",
+            "--release",
+        ],
+        cwd=wt / "kernel",
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if b.returncode != 0:
+        return False, f"build failed:\n{b.stderr[-1000:]}"
+
+    elf = wt / "target" / "x86_64-unknown-none" / "release" / "kernel"
+    symvers = wt / "target" / "x86_64-unknown-none" / "Module.symvers"
+    crc = subprocess.run(
+        [sys.executable, "tools/genmodcrc.py", "patch-kernel", str(elf), "--symvers", str(symvers)],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if crc.returncode != 0:
+        return False, f"genmodcrc failed:\n{crc.stderr[-1000:]}"
+
+    iso_boot = wt / "target" / "iso" / "boot"
+    grub_dir = iso_boot / "grub"
+    grub_dir.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        ["objcopy", "--strip-debug", str(elf), str(iso_boot / "kernel")],
+        cwd=wt,
+        check=True,
+        capture_output=True,
+    )
+    initramfs = iso_boot / "initramfs.cpio"
+    with initramfs.open("wb") as out:
+        for part in (
+            wt / "target" / "user" / "initramfs-x86_64.cpio",
+            wt / "target" / "modules" / "x86_64" / "modules.cpio",
+        ):
+            out.write(part.read_bytes())
+
+    grub_cfg = (wt / "boot" / "grub.cfg").read_text()
+    extra = f" virtio_blk.poll_queues=1 {cmdline}".rstrip()
+    lines = []
+    for line in grub_cfg.splitlines():
+        if "multiboot2 /boot/kernel " in line:
+            line = line + extra
+        lines.append(line)
+    (grub_dir / "grub.cfg").write_text("\n".join(lines) + "\n")
+
+    iso_path = wt / "target" / "hk-x86_64.iso"
+    mk = subprocess.run(
+        ["grub-mkrescue", "-o", str(iso_path), str(wt / "target" / "iso")],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if mk.returncode != 0:
+        return False, f"grub-mkrescue failed:\n{mk.stderr[-1000:]}"
+    return True, ""
+
+
+def build_arm_image(wt: Path, env: dict[str, str]) -> tuple[bool, str]:
+    """Build only hk-kernel (aarch64) Image reusing prebuilt user-arm/modules-arm."""
+    b = subprocess.run(
+        [
+            "cargo",
+            "build",
+            "-p",
+            "hk-kernel",
+            "--target",
+            "aarch64-unknown-none-softfloat",
+            "--release",
+        ],
+        cwd=wt / "kernel",
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if b.returncode != 0:
+        return False, f"build-arm failed:\n{b.stderr[-1000:]}"
+
+    elf = wt / "target" / "aarch64-unknown-none-softfloat" / "release" / "kernel"
+    img = wt / "target" / "aarch64-unknown-none-softfloat" / "release" / "Image"
+    symvers = wt / "target" / "aarch64-unknown-none-softfloat" / "Module.symvers"
+    crc = subprocess.run(
+        [sys.executable, "tools/genmodcrc.py", "patch-kernel", str(elf), "--symvers", str(symvers)],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if crc.returncode != 0:
+        return False, f"genmodcrc failed:\n{crc.stderr[-1000:]}"
+    oc = subprocess.run(
+        ["aarch64-linux-gnu-objcopy", "-O", "binary", str(elf), str(img)],
+        cwd=wt,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if oc.returncode != 0:
+        return False, f"objcopy failed:\n{oc.stderr[-1000:]}"
+    return True, ""
+
+
+def run_boot_mutant(
+    name: str, fields: dict[str, str], wt: Path, env: dict[str, str]
+) -> tuple[bool, str]:
+    """Build and boot a `x86_64` or `aarch64` mutant under QEMU."""
+    arch = fields["scenario"]
+    log_dir = wt / "target" / "qemu" / name
+    log_dir.mkdir(parents=True, exist_ok=True)
+    run_env = dict(env)
+    run_env["QEMU_LOG_DIR"] = str(log_dir)
+    cmdline = "" if fields.get("full", "").lower() == "true" else "hk.r0_test"
+    if cmdline:
+        run_env["HK_CMDLINE"] = f"virtio_blk.poll_queues=1 {cmdline}"
+
+    if arch == "x86_64":
+        ok_b, err = build_x86_iso(wt, cmdline, run_env)
+        if not ok_b:
+            return False, err
+        timeout = int(run_env["BOOT_TEST_TIMEOUT"])
+        subprocess.run(
+            ["./run-qemu.sh", "-t", "-T", str(timeout)],
+            cwd=wt,
+            capture_output=True,
+            text=True,
+            env=run_env,
+        )
+        serial_path = log_dir / "serial.log"
+    else:
+        ok_b, err = build_arm_image(wt, run_env)
+        if not ok_b:
+            return False, err
+        timeout = int(run_env["BOOT_TEST_TIMEOUT"])
+        subprocess.run(
+            ["./run-qemu.sh", "--arch", "arm", "-t", "-T", str(timeout)],
+            cwd=wt,
+            capture_output=True,
+            text=True,
+            env=run_env,
+        )
+        serial_path = log_dir / "serial_arm.log"
+
+    raw = serial_path.read_bytes() if serial_path.exists() else b""
+    reason = check_boot.failure(arch, raw)
+    shutil.rmtree(log_dir, ignore_errors=True)
+    ok = reason is None
+    text = raw.decode(errors="replace") + (f"\n{reason}" if reason else "")
+    return check_caught(fields, ok, text)
+
+
+def setup_worktree(wt: Path) -> None:
+    """Create a detached git worktree sharing prebuilt user/modules artifacts."""
+    subprocess.run(
+        ["git", "worktree", "add", "--detach", str(wt), "HEAD"],
+        cwd=ROOT,
+        check=True,
+        capture_output=True,
+    )
+    wt_target = wt / "target"
+    wt_target.mkdir(parents=True, exist_ok=True)
+    for item in ("user", "modules", "vfat.img", "disk.img"):
+        src = ROOT / "target" / item
+        dst = wt_target / item
+        if src.exists() and not dst.exists():
+            dst.symlink_to(src)
+
+
+def remove_worktree(wt: Path) -> None:
+    subprocess.run(
+        ["git", "worktree", "remove", "--force", str(wt)],
+        cwd=ROOT,
+        capture_output=True,
+    )
+    shutil.rmtree(wt, ignore_errors=True)
+
+
+def run_one(
+    name: str, wt: Path, parallel_workers: int, timeout_s: int
+) -> tuple[str, bool, str, float]:
+    t0 = time.monotonic()
+    fields = parse(MUTANTS / f"{name}.mutant")
+    source = wt / fields["file"]
+    original = source.read_bytes()
+    env = build_env(parallel_workers, timeout_s)
+    try:
+        source.write_text(mutate(original.decode(), fields, name))
+        if fields["scenario"] == "host":
+            caught, msg = run_host_mutant(name, fields, wt, env)
+        else:
+            caught, msg = run_boot_mutant(name, fields, wt, env)
+    finally:
+        source.write_bytes(original)
+    return name, caught, msg, time.monotonic() - t0
+
+
+def ensure_prereqs(names: list[str]) -> None:
+    """Ensure shared user/modules/disk artifacts exist before spawning workers."""
+    scenarios = {parse(MUTANTS / f"{n}.mutant")["scenario"] for n in names}
+    targets: list[str] = []
+    if "x86_64" in scenarios:
+        targets += ["user", "modules", "vfat-image", "disk-image"]
+    if "aarch64" in scenarios:
+        targets += ["user-arm", "modules-arm", "vfat-image", "disk-image"]
+    if targets:
+        # Deduplicate preserving order
+        uniq = list(dict.fromkeys(targets))
+        subprocess.run(["make", "--no-print-directory", *uniq], cwd=ROOT, check=True)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--jobs", "-j", type=int, default=default_jobs())
+    ap.add_argument("--timeout", "-T", type=int, default=45)
+    ap.add_argument("names", nargs="*")
+    args = ap.parse_args()
+
+    if args.names:
+        names = [n.removesuffix(".mutant") for n in args.names]
+    else:
+        names = sorted(p.stem for p in MUTANTS.glob("*.mutant"))
+
+    if not names:
+        sys.exit("mutants: no .mutant files found")
+
+    ensure_prereqs(names)
+
+    # Clean stale worktrees first
+    if WORKTREES.exists():
+        for child in WORKTREES.iterdir():
+            remove_worktree(child)
+        shutil.rmtree(WORKTREES, ignore_errors=True)
+    WORKTREES.mkdir(parents=True, exist_ok=True)
+
+    jobs = max(1, min(args.jobs, len(names)))
+    workers = [WORKTREES / f"w{i}" for i in range(jobs)]
+    lock = threading.Lock()
+    free_wts = list(workers)
+
+    def worker_run(name: str) -> tuple[str, bool, str, float]:
+        with lock:
+            wt = free_wts.pop()
+        try:
+            return run_one(name, wt, jobs, args.timeout)
+        finally:
+            with lock:
+                free_wts.append(wt)
+
+    survived = 0
+    try:
+        for wt in workers:
+            setup_worktree(wt)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [pool.submit(worker_run, n) for n in names]
+            for fut in concurrent.futures.as_completed(futs):
+                name, caught, msg, dt = fut.result()
+                tag = "PASS" if caught else "FAIL"
+                print(f"[{tag}] {name:<36} ({dt:4.1f}s) {msg}", flush=True)
+                if not caught:
+                    survived += 1
+    finally:
+        for wt in workers:
+            remove_worktree(wt)
+        shutil.rmtree(WORKTREES, ignore_errors=True)
+        subprocess.run(["git", "worktree", "prune"], cwd=ROOT, capture_output=True)
+
+    total = len(names)
+    print(f"\nMutants: {total - survived}/{total} caught")
+    return 1 if survived else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

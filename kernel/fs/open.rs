@@ -337,8 +337,11 @@ pub fn sys_openat2(
     how: u64,
     usize: usize,
 ) -> KernelResult<crate::task::Fd> {
-    // Linux openat2: EINVAL below the first version (copy_open_how), then
-    // E2BIG past a page
+    // Linux openat2: EINVAL below the first version, E2BIG past a page
+    // (io_uring's IORING_OP_OPENAT2 intentionally has no page limit).
+    if usize < OPEN_HOW_SIZE_VER0 {
+        return Err(KernelError::InvalidArgument);
+    }
     if usize as u64 > crate::mm::PAGE_SIZE {
         return Err(KernelError::ArgListTooLong);
     }

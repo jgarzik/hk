@@ -23,6 +23,26 @@ runs:
       shell: bash
       run: rustup toolchain install
 
+    - name: Install sccache (if missing)
+      shell: bash
+      run: |
+        if ! command -v sccache >/dev/null; then
+          sudo apt-get install -y --no-install-recommends sccache
+        fi
+        echo "RUSTC_WRAPPER=$(command -v sccache)" >> "$GITHUB_ENV"
+        echo "CARGO_INCREMENTAL=0" >> "$GITHUB_ENV"
+        echo "SCCACHE_DIR=$HOME/.cache/sccache" >> "$GITHUB_ENV"
+        echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
+
+    - name: Cache sccache
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/sccache
+        key: sccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}-${{ github.sha }}
+        restore-keys: |
+          sccache-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-${{ hashFiles('rust-toolchain.toml', '**/Cargo.lock') }}-
+          sccache-${{ runner.os }}-${{ runner.arch }}-
+
     - name: Cache Cargo registry
       uses: actions/cache@v6
       with:

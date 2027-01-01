@@ -247,6 +247,8 @@ const BOOT_PARAMS: &[BootParam] = &[
     param("watchdog_thresh", setup_watchdog_thresh),
     param("trace_event", crate::trace::setup_trace_event),
     param("tp_printk", crate::trace::setup_tp_printk),
+    param("hk.r0_test", setup_r0_test),
+    param("hk.bench_r0", setup_bench_r0),
     reserved("root"),
     reserved("rootfstype"),
     reserved("rootwait"),
@@ -305,6 +307,30 @@ fn setup_watchdog_thresh(val: Option<&str>) {
     {
         crate::time::watchdog::set_thresh(s);
     }
+}
+
+static R0_TEST: AtomicBool = AtomicBool::new(false);
+
+fn setup_r0_test(_val: Option<&str>) {
+    R0_TEST.store(true, Ordering::Release);
+}
+
+/// True when `hk.r0_test` was passed on the kernel command line (fast Ring 0
+/// verification mode for `tools/mutants.py`).
+pub fn r0_test() -> bool {
+    R0_TEST.load(Ordering::Acquire)
+}
+
+static BENCH_R0: AtomicBool = AtomicBool::new(false);
+
+fn setup_bench_r0(_val: Option<&str>) {
+    BENCH_R0.store(true, Ordering::Release);
+}
+
+/// True when `hk.bench_r0` was passed on the kernel command line (Ring 0
+/// microbenchmark and pathological-flow suite for `tools/bench_r0.py`).
+pub fn bench_r0() -> bool {
+    BENCH_R0.load(Ordering::Acquire)
 }
 
 /// Compare two kernel/module parameter names treating `-` and `_` as

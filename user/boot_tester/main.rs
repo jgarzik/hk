@@ -7,6 +7,7 @@
 
 mod aio;
 mod arch;
+mod bench_r0;
 mod blk;
 mod exec;
 mod fs;
@@ -91,8 +92,19 @@ extern "C" fn rust_start() -> ! {
     loopback_up();
     println(b"");
 
-    // Run all test categories
-    run_all_tests();
+    // Run all test categories (or Ring 0 bench / fast subset / CI shard)
+    if cmdline_has(b"hk.bench_r0") {
+        bench_r0::run();
+    } else if cmdline_has(b"hk.r0_test") {
+        run_r0_tests();
+    } else if cmdline_has(b"hk.net_test") {
+        hk_syscall::sys_setsid();
+        net::run_tests();
+    } else if let Some((shard, total)) = cmdline_shard() {
+        run_sharded_tests(shard, total, cmdline_has(b"hk.no_net"));
+    } else {
+        run_all_tests();
+    }
 
     // Print final marker
     println(b"");
@@ -122,39 +134,138 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     sys_exit(1);
 }
 
-/// Init-only checks precede stress and driver lifecycle tests. Keep disk
-/// and async I/O ahead of hot removal, and external workloads last.
+/// Read `/proc/cmdline` into `buf` and return the byte count.
+fn read_cmdline(buf: &mut [u8]) -> Option<usize> {
+    let fd = hk_syscall::sys_open(c"/proc/cmdline", hk_syscall::O_RDONLY, 0);
+    if fd < 0 {
+        return None;
+    }
+    let n = hk_syscall::sys_read(fd as u64, buf);
+    hk_syscall::sys_close(fd as u64);
+    if n <= 0 {
+        return None;
+    }
+    Some(n as usize)
+}
+
+/// Return true if `/proc/cmdline` contains the whitespace-separated word `flag`.
+fn cmdline_has(flag: &[u8]) -> bool {
+    let mut buf = [0u8; 512];
+    let Some(n) = read_cmdline(&mut buf) else {
+        return false;
+    };
+    buf[..n]
+        .split(|&b| b == b' ' || b == b'\n' || b == b'\t')
+        .any(|w| w == flag)
+}
+
+/// Parse an ASCII decimal integer.
+fn parse_usize(bytes: &[u8]) -> Option<usize> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut v = 0usize;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v = v.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    Some(v)
+}
+
+/// Parse `hk.shard=K/N` (1-indexed `1 <= K <= N`) from `/proc/cmdline`.
+/// Returns `(K - 1, N)` when present and valid.
+fn cmdline_shard() -> Option<(usize, usize)> {
+    let mut buf = [0u8; 512];
+    let n = read_cmdline(&mut buf)?;
+    for word in buf[..n].split(|&b| b == b' ' || b == b'\n' || b == b'\t') {
+        if let Some(rest) = word.strip_prefix(b"hk.shard=") {
+            let slash = rest.iter().position(|&b| b == b'/')?;
+            let k = parse_usize(&rest[..slash])?;
+            let total = parse_usize(&rest[slash + 1..])?;
+            if k >= 1 && total >= 1 && k <= total {
+                return Some((k - 1, total));
+            }
+        }
+    }
+    None
+}
+
+/// Fast Ring 0 verification subset (`hk.r0_test` on the kernel command line):
+/// exercises fault/trap/exception, uaccess, seccomp entry, prctl/CR4.TSD, and
+/// FP/SIMD context-switch preservation in a few seconds for rapid Ring 0 tests.
+fn run_r0_tests() {
+    signal::r0_tests();
+    io::r0_tests();
+    process::r0_tests();
+    arch::r0_tests();
+}
+
+/// Ordered subsystem suites. Init-only checks precede stress and driver
+/// lifecycle tests; disk and async I/O precede hot removal (`blk::drivers`),
+/// and external workloads run last.
+const ALL_SUITES: &[fn()] = &[
+    io::stdio,
+    fs::initial,
+    mount::run_tests,
+    proc::devices,
+    process::init,
+    time::clocks,
+    fs::run_tests,
+    proc::run_tests,
+    exec::run_tests,
+    signal::run_tests,
+    arch::cpu,
+    ipc::run_tests,
+    mm::run_tests,
+    io::run_tests,
+    process::run_tests,
+    ns::run_tests,
+    blk::run_tests,
+    mm::pressure,
+    uring::run_tests,
+    aio::run_tests,
+    net::run_tests,
+    process::drivers,
+    blk::drivers,
+    io::terminal,
+    arch::thread_state,
+    io::events,
+    time::run_tests,
+    signal::tracing,
+    process::stress,
+    io::faults,
+    exec::workloads,
+    arch::privileged,
+];
+
+/// Index of `process::init` in [`ALL_SUITES`], which verifies initial
+/// pgid/sid == 0 and then calls `setsid()` to move PID 1 to session/pgrp 1.
+const PROCESS_INIT_IDX: usize = 4;
+
+/// Index of `net::run_tests` in [`ALL_SUITES`], skipped by `hk.no_net` when
+/// networking runs in its own dedicated `hk.net_test` shard.
+const NET_TESTS_IDX: usize = 20;
+
 fn run_all_tests() {
-    io::stdio();
-    fs::initial();
-    mount::run_tests();
-    proc::devices();
-    process::init();
-    time::clocks();
-    fs::run_tests();
-    proc::run_tests();
-    exec::run_tests();
-    signal::run_tests();
-    arch::cpu();
-    ipc::run_tests();
-    mm::run_tests();
-    io::run_tests();
-    process::run_tests();
-    ns::run_tests();
-    blk::run_tests();
-    mm::pressure();
-    uring::run_tests();
-    aio::run_tests();
-    net::run_tests();
-    process::drivers();
-    blk::drivers();
-    io::terminal();
-    arch::thread_state();
-    io::events();
-    time::run_tests();
-    signal::tracing();
-    process::stress();
-    io::faults();
-    exec::workloads();
-    arch::privileged();
+    for suite in ALL_SUITES {
+        suite();
+    }
+}
+
+fn run_sharded_tests(shard: usize, total: usize, skip_net: bool) {
+    // Shards that do not run `process::init` establish session/pgrp 1 up front
+    // so suites like `SETPGID_CHILD` and `AUTOFS_DIRECT` see pgid != 0.
+    if PROCESS_INIT_IDX % total != shard {
+        hk_syscall::sys_setsid();
+    }
+    for (idx, suite) in ALL_SUITES.iter().enumerate() {
+        if skip_net && idx == NET_TESTS_IDX {
+            continue;
+        }
+        if idx % total == shard {
+            suite();
+        }
+    }
 }

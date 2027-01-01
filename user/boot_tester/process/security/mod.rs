@@ -20,3 +20,7 @@ pub(super) fn run_tests() {
     crate::harness::isolated(b"CAP_PRCTL", cap_prctl::run_tests);
     prctl::run_tests();
 }
+
+pub(super) fn r0_tests() {
+    prctl::run_tests();
+}

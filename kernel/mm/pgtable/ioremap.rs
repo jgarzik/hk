@@ -379,6 +379,8 @@ unsafe fn table(e: &AtomicU64) -> Result<u64, KernelError> {
         };
     }
     let new_phys = new.into_raw_u64();
+    // Order zeroed table writes visible to hardware table walkers before publish
+    CurrentArch::table_install_barrier();
     // Release: lock-free walkers that see the entry see the zeroed table
     e.store(CurrentArch::mk_table(new_phys), Ordering::Release);
     Ok(new_phys)

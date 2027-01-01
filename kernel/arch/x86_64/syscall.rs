@@ -83,8 +83,8 @@ pub fn x86_64_syscall_dispatch(
         SYS_ARCH_PRCTL => super::process::sys_arch_prctl(args[0] as i32, args[1]).ret() as u64,
         SYS_IOPL => super::process::sys_iopl(args[0] as u32).ret() as u64,
         SYS_IOPERM => super::process::sys_ioperm(args[0], args[1], args[2] as i32).ret() as u64,
-        _ => match crate::syscall::sys_of_x86_64(num) {
-            Some(s) => crate::syscall::dispatch(s, args),
+        _ => match crate::syscall::dispatch_x86_64(num, args) {
+            Some(ret) => ret,
             None => {
                 crate::trace::compat::enosys(num);
                 crate::util::error::KernelError::NotImplemented.sysret() as u64

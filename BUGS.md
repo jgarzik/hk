@@ -423,45 +423,6 @@ getcpu reports it; nothing else uses it. Missing (Linux
   node,nodeid=0,memdev=m0,cpus=0-1 -numa node,nodeid=1,memdev=m1,cpus=2-3"
   make check`).
 
-## arm64 no-map memory is mapped until the final page tables are live
-
-**Location**: `arch/aarch64/boot.S` (`create_boot_tables`),
-`arch/aarch64/kmap.rs` (`init`)
-
-The boot tables map RAM in 1GB blocks, /reserved-memory `no-map` ranges
-included, and so does the identity map each CPU starts on: until
-`kmap::init` (a CPU's `drop_idmap`) it may speculatively read a secure
-carve-out. Linux maps only the kernel image, the DTB and its identity
-text before paging_init.
-
-## arm64 SError, FIQ and SP_EL0 exceptions hang silently
-
-**Location**: `arch/aarch64/vectors.S` (`unhandled_exception`)
-
-The CPU stops in a WFI loop with nothing printed; Linux panics with the
-registers and ESR (do_serror, __panic_unhandled). An SError is how real
-hardware reports a bad access to a device or a secure region.
-
-## arm64 cannot be entered at EL2
-
-**Location**: `arch/aarch64/boot.S`
-
-The boot code assumes it is entered at EL1 (QEMU `-kernel` without
-`virtualization=on`, a guest of KVM). Entered at EL2, as most firmware
-on real machines does, nothing sets up HCR_EL2 and drops to EL1 (Linux
-head.S init_kernel_el): the EL1 system registers the boot code writes
-are not those in effect, and the boot fails.
-
-## arm64 PSCI is called by HVC only
-
-**Location**: `arch/aarch64/power.rs`
-
-The `method` property of the device tree's PSCI node is ignored (Linux
-psci_dt_init, get_set_conduit_method). On a machine whose firmware
-answers at EL3 (`method = "smc"`) the HVC is undefined, or goes to
-whatever runs at EL2: the first one, in `smp::init`, can end the boot
-with a kernel panic.
-
 ## CPU-time timer gaps
 
 **Location**: `time/cpu_timer.rs`, `time/posix_timer.rs`
@@ -1672,14 +1633,6 @@ clocksource. Linux marks it unstable (check_system_tsc_reliable,
 mark_tsc_unstable, the clocksource watchdog) and falls back to HPET or
 the ACPI PM timer, which hk lacks.
 
-## `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` is not enforced
-
-**Location**: `task/prctl.rs` (`prctl_tsc`), `arch/x86_64/`
-
-`PR_SET_TSC` stores the preference and `PR_GET_TSC` reads it back, but
-`CR4.TSD` is never toggled on context switch (Linux `set_tsc_mode` /
-`switch_to_bitmap`), so `RDTSC` does not raise `SIGSEGV`.
-
 ## adjtimex does not steer the clock
 
 **Location**: `time/time_syscall.rs`, `time/mod.rs`
@@ -1709,3 +1662,36 @@ systemd degrades around cleanly:
 - **`autofs4` idle expiry (`fs/filesystems/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
+
+## Outer-ring gaps found during Ring 0 audit
+
+Logged rather than patched ad hoc while hardening Ring 0:
+
+- **x86-64 signal FP save/restore unbounded retry (`arch/x86_64/signal.rs`)**:
+  `copy_fpstate_to_sigframe` and `fpu_restore_sig` retry user page faults
+  in an unbounded loop without checking `fatal_signal_pending`; a sibling
+  thread racing `mprotect`/`MADV_DONTNEED` can spin a task indefinitely in
+  Ring 0. `fpu_restore_sig` also checks `access_ok(buf, fpu::sigframe_size())`
+  even for a 512-byte legacy `fx_only` frame.
+- **x86-64 `ptrace` `RFLAGS` and segment selectors (`arch/x86_64/ptrace.rs`)**:
+  `sanitize_rflags` omits `TF`/`RF`/`AC`, so `PTRACE_SETREGS` clears
+  single-stepping on a traced thread; `get_user_regs` reports `ds`/`es` as
+  `0x2b` instead of `USER_DATA_SELECTOR` (`0x1b`).
+- **x86-64 PIC `enable_irq` missing upper bound (`arch/x86_64/pic.rs`)**:
+  `enable_irq` lacks the `irq < 16` guard that `disable_irq` has, so
+  `irq >= 16` shifts past 7 in `1 << (irq - 8)`.
+- **aarch64 early RTC hardcodes `0x0901_0000` (`arch/aarch64/rtc.rs`,
+  `arch/aarch64/mod.rs`)**: `early_init` accesses hardcoded QEMU `virt`
+  PL031 MMIO without consulting the DTB, which triggers an external abort
+  on other boards.
+- **aarch64 `sys_rt_sigreturn` permits `PSTATE.SS` overwrite
+  (`arch/aarch64/signal.rs`)**: `PSTATE_USER_MASK` lets userspace modify
+  `PSTATE.SS` directly from a signal frame, bypassing ptrace
+  `TIF_SINGLESTEP` enforcement.
+- **aarch64 PL011 unbounded polling and single static UART
+  (`arch/aarch64/serial.rs`)**: `write_byte`/`flush` spin on `FR.BUSY` /
+  `FR.TXFF` with no timeout under lock/IRQs off, and a single `BootOnce`
+  UART cannot re-probe after remove or support multiple PL011 devices.
+- **aarch64 `pci_irq` ignores `status` and `linux,phandle`
+  (`arch/aarch64/pci_irq.rs`)**: `init_from_dt` picks the first GIC node
+  without checking `is_available()` or legacy `linux,phandle`.

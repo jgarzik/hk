@@ -1,0 +1,8 @@
+# Truncating syscall nr to i32 in SECCOMP_MODE_STRICT lets nr=(1<<32)|SYS_read
+# bypass strict-mode enforcement.
+scenario: host
+filter: seccomp::check::tests::strict_mode_rejects_high_bits_and_neg_one
+fails: strict_mode_rejects_high_bits_and_neg_one
+file: kernel/seccomp/check.rs
+replace:             if i32::try_from(nr)
+with:             if Ok::<i32, ()>(nr as i32)

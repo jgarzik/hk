@@ -467,10 +467,9 @@ lock held besides the run-queue lock is reported as
   check for transitive cycles B ->* A. Spin locks and `IrqSpinlock`/
   `IrqRwLock` are tracked per CPU; sleeping locks are tracked per `Task`
   so lock stacks migrate cleanly across sleeps.
-- **IRQ safety:** taking a non-IRQ-safe lock in hardirq context
-  (`in_interrupt()` via `lockdep::irq_enter/exit`) or taking a lock both
-  in hardirq context and with interrupts enabled (`IRQ-unsafe` ->
-  `IRQ-safe` inversion) is reported.
+- **IRQ safety:** taking a non-IRQ-safe lock (`Spinlock`, `SpinRwLock`,
+  `hlist_bl`) in hardirq context (`in_interrupt()` via
+  `lockdep::irq_enter/exit`) is reported.
 - **Interrupts on with an `IrqSpinlock` held** (Linux lockdep's
   inconsistent lock state): each guard saves and restores interrupt state
   in LIFO order; a per-CPU held count catches any release or

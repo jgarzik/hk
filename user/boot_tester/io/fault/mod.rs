@@ -12,3 +12,7 @@ pub(super) fn faults() {
     enomem::run_tests();
     uaccess::run_tests();
 }
+
+pub(super) fn r0_tests() {
+    uaccess::run_tests();
+}

@@ -135,6 +135,7 @@ pub fn run_tests() {
     path_enomem();
     action_avail();
     flags();
+    neg_syscall_nr();
 }
 
 static READY: AtomicU32 = AtomicU32::new(0);
@@ -638,4 +639,45 @@ fn path_enomem() {
         if load(&BIG, 0) != ENOMEM { 2 } else { 0 }
     });
     report(b"SECCOMP_PATH_ENOMEM", st == 0, st);
+}
+
+/// Invoking syscall(-1) (`u64::MAX`) returns -ENOSYS without seccomp,
+/// hits a cBPF filter matching nr == -1, and is killed by SIGKILL under
+/// SECCOMP_MODE_STRICT (must never bypass seccomp or leak x0 on arm64).
+fn neg_syscall_nr() {
+    const ENOSYS: i64 = -38;
+    // SAFETY: invalid syscall number -1 has no memory side effects; arg0=123
+    // catches architectures that accidentally leave the first argument in ret.
+    let raw = unsafe { syscall6(u64::MAX, 123, 0, 0, 0, 0, 0) };
+    let st_filter = child(|| {
+        let prog = [
+            ins(LD_W_ABS, 0, 0, 0),
+            ins(JEQ_K, 0, 1, u32::MAX),
+            ins(RET_K, 0, 0, RET_ERRNO | 5),
+            ins(RET_K, 0, 0, RET_ALLOW),
+        ];
+        if load(&prog, 0) != 0 {
+            return 1;
+        }
+        // SAFETY: syscall -1 is intercepted by the seccomp filter above.
+        let r = unsafe { syscall6(u64::MAX, 123, 0, 0, 0, 0, 0) };
+        if r == -5 { 0 } else { 2 }
+    });
+    let st_strict = child(|| {
+        if sys_seccomp(SECCOMP_SET_MODE_STRICT, 0, 0) != 0 {
+            return 1;
+        }
+        // SAFETY: syscall -1 must kill this thread in strict seccomp mode.
+        let _ = unsafe { syscall6(u64::MAX, 123, 0, 0, 0, 0, 0) };
+        2
+    });
+    let ok = raw == ENOSYS && st_filter == 0 && (st_strict & 0x7f) == SIGKILL;
+    let detail = if raw != ENOSYS {
+        raw as i32
+    } else if st_filter != 0 {
+        1000 + st_filter
+    } else {
+        2000 + st_strict
+    };
+    report(b"SECCOMP_NEG_NR", ok, detail);
 }

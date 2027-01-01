@@ -46,8 +46,10 @@ use crate::task::sched::{TICK_NS, get_ticks};
 use crate::util::list::{Link, List};
 
 /// A timer callback (Linux timer_list.function); the owner is reached
-/// through `data` (or the timer's place in it)
-pub type TimerFn = fn(&TimerList);
+/// through `owner` (or the timer's place in it). Takes a raw pointer so
+/// callbacks that drop the timer's owner (such as [`ArcTimer`]) never
+/// hold a live `&TimerList` across deallocation.
+pub type TimerFn = fn(*const TimerList);
 
 /// Callback runs in the tick interrupt (Linux TIMER_IRQSAFE / hard
 /// expiry); the default is the CPU's `ktimers/N` thread
@@ -55,6 +57,9 @@ pub const TIMER_HARD: u8 = 1;
 
 /// Wheel slots per base
 const WHEEL: usize = 64;
+
+/// Sentinel slot index for timers partitioned into `Wheel::due_head`.
+const DUE_SLOT: usize = WHEEL;
 
 /// Callbacks run per pass at most (a pass resumes at the next tick)
 const MAX_RUN: usize = 256;
@@ -241,6 +246,12 @@ impl Drop for TimerList {
 struct Wheel {
     /// Allocated at CPU bring-up (`init_cpu`)
     slots: Option<Box<[List<TimerAdapter>; WHEEL]>>,
+    /// Bit `i` is set iff `slots[i]` is non-empty (O(1) idle/empty-slot skip).
+    bitmap: u64,
+    /// Due timers partitioned out of a wheel slot in a single O(M + K) pass
+    /// (still `pending == true` with `slot == DUE_SLOT` so `del_timer_sync`
+    /// from an earlier callback safely unlinks them).
+    due_head: List<TimerAdapter>,
     /// The next jiffy to process
     clk: u64,
     /// Address of the timer whose callback runs now, 0: none (Linux
@@ -285,16 +296,18 @@ impl Wheel {
         base_ref(t.base.load(Ordering::Acquire)).is_some_and(|b| b.wheel.owns(self))
     }
 
-    /// `t`'s place on this wheel (panics unless armed on it)
+    /// `t`'s place on this wheel (debug-asserts `t` is armed on it)
+    #[inline]
     fn pos(&self, t: &TimerList) -> WheelPos {
-        assert!(self.owns(t), "timer: not on this base");
-        // SAFETY: `self` is the data of `t`'s base lock (checked), held
-        // by the guard it is borrowed from
+        debug_assert!(self.owns(t), "timer: not on this base");
+        // SAFETY: `self` is the data of `t`'s base lock (upheld by callers),
+        // held by the guard it is borrowed from
         unsafe { t.pos.get(self) }
     }
 
+    #[inline]
     fn set_pos(&mut self, t: &TimerList, p: WheelPos) {
-        assert!(self.owns(t), "timer: not on this base");
+        debug_assert!(self.owns(t), "timer: not on this base");
         // SAFETY: as in `pos`, borrowed mutably
         unsafe { t.pos.set(self, p) };
     }
@@ -313,6 +326,7 @@ impl Wheel {
         );
         // SAFETY: pinned (callers take Pin), unlinked first
         unsafe { self.slot(slot).push_back(t) };
+        self.bitmap |= 1u64 << slot;
         t.pending.store(true, Ordering::Release);
     }
 
@@ -322,23 +336,100 @@ impl Wheel {
             return false;
         }
         let i = self.pos(t).slot;
-        // SAFETY: a pending timer is on its recorded slot
-        unsafe { self.slot(i).remove(t) };
+        if i == DUE_SLOT {
+            // SAFETY: `slot == DUE_SLOT` means `t` is linked on `self.due_head`.
+            unsafe { self.due_head.remove(t) };
+        } else {
+            // SAFETY: a pending timer is on its recorded slot
+            unsafe { self.slot(i).remove(t) };
+            if self.slot(i).is_empty() {
+                self.bitmap &= !(1u64 << i);
+            }
+        }
         t.pending.store(false, Ordering::Release);
         true
     }
 
-    /// The first timer due by jiffy `now` in the slots from `clk` on,
-    /// moving `clk` past the slots with none left
-    fn due(&mut self, now: u64) -> Option<*const TimerList> {
+    /// Partition due timers (`expires <= now`) out of slot `i` into
+    /// `self.due_head` in a single O(M + K) pass.
+    fn collect_slot(&mut self, i: usize, now: u64) {
+        let mut keep = List::<TimerAdapter>::new();
+        while let Some(p) = self.slot(i).pop_front() {
+            // SAFETY: pending timer on slot `i` is live until unlinked/dropped.
+            let t = unsafe { &*p };
+            let mut pos = self.pos(t);
+            if pos.expires <= now {
+                pos.slot = DUE_SLOT;
+                self.set_pos(t, pos);
+                // SAFETY: just popped from slot `i`, pinned by caller.
+                unsafe { self.due_head.push_back(t) };
+            } else {
+                // SAFETY: just popped from slot `i`, pinned by caller.
+                unsafe { keep.push_back(t) };
+            }
+        }
+        if keep.is_empty() {
+            self.bitmap &= !(1u64 << i);
+        } else {
+            *self.slot(i) = keep;
+        }
+    }
+
+    /// Pop the next timer due by jiffy `now` from `due_head` or the wheel
+    /// slots from `clk` on, clearing `pending` and returning `(ptr, not_before)`.
+    ///
+    /// Fast path: when the front of the active slot is due, pops in O(1)
+    /// without an intermediate copy. Slow path (mixed due and non-due timers
+    /// in one hashed slot): partitions the slot once into `due_head` in
+    /// O(M + K) so non-due timers are never re-scanned.
+    fn pop_due(&mut self, now: u64) -> Option<(*const TimerList, u64)> {
+        if let Some(p) = self.due_head.pop_front() {
+            // SAFETY: a pending timer on `due_head` is live until unlinked.
+            let t = unsafe { &*p };
+            let nb = self.pos(t).not_before;
+            t.pending.store(false, Ordering::Release);
+            return Some((p, nb));
+        }
         self.slots.as_ref()?;
+        if self.bitmap == 0 {
+            if self.clk <= now {
+                self.clk = now + 1;
+            }
+            return None;
+        }
         let end = now.min(self.clk.saturating_add(WHEEL as u64 - 1));
         while self.clk <= end {
-            let found = self.due_in((self.clk % WHEEL as u64) as usize, now);
-            if found.is_some() {
-                return found;
+            let slot = (self.clk % WHEEL as u64) as usize;
+            if self.bitmap & (1u64 << slot) == 0 {
+                self.clk += 1;
+                continue;
             }
+            if let Some(front) = self.slot(slot).front() {
+                // SAFETY: pending timer on `slot` is live.
+                let t = unsafe { &*front };
+                let pos = self.pos(t);
+                if pos.expires <= now {
+                    // O(1) direct pop: no copy through `due_head`.
+                    let _ = self.slot(slot).pop_front();
+                    if self.slot(slot).is_empty() {
+                        self.bitmap &= !(1u64 << slot);
+                        self.clk += 1;
+                    }
+                    t.pending.store(false, Ordering::Release);
+                    return Some((front, pos.not_before));
+                }
+            }
+            // Front is not due: partition this slot once in O(M + K) and
+            // advance `clk` so non-due timers in `slot` are never re-scanned.
             self.clk += 1;
+            self.collect_slot(slot, now);
+            if let Some(p) = self.due_head.pop_front() {
+                // SAFETY: a pending timer on `due_head` is live until unlinked.
+                let t = unsafe { &*p };
+                let nb = self.pos(t).not_before;
+                t.pending.store(false, Ordering::Release);
+                return Some((p, nb));
+            }
         }
         if self.clk <= now {
             self.clk = now + 1;
@@ -348,6 +439,9 @@ impl Wheel {
 
     /// The first timer in slot `i` due by `now`
     fn due_in(&self, i: usize, now: u64) -> Option<*const TimerList> {
+        if self.bitmap & (1u64 << i) == 0 {
+            return None;
+        }
         let s = self.slots.as_ref()?;
         s[i].iter()
             .find(|t| self.pos(t).expires <= now)
@@ -356,6 +450,15 @@ impl Wheel {
 
     /// Some timer is due by `now` (without moving `clk`)
     fn any_due(&self, now: u64) -> bool {
+        if !self.due_head.is_empty() {
+            return true;
+        }
+        if now < self.clk {
+            return false;
+        }
+        if self.bitmap == 0 {
+            return false;
+        }
         let n = now
             .saturating_sub(self.clk)
             .saturating_add(1)
@@ -370,6 +473,8 @@ impl Wheel {
 /// A CPU's timers of one kind (Linux struct timer_base)
 pub struct TimerBase {
     wheel: IrqSpinlock<Wheel>,
+    /// True once `init_cpu` has allocated `wheel.slots` (avoids locking in `home()`).
+    ready: AtomicBool,
     /// SOFT: `ktimers/N` waits here for due timers
     wq: WaitQueue,
     /// SOFT: `del_timer_sync` / `cancel_sync` waiters wait here and are
@@ -383,17 +488,21 @@ impl TimerBase {
         Self {
             wheel: IrqSpinlock::new(Wheel {
                 slots: None,
+                bitmap: 0,
+                due_head: List::new(),
                 clk: 0,
                 running: 0,
                 runner: Runner::Task(0),
             }),
+            ready: AtomicBool::new(false),
             wq: WaitQueue::new(),
             sync_wq: WaitQueue::new(),
         }
     }
 
+    #[inline]
     fn ready(&self) -> bool {
-        self.wheel.lock().slots.is_some()
+        self.ready.load(Ordering::Acquire)
     }
 
     /// Run the callbacks due by jiffy `now` (Linux __run_timers) as
@@ -402,25 +511,33 @@ impl TimerBase {
     fn run(&self, now: u64, runner: Runner) {
         let wake_sync = matches!(runner, Runner::Task(_));
         let mut w = self.wheel.lock();
-        for _ in 0..MAX_RUN {
-            let Some(p) = w.due(now) else { break };
-            // SAFETY: a pending timer is live (its drop unlinks it)
-            let t = unsafe { &*p };
-            w.detach(t);
-            let nb = w.pos(t).not_before;
-            if nb != 0 && crate::time::monotonic_ns() < nb {
-                // The tick ran ahead of the clock: next jiffy
-                w.insert(t, now + 1, nb);
-                continue;
+        if w.due_head.is_empty() && w.bitmap == 0 {
+            if w.clk <= now {
+                w.clk = now + 1;
             }
+            return;
+        }
+        for _ in 0..MAX_RUN {
+            let Some((p, nb)) = w.pop_due(now) else { break };
+            let func = {
+                // SAFETY: `p` was just popped from this base while locked.
+                let t = unsafe { &*p };
+                if nb != 0 && crate::time::monotonic_ns() < nb {
+                    // The tick ran ahead of the clock: next jiffy
+                    w.insert(t, now + 1, nb);
+                    continue;
+                }
+                t.func
+            };
             // Linux __run_timers / expire_timers: running_timer set
             // under the lock, the lock dropped for the callback, cleared
             // once it is taken again
             w.running = p.addr();
             w.runner = runner;
             drop(w);
-            // `t` may be freed by its callback: not touched after it
-            (t.func)(t);
+            // `p` may be freed by its callback: no `&TimerList` is live
+            // across the call
+            func(p);
             w = self.wheel.lock();
             w.running = 0;
             if wake_sync {
@@ -433,14 +550,17 @@ impl TimerBase {
 }
 
 /// Advance a periodic expiry past `now` (Linux hrtimer_forward): the
-/// periods that ended (at least one) and the next expiry (None at or
-/// past KTIME_MAX: never)
+/// periods that ended (at least one) and the next expiry (None if
+/// `interval == 0` or at/past KTIME_MAX: never)
 pub fn forward(expires: u64, interval: u64, now: u64) -> (u64, Option<u64>) {
+    if interval == 0 {
+        return (1, None);
+    }
     let missed = now
         .saturating_sub(expires)
         .checked_div(interval)
         .unwrap_or(0)
-        + 1;
+        .saturating_add(1);
     let next = missed
         .checked_mul(interval)
         .and_then(|d| expires.checked_add(d))
@@ -466,6 +586,7 @@ pub fn init_cpu(cpu: u32) {
         if w.slots.is_none() {
             w.slots = Some(slots);
             w.clk = get_ticks();
+            b.ready.store(true, Ordering::Release);
         }
     }
 }
@@ -486,6 +607,9 @@ fn run_local() {
 /// called from `hrtimer::tick_fire` and early-boot `hrtimer::interrupt` with
 /// interrupts disabled).
 pub fn update_process_times(user_tick: bool) {
+    if crate::cpu::this_id() == 0 {
+        crate::time::TIMEKEEPER.update();
+    }
     crate::task::sched::do_timer();
     crate::task::sched::account_tick(user_tick);
     run_local();
@@ -507,7 +631,9 @@ fn ktimers(cpu: u32) {
     let soft = &BASES.get(cpu)[1];
     loop {
         soft.wq.wait_event(|| {
-            soft.wheel.lock().any_due(get_ticks()) || crate::time::hrtimer::soft_due(cpu)
+            soft.wheel.lock().any_due(get_ticks())
+                || crate::time::hrtimer::soft_due(cpu)
+                || crate::time::hrtimer::soft_activated(cpu)
         });
         soft.run(
             get_ticks(),
@@ -523,6 +649,47 @@ fn ktimers(cpu: u32) {
 /// Wake `ktimers/N` of `cpu` (a SOFT hrtimer is due; any context)
 pub fn wake_ktimers(cpu: u32) {
     BASES.get(cpu)[1].wq.wake_all();
+}
+
+/// Ring 0 benchmark helper: pre-allocate `n` timers on an isolated
+/// [`TimerBase`] and pass a repeatable step closure that arms all `n` timers
+/// in the same wheel slot and expires them via [`TimerBase::run`].
+pub(crate) fn with_bench_same_slot(n: usize, mut body: impl FnMut(&mut dyn FnMut() -> usize)) {
+    static FIRED: AtomicU64 = AtomicU64::new(0);
+    fn noop(_t: *const TimerList) {
+        FIRED.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let base = Box::pin(TimerBase::new());
+    let slots = box_nofail([const { List::new() }; WHEEL]);
+    {
+        let mut w = base.wheel.lock();
+        w.slots = Some(slots);
+        w.clk = 1;
+    }
+    let base_ptr = core::ptr::from_ref::<TimerBase>(&base).cast_mut();
+    let mut timers = alloc::vec::Vec::with_capacity(n);
+    for _ in 0..n {
+        let t = Box::pin(TimerList::new(noop, TIMER_HARD));
+        t.base.store(base_ptr, Ordering::Release);
+        timers.push(t);
+    }
+    let mut step = || {
+        {
+            let mut w = base.wheel.lock();
+            w.clk = 1;
+            for t in &timers {
+                w.insert(t, 1, 0);
+            }
+        }
+        let before = FIRED.load(Ordering::Relaxed);
+        base.run(1, Runner::Tick(0));
+        FIRED.load(Ordering::Relaxed).wrapping_sub(before) as usize
+    };
+    body(&mut step);
+    for t in &timers {
+        t.base.store(core::ptr::null_mut(), Ordering::Release);
+    }
 }
 
 /// Wake `del_timer_sync` / `cancel_sync` waiters on `cpu`'s SOFT base
@@ -561,13 +728,16 @@ pub fn run_soft_at_for_test(cpu: u32, now_ticks: u64, now_ns: u64) -> usize {
             })
         });
         let Some(p) = found else { break };
-        // SAFETY: a pending timer is live (its drop unlinks it).
-        let t = unsafe { &*p };
-        w.detach(t);
+        let func = {
+            // SAFETY: a pending timer is live (its drop unlinks it).
+            let t = unsafe { &*p };
+            w.detach(t);
+            t.func
+        };
         w.running = p.addr();
         w.runner = Runner::Task(crate::task::current::current_tid());
         drop(w);
-        (t.func)(t);
+        func(p);
         ran += 1;
         w = soft.wheel.lock();
         w.running = 0;
@@ -708,16 +878,18 @@ impl<T> Drop for ArcTimer<T> {
 }
 
 /// An [`ArcTimer`] expired: its callback, with the arm's reference
-fn arc_timer_fire<T: Send + Sync>(t: &TimerList) {
+fn arc_timer_fire<T: Send + Sync>(t: *const TimerList) {
     // SAFETY: the base calls this only for an `ArcTimer<T>`'s timer
-    // (its `new`), the first field of a `repr(C)` struct
-    let at = unsafe { &*core::ptr::from_ref(t).cast::<ArcTimer<T>>() };
-    // SAFETY: it was pending until the base detached it, so its owner pointer
-    // is the reference its arm took (type invariant), handed over here
-    let owner = unsafe { Arc::from_raw(t.owner::<T>()) };
-    // INVARIANT: `at` and `t` are not touched once `owner` is handed
-    // over: the callback may drop the last reference
-    let func = at.func;
+    // (its `new`), the first field of a `repr(C)` struct, live while
+    // the pending arm's `Arc` reference is held until `owner` is dropped.
+    // Reading through raw pointers ensures no `&TimerList` or `&ArcTimer<T>`
+    // reference survives across `func(owner)`, which may drop the last `Arc`.
+    let (owner, func) = unsafe {
+        let at = t.cast::<ArcTimer<T>>();
+        let owner = Arc::from_raw((*t).owner::<T>());
+        let func = (&raw const (*at).func).read();
+        (owner, func)
+    };
     func(owner);
 }
 
@@ -818,9 +990,10 @@ impl Alarm {
 }
 
 /// An `Alarm`'s timer expired: its callback (the alarm is static)
-fn alarm_fire(t: &TimerList) {
-    // SAFETY: set by `arm` to the static alarm owning `t`
-    let a = unsafe { &*t.owner::<Alarm>() };
+fn alarm_fire(t: *const TimerList) {
+    // SAFETY: `t` is the static `Alarm::timer`, and its owner pointer was
+    // set by `arm` to the static `Alarm` owning `t`.
+    let a = unsafe { &*(*t).owner::<Alarm>() };
     (a.cb)(0);
 }
 
@@ -839,7 +1012,7 @@ mod tests {
     use super::*;
     use core::sync::atomic::AtomicBool;
 
-    fn noop(_: &TimerList) {}
+    fn noop(_: *const TimerList) {}
 
     /// A HARD callback that runs in another CPU's tick is waited for,
     /// whatever task that tick interrupted: every CPU's idle task has
@@ -888,5 +1061,49 @@ mod tests {
         assert_eq!(t.owner::<u64>(), &raw const val);
         // SAFETY: `val` is live on this stack frame.
         assert_eq!(unsafe { *t.owner::<u64>() }, 0xdead_beef_u64);
+    }
+
+    /// Regression test for ktimers RT livelock: when `due(now)` has already
+    /// advanced `clk` to `now + 1`, a past/now timer inserted into slot
+    /// `clk % WHEEL` must not make `any_due(now)` return true while `due(now)`
+    /// returns None.
+    #[test]
+    fn any_due_matches_due_when_now_before_clk() {
+        let base = Box::leak(Box::new(TimerBase::new()));
+        {
+            let mut w = base.wheel.lock();
+            w.slots = Some(box_nofail([const { List::new() }; WHEEL]));
+            w.clk = 10;
+        }
+        let t = core::pin::pin!(TimerList::new(noop, 0));
+        t.base.store(
+            core::ptr::from_ref::<TimerBase>(base).cast_mut(),
+            Ordering::Release,
+        );
+        {
+            let mut w = base.wheel.lock();
+            assert!(w.pop_due(10).is_none());
+            assert_eq!(w.clk, 11);
+            // Timer armed for jiffy 10 while clk is already 11
+            w.insert(&t, 10, 0);
+            assert!(
+                w.pop_due(10).is_none(),
+                "pop_due(10) must not advance when now < clk"
+            );
+            assert!(
+                !w.any_due(10),
+                "any_due(10) must agree with due(10) when now < clk"
+            );
+            assert!(w.any_due(11), "any_due(11) must report the timer at clk=11");
+            assert!(w.detach(&t));
+        }
+    }
+
+    #[test]
+    fn forward_edge_cases() {
+        assert_eq!(forward(100, 0, 200), (1, None));
+        assert_eq!(forward(0, 1, u64::MAX), (u64::MAX, None));
+        assert_eq!(forward(100, 10, 105), (1, Some(110)));
+        assert_eq!(forward(100, 10, 125), (3, Some(130)));
     }
 }

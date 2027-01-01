@@ -1,0 +1,7 @@
+# Never setting CR4.TSD leaves prctl(PR_SET_TSC, PR_TSC_SIGSEGV) unenforced
+# both immediately and across context switches.
+scenario: x86_64
+fails: PRCTL_TSC
+file: kernel/arch/x86_64/process.rs
+replace:             cr4 |= CR4_TSD;
+with:             cr4 &= !CR4_TSD;

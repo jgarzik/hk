@@ -19,8 +19,10 @@ const CNTP_CTL_ENABLE: u64 = 1 << 0;
 /// Boot-once ARM Generic Timer calibration (cached from `CNTFRQ_EL0`).
 #[derive(Clone, Copy)]
 struct TimerConfig {
-    freq: u64,
     ticks_per_ms: u64,
+    /// Fixed-point multiplier for `cycles = (delta_ns * mult) >> 32`
+    /// (eliminates 128-bit division in `set_next_event`).
+    ns_to_cycles_mult: u64,
 }
 
 static TIMER_CFG: BootOnce<TimerConfig> = BootOnce::new();
@@ -40,13 +42,15 @@ pub fn read_frequency() -> u64 {
     freq
 }
 
-/// Write CNTP_CTL_EL0
+/// Write CNTP_CTL_EL0 (with trailing `isb` so timer enable/mask takes effect
+/// immediately, ARMv8 ARM D11.2.4 / Linux `arch_timer_reg_write_cp15`)
 #[inline]
 fn write_ctl(val: u64) {
     // SAFETY: `cntp_ctl_el0` controls this CPU's EL1 physical generic timer.
     unsafe {
         asm!(
             "msr cntp_ctl_el0, {}",
+            "isb",
             in(reg) val,
             options(nostack, nomem, preserves_flags)
         );
@@ -60,6 +64,7 @@ fn write_tval(val: u64) {
     unsafe {
         asm!(
             "msr cntp_tval_el0, {}",
+            "isb",
             in(reg) val,
             options(nostack, nomem, preserves_flags)
         );
@@ -82,13 +87,15 @@ fn read_cntpct() -> u64 {
     v
 }
 
-/// Write CNTP_CVAL_EL0 (absolute compare value)
+/// Write CNTP_CVAL_EL0 (absolute compare value, synchronized with `isb` so
+/// level-triggered PPI 30 de-asserts before GIC EOI)
 #[inline]
 fn write_cval(val: u64) {
     // SAFETY: `cntp_cval_el0` sets this CPU's physical timer compare value.
     unsafe {
         asm!(
             "msr cntp_cval_el0, {}",
+            "isb",
             in(reg) val,
             options(nostack, nomem, preserves_flags)
         );
@@ -101,8 +108,13 @@ fn write_cval(val: u64) {
 pub fn init() {
     // Read and cache the timer frequency
     let freq = read_frequency();
+    assert!(freq > 0, "ARM Generic Timer reported zero CNTFRQ_EL0");
     let ticks_per_ms = freq / 1000;
-    TIMER_CFG.set(TimerConfig { freq, ticks_per_ms });
+    let ns_to_cycles_mult = ((u128::from(freq) << 32) / 1_000_000_000) as u64;
+    TIMER_CFG.set(TimerConfig {
+        ticks_per_ms,
+        ns_to_cycles_mult,
+    });
 
     printkln!("Timer: frequency {} Hz ({} ticks/ms)", freq, ticks_per_ms);
 
@@ -113,6 +125,21 @@ pub fn init() {
 /// Arm this CPU's timer to fire `interval_ms` from now and enable its
 /// interrupt (one shot: `set_next_event` re-arms it)
 pub fn start(interval_ms: u32) {
+    // Allow EL0 reads of CNTVCT_EL0 and CNTFRQ_EL0 (Linux arch_timer_enable_el0
+    // / CNTKCTL_EL1.EL0VCTEN = bit 1).
+    // SAFETY: enabling EL0VCTEN exposes only the read-only virtual counter and
+    // counter frequency to userspace, matching Linux arm64 ABI.
+    unsafe {
+        asm!(
+            "mrs {t}, cntkctl_el1",
+            "orr {t}, {t}, #(1 << 1)",
+            "msr cntkctl_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            options(nostack, nomem, preserves_flags)
+        );
+    }
+
     let ticks_per_ms = TIMER_CFG.expect("Timer not initialized").ticks_per_ms;
     let tval = ticks_per_ms * u64::from(interval_ms);
 
@@ -131,9 +158,8 @@ pub fn start(interval_ms: u32) {
 /// Program this CPU's timer interrupt `delta_ns` from now (the clock
 /// event device, Linux arch_timer_set_next_event; interrupts off)
 pub fn set_next_event(delta_ns: u64) {
-    let freq = TIMER_CFG.get().map_or(0, |c| c.freq);
-    let cycles =
-        (u128::from(delta_ns) * u128::from(freq) / 1_000_000_000).clamp(1, u128::from(u32::MAX));
+    let mult = TIMER_CFG.get().map_or(0, |c| c.ns_to_cycles_mult);
+    let cycles = ((u128::from(delta_ns) * u128::from(mult)) >> 32).clamp(1, u128::from(u32::MAX));
     // An absolute compare value: no 32-bit countdown limit
     write_cval(read_cntpct().wrapping_add(cycles as u64));
 }
@@ -141,13 +167,8 @@ pub fn set_next_event(delta_ns: u64) {
 /// Handle timer interrupt
 ///
 /// Called from the IRQ handler when the timer fires. The interrupt
-/// handler (`hrtimer::interrupt`) programs the next event.
+/// handler (`hrtimer::interrupt`) programs the next event (and the CPU 0
+/// periodic tick updates `TIMEKEEPER`).
 pub fn handle_timer_irq() {
-    // Update global timekeeper (only on CPU 0 to avoid contention)
-    if super::percpu::current_cpu().id() == 0 {
-        crate::time::TIMEKEEPER.update();
-    }
-
-    // Due timers (the scheduler tick among them), the next event
     crate::time::hrtimer::interrupt();
 }

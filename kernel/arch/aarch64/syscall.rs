@@ -27,8 +27,8 @@ pub fn aarch64_syscall_dispatch(
     let args = [arg0, arg1, arg2, arg3, arg4, arg5];
     match num {
         SYS_RT_SIGRETURN => super::signal::sys_rt_sigreturn().ret() as u64,
-        _ => match crate::syscall::sys_of_aarch64(num) {
-            Some(s) => crate::syscall::dispatch(s, args),
+        _ => match crate::syscall::dispatch_aarch64(num, args) {
+            Some(ret) => ret,
             None => {
                 crate::trace::compat::enosys(num);
                 crate::util::error::KernelError::NotImplemented.sysret() as u64

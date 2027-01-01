@@ -33,7 +33,7 @@ use crate::fs::seq_file::SeqBuf;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::arch::{CurrentArch, IrqChipOps};
 use crate::sync::IrqSpinlock;
@@ -374,9 +374,14 @@ pub fn irq_exit(old: bool) {
     CurrentArch::current_common().irq_regs_exit(old);
 }
 
-/// One line of controller `C` (Linux irq_desc) with its own lock
+/// One line of controller `C` (Linux irq_desc) with its own lock.
+/// Cache-line aligned so adjacent MSI/MSI-X lines do not false-share locks.
+#[repr(align(64))]
 struct IrqDesc<C> {
     lock: IrqSpinlock<Line>,
+    /// True while at least one handler is registered (lock-free empty-line skip
+    /// for `/proc/interrupts`).
+    active: AtomicBool,
     _chip: PhantomData<fn() -> C>,
 }
 
@@ -384,6 +389,9 @@ impl<C: IrqChipOps> IrqDesc<C> {
     /// Its handlers' names, as `/proc/interrupts` lists them
     fn names(&self) -> Text<128> {
         let mut t = Text::new();
+        if !self.active.load(Ordering::Acquire) {
+            return t;
+        }
         for a in self.lock.lock().actions.iter() {
             t.push(if t.len == 0 { "" } else { ", " });
             t.push(a.name.as_str());
@@ -398,6 +406,7 @@ impl<C: IrqChipOps> IrqDesc<C> {
                 spurious: Spurious::new(),
                 spurious_disabled: false,
             }),
+            active: AtomicBool::new(false),
             _chip: PhantomData,
         }
     }
@@ -411,6 +420,7 @@ impl<C: IrqChipOps> IrqDesc<C> {
             return Err(a);
         }
         line.actions.push_back(a);
+        self.active.store(true, Ordering::Release);
         line.spurious.reset();
         if line.actions.len() == 1 || line.spurious_disabled {
             line.spurious_disabled = false;
@@ -425,6 +435,7 @@ impl<C: IrqChipOps> IrqDesc<C> {
         let mut line = self.lock.lock();
         let a = line.actions.remove_first(|a| a.is(cookie))?;
         if line.actions.is_empty() {
+            self.active.store(false, Ordering::Release);
             C::irq_mask(irq);
         }
         Some(a)

@@ -75,22 +75,10 @@ pub struct Aarch64Uaccess;
 impl UaccessArch for Aarch64Uaccess {
     const TASK_SIZE: u64 = super::paging::TASK_SIZE;
 
-    /// Begin user access (disable PAN if available)
-    ///
-    /// This temporarily allows kernel access to user memory.
-    /// Also ensures any prior TLB/cache maintenance is complete.
+    /// Begin user access (clear PSTATE.PAN if FEAT_PAN is active).
     #[inline(always)]
     unsafe fn user_access_begin() {
-        // Ensure any prior TLB invalidations or page table updates are complete
-        // before we access user memory. This is particularly important on ARM
-        // where memory ordering is weaker than x86.
-        //
-        // SAFETY: dsb ish is a data synchronization barrier that ensures all
-        // prior memory accesses are complete before proceeding.
-        unsafe {
-            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        }
-
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         // Clear PSTATE.PAN so EL1 may access user pages (ARMv8.1+; no-op
         // on CPUs without PAN, e.g. cortex-a72)
         if PAN_ENABLED.is_enabled() {
@@ -117,20 +105,9 @@ impl UaccessArch for Aarch64Uaccess {
         unsafe { hk_cmpxchg_user(uaddr, old, new, cur) }
     }
 
-    /// End user access (re-enable PAN if available)
-    ///
-    /// This restores protection against accidental user memory access.
-    /// Also ensures all user memory accesses are complete before proceeding.
+    /// End user access (re-enable PSTATE.PAN if FEAT_PAN is active).
     #[inline(always)]
     unsafe fn user_access_end() {
-        // Ensure all user memory accesses complete before continuing
-        //
-        // SAFETY: dsb ish is a data synchronization barrier that ensures all
-        // prior memory accesses are complete before proceeding.
-        unsafe {
-            core::arch::asm!("dsb ish", options(nostack, preserves_flags));
-        }
-
         // Set PSTATE.PAN again: user pages are off limits to EL1
         if PAN_ENABLED.is_enabled() {
             // SAFETY: setting PAN only restricts EL1 accesses
@@ -138,19 +115,36 @@ impl UaccessArch for Aarch64Uaccess {
                 core::arch::asm!(msr_pan_1!(), options(nostack, preserves_flags));
             }
         }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
 
 // Fault-tolerant user copy (Linux: __arch_copy_to_user + USER() extable).
-// x0=dst, x1=src, x2=len. Loads/stores have no effect when they fault, so
-// on an unresolvable fault x2 is the (conservative) remaining byte count and
-// the fixup returns it.
+// x0=dst, x1=src, x2=len. Bulk 64-byte ldp/stp loop, then 8-byte and 1-byte
+// tails. If any wide load/store faults (e.g., an unaligned access straddling
+// a mapped page into an unmapped page), `hk_copy_user_fixup` retries
+// byte-by-byte from (x0, x1, x2) so partial copies always advance to the
+// exact faulting byte and `copy_from_user_atomic_some` never livelocks.
 core::arch::global_asm!(
     ".pushsection .text.hk_copy_user, \"ax\"",
     ".global hk_copy_user",
     "hk_copy_user:",
     ".global hk_copy_user_start",
     "hk_copy_user_start:",
+    "0:  cmp x2, #64",
+    "    b.lo 1f",
+    "    ldp x3, x4, [x1]",
+    "    ldp x5, x6, [x1, #16]",
+    "    ldp x7, x8, [x1, #32]",
+    "    ldp x9, x10, [x1, #48]",
+    "    stp x3, x4, [x0]",
+    "    stp x5, x6, [x0, #16]",
+    "    stp x7, x8, [x0, #32]",
+    "    stp x9, x10, [x0, #48]",
+    "    add x0, x0, #64",
+    "    add x1, x1, #64",
+    "    sub x2, x2, #64",
+    "    b 0b",
     "1:  cmp x2, #8",
     "    b.lo 2f",
     "    ldr x3, [x1]",
@@ -172,6 +166,21 @@ core::arch::global_asm!(
     "hk_copy_user_end:",
     ".global hk_copy_user_fixup",
     "hk_copy_user_fixup:",
+    ".global hk_copy_user_byte_start",
+    "hk_copy_user_byte_start:",
+    "4:  cbz x2, 5f",
+    "    ldrb w3, [x1]",
+    "    strb w3, [x0]",
+    "    add x0, x0, #1",
+    "    add x1, x1, #1",
+    "    sub x2, x2, #1",
+    "    b 4b",
+    "5:  mov x0, #0",
+    "    ret",
+    ".global hk_copy_user_byte_end",
+    "hk_copy_user_byte_end:",
+    ".global hk_copy_user_byte_fixup",
+    "hk_copy_user_byte_fixup:",
     "    mov x0, x2",
     "    ret",
     ".popsection",
@@ -219,6 +228,9 @@ unsafe extern "C" {
     static hk_copy_user_start: u8;
     static hk_copy_user_end: u8;
     static hk_copy_user_fixup: u8;
+    static hk_copy_user_byte_start: u8;
+    static hk_copy_user_byte_end: u8;
+    static hk_copy_user_byte_fixup: u8;
     fn hk_cmpxchg_user(uaddr: *mut u32, old: u32, new: u32, cur: *mut u32) -> i32;
     static hk_cmpxchg_user_start: u8;
     static hk_cmpxchg_user_end: u8;
@@ -234,6 +246,11 @@ pub fn uaccess_fixup(pc: u64) -> Option<u64> {
             &raw const hk_copy_user_start,
             &raw const hk_copy_user_end,
             &raw const hk_copy_user_fixup,
+        ),
+        (
+            &raw const hk_copy_user_byte_start,
+            &raw const hk_copy_user_byte_end,
+            &raw const hk_copy_user_byte_fixup,
         ),
         (
             &raw const hk_cmpxchg_user_start,

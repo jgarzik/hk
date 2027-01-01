@@ -143,11 +143,13 @@ pub use x86_64::ptrace;
 // flush_thread, arch_exit_to_user_mode_work)
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::fpsimd::{
-    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, thread_switch,
+    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, set_tsc_mode,
+    thread_switch,
 };
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::process::{
-    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, thread_switch,
+    EXIT_WORK, ThreadStruct, dup_thread, exit_to_user_mode_work, flush_thread, set_tsc_mode,
+    thread_switch,
 };
 
 #[cfg(target_arch = "aarch64")]
@@ -460,6 +462,7 @@ const _: () = {
     let _: unsafe fn(*mut u16, u16) = qspin::store_u16;
     let _: unsafe fn(*mut u16, u16) -> u16 = qspin::xchg_u16;
     let _: fn(u32) = ipi::send_call_function;
+    let _: fn() = ipi::send_call_function_all_excl_self;
     let _: fn(u32) = ipi::send_reschedule;
     let _: fn() = ipi::send_irq_work_self;
     let _: fn() -> ! = power::shutdown;
@@ -471,6 +474,7 @@ const _: () = {
     let _: unsafe fn(&crate::task::Task, Option<u64>) -> crate::util::error::KernelResult<()> =
         dup_thread;
     let _: fn(u32) = exit_to_user_mode_work;
+    let _: fn(bool) = set_tsc_mode;
 };
 
 bitflags! {
@@ -1141,6 +1145,31 @@ pub trait IrqChipOps {
     fn irq_chip(irq: u32) -> crate::irq::ChipInfo;
 }
 
+/// Whether [`ContextOps::context_switch`] should preserve the outgoing task's
+/// user FP/SIMD register state across the switch.
+///
+/// Passed explicitly from `prev` because `make_current()` updates `current()`
+/// to `next` before [`ContextOps::context_switch`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpuSwitch {
+    /// Outgoing task is a user task whose FP/SIMD state must be saved/restored.
+    SaveRestore,
+    /// Outgoing task is a kernel thread (`pf::KTHREAD`) with no user FP state.
+    Skip,
+}
+
+impl FpuSwitch {
+    /// Determine the FP/SIMD save/restore policy for an outgoing task's flags.
+    #[inline]
+    pub const fn for_task_flags(flags: u32) -> Self {
+        if flags & crate::task::pf::KTHREAD != 0 {
+            Self::Skip
+        } else {
+            Self::SaveRestore
+        }
+    }
+}
+
 /// Task context and context switching operations
 ///
 /// This trait abstracts the task context structure and context switch mechanism.
@@ -1164,7 +1193,9 @@ pub trait ContextOps: Sized {
     /// Switch from current task to a new task, saving current context.
     ///
     /// Arch-specific thread registers (TLS/FS/GS bases, lazy FP/SIMD) are
-    /// switched by [`thread_switch`] right before this call.
+    /// switched by [`thread_switch`] right before this call. `fpu_switch`
+    /// describes the *outgoing* task (`prev`), since `current()` has already
+    /// been updated to `next`.
     ///
     /// # Safety
     /// - `old_ctx` must point to valid, writable memory
@@ -1174,6 +1205,7 @@ pub trait ContextOps: Sized {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
+        fpu_switch: FpuSwitch,
     );
 
     /// Switch to a task without saving current context.
@@ -1209,7 +1241,7 @@ pub trait UserModeOps {
 /// # Example
 /// ```ignore
 /// fn switch<A: SchedArch>(old: *mut A::TaskContext, new: *const A::TaskContext) {
-///     unsafe { A::context_switch(old, new, 0) };
+///     unsafe { A::context_switch(old, new, 0, FpuSwitch::SaveRestore) };
 /// }
 /// ```
 pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
@@ -1271,6 +1303,9 @@ pub trait IoremapOps {
     fn mk_table(t: u64) -> u64;
     /// A last-level entry mapping `pa` with `prot`
     fn mk_pte(pa: u64, prot: u64) -> u64;
+    /// Barrier ordering a freshly zeroed kernel table frame visible to the
+    /// hardware page-table walker before publishing its upper entry.
+    fn table_install_barrier() {}
     /// Make a changed last-level entry visible to the table walker
     fn sync_pte(_e: &core::sync::atomic::AtomicU64) {}
     /// Flush data/instruction caches for freshly written executable kernel code
@@ -1525,7 +1560,7 @@ pub trait InitramfsOps {
 
 #[cfg(test)]
 mod tests {
-    use super::PerCpuCommon;
+    use super::{FpuSwitch, PerCpuCommon};
     use core::sync::atomic::Ordering;
 
     #[test]
@@ -1576,5 +1611,22 @@ mod tests {
         assert_eq!(pc.preempt_count(), 0);
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());
+    }
+
+    #[test]
+    fn fpu_switch_policy_tracks_kthread_flag() {
+        assert_eq!(FpuSwitch::for_task_flags(0), FpuSwitch::SaveRestore);
+        assert_eq!(
+            FpuSwitch::for_task_flags(crate::task::pf::EXITING),
+            FpuSwitch::SaveRestore
+        );
+        assert_eq!(
+            FpuSwitch::for_task_flags(crate::task::pf::KTHREAD),
+            FpuSwitch::Skip
+        );
+        assert_eq!(
+            FpuSwitch::for_task_flags(crate::task::pf::KTHREAD | crate::task::pf::NO_SETAFFINITY),
+            FpuSwitch::Skip
+        );
     }
 }

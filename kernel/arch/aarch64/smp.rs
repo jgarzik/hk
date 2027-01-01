@@ -115,8 +115,13 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
             boot_data.mpidr = target_mpidr;
             boot_data.cpu_id = cpu_id;
 
-            // Ensure writes are visible to AP
-            core::arch::asm!("dsb sy", "isb");
+            // Clean AP_BOOT_DATA to Point of Coherency: the AP reads `ttbr1`
+            // with MMU/D-cache off before enabling caches.
+            super::cache::cache_clean_range(
+                core::ptr::from_ref(boot_data).cast::<u8>(),
+                core::mem::size_of::<ApBootData>(),
+            );
+            core::arch::asm!("isb", options(nostack, preserves_flags));
         }
 
         // Clear ready flag
@@ -137,7 +142,10 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
             if crate::smp::wait_online(5000) {
                 cpu_id += 1;
             } else {
+                // Never reuse a timed-out cpu_id slot: a late AP wakeup
+                // would collide on AP_BOOT_DATA, overflow_stack, and irq_stack.
                 printkln!("SMP: Timeout waiting for CPU {target_mpidr:#x}");
+                cpu_id += 1;
             }
         } else if result == power::psci::ALREADY_ON {
             printkln!("SMP: CPU {target_mpidr:#x} already on");
@@ -177,8 +185,8 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
         &*crate::util::addr::fixed::<ApBootData>(super::kmap::kimage_va(boot_data_phys) as usize)
     };
 
-    // Initialize per-CPU data
-    let cpu_id = percpu::init_ap(boot_data.mpidr);
+    // Initialize per-CPU data using the BSP-assigned slot (before publishing online)
+    let cpu_id = percpu::init_ap(boot_data.cpu_id, boot_data.mpidr);
 
     // Initialize exception vectors for this CPU
     exceptions::init();
@@ -188,8 +196,10 @@ extern "C" fn ap_rust_entry(boot_data_phys: u64) -> ! {
     // Privileged Access Never, if the boot CPU found it implemented
     super::uaccess::pan_init_cpu(false);
 
-    // Initialize GIC for this CPU (redistributor + CPU interface)
+    // Initialize GIC for this CPU (redistributor + CPU interface), then
+    // publish the CPU as online so gic_its::init never sees an unready rdist.
     gic::init_cpu();
+    percpu::mark_ap_online(cpu_id);
 
     crate::smp::secondary_start(cpu_id)
 }

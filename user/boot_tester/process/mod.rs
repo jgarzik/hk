@@ -42,3 +42,8 @@ pub fn drivers() {
 pub fn stress() {
     resources::stress();
 }
+
+/// Fast Ring 0 subset for `hk.r0_test` (`prctl` including `PR_SET_TSC`).
+pub fn r0_tests() {
+    security::r0_tests();
+}

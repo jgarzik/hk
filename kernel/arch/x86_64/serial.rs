@@ -688,8 +688,11 @@ static POLL_S1: TimerList = TimerList::new(serial8250_timeout, TIMER_HARD);
 
 /// A port's poll timer (Linux serial8250_timeout): the port is the one
 /// whose timer fired (Linux from_timer(up, t, timer))
-fn serial8250_timeout(t: &TimerList) {
-    let Some(&con) = CONSOLES.iter().find(|c| core::ptr::eq(c.driver.poll, t)) else {
+fn serial8250_timeout(t: *const TimerList) {
+    let Some(&con) = CONSOLES
+        .iter()
+        .find(|c| core::ptr::eq(core::ptr::from_ref(c.driver.poll), t))
+    else {
         return;
     };
     if con.driver.uart.poll_tx(con.driver)

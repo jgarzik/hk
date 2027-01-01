@@ -545,25 +545,37 @@ pub fn run_tests() {
     df_entry();
     #[cfg(target_arch = "x86_64")]
     bad_iret();
+    #[cfg(target_arch = "x86_64")]
+    mov_ss_db();
 }
 
-/// x86 ucontext: uc_mcontext.rip (uc_flags, uc_link, uc_stack, then
-/// gregs r8 .. rsp, rip)
+/// x86 ucontext: uc_mcontext.{r11, rcx, rip, eflags} (uc_flags, uc_link,
+/// uc_stack = 40 bytes, then gregs r8..eflags)
+#[cfg(target_arch = "x86_64")]
+const UC_R11: usize = 40 + 3 * 8;
+#[cfg(target_arch = "x86_64")]
+const UC_RCX: usize = 40 + 14 * 8;
 #[cfg(target_arch = "x86_64")]
 const UC_RIP: usize = 40 + 16 * 8;
+#[cfg(target_arch = "x86_64")]
+const UC_EFL: usize = 40 + 17 * 8;
 
-/// SIGUSR1 handler: return to a non-canonical RIP
+/// SIGUSR1 handler: return to a non-canonical RIP with RCX == RIP and
+/// R11 == EFLAGS so `sysret_ok` must reject the return via its canonical
+/// RIP check rather than falling back to IRET for a register mismatch.
 ///
 /// # Safety
 /// The kernel runs it as an `InfoHandler`.
 #[cfg(target_arch = "x86_64")]
 unsafe extern "C" fn bad_rip_handler(_sig: i32, _info: &SigInfo, uc: *mut u8) {
+    const NON_CANONICAL: u64 = 0x8000_0000_0000_0000;
     // SAFETY: the kernel's ucontext for this handler
     unsafe {
-        uc.add(UC_RIP)
-            .cast::<u64>()
-            .write_volatile(0x8000_0000_0000_0000)
-    };
+        let efl = uc.add(UC_EFL).cast::<u64>().read_volatile();
+        uc.add(UC_RIP).cast::<u64>().write_volatile(NON_CANONICAL);
+        uc.add(UC_RCX).cast::<u64>().write_volatile(NON_CANONICAL);
+        uc.add(UC_R11).cast::<u64>().write_volatile(efl);
+    }
 }
 
 /// BAD_IRET: a sigreturn to a non-canonical RIP dies of SIGSEGV
@@ -585,6 +597,76 @@ fn bad_iret() {
         pass(b"BAD_IRET");
     } else {
         fail_num(b"BAD_IRET:FAIL status ", i64::from(status));
+    }
+}
+
+/// MOV_SS_DB (CVE-2018-8897): `popfq` (TF=1) -> `mov ss` -> `syscall`
+/// delivers a deferred `#DB` at `syscall_entry` while CPL == 0, RSP sits
+/// 8 bytes above an unmapped guard page, and user GS is still live. With
+/// `IST_DB` + paranoid GS handling, the kernel switches off user RSP onto
+/// `IST_DB`, absorbs the entry `#DB`, completes `getpid`, and returns to
+/// Ring 3 where the child dies of `SIGTRAP`.
+#[cfg(target_arch = "x86_64")]
+fn mov_ss_db() {
+    use hk_syscall::{
+        MAP_ANONYMOUS, MAP_PRIVATE, PROT_NONE, PROT_READ, PROT_WRITE, sys_mmap, sys_mprotect,
+    };
+
+    let pid = sys_fork();
+    if pid == 0 {
+        let base = sys_mmap(
+            0,
+            8192,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        // SAFETY: `base` was just returned by `sys_mmap` and is not referenced
+        // anywhere in the child; protecting the first page creates a guard page
+        // directly below `stack_lo`.
+        if base < 0 || unsafe { sys_mprotect(base as u64, 4096, PROT_NONE) } != 0 {
+            sys_exit(101);
+        }
+        let stack_lo = (base as u64) + 4096;
+        let cur_flags: u64;
+        // SAFETY: reading RFLAGS into a local variable has no side effects.
+        unsafe {
+            core::arch::asm!("pushfq; pop {}", out(reg) cur_flags);
+        }
+        // SAFETY: `stack_lo` is the first qword of the mapped RW page right
+        // above the PROT_NONE guard page.
+        unsafe {
+            (stack_lo as *mut u64).write_volatile(cur_flags | 0x100);
+        }
+        let mut r: u64;
+        // SAFETY: `stack_lo` holds valid flags for `popfq` (leaving RSP at
+        // `stack_lo + 8`), `mov ss` reloads the current valid user SS, and
+        // `syscall` invokes read-only SYS_getpid (39).
+        unsafe {
+            core::arch::asm!(
+                "mov {ss_reg:x}, ss",
+                "mov eax, 39",
+                "mov rsp, {stack_lo}",
+                "popfq",
+                "mov ss, {ss_reg:x}",
+                "syscall",
+                "nop",
+                stack_lo = in(reg) stack_lo,
+                ss_reg = out(reg) _,
+                out("rax") r,
+                out("rcx") _,
+                out("r11") _,
+            );
+        }
+        sys_exit(r & 0x7f);
+    }
+    let mut status: i32 = 0;
+    let r = sys_wait4(pid, Some(&mut status), 0, None);
+    if r == pid && status & 0x7f == SIGTRAP as i32 {
+        pass(b"MOV_SS_DB");
+    } else {
+        fail_num(b"MOV_SS_DB:FAIL status ", i64::from(status));
     }
 }
 

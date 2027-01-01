@@ -38,10 +38,13 @@ pub fn pagefault_disable() {
     let c = &crate::task::current::current().pagefault_disabled;
     // `pagefault_disabled` is only mutated by `current()` itself.
     crate::sync::Sole::sole_add(c, 1);
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
 }
 
 pub fn pagefault_enable() {
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     let c = &crate::task::current::current().pagefault_disabled;
+    debug_assert_ne!(c.load(Ordering::Relaxed), 0, "pagefault_enable underflow");
     // `pagefault_disabled` is only mutated by `current()` itself.
     crate::sync::Sole::sole_add(c, u32::MAX);
 }
@@ -82,6 +85,8 @@ pub enum UaccessError {
     /// An exclusive store kept failing ([`cmpxchg_user_u32`] on LL/SC
     /// machines; Linux -EAGAIN): retry
     Again,
+    /// Kernel allocation failed while copying a user string
+    NoMem,
 }
 
 /// Result type for user access operations
@@ -183,6 +188,9 @@ pub fn copy_to_user(to: u64, from: &[u8]) -> UaccessResult<usize> {
     if !Arch::access_ok(to, len) {
         return Err(UaccessError::BadAddress);
     }
+    if len == 0 {
+        return Ok(0);
+    }
 
     // Perform the copy with SMAP protection disabled
     // SAFETY: `to` passed access_ok for `len` bytes (a fault is caught
@@ -217,6 +225,9 @@ pub fn copy_from_user(to: &mut [u8], from: u64, len: usize) -> UaccessResult<usi
     if to.len() < len {
         return Err(UaccessError::Overflow);
     }
+    if len == 0 {
+        return Ok(0);
+    }
 
     // Perform the copy with SMAP protection disabled
     // SAFETY: `from` passed access_ok for `len` bytes (a fault is caught
@@ -245,6 +256,9 @@ pub fn copy_to_user_some(to: u64, from: &[u8]) -> usize {
     if !Arch::access_ok(to, from.len()) {
         return 0;
     }
+    if from.is_empty() {
+        return 0;
+    }
     // SAFETY: `to` passed access_ok for the length (a fault is caught by
     // the fixup and counted); `from` is a kernel slice; begin/end paired
     let left = unsafe {
@@ -264,6 +278,9 @@ pub fn copy_from_user_some(to: &mut [u8], from: u64) -> usize {
     if !Arch::access_ok(from, to.len()) {
         return 0;
     }
+    if to.is_empty() {
+        return 0;
+    }
     // SAFETY: as in copy_to_user_some, the other way
     let left = unsafe {
         Arch::user_access_begin();
@@ -279,15 +296,26 @@ pub fn copy_from_user_some(to: &mut [u8], from: u64) -> usize {
 /// between tries (as `copy_from_user_atomic`); the bytes copied
 #[track_caller]
 pub fn copy_from_user_atomic_some(to: &mut [u8], from: u64) -> usize {
+    if to.is_empty() || !Arch::access_ok(from, to.len()) {
+        return 0;
+    }
     let mut done = 0;
     while done < to.len() {
+        let Some(src) = from.checked_add(done as u64) else {
+            break;
+        };
         pagefault_disable();
-        let c = copy_from_user_some(&mut to[done..], from + done as u64);
+        let c = copy_from_user_some(&mut to[done..], src);
         pagefault_enable();
         done += c;
         let rest = to.len() - done;
-        if done < to.len() && c == 0 && fault_in_readable(from + done as u64, rest) == rest {
-            break;
+        if rest > 0 && c == 0 {
+            let Some(next_src) = from.checked_add(done as u64) else {
+                break;
+            };
+            if fault_in_readable(next_src, rest) == rest {
+                break;
+            }
         }
     }
     done
@@ -299,13 +327,24 @@ pub fn copy_from_user_atomic_some(to: &mut [u8], from: u64) -> usize {
 /// to the end (0: all present). Call with no spinlock and no mmap_lock
 /// held; i_rwsem may be held (i_rwsem -> mmap_lock).
 pub fn fault_in_readable(addr: u64, len: usize) -> usize {
-    let end = addr.saturating_add(len as u64);
+    if len == 0 {
+        return 0;
+    }
+    let Some(end) = addr.checked_add(len as u64) else {
+        return len;
+    };
+    if end > Arch::TASK_SIZE {
+        return len;
+    }
     let mut a = addr;
     while a < end {
         if get_user::<u8>(a).is_err() {
             return (end - a) as usize;
         }
-        a = page_align_down(a) + PAGE_SIZE;
+        let Some(next) = page_align_down(a).checked_add(PAGE_SIZE) else {
+            break;
+        };
+        a = next;
     }
     0
 }
@@ -320,13 +359,24 @@ pub fn fault_in_readable(addr: u64, len: usize) -> usize {
     expect(dead_code, reason = "used by x86-64 signal frame setup")
 )]
 pub fn fault_in_writeable(addr: u64, len: usize) -> usize {
-    let end = addr.saturating_add(len as u64);
+    if len == 0 {
+        return 0;
+    }
+    let Some(end) = addr.checked_add(len as u64) else {
+        return len;
+    };
+    if end > Arch::TASK_SIZE {
+        return len;
+    }
     let mut a = addr;
     while a < end {
         if put_user::<u8>(a, 0).is_err() {
             return (end - a) as usize;
         }
-        a = page_align_down(a) + PAGE_SIZE;
+        let Some(next) = page_align_down(a).checked_add(PAGE_SIZE) else {
+            break;
+        };
+        a = next;
     }
     0
 }
@@ -473,9 +523,11 @@ pub fn strndup_user_bytes(from: u64, max_len: usize) -> UaccessResult<alloc::vec
         let n = chunk.len().min(to_page_end).min(max_len - out.len());
         copy_from_user(&mut chunk[..n], ptr, n)?;
         if let Some(s) = cstr(&chunk[..n]) {
+            out.try_reserve(s.len()).map_err(|_| UaccessError::NoMem)?;
             out.extend_from_slice(s);
             return Ok(out);
         }
+        out.try_reserve(n).map_err(|_| UaccessError::NoMem)?;
         out.extend_from_slice(&chunk[..n]);
         ptr = ptr.checked_add(n as u64).ok_or(UaccessError::Overflow)?;
     }
@@ -487,7 +539,7 @@ impl From<UaccessError> for crate::util::error::KernelError {
     /// a bad or unmapped address, EAGAIN for a contended exclusive
     /// store, EINVAL for text that is not UTF-8, ENAMETOOLONG for a
     /// string without a NUL in its limit (callers with another limit
-    /// errno map `TooLong` themselves)
+    /// errno map `TooLong` themselves), ENOMEM if string allocation fails
     fn from(e: UaccessError) -> Self {
         use crate::util::error::KernelError as E;
         match e {
@@ -497,6 +549,7 @@ impl From<UaccessError> for crate::util::error::KernelError {
             UaccessError::Again => E::WouldBlock,
             UaccessError::Encoding => E::InvalidArgument,
             UaccessError::TooLong => E::NameTooLong,
+            UaccessError::NoMem => E::OutOfMemory,
         }
     }
 }
@@ -748,6 +801,9 @@ pub fn copy_struct_from_user<T: FromBytes + IntoBytes>(
     src: u64,
     usize: usize,
 ) -> Result<T, Option<UaccessError>> {
+    if !Arch::access_ok(src, usize) {
+        return Err(Some(UaccessError::BadAddress));
+    }
     let ksize = core::mem::size_of::<T>();
     let mut r = UserSliceReader::new(src, usize);
     let mut v = T::zeroed();
@@ -757,13 +813,19 @@ pub fn copy_struct_from_user<T: FromBytes + IntoBytes>(
     let n = ksize.min(usize);
     r.read_slice(&mut b[..n]).map_err(Some)?;
     // The rest of a longer user struct must be zero (Linux
-    // check_zeroed_user)
-    let mut chunk = [0u8; 64];
+    // check_zeroed_user). Yield periodically so a huge IORING_OP_OPENAT2
+    // trailing-zero buffer cannot soft-lockup a non-preemptive CPU.
+    let mut chunk = [0u8; 256];
+    let mut checked = 0usize;
     while !r.is_empty() {
         let n = r.len().min(chunk.len());
         r.read_slice(&mut chunk[..n]).map_err(Some)?;
         if chunk[..n].iter().any(|&b| b != 0) {
             return Err(None);
+        }
+        checked += n;
+        if !cfg!(test) && checked & 0x3fff == 0 && !pagefault_disabled() {
+            crate::task::sched::cond_resched();
         }
     }
     Ok(v)
@@ -1027,5 +1089,26 @@ mod tests {
         assert_eq!(m.get::<u32>(4), 10);
         assert_eq!(m.get::<u32>(8), 20);
         assert_eq!(m.get::<u32>(12), 30);
+    }
+
+    #[test]
+    fn fault_in_and_atomic_overflow_bounds() {
+        // u64::MAX and overflowing ranges must never report 0 ("present")
+        assert_eq!(fault_in_readable(u64::MAX, 16), 16);
+        assert_eq!(fault_in_writeable(u64::MAX, 16), 16);
+        assert_eq!(fault_in_readable(u64::MAX - 4, 16), 16);
+        assert_eq!(fault_in_writeable(u64::MAX - 4, 16), 16);
+        assert_eq!(fault_in_readable(u64::MAX, 0), 0);
+        assert_eq!(fault_in_writeable(u64::MAX, 0), 0);
+
+        // Overflowing address must terminate immediately with 0 bytes copied
+        let mut buf = [0u8; 16];
+        assert_eq!(copy_from_user_atomic_some(&mut buf, u64::MAX - 4), 0);
+
+        // copy_struct_from_user rejects bad/overflowing lengths upfront
+        assert_eq!(
+            copy_struct_from_user::<[u32; 2]>(u64::MAX - 4, 16),
+            Err(Some(UaccessError::BadAddress))
+        );
     }
 }

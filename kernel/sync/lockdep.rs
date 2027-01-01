@@ -568,7 +568,7 @@ mod imp {
             check_cpu: bool,
         ) {
             let mut rec: Option<Loc> = None;
-            let mut bad: Option<HeldLock> = None;
+            let mut bad: Option<(HeldLock, CyclePath)> = None;
             {
                 let mut g = GRAPH.lock();
                 if check_cpu {
@@ -610,8 +610,8 @@ mod imp {
             if let Some(held_at) = rec {
                 report_recursion(c, class, subclass, at, held_at);
             }
-            if let Some(h) = bad {
-                report_cycle_from_graph(c, h, class, subclass, at);
+            if let Some((h, path)) = bad {
+                report_cycle(c, h, path, class, subclass, at);
             }
         }
 
@@ -623,7 +623,7 @@ mod imp {
             class: Class,
             subclass: u8,
             at: Loc,
-            bad: &mut Option<HeldLock>,
+            bad: &mut Option<(HeldLock, CyclePath)>,
         ) {
             let Some(u) = g.intern(h.class, h.subclass) else {
                 return;
@@ -638,7 +638,7 @@ mod imp {
                     let rk = mix_tag(a_key.rotate_left(1) ^ b_key, TAG_ORDER);
                     if g.first(rk) {
                         g.save_cycle(v, u);
-                        *bad = Some(h);
+                        *bad = Some((h, g.last_cycle));
                     }
                 }
             } else {
@@ -942,8 +942,7 @@ mod imp {
 
     #[cold]
     #[inline(never)]
-    fn report_cycle_from_graph(c: &Cpu, h: HeldLock, class: Class, subclass: u8, at: Loc) {
-        let path = GRAPH.lock().last_cycle;
+    fn report_cycle(c: &Cpu, h: HeldLock, path: CyclePath, class: Class, subclass: u8, at: Loc) {
         report(c, || {
             crate::printkln!(
                 "LOCKDEP:FAIL lock order cycle: {}{} (taken at {}) held while taking {}{} at {}:",
@@ -1144,22 +1143,26 @@ mod imp {
     /// An RCU read-side section was entered at `at`
     pub fn rcu_lock(at: Loc) {
         if let Some(c) = cpu() {
+            let f = irqflags::save();
             let n = c.rcu.get();
             if n == 0 {
                 c.rcu_at.set(Some(at));
             }
             c.rcu.set(n + 1);
+            irqflags::restore(f);
         }
     }
 
     /// An RCU read-side section was left
     pub fn rcu_unlock() {
         if let Some(c) = cpu() {
+            let f = irqflags::save();
             let n = c.rcu.get().saturating_sub(1);
             c.rcu.set(n);
             if n == 0 {
                 c.rcu_at.set(None);
             }
+            irqflags::restore(f);
         }
     }
 
@@ -1225,7 +1228,7 @@ mod imp {
         let pc = crate::arch::preempt_count();
         let irqs_off = crate::sync::irqs_disabled();
         let depth = c.depth.get().min(DEPTH);
-        let irq = c.irq.get() + u32::from(crate::sync::in_interrupt());
+        let irq = c.irq.get().max(u32::from(crate::sync::in_interrupt()));
         if c.busy.get() || (depth == 0 && pc == 0 && irq == 0 && !irqs_off) {
             return;
         }

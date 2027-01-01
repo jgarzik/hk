@@ -206,9 +206,10 @@ impl CpuOps for Aarch64Arch {
 
     #[inline]
     fn send_event() {
-        // SAFETY: `dsb sy; sev` orders prior stores and wakes cores waiting in `wfe`.
+        // SAFETY: `dsb ishst; sev` orders prior inner-shareable stores and
+        // wakes PEs waiting in `wfe` (Linux `sev()`).
         unsafe {
-            asm!("dsb sy", "sev", options(nostack));
+            asm!("dsb ishst", "sev", options(nostack));
         }
     }
 }
@@ -229,6 +230,9 @@ impl HaltOps for Aarch64Arch {
 fn early_init() {
     // Initialize CPU features (FPU, etc.)
     cpu::init();
+
+    // Select PSCI conduit (`smc` vs `hvc`) from DTB before SMP or power calls
+    power::init();
 
     // Initialize PL031 RTC (ensure it's enabled)
     rtc::init();
@@ -467,8 +471,10 @@ impl ContextOps for Aarch64Arch {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
+        _fpu_switch: crate::arch::FpuSwitch,
     ) {
         // SAFETY: caller upholds `ContextOps::context_switch` invariants.
+        // FP/SIMD was already switched lazily in `fpsimd::thread_switch`.
         unsafe {
             context::context_switch(old_ctx, new_ctx, new_kstack);
         }

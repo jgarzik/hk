@@ -1,0 +1,8 @@
+# Removing the upper u64::MAX clamp in HrQueues::next wraps large realtime
+# deadlines around to small values when CLOCK_REALTIME lags CLOCK_MONOTONIC.
+scenario: host
+filter: time::hrtimer::tests::next_clamps_realtime_overflow_when_offset_negative
+fails: next_clamps_realtime_overflow_when_offset_negative
+file: kernel/time/hrtimer.rs
+replace:             head(&self.real).map(|e| (i128::from(e) - off).clamp(0, i128::from(u64::MAX)) as u64);
+with:             head(&self.real).map(|e| (i128::from(e) - off).max(0) as u64);

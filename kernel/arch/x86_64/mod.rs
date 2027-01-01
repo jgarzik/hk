@@ -505,6 +505,7 @@ pub fn early_init() {
     // Enable SMEP/SMAP for user memory separation security
     // SMEP: prevents kernel from executing user pages
     // SMAP: prevents kernel from accessing user pages without explicit stac/clac
+    cpu::enable_pge();
     uaccess::enable_smep();
     uaccess::enable_smap(true);
 

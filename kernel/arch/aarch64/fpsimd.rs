@@ -408,6 +408,9 @@ pub unsafe fn dup_thread(child: &Task, tls: Option<u64>) -> KernelResult<()> {
     Ok(())
 }
 
+/// No-op on aarch64 (`uapi::TSC_CTL` is false).
+pub fn set_tsc_mode(_sigsegv: bool) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;

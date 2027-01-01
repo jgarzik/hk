@@ -1,0 +1,7 @@
+# Replacing msr pan, #0 with nop in arm64 user_access_begin must trigger an
+# immediate PAN kernel data abort panic rather than silently faulting or livelocking.
+scenario: aarch64
+fails: scenario
+file: kernel/arch/aarch64/uaccess.rs
+replace:                 core::arch::asm!(msr_pan_0!(), options(nostack, preserves_flags));
+with:                 core::arch::asm!("nop", options(nostack, preserves_flags));

@@ -10,6 +10,12 @@ pub fn run_tests() {
     delivery::run_tests();
 }
 
+/// Fast Ring 0 subset for `hk.r0_test` (fault/trap/exception + seccomp entry).
+pub fn r0_tests() {
+    delivery::run_tests();
+    crate::harness::isolated(b"SECCOMP", seccomp::run_tests);
+}
+
 pub fn tracing() {
     ptrace::tracing();
     crate::harness::isolated(b"SECCOMP", seccomp::run_tests);

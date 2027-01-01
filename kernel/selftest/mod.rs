@@ -18,6 +18,7 @@ use crate::task::kthread::{
 use crate::task::sched::{TICK_MS, cpu_has_scheduler, get_ticks, sleep_until};
 use crate::task::workqueue::{DelayedWork, SYSTEM_WQ, Work};
 
+pub mod bench_r0;
 mod hardware;
 mod ipi;
 mod irq;
@@ -66,9 +67,15 @@ const TESTS: &[fn() -> TestResult] = &[
     tlb::run,
     irq::irq_stack,
     irq::printk_hardirq,
+    irq::ist_gates,
     hardware::ioremap_wc,
     hardware::firmware,
 ];
+
+/// Run the self-test suite synchronously on the current thread (`hk.r0_test`).
+pub fn run_sync() {
+    selftest_thread();
+}
 
 /// Start the self-test thread
 pub fn start() {

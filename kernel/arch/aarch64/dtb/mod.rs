@@ -397,6 +397,36 @@ fn parse_stdout_pl011<'a>(dt: &DeviceTree<'a>) -> Option<StdoutPl011<'a>> {
     })
 }
 
+/// Parse the PSCI conduit method (`"smc"` or `"hvc"`) from a device tree
+/// (Linux `psci_dt_init` / `get_set_conduit_method`).
+pub fn parse_psci_method<'a>(dt: &'a DeviceTree<'a>) -> Option<&'a str> {
+    let check = |n: &Node<'a>| {
+        n.is_available()
+            .then(|| n.property("method").and_then(|p| p.as_str()))
+            .flatten()
+    };
+    if let Some(node) = dt.find_node("/psci")
+        && let Some(m) = check(&node)
+    {
+        return Some(m);
+    }
+    for compat in ["arm,psci-1.0", "arm,psci-0.2", "arm,psci"] {
+        for node in dt.find_compatible(compat) {
+            if let Some(m) = check(&node) {
+                return Some(m);
+            }
+        }
+    }
+    None
+}
+
+/// True if the boot DTB specifies PSCI `method = "smc"` (EL3 firmware conduit).
+pub fn psci_method_is_smc() -> bool {
+    blob()
+        .and_then(|b| DeviceTree::from_fdt(b).ok())
+        .is_some_and(|dt| parse_psci_method(&dt) == Some("smc"))
+}
+
 /// Resolve `/chosen/stdout-path` from the live boot DTB, if it names a PL011.
 pub fn extract_stdout_pl011() -> Option<StdoutPl011<'static>> {
     let dtb_data = blob()?;
@@ -419,10 +449,11 @@ pub fn extract_simple_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
     let fb_nodes = dt.find_compatible("simple-framebuffer");
     let fb_node = fb_nodes.first()?;
 
-    // Get reg property (address and size)
-    let (Some(phys_addr), Some(size)) = fb_node.reg()? else {
+    // Get reg property respecting parent #address-cells/#size-cells and ranges
+    let (phys_addr, size) = dt.reg_ranges(fb_node).into_iter().next()?;
+    if phys_addr == 0 || size == 0 {
         return None;
-    };
+    }
 
     // Get width property
     let width = fb_node.property("width")?.as_u32()?;
@@ -444,10 +475,10 @@ pub fn extract_simple_framebuffer() -> Option<crate::gfx::fb::FramebufferInfo> {
         "b8g8r8a8" => PixelFormat::Xbgr8888, // Close enough
         "r5g6b5" => PixelFormat::Rgb565,
         _ => {
-            // Unknown format - try to guess from stride
-            if stride == width * 4 {
+            // Unknown format - try to guess from stride (checked arithmetic)
+            if width.checked_mul(4) == Some(stride) {
                 PixelFormat::Xrgb8888
-            } else if stride == width * 2 {
+            } else if width.checked_mul(2) == Some(stride) {
                 PixelFormat::Rgb565
             } else {
                 return None;
@@ -487,9 +518,11 @@ pub fn init_numa_topology() -> bool {
         return false;
     };
 
+    let root_cells = root.cells();
     for child in root.children() {
         let name = child.name();
         if (name == "memory" || name.starts_with("memory@"))
+            && child.is_available()
             && let Some(numa_prop) = child.property("numa-node-id")
             && let Some(node_id) = numa_prop.as_u32()
         {
@@ -497,10 +530,16 @@ pub fn init_numa_topology() -> bool {
             if node_id < MAX_NUMA_NODES {
                 found_numa = true;
 
-                // Get memory region from reg property
-                if let Some((Some(base), Some(size))) = child.reg() {
+                // Get memory regions respecting root #address-cells/#size-cells
+                for (base, size) in child.regs(root_cells) {
+                    let Some(end) = base.checked_add(size) else {
+                        continue;
+                    };
+                    if size == 0 {
+                        continue;
+                    }
                     let start_pfn = base >> PAGE_SHIFT;
-                    let end_pfn = (base + size) >> PAGE_SHIFT;
+                    let end_pfn = end >> PAGE_SHIFT;
                     let pages = size >> PAGE_SHIFT;
 
                     // Get or create node
@@ -517,7 +556,7 @@ pub fn init_numa_topology() -> bool {
                         if end_pfn > node.end_pfn {
                             node.end_pfn = end_pfn;
                         }
-                        node.present_pages += pages;
+                        node.present_pages = node.present_pages.saturating_add(pages);
                     }
                 }
             }
@@ -579,7 +618,8 @@ pub fn init_numa_topology() -> bool {
                         data[offset + 9],
                         data[offset + 10],
                         data[offset + 11],
-                    ]) as u8;
+                    ]);
+                    let dist = u8::try_from(dist).unwrap_or(u8::MAX);
 
                     if from < MAX_NUMA_NODES && to < MAX_NUMA_NODES {
                         topology.set_distance(from, to, dist);
@@ -1134,5 +1174,42 @@ mod tests {
             .build();
         let dt = DeviceTree::from_fdt(&other).unwrap();
         assert_eq!(parse_stdout_pl011(&dt), None);
+    }
+
+    #[test]
+    fn psci_conduit_method_parsing() {
+        let smc = Fdt::new()
+            .begin("")
+            .begin("psci")
+            .str("compatible", "arm,psci-1.0")
+            .str("method", "smc")
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&smc).unwrap();
+        assert_eq!(parse_psci_method(&dt), Some("smc"));
+
+        let hvc = Fdt::new()
+            .begin("")
+            .begin("psci")
+            .str("compatible", "arm,psci-0.2")
+            .str("method", "hvc")
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&hvc).unwrap();
+        assert_eq!(parse_psci_method(&dt), Some("hvc"));
+
+        let disabled = Fdt::new()
+            .begin("")
+            .begin("psci")
+            .str("compatible", "arm,psci-1.0")
+            .str("status", "disabled")
+            .str("method", "smc")
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&disabled).unwrap();
+        assert_eq!(parse_psci_method(&dt), None);
     }
 }

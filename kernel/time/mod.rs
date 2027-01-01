@@ -28,7 +28,7 @@ pub mod timerfd;
 pub mod uapi;
 pub mod watchdog;
 
-use ::core::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, Ordering};
+use ::core::sync::atomic::{AtomicI32, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
 use crate::sync::IrqSpinlock;
 use crate::time::uapi::NSEC_PER_SEC;
@@ -51,10 +51,11 @@ impl Timespec {
         Self { sec, nsec: 0 }
     }
 
-    /// Create timestamp from nanoseconds
+    /// Create timestamp from nanoseconds (Euclidean division keeps
+    /// `0 <= nsec < 1_000_000_000` even for negative timestamps)
     pub fn from_nanos(ns: i128) -> Self {
-        let sec = (ns / i128::from(NSEC_PER_SEC)) as i64;
-        let nsec = (ns % i128::from(NSEC_PER_SEC)) as u32;
+        let sec = ns.div_euclid(i128::from(NSEC_PER_SEC)) as i64;
+        let nsec = ns.rem_euclid(i128::from(NSEC_PER_SEC)) as u32;
         Self { sec, nsec }
     }
 
@@ -183,25 +184,35 @@ struct ClockConfig {
     mult: u64,
     shift: u32,
     tsc_freq_hz: u64,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "used by injectable clock hook in host unit tests")
+    )]
     read_cycles: fn() -> u64,
 }
+
+/// Writer-side lock padded to its own 64-byte cache line so lock-free readers
+/// never false-share with `TIMEKEEPER.update()` / `adjtimex()` writers.
+#[repr(align(64))]
+struct AlignedLock<T>(IrqSpinlock<T>);
 
 /// Global timekeeper with seqlock protection
 ///
 /// Uses a `SeqCount` for lock-free reads:
 /// - Writers enter an RAII write guard under `self.lock` (IRQs off)
 /// - Readers check seq before and after reading; retry if odd or changed
+///
+/// Reader-hot fields live in cache line 0; the writer lock sits on a
+/// separate cache line (`AlignedLock`) to avoid 4-vCPU false sharing.
+#[repr(C, align(64))]
 pub struct TimeKeeper {
-    /// Serializes writers (Linux timekeeper_lock, raw_spin_lock_irqsave):
-    /// IRQs stay off for the whole odd-`seq` window, so the tick on this
-    /// CPU never spins on a write it interrupted, and two writers (the
-    /// CPU 0 tick, clock_settime) never interleave their `seq` bumps.
-    /// Leaf: nothing is taken under it; readers never take it. It also
-    /// holds the NTP state adjtimex changes (Linux: under tk_core.lock)
-    lock: IrqSpinlock<Ntp>,
-
     /// RAII seqlock sequence counter (written under `self.lock`)
     seq: crate::sync::SeqCount,
+
+    /// Sub-nanosecond fractional remainder (scaled by `1 << shift`, Linux
+    /// `tkr_mono.xtime_nsec` low bits) preserved across `update()` calls so
+    /// zero fractional cycles are dropped and reads remain strictly monotonic
+    mono_sub_ns: AtomicU32,
 
     /// TSC cycle count at last update
     cycle_base: AtomicU64,
@@ -218,19 +229,44 @@ pub struct TimeKeeper {
 
     /// Immutable clock parameters initialized once at boot
     config: spin::Once<ClockConfig>,
+
+    /// Serializes writers (Linux timekeeper_lock, raw_spin_lock_irqsave):
+    /// IRQs stay off for the whole odd-`seq` window, so the tick on this
+    /// CPU never spins on a write it interrupted, and two writers (the
+    /// CPU 0 tick, clock_settime) never interleave their `seq` bumps.
+    /// Leaf: nothing is taken under it; readers never take it. It also
+    /// holds the NTP state adjtimex changes (Linux: under tk_core.lock)
+    lock: AlignedLock<Ntp>,
+}
+
+/// Read the hardware cycle counter directly on bare metal (avoiding an
+/// indirect `fn()` call on every `monotonic_ns()`) while retaining the
+/// injectable clock hook for host unit tests.
+#[inline(always)]
+fn read_cycles_fast(cfg: &ClockConfig) -> u64 {
+    #[cfg(not(test))]
+    {
+        let _ = cfg;
+        <crate::arch::CurrentArch as crate::arch::TimekeeperOps>::read_cycles()
+    }
+    #[cfg(test)]
+    {
+        (cfg.read_cycles)()
+    }
 }
 
 impl TimeKeeper {
     /// Create a new uninitialized timekeeper
     pub const fn new() -> Self {
         Self {
-            lock: IrqSpinlock::new(Ntp::new()),
             seq: crate::sync::SeqCount::new(),
+            mono_sub_ns: AtomicU32::new(0),
             cycle_base: AtomicU64::new(0),
             mono_base_ns: AtomicU64::new(0),
             realtime_offset_ns: AtomicI64::new(0),
             tai_offset: AtomicI32::new(0),
             config: spin::Once::new(),
+            lock: AlignedLock(IrqSpinlock::new(Ntp::new())),
         }
     }
 
@@ -242,6 +278,7 @@ impl TimeKeeper {
     /// Start the clock: wall time `rtc_time_secs` (seconds since the Unix
     /// epoch, from the RTC), counted by `read_tsc` cycles at `tsc_freq_hz`
     pub fn init(&self, rtc_time_secs: i64, tsc_freq_hz: u64, read_tsc: fn() -> u64) {
+        assert!(tsc_freq_hz > 0, "timekeeper: zero cycle frequency");
         // Calculate mult/shift for cycles->ns conversion
         // We want: ns = cycles * 1_000_000_000 / freq
         // Using fixed-point: ns = (cycles * mult) >> shift
@@ -254,17 +291,18 @@ impl TimeKeeper {
         // Realtime offset = RTC time in nanoseconds
         // At init: monotonic = 0, realtime = rtc_time
         // So offset = rtc_time_ns - 0 = rtc_time_ns
-        let realtime_offset = rtc_time_secs * NSEC_PER_SEC;
+        let realtime_offset = rtc_time_secs.saturating_mul(NSEC_PER_SEC);
 
         // Publish bases before publishing `config` so any reader seeing
         // `config.get().is_some()` observes initialized bases.
-        let _g = self.lock.lock();
+        let _g = self.lock.0.lock();
         // SAFETY: `self.lock` serializes all writers of `self.seq`.
         let _seq = unsafe { self.seq.write() };
         self.cycle_base.store(now_cycles, Ordering::Relaxed);
         self.mono_base_ns.store(0, Ordering::Relaxed);
+        self.mono_sub_ns.store(0, Ordering::Relaxed);
         self.realtime_offset_ns
-            .store(realtime_offset, Ordering::Relaxed);
+            .store(realtime_offset, Ordering::Release);
         drop(_seq);
         self.config.call_once(|| ClockConfig {
             mult: mult as u64,
@@ -288,20 +326,49 @@ impl TimeKeeper {
             return;
         };
 
-        let _g = self.lock.lock();
+        let _g = self.lock.0.lock();
         // SAFETY: `self.lock` serializes all writers of `self.seq`.
         let _seq = unsafe { self.seq.write() };
 
-        let now_cycles = (cfg.read_cycles)();
+        let now_cycles = read_cycles_fast(cfg);
         let cycle_base = self.cycle_base.load(Ordering::Relaxed);
         let mono_base = self.mono_base_ns.load(Ordering::Relaxed);
+        let sub_ns = self.mono_sub_ns.load(Ordering::Relaxed);
 
         let delta_cycles = cycles_delta(now_cycles, cycle_base);
-        let delta_ns = ((u128::from(delta_cycles) * u128::from(cfg.mult)) >> cfg.shift) as u64;
+        let scaled = u128::from(delta_cycles) * u128::from(cfg.mult) + u128::from(sub_ns);
+        let delta_ns = (scaled >> cfg.shift) as u64;
+        let new_sub = (scaled & ((1u128 << cfg.shift) - 1)) as u32;
 
         self.cycle_base.store(now_cycles, Ordering::Relaxed);
         self.mono_base_ns
             .store(mono_base.wrapping_add(delta_ns), Ordering::Relaxed);
+        self.mono_sub_ns.store(new_sub, Ordering::Relaxed);
+    }
+
+    /// Read `(monotonic_ns, realtime_offset_ns)` consistently in a single
+    /// seqlock pass (used by `hrtimer` to avoid double clock reads).
+    #[inline]
+    pub fn read_mono_and_real_offset(&self) -> (u64, i64) {
+        let Some(cfg) = self.config.get() else {
+            return (0, 0);
+        };
+        loop {
+            let seq = self.seq.read_begin();
+            let cycle_base = self.cycle_base.load(Ordering::Relaxed);
+            let mono_base = self.mono_base_ns.load(Ordering::Relaxed);
+            let sub_ns = self.mono_sub_ns.load(Ordering::Relaxed);
+            let realtime_offset = self.realtime_offset_ns.load(Ordering::Relaxed);
+            let now_cycles = read_cycles_fast(cfg);
+            if self.seq.read_retry(seq) {
+                ::core::hint::spin_loop();
+                continue;
+            }
+            let delta_cycles = cycles_delta(now_cycles, cycle_base);
+            let scaled = u128::from(delta_cycles) * u128::from(cfg.mult) + u128::from(sub_ns);
+            let delta_ns = (scaled >> cfg.shift) as u64;
+            return (mono_base.wrapping_add(delta_ns), realtime_offset);
+        }
     }
 
     /// Read time for a given clock in nanoseconds (seqlock reader, Linux
@@ -309,31 +376,48 @@ impl TimeKeeper {
     ///
     /// Lock-free; retries if a write is in progress. Returns `0` before
     /// [`init`](Self::init).
+    #[inline]
     pub fn read_ns(&self, clock_id: ClockId) -> i128 {
         let Some(cfg) = self.config.get() else {
             return 0;
         };
 
+        if matches!(clock_id, ClockId::Monotonic) {
+            loop {
+                let seq = self.seq.read_begin();
+                let cycle_base = self.cycle_base.load(Ordering::Relaxed);
+                let mono_base = self.mono_base_ns.load(Ordering::Relaxed);
+                let sub_ns = self.mono_sub_ns.load(Ordering::Relaxed);
+                let now_cycles = read_cycles_fast(cfg);
+                if self.seq.read_retry(seq) {
+                    ::core::hint::spin_loop();
+                    continue;
+                }
+                let delta_cycles = cycles_delta(now_cycles, cycle_base);
+                let scaled = u128::from(delta_cycles) * u128::from(cfg.mult) + u128::from(sub_ns);
+                let delta_ns = (scaled >> cfg.shift) as u64;
+                return i128::from(mono_base.wrapping_add(delta_ns));
+            }
+        }
+
         loop {
             let seq = self.seq.read_begin();
 
-            // Read all values
             let cycle_base = self.cycle_base.load(Ordering::Relaxed);
             let mono_base = self.mono_base_ns.load(Ordering::Relaxed);
+            let sub_ns = self.mono_sub_ns.load(Ordering::Relaxed);
             let realtime_offset = self.realtime_offset_ns.load(Ordering::Relaxed);
             let tai = self.tai_offset.load(Ordering::Relaxed);
-
-            // Read current TSC
-            let now_cycles = (cfg.read_cycles)();
+            let now_cycles = read_cycles_fast(cfg);
 
             if self.seq.read_retry(seq) {
                 ::core::hint::spin_loop();
                 continue;
             }
 
-            // Calculate current time
             let delta_cycles = cycles_delta(now_cycles, cycle_base);
-            let delta_ns = ((u128::from(delta_cycles) * u128::from(cfg.mult)) >> cfg.shift) as u64;
+            let scaled = u128::from(delta_cycles) * u128::from(cfg.mult) + u128::from(sub_ns);
+            let delta_ns = (scaled >> cfg.shift) as u64;
             let mono_ns = mono_base.wrapping_add(delta_ns);
 
             return match clock_id {
@@ -366,17 +450,19 @@ impl TimeKeeper {
             return false;
         };
 
-        let _g = self.lock.lock();
+        let _g = self.lock.0.lock();
         // SAFETY: `self.lock` serializes all writers of `self.seq`.
         let _seq = unsafe { self.seq.write() };
 
         // Read current monotonic time
-        let now_cycles = (cfg.read_cycles)();
+        let now_cycles = read_cycles_fast(cfg);
         let cycle_base = self.cycle_base.load(Ordering::Relaxed);
         let mono_base = self.mono_base_ns.load(Ordering::Relaxed);
+        let sub_ns = self.mono_sub_ns.load(Ordering::Relaxed);
 
         let delta_cycles = cycles_delta(now_cycles, cycle_base);
-        let delta_ns = ((u128::from(delta_cycles) * u128::from(cfg.mult)) >> cfg.shift) as u64;
+        let scaled = u128::from(delta_cycles) * u128::from(cfg.mult) + u128::from(sub_ns);
+        let delta_ns = (scaled >> cfg.shift) as u64;
         let mono_ns = mono_base.wrapping_add(delta_ns);
 
         // Calculate new offset: realtime = monotonic + offset
@@ -386,7 +472,7 @@ impl TimeKeeper {
 
         // Store new offset
         self.realtime_offset_ns
-            .store(new_offset as i64, Ordering::Relaxed);
+            .store(new_offset as i64, Ordering::Release);
 
         drop(_seq);
         drop(_g);
@@ -396,7 +482,7 @@ impl TimeKeeper {
 
     /// CLOCK_REALTIME - CLOCK_MONOTONIC, ns
     pub fn real_offset(&self) -> i64 {
-        self.realtime_offset_ns.load(Ordering::Relaxed)
+        self.realtime_offset_ns.load(Ordering::Acquire)
     }
 
     /// TAI - UTC, seconds (a single word; writers hold the lock)
@@ -412,7 +498,7 @@ impl TimeKeeper {
         if !self.is_initialized() {
             return false;
         }
-        let g = self.lock.lock();
+        let g = self.lock.0.lock();
         let now = self.read_ns(ClockId::Realtime);
         if !settod_valid(&Timespec::from_nanos(now + i128::from(delta_ns))) {
             return false;
@@ -421,7 +507,7 @@ impl TimeKeeper {
         let _seq = unsafe { self.seq.write() };
         let off = self.realtime_offset_ns.load(Ordering::Relaxed);
         self.realtime_offset_ns
-            .store(off.wrapping_add(delta_ns), Ordering::Relaxed);
+            .store(off.wrapping_add(delta_ns), Ordering::Release);
         drop(_seq);
         drop(g);
         clock_was_set();
@@ -434,7 +520,7 @@ impl TimeKeeper {
     /// offset and CLOCK_REALTIME as they are after it
     pub fn ntp_update(&self, f: impl FnOnce(&mut Ntp) -> Option<i32>) -> (Ntp, i32, Timespec) {
         let secs = self.read(ClockId::Monotonic).sec;
-        let mut g = self.lock.lock();
+        let mut g = self.lock.0.lock();
         g.age(u64::try_from(secs).unwrap_or(0));
         if let Some(tai) = f(&mut g) {
             // SAFETY: `self.lock` serializes all writers of `self.seq`.
@@ -547,4 +633,59 @@ pub fn realtime_ns() -> u64 {
 /// Suitable for process start times and precise timing measurements.
 pub fn monotonic_ns() -> u64 {
     clamp_ktime(TIMEKEEPER.read_ns(ClockId::Monotonic))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::AtomicU64;
+
+    static FAKE_CYCLES: AtomicU64 = AtomicU64::new(0);
+
+    fn read_fake() -> u64 {
+        FAKE_CYCLES.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn timespec_from_nanos_negative_normalized() {
+        let ts = Timespec::from_nanos(-500_000_000);
+        assert_eq!(ts.sec, -1);
+        assert_eq!(ts.nsec, 500_000_000);
+        assert_eq!(ts.to_nanos(), -500_000_000);
+
+        let exact = Timespec::from_nanos(-2 * i128::from(NSEC_PER_SEC));
+        assert_eq!(exact.sec, -2);
+        assert_eq!(exact.nsec, 0);
+        assert_eq!(exact.to_nanos(), -2 * i128::from(NSEC_PER_SEC));
+    }
+
+    /// Regression test: sub-nanosecond fractional remainders must not be
+    /// discarded by `update()`, preserving cross-CPU monotonicity and
+    /// eliminating drift under frequent updates.
+    #[test]
+    fn timekeeper_update_strictly_monotonic_and_drift_free() {
+        let tk = TimeKeeper::new();
+        FAKE_CYCLES.store(0, Ordering::Relaxed);
+        // 3 GHz: 1 ns = 3 cycles (mult = 1_431_655_765, 3*mult = 2^32 - 1)
+        tk.init(1_700_000_000, 3_000_000_000, read_fake);
+
+        let mut prev = tk.read_ns(ClockId::Monotonic);
+        for c in 1u64..=300 {
+            FAKE_CYCLES.store(c, Ordering::Relaxed);
+            let before = tk.read_ns(ClockId::Monotonic);
+            assert!(before >= prev, "before={before} < prev={prev} at c={c}");
+            tk.update();
+            let after = tk.read_ns(ClockId::Monotonic);
+            assert_eq!(
+                after, before,
+                "update() changed monotonic time at c={c}: before={before} after={after}"
+            );
+            prev = after;
+        }
+        // 300 cycles at 3 GHz = 100 ns (within 1 ns rounding of 100)
+        assert!(
+            (99..=100).contains(&prev),
+            "expected ~100 ns after 300 cycles at 3 GHz, got {prev}"
+        );
+    }
 }

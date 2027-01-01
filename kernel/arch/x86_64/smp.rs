@@ -81,12 +81,22 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
             break;
         }
 
+        // Reject out-of-range APIC IDs before allocating per-CPU stacks/IST
+        if apic_id > lapic.max_apic_id() {
+            crate::printkln!(
+                "SMP: APIC ID {} is above {} (no interrupt remapping), not started",
+                apic_id,
+                lapic.max_apic_id()
+            );
+            continue;
+        }
+
         // Its stack (vmstack with guard page), IST stacks (in its TSS before
         // it loads it) and IRQ stack (Linux irq_init_percpu_irqstack at
         // bringup): all or none
         let irq = crate::mm::alloc::vmstack::alloc();
         let stack = crate::mm::alloc::vmstack::alloc();
-        let ist = stack.is_some() && cpu::alloc_ist(cpu_id);
+        let ist = irq.is_some() && stack.is_some() && cpu::alloc_ist(cpu_id);
         let (Some(irq), Some(stack)) = (irq.filter(|_| ist), stack) else {
             printkln!("SMP: Failed to allocate stacks for APIC {}", apic_id);
             continue;
@@ -128,7 +138,13 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
             printkln!("SMP_CPU_ONLINE: cpu={} apic={}", cpu_id, apic_id);
             cpu_id += 1;
         } else {
-            printkln!("SMP: Failed to start APIC {}", apic_id);
+            // Do not overwrite the shared trampoline or reuse `cpu_id`:
+            // a late AP wakeup would otherwise race its GDT/TSS and stack.
+            printkln!(
+                "SMP: APIC {} timed out; halting further AP bring-up",
+                apic_id
+            );
+            break;
         }
     }
 
@@ -139,17 +155,6 @@ pub fn init(cpus: &[HwCpuId]) -> usize {
 
 /// Start an AP using INIT-SIPI-SIPI sequence
 fn start_ap(lapic: &LocalApic, apic_id: u32) -> bool {
-    // Not a CPU an I/O APIC entry or an MSI could name (Linux: "APIC
-    // ID out of range", the CPU stays offline)
-    if apic_id > lapic.max_apic_id() {
-        crate::printkln!(
-            "SMP: APIC ID {} is above {} (no interrupt remapping), not started",
-            apic_id,
-            lapic.max_apic_id()
-        );
-        return false;
-    }
-
     // Send INIT IPI
     lapic.send_init(apic_id);
 
@@ -201,7 +206,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
 
     // Set up per-CPU GS base BEFORE loading GDT/IDT so any early exception,
     // panic, or printk sees a valid `MSR_GS_BASE` from the start.
-    let cpu_id = percpu::init_ap(apic_id);
+    let cpu_id = percpu::init_ap(boot_cpu_id, apic_id);
     debug_assert_eq!(cpu_id, boot_cpu_id);
 
     // Its own GDT and TSS (the AP runs on the trampoline's minimal
@@ -216,6 +221,7 @@ pub extern "C" fn ap_entry(boot_cpu_id: u32, apic_id: u32) -> ! {
     // The rest of the BSP's per-CPU user-mode setup (Linux cpu_init,
     // syscall_init): SMEP/SMAP in CR4 and the SYSCALL MSRs (EFER.SCE,
     // STAR, LSTAR, SFMASK); EFER.NXE comes from the trampoline
+    super::cpu::enable_pge();
     super::uaccess::enable_smep();
     super::uaccess::enable_smap(false);
     super::syscall::init();

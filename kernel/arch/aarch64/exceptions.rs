@@ -64,11 +64,16 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
                 asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
             }
 
-            // Kernel access to a user address (copy_to_user etc.): resolved
-            // like a user access (Linux: do_page_fault handles EL1 faults
-            // on TTBR0 addresses), unless page faults are disabled (a
-            // spinlock is held)
-            if far >> 48 == 0 {
+            // Kernel access to a user address (copy_to_user etc.): only
+            // legitimate inside an extable-registered uaccess routine with
+            // PSTATE.PAN cleared (SPSR bit 22 == 0). Allowing faults outside
+            // uaccess or with PAN set would either demand-page on a wild
+            // kernel pointer or livelock infinitely on a present user page.
+            const PSR_PAN_BIT: u64 = 1 << 22;
+            if far >> 48 == 0
+                && frame.spsr & PSR_PAN_BIT == 0
+                && let Some(fixup) = super::uaccess::uaccess_fixup(frame.elr)
+            {
                 // FAR is read: IRQs back on if the faulting context had
                 // them (SPSR.I clear; Linux el1_abort), so a fault that
                 // sleeps does not hold them off
@@ -81,10 +86,8 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
                 }
                 // Unresolvable fault inside a user-copy routine: resume at its
                 // fixup, which reports the uncopied bytes (-> EFAULT)
-                if let Some(fixup) = super::uaccess::uaccess_fixup(frame.elr) {
-                    frame.elr = fixup;
-                    return;
-                }
+                frame.elr = fixup;
+                return;
             }
 
             die("data abort", frame, esr, Some(far));
@@ -105,6 +108,30 @@ extern "C" fn handle_el1_sync(frame: &mut Aarch64TrapFrame, esr: u64) {
     }
 }
 
+/// Handle SError, FIQ, EL1t (SP_EL0), or unsupported EL0-32 exceptions
+/// (Linux `do_serror` / `__panic_unhandled`): dump registers and panic.
+#[unsafe(no_mangle)]
+extern "C" fn handle_unhandled_exception(frame: &Aarch64TrapFrame, esr: u64, kind: u64) -> ! {
+    let far: u64;
+    // SAFETY: reading `far_el1` has no side effects.
+    unsafe {
+        asm!("mrs {}, far_el1", out(reg) far, options(nostack, nomem));
+    }
+    let what = match kind {
+        0 => "EL1t synchronous exception",
+        1 => "EL1t IRQ",
+        2 => "EL1t FIQ",
+        3 => "EL1t SError",
+        4 => "EL1h FIQ",
+        5 => "EL1h SError",
+        6 => "EL0 FIQ",
+        7 => "EL0 SError",
+        8 => "EL0 32-bit exception",
+        _ => "unhandled exception",
+    };
+    die(what, frame, esr, Some(far));
+}
+
 /// A fatal kernel-mode exception (Linux die_kernel_fault, __show_regs):
 /// the faulting context and, for a fault address, its translation go to
 /// the consoles, then the panic, whose message alone names the place,
@@ -117,9 +144,14 @@ fn die(what: &str, frame: &Aarch64TrapFrame, esr: u64, far: Option<u64>) -> ! {
 
     super::cpu::disable_interrupts();
     crate::printk::set_oops_in_progress();
-    let me = crate::task::current::current();
-    let comm = me.comm();
-    let comm = comm.split(|b| *b == 0).next().unwrap_or_default();
+    let (tid, comm_buf) =
+        if <super::Aarch64Arch as crate::arch::PerCpuOps>::current_task_ptr().is_null() {
+            (0, *b"<early>\0\0\0\0\0\0\0\0\0")
+        } else {
+            let me = crate::task::current::current();
+            (me.tid(), me.comm())
+        };
+    let comm = comm_buf.split(|b| *b == 0).next().unwrap_or_default();
     let comm = core::str::from_utf8(comm).unwrap_or("?");
     if !DYING.swap(true, Ordering::Relaxed) {
         show_regs(frame);
@@ -134,7 +166,7 @@ fn die(what: &str, frame: &Aarch64TrapFrame, esr: u64, far: Option<u64>) -> ! {
         frame.spsr,
         frame.x[30],
         frame.sp,
-        me.tid(),
+        tid,
     );
 }
 
@@ -290,10 +322,10 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
             // unmasked (Linux el0_svc). The kernel is not preemptive, so
             // an interrupt never switches tasks here (doc/LOCKING.md 7)
             super::cpu::enable_interrupts();
-            // A PTRACE_SYSCALL entry stop may change the number
-            // (NO_SYSCALL skips it) and the arguments
-            let nr = crate::entry::syscall_enter_from_user_mode(frame);
-            if nr != super::NO_SYSCALL {
+            // A PTRACE_SYSCALL entry stop or seccomp may skip or rewrite the syscall
+            if let crate::entry::SyscallAction::Run(nr) =
+                crate::entry::syscall_enter_from_user_mode(frame)
+            {
                 // Syscall number in x8, arguments in x0-x5, return value
                 // in x0
                 // The arguments seccomp checked: a tracer's change at the

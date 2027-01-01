@@ -23,7 +23,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio binutils debian-archive-keyring
+          sudo apt-get install -y --no-install-recommends cpio binutils debian-archive-keyring sccache
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -38,12 +38,6 @@ jobs:
       - name: Clippy x86-64 (lockdep)
         run: make clippy CLIPPY_FEATURES="--features lockdep" CLIPPY_FLAGS="-D warnings"
 
-      - name: Clippy aarch64
-        run: make clippy-arm CLIPPY_FLAGS="-D warnings"
-
-      - name: Clippy aarch64 (lockdep)
-        run: make clippy-arm CLIPPY_FEATURES="--features lockdep" CLIPPY_FLAGS="-D warnings"
-
       - name: Unsafe safety coverage
         run: make unsafe-check
 
@@ -52,6 +46,27 @@ jobs:
 
       - name: Debian harness unit tests
         run: make test-debian
+
+  lint-arm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross cpio binutils sccache
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-fetch: "true"
+
+      - name: Clippy aarch64
+        run: make clippy-arm CLIPPY_FLAGS="-D warnings"
+
+      - name: Clippy aarch64 (lockdep)
+        run: make clippy-arm CLIPPY_FEATURES="--features lockdep" CLIPPY_FLAGS="-D warnings"
 
   test-arm:
     runs-on: ubuntu-24.04-arm
@@ -64,7 +79,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils cpio
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils cpio sccache
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -86,7 +101,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dosfstools fdisk cpio binutils
+          sudo apt-get install -y --no-install-recommends grub-pc-bin grub-efi-amd64-bin grub-common xorriso mtools dosfstools fdisk cpio binutils sccache
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -133,11 +148,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # /dev/kvm is not writable by the runner user, so QEMU uses TCG
       - name: Install QEMU
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends ${{ matrix.packages }}
+
+      - uses: ./.github/actions/enable-kvm
 
       - name: Download x86-64 boot artifacts
         uses: actions/download-artifact@v8
@@ -165,14 +181,16 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 mtools dosfstools fdisk cpio binutils zstd
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 mtools dosfstools fdisk cpio binutils zstd sccache
 
       - uses: ./.github/actions/setup-rust
         with:
           cache-fetch: "true"
 
-      # Differential run of boot_tester on Ubuntu's Linux kernel (TCG here,
-      # hence the long timeout). CI is set, so the PASS cache is off.
+      - uses: ./.github/actions/enable-kvm
+
+      # Differential run of boot_tester on Ubuntu's Linux kernel.
+      # CI is set, so the PASS cache is off.
       - name: Boot test on Linux (x86-64)
         run: make check-linux LINUX_TEST_TIMEOUT=600
 
@@ -195,7 +213,7 @@ jobs:
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils mtools dosfstools fdisk cpio
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils mtools dosfstools fdisk cpio sccache
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -219,11 +237,29 @@ jobs:
   boot-arm:
     needs: build-arm
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        nic: [virtio, e1000, e1000e]
+        include:
+          - name: virtio-1
+            nic: virtio
+            cmdline: "hk.shard=1/3 hk.no_net"
+          - name: virtio-2
+            nic: virtio
+            cmdline: "hk.shard=2/3 hk.no_net"
+          - name: virtio-3
+            nic: virtio
+            cmdline: "hk.shard=3/3 hk.no_net"
+          - name: virtio-net
+            nic: virtio
+            cmdline: "hk.net_test"
+          - name: e1000
+            nic: e1000
+            cmdline: "hk.net_test"
+          - name: e1000e
+            nic: e1000e
+            cmdline: "hk.net_test"
     steps:
       - uses: actions/checkout@v7
 
@@ -240,27 +276,39 @@ jobs:
           name: arm-boot-artifacts
           path: target
 
-      - name: Boot test aarch64 (${{ matrix.nic }})
-        run: make check-arm NIC=${{ matrix.nic }} NOBUILD=1 BOOT_TEST_TIMEOUT=900
+      - name: Boot test aarch64 (${{ matrix.name }})
+        run: make check-arm NIC=${{ matrix.nic }} HK_CMDLINE="${{ matrix.cmdline }}" NOBUILD=1 BOOT_TEST_TIMEOUT=600
 
       - name: Upload serial log
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-serial-arm-${{ matrix.nic }}
+          name: qemu-serial-arm-${{ matrix.name }}
           path: target/qemu/serial_arm.log
           if-no-files-found: ignore
 
   linux-arm:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: shard-1
+            cmdline: "hk.shard=1/3 hk.no_net"
+          - name: shard-2
+            cmdline: "hk.shard=2/3 hk.no_net"
+          - name: shard-3
+            cmdline: "hk.shard=3/3 hk.no_net"
+          - name: net
+            cmdline: "hk.net_test"
     steps:
       - uses: actions/checkout@v7
 
       - name: Install packages
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils qemu-system-arm ipxe-qemu mtools dosfstools fdisk cpio zstd
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev binutils qemu-system-arm ipxe-qemu mtools dosfstools fdisk cpio zstd sccache
 
       - uses: ./.github/actions/setup-rust
         with:
@@ -268,15 +316,15 @@ jobs:
 
       - uses: ./.github/actions/enable-kvm
 
-      # Differential run on Ubuntu's arm64 Linux kernel (kernel .deb comes
-      # from apt-get download; apt lists were updated above).
-      - name: Boot test on Linux (aarch64)
-        run: make check-linux LINUX_TEST_TIMEOUT=900
+      # Sharded differential run on Ubuntu's arm64 Linux kernel (kernel .deb
+      # comes from apt-get download; apt lists were updated above).
+      - name: Boot test on Linux (aarch64, ${{ matrix.name }})
+        run: make check-linux HK_CMDLINE="${{ matrix.cmdline }}" LINUX_TEST_TIMEOUT=600
 
       - name: Upload Linux serial log
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-serial-linux-arm
+          name: qemu-serial-linux-arm-${{ matrix.name }}
           path: target/qemu/serial_linux_aarch64.log
           if-no-files-found: ignore

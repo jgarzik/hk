@@ -511,3 +511,50 @@ fn rb_adapter_node_ptr_roundtrip() {
     drop(unsafe { Box::from_raw(p) });
     assert_eq!(Rc::strong_count(&live), 1);
 }
+
+#[test]
+fn rb_root_cached_leftmost_fifo_and_removals() {
+    let live = Rc::new(());
+    let mut t: RbRootCached<ItA> = RbRootCached::new();
+    assert!(t.is_empty());
+    assert!(t.first().is_none());
+
+    // Ascending, descending, and duplicate keys (FIFO on ties).
+    let items: alloc::vec::Vec<_> = [50u32, 20, 40, 20, 10, 30, 10, 60]
+        .into_iter()
+        .enumerate()
+        .map(|(idx, k)| Box::pin(it(k, idx as u64, &live)))
+        .collect();
+    let expected_became_first = [true, true, false, false, true, false, false, false];
+    for (item, want_first) in items.iter().zip(expected_became_first) {
+        // SAFETY: `item` is pinned and stays alive until removed below.
+        let became = unsafe { t.insert_by(item, less) };
+        assert_eq!(became, want_first);
+    }
+    assert!(!t.is_empty());
+
+    // Pop in order by removing `first()` repeatedly and verifying FIFO ties.
+    let mut popped = alloc::vec::Vec::new();
+    while let Some(p) = t.first() {
+        // SAFETY: `p` is live and linked in `t`.
+        let r = unsafe { &*p };
+        popped.push((r.key, r.id));
+        // SAFETY: `r` is currently linked in `t`.
+        unsafe { t.remove(r) };
+    }
+    assert_eq!(
+        popped,
+        alloc::vec![
+            (10, 4),
+            (10, 6),
+            (20, 1),
+            (20, 3),
+            (30, 5),
+            (40, 2),
+            (50, 0),
+            (60, 7)
+        ]
+    );
+    assert!(t.is_empty());
+    assert!(t.first().is_none());
+}

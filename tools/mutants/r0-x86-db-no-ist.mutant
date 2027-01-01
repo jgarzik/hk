@@ -1,0 +1,7 @@
+# Dropping IST_DB from x86-64 #DB (vector 1) reintroduces CVE-2018-8897:
+# `mov ss; syscall` would deliver #DB on attacker RSP in Ring 0.
+scenario: x86_64
+fails: ist_gates
+file: kernel/arch/x86_64/interrupts.rs
+replace:             super::cpu::IST_DB,
+with:             0,

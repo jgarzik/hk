@@ -95,9 +95,9 @@ ap_lm64:
     movl (__ap_data_cpu_id - __trampoline_start + 0x8000), %edi
     movl (__ap_data_apic_id - __trampoline_start + 0x8000), %esi
 
-    /* Jump to entry point */
+    /* Call entry point (pushes return address so %rsp is 8 mod 16 per SysV ABI) */
     movq (__ap_data_entry - __trampoline_start + 0x8000), %rax
-    jmp *%rax
+    call *%rax
 
 /* Should never reach here */
 ap_halt:

@@ -1,0 +1,7 @@
+# Skipping the byte-by-byte fallback in arm64 hk_copy_user_fixup reintroduces
+# the unaligned mapped->unmapped page straddle livelock in copy_from_user_atomic_some.
+scenario: aarch64
+fails: scenario
+file: kernel/arch/aarch64/uaccess.rs
+replace:     "4:  cbz x2, 5f",
+with:     "4:  mov x0, x2\n    ret",

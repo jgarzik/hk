@@ -14,6 +14,11 @@ pub fn send_call_function(cpu: u32) {
     super::lapic::send_ipi(apic_id(cpu), CALL_FUNCTION_VECTOR);
 }
 
+/// Broadcast the call-function IPI to every other CPU in one ICR write.
+pub fn send_call_function_all_excl_self() {
+    super::lapic::send_ipi_all_excl_self(CALL_FUNCTION_VECTOR);
+}
+
 /// Raise the reschedule IPI on `cpu` (`smp::reschedule_interrupt`)
 pub fn send_reschedule(cpu: u32) {
     super::lapic::send_ipi(apic_id(cpu), RESCHEDULE_VECTOR);

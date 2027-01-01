@@ -126,14 +126,15 @@ fn xsetbv(xcr0: u64) {
 /// XCR0). The BSP (`bsp == true`) also probes the features and save size
 /// used everywhere; APs must run this after the BSP did.
 pub fn init_cpu(bsp: bool) {
-    // SAFETY: clearing CR0.EM/TS and setting CR0.MP enables native x87/SSE in
-    // ring 0 during CPU initialization.
+    // SAFETY: clearing CR0.EM/TS and setting CR0.MP/NE enables native x87/SSE
+    // and native #MF reporting in ring 0 during CPU initialization.
     unsafe {
         let mut cr0: u64;
         core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
         cr0 &= !(1 << 2); // EM: no emulation
         cr0 &= !(1 << 3); // TS: no lazy #NM
         cr0 |= 1 << 1; // MP
+        cr0 |= 1 << 5; // NE: native x87 #MF (avoid legacy FERR#/IRQ13)
         core::arch::asm!("mov cr0, {}", in(reg) cr0, options(nostack));
     }
     let mut cr4 = read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT;
@@ -222,11 +223,14 @@ pub fn restore(area: &FpuArea) {
 pub unsafe fn save_raw(area: *mut FpuArea) {
     let p = area.cast::<u8>();
     // SAFETY: caller guarantees `area` is writable for `size_of::<FpuArea>()`
-    // bytes and 64-byte aligned; XSAVE/FXSAVE support was configured in `init_cpu`.
+    // bytes and 64-byte aligned; XSAVE/FXSAVE support was configured in
+    // `init_cpu`. Always uses `xsave64` (never `xsaveopt64`) because
+    // `context_switch` saves into a transient stack buffer whose linear
+    // address can match `XRSTOR_INFO` after stack contents were overwritten.
     unsafe {
         if use_xsave() {
             // XSAVE writes only XSTATE_BV of the header: XCOMP_BV and the
-            // reserved bytes must be zero or XRSTOR faults (#GP)
+            // reserved bytes must be zero or XRSTOR faults (#GP).
             core::ptr::write_bytes(p.add(XSAVE_HDR), 0, XSAVE_HDR_SIZE);
             core::arch::asm!(
                 "xsave64 [{}]",
@@ -318,7 +322,12 @@ pub fn save_to_user(buf: u64) -> bool {
 /// trap that stopped it (14: a page fault, which the caller resolves
 /// and retries)
 pub fn restore_from_user(buf: u64, xrestore: u64, fx_only: bool) -> Result<(), u32> {
-    if !crate::uaccess::access_ok(buf, sigframe_size()) {
+    let need = if use_xsave() && !fx_only {
+        sigframe_size()
+    } else {
+        512
+    };
+    if !crate::uaccess::access_ok(buf, need) {
         return Err(14);
     }
     crate::uaccess::pagefault_disable();

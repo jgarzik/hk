@@ -1,9 +1,10 @@
 //! x86-64 TLB primitives for `mm::pgtable::tlb` (Linux arch/x86/include/asm/tlbflush.h)
 //!
-//! No PCID and no global pages (CR4.PGE clear): a CR3 write drops every
-//! translation of this CPU, user and kernel, and paging-structure
-//! caches with them. Other CPUs are only reached by IPI (`mm::pgtable::tlb`
-//! shootdown): the hardware broadcasts nothing.
+//! No PCID; permanent kernel image and direct-map mappings use `PAGE_GLOBAL`
+//! (`CR4.PGE` enabled), while all user, vmalloc, ioremap, module, and vmstack
+//! mappings are non-global so a CR3 write flushes every dynamic translation
+//! while keeping permanent kernel TLB entries warm across `switch_mm`. Other
+//! CPUs are reached by IPI (`mm::pgtable::tlb` shootdown).
 
 /// Per-address-space arch state: none without PCID
 pub struct ArchCtx;
@@ -26,8 +27,8 @@ pub fn local_flush_one(va: u64) {
     unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
 }
 
-/// Invalidate every translation of this CPU (CR3 reload; no global
-/// pages)
+/// Invalidate every non-global translation of this CPU (CR3 reload;
+/// permanent `PAGE_GLOBAL` kernel image and direct-map entries remain warm)
 #[inline]
 pub fn local_flush_all() {
     // SAFETY: reloads the current table

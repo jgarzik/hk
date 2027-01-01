@@ -46,12 +46,18 @@ impl IoremapOps for Aarch64Arch {
         n.0
     }
 
-    /// Clean the entry to the point of unification, then a barrier
-    fn sync_pte(e: &AtomicU64) {
-        let addr = e.as_ptr().addr();
-        // SAFETY: a cache clean by VA of a live table entry, and a
-        // barrier: no Rust-visible memory changes (nostack: no stack use)
-        unsafe { asm!("dc cvau, {}", "dsb ish", in(reg) addr, options(nostack)) };
+    /// Ensure zeroed kernel page-table writes reach table-walk visibility
+    /// before installing the table descriptor (`dsb ishst`).
+    fn table_install_barrier() {
+        // SAFETY: store barrier only.
+        unsafe { asm!("dsb ishst", options(nostack)) };
+    }
+
+    /// Order a changed last-level entry visible to table walkers (TCR_EL1 uses
+    /// Inner-Shareable WB walks, so `dsb ishst; isb` suffices without `dc cvau`).
+    fn sync_pte(_e: &AtomicU64) {
+        // SAFETY: barriers only (no Rust-visible memory changes).
+        unsafe { asm!("dsb ishst", "isb", options(nostack)) };
     }
 
     fn sync_icache(va: *const u8, len: usize) {
@@ -60,7 +66,9 @@ impl IoremapOps for Aarch64Arch {
 
     /// The device window maps physical 0-1GB
     fn io_window(phys: u64, size: u64) -> Option<u64> {
-        (phys + size <= IO_SIZE).then(|| io_va(phys))
+        phys.checked_add(size)
+            .is_some_and(|end| end <= IO_SIZE)
+            .then(|| io_va(phys))
     }
 
     fn in_io_window(va: u64) -> bool {

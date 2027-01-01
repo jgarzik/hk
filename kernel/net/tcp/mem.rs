@@ -87,7 +87,7 @@ fn orphan_timer_arm() {
 
 /// Linux tcp_orphan_update (`ktimers/N`): take the orphan sum, again in
 /// a period
-fn orphan_update(_: &TimerList) {
+fn orphan_update(_: *const TimerList) {
     orphan_refresh();
     orphan_timer_arm();
 }

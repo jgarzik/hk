@@ -474,13 +474,18 @@ fn test_fpu_ctxsw() {
         return;
     }
     if pid == 0 {
+        sys_close(p2c[1] as u64);
+        sys_close(c2p[0] as u64);
         let bad = pingpong_side(0x77, false, p2c[0] as u64, c2p[1] as u64);
+        sys_close(p2c[0] as u64);
+        sys_close(c2p[1] as u64);
         sys_exit(bad);
     }
+    sys_close(p2c[0] as u64);
+    sys_close(c2p[1] as u64);
     let bad = pingpong_side(0x12, true, c2p[0] as u64, p2c[1] as u64);
-    for fd in [p2c[0], p2c[1], c2p[0], c2p[1]] {
-        sys_close(fd as u64);
-    }
+    sys_close(c2p[0] as u64);
+    sys_close(p2c[1] as u64);
     let mut status: i32 = 0;
     sys_wait4(pid, Some(&mut status), 0, None);
     let child_bad = if status & 0x7f == 0 {
