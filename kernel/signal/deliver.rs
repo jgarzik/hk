@@ -493,6 +493,11 @@ fn deliver_to_handler(
     })
     .unwrap_or((SigSet::EMPTY, Trap::NONE, AltStack::new()));
 
+    let info = if action.flags & sa_flags::SA_EXPOSE_TAGBITS == 0 {
+        &info.hide_tag_bits()
+    } else {
+        info
+    };
     match signal::setup_rt_frame(sig, action, frame_mask, info, &trap, &alt, regs) {
         Ok(()) => {
             // The saved mask now lives in the frame (Linux

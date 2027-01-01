@@ -185,6 +185,21 @@ pub mod sa_flags {
     /// Back to SIG_DFL once the handler is entered (Linux SA_RESETHAND,
     /// SA_ONESHOT)
     pub const SA_RESETHAND: u64 = 0x80000000;
+    /// Handler takes the siginfo and the ucontext
+    const SA_SIGINFO: u64 = 4;
+    /// si_addr with the tag a program put in the address (arm64)
+    pub const SA_EXPOSE_TAGBITS: u64 = 0x800;
+    /// The flags the kernel knows (Linux UAPI_SA_FLAGS). sigaction drops
+    /// the others, so that a program can tell which are supported.
+    pub const UAPI_SA_FLAGS: u64 = SA_NOCLDSTOP
+        | SA_NOCLDWAIT
+        | SA_SIGINFO
+        | SA_ONSTACK
+        | SA_RESTART
+        | SA_NODEFER
+        | SA_RESETHAND
+        | SA_EXPOSE_TAGBITS
+        | SA_RESTORER;
 }
 
 // Signal information (siginfo)

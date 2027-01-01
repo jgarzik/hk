@@ -65,7 +65,6 @@ pub mod si_code {
     pub const BUS_MCEERR_AO: i32 = 5;
     pub const NSIGBUS: i32 = 5;
     /// SIGTRAP: breakpoint / trace trap
-    #[cfg_attr(target_arch = "x86_64", expect(dead_code, reason = "aarch64 only"))]
     pub const TRAP_BRKPT: i32 = 1;
     pub const TRAP_TRACE: i32 = 2;
     pub const TRAP_PERF: i32 = 6;
@@ -295,6 +294,30 @@ impl SigInfo {
         if self.has_sender() {
             self.f[..4].copy_from_slice(&0i32.to_ne_bytes());
         }
+    }
+
+    /// The same info, a fault's address without its tag (Linux
+    /// hide_si_addr_tag_bits). A SIGTRAP with TRAP_BRKPT keeps it: a
+    /// watchpoint's address always showed all bits.
+    pub fn hide_tag_bits(mut self) -> Self {
+        use crate::arch::Uaccess;
+        use crate::uaccess::UaccessArch;
+        let fault = matches!(
+            self.layout(),
+            Layout::Fault
+                | Layout::FaultMceerr
+                | Layout::FaultBnderr
+                | Layout::FaultPkuerr
+                | Layout::FaultPerf
+        );
+        let brkpt = self.sig() == Some(super::SIGTRAP) && self.code == super::si_code::TRAP_BRKPT;
+        if fault
+            && !brkpt
+            && let Some(addr) = self.f.first_chunk_mut::<8>()
+        {
+            *addr = Uaccess::untagged_addr(u64::from_ne_bytes(*addr)).to_ne_bytes();
+        }
+        self
     }
 
     /// The typed union

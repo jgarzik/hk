@@ -15,7 +15,7 @@ use super::with_sig_send;
 use crate::signal::{
     AltStack, KillSig, SendInfo, SigAction, SigGuard, SigInfo, SigPending, SigSet, Signal,
     SignalStruct, UserSigInfo, UserStack, dequeue_signal, get_task_sighand, kill_pgrp,
-    lock_task_sighand, proc_target, send_group_signal, send_sig_info, si_code, ss_flags,
+    lock_task_sighand, proc_target, sa_flags, send_group_signal, send_sig_info, si_code, ss_flags,
     with_task_signal_state,
 };
 use crate::task::current::{current, current_tid};
@@ -69,7 +69,7 @@ impl From<UserSigAction> for SigAction {
     fn from(user: UserSigAction) -> Self {
         Self {
             handler: user.sa_handler.into(),
-            flags: user.sa_flags,
+            flags: user.sa_flags & sa_flags::UAPI_SA_FLAGS,
             restorer: user.sa_restorer,
             mask: SigSet::from_bits(user.sa_mask).blockable(),
         }
