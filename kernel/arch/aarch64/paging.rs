@@ -132,7 +132,7 @@ pub const AP_EL1_RO: u64 = 0b10 << 6;
 const AP_EL0_RO: u64 = 0b11 << 6;
 
 /// AP[2]: read-only at every level
-const AP_RDONLY: u64 = 1 << 7;
+pub const AP_RDONLY: u64 = 1 << 7;
 
 /// Memory attribute index (bits [4:2]) - indexes into MAIR_EL1
 pub const ATTR_IDX_NORMAL: u64 = 0 << 2; // Normal memory (cacheable)

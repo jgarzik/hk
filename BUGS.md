@@ -1395,16 +1395,10 @@ Found by reading against Linux; not reproduced unless noted.
   entry_64.S): kernel memory is mapped while user code runs. Haswell
   is affected. Needs a second top-level table and entry trampolines,
   and PCID to be affordable: a phase of its own.
-- **The linear map's alias of kernel text and rodata is writable**
-  on both arches (`kmap.rs` `map_direct`, `map_linear`); Linux makes
-  it read-only (mark_rodata_ro, mark_linear_text_alias_ro).
-- **The x86 direct map rounds to 2MB** (`arch/x86_64/kmap.rs`
-  `map_direct`): a 2MB chunk with some RAM is mapped write-back whole,
-  reserved ranges and device memory in it included (Linux uses 4KB
-  pages at the edges).
-- **Boot page tables come from a fixed pool** (`mm/pgtable/swapper.rs`
-  `POOL_PAGES`): an x86 CPU without 1GB pages drops the RAM it cannot
-  map, and arm64 panics (Linux takes them from memblock).
+- **The direct map's alias of module text and rodata is writable** on
+  both arches (`mm/pgtable/ioremap.rs` changes only the module area's
+  own mapping); Linux makes the alias read-only too (x86 cpa_process_alias,
+  arm64 change_memory_common).
 - **No tagged address ABI on arm64**: PR_SET_TAGGED_ADDR_CTRL is
   missing, and mmap's family refuses a tagged address (mprotect,
   madvise, munmap, mremap, mlock, msync, mincore, mbind; Linux

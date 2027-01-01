@@ -210,8 +210,8 @@ impl SchedArch for X86_64Arch {
 // Kernel Initialization Trait Implementations
 
 use crate::arch::{
-    ArchBusOps, EarlyConOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps, PlatformInfo,
-    PlatformOps, PowerOps, SmpOps, TimekeeperOps,
+    ArchBusOps, EarlyConOps, HaltOps, HwCpuId, InitramfsOps, PlatformInfo, PlatformOps, PowerOps,
+    SmpOps, TimekeeperOps,
 };
 
 impl HaltOps for X86_64Arch {
@@ -411,28 +411,6 @@ impl ArchBusOps for X86_64Arch {
 
 // Kernel Init Unification Trait Implementations
 
-impl MemoryLayoutOps for X86_64Arch {
-    fn memblock_init() {
-        use crate::mm::alloc::memblock;
-        crate::arch::x86_64::multiboot2::for_each_region(|base, len, kind| {
-            if kind == crate::arch::x86_64::multiboot2::MEMORY_AVAILABLE {
-                memblock::add(base, len);
-            }
-        });
-        // Frames are used through the direct map
-        let end = crate::mm::pgtable::swapper::direct_end();
-        let mut mb = memblock::MEMBLOCK.lock();
-        mb.remove(end, u64::MAX);
-        mb.set_limit(end);
-        // The first 1MB: BIOS data, EBDA, the AP trampoline (Linux
-        // reserves it all, arch/x86/realmode)
-        mb.reserve(0, 1 << 20);
-        let (start, end) = crate::mm::pgtable::swapper::image_range();
-        mb.reserve(start, end - start);
-        crate::arch::x86_64::multiboot2::boot_ranges(|_, s, e| mb.reserve(s, e.saturating_sub(s)));
-    }
-}
-
 impl InitramfsOps for X86_64Arch {
     fn get_initramfs() -> crate::fs::filesystems::ramfs::cpio::Initrd {
         let (start, end) = crate::arch::x86_64::multiboot2::initrd_range()
@@ -457,7 +435,7 @@ pub extern "C" fn _start(multiboot_info: u64) -> ! {
     cpu::init_gdt();
     percpu::init_bsp_early();
     // SAFETY: the bootloader's info structure (RDI), in memory the boot
-    // tables map; it and its modules are reserved (memblock_init)
+    // tables map; it and its modules are reserved (kmap::init)
     unsafe { multiboot2::set_boot(multiboot_info) };
     // Kernel page table first: the boot tables' identity map goes away
     // SAFETY: once, first thing on the BSP, before SMP or any user mm

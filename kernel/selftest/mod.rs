@@ -47,6 +47,7 @@ const TESTS: &[fn() -> TestResult] = &[
     crate::mm::vma::mremap::selftest,
     crate::mm::pgtable::pagewalk::selftest,
     crate::mm::pgtable::selftest,
+    crate::mm::pgtable::swapper::selftest,
     crate::mm::reclaim::lru::selftest,
     crate::mm::dma::selftest,
     // No skb head for a device lies in vmalloc memory

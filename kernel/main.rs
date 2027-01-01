@@ -76,9 +76,7 @@ use ::core::panic::PanicInfo;
 use crate::arch::ArchBusOps;
 use crate::arch::ArchPageTable;
 use crate::arch::CurrentArch;
-use crate::arch::{
-    CpuOps, HaltOps, InitramfsOps, MemoryLayoutOps, PlatformOps, PowerOps, SmpOps, TimekeeperOps,
-};
+use crate::arch::{CpuOps, HaltOps, InitramfsOps, PlatformOps, PowerOps, SmpOps, TimekeeperOps};
 
 /// Kernel heap: boot arena, then slab (host unit tests use the std
 /// allocator)
@@ -157,7 +155,6 @@ pub(crate) fn kmain() -> ! {
 /// Boot memory: firmware memory map, vmemmap, frame allocator, slab, DMA, ioremap,
 /// and early framebuffer.
 fn boot_memory() {
-    CurrentArch::memblock_init();
     discover_boot_framebuffer();
     mm::dma::swiotlb::reserve();
     let (lo, hi) = mm::alloc::memblock::MEMBLOCK.lock().span();

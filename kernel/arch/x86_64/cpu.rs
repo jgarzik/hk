@@ -111,7 +111,7 @@ pub fn init_pat() {
 }
 
 /// CR4.PGE (Page Global Enable): preserves `PAGE_GLOBAL` permanent kernel
-/// mappings (`map_image`, `map_direct`) across user CR3 switches.
+/// mappings (`swapper::map_image`, `map_ram`) across user CR3 switches.
 const CR4_PGE: u64 = 1 << 7;
 
 /// Enable `CR4.PGE` on the current CPU if supported (`CPUID.01h:EDX[13]`).
@@ -121,7 +121,7 @@ pub fn enable_pge() {
         return;
     }
     // SAFETY: CPUID.01h:EDX[13] confirms PGE support; only permanent boot
-    // kernel mappings (`map_image`, `map_direct`) set `PAGE_GLOBAL`, while
+    // kernel mappings (`swapper::map_image`, `map_ram`) set `PAGE_GLOBAL`, while
     // vmalloc/ioremap/user mappings remain non-global and flush on CR3 reload.
     unsafe {
         let mut cr4: u64;

@@ -327,11 +327,6 @@ impl PageTableEntry {
     pub const fn empty() -> Self {
         Self(0)
     }
-
-    /// Set the entry
-    pub fn set(&mut self, phys_addr: u64, flags: u64) {
-        self.0 = (phys_addr & ADDR_MASK) | flags;
-    }
 }
 
 /// A page table (PML4, PDPT, PD, or PT)

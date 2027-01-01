@@ -41,8 +41,8 @@ pub mod uapi;
 use core::arch::asm;
 
 use crate::arch::{
-    Arch, ArchBusOps, ContextOps, CpuOps, HaltOps, HwCpuId, InitramfsOps, MemoryLayoutOps,
-    PlatformInfo, PlatformOps, PowerOps, SchedArch, SmpOps, TimekeeperOps, UserModeOps,
+    Arch, ArchBusOps, ContextOps, CpuOps, HaltOps, HwCpuId, InitramfsOps, PlatformInfo,
+    PlatformOps, PowerOps, SchedArch, SmpOps, TimekeeperOps, UserModeOps,
 };
 
 /// AArch64 trap frame for saving/restoring CPU state on exception entry
@@ -508,16 +508,6 @@ impl SchedArch for Aarch64Arch {
 }
 
 // Kernel Init Unification Trait Implementations
-
-impl MemoryLayoutOps for Aarch64Arch {
-    fn memblock_init() {
-        // `kmap::init` told it the RAM and the ranges in use; now the
-        // whole linear map can be allocated from
-        crate::mm::alloc::memblock::MEMBLOCK
-            .lock()
-            .set_limit(crate::mm::pgtable::swapper::direct_end());
-    }
-}
 
 impl InitramfsOps for Aarch64Arch {
     fn get_initramfs() -> crate::fs::filesystems::ramfs::cpio::Initrd {

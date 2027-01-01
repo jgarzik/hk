@@ -1423,10 +1423,22 @@ pub trait ModuleArchOps {
 pub trait KmapOps: IoremapOps {
     /// Kernel image virtual minus physical address (`pa_symbol`)
     const KIMAGE_OFFSET: u64;
-    /// Page-table pages in the static boot pool
-    const POOL_PAGES: usize;
-    /// A 2MB leaf entry mapping `pa` with `prot`
-    fn mk_pmd(pa: u64, prot: u64) -> u64;
+    /// Start of the direct map: physical 0 (Linux PAGE_OFFSET)
+    const PAGE_OFFSET: u64;
+    /// Size of the window for the direct map (RAM past it goes unused)
+    const DIRECT_SPAN: u64;
+    /// The direct map has all of physical [0, this), RAM or not (x86:
+    /// the first MB, as Linux init_mem_mapping); the image is above it
+    const DIRECT_LOW: u64;
+    /// Kept in the TLB when the address space changes, for mappings that
+    /// stay (x86 _PAGE_GLOBAL; arm64 kernel entries are global as such)
+    const PROT_GLOBAL: u64;
+    /// The CPU has 1GB pages
+    fn gb_pages() -> bool;
+    /// A 2MB or 1GB leaf entry mapping `pa` with `prot`
+    fn mk_block(pa: u64, prot: u64) -> u64;
+    /// The kernel may write through the leaf entry `e`
+    fn pte_kwrite(e: u64) -> bool;
     /// Make kernel table writes visible to the walker before the first
     /// access (arm64 `dsb ishst; isb`)
     fn kmap_sync() {}
@@ -1539,18 +1551,6 @@ pub trait ArchBusOps {
 }
 
 // Kernel Init Unification Traits
-
-/// Memory layout and region discovery operations
-///
-/// How each architecture reports physical memory (Linux setup_arch:
-/// e820__memblock_setup on x86, arm64_memblock_init on arm64)
-pub trait MemoryLayoutOps {
-    /// Add every firmware RAM range the kernel can reach through the
-    /// direct map to memblock and reserve what boot already uses there
-    /// (kernel image, boot modules, DTB, initrd, firmware-reserved
-    /// ranges)
-    fn memblock_init();
-}
 
 /// Initramfs/boot module discovery operations
 ///

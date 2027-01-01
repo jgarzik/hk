@@ -24,10 +24,14 @@ Linux: `Documentation/arch/x86/x86_64/mm.rst`.
   `0xffffffff80000000 + physical` (the kernel code model). Text is
   read-only and executable, rodata read-only, data and bss writable;
   nothing is both writable and executable (`arch/x86_64/kmap.rs`).
-- **Direct map**: every 2 MB chunk holding RAM (multiboot memory map
-  types available, ACPI, NVS) plus the first 1 MB; 1 GB pages where a
-  whole gigabyte is RAM and the CPU has them, otherwise 2 MB pages. All
-  RAM is mapped, so all RAM can be handed out by the frame allocator.
+- **Direct map**: the RAM memblock knows (multiboot memory map type
+  available), to the page, plus the first 1 MB; 1 GB pages where the CPU
+  has them, 2 MB pages, and 4 KB pages at the edges. Holes and reserved
+  ranges are not mapped (ACPI tables go through ioremap). The image's
+  text and read-only data are read-only here too. One builder serves
+  both arches (`mm/pgtable/swapper.rs`): the image first, with tables
+  from a small static pool, then RAM lowest first, with tables from the
+  RAM mapped so far.
 - **Kernel half sharing**: PML4 entries 256-511 are built once
   (`kmap::init`) and copied into each new address space; the lower
   tables are shared, so kernel mappings added later (ioremap) are seen
@@ -96,10 +100,10 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   blocks: an identity map of the kernel's RAM gigabyte in TTBR0; in
   TTBR1 the first RAM gigabyte, the image and the device window), then
   jumps to the linked address. W^X as on x86.
-- **Linear map**: every range of every DTB `/memory` node (they also
-  go to memblock), 1 GB blocks where possible, 2 MB otherwise; then
-  TTBR1 is switched from the identity map (`__replace_ttbr1`, Linux
-  `cpu_replace_ttbr1`).
+- **Linear map**: as the x86 direct map, by the same builder, of the
+  RAM in every DTB `/memory` node less what memblock holds as no-map.
+  The image is mapped first, then TTBR1 is switched from the boot
+  tables (`__replace_ttbr1`, Linux `cpu_replace_ttbr1`), then RAM.
 - **Device window**: an early fixmap for QEMU virt's fixed devices
   (GIC, PL011, PL031) and PCI MMIO below 1 GB; `ioremap` returns
   window addresses for that range and maps anything else (PCI ECAM)
@@ -113,12 +117,12 @@ Linux: `Documentation/arch/arm64/memory.rst`.
 
 - **memblock** (`mm/alloc/memblock.rs`, Linux mm/memblock.c): at boot the
   arch reports every firmware RAM range the direct map covers
-  (`MemoryLayoutOps::memblock_init`: multiboot2 available ranges on
+  (`memblock_init` in each `kmap.rs`: multiboot2 available ranges on
   x86, every DTB `/memory` reg on arm64) and reserves what is in use:
   the kernel image, boot modules and multiboot info, the DTB, the
   initrd, the FDT reservation block and `/reserved-memory` (arm64), the
   first 1 MB (x86: BIOS data, AP trampoline), the boot framebuffer and
-  early allocations (top down below the direct-map end). Every free
+  early allocations (top down). Every free
   range (memory minus reserved) is then handed to the frame allocator
   once; MemTotal counts those pages (Linux totalram_pages).
 - **struct page** (`mm/alloc/page.rs`, `mm/alloc/sparse.rs`, Linux SPARSEMEM_VMEMMAP): every pfn
