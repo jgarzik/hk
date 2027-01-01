@@ -1,0 +1,18 @@
+[package]
+name = "hk-mod-sunrpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loadable SunRPC ONC-RPC v2 TCP client transport and rpc_pipefs (sunrpc.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-sunrpc-abi = { path = "../sunrpc_abi" }
+
+[lints]
+workspace = true

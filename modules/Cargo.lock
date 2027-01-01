@@ -134,6 +134,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-nfs"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+ "hk-sunrpc-abi",
+]
+
+[[package]]
 name = "hk-mod-nvme"
 version = "0.7.0"
 dependencies = [
@@ -174,6 +182,14 @@ name = "hk-mod-simpledrm"
 version = "0.7.0"
 dependencies = [
  "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-sunrpc"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+ "hk-sunrpc-abi",
 ]
 
 [[package]]
@@ -303,6 +319,13 @@ dependencies = [
 
 [[package]]
 name = "hk-scsi-abi"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-sunrpc-abi"
 version = "0.7.0"
 dependencies = [
  "hk-mod",

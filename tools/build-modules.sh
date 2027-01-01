@@ -85,6 +85,8 @@ MODULES=(
     "hk-mod-jbd2:hk_mod_jbd2:jbd2:fs/jbd2"
     "hk-mod-ext4:hk_mod_ext4:ext4:fs/ext4"
     "hk-mod-overlay:hk_mod_overlay:overlay:fs/overlayfs"
+    "hk-mod-sunrpc:hk_mod_sunrpc:sunrpc:net/sunrpc"
+    "hk-mod-nfs:hk_mod_nfs:nfs:fs/nfs"
     "hk-mod-brd:hk_mod_brd:brd:drivers/block"
     "hk-mod-e1000:hk_mod_e1000:e1000:drivers/net/ethernet/intel/e1000"
     "hk-mod-e1000e:hk_mod_e1000e:e1000e:drivers/net/ethernet/intel/e1000e"

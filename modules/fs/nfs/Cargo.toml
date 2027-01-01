@@ -1,0 +1,18 @@
+[package]
+name = "hk-mod-nfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loadable NFSv4.1/4.2 TCP client filesystem module (nfs.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+hk-sunrpc-abi = { path = "../sunrpc_abi" }
+
+[lints]
+workspace = true
