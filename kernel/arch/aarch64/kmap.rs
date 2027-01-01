@@ -103,10 +103,6 @@ fn memblock_init() {
     if let Some(i) = initrd {
         mb.reserve(i.start, i.end.saturating_sub(i.start));
     }
-    // It may be in RAM; before the first allocation, as all in use
-    if let Some(fb) = framebuffer {
-        mb.reserve(fb.phys_addr, fb.size);
-    }
     dtb::for_each_firmware_reserved(|r| {
         let (base, end) = (r.base, r.base.saturating_add(r.size));
         if !r.nomap {
@@ -118,6 +114,11 @@ fn memblock_init() {
             Err(e) => crate::printkln!("MEM: {base:#x}-{end:#x} cannot be no-map: {e:?}"),
         }
     });
+    // In RAM, maybe in a no-map range, which would be refused if this
+    // came first; and before the first allocation, as all in use
+    if let Some(fb) = framebuffer {
+        mb.reserve(fb.phys_addr, fb.size);
+    }
 }
 
 /// Device window: one 1GB Device-nGnRnE block over physical 0-1GB

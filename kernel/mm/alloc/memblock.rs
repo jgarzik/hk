@@ -516,6 +516,22 @@ mod tests {
         assert_eq!(m.alloc(0x6000, 0x1000), Some(0x12000));
     }
 
+    /// A reservation inside a no-map range leaves all of it unmapped
+    /// (the firmware's framebuffer in its carve-out)
+    #[test]
+    fn reserve_inside_nomap() {
+        let mut m = Memblock::new();
+        m.add(0x10000, 0x10000);
+        assert_eq!(m.mark_nomap(0x14000, 0x8000), Ok(()));
+        m.reserve(0x18000, 0x2000);
+        let (mut mapped, mut free) = (Vec::new(), Vec::new());
+        m.for_each_mapped(|b, e| mapped.push((b, e)));
+        m.for_each_free(|b, e| free.push((b, e)));
+        assert_eq!(mapped, [(0x10000, 0x14000), (0x1c000, 0x20000)]);
+        assert_eq!(free, mapped);
+        assert_eq!(m.alloc(0x5000, 0x1000), None);
+    }
+
     /// Regions that meet inside a page do not collide (Linux checks
     /// bytes): the page they share stays mapped for the reserved one and
     /// is not free, in whichever order they come
