@@ -18,7 +18,7 @@ use crate::FRAME_ALLOCATOR;
 use crate::arch::paging;
 use crate::fs::File;
 use crate::mm::pgtable::pagewalk::{PteWalk, walk_pte_range};
-use crate::mm::pgtable::{PgTables, Pmd};
+use crate::mm::pgtable::{PgTables, Pmd, tlb};
 use crate::mm::{Mm, offset_in_page, page_align};
 use crate::util::error::{KernelError, KernelResult};
 
@@ -219,8 +219,11 @@ pub fn sys_mprotect(addr: u64, len: u64, prot: u32) -> KernelResult<()> {
     // rewritten to match, all under this one mm lock hold (a fault or
     // fork never sees a VMA and its entries disagree). The TLB of the
     // range is flushed before the lock is dropped, also on an error.
+    // Until then whoever looks at an entry (writeback) is told of it.
+    let pending = tlb::FlushPending::new(&mm);
     let r = mprotect_vmas(&mut map, &mm, start, end, prot);
-    crate::mm::pgtable::tlb::flush_tlb_mm_range(&mm, start, end, crate::mm::PAGE_SHIFT, false);
+    tlb::flush_tlb_mm_range(&mm, start, end, crate::mm::PAGE_SHIFT, false);
+    drop(pending);
     #[cfg(feature = "mmcheck")]
     crate::mm::check::verify(&mm, &map, "mprotect");
     drop(map);

@@ -328,7 +328,8 @@ and the reference rules are in `doc/LOCKING.md` (Address Spaces).
   edges and release what the entries inside hold (`mm/vma/memory.rs`
   `zap_range`: pages, protnone ones included, and swap slots), the pages
   only after one TLB flush of the range (`mm/pgtable/gather.rs` `Gather`,
-  Linux mmu_gather); then the page tables whose whole span lies in the gap
+  Linux mmu_gather); then the VMAs leave their reverse-map chains, and
+  the page tables whose whole span lies in the gap
   between the neighbouring VMAs are unlinked and freed after the same flush
   (`mm/vma/memory.rs` `free_pgtables`, Linux free_pgtables; mremap does it
   for the range it moved away from).

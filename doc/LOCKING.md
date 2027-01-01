@@ -2814,7 +2814,16 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   lock, sees the count, as the lock orders the two. A `Gather` holds it
   from start to end: one that ends while another runs flushes the whole
   address space (Linux tlb_finish_mmu), since an entry it found empty may
-  be the other's, not yet flushed.
+  be the other's, not yet flushed. mprotect holds it, for writeback.
+- Writeback and stores through a mapping (`filemap::mkclean`, under the
+  mapping's `i_mmap` lock, then each PTE lock): once it returns, a store
+  to the page faults and dirties it again. So no translation that allows
+  one may outlive it unseen. A zap that clears a writable entry of a page
+  cache page flushes before it drops the PTE lock (`memory::Zap`, Linux
+  zap_pte_range's force_flush); munmap takes its VMAs off the `i_mmap`
+  chains only after that (`VmaMap::gather_range`, `remove_gathered`);
+  mremap holds `i_mmap` for writing until it has flushed; and for any
+  other entry `mkclean` flushes if a flush is pending.
 - arm64 ASIDs (`arch/aarch64/asid.rs`, `arch/aarch64/tlb.rs`, Linux
   arch/arm64/mm/context.c): `MmContext.arch.id` (AtomicU64,
   generation | ASID, Release/Acquire), per-CPU `CPU_ASIDS: PerCpu<AsidCpuSlot>`

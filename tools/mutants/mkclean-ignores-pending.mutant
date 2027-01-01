@@ -1,0 +1,8 @@
+# Writeback takes an entry that mprotect made read-only, but has not
+# flushed yet, for one that no CPU can store through.
+scenario: x86_64
+fails: BLK_CLEAN_MPROTECT
+file: kernel/mm/cache/filemap.rs
+replace:         if cleaned || flush_pending(&mm) {
+with:         if cleaned {
+full: true

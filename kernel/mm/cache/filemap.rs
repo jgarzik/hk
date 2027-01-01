@@ -986,10 +986,14 @@ pub fn host_igrab(m: &AddressSpace) -> Option<InodeRef> {
 
 /// Write-protect every writable PTE mapping page `index` (`phys`) of
 /// `m` (Linux folio_mkclean through i_mmap), so the next write through
-/// a shared mapping faults and dirties the page again. Sleeps (the
-/// chain); takes each PTE lock.
+/// a shared mapping faults and dirties the page again. An entry that is
+/// no longer writable may still be so in a TLB, if its flush is to come
+/// (mprotect, `tlb::FlushPending`): it is flushed here (Linux sees the
+/// dirty bit such an entry keeps, which hk does not rely on). Sleeps
+/// (the chain); takes each PTE lock.
 fn mkclean(m: &AddressSpace, index: u64, phys: u64) {
     use crate::arch::paging;
+    use crate::mm::pgtable::tlb::{flush_pending, flush_tlb_page};
     let chain = m.i_mmap.read();
     for (avc, snap, tables) in chain.entries() {
         let (Some(addr), Some(mm)) = (snap.address(index), avc.mm.upgrade()) else {
@@ -1022,8 +1026,8 @@ fn mkclean(m: &AddressSpace, index: u64, phys: u64) {
                 Err(now) => pte = now,
             }
         };
-        if cleaned {
-            crate::mm::pgtable::tlb::flush_tlb_page(&mm, addr);
+        if cleaned || flush_pending(&mm) {
+            flush_tlb_page(&mm, addr);
         }
     }
 }

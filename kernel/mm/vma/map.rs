@@ -642,21 +642,20 @@ impl VmaMap {
         start
     }
 
-    /// Remove the VMA parts inside `[start, end)` (Linux
-    /// `do_vmi_align_munmap`): a VMA straddling `start` or `end` is split
-    /// there and keeps its outside part.
+    /// The VMA parts inside `[start, end)`, about to be unmapped (Linux
+    /// `vms_gather_munmap_vmas`): a VMA straddling `start` or `end` is split
+    /// there and keeps its outside part. They stay in the tree and on their
+    /// reverse-map chains until [`Self::remove_gathered`], so that whoever
+    /// walks a chain finds their pages until these are unmapped.
     ///
     /// Touches only VMAs intersecting `[start, end)` in `O(log n + k)`.
-    /// Returns the removed VMAs, each within the range, for the caller to
-    /// release their pages and accounting and drop them outside `mmap_lock`.
     ///
-    /// ENOMEM (a split, or the list returned) with nothing removed: at
-    /// most an edge is split, which maps what it mapped (Linux
-    /// do_vmi_align_munmap fails before it detaches a VMA).
-    pub fn remove_range(&mut self, start: u64, end: u64) -> KernelResult<Vec<Arc<Vma>>> {
-        let mut removed = Vec::new();
+    /// ENOMEM (a split, or the list returned): at most an edge is split,
+    /// which maps what it mapped.
+    pub fn gather_range(&mut self, start: u64, end: u64) -> KernelResult<Vec<Arc<Vma>>> {
+        let mut inside = Vec::new();
         if start >= end {
-            return Ok(removed);
+            return Ok(inside);
         }
         for at in [start, end] {
             if let Some(v) = self.find_vma(at) {
@@ -666,21 +665,37 @@ impl VmaMap {
                 }
             }
         }
-        let inside = |s: u64| s < end;
-        let n = self
-            .vmas
-            .range_from(&start)
-            .take_while(|(s, _)| inside(**s))
-            .count();
-        crate::util::kmem::try_reserve(&mut removed, n)?;
-        while let Some(k) = self.first_from(start).filter(|&s| inside(s)) {
-            if let Some(node) = self.vmas.remove_node(&k) {
+        let n = self.vmas_from(start, end).count();
+        crate::util::kmem::try_reserve(&mut inside, n)?;
+        inside.extend(self.vmas_from(start, end).cloned());
+        Ok(inside)
+    }
+
+    /// The VMAs starting in `[start, end)`
+    fn vmas_from(&self, start: u64, end: u64) -> impl Iterator<Item = &Arc<Vma>> {
+        let from = self.vmas.range_from(&start);
+        from.take_while(move |(s, _)| **s < end).map(|(_, v)| v)
+    }
+
+    /// Take the VMAs of [`Self::gather_range`], unmapped since, off the tree
+    /// and their reverse-map chains (Linux `free_pgtables`'
+    /// unlink_file_vma and unlink_anon_vmas, after unmap_vmas). The caller
+    /// drops them outside `mmap_lock`.
+    pub fn remove_gathered(&mut self, gathered: &[Arc<Vma>]) {
+        for v in gathered {
+            if let Some(node) = self.vmas.remove_node(&v.start()) {
                 let (_, v) = node.into_key_value();
                 self.unlink(&v);
-                removed.push(v);
             }
         }
-        Ok(removed)
+    }
+
+    /// Both steps at once, for tests of the tree
+    #[cfg(test)]
+    fn remove_range(&mut self, start: u64, end: u64) -> KernelResult<Vec<Arc<Vma>>> {
+        let gathered = self.gather_range(start, end)?;
+        self.remove_gathered(&gathered);
+        Ok(gathered)
     }
 
     /// Find a free virtual address range of the given size.

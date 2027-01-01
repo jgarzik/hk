@@ -108,6 +108,12 @@ impl Drop for FlushPending<'_> {
     }
 }
 
+/// An entry of `mm` whose PTE lock the caller holds may still be in some
+/// TLB as it was before its last change (Linux mm_tlb_flush_pending)
+pub fn flush_pending(mm: &Mm) -> bool {
+    mm.context().flush_pending.load(Ordering::Acquire) != 0
+}
+
 /// One CPU's TLB state (Linux cpu_tlbstate). Written by its own CPU
 /// only, with interrupts disabled (the flush IPI handler runs there
 /// too); atomics so that no `unsafe` is needed, Relaxed since no other

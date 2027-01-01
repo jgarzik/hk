@@ -94,12 +94,23 @@ pub(crate) fn exit_mmap(mm: &Mm) {
 /// TASK_SIZE is a bug (clamped).
 pub fn zap_range(tlb: &mut Gather<'_>, t: PgTables<'_>, start: u64, end: u64) {
     assert_eq!(tlb.mm().pgd(), t.pgd(), "zap: tables of another mm");
-    let _ = walk_pte_range(t, start, end, &mut Zap { tlb });
+    let _ = walk_pte_range(t, start, end, &mut Zap { tlb, dirty: false });
 }
 
 /// `zap_range`'s walk
 struct Zap<'g, 'a> {
     tlb: &'g mut Gather<'a>,
+    /// This table had an entry of `maps_dirty_file`
+    dirty: bool,
+}
+
+/// The present entry `pte` lets a store reach a page cache page. Such a
+/// page is dirty: hk dirties it when it maps it writable (Linux:
+/// pte_dirty, and not folio_test_anon).
+fn maps_dirty_file(pte: u64) -> bool {
+    paging::pte_write(pte)
+        && phys_to_page(crate::mm::PhysAddr::new(paging::pte_addr(pte)))
+            .is_some_and(|p| !p.is_anon())
 }
 
 impl PteWalk for Zap<'_, '_> {
@@ -123,10 +134,27 @@ impl PteWalk for Zap<'_, '_> {
         Ok(false)
     }
 
+    /// A table's entries, flushed before its PTE lock is dropped if a
+    /// dirty page cache page was among them (Linux zap_pte_range,
+    /// force_flush): writeback, which looks at the entry under that lock
+    /// (`filemap::mkclean`), takes an empty one to mean that no CPU can
+    /// store to the page any more
+    fn ptes(&mut self, r: &PteRange<'_>) -> Result<(), Self::Err> {
+        self.dirty = false;
+        for (addr, e) in r.iter() {
+            self.pte(e, addr)?;
+        }
+        if self.dirty {
+            self.tlb.flush_tlb_only();
+        }
+        Ok(())
+    }
+
     /// Clear the 4KB entry; what it held goes to the gather
     fn pte(&mut self, e: &AtomicU64, addr: u64) -> Result<(), Self::Err> {
         let pte = e.swap(0, Ordering::AcqRel);
         if paging::pte_present(pte) {
+            self.dirty |= maps_dirty_file(pte);
             self.tlb.mm().add_rss(-1);
             self.tlb.remove_page(addr, paging::pte_addr(pte));
         } else if SwapEntry::is_swap_pte(pte) {
