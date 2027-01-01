@@ -19,8 +19,10 @@ const CNTP_CTL_ENABLE: u64 = 1 << 0;
 /// Boot-once ARM Generic Timer calibration (cached from `CNTFRQ_EL0`).
 #[derive(Clone, Copy)]
 struct TimerConfig {
-    freq: u64,
     ticks_per_ms: u64,
+    /// Fixed-point multiplier for `cycles = (delta_ns * mult) >> 32`
+    /// (eliminates 128-bit division in `set_next_event`).
+    ns_to_cycles_mult: u64,
 }
 
 static TIMER_CFG: BootOnce<TimerConfig> = BootOnce::new();
@@ -108,7 +110,11 @@ pub fn init() {
     let freq = read_frequency();
     assert!(freq > 0, "ARM Generic Timer reported zero CNTFRQ_EL0");
     let ticks_per_ms = freq / 1000;
-    TIMER_CFG.set(TimerConfig { freq, ticks_per_ms });
+    let ns_to_cycles_mult = ((u128::from(freq) << 32) / 1_000_000_000) as u64;
+    TIMER_CFG.set(TimerConfig {
+        ticks_per_ms,
+        ns_to_cycles_mult,
+    });
 
     printkln!("Timer: frequency {} Hz ({} ticks/ms)", freq, ticks_per_ms);
 
@@ -152,9 +158,8 @@ pub fn start(interval_ms: u32) {
 /// Program this CPU's timer interrupt `delta_ns` from now (the clock
 /// event device, Linux arch_timer_set_next_event; interrupts off)
 pub fn set_next_event(delta_ns: u64) {
-    let freq = TIMER_CFG.get().map_or(0, |c| c.freq);
-    let cycles =
-        (u128::from(delta_ns) * u128::from(freq) / 1_000_000_000).clamp(1, u128::from(u32::MAX));
+    let mult = TIMER_CFG.get().map_or(0, |c| c.ns_to_cycles_mult);
+    let cycles = ((u128::from(delta_ns) * u128::from(mult)) >> 32).clamp(1, u128::from(u32::MAX));
     // An absolute compare value: no 32-bit countdown limit
     write_cval(read_cntpct().wrapping_add(cycles as u64));
 }

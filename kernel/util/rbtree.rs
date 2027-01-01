@@ -1543,5 +1543,118 @@ impl<A: RbAdapter> RbCursorMut<'_, A, Box<A::Item>> {
     }
 }
 
+/// Non-owning intrusive red-black tree over pinned items with an O(1) cached
+/// leftmost pointer (Linux `struct rb_root_cached` / `timerqueue_head`).
+///
+/// The caller guarantees every inserted item stays pinned and alive until
+/// removed via [`RbRootCached::remove`], mirroring [`crate::util::list::List`].
+pub struct RbRootCached<A: RbAdapter> {
+    root: Root,
+    leftmost: *mut RbLink,
+    _a: PhantomData<fn() -> A>,
+}
+
+// SAFETY: the tree itself only dereferences links under `&self`/`&mut self`;
+// Send/Sync follow the contained item type, matching `util::list::List`.
+unsafe impl<A: RbAdapter> Send for RbRootCached<A> where A::Item: Send {}
+// SAFETY: as above.
+unsafe impl<A: RbAdapter> Sync for RbRootCached<A> where A::Item: Sync {}
+
+impl<A: RbAdapter> Default for RbRootCached<A> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<A: RbAdapter> RbRootCached<A> {
+    /// An empty cached red-black tree.
+    pub const fn new() -> Self {
+        Self {
+            root: Root { node: null_mut() },
+            leftmost: null_mut(),
+            _a: PhantomData,
+        }
+    }
+
+    /// True when the tree holds no items.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.leftmost.is_null()
+    }
+
+    /// Pointer to the minimum item in O(1), or `None` if empty.
+    #[inline]
+    pub fn first(&self) -> Option<*const A::Item> {
+        if self.leftmost.is_null() {
+            return None;
+        }
+        // SAFETY: `self.leftmost` is a live link in this tree.
+        Some(unsafe { rb_item::<A>(self.leftmost) })
+    }
+
+    /// Insert pinned `item` ordered by `less(new, existing)` (after equal
+    /// keys: FIFO). Returns `true` iff `item` became the new leftmost item.
+    ///
+    /// # Safety
+    /// `item` is pinned, not currently linked into any tree, and remains
+    /// alive at its address until removed via [`Self::remove`].
+    pub unsafe fn insert_by(
+        &mut self,
+        item: &A::Item,
+        less: impl Fn(&A::Item, &A::Item) -> bool,
+    ) -> bool {
+        let mut parent = null_mut();
+        let mut slot: *mut *mut RbLink = &raw mut self.root.node;
+        let mut is_leftmost = true;
+        loop {
+            // SAFETY: `slot` is the root slot or a child slot of a live link.
+            let cur = unsafe { *slot };
+            if cur.is_null() {
+                break;
+            }
+            parent = cur;
+            // SAFETY: `cur` is a live link of this tree.
+            let existing = unsafe { &*rb_item::<A>(cur) };
+            if less(item, existing) {
+                // SAFETY: `cur` is a live link of this tree.
+                slot = unsafe { &raw mut (*cur).left };
+            } else {
+                is_leftmost = false;
+                // SAFETY: `cur` is a live link of this tree.
+                slot = unsafe { &raw mut (*cur).right };
+            }
+        }
+        debug_assert!(A::node(item).claim(), "rbtree: item already linked");
+        // SAFETY: `item` is live and pinned (caller's contract).
+        let l = unsafe { rb_link::<A>(core::ptr::from_ref(item)) };
+        // SAFETY: `l` is unlinked and `slot` is an empty child/root slot.
+        unsafe { rb_link_node(l, parent, slot) };
+        // SAFETY: `l` was just linked into this valid tree.
+        unsafe { self.root.insert_color(l) };
+        if is_leftmost {
+            self.leftmost = l;
+        }
+        is_leftmost
+    }
+
+    /// Unlink `item` from this tree in O(log N), updating the cached leftmost
+    /// pointer in O(1) amortized.
+    ///
+    /// # Safety
+    /// `item` is currently linked in this tree.
+    pub unsafe fn remove(&mut self, item: &A::Item) {
+        // SAFETY: `item` is live and linked in this tree (caller's contract).
+        let l = unsafe { rb_link::<A>(core::ptr::from_ref(item)) };
+        if self.leftmost == l {
+            // SAFETY: `l` is a live link of this tree.
+            self.leftmost = unsafe { rb_next(l) };
+        }
+        // SAFETY: `l` is a live link of this tree.
+        unsafe { self.root.erase(l) };
+        // SAFETY: `item` is now unlinked from this tree.
+        unsafe { A::node(item).release() };
+    }
+}
+
 #[cfg(test)]
 mod tests;

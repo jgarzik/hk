@@ -58,6 +58,9 @@ pub const TIMER_HARD: u8 = 1;
 /// Wheel slots per base
 const WHEEL: usize = 64;
 
+/// Sentinel slot index for timers partitioned into `Wheel::due_head`.
+const DUE_SLOT: usize = WHEEL;
+
 /// Callbacks run per pass at most (a pass resumes at the next tick)
 const MAX_RUN: usize = 256;
 
@@ -243,6 +246,12 @@ impl Drop for TimerList {
 struct Wheel {
     /// Allocated at CPU bring-up (`init_cpu`)
     slots: Option<Box<[List<TimerAdapter>; WHEEL]>>,
+    /// Bit `i` is set iff `slots[i]` is non-empty (O(1) idle/empty-slot skip).
+    bitmap: u64,
+    /// Due timers partitioned out of a wheel slot in a single O(M + K) pass
+    /// (still `pending == true` with `slot == DUE_SLOT` so `del_timer_sync`
+    /// from an earlier callback safely unlinks them).
+    due_head: List<TimerAdapter>,
     /// The next jiffy to process
     clk: u64,
     /// Address of the timer whose callback runs now, 0: none (Linux
@@ -287,16 +296,18 @@ impl Wheel {
         base_ref(t.base.load(Ordering::Acquire)).is_some_and(|b| b.wheel.owns(self))
     }
 
-    /// `t`'s place on this wheel (panics unless armed on it)
+    /// `t`'s place on this wheel (debug-asserts `t` is armed on it)
+    #[inline]
     fn pos(&self, t: &TimerList) -> WheelPos {
-        assert!(self.owns(t), "timer: not on this base");
-        // SAFETY: `self` is the data of `t`'s base lock (checked), held
-        // by the guard it is borrowed from
+        debug_assert!(self.owns(t), "timer: not on this base");
+        // SAFETY: `self` is the data of `t`'s base lock (upheld by callers),
+        // held by the guard it is borrowed from
         unsafe { t.pos.get(self) }
     }
 
+    #[inline]
     fn set_pos(&mut self, t: &TimerList, p: WheelPos) {
-        assert!(self.owns(t), "timer: not on this base");
+        debug_assert!(self.owns(t), "timer: not on this base");
         // SAFETY: as in `pos`, borrowed mutably
         unsafe { t.pos.set(self, p) };
     }
@@ -315,6 +326,7 @@ impl Wheel {
         );
         // SAFETY: pinned (callers take Pin), unlinked first
         unsafe { self.slot(slot).push_back(t) };
+        self.bitmap |= 1u64 << slot;
         t.pending.store(true, Ordering::Release);
     }
 
@@ -324,23 +336,100 @@ impl Wheel {
             return false;
         }
         let i = self.pos(t).slot;
-        // SAFETY: a pending timer is on its recorded slot
-        unsafe { self.slot(i).remove(t) };
+        if i == DUE_SLOT {
+            // SAFETY: `slot == DUE_SLOT` means `t` is linked on `self.due_head`.
+            unsafe { self.due_head.remove(t) };
+        } else {
+            // SAFETY: a pending timer is on its recorded slot
+            unsafe { self.slot(i).remove(t) };
+            if self.slot(i).is_empty() {
+                self.bitmap &= !(1u64 << i);
+            }
+        }
         t.pending.store(false, Ordering::Release);
         true
     }
 
-    /// The first timer due by jiffy `now` in the slots from `clk` on,
-    /// moving `clk` past the slots with none left
-    fn due(&mut self, now: u64) -> Option<*const TimerList> {
+    /// Partition due timers (`expires <= now`) out of slot `i` into
+    /// `self.due_head` in a single O(M + K) pass.
+    fn collect_slot(&mut self, i: usize, now: u64) {
+        let mut keep = List::<TimerAdapter>::new();
+        while let Some(p) = self.slot(i).pop_front() {
+            // SAFETY: pending timer on slot `i` is live until unlinked/dropped.
+            let t = unsafe { &*p };
+            let mut pos = self.pos(t);
+            if pos.expires <= now {
+                pos.slot = DUE_SLOT;
+                self.set_pos(t, pos);
+                // SAFETY: just popped from slot `i`, pinned by caller.
+                unsafe { self.due_head.push_back(t) };
+            } else {
+                // SAFETY: just popped from slot `i`, pinned by caller.
+                unsafe { keep.push_back(t) };
+            }
+        }
+        if keep.is_empty() {
+            self.bitmap &= !(1u64 << i);
+        } else {
+            *self.slot(i) = keep;
+        }
+    }
+
+    /// Pop the next timer due by jiffy `now` from `due_head` or the wheel
+    /// slots from `clk` on, clearing `pending` and returning `(ptr, not_before)`.
+    ///
+    /// Fast path: when the front of the active slot is due, pops in O(1)
+    /// without an intermediate copy. Slow path (mixed due and non-due timers
+    /// in one hashed slot): partitions the slot once into `due_head` in
+    /// O(M + K) so non-due timers are never re-scanned.
+    fn pop_due(&mut self, now: u64) -> Option<(*const TimerList, u64)> {
+        if let Some(p) = self.due_head.pop_front() {
+            // SAFETY: a pending timer on `due_head` is live until unlinked.
+            let t = unsafe { &*p };
+            let nb = self.pos(t).not_before;
+            t.pending.store(false, Ordering::Release);
+            return Some((p, nb));
+        }
         self.slots.as_ref()?;
+        if self.bitmap == 0 {
+            if self.clk <= now {
+                self.clk = now + 1;
+            }
+            return None;
+        }
         let end = now.min(self.clk.saturating_add(WHEEL as u64 - 1));
         while self.clk <= end {
-            let found = self.due_in((self.clk % WHEEL as u64) as usize, now);
-            if found.is_some() {
-                return found;
+            let slot = (self.clk % WHEEL as u64) as usize;
+            if self.bitmap & (1u64 << slot) == 0 {
+                self.clk += 1;
+                continue;
             }
+            if let Some(front) = self.slot(slot).front() {
+                // SAFETY: pending timer on `slot` is live.
+                let t = unsafe { &*front };
+                let pos = self.pos(t);
+                if pos.expires <= now {
+                    // O(1) direct pop: no copy through `due_head`.
+                    let _ = self.slot(slot).pop_front();
+                    if self.slot(slot).is_empty() {
+                        self.bitmap &= !(1u64 << slot);
+                        self.clk += 1;
+                    }
+                    t.pending.store(false, Ordering::Release);
+                    return Some((front, pos.not_before));
+                }
+            }
+            // Front is not due: partition this slot once in O(M + K) and
+            // advance `clk` so non-due timers in `slot` are never re-scanned.
             self.clk += 1;
+            self.collect_slot(slot, now);
+            if let Some(p) = self.due_head.pop_front() {
+                // SAFETY: a pending timer on `due_head` is live until unlinked.
+                let t = unsafe { &*p };
+                let nb = self.pos(t).not_before;
+                t.pending.store(false, Ordering::Release);
+                return Some((p, nb));
+            }
         }
         if self.clk <= now {
             self.clk = now + 1;
@@ -350,6 +439,9 @@ impl Wheel {
 
     /// The first timer in slot `i` due by `now`
     fn due_in(&self, i: usize, now: u64) -> Option<*const TimerList> {
+        if self.bitmap & (1u64 << i) == 0 {
+            return None;
+        }
         let s = self.slots.as_ref()?;
         s[i].iter()
             .find(|t| self.pos(t).expires <= now)
@@ -358,7 +450,13 @@ impl Wheel {
 
     /// Some timer is due by `now` (without moving `clk`)
     fn any_due(&self, now: u64) -> bool {
+        if !self.due_head.is_empty() {
+            return true;
+        }
         if now < self.clk {
+            return false;
+        }
+        if self.bitmap == 0 {
             return false;
         }
         let n = now
@@ -375,6 +473,8 @@ impl Wheel {
 /// A CPU's timers of one kind (Linux struct timer_base)
 pub struct TimerBase {
     wheel: IrqSpinlock<Wheel>,
+    /// True once `init_cpu` has allocated `wheel.slots` (avoids locking in `home()`).
+    ready: AtomicBool,
     /// SOFT: `ktimers/N` waits here for due timers
     wq: WaitQueue,
     /// SOFT: `del_timer_sync` / `cancel_sync` waiters wait here and are
@@ -388,17 +488,21 @@ impl TimerBase {
         Self {
             wheel: IrqSpinlock::new(Wheel {
                 slots: None,
+                bitmap: 0,
+                due_head: List::new(),
                 clk: 0,
                 running: 0,
                 runner: Runner::Task(0),
             }),
+            ready: AtomicBool::new(false),
             wq: WaitQueue::new(),
             sync_wq: WaitQueue::new(),
         }
     }
 
+    #[inline]
     fn ready(&self) -> bool {
-        self.wheel.lock().slots.is_some()
+        self.ready.load(Ordering::Acquire)
     }
 
     /// Run the callbacks due by jiffy `now` (Linux __run_timers) as
@@ -407,13 +511,17 @@ impl TimerBase {
     fn run(&self, now: u64, runner: Runner) {
         let wake_sync = matches!(runner, Runner::Task(_));
         let mut w = self.wheel.lock();
+        if w.due_head.is_empty() && w.bitmap == 0 {
+            if w.clk <= now {
+                w.clk = now + 1;
+            }
+            return;
+        }
         for _ in 0..MAX_RUN {
-            let Some(p) = w.due(now) else { break };
+            let Some((p, nb)) = w.pop_due(now) else { break };
             let func = {
-                // SAFETY: a pending timer is live (its drop unlinks it)
+                // SAFETY: `p` was just popped from this base while locked.
                 let t = unsafe { &*p };
-                w.detach(t);
-                let nb = w.pos(t).not_before;
                 if nb != 0 && crate::time::monotonic_ns() < nb {
                     // The tick ran ahead of the clock: next jiffy
                     w.insert(t, now + 1, nb);
@@ -478,6 +586,7 @@ pub fn init_cpu(cpu: u32) {
         if w.slots.is_none() {
             w.slots = Some(slots);
             w.clk = get_ticks();
+            b.ready.store(true, Ordering::Release);
         }
     }
 }
@@ -971,13 +1080,13 @@ mod tests {
         );
         {
             let mut w = base.wheel.lock();
-            assert!(w.due(10).is_none());
+            assert!(w.pop_due(10).is_none());
             assert_eq!(w.clk, 11);
             // Timer armed for jiffy 10 while clk is already 11
             w.insert(&t, 10, 0);
             assert!(
-                w.due(10).is_none(),
-                "due(10) must not advance when now < clk"
+                w.pop_due(10).is_none(),
+                "pop_due(10) must not advance when now < clk"
             );
             assert!(
                 !w.any_due(10),

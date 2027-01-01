@@ -82,8 +82,16 @@ enum Regs {
 /// ([`LocalApic::init`]) before any other CPU starts
 static LAPIC: spin::Once<Regs> = spin::Once::new();
 
-/// Calibrated LAPIC timer ticks per millisecond (set once by BSP, read by APs)
-static LAPIC_TICKS_PER_MS: BootOnce<u32> = BootOnce::new();
+/// Calibrated LAPIC timer rate (set once by BSP, read by APs).
+#[derive(Clone, Copy)]
+struct LapicTimerRate {
+    ticks_per_ms: u32,
+    /// Fixed-point multiplier for `ticks = (delta_ns * mult) >> 32`
+    /// (eliminates 128-bit division in `set_next_event`).
+    ns_to_ticks_mult: u64,
+}
+
+static LAPIC_TIMER_RATE: BootOnce<LapicTimerRate> = BootOnce::new();
 
 /// The MSR that is xAPIC register `reg` in x2APIC mode
 const fn x2apic_msr(reg: u32) -> u32 {
@@ -553,8 +561,12 @@ pub fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32 {
     // Calibrate the timer against the TSC
     let ticks_per_ms = lapic.calibrate_timer();
 
-    // Store calibration for APs
-    LAPIC_TICKS_PER_MS.set(ticks_per_ms);
+    // Store calibration and precomputed ns->ticks multiplier for APs & clockevent
+    let ns_to_ticks_mult = (((u128::from(ticks_per_ms)) << 32) / 1_000_000) as u64;
+    LAPIC_TIMER_RATE.set(LapicTimerRate {
+        ticks_per_ms,
+        ns_to_ticks_mult,
+    });
 
     // Calculate initial count for desired interval
     let initial_count = ticks_per_ms.saturating_mul(interval_ms);
@@ -569,7 +581,9 @@ pub fn calibrate_and_start_timer(vector: u8, interval_ms: u32) -> u32 {
 ///
 /// Must be called after BSP has calibrated the timer.
 pub fn start_timer_on_ap(vector: u8, interval_ms: u32) {
-    let ticks_per_ms = *LAPIC_TICKS_PER_MS.expect("LAPIC timer not calibrated");
+    let ticks_per_ms = LAPIC_TIMER_RATE
+        .expect("LAPIC timer not calibrated")
+        .ticks_per_ms;
     assert!(ticks_per_ms > 0, "LAPIC timer not calibrated");
 
     let lapic = LocalApic::get();
@@ -580,9 +594,8 @@ pub fn start_timer_on_ap(vector: u8, interval_ms: u32) {
 /// Program this CPU's timer interrupt `delta_ns` from now (the clock
 /// event device, Linux lapic_next_event; interrupts off)
 pub fn set_next_event(delta_ns: u64) {
-    let per_ms = u64::from(LAPIC_TICKS_PER_MS.get_or(0));
-    let count =
-        (u128::from(delta_ns) * u128::from(per_ms) / 1_000_000).clamp(1, u128::from(u32::MAX));
+    let mult = LAPIC_TIMER_RATE.get().map_or(0, |r| r.ns_to_ticks_mult);
+    let count = ((u128::from(delta_ns) * u128::from(mult)) >> 32).clamp(1, u128::from(u32::MAX));
     LocalApic::get().write(LAPIC_TIMER_INIT, count as u32);
 }
 

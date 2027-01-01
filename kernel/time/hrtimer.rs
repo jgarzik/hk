@@ -35,12 +35,12 @@
 
 use core::marker::PhantomPinned;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::arch::{CurrentArch, PerCpuOps};
 use crate::sync::{IrqSpinlock, IrqSpinlockGuard, LockedCell};
 use crate::task::sched::TICK_NS;
-use crate::util::list::{Link, List};
+use crate::util::rbtree::{RbNode, RbRootCached};
 
 /// A timer callback; the owner is reached through `data`
 pub type HrFn = fn(&HrTimer);
@@ -92,7 +92,7 @@ struct HrNode {
 
 /// A high-resolution timer (Linux struct hrtimer)
 pub struct HrTimer {
-    link: Link,
+    rb: RbNode,
     /// Owned by its base's lock (`HrQueues::node`)
     node: LockedCell<HrNode>,
     func: HrFn,
@@ -106,13 +106,13 @@ pub struct HrTimer {
     _pin: PhantomPinned,
 }
 
-crate::adapter!(HrAdapter, HrTimer, link);
+crate::rb_adapter!(HrAdapter, HrTimer, rb);
 
 impl HrTimer {
     /// An inactive timer calling `func` (`flags`: HRTIMER_HARD or 0)
     pub const fn new(func: HrFn, flags: u8) -> Self {
         Self {
-            link: Link::new(),
+            rb: RbNode::new(),
             node: LockedCell::new(HrNode {
                 expires: 0,
                 clock: HrClock::Monotonic,
@@ -218,10 +218,18 @@ impl HrTimer {
             }
         }
         q.set_node(&self, HrNode { expires, clock });
-        q.insert(&self);
+        let became_earliest = q.insert(&self);
         drop(q);
         let cpu = base_cpu(base);
-        if !cfg!(test) && crate::cpu::this_id() == cpu {
+        // Skip hardware reprogramming when already inside `interrupt()` (which
+        // always calls `reprogram(cpu)` once before returning) or when an
+        // inserted timer is not earlier than the existing queue head and did
+        // not displace an earlier pending arm.
+        if !cfg!(test)
+            && crate::cpu::this_id() == cpu
+            && !IN_HRTIRQ.this().load(Ordering::Relaxed)
+            && (was || became_earliest)
+        {
             reprogram(cpu);
         }
         was
@@ -272,22 +280,27 @@ impl Drop for HrTimer {
     }
 }
 
-/// A base's queued timers, each list sorted by expiry, and the callback
-/// running (Linux hrtimer_cpu_base under its lock)
+/// A base's queued timers, each tree sorted by expiry with an O(1) cached
+/// leftmost pointer (Linux `timerqueue_head`), and the callback running
+/// (Linux `hrtimer_cpu_base` under its lock).
 struct HrQueues {
-    mono: List<HrAdapter>,
-    real: List<HrAdapter>,
+    mono: RbRootCached<HrAdapter>,
+    real: RbRootCached<HrAdapter>,
     /// Address of the timer whose callback runs now, 0: none (Linux
     /// hrtimer_cpu_base.running); compared only, never dereferenced
     running: usize,
 }
 
 impl HrQueues {
-    fn list(&mut self, clock: HrClock) -> &mut List<HrAdapter> {
+    fn tree(&mut self, clock: HrClock) -> &mut RbRootCached<HrAdapter> {
         match clock {
             HrClock::Realtime => &mut self.real,
             HrClock::Monotonic => &mut self.mono,
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.mono.is_empty() && self.real.is_empty()
     }
 
     /// `t`'s base is this one (its `node` is ours to touch)
@@ -295,50 +308,54 @@ impl HrQueues {
         base_ref(t.base.load(Ordering::Acquire)).is_some_and(|b| b.q.owns(self))
     }
 
-    /// `t`'s expiry (panics unless `t` is on this base)
+    /// `t`'s expiry (debug-asserts `t` is on this base)
+    #[inline]
     fn node(&self, t: &HrTimer) -> HrNode {
-        assert!(self.owns(t), "hrtimer: not on this base");
-        // SAFETY: `self` is the data of `t`'s base lock (checked), held
-        // by the guard it is borrowed from; `base` changes only under
+        debug_assert!(self.owns(t), "hrtimer: not on this base");
+        // SAFETY: `self` is the data of `t`'s base lock (upheld by callers),
+        // held by the guard it is borrowed from; `base` changes only under
         // that lock
         unsafe { t.node.get(self) }
     }
 
+    #[inline]
     fn set_node(&mut self, t: &HrTimer, n: HrNode) {
-        assert!(self.owns(t), "hrtimer: not on this base");
+        debug_assert!(self.owns(t), "hrtimer: not on this base");
         // SAFETY: as in `node`, borrowed mutably
         unsafe { t.node.set(self, n) };
     }
 
-    /// The expiry of a queued timer (`front` hands out raw pointers)
+    /// The expiry of a queued timer (`first` hands out raw pointers)
+    #[inline]
     fn expiry(&self, t: *const HrTimer) -> u64 {
         // SAFETY: queued timers are live (their drop unlinks them)
         self.node(unsafe { &*t }).expires
     }
 
-    /// Link `t` in expiry order (after equal ones: FIFO)
-    fn insert(&mut self, t: &HrTimer) {
+    /// Link `t` in expiry order (after equal ones: FIFO) in O(log N);
+    /// returns `true` if `t` became the earliest timer on its clock tree.
+    fn insert(&mut self, t: &HrTimer) -> bool {
         let HrNode { expires: e, clock } = self.node(t);
-        let mut after: Option<*const HrTimer> = None;
-        let sorted = match clock {
-            HrClock::Realtime => &self.real,
-            HrClock::Monotonic => &self.mono,
+        let became_earliest = match clock {
+            HrClock::Realtime => {
+                // SAFETY: `self` is locked; `t` is pinned and unlinked, and every
+                // existing item in `self.real` belongs to this base.
+                unsafe {
+                    let real_ptr = &raw mut self.real;
+                    (*real_ptr).insert_by(t, |_, existing| e < existing.node.get(self).expires)
+                }
+            }
+            HrClock::Monotonic => {
+                // SAFETY: `self` is locked; `t` is pinned and unlinked, and every
+                // existing item in `self.mono` belongs to this base.
+                unsafe {
+                    let mono_ptr = &raw mut self.mono;
+                    (*mono_ptr).insert_by(t, |_, existing| e < existing.node.get(self).expires)
+                }
+            }
         };
-        for x in sorted.iter() {
-            if self.node(x).expires > e {
-                break;
-            }
-            after = Some(core::ptr::from_ref::<HrTimer>(x));
-        }
-        let list = self.list(clock);
-        // SAFETY: pinned (callers take Pin), on no list
-        unsafe {
-            match after {
-                Some(a) => list.insert_after(a, t),
-                None => list.push_front(t),
-            }
-        }
         t.pending.store(true, Ordering::Release);
+        became_earliest
     }
 
     /// Unlink `t` if queued; true if it was
@@ -347,8 +364,8 @@ impl HrQueues {
             return false;
         }
         let clock = self.node(t).clock;
-        // SAFETY: a pending timer is on its clock's list
-        unsafe { self.list(clock).remove(t) };
+        // SAFETY: a pending timer is on its clock's tree
+        unsafe { self.tree(clock).remove(t) };
         t.pending.store(false, Ordering::Release);
         true
     }
@@ -363,14 +380,15 @@ impl HrQueues {
 
     /// The first timer due by `mono`/`real` now, still queued
     fn first_due(&self, mono: u64, real: u64) -> Option<*const HrTimer> {
-        let due = |l: &List<HrAdapter>, now: u64| l.front().filter(|&t| self.expiry(t) <= now);
+        let due =
+            |t: &RbRootCached<HrAdapter>, now: u64| t.first().filter(|&p| self.expiry(p) <= now);
         due(&self.mono, mono).or_else(|| due(&self.real, real))
     }
 
     /// The earliest expiry, as CLOCK_MONOTONIC ns (`off`: realtime -
     /// monotonic now)
     fn next(&self, off: i128) -> Option<u64> {
-        let head = |l: &List<HrAdapter>| l.front().map(|t| self.expiry(t));
+        let head = |t: &RbRootCached<HrAdapter>| t.first().map(|p| self.expiry(p));
         let real =
             head(&self.real).map(|e| (i128::from(e) - off).clamp(0, i128::from(u64::MAX)) as u64);
         match (head(&self.mono), real) {
@@ -394,8 +412,8 @@ impl HrBase {
     const fn new() -> Self {
         Self {
             q: IrqSpinlock::new(HrQueues {
-                mono: List::new(),
-                real: List::new(),
+                mono: RbRootCached::new(),
+                real: RbRootCached::new(),
                 running: 0,
             }),
             cpu: AtomicU32::new(0),
@@ -408,7 +426,11 @@ impl HrBase {
     fn run(&self, wake_sync: bool) {
         let mut q = self.q.lock();
         for _ in 0..MAX_RUN {
-            let (mono, real) = (crate::time::monotonic_ns(), crate::time::realtime_ns());
+            if q.is_empty() {
+                break;
+            }
+            let (mono, real_off) = crate::time::TIMEKEEPER.read_mono_and_real_offset();
+            let real = (i128::from(mono) + i128::from(real_off)).max(0) as u64;
             let Some(p) = q.pop_due(mono, real) else {
                 break;
             };
@@ -433,8 +455,13 @@ impl HrBase {
 
     /// A timer is due now
     fn due(&self) -> bool {
-        let (mono, real) = (crate::time::monotonic_ns(), crate::time::realtime_ns());
-        self.q.lock().first_due(mono, real).is_some()
+        let q = self.q.lock();
+        if q.is_empty() {
+            return false;
+        }
+        let (mono, real_off) = crate::time::TIMEKEEPER.read_mono_and_real_offset();
+        let real = (i128::from(mono) + i128::from(real_off)).max(0) as u64;
+        q.first_due(mono, real).is_some()
     }
 }
 
@@ -454,6 +481,18 @@ crate::percpu! {
     /// SOFT expiry would make it fire again at once, over and over, and
     /// keep the CPU in the interrupt instead of letting `ktimers/N` run
     static SOFT_ACTIVATED: AtomicBool = AtomicBool::new(false);
+}
+
+crate::percpu! {
+    /// Per CPU: true while `hrtimer::interrupt()` is running HARD callbacks
+    /// (Linux `cpu_base->in_hrtirq`), so `start()` inside `tick_fire` defers
+    /// hardware clock-event reprogramming to `interrupt()`'s single tail call.
+    static IN_HRTIRQ: AtomicBool = AtomicBool::new(false);
+}
+
+crate::percpu! {
+    /// Per CPU: last programmed monotonic deadline (diagnostics / fast skip).
+    static EXPIRES_NEXT: AtomicU64 = AtomicU64::new(0);
 }
 
 /// The CPU whose base `b` is
@@ -480,8 +519,8 @@ fn base_of(cpu: u32, flags: u8) -> &'static HrBase {
 /// Program `cpu`'s (this CPU's) clock event for its earliest timer
 /// (interrupts off)
 fn reprogram(cpu: u32) {
-    let mono = crate::time::monotonic_ns();
-    let off = i128::from(crate::time::realtime_ns()) - i128::from(mono);
+    let (mono, real_off) = crate::time::TIMEKEEPER.read_mono_and_real_offset();
+    let off = i128::from(real_off);
     let [hard, soft] = BASES.get(cpu);
     // SOFT timers handed to ktimers/N are its to run (SOFT_ACTIVATED)
     let bases: &[&HrBase] = match SOFT_ACTIVATED.get(cpu).load(Ordering::Relaxed) {
@@ -492,6 +531,9 @@ fn reprogram(cpu: u32) {
     let delta = next.map_or(TICK_NS, |n| {
         n.saturating_sub(mono).clamp(MIN_DELTA_NS, TICK_NS)
     });
+    EXPIRES_NEXT
+        .get(cpu)
+        .store(mono.saturating_add(delta), Ordering::Relaxed);
     crate::arch::clockevent_next(delta);
 }
 
@@ -526,6 +568,7 @@ pub fn interrupt() {
         crate::arch::clockevent_next(TICK_NS);
         return;
     }
+    IN_HRTIRQ.get(cpu).store(true, Ordering::Relaxed);
     let tick = TICK.get(cpu);
     if !tick.pending() && tick.base.load(Ordering::Relaxed).is_null() {
         // First interrupt with a clock: the tick becomes a timer
@@ -542,6 +585,7 @@ pub fn interrupt() {
     if due && !prev {
         crate::time::timer::wake_ktimers(cpu);
     }
+    IN_HRTIRQ.get(cpu).store(false, Ordering::Relaxed);
     reprogram(cpu);
 }
 
