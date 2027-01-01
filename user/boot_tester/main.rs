@@ -98,9 +98,10 @@ extern "C" fn rust_start() -> ! {
     } else if cmdline_has(b"hk.r0_test") {
         run_r0_tests();
     } else if cmdline_has(b"hk.net_test") {
+        hk_syscall::sys_setsid();
         net::run_tests();
     } else if let Some((shard, total)) = cmdline_shard() {
-        run_sharded_tests(shard, total);
+        run_sharded_tests(shard, total, cmdline_has(b"hk.no_net"));
     } else {
         run_all_tests();
     }
@@ -239,14 +240,30 @@ const ALL_SUITES: &[fn()] = &[
     arch::privileged,
 ];
 
+/// Index of `process::init` in [`ALL_SUITES`], which verifies initial
+/// pgid/sid == 0 and then calls `setsid()` to move PID 1 to session/pgrp 1.
+const PROCESS_INIT_IDX: usize = 4;
+
+/// Index of `net::run_tests` in [`ALL_SUITES`], skipped by `hk.no_net` when
+/// networking runs in its own dedicated `hk.net_test` shard.
+const NET_TESTS_IDX: usize = 20;
+
 fn run_all_tests() {
     for suite in ALL_SUITES {
         suite();
     }
 }
 
-fn run_sharded_tests(shard: usize, total: usize) {
+fn run_sharded_tests(shard: usize, total: usize, skip_net: bool) {
+    // Shards that do not run `process::init` establish session/pgrp 1 up front
+    // so suites like `SETPGID_CHILD` and `AUTOFS_DIRECT` see pgid != 0.
+    if PROCESS_INIT_IDX % total != shard {
+        hk_syscall::sys_setsid();
+    }
     for (idx, suite) in ALL_SUITES.iter().enumerate() {
+        if skip_net && idx == NET_TESTS_IDX {
+            continue;
+        }
         if idx % total == shard {
             suite();
         }

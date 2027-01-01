@@ -244,13 +244,16 @@ jobs:
         include:
           - name: virtio-1
             nic: virtio
-            cmdline: "hk.shard=1/3"
+            cmdline: "hk.shard=1/3 hk.no_net"
           - name: virtio-2
             nic: virtio
-            cmdline: "hk.shard=2/3"
+            cmdline: "hk.shard=2/3 hk.no_net"
           - name: virtio-3
             nic: virtio
-            cmdline: "hk.shard=3/3"
+            cmdline: "hk.shard=3/3 hk.no_net"
+          - name: virtio-net
+            nic: virtio
+            cmdline: "hk.net_test"
           - name: e1000
             nic: e1000
             cmdline: "hk.net_test"
@@ -290,7 +293,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        include:
+          - name: shard-1
+            cmdline: "hk.shard=1/3 hk.no_net"
+          - name: shard-2
+            cmdline: "hk.shard=2/3 hk.no_net"
+          - name: shard-3
+            cmdline: "hk.shard=3/3 hk.no_net"
+          - name: net
+            cmdline: "hk.net_test"
     steps:
       - uses: actions/checkout@v7
 
@@ -307,13 +318,13 @@ jobs:
 
       # Sharded differential run on Ubuntu's arm64 Linux kernel (kernel .deb
       # comes from apt-get download; apt lists were updated above).
-      - name: Boot test on Linux (aarch64, shard ${{ matrix.shard }}/3)
-        run: make check-linux HK_CMDLINE="hk.shard=${{ matrix.shard }}/3" LINUX_TEST_TIMEOUT=600
+      - name: Boot test on Linux (aarch64, ${{ matrix.name }})
+        run: make check-linux HK_CMDLINE="${{ matrix.cmdline }}" LINUX_TEST_TIMEOUT=600
 
       - name: Upload Linux serial log
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: qemu-serial-linux-arm-${{ matrix.shard }}
+          name: qemu-serial-linux-arm-${{ matrix.name }}
           path: target/qemu/serial_linux_aarch64.log
           if-no-files-found: ignore
