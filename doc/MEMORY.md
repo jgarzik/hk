@@ -96,10 +96,11 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   once by `kmap::init` and never switched per process.
 - **Kernel image**: QEMU loads the ELF at physical 0x40100000 and
   enters at the physical entry point with the MMU off. `arch/aarch64/boot.S`
-  is position independent until it enables the MMU on boot tables (1 GB
-  blocks: an identity map of the kernel's RAM gigabyte in TTBR0; in
-  TTBR1 the first RAM gigabyte, the image and the device window), then
-  jumps to the linked address. W^X as on x86.
+  is position independent until it enables the MMU on coarse boot tables
+  (the image in 2 MB blocks, in TTBR0 as an identity map and in TTBR1 at
+  both its addresses; the DTB and the device window in TTBR1), then
+  jumps to the linked address. No other RAM is mapped until `kmap::init`
+  builds the linear map. W^X as on x86.
 - **Linear map**: as the x86 direct map, by the same builder, of the
   RAM in every DTB `/memory` node less what memblock holds as no-map.
   The image is mapped first, then TTBR1 is switched from the boot

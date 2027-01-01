@@ -2156,11 +2156,12 @@ pub struct Zone {
 
 **Location:** `mm/alloc/memblock.rs`
 
-- `MEMBLOCK` (`Spinlock`, leaf): RAM, reserved and no-map ranges, used
-  only on the boot CPU before SMP, in thread context (the arch fills it,
-  early allocations take from it, the free ranges go to the frame
-  allocator). `FRAME_ALLOCATOR` may be taken under it (handing the
-  free ranges over); nothing else is.
+- `MEMBLOCK` (`Spinlock`, leaf): RAM, reserved and no-map ranges, in
+  thread context. Changed only on the boot CPU before SMP (the arch
+  fills it, early allocations take from it, the free ranges go to the
+  frame allocator); after that only the boot self-test
+  `swapper::selftest` reads it, with SMP up. `FRAME_ALLOCATOR` may be
+  taken under it (handing the free ranges over); nothing else is.
 
 #### struct page (vmemmap)
 
@@ -2975,8 +2976,10 @@ layout in `doc/MEMORY.md`
   unmapped guard page, handed out by `vmalloc::VMAP` (`LazyVmap`,
   spin-leaf `map` named `vmalloc:0`, thread context; bitmap updates
   only, no mapping, flush or allocation under it). `alloc` needs a
-  context that may sleep (`in_atomic` false, else it fails); it maps
-  single frames outside `VMAP.map`. `free` unmaps and frees the pages
+  context that may sleep (`in_atomic` false, else it fails), or early
+  boot: its one thread runs with interrupts off but is no atomic context
+  (`early_boot`), and takes `VMAP.map`, `VMAP.flush` and `KTABLES`
+  uncontended. It maps single frames outside `VMAP.map`. `free` unmaps and frees the pages
   with a local flush and marks them dirty in `VMAP` (interrupts may be
   off); from an interrupt handler it instead pushes the block on a
   lock-free list in its own first bytes, freed by the next `alloc`.
@@ -7399,7 +7402,7 @@ this is the interrupt-safety invariant:
 | `SigHand.siglock` | signal/mod.rs | `Spinlock` | Linux sighand->siglock: `Task.sighand` and thread list changes, sends, thread walks; owns `Task.sig`, `SignalStruct.jobctl`, and `SignalStruct.shared` (after TASKLIST; 3.7) |
 | `Task.alloc_lock` | task/mod.rs | `Spinlock` | A task's mm, files, fs, nsproxy, comm, mempolicy, io_context, sysvsem (Linux task_lock; under TASKLIST, over SigHand.siglock) |
 | `FsStruct.seq` | fs/fsstruct.rs | `SeqLock` | Root, cwd, umask (leaf; Linux fs->seq): writers and reference-taking readers lock, RCU walks read root/pwd under its sequence |
-| `MEMBLOCK` | mm/alloc/memblock.rs | `Spinlock` | Boot memory map (boot CPU, before SMP) |
+| `MEMBLOCK` | mm/alloc/memblock.rs | `Spinlock` | Boot memory map (changed on the boot CPU before SMP; read by a boot self-test after) |
 | `PidNamespace.bacct` | task/acct.rs | `Acct` (its `Spinlock`) | A pid namespace's process accounting file (Linux pid_namespace->bacct; leaf, thread context: cloned out, the record written and an old file released with no lock held; an exit walks its namespace and each parent, one lock at a time; taken out at the namespace's zap, after its other tasks are gone) |
 | All VFS locks | fs/ | `Spinlock` / `SpinRwLock` / sleeping | Inodes, dentries, mounts |
 | Descriptor tables (`Files.table`) | task/fdtable.rs | `Spinlock` | Per-task fd tables |
@@ -7537,7 +7540,7 @@ Features present in Linux that differ or remain unimplemented in hk:
 | Threaded IRQs | IRQ handlers in thread context | Not implemented | All IRQs run in interrupt context |
 | lockdep | Runtime deadlock detection | Full lockdep (1.5): transitive BFS cycle detection across spin, `IrqSpinlock`/`IrqRwLock`, and per-task sleeping locks, IRQ-safety and atomic-sleep/alloc checks (`make check LOCKDEP=1`) | Fixed BSS table bounds (classes/edges); no dynamic lock-class freeing on module unload |
 | RCU | Read-Copy-Update (preemptible/tree) | Non-preemptible classic RCU (`sync/rcu.rs`, 1.4.2): `read_lock`, `synchronize`, `call_rcu`, `kfree_rcu`, `put_rcu`, `rcu_barrier` | Non-preemptible kernel makes classic RCU exact; no SRCU or preemptible RCU |
-| Lazy TLB, PCID, global pages | kernel threads keep the last user mm; PCID tags; PGE | Kernel threads load the kernel table; every x86 CR3 write flushes all (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
+| Lazy TLB, PCID, global pages | kernel threads keep the last user mm; PCID tags; PGE | Kernel threads load the kernel table; every x86 CR3 write flushes all but the global entries, those of the kernel image and direct map (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
 | PTE locks | `spinlock_t` in the page-table page (ptdesc) | Queued spin lock in the table's struct page (lockdep-tracked as one class) | Same |
 
 ### Implications

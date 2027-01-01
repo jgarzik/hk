@@ -12,11 +12,11 @@
 //! page that is only partly no-map is mapped but not free, as Linux has
 //! it. The page allocator is
 //! built from them: every free range (memory minus reserved) is handed
-//! to it once at boot (Linux memblock_free_all), and memblock is not used
-//! afterwards.
+//! to it once at boot (Linux memblock_free_all). Afterwards memblock no
+//! longer changes; a boot self-test (`swapper::selftest`) still reads it.
 //!
-//! Locking: `MEMBLOCK` is a `Spinlock` leaf, taken only on the boot
-//! CPU before SMP (thread context, never in IRQ context).
+//! Locking: `MEMBLOCK` is a `Spinlock` leaf, taken in thread context
+//! only: on the boot CPU before SMP, and by that self-test.
 
 use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Spinlock;
