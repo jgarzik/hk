@@ -388,13 +388,13 @@ impl UserPteOps for Aarch64Arch {
         unsafe { asm!("dsb ishst", options(nostack)) };
     }
 
-    /// Clean newly written page to PoU, and invalidate icaches if executable
-    /// (Linux `__sync_icache_dcache`).
+    /// Make a newly written page coherent with instruction caches when
+    /// executable (Linux `__sync_icache_dcache`). Non-executable data pages
+    /// in Inner Shareable Normal WBWA RAM are already data-cache coherent
+    /// across CPUs and require no PoC clean on page fault.
     fn sync_page(phys: u64, exec: bool) {
         if exec {
             Self::sync_icache(phys, PAGE_SIZE as usize);
-        } else {
-            super::cache::cache_clean_range(phys_to_virt(phys), PAGE_SIZE as usize);
         }
     }
 

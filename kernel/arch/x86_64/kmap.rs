@@ -26,8 +26,8 @@ use crate::util::bitmap;
 
 use super::X86_64Arch;
 use super::paging::{
-    KERNEL_MAP, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_OFFSET, PAGE_PRESENT, PAGE_WRITABLE, RawPageTable,
-    VMALLOC_START, VMEMMAP_START, VMSTACK_START, phys_to_virt_table,
+    KERNEL_MAP, PAGE_GLOBAL, PAGE_HUGE, PAGE_NO_EXECUTE, PAGE_OFFSET, PAGE_PRESENT, PAGE_WRITABLE,
+    RawPageTable, VMALLOC_START, VMEMMAP_START, VMSTACK_START, phys_to_virt_table,
 };
 use crate::arch::x86_64::multiboot2;
 use crate::mm::PAGE_SIZE;
@@ -156,7 +156,9 @@ unsafe fn try_next(table: *mut RawPageTable, i: usize) -> Option<*mut RawPageTab
 /// As [`next`] for `pml4`.
 unsafe fn map_direct(pml4: *mut RawPageTable, ram: &dyn RamMap) {
     let cap = ram.top().next_multiple_of(SZ_2M);
-    let flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE;
+    // Permanent direct-map entries carry PAGE_GLOBAL so user CR3 switches
+    // keep kernel TLB entries warm once CR4.PGE is enabled.
+    let flags = PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_GLOBAL;
     let mut end = 0;
     let mut exhausted = false;
     direct_pages(ram, gbpages(), cap, |p, huge_gb| {
@@ -204,12 +206,12 @@ unsafe fn map_image(pml4: *mut RawPageTable) {
     let end = &raw const __kernel_end as u64;
     while va < end {
         let flags = if (text..etext).contains(&va) {
-            PAGE_PRESENT
+            PAGE_PRESENT | PAGE_GLOBAL
         } else if va >= sdata {
-            PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE
+            PAGE_PRESENT | PAGE_WRITABLE | PAGE_NO_EXECUTE | PAGE_GLOBAL
         } else {
             debug_assert!(va < erodata || (pcpu..sdata).contains(&va));
-            PAGE_PRESENT | PAGE_NO_EXECUTE
+            PAGE_PRESENT | PAGE_NO_EXECUTE | PAGE_GLOBAL
         };
         // SAFETY: as in `map_direct`
         unsafe {

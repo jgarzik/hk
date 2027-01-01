@@ -20,7 +20,7 @@ use super::Aarch64Arch;
 /// Every field is an atomic or set once at `init` before the CPU is
 /// published, so other CPUs, IRQs and the vectors only ever need
 /// `&ArchPerCpu` (no `&mut` exists after boot).
-#[repr(C, align(64))]
+#[repr(C, align(128))]
 pub struct ArchPerCpu {
     /// Self-pointer for TPIDR_EL1 access (pinned at offset 0)
     pub self_ptr: AtomicPtr<ArchPerCpu>,

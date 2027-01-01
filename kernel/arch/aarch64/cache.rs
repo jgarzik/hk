@@ -204,20 +204,29 @@ pub fn clean_inval_pou(addr: *const u8, len: usize) {
         return;
     }
     let ctr = ctr();
+    let need_dc = ctr & CTR_IDC == 0;
+    let need_ic = ctr & CTR_DIC == 0;
+    if !need_dc && !need_ic {
+        // ARMv8 ARM B2.4.4 / Linux caches_clean_inval_pou: when both IDC and
+        // DIC are set, only an ISB is required for I/D coherence.
+        // SAFETY: instruction synchronization barrier only.
+        unsafe { asm!("isb", options(nostack, preserves_flags)) };
+        return;
+    }
     let dline = 4usize << ((ctr >> 16) & 0xf);
     let iline = 4usize << (ctr & 0xf);
     let (start, end) = (addr as usize, addr as usize + len);
-    if ctr & CTR_IDC == 0 {
+    if need_dc {
         let mut a = start & !(dline - 1);
         while a < end {
             // SAFETY: cache maintenance of mapped kernel memory
             unsafe { asm!("dc cvau, {}", in(reg) a, options(nostack, preserves_flags)) };
             a += dline;
         }
+        // SAFETY: barrier ordering DC CVAU before IC IVAU / fetch
+        unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     }
-    // SAFETY: barrier only
-    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
-    if ctr & CTR_DIC == 0 {
+    if need_ic {
         if (ctr >> 14) & 0b11 != L1IP_PIPT || len > IC_LINES_MAX {
             // SAFETY: cache maintenance only
             unsafe { asm!("ic ialluis", options(nostack, preserves_flags)) };
@@ -229,9 +238,11 @@ pub fn clean_inval_pou(addr: *const u8, len: usize) {
                 a += iline;
             }
         }
+        // SAFETY: order IC invalidation globally before ISB
+        unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     }
-    // SAFETY: barriers only
-    unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
+    // SAFETY: instruction synchronization barrier only
+    unsafe { asm!("isb", options(nostack, preserves_flags)) };
 }
 
 /// Clean before the device reads, invalidate before the CPU reads what

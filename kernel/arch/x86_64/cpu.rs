@@ -82,6 +82,27 @@ pub fn init_pat() {
     unsafe { wrmsr(MSR_IA32_PAT, PAT_LINUX_LAYOUT) };
 }
 
+/// CR4.PGE (Page Global Enable): preserves `PAGE_GLOBAL` permanent kernel
+/// mappings (`map_image`, `map_direct`) across user CR3 switches.
+const CR4_PGE: u64 = 1 << 7;
+
+/// Enable `CR4.PGE` on the current CPU if supported (`CPUID.01h:EDX[13]`).
+pub fn enable_pge() {
+    let (_, _, _, edx) = cpuid(0x1, 0);
+    if edx & (1 << 13) == 0 {
+        return;
+    }
+    // SAFETY: CPUID.01h:EDX[13] confirms PGE support; only permanent boot
+    // kernel mappings (`map_image`, `map_direct`) set `PAGE_GLOBAL`, while
+    // vmalloc/ioremap/user mappings remain non-global and flush on CR3 reload.
+    unsafe {
+        let mut cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        cr4 |= CR4_PGE;
+        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
+    }
+}
+
 /// Enable the NX (No-Execute) bit in page tables
 ///
 /// This sets EFER.NXE which allows the use of the NX bit in page table entries.

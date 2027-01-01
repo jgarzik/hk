@@ -60,6 +60,8 @@ const FCW_DEFAULT: u16 = 0x037f;
 #[derive(Clone, Copy)]
 struct FpuConfig {
     use_xsave: bool,
+    /// CPUID.0Dh.1:EAX[0] (XSAVEOPT): skip writing unmodified state components.
+    use_xsaveopt: bool,
     /// XCR0 programmed on every CPU (0 without XSAVE)
     xcr0: u64,
     /// Bytes of the standard-format XSAVE image for XCR0 (512 for FXSAVE)
@@ -68,6 +70,7 @@ struct FpuConfig {
 
 const DEFAULT_FPU_CFG: FpuConfig = FpuConfig {
     use_xsave: false,
+    use_xsaveopt: false,
     xcr0: 0,
     xstate_size: 512,
 };
@@ -156,8 +159,10 @@ pub fn init_cpu(bsp: bool) {
             // EBX: size of the standard-format image for the enabled XCR0
             let (_, size, _, _) = cpuid(0xd, 0);
             if (size as usize) <= FPU_AREA_SIZE - FP_XSTATE_MAGIC2_SIZE {
+                let (ext_eax, _, _, _) = cpuid(0xd, 1);
                 cfg = FpuConfig {
                     use_xsave: true,
+                    use_xsaveopt: ext_eax & 1 != 0,
                     xcr0,
                     xstate_size: size,
                 };
@@ -222,20 +227,32 @@ pub fn restore(area: &FpuArea) {
 #[inline]
 pub unsafe fn save_raw(area: *mut FpuArea) {
     let p = area.cast::<u8>();
+    let cfg = FPU_CFG.get_or(DEFAULT_FPU_CFG);
     // SAFETY: caller guarantees `area` is writable for `size_of::<FpuArea>()`
-    // bytes and 64-byte aligned; XSAVE/FXSAVE support was configured in `init_cpu`.
+    // bytes and 64-byte aligned; XSAVE/XSAVEOPT/FXSAVE support was probed in
+    // `init_cpu`.
     unsafe {
-        if use_xsave() {
-            // XSAVE writes only XSTATE_BV of the header: XCOMP_BV and the
-            // reserved bytes must be zero or XRSTOR faults (#GP)
+        if cfg.use_xsave {
+            // XSAVE/XSAVEOPT write only XSTATE_BV of the header: XCOMP_BV and
+            // the reserved bytes must be zero or XRSTOR faults (#GP).
             core::ptr::write_bytes(p.add(XSAVE_HDR), 0, XSAVE_HDR_SIZE);
-            core::arch::asm!(
-                "xsave64 [{}]",
-                in(reg) p,
-                in("eax") u32::MAX,
-                in("edx") u32::MAX,
-                options(nostack)
-            );
+            if cfg.use_xsaveopt {
+                core::arch::asm!(
+                    "xsaveopt64 [{}]",
+                    in(reg) p,
+                    in("eax") u32::MAX,
+                    in("edx") u32::MAX,
+                    options(nostack)
+                );
+            } else {
+                core::arch::asm!(
+                    "xsave64 [{}]",
+                    in(reg) p,
+                    in("eax") u32::MAX,
+                    in("edx") u32::MAX,
+                    options(nostack)
+                );
+            }
         } else {
             core::arch::asm!("fxsave64 [{}]", in(reg) p, options(nostack));
         }

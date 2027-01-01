@@ -206,9 +206,10 @@ impl CpuOps for Aarch64Arch {
 
     #[inline]
     fn send_event() {
-        // SAFETY: `dsb sy; sev` orders prior stores and wakes cores waiting in `wfe`.
+        // SAFETY: `dsb ishst; sev` orders prior inner-shareable stores and
+        // wakes PEs waiting in `wfe` (Linux `sev()`).
         unsafe {
-            asm!("dsb sy", "sev", options(nostack));
+            asm!("dsb ishst", "sev", options(nostack));
         }
     }
 }
