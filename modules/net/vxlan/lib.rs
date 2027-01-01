@@ -321,7 +321,7 @@ unsafe extern "C" fn vxlan_udp_encap_rcv(
     if !skb.may_pull(VXLAN_HLEN + ETH_HLEN) {
         return 0;
     }
-    let Some(vni) = decode_vxlan_hdr(skb.data()) else {
+    let Some(vni) = decode_vxlan_hdr(skb.head()) else {
         return 0;
     };
     if vni != vx.cfg.vni {
@@ -333,25 +333,27 @@ unsafe extern "C" fn vxlan_udp_encap_rcv(
     }
 
     if vx.cfg.learning && skb.len() >= ETH_HLEN && !src_addr.is_null() {
-        let data = skb.data();
-        let mut src_mac = [0u8; 6];
-        src_mac.copy_from_slice(&data[6..12]);
-        if src_mac[0] & 1 == 0 && src_mac != [0; 6] {
-            let remote = if i32::from(src_family) == AF_INET {
-                let mut ip = [0u8; 4];
-                // SAFETY: kernel provides 4 bytes for AF_INET.
-                unsafe { core::ptr::copy_nonoverlapping(src_addr, ip.as_mut_ptr(), 4) };
-                RemoteAddr::V4(ip)
-            } else if i32::from(src_family) == AF_INET6 {
-                let mut ip6 = [0u8; 16];
-                // SAFETY: kernel provides 16 bytes for AF_INET6.
-                unsafe { core::ptr::copy_nonoverlapping(src_addr, ip6.as_mut_ptr(), 16) };
-                RemoteAddr::V6(ip6)
-            } else {
-                RemoteAddr::None
-            };
-            if remote != RemoteAddr::None {
-                vx.fdb.lock().learn(src_mac, remote);
+        let data = skb.head();
+        if data.len() >= ETH_HLEN {
+            let mut src_mac = [0u8; 6];
+            src_mac.copy_from_slice(&data[6..12]);
+            if src_mac[0] & 1 == 0 && src_mac != [0; 6] {
+                let remote = if i32::from(src_family) == AF_INET {
+                    let mut ip = [0u8; 4];
+                    // SAFETY: kernel provides 4 bytes for AF_INET.
+                    unsafe { core::ptr::copy_nonoverlapping(src_addr, ip.as_mut_ptr(), 4) };
+                    RemoteAddr::V4(ip)
+                } else if i32::from(src_family) == AF_INET6 {
+                    let mut ip6 = [0u8; 16];
+                    // SAFETY: kernel provides 16 bytes for AF_INET6.
+                    unsafe { core::ptr::copy_nonoverlapping(src_addr, ip6.as_mut_ptr(), 16) };
+                    RemoteAddr::V6(ip6)
+                } else {
+                    RemoteAddr::None
+                };
+                if remote != RemoteAddr::None {
+                    vx.fdb.lock().learn(src_mac, remote);
+                }
             }
         }
     }
@@ -381,7 +383,7 @@ unsafe extern "C" fn vxlan_xmit(ctx: *mut c_void, raw_skb: *mut HkSkb) -> i32 {
     if !vx.active.load(Ordering::Acquire) || !skb.may_pull(ETH_HLEN) {
         return 0;
     }
-    let data = skb.data();
+    let data = skb.head();
     if data.len() < ETH_HLEN {
         return 0;
     }

@@ -579,7 +579,7 @@ macro_rules! hk_syms_drv_tty {
     };
 }
 
-/// Exported kernel symbols from `kernel/module/exports/net.rs` (36 symbols).
+/// Exported kernel symbols from `kernel/module/exports/net.rs` (37 symbols).
 #[macro_export]
 macro_rules! hk_syms_drv_net {
     ($($mode:tt)+) => {
@@ -588,6 +588,7 @@ macro_rules! hk_syms_drv_net {
             safe fn hk_skb_alloc(headroom: usize, data_len: usize, gfp_atomic: bool) -> *mut $crate::drv::HkSkb;
             unsafe fn hk_skb_put(skb: *mut $crate::drv::HkSkb, len: usize) -> *mut u8;
             unsafe fn hk_skb_data(skb: *const $crate::drv::HkSkb) -> *const u8;
+            unsafe fn hk_skb_head(skb: *const $crate::drv::HkSkb) -> *const u8;
             unsafe fn hk_skb_len(skb: *const $crate::drv::HkSkb) -> usize;
             unsafe fn hk_skb_tx_info(skb: *const $crate::drv::HkSkb, out: *mut $crate::drv::HkSkbTx);
             unsafe fn hk_skb_head_mut(skb: *mut $crate::drv::HkSkb) -> *mut u8;
@@ -838,7 +839,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 464);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 465);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 465);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 466);
     }
 }

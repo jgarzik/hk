@@ -59,7 +59,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-br-netfilter"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-brd"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-bridge"
 version = "0.7.0"
 dependencies = [
  "hk-mod",
@@ -106,7 +120,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "hk-mod-nf-conntrack"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-nf-tables"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
 name = "hk-mod-nvme"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
+]
+
+[[package]]
+name = "hk-mod-overlay"
 version = "0.7.0"
 dependencies = [
  "hk-mod",
@@ -219,6 +254,13 @@ version = "0.7.0"
 dependencies = [
  "hk-mod",
  "hk-virtio-abi",
+]
+
+[[package]]
+name = "hk-mod-vxlan"
+version = "0.7.0"
+dependencies = [
+ "hk-mod",
 ]
 
 [[package]]

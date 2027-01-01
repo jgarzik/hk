@@ -17,7 +17,8 @@ use crate::drv_abi::{
     hk_netdev_register, hk_netdev_restart, hk_netdev_running, hk_netdev_rx_packet,
     hk_netdev_tx_sent, hk_netdev_unregister, hk_netdev_weak_free, hk_netdev_weak_upgrade,
     hk_netif_receive_skb, hk_skb_alloc, hk_skb_data, hk_skb_dma_map, hk_skb_dma_unmap, hk_skb_free,
-    hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to, hk_skb_put, hk_skb_tx_info,
+    hk_skb_head, hk_skb_head_mut, hk_skb_len, hk_skb_may_pull, hk_skb_pad_to, hk_skb_put,
+    hk_skb_tx_info,
 };
 use crate::err::{ENOMEM, EOPNOTSUPP, ModResult};
 use crate::try_box;
@@ -199,6 +200,21 @@ impl Skb {
     pub fn pad_to(&mut self, len: usize) -> bool {
         // SAFETY: `self.raw` is exclusively owned.
         unsafe { hk_skb_pad_to(self.raw, len) }
+    }
+
+    /// Read the linear head bytes (`headlen`); safe on paged skbs.
+    pub fn head(&self) -> &[u8] {
+        let n = self.tx_info().headlen as usize;
+        if n == 0 {
+            return &[];
+        }
+        // SAFETY: `self.raw` is live and `head()` holds `n` initialized bytes.
+        let p = unsafe { hk_skb_head(self.raw) };
+        if p.is_null() {
+            return &[];
+        }
+        // SAFETY: `p` points to `n` readable bytes for `&self`.
+        unsafe { core::slice::from_raw_parts(p, n) }
     }
 
     /// Its head, for writing: a private copy if a clone shares it (Linux

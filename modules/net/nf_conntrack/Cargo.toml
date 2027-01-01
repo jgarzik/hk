@@ -1,0 +1,17 @@
+[package]
+name = "hk-mod-nf-conntrack"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loadable dual-stack stateful connection tracking module (nf_conntrack.ko)"
+
+[lib]
+path = "lib.rs"
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hk-mod = { path = "../../hk_mod" }
+
+[lints]
+workspace = true

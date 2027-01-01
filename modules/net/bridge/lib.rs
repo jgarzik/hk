@@ -294,7 +294,7 @@ unsafe extern "C" fn br_handle_frame(ctx: *mut c_void, raw_skb: *mut HkSkb) -> u
         unsafe { core::mem::ManuallyDrop::drop(&mut skb) };
         return HK_RX_HANDLER_CONSUMED;
     }
-    let data = skb.data();
+    let data = skb.head();
     if data.len() < ETH_HLEN {
         // SAFETY: drop `skb`.
         unsafe { core::mem::ManuallyDrop::drop(&mut skb) };
@@ -434,7 +434,7 @@ unsafe extern "C" fn br_xmit(ctx: *mut c_void, raw_skb: *mut HkSkb) -> i32 {
     if !skb.may_pull(ETH_HLEN) {
         return 0;
     }
-    let data = skb.data();
+    let data = skb.head();
     if data.len() < ETH_HLEN {
         return 0;
     }

@@ -21,6 +21,8 @@ members = [
     "net/bridge",
     "net/br_netfilter",
     "net/vxlan",
+    "net/nf_conntrack",
+    "net/nf_tables",
     "virtio/virtio_abi",
     "virtio/virtio",
     "virtio/virtio_pci",

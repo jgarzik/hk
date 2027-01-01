@@ -52,7 +52,7 @@ extern "C" fn br_nf_hook(
     if !skb.may_pull(ETH_HLEN) {
         return HK_NF_ACCEPT;
     }
-    let data = skb.data();
+    let data = skb.head();
     if data.len() < ETH_HLEN {
         return HK_NF_ACCEPT;
     }
