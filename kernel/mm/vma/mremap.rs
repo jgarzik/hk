@@ -138,7 +138,8 @@ impl PteWalk for Move<'_> {
 /// is read only with MREMAP_FIXED. Returns the mapping's address, which
 /// may be new. An `old_len` of 0 leaves the old mapping alone and maps
 /// the same object again from `old_addr` on; only a shared mapping can be
-/// duplicated so (Linux check_prep_vma).
+/// duplicated so (Linux check_prep_vma). MREMAP_FIXED with equal lengths
+/// moves every mapping in the range (`remap_move`).
 pub fn sys_mremap(
     old_addr: u64,
     old_len: u64,
@@ -154,6 +155,14 @@ pub fn sys_mremap(
     // Declared before `mm_guard` so unmapped VMAs drop after unlocking.
     let mut gone: Vec<Arc<Vma>> = Vec::new();
     let mut mm_guard = mm.mmap_write_killable()?;
+
+    if p.fixed && p.old_len == p.new_len {
+        let from = (old_addr, p.old_len);
+        remap_move(&mm, &mut mm_guard, from, new_addr, p.dontunmap, &mut gone)?;
+        #[cfg(feature = "mmcheck")]
+        crate::mm::check::verify(&mm, &mm_guard, "mremap move");
+        return Ok(new_addr);
+    }
 
     let vma = mm_guard.find_vma(old_addr).ok_or(KernelError::BadAddress)?;
     if p.old_len == 0 && !vma.is_shared() {
@@ -229,6 +238,39 @@ pub fn sys_mremap(
         populate_grown(target, old_len, p.new_len);
     }
     Ok(target)
+}
+
+/// Move what is mapped in the range `from` (address, length) to the same
+/// place in the range at `new` (Linux remap_move): each VMA, or its part
+/// in the range, by itself. A gap between two stays one, and what is
+/// mapped there at the new address is left alone. EFAULT if the range
+/// starts in a gap. An error leaves the VMAs before it moved.
+fn remap_move(
+    mm: &Mm,
+    map: &mut crate::mm::VmaMap,
+    (old, len): (u64, u64),
+    new: u64,
+    dontunmap: bool,
+    gone: &mut Vec<Arc<Vma>>,
+) -> KernelResult<()> {
+    if map.find_vma(old).is_none() {
+        return Err(KernelError::BadAddress);
+    }
+    let end = old + len;
+    let mut at = old;
+    while let Some(vma) = map.next_vma(at).filter(|v| v.start() < end) {
+        let (start, vma_end) = vma.range();
+        if dontunmap && vma.flags().contains(VmFlags::DONTEXPAND) {
+            return Err(KernelError::InvalidArgument);
+        }
+        let from = start.max(at);
+        let part = vma_end.min(end) - from;
+        mremap_check_limits(map, start, part, part, dontunmap)?;
+        let to = (new + (from - old), part);
+        mremap_move_range(mm, map, (from, part), to, true, dontunmap, gone)?;
+        at = from + part;
+    }
+    Ok(())
 }
 
 struct MremapParams {
