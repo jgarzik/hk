@@ -347,18 +347,24 @@ impl UserPteOps for Aarch64Arch {
 
     /// Order zeroing writes to `new_table` visible to hardware table walkers
     /// (`dsb ishst`) before publishing the table descriptor into `slot`
-    /// (ARMv8 ARM D8.14.1).
+    /// (ARMv8 ARM D8.14.1), and the descriptor visible to this CPU's walks
+    /// before the caller goes on (Linux `set_pmd`): the access that faulted
+    /// would fault again otherwise.
     #[inline]
     unsafe fn install_table_entry(slot: &AtomicU64, new_table: u64) -> bool {
         // SAFETY: store barrier only, ordering table zeroing before publish.
         unsafe { asm!("dsb ishst", options(nostack)) };
-        slot.compare_exchange(
-            0,
-            Self::mk_table(new_table).raw(),
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .is_ok()
+        let ok = slot
+            .compare_exchange(
+                0,
+                Self::mk_table(new_table).raw(),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok();
+        // SAFETY: barriers only
+        unsafe { asm!("dsb ishst", "isb", options(nostack)) };
+        ok
     }
 
     /// Install filled L3 table `pt` into the invalid (broken and flushed) L2
