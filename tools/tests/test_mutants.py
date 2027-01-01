@@ -51,6 +51,12 @@ class TestMutants(unittest.TestCase):
         self.assertNotIn("MOV_SS_DB:OK", msg)
         host = "test sync::tests::MOV_SS_DB ... FAILED"
         self.assertTrue(mutants.check_caught(fields, False, host)[0])
+        panic = {"fails": "BAD_IRET", "panics": "General Protection"}
+        log = "!!! KERNEL PANIC !!!\nMessage: Fatal exception: {} at RIP=0x1"
+        gp, pf = log.format("General Protection"), log.format("Page Fault")
+        self.assertTrue(mutants.check_caught(panic, False, gp)[0])
+        self.assertFalse(mutants.check_caught(panic, False, pf)[0])
+        self.assertFalse(mutants.check_caught(panic, True, "BAD_IRET:OK")[0])
         self.assertTrue(
             mutants.check_caught({"fails": "scenario"}, False, "PANIC")[0]
         )

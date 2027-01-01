@@ -2,5 +2,6 @@
 # SYSRETQ with user RSP (BAD_IRET / non-canonical sigreturn).
 scenario: x86_64
 fails: BAD_IRET
+panics: General Protection Fault
 file: kernel/arch/x86_64/entry.rs
 remove:         && r.rip < super::paging::TASK_SIZE

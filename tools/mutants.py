@@ -11,6 +11,8 @@ Each file in `tools/mutants/*.mutant` describes one deliberate break:
     with: idt_stub!(exception_handler_1, 1, 0, idt_common);
 
 Optional fields:
+    panics: <text>          # the test (`fails`) cannot report: the kernel
+                            # panics, with this text in its message
     occurrence: N           # 1-based matching line (default 1)
     filter: <substr>        # cargo test filter for `scenario: host`
     arch: aarch64           # host test arch (`x86_64` default, or `aarch64`)
@@ -97,6 +99,16 @@ def evidence(lines: list[str]) -> str:
     return "; ".join(line.strip()[:120] for line in shown)
 
 
+def check_panic(text: str, ok: bool, lines: list[str]) -> tuple[bool, str]:
+    """Whether the kernel panicked with `text` in its message."""
+    messages = [line for line in lines if "Message: " in line]
+    if not ok and any(text in line for line in messages):
+        return True, f"caught (panic: {text})"
+    if not ok:
+        return False, f"NOT CAUGHT (no panic {text!r}): {evidence(lines)}"
+    return False, f"SURVIVED (no panic {text!r})"
+
+
 def check_caught(
     fields: dict[str, str], ok: bool, output: str
 ) -> tuple[bool, str]:
@@ -108,6 +120,8 @@ def check_caught(
         return False, "SURVIVED (scenario unexpectedly passed)"
     # Its name alone is not enough: it is also in "NAME:OK"
     lines = output.splitlines()
+    if "panics" in fields:
+        return check_panic(fields["panics"], ok, lines)
     if not ok and any(fails in line and "FAIL" in line for line in lines):
         return True, f"caught ({fails} failed)"
     if not ok:
