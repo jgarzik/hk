@@ -801,13 +801,19 @@ pub fn copy_struct_from_user<T: FromBytes + IntoBytes>(
     let n = ksize.min(usize);
     r.read_slice(&mut b[..n]).map_err(Some)?;
     // The rest of a longer user struct must be zero (Linux
-    // check_zeroed_user)
-    let mut chunk = [0u8; 64];
+    // check_zeroed_user). Yield periodically so a huge IORING_OP_OPENAT2
+    // trailing-zero buffer cannot soft-lockup a non-preemptive CPU.
+    let mut chunk = [0u8; 256];
+    let mut checked = 0usize;
     while !r.is_empty() {
         let n = r.len().min(chunk.len());
         r.read_slice(&mut chunk[..n]).map_err(Some)?;
         if chunk[..n].iter().any(|&b| b != 0) {
             return Err(None);
+        }
+        checked += n;
+        if !cfg!(test) && checked & 0x3fff == 0 && !pagefault_disabled() {
+            crate::task::sched::cond_resched();
         }
     }
     Ok(v)
