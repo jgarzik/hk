@@ -122,6 +122,16 @@ def valid_systemd(path: Path, block: list[str]) -> bool:
     )
 
 
+def failure_seen(text: str, guest: str) -> bool:
+    """A failure marker in the raw log (the kernel's own messages too), or
+    in the guest's lines, where a kernel message may have split it."""
+    return any(bad in log for log in (text, guest) for bad in (
+        "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
+        "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL",
+        "HK_DEB_TEST_FAIL", "=missing", "=fail",
+    ))
+
+
 def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
     text = path.read_text(errors="replace")
     guest = guest_text(path)
@@ -135,11 +145,7 @@ def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
         and all(block.count(line) == 1 for line in required)
         and any(re.fullmatch(r"su=[1-9][0-9]*", line) for line in block)
         and any(re.fullmatch(r"hello=\S+", line) for line in block)
-        and not any(bad in text for bad in (
-            "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
-            "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL",
-            "HK_DEB_TEST_FAIL", "=missing", "=fail",
-        ))
+        and not failure_seen(text, guest)
         and shutdown_seen(guest.split(END)[1])
     )
 
@@ -159,11 +165,7 @@ def valid_disk_ro(path: Path, block: list[str]) -> bool:
             "blkid_uuid=/dev/vda1",
             "blkid_partuuid=/dev/vda1",
         ))
-        and not any(bad in text for bad in (
-            "KERNEL PANIC", "Kernel panic", "LOCKDEP:FAIL", "MMCHECK:FAIL",
-            "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL",
-            "HK_DEB_TEST_FAIL", "=missing", "=fail",
-        ))
+        and not failure_seen(text, guest)
     )
 
 

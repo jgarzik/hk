@@ -32,6 +32,15 @@ class DiffTest(unittest.TestCase):
                 capture_output=True,
             ).returncode
 
+    def reference(self, log):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "linux"
+            path.write_text(log)
+            return subprocess.run(
+                [sys.executable, DEBIAN / "diff.py", "--reference", path],
+                capture_output=True,
+            ).returncode
+
     def test_disk_modes(self):
         disk_ro = """=== HK_DEB_TEST_BEGIN ===
 mode=disk-ro
@@ -87,6 +96,13 @@ HK_DEB_DISK_RO_OK
                 wrong = linux.replace("su=1000", "su=1001")
                 self.assertEqual(self.compare(wrong, PASS), 1)
 
+    def test_kernel_message_inside_a_failure_marker(self):
+        down = "[    0.633793] ACPI: PM: Preparing to enter S5\n"
+        for line, rc in (("x=ok", 0), ("x=fail", 1), (f"x=fa{down}il", 1)):
+            with self.subTest(line=line):
+                log = PASS.replace("links=ok\n", f"links=ok\n{line}\n")
+                self.assertEqual(self.reference(log), rc)
+
     def test_shutdown_banner_race(self):
         # halt can power the machine off before startpar relays the last
         # banner, and init may flush the runlevel message: an earlier
@@ -95,15 +111,8 @@ HK_DEB_DISK_RO_OK
         self.assertEqual(self.compare(PASS, raced), 0)
 
     def test_reference(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "linux"
-            for data, rc in ((PASS, 0), (PASS.replace("OK", "FAIL"), 1)):
-                path.write_text(data)
-                result = subprocess.run(
-                    [sys.executable, DEBIAN / "diff.py", "--reference", path],
-                    capture_output=True,
-                )
-                self.assertEqual(result.returncode, rc)
+        self.assertEqual(self.reference(PASS), 0)
+        self.assertEqual(self.reference(PASS.replace("OK", "FAIL")), 1)
 
     def test_matching_failures(self):
         for bad in (
