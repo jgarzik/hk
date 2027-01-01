@@ -11,6 +11,7 @@ hk_abi::hk_syms_core!(@verify_exports(super::exports));
 hk_abi::hk_syms_firmware!(@verify_exports(super::exports));
 hk_abi::hk_syms_blk_fs!(@verify_exports(super::exports::bdev));
 hk_abi::hk_syms_fs!(@verify_exports(super::exports::fs));
+hk_abi::hk_syms_vfs!(@verify_exports(super::exports::vfs));
 hk_abi::hk_syms_drv_core!(@verify_exports(super::exports));
 hk_abi::hk_syms_drv_sync!(@verify_exports(super::exports::sync));
 hk_abi::hk_syms_drv_task!(@verify_exports(super::exports::task));

@@ -2,6 +2,7 @@
 //! wrappers for loadable `.ko` filesystems.
 
 use alloc::boxed::Box;
+use alloc::vec::Vec;
 use core::ffi::{CStr, c_void};
 use core::mem::ManuallyDrop;
 use core::sync::atomic::AtomicU64;
@@ -9,10 +10,10 @@ use core::sync::atomic::AtomicU64;
 use crate::abi::{
     FS_REQUIRES_DEV, HkDentry, HkDentryOps, HkDirCtx, HkExportOps, HkFile, HkFound, HkFsHandle,
     HkFsOps, HkIattr, HkInode, HkInodeAttr, HkMapBh, HkRcuInode, HkSb, HkStatFs, HkTimespec,
-    hk_bdev_bread, hk_bdev_getblk, hk_clean_bdev_aliases, hk_dentry_d_time, hk_dentry_inode,
-    hk_dentry_set_d_time, hk_dir_emit, hk_dir_pos, hk_dir_set_pos, hk_file_inode, hk_icache_iget5,
-    hk_icache_insert, hk_icache_lookup, hk_icache_lookup_ino, hk_icache_rehash, hk_icache_remove,
-    hk_inode_balance_dirty_pages, hk_inode_blkbits, hk_inode_block_truncate_page,
+    HkVfsPath, HkVfsStat, hk_bdev_bread, hk_bdev_getblk, hk_clean_bdev_aliases, hk_dentry_d_time,
+    hk_dentry_inode, hk_dentry_set_d_time, hk_dir_emit, hk_dir_pos, hk_dir_set_pos, hk_file_inode,
+    hk_icache_iget5, hk_icache_insert, hk_icache_lookup, hk_icache_lookup_ino, hk_icache_rehash,
+    hk_icache_remove, hk_inode_balance_dirty_pages, hk_inode_blkbits, hk_inode_block_truncate_page,
     hk_inode_cont_expand, hk_inode_data, hk_inode_dec_nlink, hk_inode_dio_wait,
     hk_inode_filemap_write_and_wait_range, hk_inode_gen, hk_inode_gid, hk_inode_inc_iversion,
     hk_inode_inc_nlink, hk_inode_ino, hk_inode_is_dirsync, hk_inode_is_sync, hk_inode_iversion,
@@ -26,8 +27,12 @@ use crate::abi::{
     hk_rcu_inode_mode, hk_rcu_inode_rdev, hk_rcu_inode_uid, hk_register_fs, hk_sb_alloc_ino,
     hk_sb_bdev, hk_sb_blocksize, hk_sb_blocksize_bits, hk_sb_bread, hk_sb_flag_word, hk_sb_flags,
     hk_sb_fs_info, hk_sb_getblk, hk_sb_is_rdonly, hk_sb_min_blocksize, hk_sb_set_blocksize,
-    hk_sb_set_fs_info, hk_sb_set_maxbytes, hk_sb_set_root, hk_sb_set_sync_flags,
-    hk_sb_sync_filesystem, hk_simple_fsync_noflush, hk_unregister_fs,
+    hk_sb_set_fs_info, hk_sb_set_maxbytes, hk_sb_set_root, hk_sb_set_sync_flags, hk_sb_source,
+    hk_sb_sync_filesystem, hk_simple_fsync_noflush, hk_unregister_fs, hk_vfs_create,
+    hk_vfs_getxattr, hk_vfs_listxattr, hk_vfs_lookup_child, hk_vfs_lookup_path, hk_vfs_mkdir,
+    hk_vfs_mknod, hk_vfs_path_clone, hk_vfs_path_put, hk_vfs_path_stat, hk_vfs_read_file,
+    hk_vfs_readdir, hk_vfs_readlink, hk_vfs_removexattr, hk_vfs_rename, hk_vfs_rmdir,
+    hk_vfs_setattr, hk_vfs_setxattr, hk_vfs_symlink, hk_vfs_unlink, hk_vfs_write_file,
 };
 use crate::blk::{Bdev, Bh, MapBh};
 use crate::err::{ECHILD, EIO, ENOENT, ENOMEM, EOPNOTSUPP, ModResult, check};
@@ -118,6 +123,7 @@ pub trait FileSystem: 'static {
     const HAS_PRE_WRITE: bool = false;
     const HAS_FSYNC: bool = false;
     const HAS_READ_INLINE_PAGE: bool = false;
+    const HAS_FILE_IO: bool = false;
     const HAS_LOOKUP: bool = false;
     const HAS_READDIR: bool = false;
     const HAS_CREATE: bool = false;
@@ -180,6 +186,12 @@ pub trait FileSystem: 'static {
     }
     fn read_inline_page(_inode: Inode, _index: u64, _dst: &mut [u8]) -> ModResult<bool> {
         Ok(false)
+    }
+    fn read_file(_file: File, _pos: u64, _dst: &mut [u8]) -> ModResult<usize> {
+        Err(EOPNOTSUPP)
+    }
+    fn write_file(_file: File, _pos: u64, _src: &[u8]) -> ModResult<usize> {
+        Err(EOPNOTSUPP)
     }
 
     fn lookup(_dir: Inode, _name: &[u8], _flags: u32) -> ModResult<Found> {
@@ -494,6 +506,32 @@ impl FsHandle {
                 Ok(true) => 1,
                 Ok(false) => 0,
                 Err(e) => e,
+            }
+        }
+
+        extern "C" fn tramp_read_file<F: FileSystem>(
+            file: *const HkFile,
+            pos: u64,
+            dst: *mut u8,
+            len: usize,
+        ) -> isize {
+            // SAFETY: kernel passes live `file`.
+            match F::read_file(unsafe { File::from_raw(file) }, pos, slice_rw(dst, len)) {
+                Ok(n) => n as isize,
+                Err(e) => e as isize,
+            }
+        }
+
+        extern "C" fn tramp_write_file<F: FileSystem>(
+            file: *const HkFile,
+            pos: u64,
+            src: *const u8,
+            len: usize,
+        ) -> isize {
+            // SAFETY: kernel passes live `file`.
+            match F::write_file(unsafe { File::from_raw(file) }, pos, slice_ro(src, len)) {
+                Ok(n) => n as isize,
+                Err(e) => e as isize,
             }
         }
 
@@ -971,6 +1009,10 @@ impl FsHandle {
         if F::HAS_READ_INLINE_PAGE {
             ops.read_inline_page = Some(tramp_read_inline_page::<F>);
         }
+        if F::HAS_FILE_IO {
+            ops.read_file = Some(tramp_read_file::<F>);
+            ops.write_file = Some(tramp_write_file::<F>);
+        }
         if F::HAS_LOOKUP {
             ops.lookup = Some(tramp_lookup::<F>);
         }
@@ -1129,6 +1171,20 @@ impl Sb {
             // SAFETY: `s_bdev` stays live until after `put_super`.
             Some(unsafe { Bdev::from_raw(p) })
         }
+    }
+
+    /// Copy the mount source string (e.g. `10.0.2.100:/`) from `sb`.
+    pub fn source(self) -> ModResult<Vec<u8>> {
+        // SAFETY: `self.0` is valid; zero-cap query returns total length.
+        let len = unsafe { hk_sb_source(self.0, core::ptr::null_mut(), 0) };
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(len).map_err(|_| ENOMEM)?;
+        buf.resize(len, 0);
+        if len > 0 {
+            // SAFETY: `self.0` is valid and `buf` has `len` writable bytes.
+            unsafe { hk_sb_source(self.0, buf.as_mut_ptr(), len) };
+        }
+        Ok(buf)
     }
 
     pub fn set_root(self, root: OwnedInode) -> ModResult<()> {
@@ -1819,4 +1875,248 @@ pub fn sb_flag_word(w: &[u8]) -> bool {
 pub fn name_hash_nocase(name: &[u8]) -> u64 {
     // SAFETY: `name` is a valid byte slice.
     unsafe { hk_name_hash_nocase(name.as_ptr(), name.len()) }
+}
+
+/// Owned handle to a pinned kernel VFS `Path`, for stackable filesystems
+/// such as `overlay.ko`.
+pub struct VfsPath(*mut HkVfsPath);
+
+// SAFETY: `HkVfsPath` owns a `Box<Path>` (`MountRef` + `DentryRef`), both `Send + Sync`.
+unsafe impl Send for VfsPath {}
+// SAFETY: all VFS operations synchronize internally through kernel VFS locks.
+unsafe impl Sync for VfsPath {}
+
+impl Clone for VfsPath {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.0` is a live `HkVfsPath`.
+        let p = unsafe { hk_vfs_path_clone(self.0) };
+        assert!(!p.is_null(), "hk_vfs_path_clone OOM");
+        Self(p)
+    }
+}
+
+impl Drop for VfsPath {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is an owned pointer from `hk_vfs_*`.
+        unsafe { hk_vfs_path_put(self.0) };
+    }
+}
+
+impl VfsPath {
+    /// Resolve an absolute or relative VFS path string.
+    pub fn lookup(path: &[u8], follow: bool) -> ModResult<Self> {
+        let mut err = 0i32;
+        // SAFETY: `path` is readable; `err` is writable.
+        let p = unsafe { hk_vfs_lookup_path(path.as_ptr(), path.len(), follow, &raw mut err) };
+        if p.is_null() {
+            Err(if err < 0 { err } else { EIO })
+        } else {
+            Ok(Self(p))
+        }
+    }
+
+    /// Look up direct child `name` inside directory `self`.
+    pub fn lookup_child(&self, name: &[u8]) -> ModResult<Self> {
+        let mut err = 0i32;
+        // SAFETY: `self.0` is live; `name` readable; `err` writable.
+        let p = unsafe { hk_vfs_lookup_child(self.0, name.as_ptr(), name.len(), &raw mut err) };
+        if p.is_null() {
+            Err(if err < 0 { err } else { ENOENT })
+        } else {
+            Ok(Self(p))
+        }
+    }
+
+    /// Query inode metadata of `self`.
+    pub fn stat(&self) -> ModResult<HkVfsStat> {
+        let mut out = HkVfsStat::default();
+        // SAFETY: `self.0` is live and `out` is writable.
+        check(unsafe { hk_vfs_path_stat(self.0, &raw mut out) })?;
+        Ok(out)
+    }
+
+    /// Read bytes from regular file `self` starting at `pos`.
+    pub fn read_at(&self, pos: u64, dst: &mut [u8]) -> ModResult<usize> {
+        // SAFETY: `self.0` is live; `dst` writable.
+        let n = unsafe { hk_vfs_read_file(self.0, pos, dst.as_mut_ptr(), dst.len()) };
+        if n < 0 { Err(n as i32) } else { Ok(n as usize) }
+    }
+
+    /// Write bytes to regular file `self` starting at `pos`.
+    pub fn write_at(&self, pos: u64, src: &[u8], trunc: bool) -> ModResult<usize> {
+        // SAFETY: `self.0` is live; `src` readable.
+        let n = unsafe { hk_vfs_write_file(self.0, pos, src.as_ptr(), src.len(), trunc) };
+        if n < 0 { Err(n as i32) } else { Ok(n as usize) }
+    }
+
+    /// Create a regular file child in directory `self`.
+    pub fn create(&self, name: &[u8], mode: u16) -> ModResult<Self> {
+        let mut err = 0i32;
+        // SAFETY: `self.0` is live; `name` readable.
+        let p = unsafe { hk_vfs_create(self.0, name.as_ptr(), name.len(), mode, &raw mut err) };
+        if p.is_null() {
+            Err(if err < 0 { err } else { EIO })
+        } else {
+            Ok(Self(p))
+        }
+    }
+
+    /// Create a subdirectory child in directory `self`.
+    pub fn mkdir(&self, name: &[u8], mode: u16) -> ModResult<Self> {
+        let mut err = 0i32;
+        // SAFETY: `self.0` is live; `name` readable.
+        let p = unsafe { hk_vfs_mkdir(self.0, name.as_ptr(), name.len(), mode, &raw mut err) };
+        if p.is_null() {
+            Err(if err < 0 { err } else { EIO })
+        } else {
+            Ok(Self(p))
+        }
+    }
+
+    /// Create a special node (such as char(0,0) whiteout) in directory `self`.
+    pub fn mknod(&self, name: &[u8], mode: u16, rdev: u64) -> ModResult<Self> {
+        let mut err = 0i32;
+        // SAFETY: `self.0` is live; `name` readable.
+        let p =
+            unsafe { hk_vfs_mknod(self.0, name.as_ptr(), name.len(), mode, rdev, &raw mut err) };
+        if p.is_null() {
+            Err(if err < 0 { err } else { EIO })
+        } else {
+            Ok(Self(p))
+        }
+    }
+
+    /// Create a symlink child in directory `self`.
+    pub fn symlink(&self, name: &[u8], target: &[u8]) -> ModResult<Self> {
+        let mut err = 0i32;
+        // SAFETY: `self.0` is live; `name` and `target` readable.
+        let p = unsafe {
+            hk_vfs_symlink(
+                self.0,
+                name.as_ptr(),
+                name.len(),
+                target.as_ptr(),
+                target.len(),
+                &raw mut err,
+            )
+        };
+        if p.is_null() {
+            Err(if err < 0 { err } else { EIO })
+        } else {
+            Ok(Self(p))
+        }
+    }
+
+    /// Read symlink target into `buf`.
+    pub fn readlink(&self, buf: &mut [u8]) -> ModResult<usize> {
+        // SAFETY: `self.0` is live; `buf` writable.
+        let n = unsafe { hk_vfs_readlink(self.0, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 { Err(n as i32) } else { Ok(n as usize) }
+    }
+
+    /// Unlink child `name` from directory `self`.
+    pub fn unlink(&self, name: &[u8]) -> ModResult<()> {
+        // SAFETY: `self.0` is live; `name` readable.
+        check(unsafe { hk_vfs_unlink(self.0, name.as_ptr(), name.len()) })
+    }
+
+    /// Remove empty subdirectory `name` from directory `self`.
+    pub fn rmdir(&self, name: &[u8]) -> ModResult<()> {
+        // SAFETY: `self.0` is live; `name` readable.
+        check(unsafe { hk_vfs_rmdir(self.0, name.as_ptr(), name.len()) })
+    }
+
+    /// Rename `old_name` in `self` to `new_name` in `new_dir`.
+    pub fn rename(
+        &self,
+        old_name: &[u8],
+        new_dir: &VfsPath,
+        new_name: &[u8],
+        flags: u32,
+    ) -> ModResult<()> {
+        // SAFETY: both paths and names are valid.
+        check(unsafe {
+            hk_vfs_rename(
+                self.0,
+                old_name.as_ptr(),
+                old_name.len(),
+                new_dir.0,
+                new_name.as_ptr(),
+                new_name.len(),
+                flags,
+            )
+        })
+    }
+
+    /// Apply `attr` to `self`'s inode.
+    pub fn setattr(&self, attr: &HkIattr) -> ModResult<()> {
+        // SAFETY: `self.0` is live and `attr` is readable.
+        check(unsafe { hk_vfs_setattr(self.0, core::ptr::from_ref(attr)) })
+    }
+
+    /// Get extended attribute `name` into `val`.
+    pub fn getxattr(&self, name: &[u8], val: &mut [u8]) -> ModResult<usize> {
+        // SAFETY: `self.0` is live; slices are valid.
+        let n = unsafe {
+            hk_vfs_getxattr(
+                self.0,
+                name.as_ptr(),
+                name.len(),
+                val.as_mut_ptr(),
+                val.len(),
+            )
+        };
+        if n < 0 { Err(n as i32) } else { Ok(n as usize) }
+    }
+
+    /// Set extended attribute `name` on `self`.
+    pub fn setxattr(&self, name: &[u8], val: &[u8], flags: u32) -> ModResult<()> {
+        // SAFETY: `self.0` is live; slices are valid.
+        check(unsafe {
+            hk_vfs_setxattr(
+                self.0,
+                name.as_ptr(),
+                name.len(),
+                val.as_ptr(),
+                val.len(),
+                flags,
+            )
+        })
+    }
+
+    /// List extended attribute names of `self`.
+    pub fn listxattr(&self, buf: &mut [u8]) -> ModResult<usize> {
+        // SAFETY: `self.0` is live; `buf` writable.
+        let n = unsafe { hk_vfs_listxattr(self.0, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 { Err(n as i32) } else { Ok(n as usize) }
+    }
+
+    /// Remove extended attribute `name` from `self`.
+    pub fn removexattr(&self, name: &[u8]) -> ModResult<()> {
+        // SAFETY: `self.0` is live; `name` readable.
+        check(unsafe { hk_vfs_removexattr(self.0, name.as_ptr(), name.len()) })
+    }
+
+    /// Enumerate entries in directory `self`.
+    pub fn readdir<F: FnMut(&[u8], u64, u8) -> bool>(&self, mut f: F) -> ModResult<()> {
+        extern "C" fn tramp<F: FnMut(&[u8], u64, u8) -> bool>(
+            ctx: *mut c_void,
+            name: *const u8,
+            name_len: usize,
+            ino: u64,
+            dtype: u8,
+        ) -> bool {
+            // SAFETY: `ctx` points to our local closure `f` for the duration of `hk_vfs_readdir`.
+            let f = unsafe { &mut *ctx.cast::<F>() };
+            let slice = if name_len == 0 || name.is_null() {
+                &[]
+            } else {
+                // SAFETY: kernel passes readable `name[..name_len]`.
+                unsafe { core::slice::from_raw_parts(name, name_len) }
+            };
+            f(slice, ino, dtype)
+        }
+        // SAFETY: `self.0` is live; `tramp::<F>` matches `&mut f`.
+        check(unsafe { hk_vfs_readdir(self.0, tramp::<F>, core::ptr::from_mut(&mut f).cast()) })
+    }
 }

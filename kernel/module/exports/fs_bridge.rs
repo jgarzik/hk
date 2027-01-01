@@ -25,7 +25,8 @@ use crate::fs::pageio::fs_writeback::{SyncMode, WritebackControl, mark_inode_dir
 use crate::fs::pageio::mpage;
 use crate::fs::superblock::{
     FileSystemType, FsContext, FsInfo, FsSupers, FsType, SbLocked, StatFs, SuperBlock,
-    SuperBlockData, SuperOps, get_tree_bdev, kill_block_super, register_fs, unregister_fs,
+    SuperBlockData, SuperOps, get_tree_bdev, get_tree_nodev, kill_anon_super, kill_block_super,
+    register_fs, unregister_fs,
 };
 use crate::mm::cache::filemap::{self, AddressSpace, Aops};
 use crate::util::error::KernelError;
@@ -161,6 +162,7 @@ pub(super) fn inode_into_raw(inode: InodeRef) -> *mut HkInode {
 /// in `alloc_super`, matching Linux `get_filesystem`/`put_filesystem`.)
 pub(super) struct ModuleSbData {
     pub(super) sb: Weak<SuperBlock>,
+    source: Vec<u8>,
     /// Set once during `fill_super`, read lock-free on every VFS op.
     data: spin::Once<(*mut c_void, Option<extern "C" fn(*mut c_void)>)>,
 }
@@ -182,6 +184,10 @@ impl ModuleSbData {
         self.data
             .get()
             .map_or(core::ptr::null_mut(), |&(ptr, _)| ptr)
+    }
+
+    pub(super) fn source(&self) -> &[u8] {
+        &self.source
     }
 }
 
@@ -1356,6 +1362,38 @@ impl FileOps for ModFileOps {
         let inode = file.get_inode().ok_or(KernelError::BadFd)?;
         let fs = fs_of_inode(&inode).ok_or(KernelError::Io)?;
         let pos = at.unwrap_or_else(|| file.get_pos());
+        if let Some(read_fn) = fs.ops.read_file {
+            let mut total = 0usize;
+            let mut kbuf = crate::util::kmem::try_vec(to.len().min(65536), 0u8)?;
+            while !to.is_empty() {
+                let chunk = to.len().min(kbuf.len());
+                let n = read_fn(
+                    core::ptr::from_ref(file).cast::<HkFile>(),
+                    pos + total as u64,
+                    kbuf.as_mut_ptr(),
+                    chunk,
+                );
+                if n < 0 {
+                    if total > 0 {
+                        break;
+                    }
+                    return Err(errno_to_err(n as i32));
+                }
+                let got = (n as usize).min(chunk);
+                if got == 0 {
+                    break;
+                }
+                let copied = to.copy_to(&kbuf[..got])?;
+                total += copied;
+                if copied < got || got < chunk {
+                    break;
+                }
+            }
+            if at.is_none() {
+                file.advance_pos(total as u64);
+            }
+            return Ok(total);
+        }
         let n = if fs.ops.can_odirect != 0
             && flags.contains(RwFlags::DIRECT)
             && to.pinnable()
@@ -1383,6 +1421,35 @@ impl FileOps for ModFileOps {
         }
         crate::fs::file::generic_file_write_iter(file, from, at, flags, |inode, from, pos| {
             let fs = fs_of_inode(inode).ok_or(KernelError::Io)?;
+            if let Some(write_fn) = fs.ops.write_file {
+                let mut total = 0usize;
+                let mut kbuf = crate::util::kmem::try_vec(from.len().min(65536), 0u8)?;
+                while !from.is_empty() {
+                    let chunk = from.len().min(kbuf.len());
+                    let got = from.copy_from(&mut kbuf[..chunk])?;
+                    if got == 0 {
+                        break;
+                    }
+                    let n = write_fn(
+                        core::ptr::from_ref(file).cast::<HkFile>(),
+                        pos + total as u64,
+                        kbuf.as_ptr(),
+                        got,
+                    );
+                    if n < 0 {
+                        if total > 0 {
+                            break;
+                        }
+                        return Err(errno_to_err(n as i32));
+                    }
+                    let written = (n as usize).min(got);
+                    total += written;
+                    if written < got {
+                        break;
+                    }
+                }
+                return Ok(total);
+            }
             if fs.ops.can_odirect != 0
                 && flags.contains(RwFlags::DIRECT)
                 && from.pinnable()
@@ -1439,39 +1506,57 @@ fn mod_kill_block_super(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>)
     crate::sync::rcu::synchronize();
 }
 
+fn mod_kill_anon_super(sb: &SuperBlock, g: crate::fs::superblock::SbUmount<'_>) {
+    kill_anon_super(sb, g);
+    unregister_sb_dops(sb);
+    crate::sync::rcu::synchronize();
+}
+
+fn mod_fs_fill(fs: &ModuleFs, fc: &FsContext<'_>, sb: &Arc<SuperBlock>) -> Result<(), KernelError> {
+    if fs.has_d_revalidate_rcu {
+        sb.set_d_op(&MOD_DENTRY_OPS_RCU);
+    } else if fs.has_d_revalidate {
+        sb.set_d_op(&MOD_DENTRY_OPS);
+    } else if fs.has_d_ops {
+        sb.set_d_op(&MOD_DENTRY_OPS_NOREVAL);
+    }
+    let mut source = Vec::new();
+    source
+        .try_reserve_exact(fc.source.len())
+        .map_err(|_| KernelError::OutOfMemory)?;
+    source.extend_from_slice(fc.source);
+    let sb_data = try_arc(ModuleSbData {
+        sb: Arc::downgrade(sb),
+        source,
+        data: spin::Once::new(),
+    })?;
+    sb.set_fs_info(FsInfo::new(sb_data)?);
+    if fs.has_d_ops {
+        register_sb_dops(sb, fs.ops.d_ops)?;
+    }
+    let rc = (fs.ops.fill_super)(
+        core::ptr::from_ref(&**sb).cast::<HkSb>(),
+        fc.data.as_ptr(),
+        fc.data.len(),
+    );
+    if rc != 0 {
+        if fs.has_d_ops {
+            unregister_sb_dops(sb);
+        }
+        sb.kill_fs_info_rcu();
+        return errno_to_result(rc);
+    }
+    Ok(())
+}
+
 fn mod_fs_mount(fc: &FsContext<'_>) -> Result<SbLocked, KernelError> {
     let fs = fc.fs_type.mod_fs.as_deref().ok_or(KernelError::NoDevice)?;
     let s_op = fs.s_ops();
-    get_tree_bdev(fc, s_op, |sb| {
-        if fs.has_d_revalidate_rcu {
-            sb.set_d_op(&MOD_DENTRY_OPS_RCU);
-        } else if fs.has_d_revalidate {
-            sb.set_d_op(&MOD_DENTRY_OPS);
-        } else if fs.has_d_ops {
-            sb.set_d_op(&MOD_DENTRY_OPS_NOREVAL);
-        }
-        let sb_data = try_arc(ModuleSbData {
-            sb: Arc::downgrade(sb),
-            data: spin::Once::new(),
-        })?;
-        sb.set_fs_info(FsInfo::new(sb_data)?);
-        if fs.has_d_ops {
-            register_sb_dops(sb, fs.ops.d_ops)?;
-        }
-        let rc = (fs.ops.fill_super)(
-            core::ptr::from_ref(&**sb).cast::<HkSb>(),
-            fc.data.as_ptr(),
-            fc.data.len(),
-        );
-        if rc != 0 {
-            if fs.has_d_ops {
-                unregister_sb_dops(sb);
-            }
-            sb.kill_fs_info_rcu();
-            return errno_to_result(rc);
-        }
-        Ok(())
-    })
+    if fs.ops.fs_flags & super::super::fs_abi::FS_REQUIRES_DEV != 0 {
+        get_tree_bdev(fc, s_op, |sb| mod_fs_fill(fs, fc, sb))
+    } else {
+        get_tree_nodev(fc, s_op, |sb| mod_fs_fill(fs, fc, sb))
+    }
 }
 
 /// Register a module filesystem and return an opaque handle for `unregister`.
@@ -1505,11 +1590,16 @@ pub(super) fn register_mod_fs(
         has_d_revalidate,
         has_d_revalidate_rcu,
     })?;
+    let kill_sb = if ops.fs_flags & super::super::fs_abi::FS_REQUIRES_DEV != 0 {
+        mod_kill_block_super
+    } else {
+        mod_kill_anon_super
+    };
     let fs_type = try_arc(FileSystemType {
         name: Cow::Owned(name_buf),
         fs_flags: ops.fs_flags,
         mount: mod_fs_mount,
-        kill_sb: mod_kill_block_super,
+        kill_sb,
         owner,
         mod_fs: Some(mfs),
         fs_supers: FsSupers::new(ArcList::new()),

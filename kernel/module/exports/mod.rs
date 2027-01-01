@@ -24,6 +24,7 @@ pub(super) mod sync;
 pub(super) mod task;
 pub(super) mod time;
 pub(super) mod tty;
+pub(super) mod vfs;
 
 use alloc::boxed::Box;
 use alloc::string::String;

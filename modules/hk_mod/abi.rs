@@ -9,3 +9,4 @@ pub use hk_abi::fs::*;
 
 hk_abi::hk_syms_blk_fs!(@extern_imports);
 hk_abi::hk_syms_fs!(@extern_imports);
+hk_abi::hk_syms_vfs!(@extern_imports);

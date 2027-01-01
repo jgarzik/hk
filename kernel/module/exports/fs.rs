@@ -96,6 +96,27 @@ pub unsafe extern "C" fn hk_sb_fs_info(sb: *const HkSb) -> *mut c_void {
 }
 export_symbol!(hk_sb_fs_info);
 
+/// Copy the mount source string (e.g. `10.0.2.100:/`) into `buf[..cap]`.
+/// Returns total source length in bytes.
+///
+/// # Safety
+/// `sb` must be valid; `buf[..cap]` writable if `cap > 0`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn hk_sb_source(sb: *const HkSb, buf: *mut u8, cap: usize) -> usize {
+    // SAFETY: caller contract.
+    let Some(msd) = mod_sb_data(unsafe { sb_ref(sb) }) else {
+        return 0;
+    };
+    let src = msd.source();
+    let n = src.len().min(cap);
+    if n > 0 && !buf.is_null() {
+        // SAFETY: `buf[..n]` is writable per caller contract.
+        unsafe { core::ptr::copy_nonoverlapping(src.as_ptr(), buf, n) };
+    }
+    src.len()
+}
+export_symbol!(hk_sb_source);
+
 /// Borrow `sb`'s backing block device as `*const HkBdev` (null if none).
 ///
 /// # Safety

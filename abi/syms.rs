@@ -171,6 +171,7 @@ macro_rules! hk_syms_fs {
             unsafe fn hk_unregister_fs(handle: *mut $crate::fs::HkFsHandle) -> i32;
             unsafe fn hk_sb_set_fs_info(sb: *const $crate::fs::HkSb, data: *mut core::ffi::c_void, drop_fn: Option<extern "C" fn(*mut core::ffi::c_void)>) -> i32;
             unsafe fn hk_sb_fs_info(sb: *const $crate::fs::HkSb) -> *mut core::ffi::c_void;
+            unsafe fn hk_sb_source(sb: *const $crate::fs::HkSb, buf: *mut u8, cap: usize) -> usize;
             unsafe fn hk_sb_bdev(sb: *const $crate::fs::HkSb) -> *const $crate::fs::HkBdev;
             unsafe fn hk_sb_set_root(sb: *const $crate::fs::HkSb, root_inode: *mut $crate::fs::HkInode) -> i32;
             unsafe fn hk_sb_alloc_ino(sb: *const $crate::fs::HkSb) -> u64;
@@ -660,6 +661,37 @@ macro_rules! hk_syms_drv_drm {
     };
 }
 
+/// Exported VFS path/file/dir helpers from `kernel/module/exports/vfs.rs` (21 symbols).
+#[macro_export]
+macro_rules! hk_syms_vfs {
+    ($($mode:tt)+) => {
+        $crate::__hk_syms_expand! {
+            $($mode)+;
+            unsafe fn hk_vfs_lookup_path(path: *const u8, len: usize, follow: bool, err_out: *mut i32) -> *mut $crate::fs::HkVfsPath;
+            unsafe fn hk_vfs_lookup_child(parent: *const $crate::fs::HkVfsPath, name: *const u8, len: usize, err_out: *mut i32) -> *mut $crate::fs::HkVfsPath;
+            unsafe fn hk_vfs_path_clone(path: *const $crate::fs::HkVfsPath) -> *mut $crate::fs::HkVfsPath;
+            unsafe fn hk_vfs_path_put(path: *mut $crate::fs::HkVfsPath);
+            unsafe fn hk_vfs_path_stat(path: *const $crate::fs::HkVfsPath, out: *mut $crate::fs::HkVfsStat) -> i32;
+            unsafe fn hk_vfs_read_file(path: *const $crate::fs::HkVfsPath, pos: u64, dst: *mut u8, len: usize) -> isize;
+            unsafe fn hk_vfs_write_file(path: *const $crate::fs::HkVfsPath, pos: u64, src: *const u8, len: usize, trunc: bool) -> isize;
+            unsafe fn hk_vfs_create(dir: *const $crate::fs::HkVfsPath, name: *const u8, len: usize, mode: u16, err_out: *mut i32) -> *mut $crate::fs::HkVfsPath;
+            unsafe fn hk_vfs_mkdir(dir: *const $crate::fs::HkVfsPath, name: *const u8, len: usize, mode: u16, err_out: *mut i32) -> *mut $crate::fs::HkVfsPath;
+            unsafe fn hk_vfs_mknod(dir: *const $crate::fs::HkVfsPath, name: *const u8, len: usize, mode: u16, rdev: u64, err_out: *mut i32) -> *mut $crate::fs::HkVfsPath;
+            unsafe fn hk_vfs_symlink(dir: *const $crate::fs::HkVfsPath, name: *const u8, len: usize, target: *const u8, target_len: usize, err_out: *mut i32) -> *mut $crate::fs::HkVfsPath;
+            unsafe fn hk_vfs_readlink(path: *const $crate::fs::HkVfsPath, buf: *mut u8, cap: usize) -> isize;
+            unsafe fn hk_vfs_unlink(dir: *const $crate::fs::HkVfsPath, name: *const u8, len: usize) -> i32;
+            unsafe fn hk_vfs_rmdir(dir: *const $crate::fs::HkVfsPath, name: *const u8, len: usize) -> i32;
+            unsafe fn hk_vfs_rename(old_dir: *const $crate::fs::HkVfsPath, old_name: *const u8, old_len: usize, new_dir: *const $crate::fs::HkVfsPath, new_name: *const u8, new_len: usize, flags: u32) -> i32;
+            unsafe fn hk_vfs_setattr(path: *const $crate::fs::HkVfsPath, attr: *const $crate::fs::HkIattr) -> i32;
+            unsafe fn hk_vfs_getxattr(path: *const $crate::fs::HkVfsPath, name: *const u8, name_len: usize, val: *mut u8, val_len: usize) -> isize;
+            unsafe fn hk_vfs_setxattr(path: *const $crate::fs::HkVfsPath, name: *const u8, name_len: usize, val: *const u8, val_len: usize, flags: u32) -> i32;
+            unsafe fn hk_vfs_listxattr(path: *const $crate::fs::HkVfsPath, buf: *mut u8, buf_len: usize) -> isize;
+            unsafe fn hk_vfs_removexattr(path: *const $crate::fs::HkVfsPath, name: *const u8, name_len: usize) -> i32;
+            unsafe fn hk_vfs_readdir(path: *const $crate::fs::HkVfsPath, cb: $crate::fs::HkVfsReaddirCb, ctx: *mut core::ffi::c_void) -> i32;
+        }
+    };
+}
+
 /// Convenience macro emitting `unsafe extern "C"` imports for all driver and
 /// firmware symbols imported by `modules/hk_mod/drv_abi.rs`.
 #[macro_export]
@@ -691,6 +723,7 @@ pub const HK_IMPORTED_SYM_COUNT: usize = crate::hk_syms_core!(@count)
     + crate::hk_syms_firmware!(@count)
     + crate::hk_syms_blk_fs!(@count)
     + crate::hk_syms_fs!(@count)
+    + crate::hk_syms_vfs!(@count)
     + crate::hk_syms_drv_core!(@count)
     + crate::hk_syms_drv_sync!(@count)
     + crate::hk_syms_drv_task!(@count)
@@ -719,7 +752,7 @@ mod tests {
 
     #[test]
     fn symbol_counts() {
-        assert_eq!(HK_IMPORTED_SYM_COUNT, 381);
-        assert_eq!(HK_VERIFIED_SYM_COUNT, 382);
+        assert_eq!(HK_IMPORTED_SYM_COUNT, 403);
+        assert_eq!(HK_VERIFIED_SYM_COUNT, 404);
     }
 }
