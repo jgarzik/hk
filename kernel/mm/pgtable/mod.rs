@@ -460,6 +460,13 @@ pub(crate) fn detach_user(mm: &Mm, map: &mut VmaMap) -> UserTables {
     unsafe { walker::detach_user::<CurrentArch>(mm.pgd()) }
 }
 
+/// The struct page of the table frame `table`, as a page table's
+pub(crate) fn table_page(table: u64) -> crate::mm::alloc::page::PgtablePage<'static> {
+    phys_to_page(crate::mm::PhysAddr::new(table))
+        .expect("page table outside RAM")
+        .as_pgtable()
+}
+
 /// Fill the PTE table `pt` with the 512 4KB entries of the 2MB entry `pmd`.
 ///
 /// # Safety

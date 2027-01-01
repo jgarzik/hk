@@ -1037,8 +1037,8 @@ impl<'a> LruPage<'a> {
 }
 
 /// Page-table page view of a [`Page`]: owns the split PTE lock word (`ptl`)
-/// and THP deposited PTE-table list links (`private` head on PMD page, `next`
-/// link on deposited PTE pages).
+/// and table list links (`private` heads a PMD page's deposited PTE tables,
+/// `next` links a deposited or a detached table).
 #[derive(Clone, Copy)]
 pub(crate) struct PgtablePage<'a>(&'a Page);
 
@@ -1067,15 +1067,16 @@ impl<'a> PgtablePage<'a> {
         self.0.private.swap(0, Ordering::Relaxed)
     }
 
-    /// Set the next link (`pfn + 1`) on a deposited PTE-table page.
+    /// Set the next link (`pfn + 1`) of a table on a list: deposited, or
+    /// detached and waiting to be freed (`pgtable::TableList`).
     #[inline]
-    pub(crate) fn set_deposit_next(self, val: u64) {
+    pub(crate) fn set_next_table(self, val: u64) {
         self.0.next.store(val, Ordering::Relaxed);
     }
 
-    /// Atomically take and clear the next link on a deposited PTE-table page.
+    /// Take and clear the next link of a table on a list.
     #[inline]
-    pub(crate) fn take_deposit_next(self) -> u64 {
+    pub(crate) fn take_next_table(self) -> u64 {
         self.0.next.swap(0, Ordering::Relaxed)
     }
 }
@@ -1312,8 +1313,8 @@ mod tests {
         assert_eq!(pt.deposit_head(), 42);
         assert_eq!(pt.take_deposit_head(), 42);
         assert_eq!(pt.deposit_head(), 0);
-        pt.set_deposit_next(99);
-        assert_eq!(pt.take_deposit_next(), 99);
-        assert_eq!(pt.take_deposit_next(), 0);
+        pt.set_next_table(99);
+        assert_eq!(pt.take_next_table(), 99);
+        assert_eq!(pt.take_next_table(), 0);
     }
 }

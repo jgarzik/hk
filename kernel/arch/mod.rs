@@ -617,6 +617,18 @@ pub trait UserPteOps: Sized {
         drop(unsafe { crate::mm::alloc::folio::OwnedFrame::from_raw_u64(phys) });
     }
 
+    /// Link the detached table `phys` to the one before it on a list
+    /// (`pgtable::TableList`), `next` as [`Self::take_next_table`]
+    /// returns it.
+    fn set_next_table(phys: u64, next: u64) {
+        crate::mm::pgtable::table_page(phys).set_next_table(next);
+    }
+
+    /// Take the link that [`Self::set_next_table`] stored with `phys`.
+    fn take_next_table(phys: u64) -> u64 {
+        crate::mm::pgtable::table_page(phys).take_next_table()
+    }
+
     /// Free any page tables deposited for 2MB splits on the PMD table `phys`.
     fn free_pmd_deposits(phys: u64) {
         crate::mm::vma::huge_page::free_deposits(phys);

@@ -15,6 +15,7 @@
 
 use super::UserTables;
 use super::tlb::{self, PMD_SHIFT};
+use super::walker::TableList;
 use crate::arch::Leaf;
 use crate::mm::{Mm, PAGE_SHIFT, PAGE_SIZE};
 use crate::util::kmem::KVec;
@@ -84,7 +85,7 @@ pub struct Gather<'a> {
     tables: Option<UserTables>,
     /// Emptied page-table frames unlinked by munmap, freed after the
     /// flush (Linux tlb_remove_table)
-    table_frames: alloc::vec::Vec<u64>,
+    table_frames: TableList,
 }
 
 impl<'a> Gather<'a> {
@@ -100,7 +101,7 @@ impl<'a> Gather<'a> {
             batches: alloc::vec::Vec::new(),
             active: 0,
             tables: None,
-            table_frames: alloc::vec::Vec::new(),
+            table_frames: TableList::new(),
         }
     }
 
@@ -149,7 +150,8 @@ impl<'a> Gather<'a> {
     pub unsafe fn remove_table(&mut self, va: u64, size: u64, phys: u64) {
         self.freed_tables = true;
         self.range.add(va, size, PMD_SHIFT);
-        self.table_frames.push(phys);
+        // SAFETY: the caller's guarantee
+        unsafe { self.table_frames.push(phys) };
     }
 
     fn push(&mut self, leaf: Leaf) {
@@ -212,10 +214,11 @@ impl<'a> Gather<'a> {
     /// tlb_flush_mmu)
     pub fn flush(&mut self) {
         let r = core::mem::replace(&mut self.range, FlushRange::EMPTY);
+        let freed_tables = core::mem::take(&mut self.freed_tables);
         if self.full {
             tlb::flush_tlb_mm(self.mm);
         } else if !r.is_empty() {
-            tlb::flush_tlb_mm_range(self.mm, r.start, r.end, r.shift, self.freed_tables);
+            tlb::flush_tlb_mm_range(self.mm, r.start, r.end, r.shift, freed_tables);
         }
         // Linux tlb_batch_pages_flush: every batch from the local one,
         // then the first active again
@@ -229,7 +232,7 @@ impl<'a> Gather<'a> {
             }
         }
         self.active = 0;
-        for t in self.table_frames.drain(..) {
+        while let Some(t) = self.table_frames.pop() {
             // SAFETY: a table frame given to `remove_table` (its
             // contract: unlinked, ours), freed once as it leaves the
             // list, after the flush above dropped every cached walk
