@@ -400,6 +400,11 @@ fn huge_fault(
     let pmdp = t.pmd(addr)?;
     let pmd = pmdp.get();
     if paging::pmd_huge(pmd) {
+        if !paging::pte_young(pmd) {
+            // Access Flag fault (arm64, AF cleared by MADV_COLD)
+            pmdp.mkyoung(&crate::mm::pgtable::ptl::pt_lock(mm));
+            return Some(Ok(()));
+        }
         if access == Access::Write && !paging::pte_write(pmd) {
             // Write-protected huge page: split, then fault on the 4KB
             // page; a racing fault may have split (or unmapped) it

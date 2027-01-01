@@ -18,7 +18,9 @@ use super::uapi::{
     MADV_REMOVE, MADV_SEQUENTIAL, MADV_WILLNEED, MADV_WIPEONFORK,
 };
 use super::{VmFlags, Vma};
+use crate::mm::alloc::page::Page;
 use crate::mm::pgtable::PgTables;
+use crate::mm::pgtable::gather::Gather;
 use crate::mm::{Mm, VmaMap, offset_in_page, page_align};
 use crate::sync::{RwSemReadGuard, RwSemWriteGuard};
 use crate::util::error::{KernelError, KernelResult};
@@ -242,7 +244,8 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
 
 /// MADV_COLD (deactivate) or MADV_PAGEOUT (reclaim) the anonymous, shmem, or
 /// caller-writable file pages of [start, end) that this mapping alone maps
-/// (Linux madvise_cold_or_pageout_pte_range), mm lock held for reading: 2MB
+/// (Linux madvise_cold_or_pageout_pte_range), mm lock held for reading. Each
+/// counts as not referenced, and for COLD its entry as not accessed: 2MB
 /// pages are split first, the pages taken off the LRU under each
 /// table's PTE lock, then reclaimed with no spinlock held (the swap
 /// writes sleep), one table's worth at a time like Linux's per-PMD
@@ -272,6 +275,7 @@ fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64,
     crate::mm::reclaim::lru::lru_add_drain_all();
     let mut w = Cold {
         mm: owner,
+        tlb: (!pageout).then(|| Gather::new(owner)),
         pageout,
         anon_only: pageout && !file_ok,
         has_swap,
@@ -288,6 +292,9 @@ const PTRS_PER_PTE: usize = 512;
 /// in room reserved before its PTE lock
 struct Cold<'a> {
     mm: &'a Mm,
+    /// MADV_COLD: the entries made old, flushed at the end, so that the
+    /// next access to a page shows again
+    tlb: Option<Gather<'a>>,
     pageout: bool,
     /// Linux `pageout_anon_only_filter`: skip non-anon (shared/file/shmem)
     /// pages when the caller lacks write/owner access to the backing file.
@@ -324,16 +331,28 @@ impl crate::mm::pgtable::pagewalk::PteWalk for Cold<'_> {
     fn huge(
         &mut self,
         pmd: crate::mm::pgtable::Pmd<'_>,
-        _: u64,
-        _: u64,
+        addr: u64,
+        end: u64,
     ) -> Result<bool, Self::Err> {
+        // A 2MB page is never shared, and on no LRU list
+        if let Some(tlb) = &mut self.tlb
+            && end - addr == super::huge_page::HUGE_PAGE_SIZE
+        {
+            return Ok(cold_huge(tlb, pmd));
+        }
         let _ = super::huge_page::split_huge_pmd(self.mm, pmd);
         Ok(false)
     }
 
-    fn pte(&mut self, e: &AtomicU64, _: u64) -> Result<(), Self::Err> {
-        if let Some(phys) = own_page(e, self.anon_only, self.pageout, self.has_swap) {
-            if !self.pageout {
+    fn pte(&mut self, e: &AtomicU64, addr: u64) -> Result<(), Self::Err> {
+        if let Some((pte, pg)) = own_page(e, self.anon_only, self.pageout, self.has_swap) {
+            let phys = crate::arch::paging::pte_addr(pte);
+            // Not used lately, whatever reclaim saw before
+            pg.test_clear_referenced();
+            if let Some(tlb) = &mut self.tlb {
+                if super::rmap::clear_young_one(e, pte, phys) {
+                    tlb.flush_page(addr);
+                }
                 crate::mm::reclaim::lru::deactivate(phys);
             } else if self.pages.len() < self.pages.capacity()
                 && crate::mm::reclaim::lru::isolate(phys)
@@ -346,33 +365,55 @@ impl crate::mm::pgtable::pagewalk::PteWalk for Cold<'_> {
     }
 }
 
-/// The anonymous, shmem, or LRU file page the entry `e` maps, if no other PTE
-/// maps it (Linux skips shared folios: folio_maybe_mapped_shared), PTE lock held
-fn own_page(e: &AtomicU64, anon_only: bool, pageout: bool, has_swap: bool) -> Option<u64> {
+/// MADV_COLD of the whole 2MB page `pmd` maps, which stays one: its entry
+/// and page are not accessed any more. False if it maps none by now.
+fn cold_huge(tlb: &mut Gather<'_>, pmd: crate::mm::pgtable::Pmd<'_>) -> bool {
+    let l = crate::mm::pgtable::ptl::pt_lock(tlb.mm());
+    let Some(frame) = pmd.huge_frame() else {
+        return false;
+    };
+    if pmd.test_clear_young(&l) {
+        tlb.flush_huge(pmd.addr());
+    }
+    if let Some(pg) = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(frame)) {
+        pg.test_clear_referenced();
+    }
+    true
+}
+
+/// What the entry `e` holds and the anonymous, shmem, or LRU file page it
+/// maps, if no other PTE maps it (Linux skips shared folios:
+/// folio_maybe_mapped_shared), PTE lock held
+fn own_page(
+    e: &AtomicU64,
+    anon_only: bool,
+    pageout: bool,
+    has_swap: bool,
+) -> Option<(u64, &'static Page)> {
     use crate::arch::paging;
     let pte = e.load(Ordering::Acquire);
     if !paging::pte_present(pte) {
         return None;
     }
     let phys = paging::pte_addr(pte);
-    crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys))
-        .filter(|pg| {
-            if pg.mapcount() != 1 {
-                return false;
-            }
-            if pg.is_anon() {
-                return !pageout || has_swap;
-            }
-            if anon_only {
-                return false;
-            }
-            if pg.is_swapbacked() {
-                !pageout || has_swap
-            } else {
-                pg.is_on_lru()
-            }
-        })
-        .map(|_| phys)
+    let page = crate::mm::alloc::sparse::phys_to_page(crate::mm::PhysAddr::new(phys));
+    let own = page.filter(|pg| {
+        if pg.mapcount() != 1 {
+            return false;
+        }
+        if pg.is_anon() {
+            return !pageout || has_swap;
+        }
+        if anon_only {
+            return false;
+        }
+        if pg.is_swapbacked() {
+            !pageout || has_swap
+        } else {
+            pg.is_on_lru()
+        }
+    });
+    own.map(|pg| (pte, pg))
 }
 
 /// MADV_DONTNEED / MADV_FREE (Linux madvise_dontneed_free): not on
@@ -391,12 +432,7 @@ fn dontneed(
     }
     // Under the mm lock held for reading: a racing fault may map a page
     // again (the page-table locks order it before or after the zap)
-    super::memory::zap_range(
-        &mut crate::mm::pgtable::gather::Gather::new(owner),
-        t,
-        start,
-        end,
-    );
+    super::memory::zap_range(&mut Gather::new(owner), t, start, end);
     Ok(())
 }
 

@@ -416,18 +416,40 @@ impl Pmd<'_> {
     }
 
     /// Make its 2MB page writable or not and executable or not, under
-    /// the page_table_lock `l` (Linux change_huge_pmd). A
-    /// compare-and-swap: the MMU may set accessed/dirty bits meanwhile.
+    /// the page_table_lock `l` (Linux change_huge_pmd).
     /// Returns whether the caller is to flush it from the TLB: not if it
     /// maps no 2MB page.
     pub(super) fn set_prot(&self, l: &PtLock<'_>, writable: bool, executable: bool) -> bool {
-        assert_eq!(l.pgd(), self.pgd, "page_table_lock of another mm");
         let change = |v| paging::pmd_mkprot(v, writable, executable);
+        self.change_huge(l, change)
+            .is_some_and(|old| paging::pte_needs_flush(old, change(old)))
+    }
+
+    /// Mark its 2MB page as accessed, under the page_table_lock `l`
+    /// (Linux huge_pmd_set_accessed). An entry that is not young is in
+    /// no TLB, so there is nothing to flush.
+    pub(super) fn mkyoung(&self, l: &PtLock<'_>) {
+        self.change_huge(l, paging::pte_mkyoung);
+    }
+
+    /// Mark its 2MB page as not accessed, under the page_table_lock `l`
+    /// (Linux pmdp_test_and_clear_young): whether it was accessed. Until
+    /// the caller flushes it from the TLB, an access may not show.
+    pub(super) fn test_clear_young(&self, l: &PtLock<'_>) -> bool {
+        self.change_huge(l, paging::pte_mkold)
+            .is_some_and(paging::pte_young)
+    }
+
+    /// Put `change` of the entry in its place, under the page_table_lock
+    /// `l`: the value replaced, None if it maps no 2MB page. A
+    /// compare-and-swap: the MMU may set accessed/dirty bits meanwhile.
+    fn change_huge(&self, l: &PtLock<'_>, change: impl Fn(u64) -> u64) -> Option<u64> {
+        assert_eq!(l.pgd(), self.pgd, "page_table_lock of another mm");
         self.slot
             .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 paging::pmd_huge(v).then(|| change(v))
             })
-            .is_ok_and(|old| paging::pte_needs_flush(old, change(old)))
+            .ok()
     }
 
     /// Install the filled PTE table `pt` in the entry, emptied (and
