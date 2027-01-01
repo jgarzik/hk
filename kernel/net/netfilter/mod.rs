@@ -8,16 +8,16 @@
 //!
 //! ## Locking
 //!
-//! - `NF_HOOKS`: `SpinRwLock<Vec<NfHookEntry>>`, thread context only (softnet
-//!   RX and socket TX read-lock; module init/exit write-lock). Never taken in
-//!   hardirq; hook callbacks must not take `NF_HOOKS` recursively.
-//! - `HOOK_COUNT`: `AtomicU32` fast-path counter checked with `Relaxed` load
+//! - `NF_HOOKS`: `SpinRwLock<HookTable>` (fixed-capacity inline array, zero
+//!   heap allocations), thread context only (softnet RX and socket TX read-lock;
+//!   module init/exit write-lock). Never taken in hardirq; hook callbacks must
+//!   not take `NF_HOOKS` recursively.
+//! - `HOOK_COUNT`: `AtomicU32` fast-path counter checked with `Acquire` load
 //!   so packets bypass `NF_HOOKS` completely when no hooks are registered.
 
 pub mod netlink;
 
 use alloc::boxed::Box;
-use alloc::vec::Vec;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -75,9 +75,38 @@ unsafe impl Send for NfHookEntry {}
 // SAFETY: hook callbacks are reentrant across softnet/TX threads.
 unsafe impl Sync for NfHookEntry {}
 
+const MAX_NF_HOOKS: usize = 64;
+
+const EMPTY_HOOK: NfHookEntry = NfHookEntry {
+    id: 0,
+    pf: 0,
+    hook: 0,
+    priority: 0,
+    func: dummy_hook,
+    ctx: core::ptr::null_mut(),
+};
+
+struct HookTable {
+    entries: [NfHookEntry; MAX_NF_HOOKS],
+    len: usize,
+}
+
+impl HookTable {
+    const fn new() -> Self {
+        Self {
+            entries: [EMPTY_HOOK; MAX_NF_HOOKS],
+            len: 0,
+        }
+    }
+
+    fn as_slice(&self) -> &[NfHookEntry] {
+        &self.entries[..self.len]
+    }
+}
+
 static HOOK_COUNT: AtomicU32 = AtomicU32::new(0);
 static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
-static NF_HOOKS: SpinRwLock<Vec<NfHookEntry>> = SpinRwLock::new(Vec::new());
+static NF_HOOKS: SpinRwLock<HookTable> = SpinRwLock::new(HookTable::new());
 
 /// Register a Netfilter hook sorted by `(pf, hook, priority)`.
 /// Returns a unique hook id for [`unregister_hook`].
@@ -98,12 +127,19 @@ pub fn register_hook(
         ctx,
     };
     let mut hooks = NF_HOOKS.write();
-    hooks.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    if hooks.len >= MAX_NF_HOOKS {
+        return Err(KernelError::NoSpace);
+    }
     let pos = hooks
+        .as_slice()
         .iter()
         .position(|h| h.priority > priority)
-        .unwrap_or(hooks.len());
-    hooks.insert(pos, entry);
+        .unwrap_or(hooks.len);
+    for i in (pos..hooks.len).rev() {
+        hooks.entries[i + 1] = hooks.entries[i];
+    }
+    hooks.entries[pos] = entry;
+    hooks.len += 1;
     HOOK_COUNT.fetch_add(1, Ordering::Release);
     Ok(id)
 }
@@ -111,10 +147,15 @@ pub fn register_hook(
 /// Unregister a Netfilter hook previously registered via [`register_hook`].
 pub fn unregister_hook(id: u64) -> bool {
     let mut hooks = NF_HOOKS.write();
-    let Some(pos) = hooks.iter().position(|h| h.id == id) else {
+    let Some(pos) = hooks.as_slice().iter().position(|h| h.id == id) else {
         return false;
     };
-    hooks.remove(pos);
+    for i in pos..hooks.len - 1 {
+        hooks.entries[i] = hooks.entries[i + 1];
+    }
+    hooks.len -= 1;
+    let tail = hooks.len;
+    hooks.entries[tail] = EMPTY_HOOK;
     HOOK_COUNT.fetch_sub(1, Ordering::Release);
     true
 }
@@ -148,7 +189,7 @@ pub fn nf_hook_mut(state: &NfHookState<'_>, skb: &mut SkBuff) -> u32 {
     {
         let hooks = NF_HOOKS.read();
         let match_inet = state.pf == NFPROTO_IPV4 || state.pf == NFPROTO_IPV6;
-        for h in hooks.iter() {
+        for h in hooks.as_slice() {
             if h.hook == state.hook
                 && (h.pf == state.pf || (match_inet && h.pf == NFPROTO_INET))
                 && count < matched.len()

@@ -246,6 +246,11 @@ impl<T: Send> ModuleSlot<T> {
         drop(old);
     }
 
+    /// Borrow the stored state briefly under the internal spinlock.
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> Option<R> {
+        self.with_lock(|slot| slot.as_ref().map(f))
+    }
+
     /// Take and drop the stored module registration state outside the lock.
     pub fn clear(&self) {
         let old = self.with_lock(Option::take);

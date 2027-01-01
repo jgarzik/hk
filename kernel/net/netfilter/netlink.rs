@@ -19,7 +19,7 @@ use crate::net::netlink::ack::ack;
 use crate::net::netlink::attr::{Hdr, NLMSG_HDRLEN, align};
 use crate::net::netlink::{ExtAck, NlSock};
 use crate::net::unix::scm::Creds;
-use crate::sync::SpinRwLock;
+use crate::sync::RwSem;
 use crate::task::CAP_NET_ADMIN;
 use crate::util::error::KernelError;
 
@@ -57,7 +57,7 @@ unsafe impl Send for SubsysEntry {}
 // SAFETY: handlers synchronize internally.
 unsafe impl Sync for SubsysEntry {}
 
-static SUBSYS_TABLE: SpinRwLock<Vec<SubsysEntry>> = SpinRwLock::new(Vec::new());
+static SUBSYS_TABLE: RwSem<Vec<SubsysEntry>> = RwSem::new(Vec::new());
 
 /// Register a `NETLINK_NETFILTER` subsystem handler (`subsys_id`, e.g. 10 for `nf_tables`).
 pub fn register_subsys(

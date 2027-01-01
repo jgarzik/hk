@@ -897,7 +897,7 @@ static CORE_INIT_CTLS: &[NetCtl] = &[
 static NET_TABLES: SpinRwLock<[Option<&'static [NetCtl]>; 8]> = SpinRwLock::new([None; 8]);
 static INIT_TABLES: SpinRwLock<[Option<&'static [NetCtl]>; 8]> = SpinRwLock::new([None; 8]);
 static DEV_DIR_TABLE: SpinRwLock<[Option<&'static DevDir>; 8]> = SpinRwLock::new([None; 8]);
-static DYN_NET_CTLS: SpinRwLock<Vec<Arc<DynNetCtl>>> = SpinRwLock::new(Vec::new());
+static DYN_NET_CTLS: crate::sync::RwSem<Vec<Arc<DynNetCtl>>> = crate::sync::RwSem::new(Vec::new());
 
 /// Register a dynamic integer sysctl under `/proc/sys/net/...` (e.g.
 /// `"net/bridge/bridge-nf-call-iptables"`).

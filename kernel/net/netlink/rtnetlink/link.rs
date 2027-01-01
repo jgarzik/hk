@@ -126,8 +126,7 @@ unsafe impl Send for DynLinkOps {}
 // SAFETY: callbacks synchronize internally under RTNL.
 unsafe impl Sync for DynLinkOps {}
 
-static RTNL_LINK_OPS: crate::sync::SpinRwLock<Vec<DynLinkOps>> =
-    crate::sync::SpinRwLock::new(Vec::new());
+static RTNL_LINK_OPS: crate::sync::RwSem<Vec<DynLinkOps>> = crate::sync::RwSem::new(Vec::new());
 
 /// Register dynamic RTNL link operations for `kind` (e.g. `"bridge"`, `"vxlan"`, `"wireguard"`).
 pub fn register_link_ops(
