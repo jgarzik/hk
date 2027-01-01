@@ -17,6 +17,11 @@ pub fn cpu() {
     fs_base::run_tests();
 }
 
+/// Fast Ring 0 subset for `hk.r0_test` (FP/SIMD context-switch & migration).
+pub fn r0_tests() {
+    fpu::run_tests();
+}
+
 pub fn thread_state() {
     tls::run_tests();
 }

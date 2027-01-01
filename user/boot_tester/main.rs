@@ -147,12 +147,13 @@ fn cmdline_has(flag: &[u8]) -> bool {
 }
 
 /// Fast Ring 0 verification subset (`hk.r0_test` on the kernel command line):
-/// exercises fault/trap/exception, uaccess, seccomp entry, and prctl/CR4.TSD
-/// in a few seconds for rapid Ring 0 mutation testing (`tools/mutants.py`).
+/// exercises fault/trap/exception, uaccess, seccomp entry, prctl/CR4.TSD, and
+/// FP/SIMD context-switch preservation in a few seconds for rapid Ring 0 tests.
 fn run_r0_tests() {
     signal::r0_tests();
     io::r0_tests();
     process::r0_tests();
+    arch::r0_tests();
 }
 
 /// Init-only checks precede stress and driver lifecycle tests. Keep disk

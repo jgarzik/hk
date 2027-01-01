@@ -27,8 +27,8 @@ pub fn local_flush_one(va: u64) {
     unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
 }
 
-/// Invalidate every translation of this CPU (CR3 reload; no global
-/// pages)
+/// Invalidate every non-global translation of this CPU (CR3 reload;
+/// permanent `PAGE_GLOBAL` kernel image and direct-map entries remain warm)
 #[inline]
 pub fn local_flush_all() {
     // SAFETY: reloads the current table

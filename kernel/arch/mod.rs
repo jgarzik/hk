@@ -1145,6 +1145,31 @@ pub trait IrqChipOps {
     fn irq_chip(irq: u32) -> crate::irq::ChipInfo;
 }
 
+/// Whether [`ContextOps::context_switch`] should preserve the outgoing task's
+/// user FP/SIMD register state across the switch.
+///
+/// Passed explicitly from `prev` because `make_current()` updates `current()`
+/// to `next` before [`ContextOps::context_switch`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FpuSwitch {
+    /// Outgoing task is a user task whose FP/SIMD state must be saved/restored.
+    SaveRestore,
+    /// Outgoing task is a kernel thread (`pf::KTHREAD`) with no user FP state.
+    Skip,
+}
+
+impl FpuSwitch {
+    /// Determine the FP/SIMD save/restore policy for an outgoing task's flags.
+    #[inline]
+    pub const fn for_task_flags(flags: u32) -> Self {
+        if flags & crate::task::pf::KTHREAD != 0 {
+            Self::Skip
+        } else {
+            Self::SaveRestore
+        }
+    }
+}
+
 /// Task context and context switching operations
 ///
 /// This trait abstracts the task context structure and context switch mechanism.
@@ -1168,7 +1193,9 @@ pub trait ContextOps: Sized {
     /// Switch from current task to a new task, saving current context.
     ///
     /// Arch-specific thread registers (TLS/FS/GS bases, lazy FP/SIMD) are
-    /// switched by [`thread_switch`] right before this call.
+    /// switched by [`thread_switch`] right before this call. `fpu_switch`
+    /// describes the *outgoing* task (`prev`), since `current()` has already
+    /// been updated to `next`.
     ///
     /// # Safety
     /// - `old_ctx` must point to valid, writable memory
@@ -1178,6 +1205,7 @@ pub trait ContextOps: Sized {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
+        fpu_switch: FpuSwitch,
     );
 
     /// Switch to a task without saving current context.
@@ -1213,7 +1241,7 @@ pub trait UserModeOps {
 /// # Example
 /// ```ignore
 /// fn switch<A: SchedArch>(old: *mut A::TaskContext, new: *const A::TaskContext) {
-///     unsafe { A::context_switch(old, new, 0) };
+///     unsafe { A::context_switch(old, new, 0, FpuSwitch::SaveRestore) };
 /// }
 /// ```
 pub trait SchedArch: Arch + PerCpuOps + CpuOps + ContextOps + UserModeOps {
@@ -1532,7 +1560,7 @@ pub trait InitramfsOps {
 
 #[cfg(test)]
 mod tests {
-    use super::PerCpuCommon;
+    use super::{FpuSwitch, PerCpuCommon};
     use core::sync::atomic::Ordering;
 
     #[test]
@@ -1583,5 +1611,22 @@ mod tests {
         assert_eq!(pc.preempt_count(), 0);
         assert_eq!(pc.interrupt_depth(), 0);
         assert!(!pc.irq_from_user());
+    }
+
+    #[test]
+    fn fpu_switch_policy_tracks_kthread_flag() {
+        assert_eq!(FpuSwitch::for_task_flags(0), FpuSwitch::SaveRestore);
+        assert_eq!(
+            FpuSwitch::for_task_flags(crate::task::pf::EXITING),
+            FpuSwitch::SaveRestore
+        );
+        assert_eq!(
+            FpuSwitch::for_task_flags(crate::task::pf::KTHREAD),
+            FpuSwitch::Skip
+        );
+        assert_eq!(
+            FpuSwitch::for_task_flags(crate::task::pf::KTHREAD | crate::task::pf::NO_SETAFFINITY),
+            FpuSwitch::Skip
+        );
     }
 }

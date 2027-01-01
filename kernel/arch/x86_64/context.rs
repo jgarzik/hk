@@ -258,6 +258,7 @@ pub unsafe fn context_switch(
     old_ctx: *mut TaskContext,
     new_ctx: *const TaskContext,
     new_kstack: u64,
+    fpu_switch: FpuSwitch,
 ) {
     // The external assembly function uses a stack-based context.
     // It saves/restores callee-saved registers via push/pop on the stack,
@@ -272,7 +273,9 @@ pub unsafe fn context_switch(
     // touches them: soft-float) are kept in `fpu_area` on its own kernel
     // stack and reloaded when it is switched back in. Kernel threads and
     // idle (`pf::KTHREAD`) have no user FP state and skip save/restore.
-    let save_fpu = !crate::task::current::current().has_flag(crate::task::pf::KTHREAD);
+    // Note: `current()` is already `next` here, so the caller passes `prev`'s
+    // policy via `fpu_switch`.
+    let save_fpu = fpu_switch == FpuSwitch::SaveRestore;
     let mut fpu_area = core::mem::MaybeUninit::<FpuArea>::uninit();
     // SAFETY: caller guarantees `old_ctx`, `new_ctx`, and `new_kstack` are
     // valid, CR3 is switched, and interrupts are off; `fpu_area` is 64-byte
@@ -312,7 +315,7 @@ pub unsafe fn context_switch_first(new_ctx: *const TaskContext, new_kstack: u64)
 
 // ContextOps trait implementation
 
-use crate::arch::ContextOps;
+use crate::arch::{ContextOps, FpuSwitch};
 
 use super::X86_64Arch;
 
@@ -345,10 +348,11 @@ impl ContextOps for X86_64Arch {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
+        fpu_switch: FpuSwitch,
     ) {
         // SAFETY: caller upholds `ContextOps::context_switch` invariants.
         unsafe {
-            context_switch(old_ctx, new_ctx, new_kstack);
+            context_switch(old_ctx, new_ctx, new_kstack, fpu_switch);
         }
     }
 

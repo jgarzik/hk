@@ -471,8 +471,10 @@ impl ContextOps for Aarch64Arch {
         old_ctx: *mut Self::TaskContext,
         new_ctx: *const Self::TaskContext,
         new_kstack: u64,
+        _fpu_switch: crate::arch::FpuSwitch,
     ) {
         // SAFETY: caller upholds `ContextOps::context_switch` invariants.
+        // FP/SIMD was already switched lazily in `fpsimd::thread_switch`.
         unsafe {
             context::context_switch(old_ctx, new_ctx, new_kstack);
         }
