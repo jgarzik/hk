@@ -38,7 +38,7 @@ use hk_syscall::{
 
 use helpers::{
     dev_setup, fail_count, fs_setup, host_mode, init_host_mode, loopback_up, print, print_num,
-    println,
+    println, thp_setup,
 };
 
 /// The program's entry point
@@ -88,6 +88,7 @@ extern "C" fn rust_start() -> ! {
         println(b"(host mode: running on a non-hk kernel)");
     }
     fs_setup();
+    thp_setup();
     dev_setup();
     loopback_up();
     println(b"");
