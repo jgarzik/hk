@@ -423,45 +423,6 @@ getcpu reports it; nothing else uses it. Missing (Linux
   node,nodeid=0,memdev=m0,cpus=0-1 -numa node,nodeid=1,memdev=m1,cpus=2-3"
   make check`).
 
-## arm64 no-map memory is mapped until the final page tables are live
-
-**Location**: `arch/aarch64/boot.S` (`create_boot_tables`),
-`arch/aarch64/kmap.rs` (`init`)
-
-The boot tables map RAM in 1GB blocks, /reserved-memory `no-map` ranges
-included, and so does the identity map each CPU starts on: until
-`kmap::init` (a CPU's `drop_idmap`) it may speculatively read a secure
-carve-out. Linux maps only the kernel image, the DTB and its identity
-text before paging_init.
-
-## arm64 SError, FIQ and SP_EL0 exceptions hang silently
-
-**Location**: `arch/aarch64/vectors.S` (`unhandled_exception`)
-
-The CPU stops in a WFI loop with nothing printed; Linux panics with the
-registers and ESR (do_serror, __panic_unhandled). An SError is how real
-hardware reports a bad access to a device or a secure region.
-
-## arm64 cannot be entered at EL2
-
-**Location**: `arch/aarch64/boot.S`
-
-The boot code assumes it is entered at EL1 (QEMU `-kernel` without
-`virtualization=on`, a guest of KVM). Entered at EL2, as most firmware
-on real machines does, nothing sets up HCR_EL2 and drops to EL1 (Linux
-head.S init_kernel_el): the EL1 system registers the boot code writes
-are not those in effect, and the boot fails.
-
-## arm64 PSCI is called by HVC only
-
-**Location**: `arch/aarch64/power.rs`
-
-The `method` property of the device tree's PSCI node is ignored (Linux
-psci_dt_init, get_set_conduit_method). On a machine whose firmware
-answers at EL3 (`method = "smc"`) the HVC is undefined, or goes to
-whatever runs at EL2: the first one, in `smp::init`, can end the boot
-with a kernel panic.
-
 ## CPU-time timer gaps
 
 **Location**: `time/cpu_timer.rs`, `time/posix_timer.rs`

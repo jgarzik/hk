@@ -33,8 +33,10 @@ use super::paging::{
 };
 use crate::mm::PAGE_SIZE;
 
-/// Page-table pages for the boot-built kernel tables
-const POOL_PAGES: usize = 48;
+/// Page-table pages for the boot-built kernel tables (large enough to split
+/// fragmented no-map reserved ranges without touching unmapped RAM before
+/// `swapper` replaces the early boot tables)
+const POOL_PAGES: usize = 128;
 
 const SZ_2M: u64 = 2 << 20;
 const SZ_1G: u64 = 1 << 30;
@@ -81,10 +83,6 @@ pub fn reserved_phys() -> u64 {
     pa_symbol(&raw const RESERVED as u64)
 }
 
-/// End of the RAM the boot tables linear-map (boot.S
-/// create_boot_tables), all an early allocation can be reached in
-const BOOT_MAP_END: u64 = 5 * SZ_1G;
-
 /// The largest of 1GB, 2MB and 4KB that maps `p` without passing `end`
 /// (Linux alloc_init_pud, alloc_init_cont_pmd)
 fn block_size(p: u64, end: u64) -> u64 {
@@ -94,17 +92,11 @@ fn block_size(p: u64, end: u64) -> u64 {
         .unwrap_or(PAGE_SIZE)
 }
 
-/// A zeroed page-table page: from the pool, then from memblock (the
-/// firmware decides how many ranges, and so tables, there are)
+/// A zeroed page-table page from the boot pool (inside the mapped kernel
+/// image BSS, so `map_linear` never touches unmapped RAM before `swapper`
+/// replaces the early boot tables).
 fn table_page() -> u64 {
-    if let Some(pa) = crate::mm::pgtable::swapper::try_pool_page() {
-        return pa;
-    }
-    let pa = crate::mm::alloc::memblock::alloc(PAGE_SIZE, PAGE_SIZE);
-    // SAFETY: a fresh memblock frame below `BOOT_MAP_END`, which the boot
-    // tables linear-map
-    unsafe { core::ptr::write_bytes(crate::arch::phys_to_virt(pa), 0, PAGE_SIZE as usize) };
-    pa
+    crate::mm::pgtable::swapper::try_pool_page().expect("kmap: boot page-table pool exhausted")
 }
 
 /// Linear-map RAM [p, end), exactly: what lies beside it may be no-map
@@ -151,7 +143,6 @@ fn memblock_init() {
     let (start, end) = crate::mm::pgtable::swapper::image_range();
     let initrd = dtb::extract_initramfs();
     let mut mb = MEMBLOCK.lock();
-    mb.set_limit(BOOT_MAP_END);
     mb.reserve(start, end - start);
     if let Some(n) = dtb::total_size() {
         mb.reserve(dtb::boot_phys(), n as u64);

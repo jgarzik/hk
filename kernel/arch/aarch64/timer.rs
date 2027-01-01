@@ -40,13 +40,15 @@ pub fn read_frequency() -> u64 {
     freq
 }
 
-/// Write CNTP_CTL_EL0
+/// Write CNTP_CTL_EL0 (with trailing `isb` so timer enable/mask takes effect
+/// immediately, ARMv8 ARM D11.2.4 / Linux `arch_timer_reg_write_cp15`)
 #[inline]
 fn write_ctl(val: u64) {
     // SAFETY: `cntp_ctl_el0` controls this CPU's EL1 physical generic timer.
     unsafe {
         asm!(
             "msr cntp_ctl_el0, {}",
+            "isb",
             in(reg) val,
             options(nostack, nomem, preserves_flags)
         );
@@ -60,6 +62,7 @@ fn write_tval(val: u64) {
     unsafe {
         asm!(
             "msr cntp_tval_el0, {}",
+            "isb",
             in(reg) val,
             options(nostack, nomem, preserves_flags)
         );
@@ -82,13 +85,15 @@ fn read_cntpct() -> u64 {
     v
 }
 
-/// Write CNTP_CVAL_EL0 (absolute compare value)
+/// Write CNTP_CVAL_EL0 (absolute compare value, synchronized with `isb` so
+/// level-triggered PPI 30 de-asserts before GIC EOI)
 #[inline]
 fn write_cval(val: u64) {
     // SAFETY: `cntp_cval_el0` sets this CPU's physical timer compare value.
     unsafe {
         asm!(
             "msr cntp_cval_el0, {}",
+            "isb",
             in(reg) val,
             options(nostack, nomem, preserves_flags)
         );

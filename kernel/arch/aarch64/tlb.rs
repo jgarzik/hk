@@ -195,7 +195,10 @@ pub fn flush_kernel_range(start: u64, end: u64) -> bool {
     while va < end {
         // SAFETY: as above
         unsafe { asm!("tlbi vaae1is, {}", in(reg) tlbi_va(va), options(nostack)) };
-        va += PAGE_SIZE;
+        let Some(next) = va.checked_add(PAGE_SIZE) else {
+            break;
+        };
+        va = next;
     }
     // SAFETY: barriers only
     unsafe { asm!("dsb ish", "isb", options(nostack)) };
@@ -229,6 +232,18 @@ pub unsafe fn load_mm(root: u64, ctx: Option<&ArchCtx>) {
             let cpu = crate::cpu::this_id();
             let (asid, flush) = ASIDS.switch(cpu, &c.id);
             if flush {
+                // Park TTBR0 on the empty reserved table (ASID 0) before
+                // flushing so speculative table walks cannot refill the old
+                // ASID between `tlbi vmalle1` and installing `root`.
+                // SAFETY: `reserved_phys()` is the static empty TTBR0 table.
+                unsafe {
+                    asm!(
+                        "msr ttbr0_el1, {}",
+                        "isb",
+                        in(reg) super::kmap::reserved_phys(),
+                        options(nostack)
+                    )
+                };
                 rollover_flush();
             }
             asid

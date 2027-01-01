@@ -47,22 +47,22 @@
 .global exception_vectors
 exception_vectors:
 
-// EL1t: Exception from EL1 while using SP_EL0 (unusual, treat as error)
+// EL1t: Exception from EL1 while using SP_EL0 (unexpected; panic with regs)
 .balign 0x80
 el1t_sync:
-    b       unhandled_exception     // EL1 never runs on SP_EL0
+    b       el1t_sync_handler
 
 .balign 0x80
 el1t_irq:
-    b       unhandled_exception
+    b       el1t_irq_handler
 
 .balign 0x80
 el1t_fiq:
-    b       unhandled_exception
+    b       el1t_fiq_handler
 
 .balign 0x80
 el1t_serror:
-    b       unhandled_exception
+    b       el1t_serror_handler
 
 // EL1h: Exception from EL1 while using SP_EL1 (normal kernel exceptions)
 .balign 0x80
@@ -75,11 +75,11 @@ el1h_irq:
 
 .balign 0x80
 el1h_fiq:
-    b       unhandled_exception
+    KERNEL_ENTRY el1h_fiq_handler
 
 .balign 0x80
 el1h_serror:
-    b       unhandled_exception
+    KERNEL_ENTRY el1h_serror_handler
 
 // EL0 64-bit: Exception from user mode (syscalls, IRQs)
 .balign 0x80
@@ -92,28 +92,28 @@ el0_64_irq:
 
 .balign 0x80
 el0_64_fiq:
-    b       unhandled_exception
+    b       el0_64_fiq_handler
 
 .balign 0x80
 el0_64_serror:
-    b       unhandled_exception
+    b       el0_64_serror_handler
 
-// EL0 32-bit: Not supported - just hang
+// EL0 32-bit: Not supported - panic with full diagnostics
 .balign 0x80
 el0_32_sync:
-    b       unhandled_exception
+    b       el0_32_handler
 
 .balign 0x80
 el0_32_irq:
-    b       unhandled_exception
+    b       el0_32_handler
 
 .balign 0x80
 el0_32_fiq:
-    b       unhandled_exception
+    b       el0_32_handler
 
 .balign 0x80
 el0_32_serror:
-    b       unhandled_exception
+    b       el0_32_handler
 
 
 // Exception Handlers
@@ -250,9 +250,9 @@ el1_sync_handler:
 
     // Call Rust handler: handle_el1_sync(frame: *mut TrapFrame, esr: u64)
     bl      handle_el1_sync
-    // The handler may have unmasked IRQs (a fault): masked again before
-    // ELR/SPSR_EL1 are restored
-    msr     daifset, #2
+    // The handler may have unmasked IRQs (a fault): mask all DAIF before
+    // restoring ELR_EL1/SPSR_EL1 (matching ret_to_user)
+    msr     daifset, #0xf
 
     RESTORE_CONTEXT
     eret
@@ -356,8 +356,84 @@ el1_stack_overflow:
     b       unhandled_exception
 
 /*
- * Unhandled exception - just hang
+ * Unhandled EL1t / FIQ / SError / EL0-32 exception handlers: save trap
+ * frame and invoke Rust `handle_unhandled_exception(frame, esr, kind)`
+ * so hardware SErrors and unexpected vectors panic with full ESR/ELR/FAR
+ * diagnostics instead of hanging silently (Linux do_serror / __panic_unhandled).
+ */
+.macro EL1T_UNHANDLED kind
+    // SP is SP_EL0 (potentially invalid); switch to this CPU's overflow stack
+    // if available, else fall back to __stack_top before saving the frame.
+    msr     tpidrro_el0, x0
+    mrs     x0, tpidr_el1
+    cbz     x0, 1f
+    ldr     x0, [x0, #8]
+    cbnz    x0, 2f
+1:  ldr     x0, =__stack_top
+2:  mov     sp, x0
+    mrs     x0, tpidrro_el0
+    sub     sp, sp, #TRAP_FRAME_SIZE
+    SAVE_CONTEXT
+    mov     x0, sp
+    mrs     x1, esr_el1
+    mov     x2, #\kind
+    bl      handle_unhandled_exception
+    b       unhandled_exception
+.endm
+
+el1t_sync_handler:
+    EL1T_UNHANDLED 0
+el1t_irq_handler:
+    EL1T_UNHANDLED 1
+el1t_fiq_handler:
+    EL1T_UNHANDLED 2
+el1t_serror_handler:
+    EL1T_UNHANDLED 3
+
+el1h_fiq_handler:
+    SAVE_CONTEXT
+    mov     x0, sp
+    mrs     x1, esr_el1
+    mov     x2, #4
+    bl      handle_unhandled_exception
+    b       unhandled_exception
+
+el1h_serror_handler:
+    SAVE_CONTEXT
+    mov     x0, sp
+    mrs     x1, esr_el1
+    mov     x2, #5
+    bl      handle_unhandled_exception
+    b       unhandled_exception
+
+el0_64_fiq_handler:
+    SAVE_CONTEXT 1
+    mov     x0, sp
+    mrs     x1, esr_el1
+    mov     x2, #6
+    bl      handle_unhandled_exception
+    b       unhandled_exception
+
+el0_64_serror_handler:
+    SAVE_CONTEXT 1
+    mov     x0, sp
+    mrs     x1, esr_el1
+    mov     x2, #7
+    bl      handle_unhandled_exception
+    b       unhandled_exception
+
+el0_32_handler:
+    SAVE_CONTEXT 1
+    mov     x0, sp
+    mrs     x1, esr_el1
+    mov     x2, #8
+    bl      handle_unhandled_exception
+    b       unhandled_exception
+
+/*
+ * Unhandled exception fallback - mask DAIF and halt
  */
 unhandled_exception:
+    msr     daifset, #0xf
     wfi
     b       unhandled_exception

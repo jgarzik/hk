@@ -11,8 +11,11 @@ use core::arch::asm;
 
 use crate::mm::dma::DmaDirection;
 
-/// Cache line size on typical ARM64 cores (64 bytes)
-const CACHE_LINE_SIZE: usize = 64;
+/// Minimum D-cache line size in bytes from `CTR_EL0.DminLine` (bits [19:16]).
+#[inline]
+fn dcache_line_size() -> usize {
+    4usize << ((ctr() >> 16) & 0xf)
+}
 
 /// Clean (flush) a cache line by virtual address
 ///
@@ -33,14 +36,24 @@ fn dc_cvac(addr: u64) {
     }
 }
 
-/// Invalidate a cache line by virtual address
+/// Invalidate a cache line by virtual address without writing back dirty data.
 ///
-/// This discards cached data, forcing the CPU to re-read from memory
-/// on the next access. Use this after device DMA writes to memory.
-///
-/// Uses DC IVAC (Invalidate by Virtual Address to Point of Coherency).
-/// Note: IVAC requires EL1+ and may cause issues if there are dirty lines.
-/// For safety, we use CIVAC (Clean and Invalidate) which handles dirty lines.
+/// Used on fully covered interior lines of a `FromDevice` DMA buffer so a
+/// stale dirty line never overwrites freshly DMA'd RAM (Linux `__dma_inv_area`).
+#[inline(always)]
+fn dc_ivac(addr: u64) {
+    // SAFETY: `dc ivac` invalidates the fully covered DMA buffer line at
+    // `addr`; caller ensures `addr` is mapped kernel RAM owned by the DMA op.
+    unsafe {
+        asm!(
+            "dc ivac, {0}",
+            in(reg) addr,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// Clean and invalidate a cache line by virtual address (`dc civac`).
 #[inline(always)]
 fn dc_civac(addr: u64) {
     // SAFETY: `dc civac` cleans and invalidates the cache line covering `addr`
@@ -74,43 +87,81 @@ pub fn cache_clean_range(addr: *const u8, len: usize) {
         return;
     }
 
-    let start = (addr as usize) & !(CACHE_LINE_SIZE - 1);
-    let end = (addr as usize + len).next_multiple_of(CACHE_LINE_SIZE);
+    let line = dcache_line_size();
+    let start = (addr as usize) & !(line - 1);
+    let end = (addr as usize).saturating_add(len);
 
     let mut current = start;
     while current < end {
-        // Use CVAC (clean only) - writes dirty cache lines back to memory.
-        // Do NOT use CIVAC (clean+invalidate) here because invalidation affects
-        // ALL virtual addresses mapping the same physical page, which can corrupt
-        // other processes' cached data (e.g., parent's rodata after child execve).
         dc_cvac(current as u64);
-        current += CACHE_LINE_SIZE;
+        let Some(next) = current.checked_add(line) else {
+            break;
+        };
+        current = next;
     }
 
     dsb_sy();
 }
 
-/// Invalidate a range of memory (clean + invalidate for safety)
-///
-/// Call this after a device writes to memory (FromDevice DMA).
-/// This ensures the CPU reads fresh data from RAM, not stale cache.
-///
-/// Note: We use clean+invalidate (CIVAC) instead of just invalidate (IVAC)
-/// because IVAC can cause data loss if there are dirty cache lines.
-/// This is safer and handles the case where the buffer wasn't properly
-/// flushed before DMA started.
+/// Invalidate a range of memory after device DMA writes (`FromDevice`,
+/// Linux `__dma_inv_area`): clean+invalidate unaligned head/tail boundary
+/// lines so adjacent unrelated objects sharing those lines are preserved,
+/// and pure-invalidate (`dc ivac`) fully covered interior lines so stale
+/// dirty data never overwrites freshly DMA'd RAM.
 fn cache_invalidate_range(addr: *const u8, len: usize) {
     if len == 0 {
         return;
     }
 
-    let start = (addr as usize) & !(CACHE_LINE_SIZE - 1);
-    let end = (addr as usize + len).next_multiple_of(CACHE_LINE_SIZE);
+    let line = dcache_line_size();
+    let raw_start = addr as usize;
+    let raw_end = raw_start.saturating_add(len);
+
+    let mut current = raw_start & !(line - 1);
+    if raw_start & (line - 1) != 0 {
+        dc_civac(current as u64);
+        let Some(next) = current.checked_add(line) else {
+            dsb_sy();
+            return;
+        };
+        current = next;
+    }
+
+    let aligned_end = raw_end & !(line - 1);
+    while current < aligned_end {
+        dc_ivac(current as u64);
+        let Some(next) = current.checked_add(line) else {
+            dsb_sy();
+            return;
+        };
+        current = next;
+    }
+
+    if raw_end > aligned_end && aligned_end >= current {
+        dc_civac(aligned_end as u64);
+    }
+
+    dsb_sy();
+}
+
+/// Clean and invalidate every cache line covering `[addr, addr + len)`
+/// (used for Bidirectional DMA and pre-DMA `FromDevice` map).
+fn cache_flush_range(addr: *const u8, len: usize) {
+    if len == 0 {
+        return;
+    }
+
+    let line = dcache_line_size();
+    let start = (addr as usize) & !(line - 1);
+    let end = (addr as usize).saturating_add(len);
 
     let mut current = start;
     while current < end {
         dc_civac(current as u64);
-        current += CACHE_LINE_SIZE;
+        let Some(next) = current.checked_add(line) else {
+            break;
+        };
+        current = next;
     }
 
     dsb_sy();
@@ -181,14 +232,6 @@ pub fn clean_inval_pou(addr: *const u8, len: usize) {
     }
     // SAFETY: barriers only
     unsafe { asm!("dsb ish", "isb", options(nostack, preserves_flags)) };
-}
-
-/// Clean and invalidate a range of memory
-///
-/// Use for bidirectional DMA buffers.
-fn cache_flush_range(addr: *const u8, len: usize) {
-    // CIVAC does both clean and invalidate
-    cache_invalidate_range(addr, len);
 }
 
 /// Clean before the device reads, invalidate before the CPU reads what

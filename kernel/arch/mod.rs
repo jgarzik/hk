@@ -1274,6 +1274,9 @@ pub trait IoremapOps {
     fn mk_table(t: u64) -> u64;
     /// A last-level entry mapping `pa` with `prot`
     fn mk_pte(pa: u64, prot: u64) -> u64;
+    /// Barrier ordering a freshly zeroed kernel table frame visible to the
+    /// hardware page-table walker before publishing its upper entry.
+    fn table_install_barrier() {}
     /// Make a changed last-level entry visible to the table walker
     fn sync_pte(_e: &core::sync::atomic::AtomicU64) {}
     /// Flush data/instruction caches for freshly written executable kernel code

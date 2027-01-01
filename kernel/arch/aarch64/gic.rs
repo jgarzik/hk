@@ -125,6 +125,7 @@ const GICD_IGROUPR: usize = 0x0080; // +4*(n/32)
 const GICD_IPRIORITYR: usize = 0x0400; // +n for interrupt n
 const GICD_ISENABLER: usize = 0x0100; // +4*(n/32)
 const GICD_ICENABLER: usize = 0x0180; // +4*(n/32)
+const GICD_ICACTIVER: usize = 0x0380; // +4*(n/32)
 const GICD_ICFGR: usize = 0x0C00; // +4*(n/16), 2 bits per INTID
 const GICD_IROUTER: usize = 0x6000; // +8*n (n >= 32)
 const GICD_CTLR_RWP: u32 = 1 << 31;
@@ -164,6 +165,8 @@ const GICR_CTLR_RWP: u32 = 1 << 3;
 const GICR_SGI_BASE: usize = 0x10000;
 const GICR_IGROUPR0: usize = GICR_SGI_BASE + 0x0080;
 const GICR_ISENABLER0: usize = GICR_SGI_BASE + 0x0100;
+const GICR_ICENABLER0: usize = GICR_SGI_BASE + 0x0180;
+const GICR_ICACTIVER0: usize = GICR_SGI_BASE + 0x0380;
 const GICR_IPRIORITYR: usize = GICR_SGI_BASE + 0x0400;
 
 /// A CPU's redistributor: the RD_base and SGI_base frames (GICv4 adds
@@ -394,6 +397,22 @@ unsafe fn init_cpu_interface() {
         );
     }
 
+    // Clear ICC_CTLR_EL1.{EOImode, CBPR, PMHE} (EOImode is UNKNOWN at reset
+    // and may be left 1 by firmware, which would require ICC_DIR_EL1 writes
+    // and wedge all IRQs after the first tick).
+    // SAFETY: configuring this CPU's GICv3 CPU-interface control at bring-up.
+    unsafe {
+        let mut ctlr: u64;
+        asm!("mrs {}, icc_ctlr_el1", out(reg) ctlr, options(nomem, nostack, preserves_flags));
+        ctlr &= !0x43;
+        asm!(
+            "msr icc_ctlr_el1, {}",
+            "isb",
+            in(reg) ctlr,
+            options(nostack, preserves_flags)
+        );
+    }
+
     // Set priority mask to accept all priorities (lowest priority = 0xFF)
     // SAFETY: this CPU's GIC CPU-interface registers, at bring-up
     unsafe {
@@ -436,12 +455,17 @@ unsafe fn init_redistributor(io: &IoMem) {
     // Wait for it to wake (ChildrenAsleep should clear)
     let mut timeout = 1000000;
     while (io.read32(GICR_WAKER) & GICR_WAKER_CHILDREN_ASLEEP) != 0 {
+        core::hint::spin_loop();
         timeout -= 1;
         if timeout == 0 {
             printkln!("GIC: Redistributor wake timeout");
             break;
         }
     }
+
+    // Disable and deactivate any stale firmware-enabled SGIs/PPIs first
+    io.write32(GICR_ICENABLER0, 0xFFFF_FFFF);
+    io.write32(GICR_ICACTIVER0, 0xFFFF_FFFF);
 
     // Set all PPIs to Group 1 (non-secure)
     io.write32(GICR_IGROUPR0, 0xFFFF_FFFF);
@@ -504,8 +528,9 @@ pub fn send_sgi_if_ready(hwid: HwCpuId, intid: u32) {
 /// Once, on the boot CPU, before other CPUs or devices use it.
 unsafe fn init_distributor() {
     let dist = gicd();
-    // Disable distributor while configuring
+    // Disable distributor while configuring and wait for RWP
     dist.write32(GICD_CTLR, 0);
+    gicd_wait_rwp();
 
     // Read GICD_TYPER to find out how many interrupts are supported
     let it_lines = (((dist.read32(GICD_TYPER) & 0x1F) + 1) * 32) as usize;
@@ -516,9 +541,11 @@ unsafe fn init_distributor() {
         dist.write32(GICD_ICFGR + i * 4, 0);
     }
 
-    // Set all SPIs to Group 1, priority 0x80
+    // Disable, deactivate, and configure all SPIs (Group 1, priority 0x80)
     // SPIs start at interrupt 32
     for i in 1..(it_lines / 32) {
+        dist.write32(GICD_ICENABLER + i * 4, 0xFFFF_FFFF);
+        dist.write32(GICD_ICACTIVER + i * 4, 0xFFFF_FFFF);
         // Group (offset 0x80): set all to Group 1
         dist.write32(GICD_IGROUPR + i * 4, 0xFFFF_FFFF);
 
@@ -527,12 +554,14 @@ unsafe fn init_distributor() {
             dist.write32(GICD_IPRIORITYR + i * 32 + j * 4, 0x8080_8080);
         }
     }
+    gicd_wait_rwp();
 
     // Enable distributor with Group 1 and affinity routing
     dist.write32(
         GICD_CTLR,
         GICD_CTLR_ENABLE_G0 | GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS,
     );
+    gicd_wait_rwp();
 
     printkln!("GIC distributor initialized");
 }
@@ -541,6 +570,7 @@ unsafe fn init_distributor() {
 fn gicd_wait_rwp() {
     let mut timeout = 1_000_000;
     while gicd().read32(GICD_CTLR) & GICD_CTLR_RWP != 0 && timeout > 0 {
+        core::hint::spin_loop();
         timeout -= 1;
     }
 }

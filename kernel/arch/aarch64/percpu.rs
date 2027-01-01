@@ -213,26 +213,29 @@ pub fn init_bsp_late(mpidr: u64) {
     crate::mm::alloc::numa::cpu_up(0, mpidr);
 }
 
-/// Initialize per-CPU data for an AP
+/// Initialize per-CPU data for an AP using the `cpu_id` assigned by the BSP.
 ///
-/// Called by the AP after it has set up its stack.
-/// Returns the CPU ID assigned to this AP.
-pub fn init_ap(mpidr: u64) -> u32 {
-    // Atomically claim the next CPU ID
-    let cpu_id = CPU_COUNT.fetch_add(1, Ordering::SeqCst);
+/// Called by the AP after it has set up its stack; `mark_ap_online(cpu_id)`
+/// publishes the CPU in `CPU_COUNT` once GIC bring-up finishes.
+pub fn init_ap(cpu_id: u32, mpidr: u64) -> u32 {
     assert!((cpu_id as usize) < NR_CPUS, "Too many CPUs");
 
     let percpu = get_percpu(cpu_id);
     percpu.init(cpu_id, mpidr);
 
-    // SAFETY: the element this AP just claimed
+    // SAFETY: the element assigned to this AP by the BSP
     unsafe { set_tpidr_el1(percpu.as_ptr() as u64) };
 
-    // Mark as online
-    percpu.set_online();
     crate::mm::alloc::numa::cpu_up(cpu_id, mpidr);
 
     cpu_id
+}
+
+/// Publish an AP as online after its GIC redistributor and CPU interface
+/// are initialized.
+pub fn mark_ap_online(cpu_id: u32) {
+    get_percpu(cpu_id).set_online();
+    CPU_COUNT.fetch_max(cpu_id + 1, Ordering::SeqCst);
 }
 
 /// Get the number of online CPUs

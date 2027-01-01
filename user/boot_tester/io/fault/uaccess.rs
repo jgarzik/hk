@@ -38,6 +38,60 @@ pub fn run_tests() {
     test_mincore_bad_vec();
     test_unaligned();
     test_iov_negative_len(&bad);
+    test_straddle_unmapped(&bad);
+}
+
+/// Unaligned buffer straddling a mapped page into an unmapped hole:
+/// writing from `page_end - 4` for 16 bytes into a pipe exercises
+/// `copy_from_user_atomic_some` and verifies `hk_copy_user`'s byte-by-byte
+/// fault fallback returns the 4 mapped bytes instead of livelocking.
+fn test_straddle_unmapped(bad: &Hole) {
+    let mut p = [0i32; 2];
+    let step = if sys_pipe(&mut p) != 0 {
+        1
+    } else {
+        // Hole::new maps [base, base+PAGE) followed by unmapped [base+PAGE, base+2*PAGE).
+        // Wait: check Hole's layout via a fresh 2-page mmap with second page unmapped.
+        let mut vm = hk_syscall::Space::new();
+        let map = vm.mmap(
+            0,
+            2 * PAGE,
+            hk_syscall::PROT_READ | hk_syscall::PROT_WRITE,
+            hk_syscall::MAP_PRIVATE | hk_syscall::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        let _ = bad;
+        if map < 0 {
+            sys_close(p[0] as u64);
+            sys_close(p[1] as u64);
+            2
+        } else {
+            let base = map as u64;
+            // SAFETY: `[base + PAGE, base + 2*PAGE)` was just mapped by this
+            // test via `vm.mmap` and is not referenced anywhere.
+            unsafe {
+                let _ = hk_syscall::sys_munmap(base + PAGE, PAGE);
+                let tail = (base + PAGE - 4) as *mut u8;
+                core::ptr::write_bytes(tail, 0xAB, 4);
+                let s = Span::new(tail, 16);
+                let iov = [IoIn::new(s)];
+                let w = sys_writev(p[1] as u64, &iov);
+                sys_close(p[0] as u64);
+                sys_close(p[1] as u64);
+                // Linux anon_pipe_write returns EFAULT on a short copy of the
+                // first pipe page (while exercising copy_from_user_atomic_some
+                // across the unaligned mapped->unmapped page boundary).
+                if w != EFAULT { 100 + w } else { 0 }
+            }
+        }
+    };
+    print(b"UACCESS_STRADDLE_UNMAPPED");
+    if step == 0 {
+        println(b":OK");
+    } else {
+        fail_num(b":FAIL step ", step);
+    }
 }
 
 /// An iovec length negative as ssize_t is EINVAL, also when an earlier

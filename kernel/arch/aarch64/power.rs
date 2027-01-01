@@ -19,41 +19,93 @@ pub mod psci {
     pub const ALREADY_ON: i64 = -4;
 }
 
-/// Call PSCI function `func` through the hypervisor conduit (Linux
-/// __invoke_psci_fn_hvc: arm_smccc_hvc): its result, x0. The arguments
-/// sit in the registers the call takes them in, and every register
-/// SMCCC lets the callee change (x0-x17) is declared.
+/// PSCI conduit method selected from the device tree `/psci` node's
+/// `method` property (Linux `psci_dt_init` / `get_set_conduit_method`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PsciConduit {
+    Hvc,
+    Smc,
+}
+
+static PSCI_CONDUIT: crate::sync::BootOnce<PsciConduit> = crate::sync::BootOnce::new();
+
+/// Initialize the PSCI conduit (`smc` vs `hvc`) from the boot DTB.
+pub fn init() {
+    let conduit = if super::dtb::psci_method_is_smc() {
+        PsciConduit::Smc
+    } else {
+        PsciConduit::Hvc
+    };
+    PSCI_CONDUIT.set(conduit);
+    crate::printkln!("PSCI: conduit {:?}", conduit);
+}
+
+/// Call PSCI function `func` through the DTB-selected conduit (`hvc #0` or
+/// `smc #0`, Linux `__invoke_psci_fn_{hvc,smc}`): its result, x0.
 ///
 /// # Safety
 /// `func` with `a1`-`a3` is a PSCI call the caller may make: whatever it
 /// starts, stops or resets is the caller's to answer for.
 unsafe fn psci_call(func: u32, a1: u64, a2: u64, a3: u64) -> u64 {
+    let conduit = PSCI_CONDUIT.get().copied().unwrap_or(PsciConduit::Hvc);
     let result: u64;
-    // SAFETY: an SMCCC call with its arguments in x0-x3 and all
-    // caller-saved registers declared; the caller vouches for the call
-    unsafe {
-        core::arch::asm!(
-            "hvc #0",
-            inout("x0") u64::from(func) => result,
-            inout("x1") a1 => _,
-            inout("x2") a2 => _,
-            inout("x3") a3 => _,
-            lateout("x4") _,
-            lateout("x5") _,
-            lateout("x6") _,
-            lateout("x7") _,
-            lateout("x8") _,
-            lateout("x9") _,
-            lateout("x10") _,
-            lateout("x11") _,
-            lateout("x12") _,
-            lateout("x13") _,
-            lateout("x14") _,
-            lateout("x15") _,
-            lateout("x16") _,
-            lateout("x17") _,
-            options(nostack),
-        );
+    match conduit {
+        PsciConduit::Hvc => {
+            // SAFETY: SMCCC HVC call with arguments in x0-x3 and all
+            // caller-saved registers declared; caller vouches for the call.
+            unsafe {
+                core::arch::asm!(
+                    "hvc #0",
+                    inout("x0") u64::from(func) => result,
+                    inout("x1") a1 => _,
+                    inout("x2") a2 => _,
+                    inout("x3") a3 => _,
+                    lateout("x4") _,
+                    lateout("x5") _,
+                    lateout("x6") _,
+                    lateout("x7") _,
+                    lateout("x8") _,
+                    lateout("x9") _,
+                    lateout("x10") _,
+                    lateout("x11") _,
+                    lateout("x12") _,
+                    lateout("x13") _,
+                    lateout("x14") _,
+                    lateout("x15") _,
+                    lateout("x16") _,
+                    lateout("x17") _,
+                    options(nostack),
+                );
+            }
+        }
+        PsciConduit::Smc => {
+            // SAFETY: SMCCC SMC call with arguments in x0-x3 and all
+            // caller-saved registers declared; caller vouches for the call.
+            unsafe {
+                core::arch::asm!(
+                    "smc #0",
+                    inout("x0") u64::from(func) => result,
+                    inout("x1") a1 => _,
+                    inout("x2") a2 => _,
+                    inout("x3") a3 => _,
+                    lateout("x4") _,
+                    lateout("x5") _,
+                    lateout("x6") _,
+                    lateout("x7") _,
+                    lateout("x8") _,
+                    lateout("x9") _,
+                    lateout("x10") _,
+                    lateout("x11") _,
+                    lateout("x12") _,
+                    lateout("x13") _,
+                    lateout("x14") _,
+                    lateout("x15") _,
+                    lateout("x16") _,
+                    lateout("x17") _,
+                    options(nostack),
+                );
+            }
+        }
     }
     result
 }
@@ -76,8 +128,16 @@ pub unsafe fn psci_cpu_on(target_mpidr: u64, entry_point: u64, context_id: u64) 
     unsafe { psci_call(psci::CPU_ON_64, target_mpidr, entry_point, context_id) }.cast_signed()
 }
 
-/// Wait for the firmware to act on a power call that returned
+/// Mask all interrupts and wait for firmware to act on a power call that returned
 fn park() -> ! {
+    // SAFETY: masking all DAIF interrupts before halting prevents further IRQs
+    // from firing after shutdown/reboot/halt.
+    unsafe {
+        core::arch::asm!(
+            "msr daifset, #0xf",
+            options(nomem, nostack, preserves_flags)
+        );
+    }
     loop {
         // SAFETY: `wfi` idles the CPU until an interrupt
         unsafe {

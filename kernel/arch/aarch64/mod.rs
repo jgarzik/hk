@@ -230,6 +230,9 @@ fn early_init() {
     // Initialize CPU features (FPU, etc.)
     cpu::init();
 
+    // Select PSCI conduit (`smc` vs `hvc`) from DTB before SMP or power calls
+    power::init();
+
     // Initialize PL031 RTC (ensure it's enabled)
     rtc::init();
 }

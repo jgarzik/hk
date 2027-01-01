@@ -142,9 +142,10 @@ impl UaccessArch for Aarch64Uaccess {
 }
 
 // Fault-tolerant user copy (Linux: __arch_copy_to_user + USER() extable).
-// x0=dst, x1=src, x2=len. Loads/stores have no effect when they fault, so
-// on an unresolvable fault x2 is the (conservative) remaining byte count and
-// the fixup returns it.
+// x0=dst, x1=src, x2=len. If the 8-byte loop faults (e.g., an unaligned access
+// straddling a mapped page into an unmapped page), `hk_copy_user_fixup`
+// retries byte-by-byte from (x0, x1, x2) so partial copies always advance to
+// the exact faulting byte and `copy_from_user_atomic_some` never livelocks.
 core::arch::global_asm!(
     ".pushsection .text.hk_copy_user, \"ax\"",
     ".global hk_copy_user",
@@ -172,6 +173,21 @@ core::arch::global_asm!(
     "hk_copy_user_end:",
     ".global hk_copy_user_fixup",
     "hk_copy_user_fixup:",
+    ".global hk_copy_user_byte_start",
+    "hk_copy_user_byte_start:",
+    "4:  cbz x2, 5f",
+    "    ldrb w3, [x1]",
+    "    strb w3, [x0]",
+    "    add x0, x0, #1",
+    "    add x1, x1, #1",
+    "    sub x2, x2, #1",
+    "    b 4b",
+    "5:  mov x0, #0",
+    "    ret",
+    ".global hk_copy_user_byte_end",
+    "hk_copy_user_byte_end:",
+    ".global hk_copy_user_byte_fixup",
+    "hk_copy_user_byte_fixup:",
     "    mov x0, x2",
     "    ret",
     ".popsection",
@@ -219,6 +235,9 @@ unsafe extern "C" {
     static hk_copy_user_start: u8;
     static hk_copy_user_end: u8;
     static hk_copy_user_fixup: u8;
+    static hk_copy_user_byte_start: u8;
+    static hk_copy_user_byte_end: u8;
+    static hk_copy_user_byte_fixup: u8;
     fn hk_cmpxchg_user(uaddr: *mut u32, old: u32, new: u32, cur: *mut u32) -> i32;
     static hk_cmpxchg_user_start: u8;
     static hk_cmpxchg_user_end: u8;
@@ -234,6 +253,11 @@ pub fn uaccess_fixup(pc: u64) -> Option<u64> {
             &raw const hk_copy_user_start,
             &raw const hk_copy_user_end,
             &raw const hk_copy_user_fixup,
+        ),
+        (
+            &raw const hk_copy_user_byte_start,
+            &raw const hk_copy_user_byte_end,
+            &raw const hk_copy_user_byte_fixup,
         ),
         (
             &raw const hk_cmpxchg_user_start,
