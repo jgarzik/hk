@@ -31,7 +31,7 @@
 //! Generations order flushes: a CPU whose `loaded_gen` already covers
 //! a flush skips it; one more than one generation behind flushes all.
 
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::arch::CurrentArch;
 use crate::cpu::this_id;
@@ -58,6 +58,9 @@ pub struct MmContext {
     pub cpumask: CpuMask,
     /// Bumped by every flush (Linux context.tlb_gen)
     pub tlb_gen: AtomicU64,
+    /// Changes under way whose flush is still to come ([`FlushPending`];
+    /// Linux mm->tlb_flush_pending)
+    flush_pending: AtomicU32,
     /// Arch state (arm64: the ASID)
     pub arch: ArchCtx,
 }
@@ -67,8 +70,41 @@ impl MmContext {
         Self {
             cpumask: CpuMask::new(),
             tlb_gen: AtomicU64::new(0),
+            flush_pending: AtomicU32::new(0),
             arch: arch::new_ctx(),
         }
+    }
+}
+
+/// Entries of an address space are being changed, and flushed only after
+/// their PTE locks are dropped (Linux inc_tlb_flush_pending): made before
+/// the first change, dropped after the flush.
+///
+/// Whoever finds an entry changed, under its PTE lock, sees the count
+/// too: it was raised before that lock was taken to change the entry. The
+/// count falls only once the flush is complete.
+#[must_use]
+pub struct FlushPending<'a>(&'a Mm);
+
+impl<'a> FlushPending<'a> {
+    pub fn new(mm: &'a Mm) -> Self {
+        mm.context().flush_pending.fetch_add(1, Ordering::AcqRel);
+        Self(mm)
+    }
+
+    /// Another change is under way too, maybe of the same entries (Linux
+    /// mm_tlb_flush_nested)
+    pub fn nested(&self) -> bool {
+        self.0.context().flush_pending.load(Ordering::Acquire) > 1
+    }
+}
+
+impl Drop for FlushPending<'_> {
+    fn drop(&mut self) {
+        self.0
+            .context()
+            .flush_pending
+            .fetch_sub(1, Ordering::AcqRel);
     }
 }
 

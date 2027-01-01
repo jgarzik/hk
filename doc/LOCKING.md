@@ -2806,6 +2806,14 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   old translation faults too, and ends here. So whatever takes a right
   away must flush before it drops the PTE's or the mm's lock: no later
   fault does it.
+- A change flushed only after its PTE locks are dropped is counted
+  meanwhile (`MmContext.flush_pending`, held by `tlb::FlushPending`;
+  Linux mm->tlb_flush_pending): raised before the first entry changes,
+  lowered after the flush. Whoever finds an entry changed, under its PTE
+  lock, sees the count, as the lock orders the two. A `Gather` holds it
+  from start to end: one that ends while another runs flushes the whole
+  address space (Linux tlb_finish_mmu), since an entry it found empty may
+  be the other's, not yet flushed.
 - arm64 ASIDs (`arch/aarch64/asid.rs`, `arch/aarch64/tlb.rs`, Linux
   arch/arm64/mm/context.c): `MmContext.arch.id` (AtomicU64,
   generation | ASID, Release/Acquire), per-CPU `CPU_ASIDS: PerCpu<AsidCpuSlot>`

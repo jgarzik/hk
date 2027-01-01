@@ -12,6 +12,11 @@
 //! per batch instead of one per page. Each flush is one generation of
 //! the address space (`mm::pgtable::tlb`): a CPU already past it skips it, one
 //! that missed several flushes everything once.
+//!
+//! Gathers of one address space may overlap (MADV_DONTNEED holds the
+//! mmap_lock for reading). One that finds an entry cleared by another has
+//! nothing to gather for it, yet must not end before it is flushed: it
+//! then flushes the whole address space itself (`tlb::FlushPending`).
 
 use super::UserTables;
 use super::tlb::{self, PMD_SHIFT};
@@ -65,6 +70,8 @@ impl FlushRange {
 /// An unmap in progress on one address space (Linux struct mmu_gather)
 pub struct Gather<'a> {
     mm: &'a Mm,
+    /// Held until the last flush is done
+    pending: tlb::FlushPending<'a>,
     range: FlushRange,
     /// Page tables were detached: paging-structure caches must go too
     freed_tables: bool,
@@ -93,6 +100,7 @@ impl<'a> Gather<'a> {
     pub fn new(mm: &'a Mm) -> Self {
         Self {
             mm,
+            pending: tlb::FlushPending::new(mm),
             range: FlushRange::EMPTY,
             freed_tables: false,
             full: false,
@@ -210,9 +218,9 @@ impl<'a> Gather<'a> {
         true
     }
 
-    /// Flush the TLB for what was gathered, then release it (Linux
-    /// tlb_flush_mmu)
-    pub fn flush(&mut self) {
+    /// Flush the TLB for what was gathered, which stays gathered (Linux
+    /// tlb_flush_mmu_tlbonly)
+    pub fn flush_tlb_only(&mut self) {
         let r = core::mem::replace(&mut self.range, FlushRange::EMPTY);
         let freed_tables = core::mem::take(&mut self.freed_tables);
         if self.full {
@@ -220,6 +228,12 @@ impl<'a> Gather<'a> {
         } else if !r.is_empty() {
             tlb::flush_tlb_mm_range(self.mm, r.start, r.end, r.shift, freed_tables);
         }
+    }
+
+    /// Flush the TLB for what was gathered, then release it (Linux
+    /// tlb_flush_mmu)
+    pub fn flush(&mut self) {
+        self.flush_tlb_only();
         // Linux tlb_batch_pages_flush: every batch from the local one,
         // then the first active again
         for &leaf in &self.local[..self.n] {
@@ -247,6 +261,9 @@ impl<'a> Gather<'a> {
 impl Drop for Gather<'_> {
     /// Linux tlb_finish_mmu
     fn drop(&mut self) {
+        if self.pending.nested() {
+            self.full = true;
+        }
         self.flush();
     }
 }
