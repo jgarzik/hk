@@ -1303,6 +1303,11 @@ commands do.
   quirks). Automatic `REQUEST SENSE` runs on `CHECK CONDITION`, but
   past a Bulk-Only reset there is no port reset (Linux
   `usb_stor_port_reset`, `usb_reset_device`) or SCSI error handler.
+- LOCKDEP boots report `STACK:FAIL` while the hubs are enumerated, on both
+  arches: the deepest task has less than the 4096 bytes wanted left of
+  its 16 KB kernel stack (plain builds keep more than 5 KB). Linux
+  enumerates a hub's devices from a work item (`hub_event`), so its
+  stack does not grow with the depth of the tree.
 - ftdi_sio: single-port output-only driver for the FT232 (0403:6001):
   exposes `/dev/ttyUSB0` (major 188, minor 0), registers as console
   `ttyUSB0`, and applies baud rate and data format via `set_termios`,
