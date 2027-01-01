@@ -24,7 +24,10 @@ END = "=== HK_DEB_TEST_END ==="
 COMPAT_LINE_RE = re.compile(
     r"^(?:\[\s*\d+\.\d+\]\s*)?\S+-\d+\s+\[\d+\]\s+compat_[a-z]+:\s+"
 )
-KMSG_TS_RE = re.compile(r"^\[\s*\d+\.\d+\]\s+")
+# A Linux console message, up to and with its newline. It is printed at
+# once, so it may land inside a line of the guest's that the tty is still
+# sending (at power-off); cutting it out joins that line again.
+KMSG_RE = re.compile(r"\[\s*\d+\.\d{6}\] [^\n]*\n")
 STACK_DEPTH_RE = re.compile(r"^stack: tid \d+ used greatest stack depth:")
 KSELFTEST_RE = re.compile(r"^(?:kselftest:|KSELFTEST:OK$)")
 ANSI_RE = re.compile(r"\x1b(?:\[[0-9;?=!]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
@@ -55,43 +58,49 @@ SYSTEMD_REQUIRED = [
 ]
 
 
+def guest_text(log_path: Path) -> str:
+    """The log without the kernel's messages from the block on (before it,
+    the firmware's output ends in the middle of a line)."""
+    text = log_path.read_bytes().decode(errors="replace").replace("\r", "")
+    boot, mark, rest = text.partition(f"{BEGIN}\n")
+    return boot + mark + KMSG_RE.sub("", rest)
+
+
 def extract_block(log_path: Path, systemd: bool = False) -> list[str] | None:
     lines: list[str] = []
     inside = False
     found_end = False
-    with open(log_path, "r", encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            line = raw.replace("\r", "").rstrip("\n")
-            tagged = False
+    text = log_path.read_text(errors="replace") if systemd else guest_text(log_path)
+    for line in text.replace("\r", "").split("\n"):
+        tagged = False
+        if systemd:
+            line = ANSI_RE.sub("", line)
+            m = SYSTEMD_PREFIX_RE.search(line)
+            if m:
+                line = line[m.end():]
+                tagged = True
+        if line == BEGIN:
+            inside = True
+            lines = []
+            continue
+        if line == END and inside:
+            found_end = True
+            break
+        if inside:
             if systemd:
-                line = ANSI_RE.sub("", line)
-                m = SYSTEMD_PREFIX_RE.search(line)
-                if m:
-                    line = line[m.end():]
-                    tagged = True
-            if line == BEGIN:
-                inside = True
-                lines = []
+                if not line:
+                    continue
+                if tagged or line.startswith("SD_") or line == "HK_SYSTEMD_TEST_DONE":
+                    lines.append(line)
                 continue
-            if line == END and inside:
-                found_end = True
-                break
-            if inside:
-                if systemd:
-                    if not line:
-                        continue
-                    if tagged or line.startswith("SD_") or line == "HK_SYSTEMD_TEST_DONE":
-                        lines.append(line)
-                    continue
-                if (
-                    COMPAT_LINE_RE.match(line)
-                    or KMSG_TS_RE.match(line)
-                    or STACK_DEPTH_RE.match(line)
-                    or KSELFTEST_RE.match(line)
-                    or not line
-                ):
-                    continue
-                lines.append(line)
+            if (
+                COMPAT_LINE_RE.match(line)
+                or STACK_DEPTH_RE.match(line)
+                or KSELFTEST_RE.match(line)
+                or not line
+            ):
+                continue
+            lines.append(line)
     return lines if found_end else None
 
 
@@ -115,11 +124,12 @@ def valid_systemd(path: Path, block: list[str]) -> bool:
 
 def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
     text = path.read_text(errors="replace")
+    guest = guest_text(path)
     required = ["file=payload-42", "mode=640", "links=ok", "wait=143", "permissions=ok"]
     if mode == "disk-rw":
         required += ["root_mount=ext4:rw", "ext4_rw=ok"]
     return (
-        text.count(BEGIN) == text.count(END) == 1
+        guest.count(BEGIN) == guest.count(END) == 1
         and block[:1] == [f"mode={mode}"]
         and block[-1:] == ["HK_DEB_TEST_OK"]
         and all(block.count(line) == 1 for line in required)
@@ -130,14 +140,15 @@ def valid_full(path: Path, block: list[str], mode: str = "full") -> bool:
             "MIGHT_ALLOC:FAIL", "MIGHT_SLEEP:FAIL",
             "HK_DEB_TEST_FAIL", "=missing", "=fail",
         ))
-        and shutdown_seen(text.split(END)[1])
+        and shutdown_seen(guest.split(END)[1])
     )
 
 
 def valid_disk_ro(path: Path, block: list[str]) -> bool:
     text = path.read_text(errors="replace")
+    guest = guest_text(path)
     return (
-        text.count(BEGIN) == text.count(END) == 1
+        guest.count(BEGIN) == guest.count(END) == 1
         and block[:1] == ["mode=disk-ro"]
         and block[-1:] == ["HK_DEB_DISK_RO_OK"]
         and all(block.count(line) == 1 for line in (

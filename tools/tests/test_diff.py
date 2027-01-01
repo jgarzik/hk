@@ -75,6 +75,18 @@ HK_DEB_DISK_RO_OK
         self.assertEqual(self.compare(PASS, PASS), 0)
         self.assertEqual(self.compare(PASS, PASS.replace("1000", "1001")), 1)
 
+    def test_kernel_message_inside_a_line(self):
+        # Linux prints at once, also while the tty still sends the
+        # guest's lines: at power-off a message lands inside one
+        boot = "Booting from ROM..[    0.000000] Linux version 7.0\n"
+        down = "[    0.633793] ACPI: PM: Preparing to enter S5\n"
+        for at in ("mode=6", "links=ok", "links=ok\n", "=== HK_DEB_TEST_E"):
+            with self.subTest(at=at):
+                linux = boot + PASS.replace(at, at + down * 2)
+                self.assertEqual(self.compare(linux, PASS), 0)
+                wrong = linux.replace("su=1000", "su=1001")
+                self.assertEqual(self.compare(wrong, PASS), 1)
+
     def test_shutdown_banner_race(self):
         # halt can power the machine off before startpar relays the last
         # banner, and init may flush the runlevel message: an earlier

@@ -29,12 +29,6 @@ infallible, so each one is investigated, not written off.
   and with it VFAT_SWAPON_FULL, UNIX_GC_DGRAM, UNIX_GC_STREAM_OOB and
   UNIX_GC_LISTENER (not all freed), NL_DUMP_TOOBIG (route does not fit),
   NDISC_RA_AUTO_ROUTE (route stays).
-- **check-debian may fail on a split line of the reference**
-  (`tools/debian/boot.sh`, `diff.py`; seen once, L1 on Linux 7.0): a
-  kernel message at power-off lands inside a line the guest's shell
-  wrote, and `extract_block` drops kernel messages only as whole lines,
-  so the logs differ though hk's is right. Keep the reference's kernel
-  messages off the console that is compared.
 - **IO_URING_IOPOLL_READ on Linux 7.0** (`user/boot_tester/uring/iopoll.rs`):
   -95 (EOPNOTSUPP) on Ubuntu 26.04's 7.0 kernel
   (`LINUX_RELEASE=resolute ./tools/linux-boot-tester.sh`); passes on 6.8
