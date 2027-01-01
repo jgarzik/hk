@@ -1400,14 +1400,10 @@ Found by reading against Linux; not reproduced unless noted.
 - **Boot page tables come from a fixed pool** (`mm/pgtable/swapper.rs`
   `POOL_PAGES`): an x86 CPU without 1GB pages drops the RAM it cannot
   map, and arm64 panics (Linux takes them from memblock).
-- **CR0 is only added to** (`arch/x86_64/boot.S`, `trampoline.S`): CD
-  and NW stay as the firmware left them (Linux loads CR0_STATE).
-- **arm64 tagged user pointers fault** (`arch/aarch64/boot.S`:
-  TCR_EL1.TBI0 is clear; Linux sets it, and untags FAR in the fault
-  handlers). There is no PR_SET_TAGGED_ADDR_CTRL either.
-- **arm64 refuses a permission fault on a read or fetch at once**
-  (`arch/aarch64/exceptions.rs` `fault_access`): one that raced an
-  mprotect granting it is a SIGSEGV, where Linux looks at the VMA.
+- **No tagged address ABI on arm64**: PR_SET_TAGGED_ADDR_CTRL is
+  missing, and mmap's family refuses a tagged address (mprotect,
+  madvise, munmap, mremap, mlock, msync, mincore, mbind; Linux
+  untagged_addr, whatever the prctl says).
 - **Coarse locks**: the page_table_lock is one per mm (Linux split PMD
   locks), a fault takes the mmap_lock and keeps it across I/O (Linux
   per-VMA locks), and `wp_locked` copies the page under the PTE lock

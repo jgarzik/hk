@@ -228,7 +228,11 @@ pub(crate) fn reset() {
 }
 
 pub(crate) fn install(sig: u32) -> bool {
-    let action = SigAction::info(fault_handler, 0);
+    install_with(sig, 0)
+}
+
+pub(crate) fn install_with(sig: u32, flags: u64) -> bool {
+    let action = SigAction::info(fault_handler, flags);
     sys_rt_sigaction(sig, Some(&action), None) == 0
 }
 

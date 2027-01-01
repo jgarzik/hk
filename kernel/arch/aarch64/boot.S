@@ -36,8 +36,9 @@
  * device-nGnRnE (0x00), Attr2 normal non-cacheable (0x44, MT_NORMAL_NC) */
 .equ MAIR_VALUE, 0x004400ff
 /* TCR base (without IPS bits [34:32], filled from ID_AA64MMFR0_EL1.PARange):
- * T0SZ=T1SZ=16 (48-bit), 4KB granules, inner-shareable WB walks */
-.equ TCR_BASE, 0x0B5103510
+ * T0SZ=T1SZ=16 (48-bit), 4KB granules, inner-shareable WB walks;
+ * TBI0 (37): the top byte of a user address is the program's own */
+.equ TCR_BASE, 0x20B5103510
 /* Clean SCTLR_EL1 values (Linux INIT_SCTLR_EL1_MMU_{OFF,ON}):
  * RES1 bits [29:28,23:22,20,11] = 0x30D00800; clears A, WXN, EE, E0E */
 .equ SCTLR_EL1_RES1, 0x30D00800
