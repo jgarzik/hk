@@ -13,6 +13,8 @@
 //!   (the entry is flushed from the TLB, so that the CPU marks it again)
 //! - MADV_COLD_THP: the same for a 2MB page, which stays one, and its
 //!   data is there
+//! - FORK_CHILD_OLD: pages the parent touched do not count as Referenced
+//!   in a forked child until it touches them
 //! - PROC_SMAPS_ROLLUP: one entry whose Rss is at least the pages just
 //!   written; opening a kernel thread's smaps_rollup returns ESRCH while
 //!   its maps reads empty
@@ -168,6 +170,31 @@ fn test_cold_thp(buf: &mut [u8]) {
     t.eq(b"read again", again, 2048);
     vm.munmap(p, 2 * HUGE);
     t.done();
+}
+
+/// Referenced kB of two pages in a forked child, before and after it
+/// reads one
+fn test_fork_old(buf: &mut [u8]) {
+    let mut vm = Space::new();
+    let p = map(&mut vm, MAP_PRIVATE);
+    vm.mprotect(p + 3 * PAGE, PAGE, 0);
+    poke(&vm, p);
+    poke(&vm, p + PAGE);
+    let pid = sys_fork();
+    if pid == 0 {
+        let first = kb(entry(p, buf), b"Referenced");
+        vm.get::<u32>(p);
+        let then = kb(entry(p, buf), b"Referenced");
+        sys_exit(match (first, then) {
+            (0, 4) => 0,
+            (0, _) => 1,
+            _ => 2,
+        });
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    vm.munmap(p, 4 * PAGE);
+    verdict_detail(b"FORK_CHILD_OLD", pid > 0 && st == 0, i64::from(st >> 8));
 }
 
 fn test_smaps(buf: &mut [u8]) {
@@ -370,6 +397,7 @@ pub fn run_tests() {
     test_smaps(buf);
     test_cold(buf);
     test_cold_thp(buf);
+    test_fork_old(buf);
     test_file(buf);
     test_rollup(buf);
 }

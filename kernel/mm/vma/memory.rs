@@ -421,8 +421,10 @@ fn copy_pinned(dp: &AtomicU64, sp: &AtomicU64, new: u64, addr: u64, vma: &Vma) {
 }
 
 /// Copy the parent PTE `sp` into the child's `dp` (Linux
-/// copy_present_pte / copy_nonpresent_pte), both PTE locks held; true
-/// if the parent's entry was write-protected
+/// copy_present_pte / copy_nonpresent_pte), both PTE locks held. The
+/// child has not touched the page: its entry is not accessed, and in a
+/// shared mapping (`cow` false) not dirty. ENOMEM if the slot of a swap
+/// entry has no room for another reference.
 fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelResult<()> {
     let mut pte = sp.load(Ordering::Acquire);
     if pte == 0 {
@@ -468,7 +470,10 @@ fn copy_pte(dst_mm: &Mm, dp: &AtomicU64, sp: &AtomicU64, cow: bool) -> KernelRes
     if let Some(pg) = phys_to_page(crate::mm::PhysAddr::new(paging::pte_addr(pte))) {
         pg.inc_mapcount();
     }
-    dp.store(child, Ordering::Release);
+    if !cow {
+        child = paging::pte_mkclean(child);
+    }
+    dp.store(paging::pte_mkold(child), Ordering::Release);
     dst_mm.add_rss(1);
     Ok(())
 }

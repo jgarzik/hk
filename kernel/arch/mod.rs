@@ -337,6 +337,11 @@ pub mod paging {
     }
 
     #[inline]
+    pub fn pte_mkclean(pte: u64) -> u64 {
+        <CurrentArch as UserPteOps>::pte_mkclean(Pte::new(pte)).raw()
+    }
+
+    #[inline]
     pub fn pte_mkyoung(pte: u64) -> u64 {
         <CurrentArch as UserPteOps>::pte_mkyoung(Pte::new(pte)).raw()
     }
@@ -767,6 +772,10 @@ pub trait UserPteOps: Sized {
 
     /// Clear accessed bit for LRU aging (Linux `pte_mkold`).
     fn pte_mkold(e: Pte) -> Pte;
+
+    /// Clear the MMU's dirty bit, if the arch uses one (Linux
+    /// `pte_mkclean`).
+    fn pte_mkclean(e: Pte) -> Pte;
 
     /// Set accessed bit (Linux `pte_mkyoung`).
     fn pte_mkyoung(e: Pte) -> Pte;

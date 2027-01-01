@@ -288,6 +288,11 @@ impl UserPteOps for X86_64Arch {
     }
 
     #[inline]
+    fn pte_mkclean(e: Pte) -> Pte {
+        Pte::new(e.0 & !PAGE_DIRTY)
+    }
+
+    #[inline]
     fn pte_mkyoung(e: Pte) -> Pte {
         Pte::new(e.0 | PAGE_ACCESSED)
     }

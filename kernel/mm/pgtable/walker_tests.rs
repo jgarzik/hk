@@ -217,6 +217,9 @@ impl UserPteOps for MockX86 {
     fn pte_mkold(e: Pte) -> Pte {
         Pte::new(e.0 & !X86_ACCESSED)
     }
+    fn pte_mkclean(e: Pte) -> Pte {
+        Pte::new(e.0 & !X86_DIRTY)
+    }
     fn pte_mkyoung(e: Pte) -> Pte {
         Pte::new(e.0 | X86_ACCESSED)
     }
@@ -379,6 +382,9 @@ impl UserPteOps for MockArm64 {
     }
     fn pte_mkold(e: Pte) -> Pte {
         Pte::new(e.0 & !ARM_AF)
+    }
+    fn pte_mkclean(e: Pte) -> Pte {
+        e
     }
     fn pte_mkyoung(e: Pte) -> Pte {
         Pte::new(e.0 | ARM_AF)
