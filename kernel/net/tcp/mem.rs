@@ -54,12 +54,49 @@ crate::percpu! {
     /// tcp_orphan_count): a part may go negative, the sum does not
     static ORPHANS: AtomicIsize = AtomicIsize::new(0);
 }
-/// net.ipv4.tcp_max_orphans (Linux sysctl_tcp_max_orphans: half the
-/// ehash entries, set with the tables, `set_max_orphans`)
-static MAX_ORPHANS: AtomicI32 = AtomicI32::new(512);
-/// Linux tcp_orphan_cache: the orphan sum as `ORPHAN_TIMER` last took
-/// it
-static ORPHAN_CACHE: AtomicUsize = AtomicUsize::new(0);
+/// Cached orphan count and threshold (Linux `tcp_orphan_cache` and
+/// `sysctl_tcp_max_orphans`): `too_many` reads the cached sum refreshed by
+/// the periodic timer, never the live per-CPU sum.
+struct OrphanCache {
+    cache: AtomicUsize,
+    max: AtomicI32,
+}
+
+impl OrphanCache {
+    const fn new(max: i32) -> Self {
+        Self {
+            cache: AtomicUsize::new(0),
+            max: AtomicI32::new(max),
+        }
+    }
+
+    fn refresh(&self, live: usize) {
+        self.cache.store(live, Ordering::Relaxed);
+    }
+
+    fn cached(&self) -> usize {
+        self.cache.load(Ordering::Relaxed)
+    }
+
+    /// Linux `tcp_too_many_orphans`: cached orphan count, shifted left by
+    /// `shift` for connections that look dead, past `tcp_max_orphans`.
+    fn too_many(&self, shift: u32) -> bool {
+        let n = self.cached() as i64;
+        (n << shift) > i64::from(self.max.load(Ordering::Relaxed))
+    }
+
+    fn max(&self) -> i32 {
+        self.max.load(Ordering::Relaxed)
+    }
+
+    fn set_max(&self, v: i32) {
+        self.max.store(v, Ordering::Relaxed);
+    }
+}
+
+/// Linux `tcp_orphan_cache` and `sysctl_tcp_max_orphans` (half the ehash
+/// entries, set with the tables via `set_max_orphans`).
+static ORPHAN_CACHE: OrphanCache = OrphanCache::new(512);
 /// Linux TCP_ORPHAN_TIMER_PERIOD (ns)
 const ORPHAN_PERIOD_NS: u64 = 100_000_000;
 /// Linux tcp_orphan_timer: refreshes `ORPHAN_CACHE` every period, from
@@ -94,7 +131,7 @@ fn orphan_update(_: *const TimerList) {
 
 /// Take the orphan sum into `ORPHAN_CACHE`
 fn orphan_refresh() {
-    ORPHAN_CACHE.store(orphans(), Ordering::Relaxed);
+    ORPHAN_CACHE.refresh(orphans());
 }
 
 /// tcp_mem[i] (Linux sk_prot_mem_limits)
@@ -163,8 +200,7 @@ pub fn orphans() -> usize {
 /// `shift` times for a connection that looks dead, past
 /// tcp_max_orphans
 fn too_many_orphans(shift: u32) -> bool {
-    let n = ORPHAN_CACHE.load(Ordering::Relaxed) as i64;
-    (n << shift) > i64::from(MAX_ORPHANS.load(Ordering::Relaxed))
+    ORPHAN_CACHE.too_many(shift)
 }
 
 /// Linux tcp_check_oom: too many orphans, or a connection with
@@ -176,19 +212,19 @@ pub fn check_oom(shift: u32, wmem: usize) -> bool {
 /// Linux tcp_init: tcp_max_orphans is half the ehash entries
 pub fn set_max_orphans(ehash: usize) {
     let v = (ehash / 2).min(i32::MAX as usize) as i32;
-    MAX_ORPHANS.store(v, Ordering::Relaxed);
+    ORPHAN_CACHE.set_max(v);
 }
 
 /// /proc/sys/net/ipv4/tcp_max_orphans (machine-wide: in the initial
 /// network namespace's tree only, Linux ipv4_table)
 pub fn max_orphans_show() -> Vec<i64> {
-    alloc::vec![i64::from(MAX_ORPHANS.load(Ordering::Relaxed))]
+    alloc::vec![i64::from(ORPHAN_CACHE.max())]
 }
 
 /// tcp_max_orphans write (Linux proc_dointvec: any int)
 pub fn max_orphans_store(v: &[i64]) -> Result<(), KernelError> {
     crate::sysctl::range(v[0], i64::from(i32::MIN), i64::from(i32::MAX))?;
-    MAX_ORPHANS.store(v[0] as i32, Ordering::Relaxed);
+    ORPHAN_CACHE.set_max(v[0] as i32);
     Ok(())
 }
 
@@ -373,13 +409,26 @@ mod tests {
     /// tcp_orphan_cache, tcp_orphan_update), never the live sum
     #[test]
     fn orphan_cache_from_timer() {
-        orphan_refresh();
-        let cached = ORPHAN_CACHE.load(Ordering::Relaxed);
+        let cache = OrphanCache::new(4);
+        let mut live = 2usize;
+        cache.refresh(live);
+        assert_eq!(cache.cached(), 2);
+        assert!(!cache.too_many(0));
+        assert!(!cache.too_many(1));
+        assert!(cache.too_many(2));
+
+        // Live count rises past max, but without a timer refresh the cache
+        // keeps the old value and `too_many(0)` does not observe it.
+        live += 3;
+        assert!(!cache.too_many(0));
+        assert_eq!(cache.cached(), 2);
+
+        cache.refresh(live);
+        assert_eq!(cache.cached(), 5);
+        assert!(cache.too_many(0));
+
+        // Also exercise the live `Orphan` guard add/sub path.
         let held: alloc::vec::Vec<Orphan> = (0..3).map(|_| Orphan::new()).collect();
-        let _ = too_many_orphans(0);
-        assert_eq!(ORPHAN_CACHE.load(Ordering::Relaxed), cached);
-        orphan_refresh();
-        assert_eq!(ORPHAN_CACHE.load(Ordering::Relaxed), orphans());
         assert!(orphans() >= 3);
         drop(held);
     }

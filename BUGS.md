@@ -1645,14 +1645,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   1 KB each is allowed and LOCKDEP boots otherwise show about 850.
   `meminfo` Slab counts every cache, so other slab users add to it. To
   tell: read the TIME_WAIT caches' own counts from `/proc/slabinfo`.
-- **tcp orphan-cache host unit test flake** (`make test`, a minority
-  of runs): `net::tcp::mem::tests::orphan_cache_from_timer` fails one
-  of its `ORPHAN_CACHE` comparisons, off by one. The test reads the
-  global orphan count and its cache (`net/tcp/mem.rs` `orphans`,
-  `ORPHAN_CACHE`) while other tests, which run in parallel threads,
-  orphan and free TCP sockets (`net/tcp/mod.rs`: `mem::Orphan`). Give
-  the test counters of its own, or keep the tests that touch them
-  from running at once.
 - **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
   seen once, on the reference Linux 6.8 under TCG, with other VMs on
   the host): `apt-get update` in `tools/debian/guest-test.sh` failed
