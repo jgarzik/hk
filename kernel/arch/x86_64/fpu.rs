@@ -39,7 +39,9 @@ const CR4_OSXMMEXCPT: u64 = 1 << 10;
 const CR4_OSXSAVE: u64 = 1 << 18;
 
 /// Offsets in the legacy (FXSAVE) region
+pub const FXSAVE_SIZE: usize = 512;
 const FXSAVE_MXCSR: usize = 24;
+const FXSAVE_MXCSR_MASK: usize = 28;
 /// Software-reserved bytes 464..512 hold `struct _fpx_sw_bytes` in signal frames
 pub const FXSAVE_SW_BYTES: usize = 464;
 /// XSAVE header (XSTATE_BV, XCOMP_BV, reserved) follows the legacy region
@@ -53,6 +55,8 @@ const FP_XSTATE_MAGIC2_SIZE: usize = 4;
 
 /// Initial MXCSR (all exceptions masked, round to nearest)
 const MXCSR_DEFAULT: u32 = 0x1f80;
+/// Fallback MXCSR mask when CPU reports 0 (Intel SDM Vol. 1 §11.6.6)
+const MXCSR_MASK_DEFAULT: u32 = 0x0000_ffbf;
 /// Initial x87 control word
 const FCW_DEFAULT: u16 = 0x037f;
 
@@ -64,12 +68,15 @@ struct FpuConfig {
     xcr0: u64,
     /// Bytes of the standard-format XSAVE image for XCR0 (512 for FXSAVE)
     xstate_size: u32,
+    /// Supported MXCSR bits (Linux `mxcsr_feature_mask`), prevents #GP on XRSTOR/FXRSTOR
+    mxcsr_mask: u32,
 }
 
 const DEFAULT_FPU_CFG: FpuConfig = FpuConfig {
     use_xsave: false,
     xcr0: 0,
     xstate_size: 512,
+    mxcsr_mask: MXCSR_MASK_DEFAULT,
 };
 
 static FPU_CFG: BootOnce<FpuConfig> = BootOnce::new();
@@ -129,6 +136,22 @@ pub fn init_cpu(bsp: bool) {
         let (_, _, ecx, _) = cpuid(1, 0);
         let has_xsave = ecx & (1 << 26) != 0;
         let has_avx = ecx & (1 << 28) != 0;
+        enable_fp(false);
+        // Probe MXCSR_MASK from hardware FXSAVE (Linux fpu__init_cpu_xstate).
+        let mut scratch = FpuArea([0u8; FPU_AREA_SIZE]);
+        // SAFETY: OSFXSR is enabled above and `scratch` is 64-byte aligned.
+        unsafe {
+            core::arch::asm!("fxsave64 [{}]", in(reg) scratch.0.as_mut_ptr(), options(nostack))
+        };
+        let probed_mask = u32::from_le_bytes([
+            scratch.0[FXSAVE_MXCSR_MASK],
+            scratch.0[FXSAVE_MXCSR_MASK + 1],
+            scratch.0[FXSAVE_MXCSR_MASK + 2],
+            scratch.0[FXSAVE_MXCSR_MASK + 3],
+        ]);
+        if probed_mask != 0 {
+            cfg.mxcsr_mask = probed_mask;
+        }
         if has_xsave {
             let (supported_lo, _, _, supported_hi) = cpuid(0xd, 0);
             let supported = (u64::from(supported_hi) << 32) | u64::from(supported_lo);
@@ -145,6 +168,7 @@ pub fn init_cpu(bsp: bool) {
                     use_xsave: true,
                     xcr0,
                     xstate_size: size,
+                    mxcsr_mask: cfg.mxcsr_mask,
                 };
             } else {
                 xsetbv(XFEATURE_X87 | XFEATURE_SSE);
@@ -180,13 +204,6 @@ pub fn xfeatures() -> u64 {
 /// Size of a saved image (XSAVE standard format, or 512 for FXSAVE)
 pub fn xstate_size() -> usize {
     FPU_CFG.get_or(DEFAULT_FPU_CFG).xstate_size as usize
-}
-
-/// Save this CPU's FP/SIMD registers into `area`
-#[inline]
-pub fn save(area: &mut FpuArea) {
-    // SAFETY: `FpuArea` is 64-byte aligned and uniquely borrowed via `&mut`.
-    unsafe { save_raw(area) }
 }
 
 /// Load the FP/SIMD registers from `area` (a kernel-produced or validated image)
@@ -251,23 +268,44 @@ pub unsafe fn restore_raw(area: *const FpuArea) {
     }
 }
 
+/// Supported MXCSR bits (`mxcsr_feature_mask`)
+pub fn mxcsr_mask() -> u32 {
+    FPU_CFG.get_or(DEFAULT_FPU_CFG).mxcsr_mask
+}
+
+/// Write a user-supplied 512-byte legacy FXSAVE image (`user_fpregs_struct` /
+/// `NT_PRFPREG`) into `area`, sanitizing `MXCSR` and the XSAVE header so
+/// subsequent `FXRSTOR`/`XRSTOR` cannot `#GP` (Linux `xfpregs_set`).
+pub fn sanitize_legacy_fp(area: &mut FpuArea, legacy: &[u8; FXSAVE_SIZE]) {
+    area.0[..FXSAVE_SIZE].copy_from_slice(legacy);
+    let raw_mxcsr = u32::from_le_bytes([
+        area.0[FXSAVE_MXCSR],
+        area.0[FXSAVE_MXCSR + 1],
+        area.0[FXSAVE_MXCSR + 2],
+        area.0[FXSAVE_MXCSR + 3],
+    ]);
+    let clean = (raw_mxcsr & mxcsr_mask()).to_le_bytes();
+    area.0[FXSAVE_MXCSR..FXSAVE_MXCSR + 4].copy_from_slice(&clean);
+    if use_xsave() {
+        let mut bv = u64::from_le_bytes([
+            area.0[XSAVE_HDR],
+            area.0[XSAVE_HDR + 1],
+            area.0[XSAVE_HDR + 2],
+            area.0[XSAVE_HDR + 3],
+            area.0[XSAVE_HDR + 4],
+            area.0[XSAVE_HDR + 5],
+            area.0[XSAVE_HDR + 6],
+            area.0[XSAVE_HDR + 7],
+        ]);
+        bv = (bv | u64::from(XFEATURE_MASK_FPSSE)) & xfeatures();
+        area.0[XSAVE_HDR..XSAVE_HDR + 8].copy_from_slice(&bv.to_le_bytes());
+        area.0[XSAVE_HDR + 8..XSAVE_HDR + XSAVE_HDR_SIZE].fill(0);
+    }
+}
+
 /// Load the initial FP/SIMD state (execve, signal handler entry)
 pub fn load_init_state() {
     restore(&INIT_AREA);
-}
-
-/// Save the current (parent) FP state for a clone child, just below its
-/// pt_regs at `regs` (64-byte aligned, as XSAVE wants); returns the area,
-/// where the child's first switch frame ends (`ret_from_fork` loads it)
-///
-/// # Safety
-/// `regs` is the TrapFrame address at the top of a kernel stack whose
-/// task has not run yet, with room below it for the area.
-pub unsafe fn save_for_clone_child(regs: u64) -> u64 {
-    let area = (regs - FPU_AREA_SIZE as u64) & !63;
-    // SAFETY: the child's kernel stack, not running yet (caller)
-    unsafe { save(&mut *crate::util::addr::kstack::<FpuArea>(area)) };
-    area
 }
 
 /// Save the registers straight into the user signal frame's FP image at
@@ -368,5 +406,28 @@ pub fn sigframe_size() -> usize {
         xstate_size() + FP_XSTATE_MAGIC2_SIZE
     } else {
         512
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_legacy_fp_masks_reserved_mxcsr_bits() {
+        let mut area = FpuArea::init();
+        let mut legacy = [0u8; FXSAVE_SIZE];
+        // Set all 32 bits in MXCSR (including reserved upper 16 bits and bit 6)
+        legacy[FXSAVE_MXCSR..FXSAVE_MXCSR + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        legacy[160..168].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        sanitize_legacy_fp(&mut area, &legacy);
+        let got_mxcsr = u32::from_le_bytes([
+            area.0[FXSAVE_MXCSR],
+            area.0[FXSAVE_MXCSR + 1],
+            area.0[FXSAVE_MXCSR + 2],
+            area.0[FXSAVE_MXCSR + 3],
+        ]);
+        assert_eq!(got_mxcsr, MXCSR_MASK_DEFAULT);
+        assert_eq!(&area.0[160..168], &0x1122_3344_5566_7788u64.to_le_bytes());
     }
 }

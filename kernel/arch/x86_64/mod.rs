@@ -202,8 +202,8 @@ impl SchedArch for X86_64Arch {
     type SchedPageTable = paging::X86_64PageTable;
 
     unsafe fn clone_child_fpu(regs: u64) -> u64 {
-        // SAFETY: the trait's contract
-        unsafe { fpu::save_for_clone_child(regs) }
+        // The child's FP/SIMD state lives in `ThreadStruct::fpu` (`process::dup_thread`).
+        regs
     }
 }
 

@@ -8,8 +8,6 @@
 //! to avoid Rust inline assembly ABI issues, following the Linux kernel's
 //! __switch_to_asm pattern.
 
-use super::fpu::{self, FpuArea};
-
 // External assembly functions from switch_to.S
 unsafe extern "C" {
     /// Switch from the current task, whose RSP is saved at
@@ -162,13 +160,11 @@ extern "C" fn kernel_thread_exit(_status: i64) {
 ///
 /// The initial "return" target of a clone/fork child's first switch. Its
 /// pt_regs (the parent's syscall frame, RAX = 0) are at the top of its
-/// kernel stack, the FP/SIMD state the parent saved just below them; the
-/// switch frame ended at that state, so RSP points to it. The switch
-/// already loaded the child's address space, TLS and GS base.
+/// kernel stack. The switch already loaded the child's address space, TLS,
+/// GS base, and FP/SIMD state (`process::thread_switch`).
 #[unsafe(naked)]
 pub extern "C" fn clone_child_entry() -> ! {
     core::arch::naked_asm!(
-        "mov rdi, rsp",
         "call {tail}",
         // RAX = the child's pt_regs: leave through IRET
         "mov rsp, rax",
@@ -180,14 +176,11 @@ pub extern "C" fn clone_child_entry() -> ! {
 
 /// The C part of `clone_child_entry` (Linux schedule_tail, then
 /// syscall_exit_to_user_mode): release the rq lock held across the
-/// switch, load the inherited FP state at `fpu`, write the child TID
-/// (CLONE_CHILD_SETTID, may fault and sleep: interrupts on, as in any
-/// syscall), the work of a syscall's return; returns the child's
-/// pt_regs, with interrupts off
-extern "C" fn ret_from_fork(fpu: *const FpuArea) -> *mut super::PtRegs {
+/// switch, write the child TID (CLONE_CHILD_SETTID, may fault and sleep:
+/// interrupts on, as in any syscall), and run syscall exit work; returns
+/// the child's pt_regs with interrupts off.
+extern "C" fn ret_from_fork() -> *mut super::PtRegs {
     crate::task::sched::finish_context_switch();
-    // SAFETY: the area the parent saved (fpu::save_for_clone_child)
-    unsafe { fpu::restore_raw(fpu) };
     super::interrupts::enable();
     crate::task::sched::write_child_tid_if_needed();
     let regs = crate::task::current::current_pt_regs();
@@ -258,39 +251,18 @@ pub unsafe fn context_switch(
     old_ctx: *mut TaskContext,
     new_ctx: *const TaskContext,
     new_kstack: u64,
-    fpu_switch: FpuSwitch,
+    _fpu_switch: FpuSwitch,
 ) {
     // The external assembly function uses a stack-based context.
     // It saves/restores callee-saved registers via push/pop on the stack,
     // with RSP stored in TaskContext.rsp.
-    //
-    // The assembly expects:
-    //   prev_sp_ptr - pointer to where to save current RSP
-    //   next_sp - the RSP value to switch to
-    //   new_kstack - kernel stack top for TSS.RSP0
-    //
-    // The outgoing user task's FP/SIMD registers (the kernel itself never
-    // touches them: soft-float) are kept in `fpu_area` on its own kernel
-    // stack and reloaded when it is switched back in. Kernel threads and
-    // idle (`pf::KTHREAD`) have no user FP state and skip save/restore.
-    // Note: `current()` is already `next` here, so the caller passes `prev`'s
-    // policy via `fpu_switch`.
-    let save_fpu = fpu_switch == FpuSwitch::SaveRestore;
-    let mut fpu_area = core::mem::MaybeUninit::<FpuArea>::uninit();
+    // User FS/GS bases and FP/SIMD state were switched in `process::thread_switch`.
     // SAFETY: caller guarantees `old_ctx`, `new_ctx`, and `new_kstack` are
-    // valid, CR3 is switched, and interrupts are off; `fpu_area` is 64-byte
-    // aligned on this task's kernel stack and remains live across the switch.
+    // valid, CR3 is switched, and interrupts are off.
     unsafe {
-        if save_fpu {
-            fpu::save_raw(fpu_area.as_mut_ptr());
-        }
         let prev_sp_ptr = &raw mut (*old_ctx).rsp;
         let next_sp = (*new_ctx).rsp;
         __switch_to_asm(prev_sp_ptr, next_sp, new_kstack);
-        // Back on this task: restore its FP state if it is a user task.
-        if save_fpu {
-            fpu::restore_raw(fpu_area.as_ptr());
-        }
     }
 }
 

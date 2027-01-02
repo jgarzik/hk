@@ -842,11 +842,9 @@ switch.
 
 **Location**: `task/ptrace.rs`, `task/ptrace_regs.rs`
 
-PTRACE_PEEKUSER/POKEUSER, PTRACE_GETFPREGS/SETFPREGS and, but for
-NT_PRSTATUS, PTRACE_GETREGSET/SETREGSET are EINVAL (Linux arch_ptrace,
-user_regset: gdb reads debug registers and FP state through them, arm64
-tracers change the syscall with NT_ARM_SYSTEM_CALL).
-PTRACE_SET_SYSCALL_INFO is unknown (EIO).
+PTRACE_PEEKUSER/POKEUSER and regsets beyond `NT_PRSTATUS`, `NT_PRFPREG`, and
+`NT_ARM_SYSTEM_CALL` (e.g. `NT_X86_XSTATE`) are EINVAL (Linux `arch_ptrace`,
+`user_regset`). `PTRACE_SET_SYSCALL_INFO` is unknown (EIO).
 
 ## NETLINK_ROUTE / SIOC* subset gaps
 

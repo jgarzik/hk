@@ -3,6 +3,7 @@
 //! thread state hooks
 
 use super::cpu::{CR4_TSD, read_cr4, write_cr4};
+use super::fpu::{self, FpuArea};
 use super::percpu::{
     self, ARCH_GET_CPUID, ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_CPUID, ARCH_SET_FS, ARCH_SET_GS,
     read_fs_base, write_fs_base,
@@ -10,6 +11,7 @@ use super::percpu::{
 use crate::task::current::current;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
+use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// Toggle `CR4.TSD` on this CPU to enforce `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)`.
@@ -148,12 +150,15 @@ fn set_iopl_emul(level: u8) {
 }
 
 /// A task's arch thread state (Linux `struct thread_struct`): x86-64
-/// emulated I/O privilege level (`iopl(2)`, Linux `thread.iopl_emul`) and
-/// user FS/GS bases (`thread.fsbase`, `thread.gsbase`).
-/// The user FP state stays in the registers while the task is in the
-/// kernel and is saved on its own kernel stack across a switch
-/// (`context::context_switch`, `fpu`).
-#[derive(Default)]
+/// emulated I/O privilege level (`iopl(2)`, Linux `thread.iopl_emul`),
+/// user FS/GS bases (`thread.fsbase`, `thread.gsbase`), `PR_SET_TSC` state,
+/// and saved user FP/SIMD state (`thread.fpu`).
+///
+/// # Invariants
+/// `fpu` is only mutated by the owning task while it is running (under IRQs
+/// off in [`thread_switch`] or [`flush_thread`]), by its creator before it
+/// first runs ([`dup_thread`]), or by a tracer while the task is stopped off
+/// every CPU (`ptrace::with_stopped_regs`).
 pub struct ThreadStruct {
     /// Emulated I/O privilege level (0-3; 3 = full I/O port access).
     /// Written only by the task itself (`sys_iopl`) or its creator
@@ -167,6 +172,18 @@ pub struct ThreadStruct {
     gsbase: AtomicU64,
     /// `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)` active (`CR4.TSD` set while running).
     tsc_disabled: AtomicBool,
+    /// Saved user FP/SIMD registers (64-byte aligned FXSAVE/XSAVE image).
+    fpu: UnsafeCell<FpuArea>,
+}
+
+// SAFETY: atomic fields are thread-safe; `fpu` is accessed exclusively per the
+// type invariant above (never concurrently by two CPUs).
+unsafe impl Sync for ThreadStruct {}
+
+impl Default for ThreadStruct {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ThreadStruct {
@@ -177,7 +194,14 @@ impl ThreadStruct {
             fsbase: AtomicU64::new(0),
             gsbase: AtomicU64::new(0),
             tsc_disabled: AtomicBool::new(false),
+            fpu: UnsafeCell::new(FpuArea::init()),
         }
+    }
+
+    /// Raw pointer to the task's saved FP/SIMD area.
+    #[inline]
+    pub(super) fn fpu_ptr(&self) -> *mut FpuArea {
+        self.fpu.get()
     }
 
     /// Emulated I/O privilege level (0-3)
@@ -230,9 +254,9 @@ impl ThreadStruct {
 }
 
 /// The arch part of a context switch (Linux `__switch_to`): save the
-/// outgoing user task's live FS and GS bases (user code may have changed
-/// them without a syscall), load `next`'s, and update `CR4.TSD` if the
-/// `PR_SET_TSC` mode differs.
+/// outgoing user task's live FS/GS bases and FP/SIMD state, load `next`'s,
+/// and update `CR4.TSD` if the `PR_SET_TSC` mode differs. Kernel threads
+/// (`pf::KTHREAD`) have no user FP state and skip save/restore.
 ///
 /// # Safety
 /// Interrupts are off, `current` is the outgoing task, and the switch to
@@ -242,9 +266,17 @@ pub unsafe fn thread_switch(next: &crate::task::Task) {
     if !prev.has_flag(crate::task::pf::KTHREAD) {
         prev.thread.set_fsbase(read_fs_base());
         prev.thread.set_gsbase(percpu::read_user_gsbase());
+        // SAFETY: interrupts are off and `prev` is the running outgoing task
+        // (`ThreadStruct` invariant); `fpu` is 64-byte aligned.
+        unsafe { fpu::save_raw(prev.thread.fpu_ptr()) };
     }
     write_fs_base(next.thread.fsbase());
     percpu::write_user_gsbase(next.thread.gsbase());
+    if !next.has_flag(crate::task::pf::KTHREAD) {
+        // SAFETY: interrupts are off and `next` is not running yet
+        // (`ThreadStruct` invariant); `fpu` holds a valid 64-byte aligned image.
+        unsafe { fpu::restore_raw(next.thread.fpu_ptr()) };
+    }
     let prev_tsd = prev.thread.tsc_disabled();
     let next_tsd = next.thread.tsc_disabled();
     if prev_tsd != next_tsd {
@@ -253,8 +285,8 @@ pub unsafe fn thread_switch(next: &crate::task::Task) {
 }
 
 /// A fork/clone child's thread state: inherit `iopl_emul`, user FS base
-/// (or set it from `CLONE_SETTLS`), user GS base, and `PR_SET_TSC` mode;
-/// the FP state goes below its pt_regs (`fpu::save_for_clone_child`).
+/// (or set it from `CLONE_SETTLS`), user GS base, `PR_SET_TSC` mode, and
+/// live user FP/SIMD registers into `child.thread.fpu`.
 ///
 /// # Safety
 /// `child` was made by the running task and has not run.
@@ -273,12 +305,14 @@ pub unsafe fn dup_thread(child: &crate::task::Task, tls: Option<u64>) -> KernelR
     child.thread.set_gsbase(percpu::read_user_gsbase());
     child.thread.set_iopl_emul(me.thread.iopl_emul());
     child.thread.set_tsc_disabled(me.thread.tsc_disabled());
+    // SAFETY: `child` has not run yet, so its `fpu` slot is exclusively
+    // owned by the creator (`ThreadStruct` invariant) and 64-byte aligned.
+    unsafe { fpu::save_raw(child.thread.fpu_ptr()) };
     Ok(())
 }
 
 /// A new program image's thread state (Linux `flush_thread` /
-/// `start_thread_common`): clear user FS and GS bases (`load_gs_index(0)`,
-/// `fsbase = gsbase = 0`); `entry::enter_user` loads the initial FP state.
+/// `start_thread_common`): clear user FS/GS bases and reset FP/SIMD state.
 pub fn flush_thread() {
     let _irq = crate::sync::local_irq_guard();
     let me = current();
@@ -288,6 +322,10 @@ pub fn flush_thread() {
     write_fs_base(0);
     percpu::load_user_gs_null();
     percpu::write_user_gsbase(0);
+    // SAFETY: interrupts are off and `me` is the running task (`ThreadStruct`
+    // invariant).
+    unsafe { *me.thread.fpu_ptr() = FpuArea::init() };
+    fpu::load_init_state();
 }
 
 /// Thread flags of the arch work on the way to user mode: none

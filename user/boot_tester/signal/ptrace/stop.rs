@@ -56,6 +56,7 @@ const SYSGOOD_TRAP: i32 = 0x80 | 5;
 pub fn run_tests() {
     test_syscall_stop();
     test_syscall_info();
+    test_fpregs();
     test_stop_kill();
     test_peek_dumpable();
     test_force_protnone();
@@ -505,8 +506,170 @@ fn change_syscall(t: &mut T, pid: i64) -> i64 {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn change_syscall(_t: &mut T, _pid: i64) -> i64 {
-    8
+fn change_syscall(t: &mut T, pid: i64) -> i64 {
+    const GETREGSET: i64 = 0x4204;
+    const SETREGSET: i64 = 0x4205;
+    const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+    let mut nr = 0i32;
+    let mut iov = [(&raw mut nr) as u64, 4u64];
+    // SAFETY: `iov` points to 4 writable bytes (`nr`) on this stack.
+    let r = unsafe { sys_ptrace_raw(GETREGSET, pid, NT_ARM_SYSTEM_CALL, iov.as_mut_ptr() as u64) };
+    t.eq(b"arm get syscall", r, 0);
+    t.eq(b"arm syscall len", iov[1] as i64, 4);
+    t.eq(b"arm syscall getppid", i64::from(nr), 173);
+    let new_nr = 172i32; // __NR_getpid
+    let mut set_iov = [(&raw const new_nr) as u64, 4u64];
+    // SAFETY: `set_iov` points to 4 readable bytes (`new_nr`) on this stack.
+    let r = unsafe {
+        sys_ptrace_raw(
+            SETREGSET,
+            pid,
+            NT_ARM_SYSTEM_CALL,
+            set_iov.as_mut_ptr() as u64,
+        )
+    };
+    t.eq(b"arm set syscall", r, 0);
+    7
+}
+
+/// Child for `test_fpregs`: loads `init` into xmm0 (x86-64) or v0 (aarch64),
+/// stops itself with SIGSTOP via raw syscall so the compiler cannot clobber
+/// the vector register, then stores the register back and exits 0 iff the
+/// tracer replaced it with `want`.
+fn fpregs_child(init: &[u64; 2], want: &[u64; 2]) -> ! {
+    sys_ptrace(PTRACE_TRACEME, 0, 0, 0);
+    let pid = sys_getpid();
+    let mut got = [0u64; 2];
+    // SAFETY: loads 16 bytes from `init`, stops via kill(pid, SIGSTOP), and
+    // stores 16 bytes to `got`.
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        core::arch::asm!(
+            "movdqu xmm0, [{src}]",
+            "syscall",
+            "movdqu [{dst}], xmm0",
+            src = in(reg) init.as_ptr(),
+            dst = in(reg) got.as_mut_ptr(),
+            in("rax") 62u64,
+            in("rdi") pid,
+            in("rsi") SIGSTOP,
+            lateout("rax") _,
+            lateout("rcx") _,
+            lateout("r11") _,
+            out("xmm0") _,
+        );
+    }
+    // SAFETY: loads 16 bytes from `init`, stops via kill(pid, SIGSTOP), and
+    // stores 16 bytes to `got`.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        core::arch::asm!(
+            "ldr q0, [{src}]",
+            "svc #0",
+            "str q0, [{dst}]",
+            src = in(reg) init.as_ptr(),
+            dst = in(reg) got.as_mut_ptr(),
+            in("x8") 129u64,
+            in("x0") pid,
+            in("x1") SIGSTOP,
+            lateout("x0") _,
+            out("v0") _,
+        );
+    }
+    sys_exit(u64::from(got != *want))
+}
+
+/// PTRACE_GETREGSET/SETREGSET (`NT_PRFPREG`) and legacy `PTRACE_GETFPREGS`/
+/// `SETFPREGS` (x86-64 only; `-EIO` on aarch64).
+fn test_fpregs() {
+    const GETFPREGS: i64 = 14;
+    #[cfg(target_arch = "x86_64")]
+    const SETFPREGS: i64 = 15;
+    const GETREGSET: i64 = 0x4204;
+    const SETREGSET: i64 = 0x4205;
+    const NT_PRFPREG: u64 = 2;
+    #[cfg(target_arch = "aarch64")]
+    const EIO: i64 = -5;
+    #[cfg(target_arch = "x86_64")]
+    const REG_LEN: usize = 512;
+    #[cfg(target_arch = "x86_64")]
+    const VEC0_OFF: usize = 160; // FXSAVE xmm0 offset
+    #[cfg(target_arch = "aarch64")]
+    const REG_LEN: usize = 528;
+    #[cfg(target_arch = "aarch64")]
+    const VEC0_OFF: usize = 0; // user_fpsimd_state vregs[0] offset
+
+    let init = [0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00u64];
+    let want = [0xdead_beef_cafe_babeu64, 0x0123_4567_89ab_cdefu64];
+
+    let mut t = T::new(b"PTRACE_FPREGS");
+    let pid = sys_fork();
+    if pid == 0 {
+        fpregs_child(&init, &want);
+    }
+    t.eq(b"stop", i64::from(stop_sig(pid)), i64::from(SIGSTOP));
+
+    let mut buf = [0u8; 544];
+    let mut iov = [buf.as_mut_ptr() as u64, buf.len() as u64];
+    // SAFETY: `iov` covers `buf` on this stack.
+    let r = unsafe { sys_ptrace_raw(GETREGSET, pid, NT_PRFPREG, iov.as_mut_ptr() as u64) };
+    t.eq(b"getregset fp", r, 0);
+    t.eq(b"fp len", iov[1] as i64, REG_LEN as i64);
+
+    let lo = u64::from_le_bytes(buf[VEC0_OFF..VEC0_OFF + 8].try_into().unwrap());
+    let hi = u64::from_le_bytes(buf[VEC0_OFF + 8..VEC0_OFF + 16].try_into().unwrap());
+    t.ok(b"init vec0", lo == init[0] && hi == init[1], lo as i64);
+
+    buf[VEC0_OFF..VEC0_OFF + 8].copy_from_slice(&want[0].to_le_bytes());
+    buf[VEC0_OFF + 8..VEC0_OFF + 16].copy_from_slice(&want[1].to_le_bytes());
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Legacy GETFPREGS / SETFPREGS on x86-64
+        let mut leg = [0u8; 512];
+        // SAFETY: `leg` is 512 writable bytes (`struct user_fpregs_struct`).
+        t.eq(
+            b"getfpregs",
+            unsafe { sys_ptrace_raw(GETFPREGS, pid, 0, leg.as_mut_ptr() as u64) },
+            0,
+        );
+        let l0 = u64::from_le_bytes(leg[VEC0_OFF..VEC0_OFF + 8].try_into().unwrap());
+        t.eq(b"legacy init", l0 as i64, init[0] as i64);
+        leg[VEC0_OFF..VEC0_OFF + 8].copy_from_slice(&want[0].to_le_bytes());
+        leg[VEC0_OFF + 8..VEC0_OFF + 16].copy_from_slice(&want[1].to_le_bytes());
+        // SAFETY: `leg` is 512 readable bytes (`struct user_fpregs_struct`).
+        t.eq(
+            b"setfpregs",
+            unsafe { sys_ptrace_raw(SETFPREGS, pid, 0, leg.as_ptr() as u64) },
+            0,
+        );
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Linux arm64 returns -EIO for legacy GETFPREGS / SETFPREGS.
+        let mut leg = [0u8; 528];
+        // SAFETY: `leg` is a valid buffer; kernel returns -EIO.
+        t.eq(
+            b"arm getfpregs eio",
+            unsafe { sys_ptrace_raw(GETFPREGS, pid, 0, leg.as_mut_ptr() as u64) },
+            EIO,
+        );
+    }
+
+    iov[1] = REG_LEN as u64;
+    // SAFETY: `iov` covers `buf[..REG_LEN]`.
+    t.eq(
+        b"setregset fp",
+        unsafe { sys_ptrace_raw(SETREGSET, pid, NT_PRFPREG, iov.as_mut_ptr() as u64) },
+        0,
+    );
+
+    sys_ptrace(PTRACE_CONT, pid, 0, 0);
+    let mut st = 0i32;
+    t.eq(b"wait", sys_wait4(pid, Some(&mut st), 0, None), pid);
+    t.eq(b"child saw new fp", i64::from((st >> 8) & 0xff), 0);
+    t.done();
 }
 
 fn test_stop_kill() {
