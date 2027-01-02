@@ -1,7 +1,8 @@
 # Omitting the canonical RIP check in sysret_ok causes a kernel-mode #GP on
-# SYSRETQ with user RSP (BAD_IRET / non-canonical sigreturn).
+# SYSRETQ with user RSP (BAD_IRET / non-canonical sigreturn); SMAP stops the
+# CPU from writing the frame there: a double fault.
 scenario: x86_64
 fails: BAD_IRET
-panics: General Protection Fault
+panics: Double Fault
 file: kernel/arch/x86_64/entry.rs
 remove:         && r.rip < super::paging::TASK_SIZE
