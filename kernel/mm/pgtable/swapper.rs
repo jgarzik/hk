@@ -328,8 +328,9 @@ pub unsafe fn map_ram() {
     unsafe { map_range_gran(PAGE_OFFSET, 0, from, prot, |_| 0, gran) };
 
     // On 4 KiB direct-map arches (arm64), map a 2 MiB free seed window first
-    // (at most 3 static pool pages) so large leading reserved/initrd regions
-    // pull page-table frames from mapped free RAM instead of exhausting POOL.
+    // (3 static pool pages when 2 MiB-aligned, at most 5 if unaligned) so large
+    // leading reserved/initrd regions pull page-table frames from mapped free
+    // RAM instead of exhausting POOL.
     let seed = if gran {
         let win = MEMBLOCK
             .lock()

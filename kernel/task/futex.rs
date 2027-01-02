@@ -1071,12 +1071,14 @@ fn attach_pi_owner(owner: &Task, ps: &Arc<FutexPiState>) -> bool {
     true
 }
 
-/// Sleep interruptibly until exiting `owner` finishes `exit_pi_state_list` and
-/// `exit_robust_list` (`pf::EXITPIDONE`), avoiding RT priority-inversion spin.
+/// Sleep interruptibly until `owner` finishes `exit_pi_state_list` and
+/// `exit_robust_list` (`pf::EXITPIDONE` on exit, or `pi.exited` cleared on
+/// `futex_exec_release`), avoiding RT priority-inversion spin.
 fn wait_for_owner_exiting(owner: &Task) -> KernelResult<()> {
     PI_WAIT_WQ
         .wait_event_interruptible(|| {
-            owner.has_flag(crate::task::pf::EXITPIDONE) || !owner.has_flag(crate::task::pf::EXITING)
+            owner.has_flag(crate::task::pf::EXITPIDONE)
+                || (!owner.has_flag(crate::task::pf::EXITING) && !owner.pi_lock.lock().exited)
         })
         .map_err(|_| KernelError::RestartNoIntr)
 }
@@ -1239,8 +1241,20 @@ enum PiLockStep {
     Enqueued {
         ps: Arc<FutexPiState>,
         waiter: Arc<RtMutexWaiter>,
-        chain: Option<(TaskRef, Arc<RtMutex>)>,
+        chain: Option<(TaskRef, Arc<RtMutexWaiter>)>,
     },
+}
+
+/// Deferred drops collected while holding `hb.lock` so neither `TaskRef`
+/// (`Task::drop`) nor the last `Arc<FutexPiState>` is ever dropped under the
+/// hash-bucket spinlock.
+#[derive(Default)]
+struct PiDropTrash {
+    stale: Option<(u32, TaskRef, Arc<FutexPiState>)>,
+    owner: Option<TaskRef>,
+    ps: Option<Arc<FutexPiState>>,
+    d1: Option<Arc<FutexPiState>>,
+    d2: Option<Arc<FutexPiState>>,
 }
 
 /// Ensure `FUTEX_WAITERS` is set on `*uaddr` under `hb.lock`.
@@ -1307,65 +1321,90 @@ fn attach_to_pi_owner(
     owner_vpid: u32,
     prealloc_ps: &mut Option<(u32, TaskRef, Arc<FutexPiState>)>,
     prealloc_waiter: &mut Option<Arc<RtMutexWaiter>>,
+    trash: &mut PiDropTrash,
 ) -> KernelResult<PiLockStep> {
-    let ready = prealloc_ps.take().filter(|(vpid, owner, ps)| {
+    let matches_prealloc = prealloc_ps.as_ref().is_some_and(|(vpid, owner, ps)| {
         *vpid == owner_vpid && ps.key == key && !owner.has_flag(crate::task::pf::EXITING)
     });
-    let Some((_, owner, ps)) = ready else {
-        let owner = {
+    if !matches_prealloc {
+        // Move any stale preallocated `(owner, ps)` out to drop after `hb.lock`.
+        trash.stale = prealloc_ps.take();
+        enum Lookup {
+            Missing,
+            Kthread,
+            ExitPiDone,
+            Exiting(TaskRef),
+            Live(TaskRef),
+        }
+        let lookup = {
             let rcu = crate::sync::rcu::read_lock();
-            crate::task::tasklist::vpid_task(u64::from(owner_vpid), &rcu)
-                .map(crate::task::tasklist::task_ref)
+            match crate::task::tasklist::vpid_task(u64::from(owner_vpid), &rcu) {
+                None => Lookup::Missing,
+                Some(o) if o.has_flag(crate::task::pf::KTHREAD) => Lookup::Kthread,
+                Some(o) if o.has_flag(crate::task::pf::EXITPIDONE) => Lookup::ExitPiDone,
+                Some(o) if o.has_flag(crate::task::pf::EXITING) => {
+                    Lookup::Exiting(crate::task::tasklist::task_ref(o))
+                }
+                Some(o) => Lookup::Live(crate::task::tasklist::task_ref(o)),
+            }
         };
-        return match owner {
-            None => handle_exit_race(uaddr, uval),
-            Some(o) if o.has_flag(crate::task::pf::KTHREAD) => Err(KernelError::NotPermitted),
-            Some(o) if o.has_flag(crate::task::pf::EXITPIDONE) => handle_exit_race(uaddr, uval),
-            Some(o) if o.has_flag(crate::task::pf::EXITING) => Ok(PiLockStep::WaitExiting(o)),
-            Some(o) => Ok(PiLockStep::NeedAllocPi(owner_vpid, o)),
+        return match lookup {
+            Lookup::Missing | Lookup::ExitPiDone => handle_exit_race(uaddr, uval),
+            Lookup::Kthread => Err(KernelError::NotPermitted),
+            Lookup::Exiting(o) => Ok(PiLockStep::WaitExiting(o)),
+            Lookup::Live(o) => Ok(PiLockStep::NeedAllocPi(owner_vpid, o)),
         };
-    };
+    }
 
     let Some(waiter) = prealloc_waiter.take() else {
-        *prealloc_ps = Some((owner_vpid, owner, ps));
         return Ok(PiLockStep::NeedWaiter);
     };
+    let (_, owner, ps) = prealloc_ps
+        .take()
+        .expect("prealloc_ps verified present above");
     // Attach to owner under `owner.pi_lock` BEFORE setting `FUTEX_WAITERS`
     // in `*uaddr` and publishing `ps` to `inner.pi_states`: because we hold
     // `hb.lock`, any owner observing `FUTEX_WAITERS` and exiting immediately
     // sees `ps` on `owner.pi_state_list` and serializes on `hb.lock`.
     if !attach_pi_owner(&owner, &ps) {
         *prealloc_waiter = Some(waiter);
+        trash.ps = Some(ps);
         if owner.has_flag(crate::task::pf::EXITPIDONE) {
+            trash.owner = Some(owner);
             return handle_exit_race(uaddr, uval);
         }
         return Ok(PiLockStep::WaitExiting(owner));
     }
+    // Never reuse a once-attached `FutexPiState`: if `set_waiters_bit_locked`
+    // retries or faults, `owner` may concurrently have peeked `ps` in
+    // `exit_pi_state_list`, so discard `ps` after releasing `hb.lock`.
     match set_waiters_bit_locked(uaddr, uval) {
         Ok(None) => {}
         Ok(Some(step)) => {
-            let d = detach_pi_owner(&owner, &ps);
-            drop(d);
-            *prealloc_ps = Some((owner_vpid, owner, ps));
+            trash.d1 = detach_pi_owner(&owner, &ps);
+            trash.ps = Some(ps);
+            trash.owner = Some(owner);
             *prealloc_waiter = Some(waiter);
             return Ok(step);
         }
         Err(e) => {
-            let d = detach_pi_owner(&owner, &ps);
-            drop(d);
+            trash.d1 = detach_pi_owner(&owner, &ps);
+            trash.ps = Some(ps);
+            trash.owner = Some(owner);
             return Err(e);
         }
     }
     inner.pi_states.push_back(ps.clone());
     match ps.pi_mutex.enqueue_locked(&waiter) {
-        Ok(chain) => Ok(PiLockStep::Enqueued { ps, waiter, chain }),
+        Ok(chain) => {
+            trash.owner = Some(owner);
+            Ok(PiLockStep::Enqueued { ps, waiter, chain })
+        }
         Err(e) => {
-            let d1 = detach_pi_hb(inner, &ps);
-            let d2 = detach_pi_owner(&owner, &ps);
-            // SAFETY-NOTE: caller drops `inner` before returning; drop `d1`/`d2`
-            // via early drop of `ps` clones (refcount >= 2 while `ps` is live).
-            drop(d1);
-            drop(d2);
+            trash.d1 = detach_pi_hb(inner, &ps);
+            trash.d2 = detach_pi_owner(&owner, &ps);
+            trash.ps = Some(ps);
+            trash.owner = Some(owner);
             Err(e)
         }
     }
@@ -1385,6 +1424,9 @@ fn futex_lock_pi_atomic(
 ) -> KernelResult<PiLockStep> {
     use futex_op::*;
 
+    // Declared BEFORE `hb.waiters.lock()` so any deferred drops run AFTER
+    // `hb.lock` is released.
+    let mut trash = PiDropTrash::default();
     let mut inner = hb.waiters.lock();
     let Ok(uval) = get_value_locked(uaddr) else {
         return Ok(PiLockStep::NeedFault);
@@ -1397,6 +1439,9 @@ fn futex_lock_pi_atomic(
     if let Some(ref ps) = existing_ps
         && ps.owner_died_fixup.load(Ordering::Acquire)
     {
+        if trylock {
+            return Err(KernelError::WouldBlock);
+        }
         return Ok(PiLockStep::WaitFixup(ps.clone()));
     }
 
@@ -1435,6 +1480,7 @@ fn futex_lock_pi_atomic(
             owner_vpid,
             prealloc_ps,
             prealloc_waiter,
+            &mut trash,
         )
     }
 }
@@ -1449,7 +1495,7 @@ fn futex_lock_pi_wait(
     uaddr: u64,
     ps: Arc<FutexPiState>,
     waiter: Arc<RtMutexWaiter>,
-    chain: Option<(TaskRef, Arc<RtMutex>)>,
+    chain: Option<(TaskRef, Arc<RtMutexWaiter>)>,
     deadline_ns: Option<u64>,
     realtime: bool,
 ) -> KernelResult<()> {

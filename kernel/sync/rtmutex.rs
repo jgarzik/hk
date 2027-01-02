@@ -212,13 +212,13 @@ impl RtMutex {
 
     /// Stage 1 of contended acquire (may be called under futex `hb.lock`):
     /// binds `waiter` to `self`, enqueues it in priority order, updates the
-    /// immediate owner's `pi_waiters` and priority, and records the next lock
+    /// immediate owner's `pi_waiters` and priority, and records the waiter
     /// the owner is blocked on (if any) under `wait_lock -> owner.pi_lock` to
     /// pass to [`Self::finish_enqueue_chain`] after dropping `hb.lock`.
     pub fn enqueue_locked(
         self: &Arc<Self>,
         waiter: &Arc<RtMutexWaiter>,
-    ) -> KernelResult<Option<(TaskRef, Arc<RtMutex>)>> {
+    ) -> KernelResult<Option<(TaskRef, Arc<RtMutexWaiter>)>> {
         let mut lg = self.wait_lock.lock();
         if let Some(owner) = &lg.owner
             && Arc::ptr_eq(owner, &waiter.task)
@@ -263,9 +263,8 @@ impl RtMutex {
             }
             owner_pi
                 .pi_blocked_on
-                .as_ref()
-                .and_then(|w| w.lock.get().cloned())
-                .map(|next_lock| (owner.clone(), next_lock))
+                .clone()
+                .map(|next_waiter| (owner.clone(), next_waiter))
         } else {
             None
         };
@@ -274,18 +273,18 @@ impl RtMutex {
 
     /// Stage 2 of contended acquire (MUST be called with NO `hb.lock`, NO
     /// `wait_lock`, and NO `pi_lock` held): walks the transitive PI chain
-    /// starting at `(owner, next_lock)` and checks for cycles when
+    /// starting at `(owner, expected_waiter)` and checks for cycles when
     /// `detect_deadlock` is true.
     pub fn finish_enqueue_chain(
         self: &Arc<Self>,
         owner: TaskRef,
-        next_lock: Arc<RtMutex>,
+        expected_waiter: Arc<RtMutexWaiter>,
         waiter: &Arc<RtMutexWaiter>,
         detect_deadlock: bool,
     ) -> KernelResult<()> {
         adjust_prio_chain(
             owner,
-            Some(next_lock),
+            Some(expected_waiter),
             Some(self),
             Some(waiter),
             detect_deadlock,
@@ -294,8 +293,8 @@ impl RtMutex {
 
     /// Propagate a de-boost transitively after removing a top waiter (MUST be
     /// called with NO `hb.lock`, NO `wait_lock`, and NO `pi_lock` held).
-    pub fn finish_deboost_chain(owner: TaskRef, next_lock: Arc<RtMutex>) {
-        let _ = adjust_prio_chain(owner, Some(next_lock), None, None, false);
+    pub fn finish_deboost_chain(owner: TaskRef, expected_waiter: Arc<RtMutexWaiter>) {
+        let _ = adjust_prio_chain(owner, Some(expected_waiter), None, None, false);
     }
 
     /// Acquire immediately if unowned, else enqueue `waiter` in priority order,
@@ -344,12 +343,12 @@ impl RtMutex {
     /// Remove `waiter` under `wait_lock` (safe to call while holding futex
     /// `hb.lock`). Returns `None` if ownership was already handed to `waiter`,
     /// or `Some(chain_to_deboost)` if `waiter` was removed (caller must pass
-    /// any `Some((owner, next_lock))` to [`Self::finish_deboost_chain`] after
-    /// dropping `hb.lock`).
+    /// any `Some((owner, expected_waiter))` to [`Self::finish_deboost_chain`]
+    /// after dropping `hb.lock`).
     pub fn remove_waiter_locked(
         &self,
         waiter: &Arc<RtMutexWaiter>,
-    ) -> Option<Option<(TaskRef, Arc<RtMutex>)>> {
+    ) -> Option<Option<(TaskRef, Arc<RtMutexWaiter>)>> {
         let mut lg = self.wait_lock.lock();
         if !waiter.on_lock.swap(false, Ordering::AcqRel) {
             return None;
@@ -387,9 +386,8 @@ impl RtMutex {
             adjust_prio_locked(owner, &mut owner_pi);
             owner_pi
                 .pi_blocked_on
-                .as_ref()
-                .and_then(|w| w.lock.get().cloned())
-                .map(|next_lock| (owner.clone(), next_lock))
+                .clone()
+                .map(|next_waiter| (owner.clone(), next_waiter))
         } else {
             None
         };
@@ -403,8 +401,8 @@ impl RtMutex {
         let Some(chain) = self.remove_waiter_locked(waiter) else {
             return false;
         };
-        if let Some((owner, next_lock)) = chain {
-            Self::finish_deboost_chain(owner, next_lock);
+        if let Some((owner, expected_waiter)) = chain {
+            Self::finish_deboost_chain(owner, expected_waiter);
         }
         true
     }
@@ -584,32 +582,29 @@ unsafe fn insert_pi_waiter(list: &mut List<PiWaiterAdapter>, item: *const RtMute
 
 /// Propagate a priority change on `task` (e.g. from `setpriority` or
 /// `sched_setscheduler`) through any `RtMutex` chain it is currently blocked
-/// on (Linux `rt_mutex_adjust_pi`). Caller must hold NO locks.
+/// on (Linux `rt_mutex_adjust_pi`). Caller must hold NO `RtMutex.wait_lock`,
+/// `Task.pi_lock`, or run-queue lock (may hold `TASKLIST` read lock or RCU
+/// read lock, as in `sys_setpriority`).
 pub fn rt_mutex_adjust_pi(task: &Task) {
-    let next_lock = {
-        let pi = task.pi_lock.lock();
-        pi.pi_blocked_on
-            .as_ref()
-            .and_then(|w| w.lock.get().cloned())
-    };
-    if let Some(lock) = next_lock {
+    let blocked = task.pi_lock.lock().pi_blocked_on.clone();
+    if let Some(waiter) = blocked {
         let task_ref = crate::task::tasklist::task_ref(task);
-        let _ = adjust_prio_chain(task_ref, Some(lock), None, None, false);
+        let _ = adjust_prio_chain(task_ref, Some(waiter), None, None, false);
     }
 }
 
 /// Transitive priority inheritance chain walk (Linux `rt_mutex_adjust_prio_chain`).
 ///
-/// Starts at `(task, expected_lock)` with NO `RtMutex.wait_lock` and NO
-/// `Task.pi_lock` held. Verifies `waiter.lock == expected_lock` at every hop
-/// (matching Linux `kernel/locking/rtmutex.c:775`) so a concurrent unlock and
-/// re-queue on `orig_lock` terminates cleanly rather than reporting a false
-/// deadlock. Follows `task -> pi_blocked_on -> lock -> owner -> ...`,
-/// re-sorting each waiter in its lock and updating the next owner's
-/// `pi_waiters` + scheduler priority.
+/// Starts at `(task, expected_waiter)` with NO `RtMutex.wait_lock` and NO
+/// `Task.pi_lock` held. Verifies `pi_blocked_on == expected_waiter` by waiter
+/// identity at every hop so a concurrent unlock, re-queue on `orig_lock`, or
+/// re-block on the same lock with a fresh waiter terminates cleanly rather
+/// than reporting a false deadlock. Follows `task -> pi_blocked_on -> lock ->
+/// owner -> ...`, re-sorting each waiter in its lock and updating the next
+/// owner's `pi_waiters` + scheduler priority.
 fn adjust_prio_chain(
     mut task: TaskRef,
-    mut expected_lock: Option<Arc<RtMutex>>,
+    mut expected_waiter: Option<Arc<RtMutexWaiter>>,
     orig_lock: Option<&Arc<RtMutex>>,
     orig_waiter: Option<&Arc<RtMutexWaiter>>,
     detect_deadlock: bool,
@@ -622,16 +617,16 @@ fn adjust_prio_chain(
             let Some(waiter) = pi.pi_blocked_on.clone() else {
                 return Ok(());
             };
-            let Some(lock) = waiter.lock.get().cloned() else {
-                return Ok(());
-            };
-            // If `task` moved off the lock observed under the previous
-            // `wait_lock`, the causal chain broke: stop cleanly (no EDEADLK).
-            if let Some(ref exp) = expected_lock
-                && !Arc::ptr_eq(&lock, exp)
+            // If `task` is no longer blocked on the exact waiter observed under
+            // the previous `wait_lock`, the causal chain broke: stop cleanly.
+            if let Some(ref exp) = expected_waiter
+                && !Arc::ptr_eq(&waiter, exp)
             {
                 return Ok(());
             }
+            let Some(lock) = waiter.lock.get().cloned() else {
+                return Ok(());
+            };
             if let Some(ow) = orig_waiter
                 && Arc::ptr_eq(&waiter, ow)
             {
@@ -723,9 +718,8 @@ fn adjust_prio_chain(
                     adjust_prio_locked(owner, &mut owner_pi);
                     owner_pi
                         .pi_blocked_on
-                        .as_ref()
-                        .and_then(|w| w.lock.get().cloned())
-                        .map(|next_l| (owner.clone(), next_l))
+                        .clone()
+                        .map(|next_w| (owner.clone(), next_w))
                 } else {
                     None
                 }
@@ -735,19 +729,18 @@ fn adjust_prio_chain(
                 let owner_pi = owner.pi_lock.lock();
                 owner_pi
                     .pi_blocked_on
-                    .as_ref()
-                    .and_then(|w| w.lock.get().cloned())
-                    .map(|next_l| (owner.clone(), next_l))
+                    .clone()
+                    .map(|next_w| (owner.clone(), next_w))
             } else {
                 None
             }
         };
 
-        let Some((next, next_l)) = next_hop else {
+        let Some((next, next_w)) = next_hop else {
             return Ok(());
         };
         task = next;
-        expected_lock = Some(next_l);
+        expected_waiter = Some(next_w);
     }
     Err(KernelError::Deadlock)
 }
@@ -967,10 +960,11 @@ mod tests {
 
     #[test]
     fn rt_mutex_moved_owner_no_false_deadlock() {
-        // Reproduce Review #2: A owns L and blocks on M (held by B); C enqueues
-        // on L and observes chain start `(A, M)`. Before C runs `finish_enqueue_chain`,
-        // A leaves M, unlocks L (handing to B), and re-queues on L. `expected_lock`
-        // (M != L) must end the walk cleanly instead of returning a false EDEADLK.
+        // A owns L and blocks on M (held by B); C enqueues on L and records
+        // chain start `(A, wa_on_m)`. Before C runs `finish_enqueue_chain`, A
+        // leaves M, unlocks L (handing to B), and re-queues on L. Waiter
+        // identity validation (`wa_on_l != wa_on_m`) must end the walk cleanly
+        // instead of returning a false EDEADLK.
         let a = make_task(41, Class::Fair, 120, 0);
         let b = make_task(42, Class::Fair, 120, 0);
         let c = make_task(43, Class::Fair, 110, 0);
@@ -986,11 +980,11 @@ mod tests {
 
         let wc_on_l = RtMutexWaiter::try_new_unbound(c.clone()).unwrap();
         let chain = l.enqueue_locked(&wc_on_l).unwrap();
-        let (owner, next_lock) = chain.expect("A is blocked on M");
+        let (owner, exp_waiter) = chain.expect("A is blocked on M");
         assert!(Arc::ptr_eq(&owner, &a));
-        assert!(Arc::ptr_eq(&next_lock, &m));
+        assert!(Arc::ptr_eq(&exp_waiter, &wa_on_m));
 
-        // A leaves M, unlocks L (hands to C? Wait: add B on L first so A hands to B).
+        // A leaves M, unlocks L (handing to B), and re-queues on L.
         assert!(m.remove_waiter(&wa_on_m));
         let wb_on_l = RtMutexWaiter::try_new_unbound(b.clone()).unwrap();
         b.se.set_params(Class::Rt, SCHED_FIFO, 120, 50);
@@ -999,9 +993,9 @@ mod tests {
         let wa_on_l = RtMutexWaiter::try_new_unbound(a.clone()).unwrap();
         let _ = l.enqueue_locked(&wa_on_l).unwrap();
 
-        // Now A is blocked on L (C's orig_lock), NOT M (next_lock): must NOT return Deadlock!
+        // A is now blocked on a different waiter (`wa_on_l`): must NOT return Deadlock.
         assert_eq!(
-            l.finish_enqueue_chain(owner, next_lock, &wc_on_l, true),
+            l.finish_enqueue_chain(owner, exp_waiter, &wc_on_l, true),
             Ok(())
         );
 
@@ -1013,8 +1007,8 @@ mod tests {
 
     #[test]
     fn rt_mutex_adjust_pi_propagates_waiter_priority_change() {
-        // Reproduce Review #11: raising/lowering a blocked waiter's priority
-        // via `rt_mutex_adjust_pi` updates the owner's effective priority.
+        // Raising/lowering a blocked waiter's priority via `rt_mutex_adjust_pi`
+        // must propagate immediately to the lock owner's effective priority.
         let owner = make_task(51, Class::Fair, 130, 0);
         let waiter = make_task(52, Class::Fair, 120, 0);
         let lock = RtMutex::try_new_proxy_locked(owner.clone()).unwrap();
@@ -1042,5 +1036,55 @@ mod tests {
             lock.unlock_to_next(&owner),
             UnlockResult::Unlocked
         ));
+    }
+
+    #[test]
+    fn rt_mutex_reblocked_same_lock_no_false_deadlock() {
+        // C owns M, A owns L and blocks on M (wa1), D waits on L. C enqueues
+        // wc on L and observes `(A, wa1)`. Before C runs `finish_enqueue_chain`,
+        // A times out on M, unlocks L to D, and re-blocks on M with fresh wa2.
+        // The graph is acyclic (A -> M -> C -> L -> D); waiter identity checks
+        // must stop the walk cleanly instead of returning false EDEADLK.
+        let a = make_task(61, Class::Fair, 120, 0);
+        let c = make_task(62, Class::Fair, 120, 0);
+        let d = make_task(63, Class::Rt, 120, 50);
+
+        let l = RtMutex::try_new_proxy_locked(a.clone()).unwrap();
+        let m = RtMutex::try_new_proxy_locked(c.clone()).unwrap();
+
+        let wa1 = RtMutexWaiter::try_new_unbound(a.clone()).unwrap();
+        assert!(matches!(
+            m.try_lock_or_enqueue(&wa1, true),
+            Ok(EnqueueResult::Queued)
+        ));
+        let wd = RtMutexWaiter::try_new_unbound(d.clone()).unwrap();
+        assert!(matches!(
+            l.try_lock_or_enqueue(&wd, true),
+            Ok(EnqueueResult::Queued)
+        ));
+
+        let wc = RtMutexWaiter::try_new_unbound(c.clone()).unwrap();
+        let (owner, exp_waiter) = l.enqueue_locked(&wc).unwrap().expect("A is blocked on M");
+        assert!(Arc::ptr_eq(&owner, &a));
+        assert!(Arc::ptr_eq(&exp_waiter, &wa1));
+
+        assert!(m.remove_waiter(&wa1));
+        assert!(matches!(
+            l.unlock_to_next(&a),
+            UnlockResult::HandedTo { .. }
+        ));
+        let wa2 = RtMutexWaiter::try_new_unbound(a.clone()).unwrap();
+        assert!(matches!(
+            m.try_lock_or_enqueue(&wa2, true),
+            Ok(EnqueueResult::Queued)
+        ));
+
+        // Even though A is blocked on M again, `wa2 != wa1`, so no false EDEADLK.
+        assert_eq!(l.finish_enqueue_chain(owner, exp_waiter, &wc, true), Ok(()));
+
+        assert!(m.remove_waiter(&wa2));
+        assert!(l.remove_waiter(&wc));
+        assert!(matches!(l.unlock_to_next(&d), UnlockResult::Unlocked));
+        assert!(matches!(m.unlock_to_next(&c), UnlockResult::Unlocked));
     }
 }

@@ -110,8 +110,9 @@ fn for_each_user_task(who: u64, mut f: impl FnMut(&Task)) {
 /// EACCES for a lower nice beyond RLIMIT_NICE without CAP_SYS_NICE.
 /// `error` is the result so far: a success turns ESRCH into Ok. The
 /// caller may hold TASKLIST's read lock (the group walk, as Linux under
-/// tasklist_lock): only RCU, the rlimit leaf and the task's pi_lock
-/// and run-queue lock are taken.
+/// tasklist_lock) or RCU read lock: only RCU, the rlimit leaf, the task's
+/// pi_lock / run-queue lock, and (if blocked on a PI lock) `RtMutex.wait_lock`
+/// are taken.
 fn set_one_prio(
     t: &Task,
     niceval: i32,

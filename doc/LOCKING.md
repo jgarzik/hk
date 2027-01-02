@@ -1045,6 +1045,10 @@ Under TASKLIST itself:
 - Run-queue and pi locks are innermost (nothing but the ASID leaf is
   taken under them), so holding TASKLIST across a wakeup is allowed,
   though wakers drop it first where they can
+- `RtMutex.wait_lock` may be taken under TASKLIST's read lock or RCU
+  read lock (`sys_setpriority` -> `set_one_prio` -> `change_class` ->
+  `rt_mutex_adjust_pi`): `RtMutex.wait_lock` only nests `Task.pi_lock`,
+  the run-queue lock, and allocator leaves, never TASKLIST
 - Leaves may be taken under TASKLIST (a wait queue head,
   `SigHand.siglock`,
   `SignalStruct.rlim`): they take nothing that leads back to it

@@ -4,5 +4,5 @@ scenario: x86_64
 mode: r1
 fails: PTRACE_FPREGS
 file: kernel/arch/x86_64/ptrace.rs
-replace:         super::fpu::sanitize_legacy_fp(dst, &regs.data);
-with:         let _ = (dst, regs);
+replace:         super::fpu::write_legacy_fp(dst, &regs.data)
+with:         let _ = (dst, regs); Ok(())

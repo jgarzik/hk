@@ -584,38 +584,60 @@ impl Memblock {
         Some(found)
     }
 
-    /// First free page-aligned window of at most `max_bytes` starting at or
-    /// above `from` and excluding `[exclude.0, exclude.1)`. Used by 4 KiB
-    /// direct-map boot (`swapper::map_ram`) to seed mapped free table pages
-    /// before walking a large leading reserved area.
+    /// Free page-aligned window of up to `max_bytes` starting at or above
+    /// `from` and excluding `[exclude.0, exclude.1)`. Prefers the first free
+    /// subrange of at least `max_bytes` (aligned to `max_bytes` when an
+    /// aligned window fits inside it), falling back to the largest subrange
+    /// seen if none reaches `max_bytes`. Used by 4 KiB direct-map boot
+    /// (`swapper::map_ram`) to seed mapped free table pages before walking a
+    /// large leading reserved area.
     pub fn first_free_window(
         &self,
         from: u64,
         max_bytes: u64,
         exclude: (u64, u64),
     ) -> Option<Range> {
-        let mut found = None;
+        let mut full: Option<Range> = None;
+        let mut best: Option<Range> = None;
         self.for_each_free(|base, end| {
-            if found.is_some() || end <= from {
+            if full.is_some() || end <= from {
                 return;
             }
             let b = base.max(from);
-            let mut pick = |sb: u64, se: u64| {
-                if found.is_none() && se > sb {
-                    found = Some(Range {
-                        base: sb,
-                        end: sb.saturating_add(max_bytes).min(se),
+            let mut consider = |sb: u64, se: u64| {
+                if full.is_some() || se <= sb {
+                    return;
+                }
+                let len = se - sb;
+                if len >= max_bytes {
+                    // Align to `max_bytes` when an aligned window fits so the
+                    // seed spans one leaf page table instead of crossing one.
+                    let aligned = if max_bytes.is_power_of_two() {
+                        (sb.saturating_add(max_bytes - 1)) & !(max_bytes - 1)
+                    } else {
+                        sb
+                    };
+                    let start = if aligned.saturating_add(max_bytes) <= se {
+                        aligned
+                    } else {
+                        sb
+                    };
+                    full = Some(Range {
+                        base: start,
+                        end: start + max_bytes,
                     });
+                } else if best.is_none_or(|r| len > r.end - r.base) {
+                    best = Some(Range { base: sb, end: se });
                 }
             };
             if exclude.0 < end && exclude.1 > b {
-                pick(b, exclude.0);
-                pick(exclude.1.max(b), end);
+                consider(b, exclude.0);
+                consider(exclude.1.max(b), end);
             } else {
-                pick(b, end);
+                consider(b, end);
             }
         });
-        found
+        full.or(best)
     }
 
     /// Lowest and highest RAM addresses
@@ -889,9 +911,8 @@ mod tests {
 
     #[test]
     fn find_free_array_excludes_pending_reserved_range() {
-        // Reproduce Review #8: pending reserved range sits at the top of the
-        // highest free region; `find_free_array` must never place the doubled
-        // array inside [b, e).
+        // Pending reserved range sits at the top of the highest free region:
+        // `find_free_array` must never place the doubled array inside [b, e).
         let mut m = Memblock::new();
         m.add(0x10_0000, 0x20_0000); // [0x10_0000, 0x30_0000)
         let pending = (0x2f_0000, 0x30_0000);
@@ -908,11 +929,12 @@ mod tests {
 
     #[test]
     fn first_free_window_skips_leading_reserved_and_image() {
-        // Reproduce Review #10: first 64 MiB of RAM is reserved/initrd; seed
-        // window skips it and the kernel image to pick mapped free RAM.
+        // A tiny 4 KiB gap precedes a 64 MiB reserved/initrd region and the
+        // kernel image: `first_free_window` must skip the tiny gap and pick a
+        // full 2 MiB window in the free region past the image.
         let mut m = Memblock::new();
         m.add(0x4000_0000, 0x1000_0000); // 256 MiB RAM
-        m.reserve(0x4000_0000, 0x0400_0000); // 64 MiB leading reserved
+        m.reserve(0x4000_1000, 0x03ff_f000); // leaves 4 KiB gap at [0x4000_0000, 0x4000_1000)
         let image = (0x4400_0000, 0x4420_0000);
         let win = m.first_free_window(0, 2 << 20, image).unwrap();
         assert_eq!(
