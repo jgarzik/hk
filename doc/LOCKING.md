@@ -2807,16 +2807,18 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   before the barrier. Without a table loaded nothing serialized the
   instruction stream, so `finish_task_switch` does for an address space
   registered for membarrier's SYNC_CORE.
-- A flush (`flush_tlb_mm_range`, `flush_tlb_page`, `flush_tlb_mm`)
-  bumps `tlb_gen` and, with interrupts disabled, brings this CPU up to
-  date if it has the address space loaded (`flush_func`: nothing if its
-  slot already covers the flush, a ranged flush if it misses
-  just this one, else all; ranges over `FLUSH_CEILING` pages flush
-  all). arm64 emits `dsb ish` before reading `ctx.asid()` and broadcasts
-  instead (`tlbi vale1is` / `vae1is` when page tables were freed,
-  `aside1is` past the ceiling; the DSB ISH waits for every CPU). On x86
-  the other CPUs of the cpumask that have it loaded (or are SWITCHING) are
-  then sent the flush and waited for (`smp_call_function_many`, Cross-CPU
+- A flush (`flush_tlb_mm_range`, `flush_tlb_page`, `flush_tlb_mm`) bumps
+  `tlb_gen` and, with interrupts disabled, brings this CPU up to date if
+  it has the address space loaded (`flush_func`: nothing if its slot
+  already covers the flush, a ranged flush if it misses just this one,
+  else all; ranges over `FLUSH_CEILING` pages flush all). arm64 emits
+  `dsb ish` before reading `ctx.asid()` and broadcasts instead (`tlbi
+  vale1is` / `vae1is` when page tables were freed, `aside1is` past the
+  ceiling; the DSB ISH waits for every CPU). Aging an entry does not
+  wait: the DSB ISH of `context_switch` does, as it does for cache
+  maintenance a task began at EL0 (Linux __switch_to). On x86 the other
+  CPUs of the cpumask that have it loaded (or are SWITCHING) are then
+  sent the flush and waited for (`smp_call_function_many`, Cross-CPU
   Calls: the wait answers this CPU's own queue, so it may run with
   interrupts off), their handler doing the same `flush_func`. All of the
   cpumask are if page tables were freed, and once a second
@@ -2824,15 +2826,16 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
 - A page fault flushes other CPUs only for an entry that lost a right or
   maps another page (`fault.rs` `replace_pte`: cleared, flushed, then
   written). An entry that was not valid is cached by no CPU, so
-  installing it, restoring a PROT_NONE one or setting its young bit
-  flushes nothing. An entry that only gained rights (a page reused in
-  place, a huge page's too), or already had them, is a matter for the
-  CPU that faulted (`fix_spurious_fault`, Linux
-  flush_tlb_fix_spurious_fault: nothing on x86, where the fault drops
-  the translation; a local `tlbi vale1` on arm64): another CPU with the
-  old translation faults too, and ends here. So whatever takes a right
-  away must flush before it drops the PTE's or the mm's lock: no later
-  fault does it.
+  installing it or restoring a PROT_NONE one flushes nothing. Nor does
+  setting a young bit, though a CPU may hold the entry from before it
+  was made old: the right it has is the same. An entry that only gained
+  rights (a page reused in place, a huge page's too), or already had
+  them, is a matter for the CPU that faulted (`fix_spurious_fault`,
+  Linux flush_tlb_fix_spurious_fault: nothing on x86, where the fault
+  drops the translation; a local `tlbi vale1` on arm64): another CPU
+  with the old translation faults too, and ends here. So whatever takes
+  a right away must flush before it drops the PTE's or the mm's lock: no
+  later fault does it.
 - A change flushed only after its PTE locks are dropped is counted
   meanwhile (`MmContext.flush_pending`, held by `tlb::FlushPending`;
   Linux mm->tlb_flush_pending): raised before the first entry changes,
@@ -2956,8 +2959,8 @@ layout in `doc/MEMORY.md`
   including the (empty) vmalloc table, and never changes afterwards:
   x86 copies PML4[256..512] into each new address space
   (`copy_kernel_mappings`); arm64 keeps the kernel in TTBR1, which no
-  address space owns (TTBR0 is user-only; kernel threads get an empty
-  table). Linux: `preallocate_vmalloc_pages`, swapper_pg_dir.
+  address space owns (TTBR0 is user-only, and empty when no address
+  space is loaded). Linux: `preallocate_vmalloc_pages`, swapper_pg_dir.
 - Direct-map and image entries are immutable after boot: read without a
   lock (page walks, `phys_to_virt`/`virt_to_phys` are pure arithmetic).
 - The vmalloc area (ioremap window, kernel stack area, module window)

@@ -10,9 +10,9 @@
 //! arch/arm64/mm/context.c): TTBR0 carries the ASID (TCR_EL1.A1 = 0;
 //! Linux puts it in TTBR1 for KPTI/SW PAN, which hk has neither of), user
 //! entries are non-global (nG), so a switch flushes nothing; flushes of
-//! one address space name its ASID. ASID 0 is never handed out: kernel
-//! threads run on the empty table with it, and only global (kernel)
-//! entries exist there.
+//! one address space name its ASID. ASID 0 is never handed out: the
+//! empty table is loaded with it, and only global (kernel) entries exist
+//! there.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -175,12 +175,15 @@ pub fn fix_spurious_fault(ctx: &ArchCtx, va: u64) {
 }
 
 /// Broadcast-invalidate the last-level translation of `va` in the address
-/// space of `ctx`, and do not wait for it: the next barrier of a switch
-/// does (Linux __ptep_clear_flush_young, TLBF_NOSYNC)
+/// space of `ctx`, and do not wait for it: `context_switch`'s barrier does
+/// (Linux __ptep_clear_flush_young, TLBF_NOSYNC)
 fn flush_young(ctx: &ArchCtx, va: u64) {
-    // As in `flush_mm_range`: the entry's store before the ASID is read
+    // The entry's store completes before the ASID is read, which a rollover
+    // may change (Linux ASID(): nothing after a DSB runs before it is
+    // done). One for stores only: a full one would wait for the TLBI of the
+    // page before.
     // SAFETY: memory barrier only
-    unsafe { asm!("dsb ish", options(nostack)) };
+    unsafe { asm!("dsb ishst", options(nostack)) };
     let op = ctx.asid() | tlbi_va(va);
     // SAFETY: TLB maintenance only
     unsafe { asm!("tlbi vale1is, {}", in(reg) op, options(nostack)) };
@@ -254,8 +257,8 @@ fn rollover_flush() {
 /// disabled) with the address space's ASID (Linux
 /// check_and_switch_context + cpu_switch_mm): no flush, unless an ASID
 /// rollover asks this CPU for one; no instruction-cache maintenance
-/// either (done where a page becomes executable: `paging::sync_page`). Kernel threads (`ctx` None) run on
-/// the empty table with ASID 0.
+/// either (done where a page becomes executable: `paging::sync_page`).
+/// Without a `ctx`, `root` is the empty table, and its ASID is 0.
 ///
 /// # Safety
 /// `root` is a live user top-level table, alive while loaded.

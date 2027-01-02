@@ -426,8 +426,8 @@ impl Pmd<'_> {
     }
 
     /// Mark its 2MB page as accessed, under the page_table_lock `l`
-    /// (Linux huge_pmd_set_accessed). An entry that is not young is in
-    /// no TLB, so there is nothing to flush.
+    /// (Linux huge_pmd_set_accessed). A TLB may hold the entry from before
+    /// it was made old, but it gains the accessed bit only: no flush.
     pub(super) fn mkyoung(&self, l: &PtLock<'_>) {
         self.change_huge(l, paging::pte_mkyoung);
     }

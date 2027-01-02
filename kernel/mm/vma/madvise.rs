@@ -245,11 +245,11 @@ fn can_do_file_pageout(vma: &Vma) -> bool {
 /// MADV_COLD (deactivate) or MADV_PAGEOUT (reclaim) the anonymous, shmem, or
 /// caller-writable file pages of [start, end) that this mapping alone maps
 /// (Linux madvise_cold_or_pageout_pte_range), mm lock held for reading. Each
-/// counts as not referenced, and for COLD its entry as not accessed: 2MB
-/// pages are split first, the pages taken off the LRU under each
-/// table's PTE lock, then reclaimed with no spinlock held (the swap
-/// writes sleep), one table's worth at a time like Linux's per-PMD
-/// reclaim_pages. Without swap, PAGEOUT skips anonymous and shmem pages
+/// counts as not referenced, and for COLD its entry as not accessed. 2MB
+/// pages are split first, but one that COLD covers whole stays. PAGEOUT
+/// takes the pages off the LRU under each table's PTE lock, then reclaims
+/// them with no spinlock held (the swap writes sleep), one table's worth
+/// at a time like Linux's per-PMD reclaim_pages. Without swap, PAGEOUT skips anonymous and shmem pages
 /// while still reclaiming clean file pages.
 fn cold_or_pageout(vma: &Vma, owner: &Mm, t: PgTables<'_>, start: u64, end: u64, pageout: bool) {
     let has_file = vma.file().is_some();

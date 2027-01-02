@@ -346,7 +346,9 @@ fn fault(
         }
         if !paging::pte_young(pte) {
             // Access Flag fault (an arm64 CPU that does not set the flag
-            // itself, AF cleared by LRU aging): restore young bit. No flush: such an entry is never cached
+            // itself, AF cleared by LRU aging): restore the young bit. No
+            // flush: a TLB may still hold the entry from before, but all
+            // it gains is that bit
             let l = ptep.lock();
             let cur = l.get(addr);
             if paging::pte_present(cur) && !paging::pte_young(cur) {
