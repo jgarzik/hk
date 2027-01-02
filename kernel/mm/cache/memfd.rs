@@ -88,7 +88,7 @@ fn alloc_name(uname: UserPtr<u8>) -> Result<Vec<u8>, KernelError> {
     let name =
         crate::uaccess::strncpy_from_user(uname.addr(), NAME_MAX_LEN + 1).map_err(|e| match e {
             crate::uaccess::UaccessError::TooLong => KernelError::InvalidArgument,
-            _ => KernelError::BadAddress,
+            other => KernelError::from(other),
         })?;
     let mut full = crate::util::kmem::try_vec(PREFIX.len() + name.len(), 0u8)?;
     full[..PREFIX.len()].copy_from_slice(PREFIX);

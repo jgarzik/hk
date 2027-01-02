@@ -338,10 +338,7 @@ pub(super) fn find_or_load_filesystem(fstype: &str) -> Result<FsTypeRef, KernelE
 }
 
 fn map_uaccess_str(e: UaccessError) -> KernelError {
-    match e {
-        UaccessError::TooLong => KernelError::NameTooLong,
-        _ => KernelError::BadAddress,
-    }
+    KernelError::from(e)
 }
 
 fn append_option(opts: &mut Vec<u8>, key: &[u8], val: Option<&[u8]>) -> Result<(), KernelError> {

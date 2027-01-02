@@ -377,15 +377,18 @@ pub fn selftest() -> crate::selftest::TestResult {
     let [text, sdata] = [&raw const _text, &raw const _sdata].map(|s| pa_symbol(s as u64));
     let low = CurrentArch::DIRECT_LOW;
     let ram = |at| MEMBLOCK.lock().next_mapped(at);
+    let mod_ro = crate::module::loader::direct_ro_frames();
     let (mut bad, mut mapped) = (Ok(()), 0);
     for_each_direct(&mut |pa, size, e| {
         let end = pa + size;
         let in_ram = || ram(pa).is_some_and(|r| r.base == pa && end <= r.end);
+        let expected_ro = (text < end && pa < sdata)
+            || (size == crate::mm::PAGE_SIZE && mod_ro.binary_search(&pa).is_ok());
         let fault = if CurrentArch::pte_addr(e) != pa {
             "direct_map_addr"
         } else if end > low && !in_ram() {
             "direct_map_hole"
-        } else if CurrentArch::pte_kwrite(e) == (text < end && pa < sdata) {
+        } else if CurrentArch::pte_kwrite(e) == expected_ro {
             "direct_map_ro"
         } else {
             mapped += size;

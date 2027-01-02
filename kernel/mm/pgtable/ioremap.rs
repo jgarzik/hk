@@ -309,6 +309,22 @@ pub(crate) unsafe fn vmap_set_prot(va: u64, prot: u64) -> Result<u64, KernelErro
     Ok(pa)
 }
 
+/// Return the physical address mapped at vmalloc-area page `va`, or `None`.
+pub(crate) fn vmap_phys(va: u64) -> Option<u64> {
+    let mut t = swapper_phys();
+    for shift in [39, 30, 21] {
+        // SAFETY: swapper root or kernel page table under it, never freed.
+        let e = unsafe { entry(t, idx(va, shift)) }.load(Ordering::Acquire);
+        if !CurrentArch::pte_is_table(e) {
+            return None;
+        }
+        t = CurrentArch::pte_addr(e);
+    }
+    // SAFETY: leaf kernel page table under swapper, never freed.
+    let e = unsafe { entry(t, idx(va, 12)) }.load(Ordering::Acquire);
+    CurrentArch::pte_present(e).then(|| CurrentArch::pte_addr(e))
+}
+
 /// Split a live direct-map 1 GiB (`shift == 30`) or 2 MiB (`shift == 21`)
 /// block entry into a 512-entry table preserving identical mappings and
 /// permissions (Linux x86 `split_large_page`). Only called when

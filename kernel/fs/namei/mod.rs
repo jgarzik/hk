@@ -1412,11 +1412,8 @@ pub fn delete_entry(p: &Parent, isdir: bool) -> Result<(), KernelError> {
 /// ENAMETOOLONG without a NUL in PATH_MAX bytes, ENOENT for an empty name
 /// unless `empty_ok` (AT_EMPTY_PATH)
 pub fn getname(ptr: UserPtr<u8>, empty_ok: bool) -> Result<Vec<u8>, KernelError> {
-    use crate::uaccess::{UaccessError, strndup_user_bytes};
-    let name = strndup_user_bytes(ptr.addr(), PATH_MAX).map_err(|e| match e {
-        UaccessError::TooLong => KernelError::NameTooLong,
-        _ => KernelError::BadAddress,
-    })?;
+    use crate::uaccess::strndup_user_bytes;
+    let name = strndup_user_bytes(ptr.addr(), PATH_MAX)?;
     if name.is_empty() && !empty_ok {
         return Err(KernelError::NotFound);
     }

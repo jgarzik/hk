@@ -83,6 +83,20 @@ impl ModRegion {
         self.pages * PAGE_SIZE as usize
     }
 
+    /// Append the physical addresses of all frames whose direct-map alias this
+    /// region has sealed read-only.
+    pub fn push_direct_ro_frames(&self, out: &mut alloc::vec::Vec<u64>) {
+        if !self.direct_ro {
+            return;
+        }
+        for i in 0..self.pages {
+            let va = self.base + i as u64 * PAGE_SIZE;
+            if let Some(pa) = crate::mm::pgtable::ioremap::vmap_phys(va) {
+                out.push(pa);
+            }
+        }
+    }
+
     /// Writable byte slice during module formation (before `seal_*`).
     ///
     /// # Safety

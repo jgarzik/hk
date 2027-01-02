@@ -215,7 +215,7 @@ pub fn sys_mount(
     // of a registered filesystem: not text, no such one
     let too_long = |e| match e {
         UaccessError::TooLong => KernelError::InvalidArgument,
-        _ => KernelError::BadAddress,
+        other => KernelError::from(other),
     };
     let fstype = if !fstype_ptr.is_null() {
         match strncpy_from_user_str(fstype_ptr.addr(), PATH_MAX) {
