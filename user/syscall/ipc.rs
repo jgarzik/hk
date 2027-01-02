@@ -161,8 +161,8 @@ pub fn sys_futex(
     unsafe { syscall!(SYS_FUTEX, word.as_ptr(), op, val, timeout, word2, val3) }
 }
 
-/// FUTEX_REQUEUE, FUTEX_CMP_REQUEUE: wake `wake` waiters of `from` and move up
-/// to `requeue` others to `to`, if `from` still holds `val3`
+/// FUTEX_REQUEUE, FUTEX_CMP_REQUEUE, or FUTEX_WAKE_OP: two-word futex ops
+/// taking an integer count as the 4th syscall argument.
 #[inline(always)]
 pub fn sys_futex_requeue(
     from: &AtomicU32,
@@ -174,7 +174,10 @@ pub fn sys_futex_requeue(
 ) -> i64 {
     let (from, to) = (from.as_ptr(), to.as_ptr());
     let cmd = op & !(FUTEX_PRIVATE_FLAG | FUTEX_CLOCK_REALTIME);
-    assert!(matches!(cmd, FUTEX_REQUEUE | FUTEX_CMP_REQUEUE));
+    assert!(matches!(
+        cmd,
+        FUTEX_REQUEUE | FUTEX_CMP_REQUEUE | FUTEX_WAKE_OP
+    ));
     // SAFETY: the fourth argument is a count for these operations, and the
     // kernel reads both words atomically
     unsafe { syscall!(SYS_FUTEX, from, op, wake, requeue, to, val3) }

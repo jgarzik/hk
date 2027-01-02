@@ -65,10 +65,27 @@ pub mod futex_op {
     pub const FUTEX_REQUEUE: u32 = 3;
     /// Requeue if *uaddr == val3
     pub const FUTEX_CMP_REQUEUE: u32 = 4;
+    /// Atomically modify *uaddr2, wake uaddr, conditionally wake uaddr2
+    pub const FUTEX_WAKE_OP: u32 = 5;
     /// Wait with bitset matching
     pub const FUTEX_WAIT_BITSET: u32 = 9;
     /// Wake with bitset matching
     pub const FUTEX_WAKE_BITSET: u32 = 10;
+
+    // FUTEX_WAKE_OP operation and comparison codes (Linux uapi/linux/futex.h)
+    pub const FUTEX_OP_SET: u32 = 0;
+    pub const FUTEX_OP_ADD: u32 = 1;
+    pub const FUTEX_OP_OR: u32 = 2;
+    pub const FUTEX_OP_ANDN: u32 = 3;
+    pub const FUTEX_OP_XOR: u32 = 4;
+    pub const FUTEX_OP_OPARG_SHIFT: u32 = 8;
+
+    pub const FUTEX_OP_CMP_EQ: u32 = 0;
+    pub const FUTEX_OP_CMP_NE: u32 = 1;
+    pub const FUTEX_OP_CMP_LT: u32 = 2;
+    pub const FUTEX_OP_CMP_LE: u32 = 3;
+    pub const FUTEX_OP_CMP_GT: u32 = 4;
+    pub const FUTEX_OP_CMP_GE: u32 = 5;
 
     /// Private futex (no shared memory)
     pub const FUTEX_PRIVATE_FLAG: u32 = 128;
@@ -455,20 +472,45 @@ fn make_key(uaddr: u64, private: bool) -> KernelResult<FutexKey> {
     }
     let map = mm.mmap_read();
     let vma = map.find_vma(uaddr).ok_or(efault)?;
-    Ok(object_key(vma, uaddr).unwrap_or_else(|| mm_key(KeyKind::Mm)))
+    Ok(object_key(&mm, &map, vma, uaddr).unwrap_or_else(|| mm_key(KeyKind::Mm)))
 }
 
-/// The object key of `uaddr` in `vma`, if it is a shared mapping of a
-/// file (shared anonymous memory and SysV shm are tmpfs files): its
-/// inode and the offset (Linux get_futex_key: i_sequence, pgoff)
-fn object_key(vma: &crate::mm::vma::Vma, uaddr: u64) -> Option<FutexKey> {
+/// The object key of `uaddr` in `vma`, if backed by a file's page cache
+/// (Linux `get_futex_key`: `i_sequence`, `pgoff`):
+/// - `MAP_SHARED` file mappings (including shared anonymous / SysV shm)
+///   always use `KeyKind::Object`.
+/// - `MAP_PRIVATE` file mappings use `KeyKind::Object` while the page is
+///   still un-CoW'd in the page cache (so a `MAP_SHARED` mapping of the
+///   same file wakes it), falling back to `KeyKind::Mm` once CoW'd to an
+///   anonymous page or swapped out.
+fn object_key(
+    mm: &crate::mm::Mm,
+    map: &crate::mm::VmaMap,
+    vma: &crate::mm::vma::Vma,
+    uaddr: u64,
+) -> Option<FutexKey> {
+    let inode = vma.file()?.mapping_inode()?;
     if !vma.is_shared() {
-        return None;
+        let tables = crate::mm::pgtable::PgTables::new(mm, map);
+        if let Some(ptep) = tables.pte(uaddr) {
+            let l = ptep.lock();
+            let pte = l.get(uaddr);
+            if crate::arch::paging::pte_present(pte) {
+                let pa = crate::mm::PhysAddr::new(crate::arch::paging::pte_addr(pte));
+                let is_anon = crate::mm::alloc::sparse::phys_to_page(pa)
+                    .is_some_and(crate::mm::alloc::page::Page::is_anon);
+                if is_anon {
+                    return None;
+                }
+            } else if pte != 0 {
+                // Non-present non-zero PTE (swap entry): already CoW'd to anon.
+                return None;
+            }
+        }
     }
-    let id = vma.file()?.mapping_inode()?.i_sequence.get();
     Some(FutexKey {
         kind: KeyKind::Object,
-        id,
+        id: inode.i_sequence.get(),
         off: vma.offset() + (uaddr - vma.start()),
     })
 }
@@ -734,6 +776,190 @@ impl Requeue {
     }
 }
 
+/// Decoded `FUTEX_WAKE_OP` operation and comparison (Linux `futex_wake_op`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WakeOp {
+    cmd: u32,
+    cmp: u32,
+    oparg: u32,
+    cmparg: i32,
+}
+
+impl WakeOp {
+    fn decode(encoded: u32) -> KernelResult<Self> {
+        use futex_op::*;
+        let op_raw = (encoded >> 28) & 0x0f;
+        let cmp = (encoded >> 24) & 0x0f;
+        let mut oparg = ((encoded as i32) << 8) >> 20;
+        let cmparg = ((encoded as i32) << 20) >> 20;
+        let shift = op_raw & FUTEX_OP_OPARG_SHIFT != 0;
+        let cmd = op_raw & !FUTEX_OP_OPARG_SHIFT;
+        if shift {
+            if !(0..=31).contains(&oparg) {
+                return Err(KernelError::InvalidArgument);
+            }
+            oparg = 1i32.wrapping_shl(oparg as u32);
+        }
+        if cmd > FUTEX_OP_XOR || cmp > FUTEX_OP_CMP_GE {
+            return Err(KernelError::NotImplemented);
+        }
+        Ok(Self {
+            cmd,
+            cmp,
+            oparg: oparg as u32,
+            cmparg,
+        })
+    }
+
+    fn apply(self, old: u32) -> u32 {
+        use futex_op::*;
+        match self.cmd {
+            FUTEX_OP_SET => self.oparg,
+            FUTEX_OP_ADD => old.wrapping_add(self.oparg),
+            FUTEX_OP_OR => old | self.oparg,
+            FUTEX_OP_ANDN => old & !self.oparg,
+            FUTEX_OP_XOR => old ^ self.oparg,
+            _ => unreachable!(),
+        }
+    }
+
+    fn matches(self, old: u32) -> bool {
+        use futex_op::*;
+        let old = old as i32;
+        match self.cmp {
+            FUTEX_OP_CMP_EQ => old == self.cmparg,
+            FUTEX_OP_CMP_NE => old != self.cmparg,
+            FUTEX_OP_CMP_LT => old < self.cmparg,
+            FUTEX_OP_CMP_LE => old <= self.cmparg,
+            FUTEX_OP_CMP_GT => old > self.cmparg,
+            FUTEX_OP_CMP_GE => old >= self.cmparg,
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// Apply `op` atomically to `*uaddr2` with page faults disabled (called under
+/// bucket locks).
+fn atomic_op_locked(uaddr2: u64, op: WakeOp) -> crate::uaccess::UaccessResult<u32> {
+    crate::uaccess::pagefault_disable();
+    let res = (|| {
+        let mut old = get_user::<u32>(uaddr2)?;
+        loop {
+            let new = op.apply(old);
+            match crate::uaccess::cmpxchg_user_u32(uaddr2, old, new) {
+                Ok(cur) if cur == old => return Ok(old),
+                Ok(cur) => old = cur,
+                Err(e) => return Err(e),
+            }
+        }
+    })();
+    crate::uaccess::pagefault_enable();
+    res
+}
+
+/// Fault in `uaddr` for writing (resolving demand paging or CoW) outside
+/// any bucket lock (Linux `fault_in_user_writeable`).
+fn fault_in_user_writeable(uaddr: u64) -> KernelResult<()> {
+    loop {
+        let cur = read_user_u32(uaddr)?;
+        match crate::uaccess::cmpxchg_user_u32(uaddr, cur, cur) {
+            Ok(_) => return Ok(()),
+            Err(crate::uaccess::UaccessError::Again) => crate::task::sched::cond_resched(),
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Wake up to `nr_wake` waiters matching `key` on locked bucket `b`.
+fn wake_bucket_locked(
+    b: &FutexHashBucket,
+    list: &mut List<QAdapter>,
+    key: FutexKey,
+    nr_wake: i32,
+    wq: &mut WakeQ,
+) -> i32 {
+    let mut woken = 0i32;
+    let mut cur = list.cursor_front_mut();
+    while let Some(q) = cur.current() {
+        if q.key() == key {
+            wake_mark_current(b, &mut cur, wq);
+            woken += 1;
+            if woken >= nr_wake {
+                break;
+            }
+        } else {
+            cur.move_next();
+        }
+    }
+    woken
+}
+
+/// Atomically apply `encoded_op` to `*uaddr2`, wake up to `nr_wake` waiters
+/// on `uaddr`, and if the old value satisfies the comparison wake up to
+/// `nr_wake2` waiters on `uaddr2` (Linux `futex_wake_op`).
+fn futex_wake_op(
+    uaddr: u64,
+    uaddr2: u64,
+    nr_wake: i32,
+    nr_wake2: i32,
+    encoded_op: u32,
+    is_private: bool,
+) -> KernelResult<i32> {
+    let op = WakeOp::decode(encoded_op)?;
+    let key1 = make_key(uaddr, is_private)?;
+    let mut key2 = make_key(uaddr2, is_private)?;
+    let b1 = futex_bucket(&key1);
+
+    loop {
+        let b2 = futex_bucket(&key2);
+        let mut to_wake = WakeQ::new();
+        let attempt = if core::ptr::eq(b1, b2) {
+            let mut l = b1.waiters.lock();
+            atomic_op_locked(uaddr2, op).map(|old| {
+                let mut n = wake_bucket_locked(b1, &mut l, key1, nr_wake, &mut to_wake);
+                if op.matches(old) {
+                    n += wake_bucket_locked(b1, &mut l, key2, nr_wake2, &mut to_wake);
+                }
+                n
+            })
+        } else {
+            let (first, second) =
+                if core::ptr::from_ref::<FutexHashBucket>(b1) < core::ptr::from_ref(b2) {
+                    (b1, b2)
+                } else {
+                    (b2, b1)
+                };
+            let mut g1 = first.waiters.lock();
+            let mut g2 = second.waiters.lock();
+            let (l1, l2) = if core::ptr::eq(first, b1) {
+                (&mut *g1, &mut *g2)
+            } else {
+                (&mut *g2, &mut *g1)
+            };
+            atomic_op_locked(uaddr2, op).map(|old| {
+                let mut n = wake_bucket_locked(b1, l1, key1, nr_wake, &mut to_wake);
+                if op.matches(old) {
+                    n += wake_bucket_locked(b2, l2, key2, nr_wake2, &mut to_wake);
+                }
+                n
+            })
+        };
+        match attempt {
+            Ok(woken) => {
+                to_wake.wake();
+                return Ok(woken);
+            }
+            Err(crate::uaccess::UaccessError::Fault | crate::uaccess::UaccessError::Again) => {
+                // Fault in `uaddr2` writable outside bucket locks, then
+                // refresh `key2` in case a MAP_PRIVATE file page CoW'd.
+                fault_in_user_writeable(uaddr2)?;
+                key2 = make_key(uaddr2, is_private)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
 // Robust Futex Syscalls
 
 /// Set the robust list head for the current task; EINVAL unless `len`
@@ -747,20 +973,32 @@ pub fn sys_set_robust_list(head: UserPtr<RobustListHead>, len: u64) -> KernelRes
     Ok(())
 }
 
-/// Get the robust list head of the calling task (`pid` 0 or its own
-/// number; another task's is ESRCH: BUGS.md, futex gaps) and the
-/// structure's size, stored through `head_ptr` and `len_ptr`
+/// Get the robust list head of `pid` (0 for caller; another task requires
+/// `PTRACE_MODE_READ_REALCREDS` via `ptrace::may_access_task`, matching
+/// Linux `sys_get_robust_list`) and store head and length into user space.
 pub fn sys_get_robust_list(
     pid: i32,
     head_ptr: UserPtr<u64>,
     len_ptr: UserPtr<u64>,
 ) -> KernelResult<()> {
-    let me = crate::task::current::current();
-    // Only the caller itself: pid 0 or its own number
-    if pid != 0 && pid as Tid != u64::from(crate::task::pid::vnr(me.tid())) {
+    if pid < 0 {
         return Err(KernelError::NoProcess);
     }
-    let head = me.robust_list();
+    let me = crate::task::current::current();
+    let head = if pid == 0 || pid as Tid == u64::from(crate::task::pid::vnr(me.tid())) {
+        me.robust_list()
+    } else {
+        let target = {
+            let rcu = crate::sync::rcu::read_lock();
+            crate::task::tasklist::vpid_task(pid as u64, &rcu)
+                .map(crate::task::tasklist::task_ref)
+                .ok_or(KernelError::NoProcess)?
+        };
+        if !crate::task::ptrace::may_access_task(&target, false) {
+            return Err(KernelError::NotPermitted);
+        }
+        target.robust_list()
+    };
 
     // Write head pointer and length to user memory
     if !head_ptr.is_null() {
@@ -945,6 +1183,11 @@ pub fn sys_futex(
                 Some(val3),
                 is_private,
             )
+        }
+
+        FUTEX_WAKE_OP => {
+            let nr_wake2 = timeout_or_val2 as i32;
+            futex_wake_op(uaddr, uaddr2, val as i32, nr_wake2, val3, is_private)
         }
 
         _ => Err(KernelError::NotImplemented),
@@ -1269,5 +1512,50 @@ mod tests {
         };
         assert_eq!(parse_futex_timeout(huge, true, false), Ok(KTIME_MAX));
         assert_eq!(parse_futex_timeout(huge, false, false), Ok(KTIME_MAX));
+    }
+
+    #[test]
+    fn wake_op_decode_apply_and_cmp() {
+        use futex_op::*;
+        let encode = |op: u32, oparg: i32, cmp: u32, cmparg: i32| -> u32 {
+            ((op & 0x0f) << 28)
+                | ((cmp & 0x0f) << 24)
+                | (((oparg as u32) & 0x0fff) << 12)
+                | ((cmparg as u32) & 0x0fff)
+        };
+
+        let add_neg = WakeOp::decode(encode(FUTEX_OP_ADD, -3, FUTEX_OP_CMP_LT, -1)).unwrap();
+        assert_eq!(add_neg.apply(10), 7);
+        assert!(add_neg.matches((-2i32) as u32));
+        assert!(!add_neg.matches((-1i32) as u32));
+
+        let shifted = WakeOp::decode(encode(
+            FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT,
+            5,
+            FUTEX_OP_CMP_EQ,
+            0,
+        ))
+        .unwrap();
+        assert_eq!(shifted.apply(1), 1 | (1 << 5));
+        assert!(shifted.matches(0));
+        assert!(!shifted.matches(1));
+
+        // Out-of-range shift oparg is EINVAL; unknown op/cmp is ENOSYS.
+        assert_eq!(
+            WakeOp::decode(encode(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, -1, 0, 0)),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            WakeOp::decode(encode(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 32, 0, 0)),
+            Err(KernelError::InvalidArgument)
+        );
+        assert_eq!(
+            WakeOp::decode(encode(7, 0, FUTEX_OP_CMP_EQ, 0)),
+            Err(KernelError::NotImplemented)
+        );
+        assert_eq!(
+            WakeOp::decode(encode(FUTEX_OP_SET, 0, 6, 0)),
+            Err(KernelError::NotImplemented)
+        );
     }
 }
