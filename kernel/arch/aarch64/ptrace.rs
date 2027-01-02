@@ -154,9 +154,9 @@ pub fn el0_softstep(frame: &crate::arch::UserFrame) {
     }
 }
 
-/// SPSR.SS of registers a tracer sets follows the task's step state
-/// (Linux user_regs_reset_single_step)
-fn reset_single_step(t: &Task, spsr: u64) -> u64 {
+/// SPSR.SS of registers a tracer sets or rt_sigreturn restores follows
+/// the task's step state (Linux user_regs_reset_single_step)
+pub(super) fn reset_single_step(t: &Task, spsr: u64) -> u64 {
     if stepping(t) {
         spsr | SPSR_SS
     } else {

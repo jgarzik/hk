@@ -107,8 +107,8 @@ pub fn get_user_regs(t: &Task) -> KernelResult<UserRegsStruct> {
         ss: tf.ss,
         fs_base: t.thread.fsbase(),
         gs_base: t.thread.gsbase(),
-        ds: 0x2b,
-        es: 0x2b,
+        ds: u64::from(super::cpu::USER_DATA_SELECTOR),
+        es: u64::from(super::cpu::USER_DATA_SELECTOR),
         fs: 0,
         gs: 0,
     })
@@ -162,14 +162,14 @@ fn put_regs(t: &Task, tf: &mut crate::task::ptrace::PtRegs, regs: &UserRegsStruc
 
 /// Sanitize RFLAGS to prevent setting dangerous flags.
 ///
-/// Only allow user-modifiable flags: CF, PF, AF, ZF, SF, OF, DF.
-/// Preserve IF (interrupts must stay enabled).
+/// Allow user/tracer-modifiable flags (Linux `FIX_EFLAGS`): CF, PF, AF, ZF,
+/// SF, TF, DF, OF, RF, AC. Preserve IF (interrupts must stay enabled).
 fn sanitize_rflags(rflags: u64) -> u64 {
-    const USER_FLAGS: u64 = 0x0cd5; // CF, PF, AF, ZF, SF, DF, OF
+    const USER_FLAGS: u64 = 0x5_0dd5; // CF, PF, AF, ZF, SF, TF, DF, OF, RF, AC
     const IF_FLAG: u64 = 0x200; // Interrupt flag (must stay set)
 
-    // Keep only user-modifiable flags, ensure IF is set
-    (rflags & USER_FLAGS) | IF_FLAG | 0x2 // Bit 1 is always set
+    // Keep only user/tracer-modifiable flags, ensure IF and reserved bit 1 are set
+    (rflags & USER_FLAGS) | IF_FLAG | 0x2
 }
 
 // Single-step support
@@ -194,3 +194,22 @@ pub fn disable_single_step(t: &Task) -> KernelResult<()> {
 /// ret_to_user's enable_step_tsk): nothing here, TF lives in RFLAGS
 #[inline]
 pub fn exit_to_user() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_rflags_preserves_tf_rf_ac_and_strips_privileged() {
+        let tf = 0x100;
+        let rf = 0x1_0000;
+        let ac = 0x4_0000;
+        let iopl = 0x3000;
+        let nt = 0x4000;
+        let vm = 0x2_0000;
+        let out = sanitize_rflags(tf | rf | ac | iopl | nt | vm | 0x0cd5);
+        assert_eq!(out & (tf | rf | ac), tf | rf | ac);
+        assert_eq!(out & (iopl | nt | vm), 0);
+        assert_eq!(out & 0x202, 0x202);
+    }
+}

@@ -1695,22 +1695,3 @@ systemd degrades around cleanly:
 - **`autofs4` idle expiry (`fs/filesystems/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
-
-## Outer-ring gaps found during Ring 0 audit
-
-Logged rather than patched ad hoc while hardening Ring 0:
-
-- **x86-64 signal FP save/restore unbounded retry (`arch/x86_64/signal.rs`)**:
-  `copy_fpstate_to_sigframe` and `fpu_restore_sig` retry user page faults
-  in an unbounded loop without checking `fatal_signal_pending`; a sibling
-  thread racing `mprotect`/`MADV_DONTNEED` can spin a task indefinitely in
-  Ring 0. `fpu_restore_sig` also checks `access_ok(buf, fpu::sigframe_size())`
-  even for a 512-byte legacy `fx_only` frame.
-- **x86-64 `ptrace` `RFLAGS` and segment selectors (`arch/x86_64/ptrace.rs`)**:
-  `sanitize_rflags` omits `TF`/`RF`/`AC`, so `PTRACE_SETREGS` clears
-  single-stepping on a traced thread; `get_user_regs` reports `ds`/`es` as
-  `0x2b` instead of `USER_DATA_SELECTOR` (`0x1b`).
-- **aarch64 `sys_rt_sigreturn` permits `PSTATE.SS` overwrite
-  (`arch/aarch64/signal.rs`)**: `PSTATE_USER_MASK` lets userspace modify
-  `PSTATE.SS` directly from a signal frame, bypassing ptrace
-  `TIF_SINGLESTEP` enforcement.

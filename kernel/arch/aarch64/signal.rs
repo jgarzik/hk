@@ -195,13 +195,10 @@ pub const fn signal_frame_size() -> usize {
 pub const SIGPAGE: Option<[u32; 2]> = Some([0xd280_1168, 0xd400_0001]);
 
 /// PSTATE bits user code may set through rt_sigreturn (Linux
-/// valid_native_regs): NZCV, SS (single step), SSBS, BTYPE, DIT, TCO.
-/// Mode (EL0t), DAIF and everything else are forced to 0.
-const PSTATE_USER_MASK: u64 =
-    0xF000_0000 | PSTATE_SS | (1 << 12) | PSTATE_BTYPE | (1 << 24) | (1 << 25);
-
-/// PSTATE.SS: software step pending
-const PSTATE_SS: u64 = 1 << 21;
+/// valid_native_regs): NZCV, SSBS, BTYPE, DIT, TCO. Mode (EL0t), DAIF,
+/// and everything else are forced to 0; SS follows `TIF_SINGLESTEP` via
+/// `ptrace::reset_single_step`.
+const PSTATE_USER_MASK: u64 = 0xF000_0000 | (1 << 12) | PSTATE_BTYPE | (1 << 24) | (1 << 25);
 
 /// PSTATE.BTYPE: the branch type of the last indirect branch (BTI)
 const PSTATE_BTYPE: u64 = 3 << 10;
@@ -365,14 +362,15 @@ fn setup_return(
 ) {
     let info_addr = frame_addr + core::mem::offset_of!(RtSigFrame, info) as u64;
     let uc_addr = frame_addr + core::mem::offset_of!(RtSigFrame, uc) as u64;
+    let me = crate::task::current::current();
     // SAFETY: stores to the frame, nothing called
     unsafe {
         uframe.with(|regs| {
             regs.sp = frame_addr;
             regs.elr = handler;
             // The handler is not entered by an indirect branch (Linux
-            // setup_return clears BTYPE)
-            regs.spsr &= !PSTATE_BTYPE;
+            // setup_return clears BTYPE and rewinds single-step if traced)
+            regs.spsr = super::ptrace::reset_single_step(&me, regs.spsr & !PSTATE_BTYPE);
             regs.x[0] = u64::from(sig.nr()); // x0 = signal number
             regs.x[1] = info_addr; // x1 = &siginfo
             regs.x[2] = uc_addr; // x2 = &ucontext
@@ -507,8 +505,9 @@ pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
 
     // "Always make any pending restarted system calls return -EINTR"
     crate::signal::restart::clear();
+    let me = crate::task::current::current();
     // Restore blocked signal mask
-    crate::signal::with_task_signal_state(&crate::task::current::current(), |state| {
+    crate::signal::with_task_signal_state(&me, |state| {
         // SIGKILL/SIGSTOP can never be blocked, even via a crafted frame
         state.blocked = sigmask.blockable();
     });
@@ -517,8 +516,9 @@ pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
     // (Linux restore_sigframe)
     super::fpsimd::update_current_state(&fpsimd);
     tf.elr = sc.pc;
-    // Return to EL0t only, with interrupts unmasked
-    tf.spsr = sc.pstate & PSTATE_USER_MASK;
+    // Return to EL0t only, with interrupts unmasked and PSTATE.SS bound to
+    // TIF_SINGLESTEP (never user-controlled)
+    tf.spsr = super::ptrace::reset_single_step(&me, sc.pstate & PSTATE_USER_MASK);
     tf.sp = sc.sp;
     tf.x = sc.regs;
     // No syscall to restart from here on (Linux forget_syscall)
@@ -528,4 +528,19 @@ pub fn sys_rt_sigreturn() -> crate::util::error::KernelResult<i64> {
 
     // Return x0 from saved context
     Ok(sc.regs[0] as i64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pstate_user_mask_forbids_ss_and_daif() {
+        const PSTATE_SS: u64 = 1 << 21;
+        const PSTATE_DAIF: u64 = 0xf << 6;
+        const PSTATE_MODE: u64 = 0x1f;
+        assert_eq!(PSTATE_USER_MASK & PSTATE_SS, 0);
+        assert_eq!(PSTATE_USER_MASK & PSTATE_DAIF, 0);
+        assert_eq!(PSTATE_USER_MASK & PSTATE_MODE, 0);
+    }
 }

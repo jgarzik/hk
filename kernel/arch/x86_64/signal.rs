@@ -362,10 +362,14 @@ fn copy_fpstate_to_sigframe(buf: u64) -> KernelResult<()> {
         copy_to_user(hdr, &[0u8; fpu::XSAVE_HDR_SIZE]).map_err(efault)?;
     }
     while !fpu::save_to_user(buf) {
+        if crate::signal::fatal_signal_pending() {
+            return Err(KernelError::BadAddress);
+        }
         let size = fpu::sigframe_size();
         if crate::uaccess::fault_in_writeable(buf, size) != 0 {
             return Err(KernelError::BadAddress);
         }
+        crate::task::sched::cond_resched();
     }
     let sw = fpu::sw_bytes();
     copy_to_user(buf + fpu::FXSAVE_SW_BYTES as u64, &sw).map_err(efault)?;
@@ -425,7 +429,8 @@ fn restore_sigframe_fpu(fpstate: u64) -> bool {
 /// fails it
 fn fpu_restore_sig(buf: u64) -> bool {
     use super::fpu;
-    if !access_ok(buf, fpu::sigframe_size()) {
+    // Every valid FP signal image starts with the 512-byte legacy FXSAVE area.
+    if !access_ok(buf, 512) {
         return false;
     }
     let (features, fx_only) = if fpu::use_xsave() {
@@ -436,11 +441,28 @@ fn fpu_restore_sig(buf: u64) -> bool {
     } else {
         (u64::from(fpu::XFEATURE_MASK_FPSSE), false)
     };
+    let full_xstate = fpu::use_xsave() && !fx_only;
+    let need = if full_xstate {
+        fpu::sigframe_size()
+    } else {
+        512
+    };
+    if !access_ok(buf, need) {
+        return false;
+    }
+    let fault_size = if full_xstate { fpu::xstate_size() } else { 512 };
     let xrestore = features & fpu::xfeatures();
     loop {
         match fpu::restore_from_user(buf, xrestore, fx_only) {
             Ok(()) => return true,
-            Err(14) if crate::uaccess::fault_in_readable(buf, fpu::xstate_size()) == 0 => {}
+            Err(14) => {
+                if crate::signal::fatal_signal_pending()
+                    || crate::uaccess::fault_in_readable(buf, fault_size) != 0
+                {
+                    return false;
+                }
+                crate::task::sched::cond_resched();
+            }
             Err(_) => return false,
         }
     }
