@@ -4,5 +4,5 @@ scenario: x86_64
 mode: r1
 fails: FUTEX_PI_OWNER_DIED
 file: kernel/task/futex.rs
-replace:             let want = my_vpid | FUTEX_OWNER_DIED | if has_waiters { FUTEX_WAITERS } else { 0 };
-with:             let want = my_vpid | if has_waiters { FUTEX_WAITERS } else { 0 };
+replace:                 let want = my_vpid | FUTEX_OWNER_DIED | if has_waiters { FUTEX_WAITERS } else { 0 };
+with:                 let want = my_vpid | if has_waiters { FUTEX_WAITERS } else { 0 };

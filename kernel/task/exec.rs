@@ -1244,6 +1244,11 @@ fn exec_replace_image(
     let me = current();
     let new = mm.arc().clone();
 
+    // Release any held PI futexes and robust-list entries while the old
+    // address space is still active, then reset PI exit state for the new image
+    // (Linux `exec_mm_release` -> `futex_exec_release`).
+    crate::task::futex::futex_exec_release(&me);
+
     // The new mm, name, dumpability, personality and staged creds
     // together (Linux `exec_mmap`, `__set_task_comm`, `set_dumpable`,
     // `commit_creds`), under `cred_guard_mutex` and `exec_update_lock`

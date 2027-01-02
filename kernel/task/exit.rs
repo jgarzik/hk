@@ -936,10 +936,11 @@ pub fn exit_current(status: Option<i32>) -> ! {
 
         // Release contended PI futexes first (handing off with OWNER_DIED),
         // then walk the user robust list for uncontended PI and non-PI futexes,
-        // and mark PI/robust exit done so contending PI lockers see ESRCH.
+        // and mark PI/robust exit done so contending PI lockers wake up.
         crate::task::futex::exit_pi_state_list(&current());
         crate::task::futex::exit_robust_list(&current());
         current().set_flag(crate::task::pf::EXITPIDONE);
+        crate::task::futex::wake_pi_exit_waiters();
 
         // Handle CLONE_CHILD_CLEARTID: write 0 and wake futex waiters
         // This must be done before switching away since we need to be in

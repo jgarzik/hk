@@ -899,7 +899,8 @@ PI locks (`sync::rtmutex`, 1.4, 3.1):
     transitive PI chain walks (`adjust_prio_chain`) release `Task.pi_lock`
     before acquiring the next `RtMutex.wait_lock` and re-validate under
     both locks. `Task.pi_lock` guards `TaskPiState` (`pi_blocked_on`,
-    `pi_waiters`).
+    `pi_waiters`, `pi_state_list`, `exited`). `PI_WAIT_WQ` (futex exit /
+    owner-died fixup wait queue) is waited on only after releasing `hb.lock`.
 
 Timers (3.3 Timers): Alarm.st → TimerBase.wheel (IrqSpinlock leaf,
     per CPU; callbacks run with it dropped). Owner locks
@@ -1774,8 +1775,9 @@ takes only spin leaves (PIDMAP_LOCK, `UCOUNTS`, the key registry,
 `Task.alloc_lock` is a `Spinlock` (thread context only, not IRQ-safe,
 one lockdep class for every task; never two tasks' at once). Owner
 rule (`OwnCell`): only the task itself changes them (or its creator
-before it first runs: fork attaches the child's fs, files, nsproxy,
-I/O context and SysV semaphore undo list after inserting it), always
+before it first runs: fork installs the child's fs, files, nsproxy,
+I/O context, and SysV semaphore undo list under TASKLIST before
+inserting it into the task table), always
 under its alloc_lock; the task reads its own lock-free
 (`current().mm()`, `files()`, `fs()`, `nsproxy()`, `comm()`,
 `sysvsem()`; Linux current->mm etc.; fork's `fork_fs`, `fork_task_fd`,

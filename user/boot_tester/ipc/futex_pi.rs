@@ -20,8 +20,10 @@ use crate::thread::Thread;
 use hk_syscall::{
     CLOCK_MONOTONIC, CLOCK_REALTIME, FUTEX_CLOCK_REALTIME, FUTEX_LOCK_PI, FUTEX_LOCK_PI2,
     FUTEX_OWNER_DIED, FUTEX_PRIVATE_FLAG, FUTEX_TID_MASK, FUTEX_TRYLOCK_PI, FUTEX_UNLOCK_PI,
-    SCHED_FIFO, SchedParam, Timespec, sys_clock_gettime, sys_exit, sys_futex, sys_gettid,
-    sys_sched_setaffinity, sys_sched_setscheduler,
+    MAP_ANONYMOUS, MAP_SHARED, Map, PROT_READ, PROT_WRITE, SCHED_FIFO, SIGUSR1, SchedParam,
+    SigAction, Timespec, sys_clock_gettime, sys_close, sys_execve, sys_exit, sys_fork, sys_futex,
+    sys_getpid, sys_gettid, sys_kill, sys_pipe2, sys_read, sys_rt_sigaction, sys_sched_setaffinity,
+    sys_sched_setscheduler, sys_tgkill, sys_wait4, sys_write,
 };
 
 const EPERM: i64 = -1;
@@ -36,6 +38,8 @@ pub fn run_tests() {
     pi_deadlock();
     pi_owner_died();
     pi_boost();
+    pi_signal_restart();
+    pi_exec_release();
     pi_soak();
 }
 
@@ -670,4 +674,186 @@ fn pi_soak() {
         part1 && died_ok,
         i64::from(SOAK_COUNT.load(Ordering::SeqCst)),
     );
+}
+
+static SIG_PI_LOCK: AtomicU32 = AtomicU32::new(0);
+static SIG_PI_TID: AtomicU32 = AtomicU32::new(0);
+static SIG_PI_GOT_SIG: AtomicU32 = AtomicU32::new(0);
+static SIG_PI_RES: AtomicU32 = AtomicU32::new(u32::MAX);
+static SIG_PI_T: Thread = Thread::new();
+
+extern "C" fn pi_usr1_handler(_sig: i32) {
+    SIG_PI_GOT_SIG.store(1, Ordering::SeqCst);
+}
+
+extern "C" fn pi_sig_waiter(_: u64) -> ! {
+    SIG_PI_TID.store(sys_gettid() as u32, Ordering::Release);
+    let dl = abs_deadline(CLOCK_MONOTONIC, 3000);
+    let r = sys_futex(
+        &SIG_PI_LOCK,
+        FUTEX_LOCK_PI2 | FUTEX_PRIVATE_FLAG,
+        0,
+        Some(&dl),
+        None,
+        0,
+    );
+    SIG_PI_RES.store(r as u32, Ordering::SeqCst);
+    if r == 0 {
+        let _ = sys_futex(
+            &SIG_PI_LOCK,
+            FUTEX_UNLOCK_PI | FUTEX_PRIVATE_FLAG,
+            0,
+            None,
+            None,
+            0,
+        );
+    }
+    sys_exit(0)
+}
+
+/// Signal arriving while blocked in `FUTEX_LOCK_PI2` must run the handler and
+/// transparently restart (`ERESTARTNOINTR`) without ever returning `EINTR`
+/// even when `SA_RESTART` is NOT set on the signal handler.
+fn pi_signal_restart() {
+    const NAME: &[u8] = b"FUTEX_PI_SIGNAL_RESTART";
+    SIG_PI_LOCK.store(0, Ordering::SeqCst);
+    SIG_PI_TID.store(0, Ordering::SeqCst);
+    SIG_PI_GOT_SIG.store(0, Ordering::SeqCst);
+    SIG_PI_RES.store(u32::MAX, Ordering::SeqCst);
+
+    let act = SigAction::new(pi_usr1_handler, 0);
+    // SAFETY: 0 is SIG_DFL; overwritten immediately by `sys_rt_sigaction`.
+    let mut old = unsafe { SigAction::at(0) };
+    if sys_rt_sigaction(SIGUSR1, Some(&act), Some(&mut old)) != 0 {
+        return verdict(NAME, false, -1);
+    }
+
+    let r_lock = sys_futex(
+        &SIG_PI_LOCK,
+        FUTEX_LOCK_PI2 | FUTEX_PRIVATE_FLAG,
+        0,
+        None,
+        None,
+        0,
+    );
+    if r_lock != 0 || SIG_PI_T.start(pi_sig_waiter, 0) <= 0 {
+        let _ = sys_rt_sigaction(SIGUSR1, Some(&old), None);
+        return verdict(NAME, false, r_lock);
+    }
+    for _ in 0..200 {
+        if SIG_PI_TID.load(Ordering::Acquire) != 0 {
+            break;
+        }
+        sleep_ms(5);
+    }
+    let wtid = SIG_PI_TID.load(Ordering::Acquire);
+    sleep_ms(20);
+    // Send SIGUSR1 to the blocked waiter: handler must run, yet waiter must
+    // remain blocked in FUTEX_LOCK_PI2 (not return EINTR).
+    let _ = sys_tgkill(sys_getpid(), i64::from(wtid), SIGUSR1);
+    for _ in 0..100 {
+        if SIG_PI_GOT_SIG.load(Ordering::SeqCst) != 0 {
+            break;
+        }
+        sleep_ms(5);
+    }
+    sleep_ms(20);
+    let still_blocked = SIG_PI_RES.load(Ordering::SeqCst) == u32::MAX;
+
+    let r_unlock = sys_futex(
+        &SIG_PI_LOCK,
+        FUTEX_UNLOCK_PI | FUTEX_PRIVATE_FLAG,
+        0,
+        None,
+        None,
+        0,
+    );
+    let joined = wait_thread(&SIG_PI_T);
+    let _ = sys_rt_sigaction(SIGUSR1, Some(&old), None);
+
+    let res = SIG_PI_RES.load(Ordering::SeqCst) as i32;
+    let ok = SIG_PI_GOT_SIG.load(Ordering::SeqCst) == 1
+        && still_blocked
+        && r_unlock == 0
+        && joined
+        && res == 0;
+    verdict(NAME, ok, i64::from(res));
+}
+
+/// A process holding a shared PI futex that calls `execve` must release the
+/// PI futex during exec (`futex_exec_release`) so a blocked waiter wakes with
+/// `FUTEX_OWNER_DIED` while the exec'd program is still running.
+fn pi_exec_release() {
+    const NAME: &[u8] = b"FUTEX_PI_EXEC_RELEASE";
+    const SIGKILL: u32 = 9;
+    let Ok(m) = Map::new(
+        4096,
+        PROT_READ | PROT_WRITE,
+        MAP_SHARED | MAP_ANONYMOUS,
+        -1,
+        0,
+    ) else {
+        return verdict(NAME, false, -1);
+    };
+    let word = m.word(0);
+    word.store(0, Ordering::SeqCst);
+
+    let mut locked_p = [0i32; 2];
+    let mut go_p = [0i32; 2];
+    if sys_pipe2(&mut locked_p, 0) != 0 || sys_pipe2(&mut go_p, 0) != 0 {
+        return verdict(NAME, false, -2);
+    }
+
+    let pid = sys_fork();
+    if pid < 0 {
+        return verdict(NAME, false, pid);
+    }
+    if pid == 0 {
+        sys_close(locked_p[0] as u64);
+        sys_close(go_p[1] as u64);
+        if sys_futex(word, FUTEX_LOCK_PI2, 0, None, None, 0) != 0 {
+            sys_exit(10);
+        }
+        let _ = sys_write(locked_p[1] as u64, &[1u8]);
+        sys_close(locked_p[1] as u64);
+        // Wait until parent is about to block on FUTEX_LOCK_PI2, then exec
+        // a long-running sleep so release MUST come from execve, not exit.
+        let mut b = [0u8; 1];
+        let _ = sys_read(go_p[0] as u64, &mut b);
+        sys_close(go_p[0] as u64);
+        sleep_ms(30);
+        let argv = [c"sleep", c"3"];
+        let envp: [&core::ffi::CStr; 0] = [];
+        let _ = sys_execve(c"/bin/busybox", &argv, &envp);
+        sys_exit(11);
+    }
+
+    sys_close(locked_p[1] as u64);
+    sys_close(go_p[0] as u64);
+    let mut b = [0u8; 1];
+    let ready = sys_read(locked_p[0] as u64, &mut b) == 1;
+    sys_close(locked_p[0] as u64);
+    let _ = sys_write(go_p[1] as u64, &[1u8]);
+    sys_close(go_p[1] as u64);
+
+    // Timeout 1500ms < 3000ms sleep: only passes if execve releases the lock!
+    let dl = abs_deadline(CLOCK_MONOTONIC, 1500);
+    let r = if ready {
+        sys_futex(word, FUTEX_LOCK_PI2, 0, Some(&dl), None, 0)
+    } else {
+        -3
+    };
+    let after = word.load(Ordering::SeqCst);
+    let u = if r == 0 {
+        sys_futex(word, FUTEX_UNLOCK_PI, 0, None, None, 0)
+    } else {
+        -4
+    };
+
+    sys_kill(pid, SIGKILL);
+    let mut st = 0i32;
+    let _ = sys_wait4(pid, Some(&mut st), 0, None);
+
+    let ok = ready && r == 0 && (after & FUTEX_OWNER_DIED) != 0 && u == 0;
+    verdict(NAME, ok, if r != 0 { r } else { i64::from(after) });
 }
