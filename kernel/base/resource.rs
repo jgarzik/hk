@@ -14,6 +14,7 @@
 //! tree is relinked or copied out under it, nothing allocated or freed
 //! there.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
@@ -228,7 +229,7 @@ fn proc_ioports(file: &crate::fs::File) -> Vec<u8> {
     let lines = loop {
         let n = IOPORT.read().count();
         let mut v = Vec::new();
-        if v.try_reserve_exact(n + 8).is_err() {
+        if v.ktry_reserve_exact(n + 8).is_err() {
             return Vec::new();
         }
         // A tree grown past the room meanwhile: again

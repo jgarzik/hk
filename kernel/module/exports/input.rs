@@ -1,5 +1,6 @@
 //! Input device (`input/`) exports for loadable `.ko` modules.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -172,7 +173,7 @@ pub unsafe extern "C" fn hk_input_builder_new(
         }
     };
     let mut name_owned = String::new();
-    if name_owned.try_reserve(name_str.len()).is_err() {
+    if name_owned.ktry_reserve(name_str.len()).is_err() {
         // SAFETY: `err_out` is null or writable (the caller's contract)
         unsafe { set_err(err_out, KernelError::OutOfMemory) };
         return core::ptr::null_mut();
@@ -180,7 +181,7 @@ pub unsafe extern "C" fn hk_input_builder_new(
     name_owned.push_str(name_str);
 
     let mut phys_owned = String::new();
-    if phys_owned.try_reserve(phys_str.len()).is_err() {
+    if phys_owned.ktry_reserve(phys_str.len()).is_err() {
         // SAFETY: `err_out` is null or writable (the caller's contract)
         unsafe { set_err(err_out, KernelError::OutOfMemory) };
         return core::ptr::null_mut();
@@ -188,7 +189,7 @@ pub unsafe extern "C" fn hk_input_builder_new(
     phys_owned.push_str(phys_str);
 
     let mut uniq_owned = String::new();
-    if uniq_owned.try_reserve(uniq_str.len()).is_err() {
+    if uniq_owned.ktry_reserve(uniq_str.len()).is_err() {
         // SAFETY: `err_out` is null or writable (the caller's contract)
         unsafe { set_err(err_out, KernelError::OutOfMemory) };
         return core::ptr::null_mut();
@@ -311,7 +312,7 @@ pub unsafe extern "C" fn hk_input_builder_set_keymap(
     // SAFETY: caller contract.
     let cfg = &mut unsafe { &mut *builder.cast::<ModInputBuilder>() }.cfg;
     let mut v = alloc::vec::Vec::new();
-    if v.try_reserve_exact(len).is_err() {
+    if v.ktry_reserve_exact(len).is_err() {
         return KernelError::OutOfMemory.to_errno_neg();
     }
     if len > 0 {

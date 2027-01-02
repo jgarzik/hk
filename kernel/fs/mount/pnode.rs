@@ -19,6 +19,7 @@
 //! code vouching for the mount's life makes (`MntPtr::new`). Group
 //! ids come from [`GROUP_IDA`] (Linux mnt_group_ida).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::null;
@@ -389,7 +390,7 @@ pub fn invent_group_ids(
         if err.is_err() || (!recurse && t != top) || links(ns, t).group_id != 0 {
             return;
         }
-        if fresh.try_reserve(1).is_err() {
+        if fresh.ktry_reserve(1).is_err() {
             err = Err(crate::fs::KernelError::OutOfMemory);
             return;
         }

@@ -3,6 +3,7 @@
 //! Bridges the `#[repr(C)]` `HkDrmConfig` / `HkDrmOps` module ABI to the
 //! ABI-independent DRM/KMS core in [`crate::gfx::core`].
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -75,7 +76,7 @@ fn with_abi_sg<R>(
         return Ok(f(&buf[..sg.len()]));
     }
     let mut vec = Vec::new();
-    vec.try_reserve_exact(sg.len())
+    vec.ktry_reserve_exact(sg.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     for src in sg {
         vec.push(drv_abi::HkDrmSgEntry {

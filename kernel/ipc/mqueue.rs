@@ -32,6 +32,7 @@ use crate::time::uapi::{
     sigev_notify::{SIGEV_NONE, SIGEV_SIGNAL, SIGEV_THREAD, SIGEV_THREAD_ID},
 };
 use crate::util::kalloc::{try_arc, try_box};
+use crate::util::kmem::TryReserveExt;
 use crate::util::list::{BoxList, Link};
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
 use alloc::boxed::Box;
@@ -965,9 +966,7 @@ fn notify_event(sev: SigEvent) -> KernelResult<MqNotifyKind> {
         }
         SIGEV_THREAD => {
             let mut cookie = Vec::new();
-            cookie
-                .try_reserve_exact(NOTIFY_COOKIE_LEN)
-                .map_err(|_| KernelError::OutOfMemory)?;
+            cookie.ktry_reserve_exact(NOTIFY_COOKIE_LEN)?;
             let mut raw = [0u8; NOTIFY_COOKIE_LEN];
             copy_from_user(&mut raw, sev.sigev_value, NOTIFY_COOKIE_LEN)?;
             cookie.extend_from_slice(&raw);

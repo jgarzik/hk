@@ -3,6 +3,7 @@
 //! This module defines the DRM ioctl command numbers following the Linux ABI
 //! and implements the dispatch logic for the dumb buffer path.
 
+use crate::util::kmem::TryReserveExt;
 use crate::util::string::until_nul;
 use alloc::string::ToString;
 
@@ -776,9 +777,7 @@ fn handle_dirtyfb(
         return Err(KernelError::InvalidArgument);
     }
     let mut clips: alloc::vec::Vec<(u32, u32, u32, u32)> = alloc::vec::Vec::new();
-    clips
-        .try_reserve_exact(num_clips)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    clips.ktry_reserve_exact(num_clips)?;
     let base = UserPtr::<DrmClipRect>::new(cmd.clips_ptr);
     for i in 0..num_clips {
         let r = base

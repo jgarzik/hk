@@ -7,6 +7,7 @@
 //! stops the walk with its error (the VMAs before it keep the advice); a
 //! range with unmapped holes is ENOMEM once the rest has been advised.
 
+use crate::util::kmem::TryReserveExt;
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -323,9 +324,7 @@ impl crate::mm::pgtable::pagewalk::PteWalk for Cold<'_> {
             return Ok(());
         }
         self.flush();
-        self.pages
-            .try_reserve_exact(PTRS_PER_PTE)
-            .map_err(|_| KernelError::OutOfMemory)
+        self.pages.ktry_reserve_exact(PTRS_PER_PTE)
     }
 
     fn huge(

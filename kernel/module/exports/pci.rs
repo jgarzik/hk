@@ -1,6 +1,7 @@
 //! PCI driver registration, device accessors, config space, capabilities,
 //! MSI/MSI-X, and IRQ vector exports for loadable `.ko` modules.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -68,7 +69,7 @@ pub unsafe extern "C" fn hk_pci_driver_register(
         }
     };
     let mut id_vec: Vec<PciDeviceId> = Vec::new();
-    if id_vec.try_reserve_exact(id_count).is_err() {
+    if id_vec.ktry_reserve_exact(id_count).is_err() {
         return core::ptr::null_mut();
     }
     if id_count > 0 {

@@ -2,6 +2,7 @@
 //!
 //! Manages the mount tree that connects filesystems into a unified namespace.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
@@ -1292,8 +1293,8 @@ pub fn mnt_hash_init(pages: u64) {
         let n = mhash_entries(pages);
         let mut m = Vec::new();
         let mut mp = Vec::new();
-        m.try_reserve_exact(n)
-            .and_then(|()| mp.try_reserve_exact(n))
+        m.ktry_reserve_exact(n)
+            .and_then(|()| mp.ktry_reserve_exact(n))
             .expect("mount: no memory for the mount hash tables");
         m.extend((0..n).map(|_| MBucket::new()));
         mp.extend((0..n).map(|_| LockedBy::new(BoxList::new())));

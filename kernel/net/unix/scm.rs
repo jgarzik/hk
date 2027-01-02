@@ -29,6 +29,7 @@
 //! queued); nothing is allocated there: a message's vertices and edges
 //! are made when it is attached (`prepare`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -163,9 +164,7 @@ impl FpList {
         for _ in 0..self.count_unix {
             self.vertices.push_back(try_arc(Vertex::default())?);
         }
-        self.edges
-            .try_reserve_exact(self.count_unix)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        self.edges.ktry_reserve_exact(self.count_unix)?;
         for slot in self.files.iter_mut() {
             let Some(u) = slot.as_ref().and_then(gc::unix_get_socket) else {
                 continue;
@@ -418,7 +417,7 @@ fn put_fds(m: &mut RecvMsg<'_>, fpl: FpList) {
     let mut fds = Vec::new();
     let fl = if cloexec { crate::task::FD_CLOEXEC } else { 0 };
     let want = count.min(max);
-    if fds.try_reserve(want * 4).is_ok() && m.cmsg.reserve_fds(want).is_ok() {
+    if fds.ktry_reserve(want * 4).is_ok() && m.cmsg.reserve_fds(want).is_ok() {
         // Linux receive_fd: reserved, its number copied out, then
         // installed (here once the control data is copied out)
         for f in files.iter().take(want) {

@@ -32,6 +32,7 @@
 use crate::fs::FileRef;
 use crate::io::fsnotify::{EvNode, NotifQueue, Taken};
 use crate::util::kalloc::try_arc;
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
@@ -451,7 +452,7 @@ pub fn notify_inode(inode: &Inode, mask: u32) {
     if need > 0 {
         loop {
             overflow.clear();
-            if overflow.try_reserve(need).is_err() {
+            if overflow.ktry_reserve(need).is_err() {
                 return;
             }
             let list = inode.fsnotify.list.lock();

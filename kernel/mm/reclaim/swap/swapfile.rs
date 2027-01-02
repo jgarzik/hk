@@ -29,6 +29,7 @@
 //! which sleep) in swapoff's process context, never in a user's drop
 //! under a PTE lock.
 
+use crate::util::kmem::TryReserveExt;
 extern crate alloc;
 
 use crate::fs::seq_file::SeqBuf;
@@ -249,18 +250,14 @@ struct SwapMap {
 impl SwapMap {
     fn new(max: u64) -> Result<Self, KernelError> {
         let mut count = Vec::new();
-        count
-            .try_reserve_exact(max as usize)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        count.ktry_reserve_exact(max as usize)?;
         count.resize(max as usize, 0u16);
         // The header page (slot 0) is never handed out
         count[0] = SWAP_MAP_BAD;
 
         let nwords = (max as usize).div_ceil(64);
         let mut free_bits = Vec::new();
-        free_bits
-            .try_reserve_exact(nwords)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        free_bits.ktry_reserve_exact(nwords)?;
         free_bits.resize(nwords, u64::MAX);
         // Clear slot 0 and any trailing bits >= max
         if nwords > 0 {
@@ -901,7 +898,7 @@ fn add_swap_extent(
         l.nr_pages += nr_pages;
         return Ok(());
     }
-    ext.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    ext.ktry_reserve(1)?;
     ext.push(SwapExtent {
         start_page,
         nr_pages,

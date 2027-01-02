@@ -1,6 +1,7 @@
 //! Autofs v5 daemon wait-queue packets and catatonic transitions (Linux
 //! `fs/autofs/waitq.c`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
@@ -139,7 +140,7 @@ impl AutofsSbInfo {
                 let tok = st.next_token;
                 st.next_token = st.next_token.wrapping_add(1).max(1);
                 let mut nbuf = Vec::new();
-                nbuf.try_reserve_exact(name.len())
+                nbuf.ktry_reserve_exact(name.len())
                     .map_err(|_| KernelError::OutOfMemory)?;
                 nbuf.extend_from_slice(name);
                 let w = try_arc(AutofsWaiter {
@@ -149,9 +150,7 @@ impl AutofsSbInfo {
                     done: AtomicBool::new(false),
                     status: AtomicI32::new(0),
                 })?;
-                st.waiters
-                    .try_reserve(1)
-                    .map_err(|_| KernelError::OutOfMemory)?;
+                st.waiters.ktry_reserve(1)?;
                 st.waiters.push(w.clone());
                 (w, true, st.version)
             }

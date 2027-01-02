@@ -30,6 +30,7 @@
 //! removed or refused one is freed after unlocking.
 
 use crate::fs::seq_file::SeqBuf;
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use core::marker::PhantomData;
@@ -251,7 +252,7 @@ pub fn msi_alloc_contiguous(
     let mut raw = [0u32; 32];
     let base_msg = CurrentArch::msi_alloc_dev(dev_id, cpu, count, &mut raw[..count])?;
     let mut irqs = alloc::vec::Vec::new();
-    if irqs.try_reserve_exact(count).is_err() {
+    if irqs.ktry_reserve_exact(count).is_err() {
         for &irq in &raw[..count] {
             CurrentArch::msi_free(irq);
         }

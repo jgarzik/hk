@@ -3,6 +3,7 @@
 //! `GIO_UNISCRNMAP`/`PIO_UNISCRNMAP`), and palette colormap (`GIO_CMAP`/`PIO_CMAP`)
 //! (Linux `drivers/tty/vt/vt.c`, `consolemap.c`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::Ordering;
@@ -106,8 +107,7 @@ pub fn con_set_cmap(arg: u64, perm: bool) -> Result<(), KernelError> {
     copy_from_user(&mut cmap, arg, 48)?;
 
     let mut vcs: Vec<(usize, alloc::sync::Arc<super::vc::Vc>)> = Vec::new();
-    vcs.try_reserve_exact(MAX_NR_CONSOLES)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    vcs.ktry_reserve_exact(MAX_NR_CONSOLES)?;
     let mut g = CONSOLE_SEM.lock();
     g.default_cmap = cmap;
     let fg = FG_CONSOLE.load(Ordering::Acquire);
@@ -209,9 +209,7 @@ pub fn con_clear_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), Kerne
     let empty = crate::util::kalloc::try_arc(Vec::new())?;
     // Pre-reserve outside spinlocks so `old_maps.push` never allocates atomically.
     let mut old_maps: Vec<SharedUnimap> = Vec::new();
-    old_maps
-        .try_reserve_exact(super::MAX_NR_CONSOLES)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    old_maps.ktry_reserve_exact(super::MAX_NR_CONSOLES)?;
     let old_global = {
         let mut g = CONSOLE_SEM.lock();
         if VC_TABLE.lock()[vc_idx].is_none() {
@@ -246,13 +244,10 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
     let ct = usize::from(desc.entry_ct);
     let mut user_pairs: Vec<Unipair> = Vec::new();
     if ct > 0 {
-        user_pairs
-            .try_reserve_exact(ct)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        user_pairs.ktry_reserve_exact(ct)?;
         let byte_len = ct * size_of::<Unipair>();
         let mut raw = Vec::new();
-        raw.try_reserve_exact(byte_len)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        raw.ktry_reserve_exact(byte_len)?;
         raw.resize(byte_len, 0u8);
         copy_from_user(&mut raw, desc.entries, byte_len)?;
         for chunk in raw.as_chunks::<{ size_of::<Unipair>() }>().0 {
@@ -265,9 +260,7 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
 
     // Pre-reserve outside spinlocks so `old_maps.push` never allocates atomically.
     let mut old_maps: Vec<SharedUnimap> = Vec::new();
-    old_maps
-        .try_reserve_exact(super::MAX_NR_CONSOLES)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    old_maps.ktry_reserve_exact(super::MAX_NR_CONSOLES)?;
     let old_global = {
         let mut g = CONSOLE_SEM.lock();
         if VC_TABLE.lock()[vc_idx].is_none() {
@@ -276,7 +269,7 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
         let base_pairs: Vec<(u16, u16)> = match g.unimap.as_deref() {
             Some(v) => {
                 let mut copy = Vec::new();
-                copy.try_reserve_exact(v.len())
+                copy.ktry_reserve_exact(v.len())
                     .map_err(|_| KernelError::OutOfMemory)?;
                 copy.extend_from_slice(v);
                 copy
@@ -287,9 +280,7 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
         // sorting uses minimal stack and half the memory; keep last entry per unicode.
         let mut merged: Vec<u64> = Vec::new();
         let total_cap = base_pairs.len().saturating_add(user_pairs.len());
-        merged
-            .try_reserve_exact(total_cap)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        merged.ktry_reserve_exact(total_cap)?;
         for &(u, f) in &base_pairs {
             merged.push((u64::from(u) << 48) | u64::from(f));
         }
@@ -302,7 +293,7 @@ pub fn con_set_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
         merged.sort_unstable();
         let mut new_pairs: Vec<(u16, u16)> = Vec::new();
         new_pairs
-            .try_reserve_exact(merged.len())
+            .ktry_reserve_exact(merged.len())
             .map_err(|_| KernelError::OutOfMemory)?;
         for packed in merged {
             let u = (packed >> 48) as u16;
@@ -352,7 +343,7 @@ pub fn con_get_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
         match g.unimap.as_deref() {
             Some(v) => {
                 let mut copy = Vec::new();
-                copy.try_reserve_exact(v.len())
+                copy.ktry_reserve_exact(v.len())
                     .map_err(|_| KernelError::OutOfMemory)?;
                 copy.extend_from_slice(v);
                 copy
@@ -366,8 +357,7 @@ pub fn con_get_unimap(vc_idx: usize, arg: u64, perm: bool) -> Result<(), KernelE
     if to_copy > 0 {
         let byte_len = to_copy * size_of::<Unipair>();
         let mut raw = Vec::new();
-        raw.try_reserve_exact(byte_len)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        raw.ktry_reserve_exact(byte_len)?;
         for &(unicode, fontpos) in pairs.iter().take(to_copy) {
             raw.extend_from_slice(&unicode.to_ne_bytes());
             raw.extend_from_slice(&fontpos.to_ne_bytes());
@@ -478,8 +468,7 @@ fn con_font_set(vc_idx: usize, op: &ConsoleFontOp) -> Result<(), KernelError> {
     }
 
     let mut data = Vec::new();
-    data.try_reserve_exact(size)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    data.ktry_reserve_exact(size)?;
     data.resize(size, 0u8);
     copy_from_user(&mut data, op.data, size)?;
 

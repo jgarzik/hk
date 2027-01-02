@@ -1095,16 +1095,12 @@ fail under heavy pressure.
 - Whether a heap allocation may fail is the task's
   `pf::KMALLOC_MAYFAIL`, set by `kalloc::may_fail` around the
   allocating call alone: the `kalloc` `try_*` forms and `util::kmem`
-  do it, and failslab (`should_failslab`) is theirs too. An allocation
-  that has an error path but reaches the allocator outside that scope
-  is taken for one with none: it waits (`Gfp::NOFAIL`) where the
-  caller could have returned ENOMEM, and fail-nth never picks it.
-  Those are `try_reserve` called on a `Vec`, `VecDeque`, `String` or
-  hash map directly, not through `util::kmem`, in `kernel/`; and
-  every fallible allocation of a module, which has no `may_fail`:
-  `hk_kmalloc`, `hk_kzalloc` and `hk_krealloc` (`module/exports/mod.rs`)
-  serve its global allocator and its `try_reserve` alike. Route the
-  kernel's through `kmem`; export a fallible allocation to modules.
+  (`TryReserveExt`) do it, and failslab (`should_failslab`) is theirs too.
+  Kernel `try_reserve*` calls are enforced through `util::kmem` via
+  `kernel/clippy.toml`, while fallible allocations inside loadable modules
+  still share `hk_kmalloc`/`hk_kzalloc`/`hk_krealloc`
+  (`module/exports/mod.rs`) without `may_fail`; export a fallible
+  allocation to modules at the next ABI revision.
 - Allocations with no error path that a syscall reaches, where Linux
   returns ENOMEM (they wait for memory instead):
   `fs/mount/mod.rs` `Mount::alloc_nofail` and `get_mountpoint`;

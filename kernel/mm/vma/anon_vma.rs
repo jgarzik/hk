@@ -41,6 +41,7 @@
 //! reference under the chain lock.
 //! Order: `mmap_lock -> AddressSpace.i_mmap -> AnonVmaRoot.rwsem -> { Vma.core | PTE lock }`.
 
+use crate::util::kmem::TryReserveExt;
 extern crate alloc;
 
 use core::cell::UnsafeCell;
@@ -246,9 +247,7 @@ impl Chain {
     /// Reserve room for one more entry, or `ENOMEM` with nothing changed.
     fn reserve_one(&mut self) -> Result<(), KernelError> {
         crate::util::kmem::inject()?;
-        self.entries
-            .try_reserve(self.reserved + 1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        self.entries.ktry_reserve(self.reserved + 1)?;
         // INVARIANT: `try_reserve` ensured room for this extra entry.
         self.reserved += 1;
         Ok(())
@@ -325,7 +324,7 @@ impl AnonVma {
         let child_leaf = Self::fork_child(parent_leaf)?;
         let mut ancestors = Vec::new();
         ancestors
-            .try_reserve_exact(parent_ancestors.len() + 1)
+            .ktry_reserve_exact(parent_ancestors.len() + 1)
             .map_err(|_| KernelError::OutOfMemory)?;
         ancestors.extend(parent_ancestors.iter().cloned());
         ancestors.push(parent_leaf.clone());

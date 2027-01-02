@@ -5,6 +5,7 @@
 //! `ext4.ko` via `ModuleFs`) plug their block-mapping and write-completion
 //! hooks into [`DirectIoOps`] to share this lock-ordered direct I/O engine.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -108,7 +109,7 @@ fn map_extents<O: DirectIoOps + ?Sized>(
             (Some((Some(o), l)), Some(d)) if *o + *l as u64 == d => *l += n,
             (Some((None, l)), None) => *l += n,
             _ => {
-                out.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+                out.ktry_reserve(1)?;
                 out.push((disk, n));
             }
         }

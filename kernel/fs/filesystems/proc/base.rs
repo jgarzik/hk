@@ -6,6 +6,7 @@
 //! [`TID_BASE_STUFF`]), guaranteeing lookup/readdir parity and identical inode
 //! numbers (`pid_ino(tid, entry.ino_slot)`).
 
+use crate::util::kmem::TryReserveExt;
 use crate::util::kstrtox::{kstrtoint, kstrtouint};
 use crate::util::string::{strim, strnlen, until_nul};
 use alloc::sync::Arc;
@@ -1271,7 +1272,7 @@ pub(super) fn self_link_rcu(opts: Option<&opts::ProcOpts>) -> Result<Vec<u8>, Ke
     }
     let mut out = Vec::new();
     let ok = crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
-        out.try_reserve_exact(d.len() - k).is_ok()
+        out.ktry_reserve_exact(d.len() - k).is_ok()
     });
     if !ok {
         return Err(KernelError::NoChild);

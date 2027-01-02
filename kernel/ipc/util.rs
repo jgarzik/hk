@@ -7,6 +7,7 @@
 
 use crate::sync::{SpinRwLock, Spinlock};
 use crate::util::idr::{Idr, IdrAllocError};
+use crate::util::kmem::TryReserveExt;
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
 use crate::util::xarray::{FreedNodes, Preload};
 use alloc::sync::Arc;
@@ -540,8 +541,7 @@ impl<T: IpcObject> IpcIds<T> {
         loop {
             let n = self.inner.read().in_use as usize;
             let mut v = alloc::vec::Vec::new();
-            v.try_reserve_exact(n)
-                .map_err(|_| KernelError::OutOfMemory)?;
+            v.ktry_reserve_exact(n)?;
             let inner = self.inner.read();
             if inner.in_use as usize > v.capacity() {
                 continue;

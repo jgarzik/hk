@@ -9,6 +9,7 @@
 //! [`DumpCursor`] (and [`MultiFamilyCursor`] for generic `AF_UNSPEC`
 //! multi-family dumps) from the key where the previous part ended.
 
+use crate::util::kmem::TryReserveExt;
 pub(crate) mod link;
 mod neigh;
 mod policy;
@@ -247,9 +248,7 @@ fn dump_all(sk: &NlSock, h: &Hdr, family: u8, p: &[u8]) -> Result<DumpStart, Ker
             return Ok(start);
         }
         flags |= start.flags;
-        cursors
-            .try_reserve(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        cursors.ktry_reserve(1)?;
         cursors.push(start.cursor);
     }
     if cursors.is_empty() {

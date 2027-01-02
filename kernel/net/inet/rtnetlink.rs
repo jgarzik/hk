@@ -5,6 +5,7 @@
 //! `RTM_GETNETCONF` (via `net::inet::netconf`), and `IFLA_AF_SPEC`
 //! (`AF_INET`, via `net::inet::devconf`) for IPv4.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 use crate::net::NetNamespace;
@@ -661,7 +662,7 @@ fn parse_multipath(mut mp: &[u8], ext: &ExtAck) -> Result<Vec<FibNhCfg>, KernelE
             return Err(KernelError::InvalidArgument);
         }
         let gateway = na.in_addr(RTA_GATEWAY)?.filter(|g| !g.is_unspecified());
-        hops.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+        hops.ktry_reserve(1)?;
         hops.push(FibNhCfg {
             oif: ifindex as u32,
             gateway,

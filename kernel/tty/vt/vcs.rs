@@ -10,6 +10,7 @@
 //! Minor `0` / `64` / `128` always follows `FG_CONSOLE`; minor `N` / `64+N` / `128+N`
 //! (`1..=63`) accesses VC `N - 1` (`ENXIO` if unallocated).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::format;
 use alloc::sync::Arc;
 use core::sync::atomic::Ordering;
@@ -111,8 +112,7 @@ impl CharDevice for VcsCharDevice {
         let n = want.min(total - pos);
         // Allocate output buffer under CONSOLE_SEM (sleeping) before acquiring Vc.draw (IrqSpinlock).
         let mut out = alloc::vec::Vec::new();
-        out.try_reserve_exact(n)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        out.ktry_reserve_exact(n)?;
         let st = vc.draw.lock();
 
         match self.kind {
@@ -174,8 +174,7 @@ impl CharDevice for VcsCharDevice {
             return Ok(0);
         }
         let mut src = alloc::vec::Vec::new();
-        src.try_reserve_exact(want)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        src.ktry_reserve_exact(want)?;
         src.resize(want, 0);
         let got = from.copy_from(&mut src)?;
         src.truncate(got);

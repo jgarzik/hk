@@ -17,6 +17,7 @@
 //! (`wake_async`, Linux sk_wake_async; `fasync`, RCU, spin locks held
 //! or not).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1433,8 +1434,7 @@ pub fn sock_get_filter(
     }
     let byte_len = n * 8;
     let mut raw = Vec::new();
-    raw.try_reserve_exact(byte_len)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    raw.ktry_reserve_exact(byte_len)?;
     for insn in orig {
         raw.extend_from_slice(&insn.to_bytes());
     }

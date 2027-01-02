@@ -25,6 +25,7 @@
 //! - [`TimekeeperOps`] - Local timer, clock source, and RTC operations
 //! - [`PowerOps`] - Power management (shutdown, reboot)
 
+use crate::util::kmem::TryReserveExt;
 extern crate alloc;
 
 use alloc::vec::Vec;
@@ -1507,7 +1508,7 @@ impl ModulePlt {
         emit(slot, target);
         let addr = slot as u64;
         self.used += 1;
-        if self.entries.try_reserve(1).is_ok() {
+        if self.entries.ktry_reserve(1).is_ok() {
             self.entries.push((target, addr));
         }
         Some(addr)

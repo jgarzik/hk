@@ -7,6 +7,7 @@
 //! - Automatic undo on process exit (SEM_UNDO)
 
 use crate::util::kalloc::try_arc;
+use crate::util::kmem::TryReserveExt;
 use crate::util::list::{ArcList, Link, List};
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -1373,9 +1374,7 @@ fn find_alloc_undo(
     }
     let n = sma.nsems as usize;
     let mut semadj = Vec::new();
-    semadj
-        .try_reserve_exact(n)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    semadj.ktry_reserve_exact(n)?;
     semadj.extend((0..n).map(|_| UnsafeCell::new(0)));
     let new = try_arc(SemUndo {
         list_proc: Link::new(),

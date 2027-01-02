@@ -34,6 +34,7 @@
 //! (leaves).
 
 use crate::util::kalloc::try_arc;
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
@@ -984,7 +985,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
             return Err(KernelError::InvalidArgument);
         }
         e.nexthops
-            .try_reserve_exact(cfg.multipath.len())
+            .ktry_reserve_exact(cfg.multipath.len())
             .map_err(|_| KernelError::OutOfMemory)?;
         for hop in &cfg.multipath {
             if hop.flags & (RTNH_F_DEAD | RTNH_F_LINKDOWN) != 0 {
@@ -1018,9 +1019,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
             return Err(KernelError::InvalidArgument);
         }
         let dev = inetdev_by_index(net, cfg.oif)?;
-        e.nexthops
-            .try_reserve_exact(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        e.nexthops.ktry_reserve_exact(1)?;
         e.nexthops.push(FibNh {
             dev,
             gateway: None,
@@ -1033,9 +1032,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
     } else if let Some(gw) = cfg.gateway {
         let (dev, scope) =
             fib_check_nh_gw_for_dev(net, cfg.oif, gw, cfg.table, cfg.scope, cfg.flags)?;
-        e.nexthops
-            .try_reserve_exact(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        e.nexthops.ktry_reserve_exact(1)?;
         e.nexthops.push(FibNh {
             dev,
             gateway: Some(gw),
@@ -1053,9 +1050,7 @@ fn fib_create_info(net: &NetNamespace, cfg: &FibConfig) -> Result<FibEntry, Kern
         if !dev.is_up() {
             return Err(KernelError::NetworkDown);
         }
-        e.nexthops
-            .try_reserve_exact(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        e.nexthops.ktry_reserve_exact(1)?;
         e.nexthops.push(FibNh {
             dev,
             gateway: None,
@@ -1617,7 +1612,7 @@ pub fn fib_flush_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh_id: u32) {
 /// cache to flush after (Linux rt_cache_flush).
 fn fib_flush(_rtnl: &RtnlGuard, net: &NetNamespace, announce: usize) {
     let mut pfsrc = Vec::new();
-    let _ = pfsrc.try_reserve_exact(announce);
+    let _ = pfsrc.ktry_reserve_exact(announce);
     net.fib.flush(&mut pfsrc);
     for u in pfsrc {
         inet_rtnl::notify_route(net, u.item(), rtnetlink::RTM_DELROUTE, NlInfo::default());

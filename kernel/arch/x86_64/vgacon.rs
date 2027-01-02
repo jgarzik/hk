@@ -8,6 +8,7 @@
 //! - Cursor scanlines: CRTC registers `0x0A` (start / disable bit 5) and `0x0B` (end)
 //! - Cursor position: CRTC registers `0x0E` (high) and `0x0F` (low)
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
 
@@ -489,8 +490,7 @@ impl Consw for VgaCon {
             VGA_FONT_CMAPSZ
         };
         let mut data = Vec::new();
-        data.try_reserve_exact(total)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        data.ktry_reserve_exact(total)?;
         data.resize(total, 0u8);
 
         {

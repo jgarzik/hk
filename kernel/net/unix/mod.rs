@@ -68,6 +68,7 @@
 //! - Wakeups (`Sock.wq`, `peer_wait`) happen after unlocking; queued
 //!   messages and their files are always dropped with no lock held.
 
+use crate::util::kmem::TryReserveExt;
 mod dgram;
 mod diag;
 pub mod gc;
@@ -910,7 +911,7 @@ impl UnixSock {
         let ns = crate::ns::current_user_ns();
         let g = c.groups.as_slice();
         let mut b = Vec::new();
-        b.try_reserve_exact(g.len() * 4)
+        b.ktry_reserve_exact(g.len() * 4)
             .map_err(|_| KernelError::OutOfMemory)?;
         for &k in g {
             b.extend_from_slice(&ns.from_kgid_munged(k.raw()).to_ne_bytes());

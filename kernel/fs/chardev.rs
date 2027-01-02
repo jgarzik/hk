@@ -17,6 +17,7 @@ use crate::fs::iov_iter::{IovDest, IovSource};
 use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
 use crate::util::error::KernelError;
+use crate::util::kmem::TryReserveExt;
 use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -305,9 +306,7 @@ impl CharDeviceRegistry {
         {
             return Err(KernelError::AlreadyExists);
         }
-        self.regions
-            .try_reserve(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        self.regions.ktry_reserve(1)?;
         self.regions.push(CharDevRegion {
             first,
             count,

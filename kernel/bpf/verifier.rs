@@ -25,6 +25,7 @@
 //! (bpf/interp.rs), so a verifier bug cannot reach kernel memory.
 //! No locks: all state is the caller's.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -894,7 +895,7 @@ impl Checker<'_> {
             return Ok(true);
         }
         if self.stored < MAX_STORED && seen.len() < MAX_PER_TARGET {
-            seen.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+            seen.ktry_reserve(1)?;
             let copy = crate::util::kalloc::try_box_with(|| *st)?;
             seen.push(copy);
             self.stored += 1;
@@ -905,7 +906,7 @@ impl Checker<'_> {
     /// Pass 2: follow every path from the entry
     fn run(&mut self) -> Result<(), KernelError> {
         let mut work: Vec<(usize, Box<State>)> = Vec::new();
-        work.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+        work.ktry_reserve(1)?;
         let entry = crate::util::kalloc::try_box_with(State::entry)?;
         work.push((0, entry));
         let mut steps = 0usize;
@@ -971,7 +972,7 @@ impl Checker<'_> {
                                 if work.len() >= MAX_PENDING {
                                     return Err(KernelError::ArgListTooLong);
                                 }
-                                work.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+                                work.ktry_reserve(1)?;
                                 let mut fork = crate::util::kalloc::try_box_with(|| *st)?;
                                 fork.mark_ptr_or_null(id, taken_is_null);
                                 st.mark_ptr_or_null(id, !taken_is_null);
@@ -987,8 +988,7 @@ impl Checker<'_> {
                                         if work.len() >= MAX_PENDING {
                                             return Err(KernelError::ArgListTooLong);
                                         }
-                                        work.try_reserve(1)
-                                            .map_err(|_| KernelError::OutOfMemory)?;
+                                        work.ktry_reserve(1)?;
                                         let fork = crate::util::kalloc::try_box_with(|| *st)?;
                                         work.push((t as usize, fork));
                                     }

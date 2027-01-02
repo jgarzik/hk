@@ -11,6 +11,7 @@
 
 use crate::util::idr::{Idr, IdrAllocError};
 use crate::util::kalloc::try_arc;
+use crate::util::kmem::TryReserveExt;
 use crate::util::xarray::Preload;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -612,9 +613,7 @@ impl BpfArrayMap {
             .ok_or(KernelError::OutOfMemory)?;
         let num_shards = (max_entries as usize).min(ARRAY_MAX_SHARDS);
         let mut shards = Vec::new();
-        shards
-            .try_reserve_exact(num_shards)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        shards.ktry_reserve_exact(num_shards)?;
         for s in 0..num_shards {
             let count = (max_entries as usize - 1 - s) / num_shards + 1;
             let bytes = count * value_size as usize;

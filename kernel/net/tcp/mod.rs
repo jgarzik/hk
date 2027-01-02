@@ -56,6 +56,7 @@
 //! leaf) -> the timer bases (the socket's timers); and either -> FIB /
 //! neighbour / device TX (transmit).
 
+use crate::util::kmem::TryReserveExt;
 pub mod ack;
 pub mod af_ops;
 pub mod buf;
@@ -794,7 +795,7 @@ impl TcpSock {
                     let accepted = !q.ready.contains(self);
                     if g.cb.handshake.is_tfo_reset()
                         && accepted
-                        && with_gfp(Gfp::ATOMIC, || q.tfo_rst.try_reserve(1)).is_ok()
+                        && with_gfp(Gfp::ATOMIC, || q.tfo_rst.ktry_reserve(1)).is_ok()
                     {
                         q.tfo_rst.push_back(monotonic_ms() + 60_000);
                         q.tfo_qlen += 1;

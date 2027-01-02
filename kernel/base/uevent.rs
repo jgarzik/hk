@@ -4,6 +4,7 @@
 //! Writing an action to a device's `uevent` file sends a synthetic
 //! event (`kobject_synth_uevent`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::format;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -173,7 +174,7 @@ fn uevent_net_rcv_skb(
     }
     let body = &data[netlink::attr::NLMSG_HDRLEN..];
     let mut msg = Vec::new();
-    msg.try_reserve_exact(body.len() + tail.len())
+    msg.ktry_reserve_exact(body.len() + tail.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     msg.extend_from_slice(body);
     msg.extend_from_slice(&tail);

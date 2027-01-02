@@ -18,6 +18,7 @@
 //! Functions return the number of bytes that could NOT be copied (0 = success),
 //! following the Linux kernel convention. This allows partial copies to be detected.
 
+use crate::util::kmem::TryReserveExt;
 extern crate alloc;
 
 use crate::util::string::cstr;
@@ -530,11 +531,11 @@ pub fn strndup_user_bytes(from: u64, max_len: usize) -> UaccessResult<alloc::vec
         let n = chunk.len().min(to_page_end).min(max_len - out.len());
         copy_from_user(&mut chunk[..n], ptr, n)?;
         if let Some(s) = cstr(&chunk[..n]) {
-            out.try_reserve(s.len()).map_err(|_| UaccessError::NoMem)?;
+            out.ktry_reserve(s.len()).map_err(|_| UaccessError::NoMem)?;
             out.extend_from_slice(s);
             return Ok(out);
         }
-        out.try_reserve(n).map_err(|_| UaccessError::NoMem)?;
+        out.ktry_reserve(n).map_err(|_| UaccessError::NoMem)?;
         out.extend_from_slice(&chunk[..n]);
         ptr = ptr.checked_add(n as u64).ok_or(UaccessError::Overflow)?;
     }

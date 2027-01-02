@@ -1,6 +1,7 @@
 //! Device model and sysfs (`base/`, `fs/kernfs`) exports for loadable `.ko`
 //! modules.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -133,7 +134,7 @@ pub unsafe extern "C" fn hk_uevent_add(env: *mut HkUeventEnv, kv: *const u8, len
     // SAFETY: caller contract.
     let slice = unsafe { core::slice::from_raw_parts(kv, len) };
     let mut item = Vec::new();
-    if item.try_reserve_exact(len).is_ok() {
+    if item.ktry_reserve_exact(len).is_ok() {
         item.extend_from_slice(slice);
         vec.push(item);
     }

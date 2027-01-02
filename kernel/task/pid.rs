@@ -21,6 +21,7 @@
 
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, box_nofail};
+use crate::util::kmem::TryReserveExt;
 use crate::util::xarray::{FreedNodes, Preload};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
@@ -296,7 +297,7 @@ pub fn alloc_pid_nr(ns: &Arc<PidNamespace>, set_tid: &[u32]) -> Result<Arc<Pid>,
     // under the lock and an OOM here leaves every namespace untouched.
     let mut numbers = alloc::vec::Vec::new();
     numbers
-        .try_reserve_exact(chain.len())
+        .ktry_reserve_exact(chain.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     for cur in chain {
         numbers.push(UPid { nr: 0, ns: cur });

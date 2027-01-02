@@ -7,6 +7,7 @@
 //! every operation a run reaches is whole, so `run` cannot loop or
 //! leave the program.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 use super::{AF_INET, AF_INET6, InetDiagEntry};
@@ -156,8 +157,7 @@ impl Starts {
     fn of(bc: &[u8]) -> Result<Self, KernelError> {
         let n = bc.len().div_ceil(OP * 64);
         let mut v = Vec::new();
-        v.try_reserve_exact(n)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        v.ktry_reserve_exact(n)?;
         v.resize(n, 0);
         let mut i = 0;
         while i < bc.len() {

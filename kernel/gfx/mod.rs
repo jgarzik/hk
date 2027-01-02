@@ -28,6 +28,7 @@
 //! - DRM_IOCTL_MODE_MAP_DUMB
 //! - DRM_IOCTL_MODE_DESTROY_DUMB
 
+use crate::util::kmem::TryReserveExt;
 extern crate alloc;
 
 pub mod core;
@@ -223,7 +224,7 @@ pub(crate) fn register_drm_chardev(driver: Arc<DrmCore>) -> Result<u32, KernelEr
     let chardev = try_arc(DrmCharDevice::new(driver, minor)?)?;
     let dev_id = DevId::new(DRM_MAJOR, minor);
 
-    devs.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    devs.ktry_reserve(1)?;
     // Register with character device subsystem
     crate::fs::chardev::register_chardev(dev_id, chardev.clone())?;
 

@@ -20,6 +20,7 @@ use super::current::{
 use super::{CAP_SETGID, CAP_SETUID, NGROUPS_MAX, capable, set_cred_ucounts};
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
+use crate::util::kmem::TryReserveExt;
 
 /// sys_getpid: the caller's process id in its pid namespace (Linux
 /// `task_tgid_vnr(current)`)
@@ -261,8 +262,7 @@ pub fn sys_setgroups(size: i32, list: UserPtr<u32>) -> KernelResult<()> {
         crate::uaccess::copy_from_user(&mut bytes, list.addr(), n * 4)?;
     }
     let mut gids = alloc::vec::Vec::new();
-    gids.try_reserve_exact(n)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    gids.ktry_reserve_exact(n)?;
     for chunk in bytes.as_chunks::<4>().0 {
         let g = Gid::from_opt(u32::from_ne_bytes(*chunk)).ok_or(KernelError::InvalidArgument)?;
         gids.push(g);

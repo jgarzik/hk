@@ -6,6 +6,7 @@
 //! features this kernel leaves off (AVX-512, FSGSBASE, PKU, UMIP,
 //! VMX).
 
+use crate::util::kmem::TryReserveExt;
 use crate::util::string::until_nul;
 use alloc::string::String;
 use core::fmt::Write;
@@ -233,7 +234,7 @@ pub fn show(cpus: &[u32], out: &mut String) {
             .load(Ordering::Relaxed)
     };
     let mut ids = alloc::vec::Vec::new();
-    if ids.try_reserve_exact(cpus.len()).is_err() {
+    if ids.ktry_reserve_exact(cpus.len()).is_err() {
         return;
     }
     ids.extend(cpus.iter().map(|&c| apic_id(c)));

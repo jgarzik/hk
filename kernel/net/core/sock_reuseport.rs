@@ -23,6 +23,7 @@
 //! replaced arrays and left groups are released a grace period later
 //! (`put_rcu`), so the members' drops follow its rules.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -107,8 +108,7 @@ unsafe impl<S> HasRcuPuts for Group<S> {
 fn members<S>(cap: usize) -> Result<Arc<Members<S>>, KernelError> {
     with_gfp(Gfp::ATOMIC, || {
         let mut v = Vec::new();
-        v.try_reserve_exact(cap)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        v.ktry_reserve_exact(cap)?;
         v.resize_with(cap, RcuLockedArc::none);
         try_arc(Members {
             socks: v.into_boxed_slice(),

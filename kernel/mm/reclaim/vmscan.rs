@@ -20,6 +20,7 @@
 //! uses trylock on `AnonVmaRoot.rwsem`, `i_mmap`, page locks, and
 //! `s_umount` under `PF_MEMALLOC`.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -809,7 +810,7 @@ impl ScanControl<'_> {
     /// reference
     fn isolate(&self, l: Lru, nr: usize) -> Vec<u64> {
         let mut pages = Vec::new();
-        if pages.try_reserve(nr).is_ok() {
+        if pages.ktry_reserve(nr).is_ok() {
             lru::isolate_tail(l, self.highest, nr, &mut pages, |p| {
                 self.target_memcg
                     .is_none_or(|m| crate::mm::memcontrol::page_matches_slot_mask(p, m))

@@ -9,6 +9,7 @@
 //! - `statmount(2)` (457)
 //! - `listmount(2)` (458)
 
+use crate::util::kmem::TryReserveExt;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -353,8 +354,7 @@ fn append_option(opts: &mut Vec<u8>, key: &[u8], val: Option<&[u8]>) -> Result<(
     if opts.len() + extra > MAX_MOUNT_DATA {
         return Err(KernelError::InvalidArgument);
     }
-    opts.try_reserve(extra)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    opts.ktry_reserve(extra)?;
     if !opts.is_empty() {
         opts.push(b',');
     }
@@ -754,8 +754,7 @@ fn fsconfig_set_binary(
     }
     let _key = read_fsconfig_key(key_ptr)?;
     let mut buf = Vec::new();
-    buf.try_reserve_exact(aux as usize)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    buf.ktry_reserve_exact(aux as usize)?;
     buf.resize(aux as usize, 0);
     copy_from_user(&mut buf, val_ptr.addr(), aux as usize).map_err(|_| KernelError::BadAddress)?;
     let st = fc.state.lock();
@@ -1099,9 +1098,7 @@ pub fn sys_statmount(
         if bufsize < ksize || off + need > str_budget {
             return Err(KernelError::Overflow);
         }
-        strings
-            .try_reserve(need)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        strings.ktry_reserve(need)?;
         strings.extend_from_slice(bytes);
         strings.push(0);
         Ok(off as u32)
@@ -1493,7 +1490,7 @@ fn do_mount_setattr(
     // Validate locked flags across all target mounts before mutating any mount.
     let mut new_flags: Vec<(u32, u32)> = Vec::new();
     new_flags
-        .try_reserve(targets.len())
+        .ktry_reserve(targets.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     for m in &targets {
         let old = m.flags();

@@ -1,6 +1,7 @@
 //! `/dev/autofs` misc control device and `AUTOFS_DEV_IOCTL_*` handlers
 //! (Linux `fs/autofs/dev-ioctl.c`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -101,9 +102,7 @@ fn copy_dev_ioctl_in(arg: u64) -> Result<(AutofsDevIoctlHdr, Vec<u8>), KernelErr
     let path_len = total_size - AUTOFS_DEV_IOCTL_HDR_SIZE;
     let mut path_bytes = Vec::new();
     if path_len > 0 {
-        path_bytes
-            .try_reserve_exact(path_len)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        path_bytes.ktry_reserve_exact(path_len)?;
         path_bytes.resize(path_len, 0);
         let path_addr = arg
             .checked_add(AUTOFS_DEV_IOCTL_HDR_SIZE as u64)

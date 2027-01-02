@@ -2,6 +2,7 @@
 //! name and number, their requests checked against each operation's
 //! policy, and the controller family `nlctrl` that tells of them
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -297,7 +298,7 @@ pub fn register(fam: &'static GenlFamily) -> Result<(), KernelError> {
         f.next_id = id + 1;
         (id, first)
     };
-    f.v.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    f.v.ktry_reserve(1)?;
     fam.id.store(id, Ordering::Relaxed);
     fam.mcgrp_offset.store(first, Ordering::Relaxed);
     f.v.push(FamilyRef::Static(fam));
@@ -333,7 +334,7 @@ pub fn register_dynamic(
         handler,
         ctx,
     })?;
-    f.v.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    f.v.ktry_reserve(1)?;
     if n > 0 {
         f.groups |= ((1u64 << n) - 1) << first;
     }

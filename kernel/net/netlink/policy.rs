@@ -4,6 +4,7 @@
 //! A request's attributes are all checked before any is used, in the
 //! order they came, so the first bad one is the one reported.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 use super::ExtAck;
@@ -394,9 +395,7 @@ impl PolicyList {
 
     fn push(&mut self, p: &'static Policy) -> Result<(), KernelError> {
         if self.index(p).is_none() {
-            self.v
-                .try_reserve(1)
-                .map_err(|_| KernelError::OutOfMemory)?;
+            self.v.ktry_reserve(1)?;
             self.v.push(p);
         }
         Ok(())

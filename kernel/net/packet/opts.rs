@@ -1,6 +1,7 @@
 //! AF_PACKET socket options (Linux packet_setsockopt/getsockopt,
 //! packet_mc_add/drop)
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -255,7 +256,7 @@ fn mc_add(s: &PacketSock, m: Mreq) -> Result<(), KernelError> {
             e.count = e.count.checked_add(1).ok_or(KernelError::NoBufferSpace)?;
             return Ok(());
         }
-        l.try_reserve(1).map_err(|_| KernelError::NoBufferSpace)?;
+        l.ktry_reserve(1).map_err(|_| KernelError::NoBufferSpace)?;
     }
     // RTNL serializes membership changes: no list lock over the driver
     dev_mc(&r, &dev, &m, true)?;
