@@ -256,6 +256,134 @@ impl PidFileOps for EnvironOps {
     }
 }
 
+/// Per-open state for `/proc/<pid>/mem`: pins the target `Mm` verified at open
+/// (`mm_access`), matching Linux `proc_mem_open`.
+struct ProcMemOpen(Option<Arc<crate::mm::Mm>>);
+
+/// `/proc/<pid>/mem` (Linux `fs/proc/base.c`: `proc_mem_operations`).
+struct PidMemOps;
+
+impl PidFileOps for PidMemOps {
+    fn open(&self, file: &File, pid: &ProcPid) -> Result<(), KernelError> {
+        let t = pid.task().ok_or(KernelError::NoProcess)?;
+        let mm = mm_access(&t)?;
+        let open = try_arc(ProcMemOpen(mm))?;
+        file.private.call_once(|| open);
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        if to.is_empty() {
+            return Ok(0);
+        }
+        let open = file.private_arc::<ProcMemOpen>().ok_or(KernelError::Io)?;
+        let Some(mm) = open.0.as_ref().and_then(crate::mm::mmget_not_zero) else {
+            return Ok(0);
+        };
+        let mut pos = at.unwrap_or_else(|| file.get_pos());
+        let mut buf =
+            crate::util::kmem::try_vec((crate::mm::PAGE_SIZE as usize).min(to.len()), 0u8)?;
+        let mut copied = 0usize;
+        while !to.is_empty() {
+            let want = to.len().min(buf.len());
+            match crate::mm::vma::remote::access_remote_vm_read(&mm, pos, &mut buf[..want], true) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let wrote = to.copy_to(&buf[..n])?;
+                    copied += wrote;
+                    pos = pos.wrapping_add(wrote as u64);
+                    if wrote < want {
+                        break;
+                    }
+                }
+                Err(KernelError::BadAddress) => {
+                    if copied > 0 {
+                        break;
+                    }
+                    return Err(KernelError::Io);
+                }
+                Err(e) => {
+                    if copied > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if at.is_none() {
+            file.set_pos(pos);
+        }
+        Ok(copied)
+    }
+
+    fn write_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        from: &mut IovSource<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let open = file.private_arc::<ProcMemOpen>().ok_or(KernelError::Io)?;
+        let Some(mm) = open.0.as_ref().and_then(crate::mm::mmget_not_zero) else {
+            return Ok(0);
+        };
+        let mut pos = at.unwrap_or_else(|| file.get_pos());
+        let mut buf =
+            crate::util::kmem::try_vec((crate::mm::PAGE_SIZE as usize).min(from.len()), 0u8)?;
+        let mut copied = 0usize;
+        while !from.is_empty() {
+            let want = from.len().min(buf.len());
+            let got = from.copy_from(&mut buf[..want])?;
+            if got == 0 {
+                break;
+            }
+            match crate::mm::vma::remote::access_remote_vm_write(&mm, pos, &buf[..got], true) {
+                Ok(0) => break,
+                Ok(n) => {
+                    copied += n;
+                    pos = pos.wrapping_add(n as u64);
+                    if n < got {
+                        break;
+                    }
+                }
+                Err(KernelError::BadAddress) => {
+                    if copied > 0 {
+                        break;
+                    }
+                    return Err(KernelError::Io);
+                }
+                Err(e) => {
+                    if copied > 0 {
+                        break;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        if at.is_none() {
+            file.set_pos(pos);
+        }
+        Ok(copied)
+    }
+}
+
 /// Per-open state for address-space files (`maps`, `smaps`, `smaps_rollup`).
 struct MmOpen {
     mm: Option<Arc<crate::mm::Mm>>,
@@ -482,6 +610,7 @@ static STATUS_OPS: PidNsOps = PidNsOps(array::gen_status);
 static STAT_OPS: PidNsOps = PidNsOps(array::gen_stat);
 static CMDLINE_OPS: CmdlineOps = CmdlineOps;
 static ENVIRON_OPS: EnvironOps = EnvironOps;
+static MEM_OPS: PidMemOps = PidMemOps;
 static MOUNTS_OPS: PidMntOps = PidMntOps(mounts::show_mounts);
 static MOUNTINFO_OPS: PidMntOps = PidMntOps(mounts::show_mountinfo);
 static OOM_SCORE_OPS: PidPubOps = PidPubOps(gen_oom_score);
@@ -678,6 +807,12 @@ macro_rules! pid_base_table {
                 mode: 0o400,
                 ino_slot: 108,
                 kind: PidEntryKind::File { ops: &ENVIRON_OPS },
+            },
+            PidEntry {
+                name: b"mem",
+                mode: 0o600,
+                ino_slot: 124,
+                kind: PidEntryKind::File { ops: &MEM_OPS },
             },
             PidEntry {
                 name: b"mounts",

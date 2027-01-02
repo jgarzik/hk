@@ -1302,17 +1302,6 @@ commands do.
   but has no usb-serial bus, no modem control (DTR/RTS) requests, and
   the bulk IN endpoint is never read.
 
-## No `/proc/<pid>/mem`
-
-procfs (`fs/filesystems/proc`) has no `mem` file in a pid directory, so
-an open of `/proc/self/mem` is ENOENT; debuggers and sanitizers read and
-write a process through it. Linux fs/proc/base.c proc_mem_operations:
-`proc_mem_open` (PTRACE_MODE_ATTACH), `mem_rw` over access_remote_vm
-with FOLL_FORCE as `proc_mem.force_override` allows.
-`mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
-`test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
-skips its `/proc/self/mem` writes when the open fails.
-
 ## /proc/<pid>/smaps gaps
 
 **Location**: `fs/filesystems/proc/task_mmu.rs`
