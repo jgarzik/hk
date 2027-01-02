@@ -8,7 +8,7 @@ extern crate alloc;
 use alloc::vec::Vec;
 
 #[cfg(test)]
-mod builder;
+pub(super) mod builder;
 pub(super) mod fdt;
 
 use self::fdt::{DeviceTree, Node};
@@ -432,6 +432,26 @@ pub fn extract_stdout_pl011() -> Option<StdoutPl011<'static>> {
     let dtb_data = blob()?;
     let dt = DeviceTree::from_fdt(dtb_data).ok()?;
     parse_stdout_pl011(&dt)
+}
+
+/// Resolve the first available PL031 RTC node's CPU-translated `reg` base.
+fn parse_pl031(dt: &DeviceTree<'_>) -> Option<u64> {
+    let node = dt
+        .find_compatible("arm,pl031")
+        .into_iter()
+        .find(|n| n.is_available())?;
+    dt.reg_ranges(&node)
+        .into_iter()
+        .next()
+        .map(|(base, _)| base)
+}
+
+/// Resolve the PL031 RTC physical base from the live boot DTB, if present and
+/// available.
+pub fn extract_pl031() -> Option<u64> {
+    let dtb_data = blob()?;
+    let dt = DeviceTree::from_fdt(dtb_data).ok()?;
+    parse_pl031(&dt)
 }
 
 /// Extract simple-framebuffer info from DTB
@@ -1211,5 +1231,44 @@ mod tests {
             .build();
         let dt = DeviceTree::from_fdt(&disabled).unwrap();
         assert_eq!(parse_psci_method(&dt), None);
+    }
+
+    #[test]
+    fn pl031_dt_discovery() {
+        let ok = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("pl031@9010000")
+            .str("compatible", "arm,pl031\0arm,primecell")
+            .cells("reg", &[0, 0x0901_0000, 0, 0x1000])
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&ok).unwrap();
+        assert_eq!(parse_pl031(&dt), Some(0x0901_0000));
+
+        let disabled = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("pl031@9010000")
+            .str("compatible", "arm,pl031\0arm,primecell")
+            .str("status", "disabled")
+            .cells("reg", &[0, 0x0901_0000, 0, 0x1000])
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&disabled).unwrap();
+        assert_eq!(parse_pl031(&dt), None);
+
+        let absent = Fdt::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&absent).unwrap();
+        assert_eq!(parse_pl031(&dt), None);
     }
 }

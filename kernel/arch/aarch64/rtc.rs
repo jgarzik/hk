@@ -15,12 +15,13 @@ use core::ptr::NonNull;
 use crate::base::amba::{AmbaId, AmbaIds, adev, amba_bus};
 use crate::base::{Bound, Device, Driver, DriverReg, FnDriverOps};
 use crate::mm::pgtable::mmio::{IoMem, IoRemap};
+use crate::sync::BootOnce;
 use crate::time::rtc::{RtcDevice, RtcOps, rtc_device_register};
 use crate::util::error::KernelError;
 use crate::util::kalloc::{try_arc, try_box};
 
-/// PL031 base address on QEMU virt platform (early boot before DT/AMBA probe)
-const PL031_BASE: usize = super::paging::io_va(0x0901_0000) as usize;
+/// Fallback PL031 physical base on QEMU virt when booting without a DTB.
+pub const QEMU_VIRT_PL031_PHYS: u64 = 0x0901_0000;
 const PL031_LEN: usize = 0x1000;
 
 /// Register offsets
@@ -28,29 +29,42 @@ const RTCDR: usize = 0x000; // Data Register (read-only current time)
 const RTCLR: usize = 0x008; // Load Register (write to set current time)
 const RTCCR: usize = 0x00C; // Control Register
 
-/// Early-boot PL031 MMIO window (mapped for the kernel's lifetime).
-static EARLY_RTC: IoMem = {
-    const { assert!(PL031_BASE != 0) };
-    // SAFETY: `PL031_BASE` is non-zero (asserted above) and maps the PL031
-    // 4 KiB MMIO block in the early page tables.
-    unsafe {
-        IoMem::new(
-            NonNull::new_unchecked(crate::util::addr::fixed(PL031_BASE)),
-            PL031_LEN,
-        )
-    }
-};
+/// Early-boot PL031 MMIO window bound from DTB (or QEMU virt fallback without
+/// a DTB). Absent on boards without an early-mapped PL031.
+static EARLY_RTC: BootOnce<IoMem> = BootOnce::new();
 
-/// Read the current time from the PL031 RTC (early boot)
+/// Read the current time from the early PL031 RTC (0 if none is bound).
 pub fn read_rtc() -> i64 {
-    i64::from(EARLY_RTC.read32(RTCDR))
+    EARLY_RTC.get().map_or(0, |r| i64::from(r.read32(RTCDR)))
 }
 
-/// Initialize the PL031 RTC (ensure bit 0 in RTCCR is set)
-pub fn init() {
-    let ctrl = EARLY_RTC.read32(RTCCR);
-    if ctrl & 1 == 0 {
-        EARLY_RTC.write32(RTCCR, ctrl | 1);
+/// Bind and enable the early PL031 RTC at physical address `phys`.
+///
+/// Addresses outside the early 1 GiB device window (`IO_SIZE`) are skipped
+/// here and mapped via `ioremap` when the AMBA `rtc-pl031` driver probes.
+pub fn init(phys: u64) {
+    let Some(end) = phys.checked_add(PL031_LEN as u64) else {
+        return;
+    };
+    if end > super::paging::IO_SIZE {
+        return;
+    }
+    let va = super::paging::io_va(phys) as usize;
+    // SAFETY: `phys + PL031_LEN <= IO_SIZE` (checked above), so `io_va(phys)`
+    // is a non-zero permanent device-MMIO mapping in both the boot and swapper
+    // page tables for the kernel's lifetime.
+    let regs = unsafe {
+        IoMem::new(
+            NonNull::new_unchecked(crate::util::addr::fixed(va)),
+            PL031_LEN,
+        )
+    };
+    EARLY_RTC.set(regs);
+    if let Some(rtc) = EARLY_RTC.get() {
+        let ctrl = rtc.read32(RTCCR);
+        if ctrl & 1 == 0 {
+            rtc.write32(RTCCR, ctrl | 1);
+        }
     }
 }
 

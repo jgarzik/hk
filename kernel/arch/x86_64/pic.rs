@@ -89,7 +89,7 @@ pub fn enable_irq(irq: u8) {
         // Master PIC
         let mask = PIC1.inb(DATA);
         PIC1.outb(DATA, mask & !(1 << irq));
-    } else {
+    } else if irq < 16 {
         // Slave PIC - also enable cascade (IRQ2) on master
         let irq = irq - 8;
         let mask = PIC2.inb(DATA);

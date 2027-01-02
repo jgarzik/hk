@@ -88,6 +88,10 @@ mod int {
 /// fifosize >> 1)
 const TX_BURST: usize = 8;
 
+/// Bounded iteration cap for polled FR.BUSY / FR.TXFF waits so a wedged or
+/// absent UART cannot hang a CPU indefinitely under lock with IRQs off.
+const POLL_LIMIT: u32 = 1_000_000;
+
 /// Line Control Register bits
 mod lcr {
     /// Parity enable
@@ -204,6 +208,16 @@ impl Pl011 {
         }
     }
 
+    /// Spin until `bit` clears in `UARTFR`, bounded by [`POLL_LIMIT`].
+    fn wait_fr_clear(&self, bit: u32) {
+        for _ in 0..POLL_LIMIT {
+            if self.read_reg(regs::FR) & bit == 0 {
+                return;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
     /// Initialize the UART
     ///
     /// Note: QEMU's PL011 comes pre-initialized, but we configure it anyway
@@ -216,9 +230,7 @@ impl Pl011 {
         self.write_reg(regs::CR, 0);
 
         // Wait for any current transmission to complete
-        while self.read_reg(regs::FR) & fr::BUSY != 0 {
-            core::hint::spin_loop();
-        }
+        self.wait_fr_clear(fr::BUSY);
 
         // Disable all interrupts
         self.write_reg(regs::IMSC, 0);
@@ -241,10 +253,8 @@ impl Pl011 {
         if self.regs.get().is_none() {
             return;
         }
-        // Wait until TX FIFO has space
-        while self.read_reg(regs::FR) & fr::TXFF != 0 {
-            core::hint::spin_loop();
-        }
+        // Wait until TX FIFO has space (bounded)
+        self.wait_fr_clear(fr::TXFF);
         self.write_reg(regs::DR, u32::from(byte));
     }
 
@@ -278,9 +288,7 @@ impl Pl011 {
         if self.regs.get().is_none() {
             return;
         }
-        while self.read_reg(regs::FR) & fr::BUSY != 0 {
-            core::hint::spin_loop();
-        }
+        self.wait_fr_clear(fr::BUSY);
     }
 
     /// Write a string

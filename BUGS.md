@@ -733,7 +733,8 @@ hub6, where Linux moves the port (uart_change_port).
 - **Serial ports:** ttyS1 is registered without probing COM2. The
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
-  on while the port is down.
+  on while the port is down, and a single static `UART` instance serves
+  one PL011 device.
 - **VT setterm sequences:** the Linux-private `CSI ... ]` sequences
   (`tty/vt/parse.rs`; Linux setterm_command: underline and half-bright
   colours, bell pitch and duration, blank interval, VESA power-down,
@@ -1724,21 +1725,7 @@ Logged rather than patched ad hoc while hardening Ring 0:
   `sanitize_rflags` omits `TF`/`RF`/`AC`, so `PTRACE_SETREGS` clears
   single-stepping on a traced thread; `get_user_regs` reports `ds`/`es` as
   `0x2b` instead of `USER_DATA_SELECTOR` (`0x1b`).
-- **x86-64 PIC `enable_irq` missing upper bound (`arch/x86_64/pic.rs`)**:
-  `enable_irq` lacks the `irq < 16` guard that `disable_irq` has, so
-  `irq >= 16` shifts past 7 in `1 << (irq - 8)`.
-- **aarch64 early RTC hardcodes `0x0901_0000` (`arch/aarch64/rtc.rs`,
-  `arch/aarch64/mod.rs`)**: `early_init` accesses hardcoded QEMU `virt`
-  PL031 MMIO without consulting the DTB, which triggers an external abort
-  on other boards.
 - **aarch64 `sys_rt_sigreturn` permits `PSTATE.SS` overwrite
   (`arch/aarch64/signal.rs`)**: `PSTATE_USER_MASK` lets userspace modify
   `PSTATE.SS` directly from a signal frame, bypassing ptrace
   `TIF_SINGLESTEP` enforcement.
-- **aarch64 PL011 unbounded polling and single static UART
-  (`arch/aarch64/serial.rs`)**: `write_byte`/`flush` spin on `FR.BUSY` /
-  `FR.TXFF` with no timeout under lock/IRQs off, and a single `BootOnce`
-  UART cannot re-probe after remove or support multiple PL011 devices.
-- **aarch64 `pci_irq` ignores `status` and `linux,phandle`
-  (`arch/aarch64/pci_irq.rs`)**: `init_from_dt` picks the first GIC node
-  without checking `is_available()` or legacy `linux,phandle`.
