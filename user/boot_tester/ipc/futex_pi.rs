@@ -26,6 +26,7 @@ use hk_syscall::{
     sys_sched_setscheduler, sys_tgkill, sys_wait4, sys_write,
 };
 
+const FUTEX_WAITERS: u32 = 0x8000_0000;
 const EPERM: i64 = -1;
 const EAGAIN: i64 = -11;
 const EDEADLK: i64 = -35;
@@ -338,7 +339,6 @@ fn pi_deadlock() {
 
 static DIED_LOCK: AtomicU32 = AtomicU32::new(0);
 static DIED_HOLDING: AtomicU32 = AtomicU32::new(0);
-static DIED_RELEASE: AtomicU32 = AtomicU32::new(0);
 static DIED_T: Thread = Thread::new();
 
 extern "C" fn dying_owner(_: u64) -> ! {
@@ -352,7 +352,12 @@ extern "C" fn dying_owner(_: u64) -> ! {
     ) == 0
     {
         DIED_HOLDING.store(1, Ordering::SeqCst);
-        while DIED_RELEASE.load(Ordering::SeqCst) == 0 {
+        // Wait until the contender actually enters FUTEX_LOCK_PI2 and sets
+        // FUTEX_WAITERS on DIED_LOCK so we cannot exit before contention exists.
+        for _ in 0..600 {
+            if (DIED_LOCK.load(Ordering::SeqCst) & FUTEX_WAITERS) != 0 {
+                break;
+            }
             sleep_ms(5);
         }
     }
@@ -364,7 +369,6 @@ fn pi_owner_died() {
     const NAME: &[u8] = b"FUTEX_PI_OWNER_DIED";
     DIED_LOCK.store(0, Ordering::SeqCst);
     DIED_HOLDING.store(0, Ordering::SeqCst);
-    DIED_RELEASE.store(0, Ordering::SeqCst);
 
     if DIED_T.start(dying_owner, 0) <= 0 {
         return verdict(NAME, false, -1);
@@ -375,8 +379,6 @@ fn pi_owner_died() {
         }
         sleep_ms(5);
     }
-    // Arm the owner to exit shortly after we block on DIED_LOCK.
-    DIED_RELEASE.store(1, Ordering::SeqCst);
     let dl = abs_deadline(CLOCK_MONOTONIC, 3000);
     let r = sys_futex(
         &DIED_LOCK,

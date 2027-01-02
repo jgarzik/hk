@@ -1330,19 +1330,31 @@ fn attach_to_pi_owner(
         *prealloc_ps = Some((owner_vpid, owner, ps));
         return Ok(PiLockStep::NeedWaiter);
     };
-    if let Some(step) = set_waiters_bit_locked(uaddr, uval)? {
-        *prealloc_ps = Some((owner_vpid, owner, ps));
-        *prealloc_waiter = Some(waiter);
-        return Ok(step);
-    }
-    // Attach to owner under `owner.pi_lock` BEFORE publishing `ps` to
-    // `inner.pi_states` so we cannot race with `exit_pi_state_list`.
+    // Attach to owner under `owner.pi_lock` BEFORE setting `FUTEX_WAITERS`
+    // in `*uaddr` and publishing `ps` to `inner.pi_states`: because we hold
+    // `hb.lock`, any owner observing `FUTEX_WAITERS` and exiting immediately
+    // sees `ps` on `owner.pi_state_list` and serializes on `hb.lock`.
     if !attach_pi_owner(&owner, &ps) {
         *prealloc_waiter = Some(waiter);
         if owner.has_flag(crate::task::pf::EXITPIDONE) {
             return handle_exit_race(uaddr, uval);
         }
         return Ok(PiLockStep::WaitExiting(owner));
+    }
+    match set_waiters_bit_locked(uaddr, uval) {
+        Ok(None) => {}
+        Ok(Some(step)) => {
+            let d = detach_pi_owner(&owner, &ps);
+            drop(d);
+            *prealloc_ps = Some((owner_vpid, owner, ps));
+            *prealloc_waiter = Some(waiter);
+            return Ok(step);
+        }
+        Err(e) => {
+            let d = detach_pi_owner(&owner, &ps);
+            drop(d);
+            return Err(e);
+        }
     }
     inner.pi_states.push_back(ps.clone());
     match ps.pi_mutex.enqueue_locked(&waiter) {
