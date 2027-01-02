@@ -1397,8 +1397,6 @@ Found by reading against Linux; not reproduced unless noted.
 
 **Location**: `arch/x86_64/tlb.rs`, `mm/pgtable/tlb.rs`, `arch/aarch64/`
 
-- No lazy TLB mode for kernel threads (Linux switch_mm_irqs_off leaves
-  the old mm loaded).
 - No ranged or broadcast invalidation hardware: arm64 FEAT_TLBIRANGE
   (Linux __flush_tlb_range_op), AMD INVLPGB/TLBSYNC (Linux
   invlpgb_flush_user_nr_nosync) and Intel RAR; every remote flush is

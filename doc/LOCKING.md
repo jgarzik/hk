@@ -1275,16 +1275,15 @@ only at that task's return to user mode (`entry::exit_to_user_mode`).
      never matches a stale `fpsimd_last_state`.
 
 8. **Dead tasks are freed by the next task (Linux finish_task_switch)** -
-   `exit_current` cannot free the kernel stack it runs on, nor the
-   top-level page table still loaded in CR3/TTBR0. It leaves them as a
-   `DeadTask` (stack, mm_count reference, the run queue's task
-   reference) in its rq's `dead` slot (one: the next task takes it
+   `exit_current` cannot free the kernel stack it runs on. It leaves it as
+   a `DeadTask` (stack, the run queue's task reference) in its rq's `dead`
+   slot (one: the next task takes it
    before anything else can exit here), under
    the rq lock held across the switch. The task switched to takes it
    under the rq lock and frees it after releasing the lock
-   (`finish_task_switch`):
-   frame frees and the last `Arc<Mm>` drop (top-level table, heap) never
-   happen under the rq lock.
+   (`finish_task_switch`), as it does the address space a lazy CPU left
+   (`prev_mm`, TLB Flushing): frame frees and the last `Arc<Mm>` drop
+   (top-level table, heap) never happen under the rq lock.
 
 #### Sleep / Wakeup Protocol (Linux set_current_state / try_to_wake_up)
 
@@ -2201,14 +2200,13 @@ pub struct Zone {
 - `Arc<Mm>` (Linux mm_count) keeps the struct and its top-level table,
   freed on the last drop (`Mm::drop`, __mmdrop). Holders: every `MmRef`,
   `get_task_mm` callers (the task's own user reference keeps the mappings),
-  an open /proc/<pid>/maps (Linux proc_mem_open: mmgrab only), and an
-  exited task's `DeadTask` until its CPU has switched away (scheduler
-  rule 8).
+  an open /proc/<pid>/maps (Linux proc_mem_open: mmgrab only), and the
+  run queue of a CPU that is lazy on it (TLB Flushing).
 - `Task.mm` is set and taken under the task's `alloc_lock` (Linux
   task_lock; 3.1.1): at clone (`dup_mm` or a
   shared `MmRef`), at exec (`exec_replace_image` loads the new table, then
   drops the old user reference: a vfork parent or other CLONE_VM threads
-  keep it alive), at exit (`exit_task_mm`, after the robust list and
+  keep it alive), at exit (`exit_mm`, after the robust list and
   CLEARTID writes that still need the mappings, Linux mm_release before
   exit_mm). A task becomes a zombie only after that, so a reaping parent
   never drops a task that still uses its mm.
@@ -2783,7 +2781,7 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   `ctx_id` and generation of the address spaces whose translations the
   CPU has, the one loaded and, with PCID (x86), those before it. Written
   only by its own CPU with interrupts disabled (a switch, a local flush,
-  the flush IPI handler); a flusher reads `loaded_mm`.
+  the flush IPI handler); a flusher reads `loaded_mm` and `lazy`.
 - `switch_mm` (scheduler, before the register switch, rq lock held:
   interrupts off; exec; init's first entry) follows Linux
   switch_mm_irqs_off: `loaded_mm` = SWITCHING, this CPU's bit set in the
@@ -2793,8 +2791,22 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   (`choose_slot`, Linux choose_new_asid). A flusher that sees neither
   SWITCHING nor the address space here made its PTE change before its
   barrier, so the switch sees the new generation. The loaded `Mm` stays
-  alive until its CPU switched away: its task (or an exited task's
-  `DeadTask`, scheduler rule 8) holds an mm_count reference until then.
+  alive until its CPU switched away: its task holds an mm_count reference
+  until then, or the run queue (`lazy_mm`).
+- Lazy CPUs (Linux enter_lazy_tlb): a kernel thread uses no user memory,
+  so a switch to one loads no table and sets `TlbState.lazy`; so does a
+  task that gives up its address space (`exit_mm`). `CpuRunQueue.lazy_mm`
+  (Linux active_mm) then holds the mm_count reference of the address
+  space loaded, under the rq lock. The next switch to a user task moves it
+  to `prev_mm`, and `finish_task_switch` drops that after unlocking. A
+  flusher does not interrupt a lazy CPU, unless page tables are freed,
+  which it may walk: its handler then loads the kernel table. If the user
+  task has the address space still loaded, no table is loaded either:
+  `lazy` is cleared, then a full barrier, and the slot is flushed if it
+  is behind `tlb_gen`. So a flusher that sees `lazy` made its change
+  before the barrier. Without a table loaded nothing serialized the
+  instruction stream, so `finish_task_switch` does for an address space
+  registered for membarrier's SYNC_CORE.
 - A flush (`flush_tlb_mm_range`, `flush_tlb_page`, `flush_tlb_mm`)
   bumps `tlb_gen` and, with interrupts disabled, brings this CPU up to
   date if it has the address space loaded (`flush_func`: nothing if its
@@ -7556,7 +7568,6 @@ Features present in Linux that differ or remain unimplemented in hk:
 | Threaded IRQs | IRQ handlers in thread context | Not implemented | All IRQs run in interrupt context |
 | lockdep | Runtime deadlock detection | Full lockdep (1.5): transitive BFS cycle detection across spin, `IrqSpinlock`/`IrqRwLock`, and per-task sleeping locks, IRQ-safety and atomic-sleep/alloc checks (`make check LOCKDEP=1`) | Fixed BSS table bounds (classes/edges); no dynamic lock-class freeing on module unload |
 | RCU | Read-Copy-Update (preemptible/tree) | Non-preemptible classic RCU (`sync/rcu.rs`, 1.4.2): `read_lock`, `synchronize`, `call_rcu`, `kfree_rcu`, `put_rcu`, `rcu_barrier` | Non-preemptible kernel makes classic RCU exact; no SRCU or preemptible RCU |
-| Lazy TLB | kernel threads keep the last user mm | Kernel threads load the kernel table | More TLB flushes on x86 context switches |
 | PTE locks | `spinlock_t` in the page-table page (ptdesc) | Queued spin lock in the table's struct page (lockdep-tracked as one class) | Same |
 
 ### Implications

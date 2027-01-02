@@ -405,15 +405,16 @@ pub fn get_task_mm_users(t: &crate::task::Task) -> Option<MmRef> {
     mmget_not_zero(&mm)
 }
 
-/// Detach task `t` from its address space (Linux exit_mm). The user
-/// reference is dropped here (the last one tears the mappings down);
-/// the returned mm_count reference keeps the top-level table, still
-/// loaded on this CPU, until the task has switched away.
-pub fn exit_task_mm(t: &crate::task::Task) -> Option<Arc<Mm>> {
-    let mm = t.task_lock().set_mm(None)?;
-    let keep = mm.arc().clone();
+/// Detach the current task from its address space (Linux exit_mm). The
+/// user reference is dropped here (the last one tears the mappings down).
+/// The top-level table is still loaded on this CPU, which keeps it as for
+/// a kernel thread.
+pub fn exit_mm() {
+    let Some(mm) = crate::task::current::current().task_lock().set_mm(None) else {
+        return;
+    };
+    crate::task::sched::keep_lazy_mm(mm.arc().clone());
     drop(mm);
-    Some(keep)
 }
 
 /// Fork copies the parent's entries of `v` (Linux vma_needs_copy): not

@@ -20,7 +20,7 @@ pub use addr::{
 };
 pub(in crate::mm) use mm_types::OomReapLink;
 pub use mm_types::{
-    Mm, MmRef, current_mm, dup_mm, exit_task_mm, get_task_mm, get_task_mm_users, mm_alloc,
+    Mm, MmRef, current_mm, dup_mm, exit_mm, get_task_mm, get_task_mm_users, mm_alloc,
     mmget_not_zero, mmlist, prepare_for_swap_entries,
 };
 pub use reclaim::swap::swap_entry::SwapEntry;

@@ -1,0 +1,8 @@
+# A CPU that was lazy on an address space goes on with it, without the
+# flushes that did not interrupt it.
+scenario: x86_64
+fails: TLB_REPLACED_WHILE_IDLE
+file: kernel/mm/pgtable/tlb.rs
+replace:             leave_lazy_tlb(st, mm);
+with:             if mm.pgd() == 0 { leave_lazy_tlb(st, mm) }
+full: true

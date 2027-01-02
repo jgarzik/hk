@@ -938,13 +938,9 @@ pub fn exit_current(status: Option<i32>) -> ! {
 
     // Leave the address space (Linux exit_mm, after mm_release above has
     // used it for the robust list and CLEARTID): the last user tears it
-    // down; its top-level table stays loaded here until we switched away
-    let dead_mm = if tid != 0 {
-        crate::mm::exit_task_mm(&current())
-    } else {
-        None
-    };
+    // down
     if tid != 0 {
+        crate::mm::exit_mm();
         // The files its descriptors, address space and the rest held
         // are released now, before a parent can see it exited; then no
         // callback can be queued on it any more, and a file it still
@@ -962,7 +958,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         exit_notify(tid, st, group_dead);
     }
 
-    do_task_dead(dead_mm)
+    do_task_dead()
 }
 
 /// sys_exit - terminate the calling thread; the low 8 bits of `status`

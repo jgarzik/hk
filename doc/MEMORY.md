@@ -76,14 +76,14 @@ Linux: `Documentation/arch/arm64/memory.rst`.
   at most 32 KB at a 64 KB-aligned base (the BSP boot stack too), so
   the exception entry finds an overflow by bit 15 of SP (Linux
   kernel_ventry) and continues on this CPU's overflow stack to panic.
-- **TTBR0** holds only user mappings; kernel threads run with an empty
-  table (Linux `reserved_pg_dir`). Every user leaf has PXN (never
+- **TTBR0** holds only user mappings; a kernel thread leaves the last
+  one loaded, or runs with an empty table (Linux `reserved_pg_dir`). Every user leaf has PXN (never
   executable at EL1, as Linux sets on all user mappings; x86 relies on
   SMEP) and UXN unless PROT_EXEC; kernel leaves have UXN. User leaves
   are non-global (nG) and tagged with their address space's ASID (in
   TTBR0, 16-bit when the CPU has it, else 8-bit; allocated by
   generation, `arch/aarch64/asid.rs`); kernel leaves are global; ASID 0 is the
-  kernel threads' (empty TTBR0). A context switch does no TLB or
+  empty table's. A context switch does no TLB or
   instruction-cache maintenance: a page the kernel fills or copies is
   synced to the instruction caches when it is (or becomes) executable
   (`paging::sync_page` / `sync_icache`, Linux __sync_icache_dcache:

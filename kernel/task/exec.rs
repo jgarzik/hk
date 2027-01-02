@@ -1269,10 +1269,7 @@ fn exec_replace_image(
 
     // Leave the old tables before releasing them: their frames may be
     // reused at once by another CPU
-    crate::mm::pgtable::tlb::switch_mm(Some(&new));
-    // Refresh this CPU's membarrier cache for the new mm before dropping
-    // the old mm (Linux membarrier_exec_mmap).
-    crate::task::sched::membarrier_exec_mm(&new);
+    crate::task::sched::exec_mm(&new);
     drop(new);
     drop(old);
     // Wake a waiting vfork parent only after switching away from its mm

@@ -20,6 +20,11 @@
 //! - The other CPUs that have it loaded get the flush by IPI
 //!   (`smp_call_function_many`, waiting): their handler does the same. A
 //!   CPU that left the mm is not interrupted: its slot stays behind.
+//! - A kernel thread uses no user memory, so a switch to one leaves the
+//!   table loaded and makes the CPU lazy ([`enter_lazy_tlb`]). A lazy CPU
+//!   is interrupted only if page tables are freed, which it may walk: it
+//!   goes to the kernel's table. Its slot is checked when user code runs
+//!   again, as if the mm had been loaded then.
 //! - [`switch_mm`] follows Linux switch_mm_irqs_off: `loaded_mm` =
 //!   SWITCHING, this CPU's cpumask bit set, a full barrier, `tlb_gen`
 //!   read, then the table loaded in the mm's slot, flushing it if it is
@@ -33,7 +38,7 @@
 //! Generations order flushes: a CPU whose slot already covers a flush
 //! skips it; one more than one generation behind flushes all.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
 use crate::arch::{CurrentArch, TlbSlot};
 use crate::cpu::this_id;
@@ -167,13 +172,17 @@ impl Slot {
 
 /// One CPU's TLB state (Linux cpu_tlbstate). Written by its own CPU
 /// only, with interrupts disabled (the flush IPI handler runs there
-/// too); atomics so that no `unsafe` is needed. Others read `loaded_mm`.
+/// too); atomics so that no `unsafe` is needed. Others read `loaded_mm`
+/// and `lazy`.
 struct TlbState<const N: usize> {
     /// The `Mm` loaded (its address), 0 for the kernel's table, or
     /// [`SWITCHING`]. The loaded `Mm` stays alive until this CPU
-    /// switches away: its task (or an exited task's `DeadTask`) holds a
-    /// reference until then.
+    /// switches away: its task holds a reference until then, or the run
+    /// queue if the CPU is lazy (`CpuRunQueue::lazy_mm`).
     loaded_mm: AtomicUsize,
+    /// A kernel thread runs, or a task past exit_mm: `loaded_mm` is not
+    /// used, and may be behind (Linux cpu_tlbstate_shared.is_lazy)
+    lazy: AtomicBool,
     /// The slot of the address space loaded
     loaded_slot: AtomicUsize,
     /// The slot to take next for one that has none
@@ -188,6 +197,7 @@ impl<const N: usize> TlbState<N> {
         slots[0] = Slot::new(KERNEL_CTX);
         Self {
             loaded_mm: AtomicUsize::new(0),
+            lazy: AtomicBool::new(false),
             loaded_slot: AtomicUsize::new(0),
             next_slot: AtomicUsize::new(1),
             slots,
@@ -209,6 +219,19 @@ impl<const N: usize> TlbState<N> {
         let index = self.next_slot.load(Ordering::Relaxed) % N;
         self.next_slot.store(index + 1, Ordering::Relaxed);
         TlbSlot { index, flush: true }
+    }
+
+    /// The slot of the address space loaded
+    fn loaded(&self) -> &Slot {
+        &self.slots[self.loaded_slot.load(Ordering::Relaxed)]
+    }
+
+    /// This CPU uses `mm` or is switching, maybe to it: a flush must
+    /// interrupt it (Linux should_flush_tlb). Read from another CPU.
+    fn uses(&self, mm: usize) -> bool {
+        // `lazy` is cleared before `loaded_mm` changes, so read after it
+        let loaded = self.loaded_mm.load(Ordering::Acquire);
+        !self.lazy.load(Ordering::Relaxed) && (loaded == SWITCHING || loaded == mm)
     }
 }
 
@@ -274,9 +297,8 @@ pub fn flush_tlb_mm_range(mm: &Mm, start: u64, end: u64, stride_shift: u32, free
 }
 
 /// The CPUs but `me` to interrupt for `f` (Linux native_flush_tlb_multi):
-/// those that have the mm loaded or are switching, maybe to it. All that
-/// ever loaded it if page tables were freed, and now and then to trim the
-/// mask.
+/// those that use it. All that ever loaded it if page tables were freed,
+/// as a lazy CPU may walk those, and now and then to trim the mask.
 fn cpus_to_flush(f: &FlushInfo<'_>, me: u32) -> CpuSet {
     let ctx = f.mm.context();
     let mut cpus = ctx.cpumask.snapshot();
@@ -286,8 +308,7 @@ fn cpus_to_flush(f: &FlushInfo<'_>, me: u32) -> CpuSet {
     }
     let mut using = CpuSet::new();
     for cpu in cpus.iter() {
-        let loaded = TLB_STATE.get(cpu).loaded_mm.load(Ordering::Relaxed);
-        if loaded == SWITCHING || loaded == mm_word(f.mm) {
+        if TLB_STATE.get(cpu).uses(mm_word(f.mm)) {
             using.set(cpu);
         }
     }
@@ -354,7 +375,7 @@ fn local_flush(start: u64, end: u64, shift: u32, all: fn()) {
 /// interrupts disabled: nothing if the mm is not loaded here (its slot is
 /// flushed at its next load; until then the CPU is off its mask) or this
 /// CPU already reflects `f.new_gen`; a ranged flush if `f` is the only
-/// generation it misses, else all.
+/// generation it misses, else all. A lazy CPU leaves the mm.
 fn flush_func(f: &FlushInfo<'_>) {
     let st = this_state();
     let ctx = f.mm.context();
@@ -362,7 +383,12 @@ fn flush_func(f: &FlushInfo<'_>) {
         ctx.cpumask.clear(this_id());
         return;
     }
-    let slot = &st.slots[st.loaded_slot.load(Ordering::Relaxed)];
+    if st.lazy.load(Ordering::Relaxed) {
+        // Barely dearer than a flush, and no later one comes here
+        switch_mm_irqs_off(None);
+        return;
+    }
+    let slot = st.loaded();
     let local = slot.tlb_gen.load(Ordering::Relaxed);
     if f.new_gen <= local {
         return;
@@ -385,26 +411,58 @@ pub fn cpu_active() {
     arch::local_flush_all();
 }
 
-/// Switch this CPU to the address space `next` (None: the kernel's
-/// table, for kernel threads) (Linux switch_mm_irqs_off). Called by the
-/// scheduler before a context switch and by exec; interrupts are
+/// Switch this CPU to the address space `next` (Linux switch_mm). Called
+/// by the scheduler before a context switch and by exec; interrupts are
 /// disabled for the switch.
-pub fn switch_mm(next: Option<&Mm>) {
+pub fn switch_mm(next: &Mm) {
     let _irq = local_irq_guard();
-    switch_mm_irqs_off(next);
+    switch_mm_irqs_off(Some(next));
 }
 
+/// This CPU goes on without user memory (Linux enter_lazy_tlb), with
+/// interrupts disabled: what it has loaded stays, and the caller keeps
+/// that `Mm` alive until the next [`switch_mm`] is done.
+pub fn enter_lazy_tlb() {
+    let st = this_state();
+    if st.loaded_mm.load(Ordering::Relaxed) != 0 {
+        st.lazy.store(true, Ordering::Relaxed);
+    }
+}
+
+/// The address space loaded is used again after a lazy time: flush it if
+/// it is behind (Linux switch_mm_irqs_off, prev == next with was_lazy)
+fn leave_lazy_tlb(st: &TlbState<{ arch::NR_SLOTS }>, mm: &Mm) {
+    // Pairs with the flusher's: it sees us not lazy, or we see its
+    // generation
+    fence(Ordering::SeqCst);
+    let ctx = mm.context();
+    let tlb_gen = ctx.tlb_gen.load(Ordering::Acquire);
+    if st.loaded().tlb_gen.load(Ordering::Relaxed) == tlb_gen {
+        return;
+    }
+    arch::local_flush_user();
+    st.loaded().tlb_gen.store(tlb_gen, Ordering::Relaxed);
+}
+
+/// Load `next`'s table, or the kernel's
 fn switch_mm_irqs_off(next: Option<&Mm>) {
     let cpu = this_id();
     let st = this_state();
     let next_ptr = next.map_or(0, mm_word);
     let prev = st.loaded_mm.load(Ordering::Relaxed);
+    let was_lazy = st.lazy.load(Ordering::Relaxed);
+    if was_lazy {
+        st.lazy.store(false, Ordering::Relaxed);
+    }
     if prev == next_ptr {
-        // Same address space (threads of one process, or kernel threads):
-        // flushes of it reach this CPU while its bit is set
+        // Threads of one process: flushes of it reached this CPU, unless
+        // it was lazy between the two
+        if let (true, Some(mm)) = (was_lazy, next) {
+            leave_lazy_tlb(st, mm);
+        }
         return;
     }
-    st.loaded_mm.store(SWITCHING, Ordering::Relaxed);
+    st.loaded_mm.store(SWITCHING, Ordering::Release);
     let (root, ctx_id) = match next {
         Some(mm) => {
             let ctx = mm.context();
@@ -440,7 +498,7 @@ fn switch_mm_irqs_off(next: Option<&Mm>) {
     st.loaded_mm.store(next_ptr, Ordering::Relaxed);
 }
 
-/// The table kernel threads run on (x86 swapper, arm64 empty TTBR0)
+/// The table without user memory (x86 swapper, arm64 empty TTBR0)
 fn kernel_root() -> u64 {
     use crate::arch::SchedArch;
     <CurrentArch as SchedArch>::SchedPageTable::kernel_root()
