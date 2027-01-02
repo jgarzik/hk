@@ -719,10 +719,12 @@ impl MemcgOps for KernelMemcgOps {
     #[inline]
     fn reclaim_memcg_pages(&mut self, over: &MemoryState) -> usize {
         let mask = subtree_slot_mask(over);
+        let memcg_pages = (over.current() / crate::mm::PAGE_SIZE) as usize;
         crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
             crate::mm::reclaim::vmscan::try_to_free_memcg_pages(
                 crate::mm::reclaim::vmscan::SWAP_CLUSTER_MAX,
                 &mask,
+                memcg_pages,
             )
         })
     }

@@ -325,9 +325,40 @@ impl Memblock {
         }
     }
 
+    /// Find the highest page-aligned free physical range of `bytes` bytes,
+    /// excluding any overlap with `avoid` (`[start, end)`), so `double_array`
+    /// called from `reserve()` or `mark_nomap()` never places the resized
+    /// backing array inside the pending range (Linux `new_area_start`).
+    fn find_free_array(&self, bytes: u64, avoid: Option<(u64, u64)>) -> Option<u64> {
+        let mut found = None;
+        self.for_each_free(|base, end| {
+            let mut consider = |seg_b: u64, seg_e: u64| {
+                if let Some(top) = seg_e.checked_sub(bytes).map(|t| t & PAGE_MASK)
+                    && top >= seg_b
+                {
+                    found = Some(top);
+                }
+            };
+            match avoid {
+                Some((ab, ae)) if ab < end && ae > base => {
+                    if base < ab {
+                        consider(base, ab);
+                    }
+                    if ae < end {
+                        consider(ae, end);
+                    }
+                }
+                _ => consider(base, end),
+            }
+        });
+        found
+    }
+
     /// Double the backing array of `which` (Linux `memblock_double_array`).
-    /// Returns `false` if resizing is not yet permitted or allocation fails.
-    fn double_array(&mut self, which: SetKind) -> bool {
+    /// `avoid` excludes a pending `[start, end)` range not yet recorded in
+    /// `reserved`/`nomap`. Returns `false` if resizing is not yet permitted
+    /// or allocation fails.
+    fn double_array(&mut self, which: SetKind, avoid: Option<(u64, u64)>) -> bool {
         if !self.can_resize {
             return false;
         }
@@ -341,7 +372,7 @@ impl Memblock {
         let need_slots = 1 + usize::from(old_size != 0);
         if which != SetKind::Reserved
             && self.reserved.n + need_slots > self.reserved.cap
-            && !self.double_array(SetKind::Reserved)
+            && !self.double_array(SetKind::Reserved, avoid)
         {
             return false;
         }
@@ -355,15 +386,7 @@ impl Memblock {
 
         #[cfg(not(test))]
         let (new_ptr, new_phys) = {
-            let mut found = None;
-            self.for_each_free(|base, end| {
-                if let Some(top) = end.checked_sub(new_bytes).map(|t| t & PAGE_MASK)
-                    && top >= base
-                {
-                    found = Some(top);
-                }
-            });
-            let Some(pa) = found else {
+            let Some(pa) = self.find_free_array(new_bytes, avoid) else {
                 return false;
             };
             let ptr = crate::arch::phys_to_virt(pa).cast::<Range>();
@@ -422,7 +445,8 @@ impl Memblock {
     /// resizing is allowed)
     pub fn add(&mut self, base: u64, size: u64) {
         let (b, e) = inner(base, size);
-        if !self.memory.add(b, e) && !(self.double_array(SetKind::Memory) && self.memory.add(b, e))
+        if !self.memory.add(b, e)
+            && !(self.double_array(SetKind::Memory, None) && self.memory.add(b, e))
         {
             warn_dropped(b, e);
         }
@@ -434,7 +458,7 @@ impl Memblock {
     pub fn remove(&mut self, base: u64, size: u64) {
         let (b, e) = outer(base, size);
         if !self.memory.remove(b, e)
-            && !(self.double_array(SetKind::Memory) && self.memory.remove(b, e))
+            && !(self.double_array(SetKind::Memory, None) && self.memory.remove(b, e))
         {
             self.drop_straddling(b, e);
         }
@@ -463,7 +487,7 @@ impl Memblock {
         let (b, e) = clip(base, size);
         if !self.reserved.add(b, e) {
             assert!(
-                self.double_array(SetKind::Reserved) && self.reserved.add(b, e),
+                self.double_array(SetKind::Reserved, Some((b, e))) && self.reserved.add(b, e),
                 "memblock: too many reserved ranges"
             );
         }
@@ -484,7 +508,9 @@ impl Memblock {
         if self.memory.overlaps(b, e) && self.reserved.overlaps(b, e) {
             return Err(NomapError::Busy);
         }
-        if !self.nomap.add(b, e) && !(self.double_array(SetKind::Nomap) && self.nomap.add(b, e)) {
+        if !self.nomap.add(b, e)
+            && !(self.double_array(SetKind::Nomap, Some((b, e))) && self.nomap.add(b, e))
+        {
             self.reserve(base, size);
             return Err(NomapError::Full);
         }
@@ -533,12 +559,20 @@ impl Memblock {
     /// `alloc` ending at or below `below` (Linux memblock_alloc_low,
     /// memblock_phys_alloc_range)
     pub fn alloc_below(&mut self, size: u64, align: u64, below: u64) -> Option<u64> {
+        self.alloc_range(size, align, 0, below)
+    }
+
+    /// Allocate `size` bytes aligned to `align` inside `[lo, hi)`, top down,
+    /// and reserve them.
+    pub fn alloc_range(&mut self, size: u64, align: u64, lo: u64, hi: u64) -> Option<u64> {
         // Free ranges come in address order: the last that fits is the
         // highest (no buffer of them on the boot stack)
         let mut found = None;
         self.for_each_free(|base, end| {
-            if let Some(top) = end.min(below).checked_sub(size).map(|t| t & !(align - 1))
-                && top >= base
+            let seg_b = base.max(lo);
+            let seg_e = end.min(hi);
+            if let Some(top) = seg_e.checked_sub(size).map(|t| t & !(align - 1))
+                && top >= seg_b
             {
                 found = Some(top);
             }
@@ -548,6 +582,40 @@ impl Memblock {
         let (b, e) = outer(found, size);
         self.reserve(b, e - b);
         Some(found)
+    }
+
+    /// First free page-aligned window of at most `max_bytes` starting at or
+    /// above `from` and excluding `[exclude.0, exclude.1)`. Used by 4 KiB
+    /// direct-map boot (`swapper::map_ram`) to seed mapped free table pages
+    /// before walking a large leading reserved area.
+    pub fn first_free_window(
+        &self,
+        from: u64,
+        max_bytes: u64,
+        exclude: (u64, u64),
+    ) -> Option<Range> {
+        let mut found = None;
+        self.for_each_free(|base, end| {
+            if found.is_some() || end <= from {
+                return;
+            }
+            let b = base.max(from);
+            let mut pick = |sb: u64, se: u64| {
+                if found.is_none() && se > sb {
+                    found = Some(Range {
+                        base: sb,
+                        end: sb.saturating_add(max_bytes).min(se),
+                    });
+                }
+            };
+            if exclude.0 < end && exclude.1 > b {
+                pick(b, exclude.0);
+                pick(exclude.1.max(b), end);
+            } else {
+                pick(b, end);
+            }
+        });
+        found
     }
 
     /// Lowest and highest RAM addresses
@@ -817,5 +885,44 @@ mod tests {
         let mut free = Vec::new();
         m.for_each_free(|b, e| free.push((b, e)));
         assert_eq!(free, [(0x2000, 0x9f000)]);
+    }
+
+    #[test]
+    fn find_free_array_excludes_pending_reserved_range() {
+        // Reproduce Review #8: pending reserved range sits at the top of the
+        // highest free region; `find_free_array` must never place the doubled
+        // array inside [b, e).
+        let mut m = Memblock::new();
+        m.add(0x10_0000, 0x20_0000); // [0x10_0000, 0x30_0000)
+        let pending = (0x2f_0000, 0x30_0000);
+        let pa = m.find_free_array(0x4000, Some(pending)).unwrap();
+        assert_eq!(pa, 0x2e_c000);
+        assert!(pa + 0x4000 <= pending.0 || pa >= pending.1);
+
+        // When the pending range fills the entire free region, return None.
+        assert_eq!(
+            m.find_free_array(0x4000, Some((0x10_0000, 0x30_0000))),
+            None
+        );
+    }
+
+    #[test]
+    fn first_free_window_skips_leading_reserved_and_image() {
+        // Reproduce Review #10: first 64 MiB of RAM is reserved/initrd; seed
+        // window skips it and the kernel image to pick mapped free RAM.
+        let mut m = Memblock::new();
+        m.add(0x4000_0000, 0x1000_0000); // 256 MiB RAM
+        m.reserve(0x4000_0000, 0x0400_0000); // 64 MiB leading reserved
+        let image = (0x4400_0000, 0x4420_0000);
+        let win = m.first_free_window(0, 2 << 20, image).unwrap();
+        assert_eq!(
+            win,
+            Range {
+                base: 0x4420_0000,
+                end: 0x4440_0000
+            }
+        );
+        let p = m.alloc_range(0x1000, 0x1000, win.base, win.end).unwrap();
+        assert_eq!(p, 0x443f_f000);
     }
 }

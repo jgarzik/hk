@@ -47,6 +47,11 @@ static POOL_USED: AtomicUsize = AtomicUsize::new(0);
 /// is free there, so that they lie together and take few of memblock's
 /// reserved ranges
 static TABLE_END: AtomicU64 = AtomicU64::new(0);
+/// Optional pre-mapped free seed window `[SEED_BASE, SEED_END)` used on
+/// 4 KiB direct-map arches (arm64) so large leading reserved areas never
+/// exhaust the 32-page static boot table pool.
+static SEED_BASE: AtomicU64 = AtomicU64::new(0);
+static SEED_END: AtomicU64 = AtomicU64::new(0);
 
 /// The kernel's top-level table (x86 init_top_pgt, arm64 TTBR1 root)
 static SWAPPER: RacyCell<RawPageTable> = RacyCell::new(RawPageTable::new());
@@ -106,14 +111,22 @@ fn table_page(mapped: u64) -> u64 {
     pa
 }
 
-/// A free page of RAM below `mapped`, if any
+/// A free page of RAM below `mapped` (or inside the pre-mapped seed window), if any
 fn ram_page(mapped: u64) -> Option<u64> {
     let mut mb = MEMBLOCK.lock();
     let mut below = |end| mb.alloc_below(PAGE_SIZE, PAGE_SIZE, end);
-    below(TABLE_END.load(Ordering::Relaxed)).or_else(|| {
-        TABLE_END.store(mapped, Ordering::Relaxed);
-        below(mapped)
-    })
+    below(TABLE_END.load(Ordering::Relaxed))
+        .or_else(|| {
+            TABLE_END.store(mapped, Ordering::Relaxed);
+            below(mapped)
+        })
+        .or_else(|| {
+            let sb = SEED_BASE.load(Ordering::Relaxed);
+            let se = SEED_END.load(Ordering::Relaxed);
+            (se > sb)
+                .then(|| mb.alloc_range(PAGE_SIZE, PAGE_SIZE, sb, se))
+                .flatten()
+        })
 }
 
 /// Entry `idx` of `table`
@@ -254,6 +267,51 @@ pub unsafe fn map_image() {
     }
 }
 
+/// Map `[base, end)` in the direct map, skipping up to two already-mapped
+/// subranges (`excl1`, `excl2`).
+///
+/// # Safety
+/// Same as [`map_range_gran`]; `[base, end)` minus `excl1`/`excl2` is unmapped.
+unsafe fn map_ram_excluding(
+    base: u64,
+    end: u64,
+    excl1: (u64, u64),
+    excl2: Option<(u64, u64)>,
+    prot: u64,
+    gran: bool,
+) {
+    let mut segs = [(base, end), (0, 0), (0, 0), (0, 0)];
+    let mut count = usize::from(end > base);
+    for (eb, ee) in core::iter::once(excl1).chain(excl2) {
+        if ee <= eb {
+            continue;
+        }
+        let mut next = [(0u64, 0u64); 4];
+        let mut n = 0;
+        for &(sb, se) in &segs[..count] {
+            if ee <= sb || eb >= se {
+                next[n] = (sb, se);
+                n += 1;
+            } else {
+                if sb < eb {
+                    next[n] = (sb, eb);
+                    n += 1;
+                }
+                if ee < se {
+                    next[n] = (ee, se);
+                    n += 1;
+                }
+            }
+        }
+        segs = next;
+        count = n;
+    }
+    for &(sb, se) in &segs[..count] {
+        // SAFETY: unmapped subrange of direct-mapped RAM; caller guarantees boot CPU.
+        unsafe { map_range_gran(PAGE_OFFSET, sb, se, prot, |p| p, gran) };
+    }
+}
+
 /// Direct map the RAM of memblock, but the image (`map_image`) and what
 /// is no-map; and all of the first `DIRECT_LOW` bytes. RAM past the
 /// window for the direct map is dropped from memblock.
@@ -268,15 +326,34 @@ pub unsafe fn map_ram() {
     let gran = CurrentArch::DIRECT_PAGE_GRANULAR;
     // SAFETY: not mapped yet; no RAM is
     unsafe { map_range_gran(PAGE_OFFSET, 0, from, prot, |_| 0, gran) };
+
+    // On 4 KiB direct-map arches (arm64), map a 2 MiB free seed window first
+    // (at most 3 static pool pages) so large leading reserved/initrd regions
+    // pull page-table frames from mapped free RAM instead of exhausting POOL.
+    let seed = if gran {
+        let win = MEMBLOCK
+            .lock()
+            .first_free_window(from, 2 << 20, (image, image_end));
+        if let Some(s) = win {
+            // SAFETY: free unmapped RAM outside the kernel image, boot CPU only.
+            unsafe { map_range_gran(PAGE_OFFSET, s.base, s.end, prot, |_| 0, true) };
+            CurrentArch::kmap_sync();
+            SEED_BASE.store(s.base, Ordering::Relaxed);
+            SEED_END.store(s.end, Ordering::Relaxed);
+            Some((s.base, s.end))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // The lock is dropped for `map_range_gran`, which allocates tables
     let next = |from| MEMBLOCK.lock().next_mapped(from);
     while let Some(r) = next(from) {
-        // SAFETY: RAM not mapped yet, in the direct map's window; it is
-        // mapped lowest first, so all below `p` is when `p` is next
-        unsafe {
-            map_range_gran(PAGE_OFFSET, r.base, r.end.min(image), prot, |p| p, gran);
-            map_range_gran(PAGE_OFFSET, r.base.max(image_end), r.end, prot, |p| p, gran);
-        }
+        // SAFETY: RAM not mapped yet (excluding already-mapped image and seed
+        // window), in the direct map's window.
+        unsafe { map_ram_excluding(r.base, r.end, (image, image_end), seed, prot, gran) };
         from = r.end;
     }
     CurrentArch::kmap_sync();

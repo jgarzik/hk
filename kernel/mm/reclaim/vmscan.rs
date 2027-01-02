@@ -292,10 +292,9 @@ fn reclaim_writepage(inode: &Inode, lock: &FolioLock<'_>, index: u64) -> Result<
     // so no blocking `mkclean()` (`i_mmap.read()`) is needed here.
     let was_dirty = filemap::test_clear_dirty(pg);
     let write_res = if was_dirty {
-        filemap::set_writeback(phys, true);
-        let r = m.aops().writepage(inode, lock, index);
-        filemap::set_writeback(phys, false);
-        r
+        // `writepage` (`mpage_write_folio` / `block_write_full_folio`) sets
+        // and clears `PG_writeback` itself (asserting it starts clear).
+        m.aops().writepage(inode, lock, index)
     } else {
         Ok(())
     };
@@ -787,6 +786,11 @@ struct ScanControl<'a> {
     highest: ZoneType,
     /// Target memcg slot bitmask (`None` = global reclaim, `Some` = memcg reclaim)
     target_memcg: Option<&'a [u64; crate::mm::memcontrol::MEMCG_SLOT_WORDS]>,
+    /// Charged page count of the target memcg subtree (bounds `scan_targets`)
+    memcg_pages: Option<usize>,
+    /// Per-LRU scan cursors preserved across batches during memcg reclaim so
+    /// successive batches advance past cold foreign pages instead of re-walking.
+    cursors: core::cell::Cell<[u64; 4]>,
 }
 
 impl ScanControl<'_> {
@@ -811,17 +815,32 @@ impl ScanControl<'_> {
     fn isolate(&self, l: Lru, nr: usize) -> Vec<u64> {
         let mut pages = Vec::new();
         if pages.ktry_reserve(nr).is_ok() {
-            lru::isolate_tail(l, self.highest, nr, &mut pages, |p| {
-                self.target_memcg
-                    .is_none_or(|m| crate::mm::memcontrol::page_matches_slot_mask(p, m))
-            });
+            let mut cursors = self.cursors.get();
+            lru::isolate_tail(
+                l,
+                self.highest,
+                nr,
+                &mut cursors[l as usize],
+                &mut pages,
+                |p| {
+                    self.target_memcg
+                        .is_none_or(|m| crate::mm::memcontrol::page_matches_slot_mask(p, m))
+                },
+            );
+            self.cursors.set(cursors);
         }
         pages
     }
 
-    /// Pages on list `l` in the zones this pass may take from
+    /// Pages on list `l` in the zones this pass may take from (capped by the
+    /// target memcg's charged page count during memcg reclaim so global page
+    /// cache size never inflates a small cgroup's scan loop).
     fn len(&self, l: Lru) -> usize {
-        lru::LRUVEC.len_to(l, self.highest)
+        let global = lru::LRUVEC.len_to(l, self.highest);
+        match self.memcg_pages {
+            Some(cap) => global.min(cap),
+            None => global,
+        }
     }
 }
 
@@ -1032,16 +1051,20 @@ pub fn try_to_free_pages(nr: usize, highest: ZoneType) -> usize {
         may_writepage: false,
         highest,
         target_memcg: None,
+        memcg_pages: None,
+        cursors: core::cell::Cell::new([0; 4]),
     };
     do_try_to_free_pages(&mut sc)
 }
 
 /// Memcg-scoped direct reclaim (Linux `try_to_free_mem_cgroup_pages`):
 /// reclaims only LRU pages charged to slots set in `mask`, leaving all other
-/// cgroups' pages untouched in place.
+/// cgroups' pages untouched in place. `memcg_pages` bounds the scan count to
+/// the target cgroup's own resident pages.
 pub fn try_to_free_memcg_pages(
     nr: usize,
     mask: &[u64; crate::mm::memcontrol::MEMCG_SLOT_WORDS],
+    memcg_pages: usize,
 ) -> usize {
     let mut sc = ScanControl {
         nr_to_reclaim: nr,
@@ -1050,6 +1073,8 @@ pub fn try_to_free_memcg_pages(
         may_writepage: false,
         highest: ZoneType::Normal,
         target_memcg: Some(mask),
+        memcg_pages: Some(memcg_pages),
+        cursors: core::cell::Cell::new([0; 4]),
     };
     do_try_to_free_pages(&mut sc)
 }
@@ -1167,6 +1192,8 @@ fn balance_pgdat(highest: ZoneType) -> bool {
         may_writepage: true,
         highest,
         target_memcg: None,
+        memcg_pages: None,
+        cursors: core::cell::Cell::new([0; 4]),
     };
     loop {
         let mut made_progress = false;
