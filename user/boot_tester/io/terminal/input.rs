@@ -860,11 +860,10 @@ fn read_tty_exact(tfd: i64, tag: &'static [u8], expected: &[u8]) -> R {
             }
         }
     }
-    let detail = if total > 0 {
-        ((total as i64) << 8) | i64::from(got[0])
-    } else {
-        0
-    };
+    // The bytes read, the first wrong one's place, and that byte
+    let wrong = got.iter().zip(expected).position(|(g, e)| g != e);
+    let at = wrong.unwrap_or(0);
+    let detail = ((total as i64) << 16) | ((at as i64) << 8) | i64::from(got[at]);
     check(
         tag,
         total == expected.len() && &got[..total] == expected,
