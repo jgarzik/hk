@@ -61,12 +61,13 @@ pub fn verify_area(file: &File, at: Option<u64>, count: usize) -> Result<(), Ker
     }
 }
 
-/// errno for a failed read/write: no access is EBADF, a missing op is
-/// ESPIPE for positioned I/O and EINVAL otherwise (EOPNOTSUPP stays for
-/// RWF_NOWAIT)
+/// errno for a failed read/write: a missing op is ESPIPE for positioned
+/// I/O and EINVAL otherwise (EOPNOTSUPP stays for RWF_NOWAIT). Legitimate
+/// EACCES from `f_op->read_iter`/`write_iter` (e.g. `cgroup.procs`, `/proc`)
+/// is preserved; unreadable/unwritable fds already return EBADF in
+/// `File::read_iter`/`File::write_iter`.
 fn rw_err(e: KernelError, at: Option<u64>, flags: RwFlags) -> KernelError {
     match e {
-        KernelError::PermissionDenied => KernelError::BadFd,
         KernelError::OperationNotSupported if !flags.nowait() => match at {
             Some(_) => KernelError::IllegalSeek,
             None => KernelError::InvalidArgument,
@@ -202,4 +203,41 @@ pub fn sys_lseek(fd: Fd, offset: i64, whence: i32) -> KernelResult<u64> {
         KernelError::OperationNotSupported => KernelError::IllegalSeek,
         e => e,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::dentry::{Dentry, DentryRef};
+    use crate::fs::file::{EMPTY_FOPS, flags};
+    use crate::fs::inode::{Inode, InodeMode, NULL_INODE_OPS, Timespec};
+
+    /// `rw_err` must preserve `PermissionDenied` (`EACCES`) returned by an
+    /// underlying `f_op->read_iter`/`write_iter` (e.g. `cgroup.procs`,
+    /// `/proc`), while `File::read_iter`/`write_iter` directly report `BadFd`
+    /// (`EBADF`) when the fd lacks `FMODE_READ`/`FMODE_WRITE`.
+    #[test]
+    fn rw_err_preserves_eacces_and_wrong_mode_is_ebadf() {
+        assert_eq!(
+            rw_err(KernelError::PermissionDenied, None, RwFlags::empty()),
+            KernelError::PermissionDenied
+        );
+        let inode = Inode::alloc(Inode::new(
+            1,
+            InodeMode::regular(0o644),
+            0,
+            0,
+            0,
+            Timespec::ZERO,
+            None,
+            &NULL_INODE_OPS,
+        ))
+        .unwrap();
+        let dentry = DentryRef::new(Dentry::new_root(inode, alloc::sync::Weak::new())).unwrap();
+        let ro = File::try_alloc(dentry.clone(), None, flags::O_RDONLY, &EMPTY_FOPS).unwrap();
+        assert_eq!(ro.write(b"x"), Err(KernelError::BadFd));
+        let wo = File::try_alloc(dentry, None, flags::O_WRONLY, &EMPTY_FOPS).unwrap();
+        let mut buf = [0u8; 4];
+        assert_eq!(wo.read(&mut buf), Err(KernelError::BadFd));
+    }
 }
