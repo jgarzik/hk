@@ -93,8 +93,8 @@ def mutate(text: str, fields: dict[str, str], name: str) -> str:
 
 
 def evidence(lines: list[str]) -> str:
-    """What did fail: a few FAIL or panic lines, else the last line."""
-    bad = [line for line in lines if "FAIL" in line or "PANIC" in line]
+    """What did fail: FAIL lines or a panic's message, else the last line."""
+    bad = [line for line in lines if "FAIL" in line or "Message: " in line]
     shown = list(dict.fromkeys(bad))[:4] or lines[-1:]
     return "; ".join(line.strip()[:120] for line in shown)
 
