@@ -74,7 +74,7 @@ fn copy_ns_id_req(req: u64) -> KernelResult<NsIdReq> {
         Err(None) => return Err(KernelError::ArgListTooLong),
         Err(Some(_)) => return Err(KernelError::BadAddress),
     };
-    if k.spare != 0 {
+    if k.spare != 0 || k.spare2 != 0 {
         return Err(KernelError::InvalidArgument);
     }
     if u64::from(k.ns_type) & !NS_ALL != 0 {
@@ -98,6 +98,10 @@ pub fn sys_listns(req: u64, ids: u64, nr: u64, flags: u32) -> KernelResult<i64> 
         return Err(KernelError::BadAddress);
     }
     let k = copy_ns_id_req(req)?;
+    // Linux prepare_klistns: U64_MAX would wrap on ns_id + 1 (CVE 95a5412022e4)
+    if k.ns_id == u64::MAX {
+        return Err(KernelError::InvalidArgument);
+    }
     if k.user_ns_id != 0 {
         return listns_userns(&k, ids, nr);
     }
@@ -116,11 +120,17 @@ pub fn sys_listns(req: u64, ids: u64, nr: u64, flags: u32) -> KernelResult<i64> 
 }
 
 /// Those the user namespace `user_ns_id` names owns (Linux
-/// do_listns_userns): EINVAL if it is gone or inactive
+/// do_listns_userns): EINVAL if it is gone, inactive, or invisible
 fn listns_userns(k: &NsIdReq, ids: u64, nr: u64) -> KernelResult<i64> {
     let user = if k.user_ns_id == LISTNS_CURRENT_USER {
         current_user_ns()
     } else {
+        let cur = current_user_ns();
+        // Gate visibility before tree lookup so unprivileged callers cannot
+        // probe arbitrary host user_ns_id values.
+        if !may_see_all_namespaces() && k.user_ns_id != cur.ns.ns_id {
+            return Err(KernelError::InvalidArgument);
+        }
         match tree::lookup(Tree::Type(CLONE_NEWUSER), k.user_ns_id) {
             Some(NsRef::User(u)) => u,
             _ => return Err(KernelError::InvalidArgument),
@@ -133,28 +143,50 @@ fn listns_userns(k: &NsIdReq, ids: u64, nr: u64) -> KernelResult<i64> {
 /// may list, in id order past `k.ns_id`, up to `nr` (Linux do_listns's
 /// loop: legitimize_ns, put_user)
 fn list(tree: Tree, k: &NsIdReq, ids: u64, nr: u64) -> KernelResult<i64> {
-    let mut walk = tree::walk(tree);
-    if k.ns_id != 0 {
-        // The first namespace past the last id must still be active
-        // (Linux lookup_ns_id_at, lookup_ns_owner_at: ENOENT); the walk
-        // starts at it (an id past u64::MAX wraps to 0, as Linux's)
-        let first = tree::lookup_at(tree, k.ns_id.wrapping_add(1)).ok_or(KernelError::NotFound)?;
-        walk = tree::walk_from(tree, first.common().ns_id);
-    }
     // Linux may_list_ns: with a user namespace, userns_capable; else
     // per namespace; both are may_see_all_namespaces, which cannot
     // change during the call (the caller's own credentials and pid
     // namespace)
     let all = may_see_all_namespaces();
+    let mut walk = if k.ns_id != 0 {
+        // Advance past k.ns_id skipping inactive/dead and invisible entries so
+        // unprivileged callers cannot binary-search invisible host ns_ids and
+        // inactive entries do not prematurely truncate pagination.
+        let mut probe = tree::walk_from(tree, k.ns_id + 1);
+        let mut steps = 0u32;
+        let first = loop {
+            let Some(ns) = probe.next() else {
+                return Err(KernelError::NotFound);
+            };
+            if all || is_current_namespace(&ns) {
+                break ns;
+            }
+            steps = steps.wrapping_add(1);
+            if steps & 0xff == 0 {
+                crate::task::sched::cond_resched();
+            }
+        };
+        tree::walk_from(tree, first.common().ns_id)
+    } else {
+        tree::walk(tree)
+    };
     let mut n = 0u64;
+    let mut steps = 0u32;
     while n < nr {
         let Some(ns) = walk.next() else { break };
         let wanted = k.ns_type == 0 || u64::from(k.ns_type) & ns.ns_type() != 0;
         if !wanted || !(all || is_current_namespace(&ns)) {
+            steps = steps.wrapping_add(1);
+            if steps & 0xff == 0 {
+                crate::task::sched::cond_resched();
+            }
             continue;
         }
         put_user(ids + n * 8, ns.common().ns_id).map_err(|_| KernelError::BadAddress)?;
         n += 1;
+        if n & 0xff == 0 {
+            crate::task::sched::cond_resched();
+        }
     }
     Ok(n as i64)
 }

@@ -12,7 +12,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use super::insn::BpfInsn;
-use super::map::BpfMap;
+use super::map::{BpfMap, MapCharge};
 
 /// Maximum BPF program ID (`INT_MAX`; Linux `bpf_prog_alloc_id`).
 const BPF_PROG_MAX_ID: u32 = i32::MAX as u32;
@@ -29,7 +29,6 @@ static PROG_IDR: IrqSpinlock<Idr> = IrqSpinlock::new(Idr::new());
 /// (e.g., for seccomp filter inheritance across fork) or attached to
 /// sockets. Referenced maps are retained for the lifetime of the program
 /// even after userspace closes the map file descriptors.
-#[derive(Debug)]
 pub struct BpfProg {
     /// Unique program ID (`1..=INT_MAX`, or `0` if ID allocation has not published)
     id: u32,
@@ -39,16 +38,39 @@ pub struct BpfProg {
 
     /// Maps referenced via `BPF_PSEUDO_MAP_FD` / `BPF_PSEUDO_MAP_VALUE`
     maps: Vec<Arc<BpfMap>>,
+
+    /// Cumulative BPF memory and `RLIMIT_MEMLOCK` charge (released on drop)
+    _charge: MapCharge,
+}
+
+impl core::fmt::Debug for BpfProg {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BpfProg")
+            .field("id", &self.id)
+            .field("insns_len", &self.insns.len())
+            .field("maps_len", &self.maps.len())
+            .finish()
+    }
 }
 
 impl BpfProg {
-    /// Create a new BPF program retaining `maps` for its lifetime and
-    /// register a unique cyclic ID in `PROG_IDR` (Linux `bpf_prog_alloc_id`).
+    /// Create a new BPF program retaining `maps` for its lifetime, charge its
+    /// memory against the BPF budget / `RLIMIT_MEMLOCK`, and register a unique
+    /// cyclic ID in `PROG_IDR` (Linux `bpf_prog_alloc_id`).
     pub fn new_with_maps(
         insns: Vec<BpfInsn>,
         maps: Vec<Arc<BpfMap>>,
     ) -> Result<Arc<Self>, KernelError> {
-        let mut prog = try_arc(Self { id: 0, insns, maps })?;
+        let bytes = (insns.len() as u64)
+            .saturating_mul(core::mem::size_of::<BpfInsn>() as u64)
+            .saturating_add(core::mem::size_of::<Self>() as u64);
+        let charge = MapCharge::try_new(bytes)?;
+        let mut prog = try_arc(Self {
+            id: 0,
+            insns,
+            maps,
+            _charge: charge,
+        })?;
         let mut pre = None;
         loop {
             let mut idr = PROG_IDR.lock();

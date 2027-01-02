@@ -25,6 +25,7 @@
 
 use crate::fs::FileRef;
 use crate::fs::name::FileName;
+use crate::ipc::{IpcNamespace, current_ipc_ns};
 use crate::signal::Signal;
 use crate::time::hrtimer::HrClock;
 use crate::time::uapi::{
@@ -36,9 +37,9 @@ use crate::util::kmem::TryReserveExt;
 use crate::util::list::{BoxList, Link};
 use crate::util::rbtree::{RbTree, RbTreeNode, RbTreeNodeReservation};
 use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use core::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 use crate::fs::dentry::Dentry;
@@ -50,7 +51,7 @@ use crate::io::poll::{POLLIN, POLLOUT, POLLRDNORM, POLLWRNORM, PollTable};
 use crate::sync::RwSem;
 use crate::sync::Spinlock;
 use crate::sync::waitqueue::WaitQueue;
-use crate::task::fdtable::{fd_install, fget};
+use crate::task::fdtable::{fget, get_unused_fd_flags};
 use crate::task::rlimit;
 use crate::task::{Ucount, UcountsRef};
 use crate::uaccess::{UserPtr, copy_from_user, copy_to_user, strncpy_from_user};
@@ -138,6 +139,8 @@ struct MsgTree {
     curmsgs: usize,
     /// Their bytes (QSIZE)
     qsize: usize,
+    /// Number of receivers currently blocked waiting for a message
+    recv_waiters: usize,
     /// Notification registration, folded under `messages` so transition from
     /// empty to non-empty and notification claim happen atomically.
     notify: Option<MqNotify>,
@@ -150,6 +153,7 @@ impl MsgTree {
             node_cache: None,
             curmsgs: 0,
             qsize: 0,
+            recv_waiters: 0,
             notify: None,
         }
     }
@@ -248,6 +252,61 @@ struct MqQueue {
     /// them (Linux info->ucounts, mq_bytes), returned when the queue is
     /// freed
     charge: (UcountsRef, u64),
+    /// Owning IPC namespace (weak so `IpcNamespace -> MqQueue` never cycles).
+    ns: Weak<IpcNamespace>,
+}
+
+/// Fixed-capacity stack buffer for formatting `/proc`/mqueue status lines
+/// without heap allocation.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0u8; N],
+            len: 0,
+        }
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> core::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let b = s.as_bytes();
+        let avail = N.saturating_sub(self.len);
+        let n = b.len().min(avail);
+        self.buf[self.len..self.len + n].copy_from_slice(&b[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// RAII guard that decrements `MsgTree.recv_waiters` if a blocked receiver
+/// exits early (signal, timeout, or retry).
+struct RecvWaiterGuard<'a> {
+    queue: &'a MqQueue,
+    armed: bool,
+}
+
+impl<'a> RecvWaiterGuard<'a> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RecvWaiterGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut msgs = self.queue.messages.lock();
+            msgs.recv_waiters = msgs.recv_waiters.saturating_sub(1);
+        }
+    }
 }
 
 impl Drop for MqQueue {
@@ -258,14 +317,15 @@ impl Drop for MqQueue {
         if let Some(n) = self.messages.get_mut().notify.take() {
             n.deliver_removed();
         }
-        mq_uncharge(&self.charge.0, self.charge.1);
+        let ns = self.ns.upgrade();
+        mq_uncharge(ns.as_deref(), &self.charge.0, self.charge.1);
     }
 }
 
 impl MqQueue {
     /// "QSIZE:... NOTIFY:... SIGNO:... NOTIFY_PID:...\n" (Linux
-    /// mqueue_read_file's format)
-    fn status(&self) -> alloc::string::String {
+    /// mqueue_read_file's format), stack-formatted with zero heap allocation.
+    fn status(&self) -> StackBuf<96> {
         let msgs = self.messages.lock();
         let qsize = msgs.qsize;
         let (notify, signo, pid) = match msgs.notify.as_ref() {
@@ -282,13 +342,22 @@ impl MqQueue {
             None => (0, 0, 0),
         };
         drop(msgs);
-        alloc::format!(
-            "QSIZE:{qsize:<10} NOTIFY:{notify:<5} SIGNO:{signo:<5} NOTIFY_PID:{pid:<6}\n"
-        )
+        let mut out = StackBuf::new();
+        let _ = writeln!(
+            out,
+            "QSIZE:{qsize:<10} NOTIFY:{notify:<5} SIGNO:{signo:<5} NOTIFY_PID:{pid:<6}"
+        );
+        out
     }
 
     /// A queue charged as `charge` (see [`mq_charge`])
-    fn new(mode: u32, maxmsg: i64, msgsize: i64, charge: (UcountsRef, u64)) -> Self {
+    fn new(
+        mode: u32,
+        maxmsg: i64,
+        msgsize: i64,
+        charge: (UcountsRef, u64),
+        ns: &Arc<IpcNamespace>,
+    ) -> Self {
         // Get current task's effective uid/gid as owner
         let (fsuid, fsgid) = crate::task::with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
         Self {
@@ -303,6 +372,7 @@ impl MqQueue {
             waitq_send: WaitQueue::new(),
             waitq_recv: WaitQueue::new(),
             charge,
+            ns: Arc::downgrade(ns),
         }
     }
 
@@ -313,14 +383,16 @@ impl MqQueue {
         let mask = match access_mode {
             O_RDONLY => MAY_READ,
             O_WRONLY => MAY_WRITE,
-            _ => MAY_READ | MAY_WRITE,
+            O_RDWR => MAY_READ | MAY_WRITE,
+            // Linux ACC_MODE(3): grants neither read nor write; DAC passes.
+            _ => return true,
         };
         crate::task::with_current_cred(|cred| {
             crate::fs::dac::permission_ids(
                 cred,
                 self.uid,
                 self.gid,
-                self.mode as u16 & 0o7777,
+                self.mode as u16 & 0o777,
                 false,
                 mask,
             )
@@ -350,7 +422,7 @@ impl MqQueue {
 
     /// Queue `msg` (Linux do_mq_timedsend): allocated before the lock,
     /// as is a spare tree node when the cache looks empty (stashed in
-    /// the cache under the lock, else freed after it)
+    /// the cache under the lock, else freed after it).
     fn send(&self, msg: Box<MqMessage>, nonblock: bool, deadline: Option<u64>) -> KernelResult<()> {
         use core::sync::atomic::Ordering::Relaxed;
         let mut msg = Some(msg);
@@ -372,9 +444,12 @@ impl MqQueue {
                         return Err(KernelError::OutOfMemory);
                     }
 
-                    // Claim notification atomically while still holding
-                    // `messages` on the empty -> non-empty transition.
-                    let notify = (msgs.curmsgs == 1).then(|| msgs.notify.take()).flatten();
+                    // POSIX / Linux `pipelined_send`: only fire & consume
+                    // `mq_notify` on the empty -> non-empty transition when no
+                    // receiver is already blocked waiting for a message.
+                    let notify = (msgs.curmsgs == 1 && msgs.recv_waiters == 0)
+                        .then(|| msgs.notify.take())
+                        .flatten();
                     drop(msgs);
 
                     if let Some(n) = notify {
@@ -406,6 +481,10 @@ impl MqQueue {
     }
 
     fn receive(&self, nonblock: bool, deadline: Option<u64>) -> KernelResult<(Vec<u8>, u32)> {
+        let mut waiter = RecvWaiterGuard {
+            queue: self,
+            armed: false,
+        };
         loop {
             {
                 // A node freed by the receive goes after the lock
@@ -415,6 +494,10 @@ impl MqQueue {
                 // it out, so no kernel buffer is sized by the user's
                 // request
                 if let Some(msg) = msgs.get(&mut freed) {
+                    if waiter.armed {
+                        msgs.recv_waiters = msgs.recv_waiters.saturating_sub(1);
+                        waiter.disarm();
+                    }
                     self.cache_empty.store(
                         msgs.node_cache.is_none(),
                         core::sync::atomic::Ordering::Relaxed,
@@ -425,10 +508,13 @@ impl MqQueue {
                     self.waitq_send.wake_all();
                     return Ok((msg.data, msg.priority));
                 }
-            }
-
-            if nonblock {
-                return Err(KernelError::WouldBlock);
+                if nonblock {
+                    return Err(KernelError::WouldBlock);
+                }
+                if !waiter.armed {
+                    msgs.recv_waiters += 1;
+                    waiter.armed = true;
+                }
             }
 
             // Wait for messages
@@ -557,14 +643,15 @@ impl FileOps for MqFileOps {
     /// registration and notifies `NOTIFY_REMOVED` for `SIGEV_THREAD`
     /// (Linux mqueue_flush_file)
     fn flush(&self, file: &File) {
-        if let Some(mq) = mq_of(file) {
-            let me = crate::task::current::current_pid();
+        if let Some(mq) = mq_of(file)
+            && let Some(me_pid) = crate::task::pid::current_tgid_pid()
+        {
             let removed = {
                 let mut msgs = mq.queue.messages.lock();
                 if msgs
                     .notify
                     .as_ref()
-                    .is_some_and(|n| u64::from(n.owner.nr()) == me)
+                    .is_some_and(|n| Arc::ptr_eq(&n.owner, &me_pid))
                 {
                     msgs.notify.take()
                 } else {
@@ -578,15 +665,30 @@ impl FileOps for MqFileOps {
     }
 }
 
-// Global Registry
+// Per-IPC-Namespace Registry and Accounting
 
-/// The queues by name (Linux: the mqueue root directory, under its
-/// i_rwsem): sleeping, as a create allocates the queue under it
-static MQ_REGISTRY: RwSem<BTreeMap<FileName, Arc<MqQueue>>> = RwSem::new(BTreeMap::new());
+/// Per-`IpcNamespace` POSIX mqueue registry and queue counter (Linux
+/// `ipc_namespace->mq_mnt` + `mq_queues_count` under `mq_lock`).
+pub(super) struct MqNamespace {
+    /// Queues by name (sleeping `RwSem`; last `Arc<MqQueue>` dropped outside).
+    registry: RwSem<RbTree<FileName, Arc<MqQueue>>>,
+    /// Active queue count in this namespace (spin leaf, under `registry` and
+    /// `MqQueue::drop`).
+    acct: Spinlock<u32>,
+}
+
+impl MqNamespace {
+    pub(super) const fn new() -> Self {
+        Self {
+            registry: RwSem::new(RbTree::new()),
+            acct: Spinlock::new(0),
+        }
+    }
+}
 
 static MQ_NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Queues in the system without CAP_SYS_RESOURCE (Linux
+/// Queues per IPC namespace without CAP_SYS_RESOURCE (Linux
 /// DFLT_QUEUESMAX, fs.mqueue.queues_max)
 const QUEUES_MAX: u32 = 256;
 
@@ -594,13 +696,6 @@ const QUEUES_MAX: u32 = 256;
 /// 64-bit Linux: the per-message overhead in a queue's charge
 const MSG_MSG_SIZE: u64 = 48;
 const MSG_TREE_NODE_SIZE: u64 = 48;
-
-/// The queue count (Linux mq_lock over ipc_ns->mq_queues_count); a
-/// queue's bytes are charged to its creator's ucounts
-/// (UCOUNT_RLIMIT_MSGQUEUE) and returned under it too, as Linux
-/// mqueue_get_inode and mqueue_evict_inode do. A leaf, taken under
-/// `MQ_REGISTRY` by a create and by a queue's Drop
-static MQ_ACCT: Spinlock<u32> = Spinlock::new(0);
 
 /// What a queue of `maxmsg` messages of `msgsize` bytes charges its
 /// creator against RLIMIT_MSGQUEUE (Linux mqueue_get_inode's mq_bytes);
@@ -610,14 +705,14 @@ fn mq_bytes(maxmsg: i64, msgsize: i64) -> u64 {
     m * MSG_MSG_SIZE + m.min(u64::from(MQ_PRIO_MAX)) * MSG_TREE_NODE_SIZE + m * s
 }
 
-/// Charge a new queue of `bytes` to the caller's real uid's counters
+/// Charge a new queue of `bytes` to `ns` and the caller's real uid's counters
 /// (Linux mqueue_create_attr, mqueue_get_inode): ENOSPC past QUEUES_MAX
 /// without CAP_SYS_RESOURCE, EMFILE past `limit` (the caller's
 /// RLIMIT_MSGQUEUE); the charge, holding a reference to the counters
-fn mq_charge(bytes: u64, limit: u64) -> Result<(UcountsRef, u64), KernelError> {
+fn mq_charge(ns: &IpcNamespace, bytes: u64, limit: u64) -> Result<(UcountsRef, u64), KernelError> {
     let ucounts = crate::task::current_ucounts();
     let cap = crate::task::capable(crate::task::CAP_SYS_RESOURCE);
-    let mut queues = MQ_ACCT.lock();
+    let mut queues = ns.mq.acct.lock();
     if *queues >= QUEUES_MAX && !cap {
         return Err(KernelError::NoSpace);
     }
@@ -633,9 +728,11 @@ fn mq_charge(bytes: u64, limit: u64) -> Result<(UcountsRef, u64), KernelError> {
 
 /// Return a queue's charge (Linux mqueue_evict_inode); the reference
 /// goes with the queue, after the lock
-fn mq_uncharge(ucounts: &UcountsRef, bytes: u64) {
-    let mut queues = MQ_ACCT.lock();
-    *queues = queues.saturating_sub(1);
+fn mq_uncharge(ns: Option<&IpcNamespace>, ucounts: &UcountsRef, bytes: u64) {
+    if let Some(ns) = ns {
+        let mut queues = ns.mq.acct.lock();
+        *queues = queues.saturating_sub(1);
+    }
     ucounts.dec(Ucount::Msgqueue, bytes);
 }
 
@@ -659,7 +756,7 @@ fn create_mq_file(queue: Arc<MqQueue>, access_mode: i32, oflag: i32) -> KernelRe
         O_RDONLY => flags::O_RDONLY,
         O_WRONLY => flags::O_WRONLY,
         O_RDWR => flags::O_RDWR,
-        _ => flags::O_RDWR,
+        _ => flags::O_ACCMODE,
     };
 
     if oflag & O_NONBLOCK != 0 {
@@ -724,7 +821,7 @@ pub fn sys_mq_open(
     // name in the mqueue root)
     let name = strncpy_from_user(name_ptr.addr(), NAME_MAX + 1)?;
     validate_mq_name(&name)?;
-    let queue_name = name;
+    let queue_name = FileName::try_new(&name)?;
     let access_mode = oflag & O_ACCMODE;
 
     // Check flags
@@ -739,14 +836,32 @@ pub fn sys_mq_open(
         None
     };
 
-    // Read before the registry's spin lock
+    // Reserve FD slot up front (Linux do_mq_open: get_unused_fd_flags before
+    // creating the queue) so EMFILE/ENOMEM never leaves an orphaned queue in
+    // the namespace registry.
+    let fd_flags = if oflag & O_CLOEXEC != 0 {
+        FD_CLOEXEC
+    } else {
+        0
+    };
+    let ufd = get_unused_fd_flags(fd_flags)?;
+    let node_res = if creating {
+        Some((RbTreeNodeReservation::new()?, FileName::try_new(&name)?))
+    } else {
+        None
+    };
+
+    // Read umask and RLIMIT_MSGQUEUE before locking the registry.
+    let umask = crate::task::current::current_fs().map_or(0o022, |fs| fs.get_umask());
+    let effective_mode = (mode & !u32::from(umask)) & 0o777;
     let msgq_limit = rlimit::rlimit(rlimit::RLIMIT_MSGQUEUE);
+    let ns = current_ipc_ns();
 
     // Try to find or create queue
-    let queue = {
-        let mut registry = MQ_REGISTRY.write();
+    let (queue, rollback_name) = {
+        let mut registry = ns.mq.registry.write();
 
-        if let Some(q) = registry.get(queue_name.as_slice()) {
+        if let Some(q) = registry.get(&queue_name) {
             if creating && exclusive {
                 return Err(KernelError::AlreadyExists);
             }
@@ -754,7 +869,7 @@ pub fn sys_mq_open(
             if !q.check_access(access_mode) {
                 return Err(KernelError::PermissionDenied);
             }
-            q.clone()
+            (q.clone(), None)
         } else {
             if !creating {
                 return Err(KernelError::NotFound);
@@ -766,22 +881,37 @@ pub fn sys_mq_open(
                 None => (DFLT_MSGMAX, DFLT_MSGSIZEMAX),
             };
 
-            let charge = mq_charge(mq_bytes(maxmsg, msgsize), msgq_limit)?;
+            let charge = mq_charge(&ns, mq_bytes(maxmsg, msgsize), msgq_limit)?;
             // A queue that cannot be made returns its charge as it drops
-            let queue = try_arc(MqQueue::new(mode, maxmsg, msgsize, charge))?;
+            let queue = try_arc(MqQueue::new(effective_mode, maxmsg, msgsize, charge, &ns))?;
 
-            registry.insert(queue_name.into(), queue.clone());
-            queue
+            let (res, rb_name) = node_res.expect("reserved when creating");
+            registry.insert(res.into_node(queue_name, queue.clone()));
+            (queue, Some(rb_name))
         }
     };
 
-    let file = create_mq_file(queue, access_mode, oflag)?;
-    let fd_flags = if oflag & O_CLOEXEC != 0 {
-        FD_CLOEXEC
-    } else {
-        0
+    let file = match create_mq_file(queue.clone(), access_mode, oflag) {
+        Ok(f) => f,
+        Err(e) => {
+            if let Some(rb_name) = rollback_name {
+                let removed = {
+                    let mut registry = ns.mq.registry.write();
+                    if registry
+                        .get(&rb_name)
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &queue))
+                    {
+                        registry.remove_node(&rb_name)
+                    } else {
+                        None
+                    }
+                };
+                drop(removed);
+            }
+            return Err(e);
+        }
     };
-    fd_install(file, fd_flags)
+    Ok(ufd.install(file))
 }
 
 /// mq_unlink - remove a message queue
@@ -790,32 +920,22 @@ pub fn sys_mq_unlink(name_ptr: UserPtr<u8>) -> KernelResult<()> {
     // name in the mqueue root)
     let name = strncpy_from_user(name_ptr.addr(), NAME_MAX + 1)?;
     validate_mq_name(&name)?;
-    let queue_name = name;
+    let queue_name = FileName::try_new(&name)?;
+    let ns = current_ipc_ns();
 
     // Drop any last `Arc<MqQueue>` (which runs `deliver_removed` and
-    // `mq_uncharge`) after releasing `MQ_REGISTRY.write()`.
+    // `mq_uncharge`) after releasing `ns.mq.registry.write()`.
     let removed = {
-        let mut registry = MQ_REGISTRY.write();
-        let q = registry
-            .get(queue_name.as_slice())
-            .ok_or(KernelError::NotFound)?;
+        let mut registry = ns.mq.registry.write();
+        let q = registry.get(&queue_name).ok_or(KernelError::NotFound)?;
         // The mqueue root's sticky bit (Linux may_delete): EPERM
         if !q.may_unlink() {
             return Err(KernelError::NotPermitted);
         }
-        registry.remove(queue_name.as_slice())
+        registry.remove_node(&queue_name)
     };
     drop(removed);
     Ok(())
-}
-
-/// The absolute CLOCK_REALTIME deadline of a timeout (`struct timespec *`,
-/// NULL = none; EINVAL for negative/unnormalized, EFAULT), kept on that clock
-/// so it follows clock_settime (Linux do_mq_timedsend: HRTIMER_MODE_ABS)
-fn mq_deadline(abs: UserPtr<LinuxTimespec>) -> KernelResult<Option<u64>> {
-    LinuxTimespec::read_user_opt(abs)?
-        .map(|ts| ts.to_abs_deadline())
-        .transpose()
 }
 
 /// mq_timedsend - send a message to a queue
@@ -833,8 +953,8 @@ pub fn sys_mq_timedsend(
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
 
-    // Check write permission
-    if mq_ops.access_mode == O_RDONLY {
+    // Check write permission (`O_ACCMODE == 3` grants neither read nor write)
+    if mq_ops.access_mode != O_WRONLY && mq_ops.access_mode != O_RDWR {
         return Err(KernelError::BadFd);
     }
 
@@ -855,7 +975,11 @@ pub fn sys_mq_timedsend(
         priority: msg_prio,
         data: msg_buf,
     })?;
-    let deadline = mq_deadline(abs_timeout)?;
+    // Validate abs_timeout up front (matching Linux `do_mq_timedsend` ->
+    // `prepare_timeout`, which checks `timespec64_valid` even when nonblocking).
+    let deadline = LinuxTimespec::read_user_opt(abs_timeout)?
+        .map(|ts| ts.to_abs_deadline())
+        .transpose()?;
     let nonblock = (file.get_flags() & flags::O_NONBLOCK) != 0;
     mq_ops.queue.send(msg, nonblock, deadline)
 }
@@ -871,8 +995,8 @@ pub fn sys_mq_timedreceive(
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
 
-    // Check read permission
-    if mq_ops.access_mode == O_WRONLY {
+    // Check read permission (`O_ACCMODE == 3` grants neither read nor write)
+    if mq_ops.access_mode != O_RDONLY && mq_ops.access_mode != O_RDWR {
         return Err(KernelError::BadFd);
     }
 
@@ -881,7 +1005,11 @@ pub fn sys_mq_timedreceive(
         return Err(KernelError::MessageTooLong);
     }
 
-    let deadline = mq_deadline(abs_timeout)?;
+    // Validate abs_timeout up front (matching Linux `do_mq_timedreceive` ->
+    // `prepare_timeout`).
+    let deadline = LinuxTimespec::read_user_opt(abs_timeout)?
+        .map(|ts| ts.to_abs_deadline())
+        .transpose()?;
     let nonblock = (file.get_flags() & flags::O_NONBLOCK) != 0;
     let (data, prio) = mq_ops.queue.receive(nonblock, deadline)?;
     let len = data.len().min(msg_len);
@@ -909,16 +1037,17 @@ pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> Ker
     let file = fget(mqdes)?;
     let mq_ops = mq_of(&file).ok_or(KernelError::BadFd)?;
 
-    let current_pid = crate::task::current::current_pid();
+    let owner = crate::task::pid::current_tgid_pid().ok_or(KernelError::NoProcess)?;
 
     let Some(kind) = kind else {
-        // Remove notification (only if we own it)
+        // Remove notification (only if this thread group owns it; match by
+        // `Arc<Pid>` identity, not numeric PID, to prevent PID-reuse races).
         let removed = {
             let mut msgs = mq_ops.queue.messages.lock();
             if msgs
                 .notify
                 .as_ref()
-                .is_some_and(|n| u64::from(n.owner.nr()) == current_pid)
+                .is_some_and(|n| Arc::ptr_eq(&n.owner, &owner))
             {
                 msgs.notify.take()
             } else {
@@ -932,10 +1061,6 @@ pub fn sys_mq_notify(mqdes: crate::task::Fd, sevp_ptr: UserPtr<SigEvent>) -> Ker
     };
 
     // Check if already registered (Linux do_mq_notify: EBUSY if any owner exists)
-    let owner = u32::try_from(current_pid)
-        .ok()
-        .and_then(|nr| crate::task::pid::find_pid(crate::ns::init_pid_ns(), nr))
-        .ok_or(KernelError::NoProcess)?;
     let mut msgs = mq_ops.queue.messages.lock();
     if msgs.notify.is_some() {
         return Err(KernelError::Busy);
@@ -986,9 +1111,14 @@ pub fn sys_mq_getsetattr(
     newattr_ptr: UserPtr<MqAttr>,
     oldattr_ptr: UserPtr<MqAttr>,
 ) -> KernelResult<()> {
-    // Copy newattr from user before touching the file or queue locks.
+    // Copy and validate `newattr` before touching the file or queue locks
+    // (Linux do_mq_getsetattr: unknown flags outside O_NONBLOCK -> EINVAL).
     let new_attr = if !newattr_ptr.is_null() {
-        Some(newattr_ptr.read()?)
+        let na = newattr_ptr.read()?;
+        if (na.mq_flags & !i64::from(O_NONBLOCK)) != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        Some(na)
     } else {
         None
     };
@@ -1007,4 +1137,22 @@ pub fn sys_mq_getsetattr(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stack_buf_formats_status_line_without_heap() {
+        let mut sb: StackBuf<96> = StackBuf::new();
+        let _ = writeln!(
+            sb,
+            "QSIZE:{:<10} NOTIFY:{:<5} SIGNO:{:<5} NOTIFY_PID:{:<6}",
+            42, 0, 0, 0
+        );
+        let s = core::str::from_utf8(sb.as_bytes()).expect("utf8");
+        assert!(s.starts_with("QSIZE:42 "));
+        assert!(s.ends_with('\n'));
+    }
 }

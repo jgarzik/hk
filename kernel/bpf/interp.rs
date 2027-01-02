@@ -242,31 +242,52 @@ struct Vm<'a, E: Env> {
 }
 
 impl<E: Env> Vm<'_, E> {
+    /// Bounds-checked and Spectre-v1-clamped map table lookup.
+    #[inline]
+    fn map_at(&self, idx: u16) -> Option<&Arc<BpfMap>> {
+        let maps = self.env.maps();
+        let i = idx as usize;
+        if i >= maps.len() {
+            return None;
+        }
+        Some(&maps[crate::util::array_index_nospec(i, maps.len())])
+    }
+
     /// Offset in `r`'s region of `[r + off, + size)`, if inside it
+    /// (Spectre v1 clamped via `array_index_nospec`).
     fn place(&self, r: Reg, off: i16, size: usize, write: bool) -> Result<usize, Fault> {
         let addr = r.v.wrapping_add(i64::from(off) as u64);
         match r.r {
             Region::Ctx => {
-                let len = self.env.ctx().len() as u64;
-                if write && len == 0 {
+                let len = self.env.ctx().len();
+                if (write && len == 0) || size > len || addr > (len - size) as u64 {
                     return Err(Fault::Mem);
                 }
-                match addr.checked_add(size as u64) {
-                    Some(end) if end <= len => Ok(addr as usize),
-                    _ => Err(Fault::Mem),
-                }
+                Ok(crate::util::array_index_nospec(
+                    addr as usize,
+                    len - size + 1,
+                ))
             }
-            Region::Stack => match addr.checked_add(size as u64) {
-                Some(end) if end <= BPF_STACK_SIZE as u64 => Ok(addr as usize),
-                _ => Err(Fault::Mem),
-            },
+            Region::Stack => {
+                if size > BPF_STACK_SIZE || addr > (BPF_STACK_SIZE - size) as u64 {
+                    return Err(Fault::Mem);
+                }
+                Ok(crate::util::array_index_nospec(
+                    addr as usize,
+                    BPF_STACK_SIZE - size + 1,
+                ))
+            }
             Region::MapVal { map, .. } => {
                 let rel = addr.checked_sub(MAP_VAL_BASE).ok_or(Fault::Mem)?;
-                let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
-                match rel.checked_add(size as u64) {
-                    Some(end) if end <= u64::from(m.value_size()) => Ok(rel as usize),
-                    _ => Err(Fault::Mem),
+                let m = self.map_at(map).ok_or(Fault::Mem)?;
+                let vlen = m.value_size() as usize;
+                if size > vlen || rel > (vlen - size) as u64 {
+                    return Err(Fault::Mem);
                 }
+                Ok(crate::util::array_index_nospec(
+                    rel as usize,
+                    vlen - size + 1,
+                ))
             }
             Region::None | Region::MapPtr(_) => Err(Fault::Mem),
         }
@@ -279,7 +300,7 @@ impl<E: Env> Vm<'_, E> {
             Region::Ctx => b[..size].copy_from_slice(&self.env.ctx()[at..at + size]),
             Region::Stack => b[..size].copy_from_slice(&self.stack[at..at + size]),
             Region::MapVal { map, slot } => {
-                let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
+                let m = self.map_at(map).ok_or(Fault::Mem)?;
                 if !m.read_slot(slot, at, &mut b[..size]) {
                     return Err(Fault::Mem);
                 }
@@ -320,7 +341,7 @@ impl<E: Env> Vm<'_, E> {
                 Ok(())
             }
             Region::MapVal { map, slot } => {
-                let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
+                let m = self.map_at(map).ok_or(Fault::Mem)?;
                 if !m.write_slot(slot, at, &b[..size]) {
                     return Err(Fault::Mem);
                 }
@@ -339,7 +360,7 @@ impl<E: Env> Vm<'_, E> {
                 Ok(())
             }
             Region::MapVal { map, slot } => {
-                let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
+                let m = self.map_at(map).ok_or(Fault::Mem)?;
                 if !m.read_slot(slot, at, out) {
                     return Err(Fault::Mem);
                 }
@@ -362,7 +383,7 @@ impl<E: Env> Vm<'_, E> {
                 Ok(())
             }
             Region::MapVal { map, slot } => {
-                let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
+                let m = self.map_at(map).ok_or(Fault::Mem)?;
                 let zeros = [0u8; 256];
                 let mut done = 0;
                 while done < len {
@@ -378,9 +399,8 @@ impl<E: Env> Vm<'_, E> {
         }
     }
 
-    fn alu(&mut self, insn: &BpfInsn) -> Result<(), Fault> {
+    fn alu(&mut self, insn: &BpfInsn, d: usize, s: usize) -> Result<(), Fault> {
         let code = insn.code;
-        let (d, s) = (insn.dst_reg() as usize, insn.src_reg() as usize);
         let w64 = bpf_class(code) == BPF_ALU64;
         let op = bpf_op(code);
         let dst = self.regs[d];
@@ -419,12 +439,11 @@ impl<E: Env> Vm<'_, E> {
         Ok(())
     }
 
-    fn atomic(&mut self, insn: &BpfInsn) -> Result<(), Fault> {
+    fn atomic(&mut self, insn: &BpfInsn, d: usize, s: usize) -> Result<(), Fault> {
         let size = size_bytes(insn.code);
         if size < 4 {
             return Err(Fault::BadInsn);
         }
-        let (d, s) = (insn.dst_reg() as usize, insn.src_reg() as usize);
         let (base, src) = (self.regs[d], self.regs[s]);
         if let Region::MapVal { map, slot } = base.r {
             let at = self.place(base, insn.off, size, true)?;
@@ -442,7 +461,7 @@ impl<E: Env> Vm<'_, E> {
                     _ => return Err(Fault::BadInsn),
                 },
             };
-            let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
+            let m = self.map_at(map).ok_or(Fault::Mem)?;
             let old = m.atomic_slot(slot, at, size, op).ok_or(Fault::Mem)?;
             if insn.imm == BPF_CMPXCHG {
                 self.regs[BPF_REG_0 as usize] = Reg::scalar(old);
@@ -477,11 +496,12 @@ impl<E: Env> Vm<'_, E> {
         Ok(())
     }
 
+    #[inline(never)]
     fn map_lookup_helper(&mut self) -> Result<Reg, Fault> {
         let Region::MapPtr(m_idx) = self.regs[1].r else {
             return Err(Fault::Call);
         };
-        let map = self.env.maps().get(m_idx as usize).ok_or(Fault::Call)?;
+        let map = self.map_at(m_idx).ok_or(Fault::Call)?;
         let klen = map.key_size() as usize;
         if klen > BPF_MAX_KEY_SIZE as usize {
             return Err(Fault::Mem);
@@ -497,11 +517,12 @@ impl<E: Env> Vm<'_, E> {
         })
     }
 
+    #[inline(never)]
     fn map_update_helper(&mut self) -> Result<Reg, Fault> {
         let Region::MapPtr(m_idx) = self.regs[1].r else {
             return Err(Fault::Call);
         };
-        let map = self.env.maps().get(m_idx as usize).ok_or(Fault::Call)?;
+        let map = self.map_at(m_idx).ok_or(Fault::Call)?;
         let klen = map.key_size() as usize;
         let vlen = map.value_size() as usize;
         if klen > BPF_MAX_KEY_SIZE as usize {
@@ -535,11 +556,12 @@ impl<E: Env> Vm<'_, E> {
         }))
     }
 
+    #[inline(never)]
     fn map_delete_helper(&mut self) -> Result<Reg, Fault> {
         let Region::MapPtr(m_idx) = self.regs[1].r else {
             return Err(Fault::Call);
         };
-        let map = self.env.maps().get(m_idx as usize).ok_or(Fault::Call)?;
+        let map = self.map_at(m_idx).ok_or(Fault::Call)?;
         let klen = map.key_size() as usize;
         if klen > BPF_MAX_KEY_SIZE as usize {
             return Err(Fault::Mem);
@@ -552,6 +574,7 @@ impl<E: Env> Vm<'_, E> {
         }))
     }
 
+    #[inline(never)]
     fn skb_load_bytes_helper(&mut self) -> Result<Reg, Fault> {
         if self.regs[1].r != Region::Ctx || self.regs[1].v != 0 {
             return Err(Fault::Call);
@@ -562,16 +585,13 @@ impl<E: Env> Vm<'_, E> {
             return Err(Fault::Call);
         }
         let to = self.regs[3];
+        let pkt_len = self.env.skb_data().map(|pkt| pkt.len());
         let in_bounds = off <= i32::MAX as u32
-            && self.env.skb_data().is_some_and(|pkt| {
-                (off as usize)
-                    .checked_add(len)
-                    .is_some_and(|e| e <= pkt.len())
-            });
+            && pkt_len.is_some_and(|plen| len <= plen && (off as usize) <= plen - len);
         if in_bounds {
-            // Copy from skb_data into `to` (stack or map value).
-            // Cannot borrow self.env and &mut self simultaneously, so handle stack vs map directly.
-            let start = off as usize;
+            // Copy from skb_data into `to` (stack or map value), Spectre v1 clamped.
+            let plen = pkt_len.ok_or(Fault::Call)?;
+            let start = crate::util::array_index_nospec(off as usize, plen - len + 1);
             let at = self.place(to, 0, len, true)?;
             match to.r {
                 Region::Stack => {
@@ -583,7 +603,7 @@ impl<E: Env> Vm<'_, E> {
                 }
                 Region::MapVal { map, slot } => {
                     let pkt = self.env.skb_data().ok_or(Fault::Call)?;
-                    let m = self.env.maps().get(map as usize).ok_or(Fault::Mem)?;
+                    let m = self.map_at(map).ok_or(Fault::Mem)?;
                     let mut at = at;
                     for d in pkt.skip(start).first(len).pieces() {
                         if !m.write_slot(slot, at, d) {
@@ -639,15 +659,21 @@ impl<E: Env> Vm<'_, E> {
             if steps > MAX_STEPS {
                 return Err(Fault::Budget);
             }
-            let insn = prog.get(pc).ok_or(Fault::BadInsn)?;
+            if pc >= prog.len() {
+                return Err(Fault::BadInsn);
+            }
+            pc = crate::util::array_index_nospec(pc, prog.len());
+            let insn = &prog[pc];
             let code = insn.code;
             let (d, s) = (insn.dst_reg() as usize, insn.src_reg() as usize);
             if d >= MAX_BPF_REG || s >= MAX_BPF_REG {
                 return Err(Fault::BadInsn);
             }
+            let d = crate::util::array_index_nospec(d, MAX_BPF_REG);
+            let s = crate::util::array_index_nospec(s, MAX_BPF_REG);
             pc += 1;
             match bpf_class(code) {
-                BPF_ALU | BPF_ALU64 => self.alu(insn)?,
+                BPF_ALU | BPF_ALU64 => self.alu(insn, d, s)?,
                 BPF_LDX => {
                     let size = size_bytes(code);
                     let mut v = self.read(self.regs[s], insn.off, size)?;
@@ -669,9 +695,13 @@ impl<E: Env> Vm<'_, E> {
                     let v = self.regs[s];
                     self.write(self.regs[d], insn.off, size_bytes(code), v)?;
                 }
-                BPF_STX if bpf_mode(code) == BPF_ATOMIC => self.atomic(insn)?,
+                BPF_STX if bpf_mode(code) == BPF_ATOMIC => self.atomic(insn, d, s)?,
                 BPF_LD if code == BPF_LD | BPF_IMM | BPF_DW => {
-                    let hi = prog.get(pc).ok_or(Fault::BadInsn)?;
+                    if pc >= prog.len() {
+                        return Err(Fault::BadInsn);
+                    }
+                    pc = crate::util::array_index_nospec(pc, prog.len());
+                    let hi = &prog[pc];
                     self.regs[d] = match s as u8 {
                         0 => {
                             let v = u64::from(hi.imm as u32) << 32 | u64::from(insn.imm as u32);
@@ -682,6 +712,10 @@ impl<E: Env> Vm<'_, E> {
                             if (idx as usize) >= self.env.maps().len() {
                                 return Err(Fault::Mem);
                             }
+                            let idx = crate::util::array_index_nospec(
+                                idx as usize,
+                                self.env.maps().len(),
+                            ) as u16;
                             Reg {
                                 v: MAP_PTR_BASE + u64::from(idx),
                                 r: Region::MapPtr(idx),
@@ -689,7 +723,11 @@ impl<E: Env> Vm<'_, E> {
                         }
                         BPF_PSEUDO_MAP_VALUE => {
                             let idx = u16::try_from(insn.imm).map_err(|_| Fault::Mem)?;
-                            let m = self.env.maps().get(idx as usize).ok_or(Fault::Mem)?;
+                            let m = self.map_at(idx).ok_or(Fault::Mem)?;
+                            let idx = crate::util::array_index_nospec(
+                                idx as usize,
+                                self.env.maps().len(),
+                            ) as u16;
                             if m.map_type() != super::map::BPF_MAP_TYPE_ARRAY
                                 || m.max_entries() != 1
                             {

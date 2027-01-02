@@ -9,12 +9,14 @@
 //! This module manages the per-task keyring references and provides
 //! functions to resolve special keyring IDs to actual key serials.
 
-use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::sync::Arc;
+use core::fmt::Write as _;
 
 use crate::task::Task;
 use crate::util::error::KernelError;
+use crate::util::kmem::KVec;
+use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 
 use super::key::{
     ANON_SESSION_KEYRING_PERM, KEYRING_DEFAULT_PERM, Key, KeyPerm, KeyRef, KeySerial,
@@ -26,7 +28,7 @@ use super::{
     KEY_SPEC_SESSION_KEYRING, KEY_SPEC_THREAD_KEYRING, KEY_SPEC_USER_KEYRING,
     KEY_SPEC_USER_SESSION_KEYRING,
 };
-use super::{alloc_key, alloc_key_nofail, lookup_key, register_key};
+use super::{alloc_key, lookup_key, register_key};
 
 /// Per-task keyrings (Linux cred->thread/process/session_keyring): the
 /// task holds a reference to each
@@ -51,9 +53,10 @@ impl TaskKeyrings {
 }
 
 /// Per-user keyring tracking (Linux key_user_keyring_mutex, a sleeping
-/// lock: a keyring is created under it)
-static USER_KEYRINGS: crate::sync::Mutex<BTreeMap<u32, UserKeyrings>> =
-    crate::sync::Mutex::new(BTreeMap::new());
+/// lock: a keyring is created under it). Uses `RbTree` with pre-allocated
+/// reservations so lookup/insert is fallible and never panics on OOM.
+static USER_KEYRINGS: crate::sync::Mutex<RbTree<u32, UserKeyrings>> =
+    crate::sync::Mutex::new(RbTree::new());
 
 /// Serializes named session keyring lookup and creation in
 /// `join_session_keyring` (Linux keyring_name_lock, sleeping)
@@ -83,17 +86,12 @@ fn set_task_keyrings(t: &Task, keyrings: TaskKeyrings) {
 
 /// The keyrings of a new task (Linux copy_creds): the session keyring
 /// always; the process keyring only for a thread of the same process;
-/// a thread keyring of its own for a thread whose creator has one
-pub fn fork_keyrings(parent: &TaskKeyrings, thread: bool, uid: u32, gid: u32) -> TaskKeyrings {
+/// thread keyring is always NULL (created lazily on demand).
+pub fn fork_keyrings(parent: &TaskKeyrings, thread: bool) -> TaskKeyrings {
     TaskKeyrings {
         session_keyring: parent.session_keyring.clone(),
         process_keyring: parent.process_keyring.clone().filter(|_| thread),
-        // Linux copy_creds can fail here; do_clone cannot yet
-        thread_keyring: (thread && parent.thread_keyring.is_some()).then(|| {
-            let k = alloc_key_nofail(|s| keyring_key(s, "_tid", uid, gid));
-            publish_keyring(&k);
-            k
-        }),
+        thread_keyring: None,
     }
 }
 
@@ -106,38 +104,55 @@ pub fn exec_keyrings(t: &Task) {
     set_task_keyrings(t, k);
 }
 
-/// Create a new keyring with explicit permissions
+/// Release all task keyring references in `do_exit` (thread context) so
+/// quota is returned before the parent's `wait4` returns and `Key::drop`
+/// never runs in RCU teardown.
+pub fn exit_keyrings(t: &Task) {
+    set_task_keyrings(t, TaskKeyrings::new());
+}
+
+/// Allocate a `String` copy of `s` fallibly (`ENOMEM` on OOM).
+fn try_string(s: &str) -> Result<String, KernelError> {
+    let bytes = crate::util::kmem::try_to_vec(s.as_bytes())?;
+    String::from_utf8(bytes).map_err(|_| KernelError::InvalidArgument)
+}
+
+/// Format `"<prefix><uid>"` fallibly for `_uid.<uid>` / `_uid_ses.<uid>`.
+fn try_uid_name(prefix: &str, uid: u32) -> Result<String, KernelError> {
+    let mut buf = KVec::try_with_capacity(prefix.len() + 12)?;
+    struct W<'a>(&'a mut KVec<u8>);
+    impl core::fmt::Write for W<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            self.0
+                .try_extend_from_slice(s.as_bytes())
+                .map_err(|_| core::fmt::Error)
+        }
+    }
+    if write!(W(&mut buf), "{prefix}{uid}").is_err() {
+        return Err(KernelError::OutOfMemory);
+    }
+    String::from_utf8(buf.into_vec()).map_err(|_| KernelError::InvalidArgument)
+}
+
+/// Create a new keyring with explicit permissions, charging `uid`'s key quota
+/// (`KEY_ALLOC_IN_QUOTA`) so special and session keyrings cannot bypass quota.
 fn create_keyring_perm(
     description: &str,
     uid: u32,
     gid: u32,
     perm: KeyPerm,
 ) -> Result<Arc<Key>, KernelError> {
-    let key = alloc_key(|s| keyring_key_perm(s, description, uid, gid, perm))?;
+    let desc = try_string(description)?;
+    let charge = desc.len() + 1;
+    super::key_user_charge(uid, charge)?;
+    let key = alloc_key(|s| {
+        let key = Key::new(s, keyring_key_type(), desc, uid, gid, perm);
+        key.set_quota(uid, charge);
+        key
+    })
+    .inspect_err(|_| super::key_user_uncharge(uid, charge))?;
     publish_keyring(&key);
     Ok(key)
-}
-
-/// A new keyring with `serial`, not yet registered
-fn keyring_key(serial: KeySerial, description: &str, uid: u32, gid: u32) -> Key {
-    keyring_key_perm(serial, description, uid, gid, KEYRING_DEFAULT_PERM)
-}
-
-fn keyring_key_perm(
-    serial: KeySerial,
-    description: &str,
-    uid: u32,
-    gid: u32,
-    perm: KeyPerm,
-) -> Key {
-    Key::new(
-        serial,
-        keyring_key_type(),
-        String::from(description),
-        uid,
-        gid,
-        perm,
-    )
 }
 
 /// Instantiate and register a new keyring
@@ -157,32 +172,60 @@ fn live(slot: &Option<Arc<Key>>) -> Option<Arc<Key>> {
 /// Look up or create both `_uid.<uid>` and `_uid_ses.<uid>` for `uid`,
 /// linking `_uid.<uid>` into `_uid_ses.<uid>` (Linux
 /// `look_up_user_keyrings`). Always creates both regardless of
-/// `KEY_LOOKUP_CREATE`.
+/// `KEY_LOOKUP_CREATE`. Commits new slots only after linking succeeds so
+/// an `ENOMEM` cannot leave `_uid.<uid>` permanently unlinked.
 fn look_up_user_keyrings(uid: u32) -> Result<(Arc<Key>, Arc<Key>), KernelError> {
-    let mut users = USER_KEYRINGS.lock();
-    let entry = users.entry(uid).or_default();
-    let mut created = false;
-    let uid_kr = if let Some(k) = live(&entry.user_keyring) {
-        k
+    let users = USER_KEYRINGS.lock();
+    if let Some(entry) = users.get(&uid)
+        && let (Some(u), Some(s)) = (live(&entry.user_keyring), live(&entry.user_session_keyring))
+    {
+        return Ok((u, s));
+    }
+    let need_node = users.get(&uid).is_none();
+    drop(users);
+
+    let spare = if need_node {
+        Some(RbTreeNodeReservation::new()?)
     } else {
-        let name = alloc::format!("_uid.{uid}");
-        let k = create_keyring_perm(&name, uid, u32::MAX, USER_KEYRING_PERM)?;
-        drop(entry.user_keyring.replace(k.clone()));
-        created = true;
-        k
+        None
     };
-    let ses_kr = if let Some(k) = live(&entry.user_session_keyring) {
-        k
-    } else {
-        let name = alloc::format!("_uid_ses.{uid}");
-        let k = create_keyring_perm(&name, uid, u32::MAX, USER_KEYRING_PERM)?;
-        drop(entry.user_session_keyring.replace(k.clone()));
-        created = true;
-        k
+
+    let mut users = USER_KEYRINGS.lock();
+    if let Some(node) = spare
+        && users.get(&uid).is_none()
+    {
+        let old = users.insert(node.into_node(uid, UserKeyrings::default()));
+        debug_assert!(old.is_none());
+    }
+    let entry = users
+        .get_mut(&uid)
+        .expect("look_up_user_keyrings: entry present");
+    let existing_uid = live(&entry.user_keyring);
+    let existing_ses = live(&entry.user_session_keyring);
+    let created = existing_uid.is_none() || existing_ses.is_none();
+
+    let uid_kr = match existing_uid {
+        Some(k) => k,
+        None => {
+            let name = try_uid_name("_uid.", uid)?;
+            create_keyring_perm(&name, uid, u32::MAX, USER_KEYRING_PERM)?
+        }
+    };
+    let ses_kr = match existing_ses {
+        Some(k) => k,
+        None => {
+            let name = try_uid_name("_uid_ses.", uid)?;
+            create_keyring_perm(&name, uid, u32::MAX, USER_KEYRING_PERM)?
+        }
     };
     if created {
         keyring_link(&ses_kr, &uid_kr)?;
     }
+    let old_u = entry.user_keyring.replace(uid_kr.clone());
+    let old_s = entry.user_session_keyring.replace(ses_kr.clone());
+    drop(users);
+    drop(old_u);
+    drop(old_s);
     Ok((uid_kr, ses_kr))
 }
 
@@ -378,7 +421,8 @@ fn possessed(key: &Key, t: &Task) -> bool {
 /// Search task `t`'s thread, process and session keyrings (falling back
 /// to the user-session keyring when no session keyring is installed),
 /// each one possessed, for a key (Linux `search_cred_keyrings_rcu`).
-/// Priority: found > searchable miss (`NoKey`) > permission/revoked error.
+/// Priority: found > revoked (`EKEYREVOKED`) > searchable miss (`ENOKEY`)
+/// > permission error (`EACCES`).
 pub fn search_process_keyrings(
     type_name: &str,
     description: &str,
@@ -387,6 +431,7 @@ pub fn search_process_keyrings(
     let k = get_task_keyrings(t);
     let session = live(&k.session_keyring)
         .or_else(|| get_user_session_keyring(crate::task::current_uid().raw()));
+    let mut saw_revoked = false;
     let mut saw_miss = false;
     let mut other_err = None;
     for r in [live(&k.thread_keyring), live(&k.process_keyring), session]
@@ -395,11 +440,14 @@ pub fn search_process_keyrings(
     {
         match r.keyring_search_recursive(true, type_name, description) {
             Ok(found) => return Ok(found),
+            Err(KernelError::KeyRevoked) => saw_revoked = true,
             Err(KernelError::NoKey) => saw_miss = true,
             Err(e) => other_err = Some(e),
         }
     }
-    if saw_miss {
+    if saw_revoked {
+        Err(KernelError::KeyRevoked)
+    } else if saw_miss {
         Err(KernelError::NoKey)
     } else if let Some(e) = other_err {
         Err(e)

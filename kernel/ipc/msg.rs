@@ -9,7 +9,6 @@ use crate::util::kalloc::{try_arc, try_box};
 use crate::util::list::{BoxList, Link};
 use alloc::boxed::Box;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::ipc::util::{
@@ -33,6 +32,8 @@ use crate::util::error::{KernelError, KernelResult};
 const MSG_NOERROR: i32 = 0o10000;
 /// Receive any message except specified type
 const MSG_EXCEPT: i32 = 0o20000;
+/// Non-destructive copy of message by index (Linux `CONFIG_CHECKPOINT_RESTORE`)
+const MSG_COPY: i32 = 0o40000;
 
 /// msgctl commands
 const MSG_STAT: i32 = 11;
@@ -180,6 +181,9 @@ impl MsgQueue {
     ) -> KernelResult<Option<Box<MsgMsg>>> {
         let (msg, old_pid) = {
             let mut q = self.q.lock();
+            if self.perm.is_deleted() {
+                return Err(KernelError::IdentifierRemoved);
+            }
             let mut found = q.list.iter().filter(|m| search.test(m.mtype));
             // min_by_key keeps the first of equal keys
             let m = match search {
@@ -236,7 +240,10 @@ impl MsgQueue {
     /// A message of `len` bytes fits (Linux msg_fits_inqueue): qbytes
     /// bounds the bytes and also the number of messages
     fn fits(q: &MsgState, len: usize) -> bool {
-        q.cbytes + len as u64 <= q.qbytes && q.qnum < q.qbytes
+        q.cbytes
+            .checked_add(len as u64)
+            .is_some_and(|n| n <= q.qbytes)
+            && q.qnum < q.qbytes
     }
 
     /// One message of `bytes` added (> 0) or removed (< 0): update the
@@ -329,7 +336,7 @@ pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> 
     }
 
     // Read message data
-    let mut mtext = vec![0u8; msgsz];
+    let mut mtext = crate::util::kmem::try_vec(msgsz, 0u8)?;
     if msgsz > 0 {
         let data_ptr = msgp.addr() + 8; // Skip mtype (i64 = 8 bytes)
         copy_from_user(&mut mtext, data_ptr, msgsz)?;
@@ -363,6 +370,11 @@ pub fn sys_msgsnd(msqid: i32, msgp: UserPtr<i64>, msgsz: usize, msgflg: i32) -> 
             .waitq
             .wait_event_interruptible(room)
             .map_err(|_| KernelError::RestartNoHand)?;
+        // Check removal before rechecking permissions (Linux do_msgsnd: EIDRM
+        // takes precedence over EACCES if the queue was removed while sleeping).
+        if queue.perm.is_deleted() {
+            return Err(KernelError::IdentifierRemoved);
+        }
         // Permissions may have changed while it slept (Linux rechecks)
         crate::task::with_current_cred(|cred| ipc_checkperm(&queue.perm, IPC_PERM_WRITE, cred))?;
     }
@@ -383,6 +395,13 @@ pub fn sys_msgrcv(
     // Linux do_msgrcv: a negative id or size (as a long) is EINVAL
     if msqid < 0 || (msgsz as i64) < 0 {
         return Err(KernelError::InvalidArgument);
+    }
+    // Linux do_msgrcv: MSG_COPY requires IPC_NOWAIT and forbids MSG_EXCEPT.
+    if msgflg & MSG_COPY != 0 {
+        if msgflg & IPC_NOWAIT == 0 || msgflg & MSG_EXCEPT != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        return Err(KernelError::NotImplemented);
     }
     let ns = current_ipc_ns();
 
@@ -561,6 +580,7 @@ mod tests {
     use crate::task::{CAP_SYS_ADMIN, CAP_SYS_RESOURCE, KernelCap};
     use crate::uaccess::UserMem;
     use crate::util::pod::IntoBytes;
+    use alloc::vec;
 
     fn make_queue(ns: &Arc<IpcNamespace>, key: i32, mode: u16, cred: &Cred) -> Arc<MsgQueue> {
         Arc::new(MsgQueue {
@@ -782,5 +802,34 @@ mod tests {
         // CAP_SYS_ADMIN can remove another user's queue.
         assert_eq!(msgctl_in(&ns, id, IPC_RMID, UserPtr::new(0), &admin), Ok(0));
         assert!(ns.msg_ids().find_by_id(id).is_none());
+    }
+
+    #[test]
+    fn msg_fits_checked_add_and_take_msg_deleted() {
+        let mut st = MsgState::default();
+        st.qbytes = u64::MAX;
+        st.cbytes = u64::MAX - 4;
+        assert!(!MsgQueue::fits(&st, 8));
+        assert!(MsgQueue::fits(&st, 4));
+
+        let ns = Arc::new(IpcNamespace::new_init());
+        let owner = Cred::new(Uid::new(1000), Gid::new(1000));
+        let q = make_queue(&ns, IPC_PRIVATE, 0o600, &owner);
+        let id = ns
+            .msg_ids()
+            .alloc_id(q.clone(), ns.msg_ctlmni)
+            .expect("alloc");
+        let m = Box::new(MsgMsg {
+            link: Link::new(),
+            mtype: 1,
+            mtext: vec![b'x'; 4],
+        });
+        assert!(q.try_send(m, None).expect("send").is_none());
+        // Once removed, take_msg must observe EIDRM even before destroy() drains q.list.
+        assert!(ns.msg_ids().remove(id).is_some());
+        assert_eq!(
+            q.take_msg(Search::new(0, 0), 16, false, None).err(),
+            Some(KernelError::IdentifierRemoved)
+        );
     }
 }

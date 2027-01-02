@@ -211,6 +211,7 @@ struct UnpublishedTask {
     pid: Option<crate::task::pid::NewPid>,
     nproc: Option<NprocCharge>,
     cgroup: Option<crate::cgroup::ForkCg>,
+    into_cgroup: Option<Arc<crate::cgroup::Cgroup>>,
     pidfd: Option<(crate::task::fdtable::UnusedFd, crate::fs::FileRef)>,
     fs: Option<crate::fs::fsstruct::ForkFs>,
     files: Option<Arc<crate::task::fdtable::Files>>,
@@ -229,6 +230,7 @@ impl UnpublishedTask {
             pid: None,
             nproc: None,
             cgroup: None,
+            into_cgroup: None,
             pidfd: None,
             fs: None,
             files: None,
@@ -704,8 +706,9 @@ fn clone_flags_ok(config: &CloneConfig, me: &Cur) -> KernelResult<()> {
     if flags & CLONE_PARENT != 0 && me.signal().is_some_and(|s| s.unkillable()) {
         return Err(KernelError::InvalidArgument);
     }
-    // A thread stays in its group's pid namespace: CLONE_THREAD with
-    // CLONE_NEWPID or CLONE_NEWUSER, or after an unshare(CLONE_NEWPID)
+    // A thread stays in its group's pid and user namespaces: reject
+    // CLONE_THREAD with CLONE_NEWPID or CLONE_NEWUSER, or after
+    // unshare(CLONE_NEWPID) (Linux copy_process).
     if flags & CLONE_THREAD != 0 {
         let for_children = me.nsproxy().map(|ns| Arc::as_ptr(ns.pid_ns.passive()));
         let own: *const crate::ns::PidNamespace = me.pid_ns();
@@ -901,12 +904,7 @@ fn fork_creds(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<NprocCharge> {
     }
     // Its keyrings, made before it is visible
     let parent_keys = me.keyrings.lock().clone();
-    let keys = crate::keys::keyring::fork_keyrings(
-        &parent_keys,
-        flags & CLONE_THREAD != 0,
-        parent_cred.fsuid.raw(),
-        parent_cred.fsgid.raw(),
-    );
+    let keys = crate::keys::keyring::fork_keyrings(&parent_keys, flags & CLONE_THREAD != 0);
     *t.keyrings.get_mut() = keys;
     // Every task, threads included, is charged to its real uid until
     // it is released
@@ -1114,8 +1112,21 @@ fn copy_fork_resources(guard: &mut UnpublishedTask, config: &CloneConfig) -> Ker
         delay,
     });
     copy_mm(guard.task_mut(), &me, config.flags)?;
+    // Resolve CLONE_INTO_CGROUP before fork_nsproxy so CLONE_NEWCGROUP roots
+    // the new cgroup namespace at the target cgroup (Linux ef2c41cf38a7).
+    let into_cgroup = if config.flags & CLONE_INTO_CGROUP != 0 {
+        Some(crate::cgroup::cgroupfs::cgroup_from_fd(config.cgroup_fd)?)
+    } else {
+        None
+    };
     let child_user_ns = guard.task().cred_arc().user_ns();
-    let child_ns = crate::ns::fork_nsproxy(config.flags, &child_user_ns, guard.fs_ref())?;
+    let child_ns = crate::ns::fork_nsproxy(
+        config.flags,
+        &child_user_ns,
+        guard.fs_ref(),
+        into_cgroup.as_ref(),
+    )?;
+    guard.into_cgroup = into_cgroup;
     if let Some(inner) = guard.task_mut().inner.get_mut() {
         inner.user_ns = Some(crate::ns::NsActive::new_initial(child_user_ns));
     }
@@ -1177,9 +1188,17 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
     use crate::task::clone_flags::*;
     match spec {
         CopySpec::Idle { .. } => Ok(false),
-        CopySpec::Kthread { .. } | CopySpec::Umh { .. } => {
+        CopySpec::Kthread { .. } => {
             let pid = crate::task::pid::alloc_pid(crate::ns::init_pid_ns())?;
             guard.assign_pid(pid, false);
+            Ok(false)
+        }
+        CopySpec::Umh { .. } => {
+            let pid = crate::task::pid::alloc_pid(crate::ns::init_pid_ns())?;
+            guard.assign_pid(pid, false);
+            if let Some(fc) = crate::cgroup::can_fork_root() {
+                guard.set_cgroup(fc);
+            }
             Ok(false)
         }
         CopySpec::InitUser(_) => {
@@ -1191,6 +1210,9 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
                 },
             )?;
             guard.assign_pid(pid, false);
+            if let Some(fc) = crate::cgroup::can_fork_root() {
+                guard.set_cgroup(fc);
+            }
             Ok(true)
         }
         CopySpec::Fork { config, .. } => {
@@ -1208,12 +1230,8 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
                 let (fd, file) = clone_pidfd(thread_pid, is_thread, config.pidfd_ptr)?;
                 guard.set_pidfd(fd, file);
             }
-            let into_cgroup = if config.flags & CLONE_INTO_CGROUP != 0 {
-                Some(crate::cgroup::cgroupfs::cgroup_from_fd(config.cgroup_fd)?)
-            } else {
-                None
-            };
-            if let Some(fc) = crate::cgroup::can_fork(into_cgroup)? {
+            let into_cgroup = guard.into_cgroup.take();
+            if let Some(fc) = crate::cgroup::can_fork(into_cgroup, is_thread)? {
                 guard.set_cgroup(fc);
             }
             Ok(is_init)
@@ -1739,6 +1757,31 @@ pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
 
     // Validate clone3-specific constraints
 
+    // Reject CSIGNAL bits (0x00..=0xff, including unsupported CLONE_NEWTIME),
+    // legacy CLONE_DETACHED, and any unknown flag bits (Linux clone3_args_valid).
+    const CLONE3_VALID_FLAGS: u64 = super::clone_flags::CLONE_VM
+        | super::clone_flags::CLONE_FS
+        | super::clone_flags::CLONE_FILES
+        | super::clone_flags::CLONE_SIGHAND
+        | super::clone_flags::CLONE_PIDFD
+        | super::clone_flags::CLONE_PTRACE
+        | super::clone_flags::CLONE_VFORK
+        | super::clone_flags::CLONE_PARENT
+        | super::clone_flags::CLONE_THREAD
+        | super::clone_flags::CLONE_SYSVSEM
+        | super::clone_flags::CLONE_SETTLS
+        | super::clone_flags::CLONE_PARENT_SETTID
+        | super::clone_flags::CLONE_CHILD_CLEARTID
+        | super::clone_flags::CLONE_UNTRACED
+        | super::clone_flags::CLONE_CHILD_SETTID
+        | super::clone_flags::CLONE_IO
+        | super::clone_flags::CLONE_CLEAR_SIGHAND
+        | super::clone_flags::CLONE_INTO_CGROUP
+        | crate::ns::CLONE_NS_FLAGS;
+    if args.flags & !CLONE3_VALID_FLAGS != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+
     // exit_signal: CSIGNAL bits only, then a signal or 0 (Linux
     // copy_clone_args_from_user, clone3_args_valid: valid_signal)
     if (args.exit_signal & !CSIGNAL) != 0 || args.exit_signal > u64::from(crate::signal::NSIG) {
@@ -1747,9 +1790,9 @@ pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
     // 0..=NSIG: fits the CSIGNAL byte
     let exit_signal = crate::signal::ExitSignal::csignal(args.exit_signal as u8);
 
-    // CLONE_INTO_CGROUP requires cgroup fd and VER2 size
+    // CLONE_INTO_CGROUP requires cgroup fd in 0..=i32::MAX and VER2 size
     let cgroup_fd = if (args.flags & super::clone_flags::CLONE_INTO_CGROUP) != 0 {
-        if size < CLONE_ARGS_SIZE_VER2 as u64 {
+        if size < CLONE_ARGS_SIZE_VER2 as u64 || args.cgroup > i32::MAX as u64 {
             return Err(KernelError::InvalidArgument);
         }
         args.cgroup as i32

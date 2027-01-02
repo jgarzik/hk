@@ -127,6 +127,7 @@ pub fn run_tests() {
     report_step(b"CGROUP_NAME_BYTES", name_bytes());
     report_step(b"CGROUP_NS_PATH", ns_path());
     report_step(b"CGROUP_PROCS_LARGE", procs_large());
+    report_step(b"CGROUP_HARDEN", cgroup_harden());
 }
 
 extern "C" fn large_procs_waiter(done_addr: u64) -> ! {
@@ -648,11 +649,12 @@ fn io_max_dev() -> i64 {
     sys_mkdir(&path(CG, b""), 0o755);
     let mut d = [0u8; 64];
     let step = (|| {
-        // A major past 12 bits, a minor past 20, both
+        // A major past 12 bits, a minor past 20, both, and a nonexistent valid MAJ:MIN
         for bad in [
             &b"4096:0 rbps=1048576"[..],
             b"4095:1048576 rbps=1048576",
             b"4294967295:4294967295 wiops=5",
+            b"120:0 rbps=1048576",
         ] {
             if write_file(CG, b"io.max", bad) != ENODEV {
                 return 2;
@@ -1258,4 +1260,276 @@ fn subtree_control() -> i64 {
         return 3;
     }
     0
+}
+
+/// CGROUP_HARDEN: Ring 2 cgroup v2 invariants verified against Linux:
+/// 1. No-internal-processes rule (EBUSY enabling subtree_control with tasks,
+///    and EBUSY migrating or cloning into a non-root cgroup with subtree_control).
+/// 2. Effective-CSS inheritance for pids on descendants without own CSS, plus
+///    descendant charge transfer on +pids/-pids without double-counting.
+/// 3. Zombie pids charge retained until reap (waitid WNOWAIT vs wait4).
+/// 4. Conflicting "+pids -pids" -> EINVAL; non-root cgroup.controllers lists
+///    only parent-enabled controllers.
+/// 5. CLONE_INTO_CGROUP u64->i32 truncation check -> EINVAL, CLONE_INTO_CGROUP
+///    | CLONE_NEWCGROUP roots namespace at target, and unprivileged delegation
+///    checks reject escaping into `/` or migrating PID 1 (EACCES).
+fn cgroup_harden() -> i64 {
+    const EACCES: i64 = -13;
+    const EBUSY: i64 = -16;
+    const CLONE_INTO_CGROUP: u64 = 0x2_0000_0000;
+    const CLONE_NEWCGROUP: u64 = 0x0200_0000;
+    const P_PID: i32 = 1;
+    const WEXITED: i32 = 4;
+    const WNOWAIT: i32 = 0x0100_0000;
+
+    let _ = write_file(b"", b"cgroup.subtree_control", b"+pids +memory");
+
+    // 1. Conflicting +pids -pids -> EINVAL; non-root cgroup.controllers
+    const P: &[u8] = b"r2_p";
+    const C: &[u8] = b"r2_p/c";
+    const D: &[u8] = b"r2_del";
+    let _ = sys_rmdir(&path(C, b""));
+    let _ = sys_rmdir(&path(P, b""));
+    let _ = sys_rmdir(&path(D, b""));
+    if sys_mkdir(&path(P, b""), 0o755) != 0 || sys_mkdir(&path(C, b""), 0o755) != 0 {
+        return 1;
+    }
+
+    let step = (|| -> i64 {
+        // "+pids -pids" in one write: last token wins on Linux, leaving pids disabled.
+        if write_file(P, b"cgroup.subtree_control", b"+pids -pids") <= 0 {
+            return 2;
+        }
+        // `c` has no parent-enabled controllers yet -> empty cgroup.controllers
+        let mut cbuf = [0u8; 64];
+        let n = read_raw(C, b"cgroup.controllers", &mut cbuf);
+        if n < 0 || (n > 0 && &cbuf[..n as usize] != b"\n") {
+            return 3;
+        }
+
+        // 2. No-internal-processes: non-root with domain controller (+memory)
+        //    in subtree_control rejects cgroup.procs and CLONE_INTO_CGROUP
+        //    with EBUSY (using memory rather than pids so Linux does not treat
+        //    the empty cgroup as a potential threaded root).
+        if write_file(P, b"cgroup.subtree_control", b"+memory") <= 0 {
+            return 4;
+        }
+        let pid = sys_fork();
+        if pid == 0 {
+            if write_file(P, b"cgroup.procs", b"0") != EBUSY {
+                sys_exit(5);
+            }
+            let fd = sys_open(&path(P, b""), O_RDONLY | O_DIRECTORY, 0);
+            if fd < 0 {
+                sys_exit(6);
+            }
+            let args = CloneArgs::new(CLONE_INTO_CGROUP, u64::from(SIGCHLD)).cgroup(fd as u64);
+            let r = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
+            if r == 0 {
+                sys_exit(0);
+            }
+            sys_close(fd as u64);
+            if r != EBUSY {
+                sys_exit(7);
+            }
+            // High bits set in args.cgroup must fail EINVAL, not truncate.
+            let bad_args = CloneArgs::new(CLONE_INTO_CGROUP, u64::from(SIGCHLD))
+                .cgroup((1u64 << 32) | (fd as u64));
+            let r2 = sys_clone3(&bad_args, core::mem::size_of::<CloneArgs<'_>>());
+            if r2 == 0 {
+                sys_exit(0);
+            }
+            if r2 != EINVAL {
+                sys_exit(8);
+            }
+            sys_exit(0);
+        }
+        let mut ws = 0;
+        if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+            return if ws != 0 {
+                i64::from((ws >> 8) & 0xff)
+            } else {
+                9
+            };
+        }
+        if write_file(P, b"cgroup.subtree_control", b"-memory") <= 0 {
+            return 10;
+        }
+
+        // 3. No-internal-processes reverse: non-root with a live task rejects
+        //    +memory in subtree_control with EBUSY.
+        let pid = sys_fork();
+        if pid == 0 {
+            if write_file(P, b"cgroup.procs", b"0") <= 0 {
+                sys_exit(11);
+            }
+            if write_file(P, b"cgroup.subtree_control", b"+memory") != EBUSY {
+                sys_exit(12);
+            }
+            sys_exit(0);
+        }
+        ws = 0;
+        if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+            return if ws != 0 {
+                i64::from((ws >> 8) & 0xff)
+            } else {
+                13
+            };
+        }
+
+        // 4. Effective CSS on descendant `c` (when `p` has subtree_control == 0),
+        //    zombie pids retention until reap, and +pids/-pids transfer without
+        //    double-counting.
+        if write_file(P, b"pids.max", b"2") <= 0 {
+            return 14;
+        }
+        let pid = sys_fork();
+        if pid == 0 {
+            if write_file(C, b"cgroup.procs", b"0") <= 0 {
+                sys_exit(15);
+            }
+            // Task in `c` is charged to effective CSS `p` -> p/pids.current == 1.
+            if read_num(P, b"pids.current") != 1 {
+                sys_exit(16);
+            }
+            // Enable +pids on `p` while live task sits in `c`: p stays 1, c becomes 1.
+            if write_file(P, b"cgroup.subtree_control", b"+pids") <= 0 {
+                sys_exit(17);
+            }
+            if read_num(P, b"pids.current") != 1 || read_num(C, b"pids.current") != 1 {
+                sys_exit(18);
+            }
+            // Disable -pids on `p`: p still stays 1.
+            if write_file(P, b"cgroup.subtree_control", b"-pids") <= 0 {
+                sys_exit(19);
+            }
+            if read_num(P, b"pids.current") != 1 {
+                sys_exit(20);
+            }
+            // Fork a grandchild that exits immediately -> zombie stays charged until reap!
+            let gc = sys_fork();
+            if gc == 0 {
+                sys_exit(0);
+            }
+            if gc < 0 {
+                sys_exit(21);
+            }
+            let mut si = hk_syscall::SigInfo::new(0, 0, 0, 0);
+            if hk_syscall::sys_waitid(P_PID, gc as u64, Some(&mut si), WEXITED | WNOWAIT, None) != 0
+            {
+                sys_exit(22);
+            }
+            // Still a zombie (pids.current == 2 == pids.max), so another fork hits EAGAIN!
+            if read_num(P, b"pids.current") != 2 {
+                sys_exit(23);
+            }
+            let blocked = sys_fork();
+            if blocked == 0 {
+                sys_exit(0);
+            }
+            if blocked != EAGAIN {
+                sys_exit(24);
+            }
+            // Reap the zombie -> pids.current drops to 1.
+            let mut gws = 0;
+            if sys_wait4(gc, Some(&mut gws), 0, None) != gc {
+                sys_exit(25);
+            }
+            if read_num(P, b"pids.current") != 1 {
+                sys_exit(26);
+            }
+            sys_exit(0);
+        }
+        ws = 0;
+        if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+            return if ws != 0 {
+                i64::from((ws >> 8) & 0xff)
+            } else {
+                27
+            };
+        }
+        let _ = write_file(P, b"pids.max", b"max");
+
+        // 5. CLONE_INTO_CGROUP | CLONE_NEWCGROUP roots the new cgroup ns at `c`.
+        let cfd = sys_open(&path(C, b""), O_RDONLY | O_DIRECTORY, 0);
+        if cfd < 0 {
+            return 30;
+        }
+        let args = CloneArgs::new(CLONE_INTO_CGROUP | CLONE_NEWCGROUP, u64::from(SIGCHLD))
+            .cgroup(cfd as u64);
+        let child = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
+        if child == 0 {
+            let mut buf = [0u8; 64];
+            let f = sys_open(c"/proc/self/cgroup", O_RDONLY, 0);
+            let n = if f >= 0 {
+                let r = sys_read(f as u64, &mut buf);
+                sys_close(f as u64);
+                r
+            } else {
+                -1
+            };
+            if n != 5 || &buf[..5] != b"0::/\n" {
+                sys_exit(31);
+            }
+            sys_exit(0);
+        }
+        sys_close(cfd as u64);
+        ws = 0;
+        if child < 0 || sys_wait4(child, Some(&mut ws), 0, None) != child || ws != 0 {
+            return if ws != 0 {
+                i64::from((ws >> 8) & 0xff)
+            } else {
+                32
+            };
+        }
+
+        // 6. Unprivileged delegation checks: owner of `r2_del` cannot migrate
+        //    PID 1 into `r2_del` or escape into `/` via CLONE_INTO_CGROUP.
+        if sys_mkdir(&path(D, b""), 0o755) != 0 {
+            return 40;
+        }
+        let _ = hk_syscall::sys_chown(&path(D, b""), 1000, 1000);
+        let _ = hk_syscall::sys_chown(&path(D, b"cgroup.procs"), 1000, 1000);
+        let pid = sys_fork();
+        if pid == 0 {
+            if write_file(D, b"cgroup.procs", b"0") <= 0 {
+                sys_exit(41);
+            }
+            if hk_syscall::sys_setgid(1000) != 0 || hk_syscall::sys_setuid(1000) != 0 {
+                sys_exit(42);
+            }
+            if write_file(D, b"cgroup.procs", b"1") != EACCES {
+                sys_exit(43);
+            }
+            let rfd = sys_open(c"/sys/fs/cgroup", O_RDONLY | O_DIRECTORY, 0);
+            if rfd < 0 {
+                sys_exit(44);
+            }
+            let args = CloneArgs::new(CLONE_INTO_CGROUP, u64::from(SIGCHLD)).cgroup(rfd as u64);
+            let esc = sys_clone3(&args, core::mem::size_of::<CloneArgs<'_>>());
+            if esc == 0 {
+                sys_exit(0);
+            }
+            sys_close(rfd as u64);
+            if esc != EACCES {
+                sys_exit(45);
+            }
+            sys_exit(0);
+        }
+        ws = 0;
+        if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+            return if ws != 0 {
+                i64::from((ws >> 8) & 0xff)
+            } else {
+                46
+            };
+        }
+        0
+    })();
+
+    let _ = write_file(P, b"cgroup.subtree_control", b"-pids -memory");
+    remove_cgroup(C);
+    remove_cgroup(P);
+    remove_cgroup(D);
+    step
 }

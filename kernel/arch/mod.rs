@@ -546,9 +546,9 @@ pub trait UserRegs {
     fn syscall_nr(&self) -> u64;
     /// Its six arguments (Linux syscall_get_arguments)
     fn syscall_args(&self) -> [u64; 6];
-    /// No restart from here on (Linux forget_syscall; x86 keeps orig_ax,
-    /// as Linux does: its restart leaves the syscall number in RAX, never
-    /// an -ERESTART* code)
+    /// No restart from here on (Linux forget_syscall: clear the saved
+    /// syscall number so `in_syscall()` becomes false and skipped or
+    /// already-handled syscalls never trigger `-ERESTART*` rewinds)
     fn forget_syscall(&mut self);
     /// Re-execute the syscall on return (Linux: the PC back over the
     /// syscall instruction, its number or first argument back in the

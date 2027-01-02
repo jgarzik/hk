@@ -319,6 +319,10 @@ pub struct Task {
     pub kthread: crate::sync::Spinlock<Option<Arc<crate::task::kthread::KThread>>>,
     /// Its cgroup (Linux task->cgroups): spin leaf, thread context
     pub cgroup: crate::sync::Spinlock<Option<Arc<crate::cgroup::Cgroup>>>,
+    /// Exact `PidsState` charged for this task (released on reap in
+    /// `cgroup::release_task` so zombies remain charged across exit/rmdir):
+    /// pure leaf spinlock, never nests any other lock.
+    pub pids_charge: crate::sync::Spinlock<Option<Arc<crate::cgroup::PidsState>>>,
     /// On its cgroup's task list (Linux task->cg_list on its css_set),
     /// under that cgroup's `tasks` lock
     pub cg_node: crate::util::list::Link,
@@ -975,6 +979,11 @@ const fn new_task_cgroup_lock() -> crate::sync::Spinlock<Option<Arc<crate::cgrou
     crate::sync::Spinlock::new(None)
 }
 
+const fn new_task_pids_charge_lock() -> crate::sync::Spinlock<Option<Arc<crate::cgroup::PidsState>>>
+{
+    crate::sync::Spinlock::new(None)
+}
+
 const fn new_task_alloc_lock() -> Spinlock<()> {
     Spinlock::new(())
 }
@@ -1044,6 +1053,7 @@ macro_rules! task_literal {
             keyrings: new_task_keyrings_lock(),
             kthread: new_task_kthread_lock(),
             cgroup: new_task_cgroup_lock(),
+            pids_charge: new_task_pids_charge_lock(),
             cg_node: crate::util::list::Link::new(),
             task_works: task_work::TaskWorks::new(),
             io_thread: spin::Once::new(),
@@ -1663,6 +1673,9 @@ impl Drop for Task {
             && let Some(cg) = self.cgroup.get_mut().take()
         {
             cg.remove_task(self);
+        }
+        if let Some(p) = self.pids_charge.get_mut().take() {
+            p.uncharge();
         }
     }
 }

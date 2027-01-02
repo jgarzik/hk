@@ -47,11 +47,22 @@ const CACHE_NR: usize = 512;
 /// A seccomp filter: a converted program and the filter it stacks on
 #[derive(Debug)]
 pub struct SeccompFilter {
-    prog: Vec<BpfInsn>,
+    prog: Arc<Vec<BpfInsn>>,
     /// Syscalls allowed whatever their arguments, by this whole chain
     cache: [u64; CACHE_NR / 64],
+    /// Log non-ALLOW verdicts produced by this filter (`SECCOMP_FILTER_FLAG_LOG`)
+    log: bool,
+    /// Number of filters in this chain (reported in `/proc/<pid>/status`)
+    depth: u32,
     /// The filter this one was installed on (run after it)
     prev: Option<Arc<SeccompFilter>>,
+}
+
+/// Validated, converted classic BPF filter captured once from user memory
+/// before acquiring `cred_guard` or entering the TSYNC retry loop.
+pub struct PreparedFilter {
+    insns: Vec<Insn>,
+    prog: Arc<Vec<BpfInsn>>,
 }
 
 /// A seccomp filter reads seccomp_data alone, its converted program's
@@ -163,16 +174,22 @@ impl SeccompFilter {
         false
     }
 
-    /// A filter from user instructions, stacked on `prev` (Linux
-    /// seccomp_prepare_filter + the seccomp_attach_filter size check)
-    pub fn new(
-        mut insns: Vec<Insn>,
-        prev: Option<Arc<SeccompFilter>>,
-    ) -> Result<Arc<Self>, KernelError> {
+    /// Validate and convert classic BPF instructions into a [`PreparedFilter`].
+    pub fn prepare(mut insns: Vec<Insn>) -> Result<PreparedFilter, KernelError> {
         classic::check(&insns)?;
         check_filter(&mut insns)?;
-        let prog = convert::convert(&insns)?;
-        let mut total = prog.len();
+        let prog = try_arc(convert::convert(&insns)?)?;
+        Ok(PreparedFilter { insns, prog })
+    }
+
+    /// Attach a [`PreparedFilter`] on top of `prev` (Linux
+    /// seccomp_attach_filter size check and action cache build).
+    pub fn attach(
+        prepared: &PreparedFilter,
+        prev: Option<Arc<SeccompFilter>>,
+        log: bool,
+    ) -> Result<Arc<Self>, KernelError> {
+        let mut total = prepared.prog.len();
         let mut f = prev.as_ref();
         while let Some(cur) = f {
             // Each stacked filter costs 4 more (Linux's call penalty)
@@ -182,31 +199,61 @@ impl SeccompFilter {
         if total > MAX_INSNS_PER_PATH {
             return Err(KernelError::OutOfMemory);
         }
-        let cache = cache_prepare(&insns, prev.as_deref());
-        try_arc(Self { prog, cache, prev })
+        let cache = cache_prepare(&prepared.insns, prev.as_deref());
+        let depth = prev.as_deref().map_or(1, |p| p.depth.saturating_add(1));
+        try_arc(Self {
+            prog: Arc::clone(&prepared.prog),
+            cache,
+            log,
+            depth,
+            prev,
+        })
+    }
+
+    /// A filter from user instructions, stacked on `prev` (Linux
+    /// seccomp_prepare_filter + the seccomp_attach_filter size check)
+    #[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
+    pub fn new(
+        insns: Vec<Insn>,
+        prev: Option<Arc<SeccompFilter>>,
+    ) -> Result<Arc<Self>, KernelError> {
+        let prepared = Self::prepare(insns)?;
+        Self::attach(&prepared, prev, false)
+    }
+
+    /// Number of stacked filters in this chain (Linux `seccomp.filter_count`).
+    #[inline]
+    pub fn depth(&self) -> u32 {
+        self.depth
     }
 
     /// Whether syscall `nr` is allowed without running the filters
     /// (Linux seccomp_cache_check_allow)
     pub fn cache_allows(&self, nr: u64) -> bool {
-        let nr = nr as usize;
-        nr < CACHE_NR && bitmap::test_bit(&self.cache, nr)
+        if nr >= CACHE_NR as u64 {
+            return false;
+        }
+        let nr = crate::util::array_index_nospec(nr as usize, CACHE_NR);
+        bitmap::test_bit(&self.cache, nr)
     }
 
-    /// Run this filter and every one it stacks on: the most restrictive
-    /// result, the first one found on a tie (Linux seccomp_run_filters)
-    pub fn run(&self, data: &SeccompData) -> u32 {
+    /// Run this filter and every one it stacks on: returns `(result, log)`
+    /// for the most restrictive action, with the newest filter winning ties
+    /// (Linux `seccomp_run_filters` + `*match`).
+    pub fn run(&self, data: &SeccompData) -> (u32, bool) {
         let ctx = crate::util::pod::IntoBytes::as_bytes(data);
         let mut ret = convert::run(&self.prog, ctx, data);
+        let mut log = self.log;
         let mut f = self.prev.as_deref();
         while let Some(cur) = f {
             let r = convert::run(&cur.prog, ctx, data);
             if action_rank(r) < action_rank(ret) {
                 ret = r;
+                log = cur.log;
             }
             f = cur.prev.as_deref();
         }
-        ret
+        (ret, log)
     }
 }
 
@@ -456,24 +503,19 @@ pub fn read_fprog(fprog_ptr: u64) -> Result<SockFprog, KernelError> {
 }
 
 /// Copy the instructions `fprog` (from [`read_fprog`]) names from user
-/// memory and build a filter on `prev` (Linux seccomp_prepare_filter ->
-/// bpf_prog_create_from_user)
-pub fn create_filter_from_user(
-    fprog: &SockFprog,
-    prev: Option<Arc<SeccompFilter>>,
-) -> Result<Arc<SeccompFilter>, KernelError> {
+/// memory once, validate them, and convert to eBPF (Linux
+/// `seccomp_prepare_filter` -> `bpf_prog_create_from_user`).
+pub fn prepare_filter_from_user(fprog: &SockFprog) -> Result<PreparedFilter, KernelError> {
     use crate::uaccess::copy_from_user;
 
     let (len, ptr) = (usize::from(fprog.len), fprog.filter);
     let mut raw = crate::util::kmem::try_vec(len * 8, 0u8)?;
     copy_from_user(&mut raw, ptr, len * 8).map_err(|_| KernelError::BadAddress)?;
-    let insns = raw
-        .as_chunks::<8>()
-        .0
-        .iter()
-        .map(Insn::from_bytes)
-        .collect();
-    SeccompFilter::new(insns, prev)
+    let mut insns = crate::util::kmem::KVec::try_with_capacity(len)?;
+    for chunk in raw.as_chunks::<8>().0 {
+        insns.try_push(Insn::from_bytes(chunk))?;
+    }
+    SeccompFilter::prepare(insns.into_vec())
 }
 
 #[cfg(test)]

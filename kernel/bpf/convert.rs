@@ -152,9 +152,9 @@ fn jump(f: &Insn, i: usize, map: &Map<'_>, o: &mut Out) -> Result<(), KernelErro
     Ok(())
 }
 
-/// An LD|ABS at `k`: an ancillary value, or a packet load
+/// An LD|ABS at `k`: an ancillary value (LD|W|ABS only), or a packet load
 fn ld_abs(f: &Insn, o: &mut Out) {
-    if classic::anc_known(f.k) {
+    if f.code == classic::LD | classic::W | classic::ABS && classic::anc_known(f.k) {
         let a = f.k.wrapping_sub(classic::SKF_AD_OFF as u32);
         if a == ad::ALU_XOR_X {
             o.push(ins(BPF_ALU | BPF_XOR | BPF_X, A, X, 0, 0));

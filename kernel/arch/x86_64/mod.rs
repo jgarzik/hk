@@ -154,7 +154,9 @@ impl crate::arch::UserRegs for PtRegs {
         [self.rdi, self.rsi, self.rdx, self.r10, self.r8, self.r9]
     }
 
-    fn forget_syscall(&mut self) {}
+    fn forget_syscall(&mut self) {
+        self.orig_rax = u64::MAX;
+    }
 
     /// RAX as at entry: the syscall number (Linux syscall_rollback:
     /// regs->ax = regs->orig_ax)

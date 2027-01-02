@@ -29,9 +29,11 @@
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
 use crate::util::kalloc::{arc_nofail, try_arc};
+use crate::util::kmem::{KVec, TryReserveExt};
 use crate::util::kstrtox::kstrtouint;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 
 use crate::task::current;
 
@@ -169,9 +171,9 @@ impl UidGidMap {
 
     /// Format mapping extents in Linux `/proc/<pid>/{uid,gid}_map` format
     /// (`"%10u %10u %10u\n"` per extent), projecting `lower_first` through
-    /// `project_lower` (Linux `uid_m_show`/`gid_m_show`). Pre-reserves outside
-    /// the spin lock so no allocation occurs under `inner.read()`.
-    fn format_map_with(&self, project_lower: impl Fn(u32) -> u32) -> Vec<u8> {
+    /// `project_lower` (Linux `uid_m_show`/`gid_m_show`). Pre-reserves fallibly
+    /// outside the spin lock so no allocation occurs under `inner.read()`.
+    fn format_map_with(&self, project_lower: impl Fn(u32) -> u32) -> Result<Vec<u8>, KernelError> {
         let mut copy: Vec<UidGidExtent> = Vec::new();
         loop {
             let n = self.inner.read().extents.len();
@@ -179,7 +181,7 @@ impl UidGidMap {
                 break;
             }
             if copy.capacity() < n {
-                copy.reserve(n - copy.capacity());
+                copy.ktry_reserve(n - copy.len())?;
             }
             let guard = self.inner.read();
             if guard.extents.len() <= copy.capacity() {
@@ -188,13 +190,23 @@ impl UidGidMap {
                 break;
             }
         }
-        let mut out = Vec::new();
+        // Each line is "%10u %10u %10u\n" (33 bytes).
+        let mut out = KVec::try_with_capacity(copy.len().saturating_mul(33))?;
+        struct KVecFmt<'a>(&'a mut KVec<u8>);
+        impl core::fmt::Write for KVecFmt<'_> {
+            fn write_str(&mut self, s: &str) -> core::fmt::Result {
+                self.0
+                    .try_extend_from_slice(s.as_bytes())
+                    .map_err(|_| core::fmt::Error)
+            }
+        }
         for e in copy {
             let lower = project_lower(e.lower_first);
-            let line = alloc::format!("{:10} {:10} {:10}\n", e.first, lower, e.count);
-            out.extend_from_slice(line.as_bytes());
+            let mut w = KVecFmt(&mut out);
+            writeln!(w, "{:10} {:10} {:10}", e.first, lower, e.count)
+                .map_err(|_| KernelError::OutOfMemory)?;
         }
-        out
+        Ok(out.into_vec())
     }
 }
 
@@ -248,6 +260,7 @@ fn parse_id_map(text: &str) -> Result<Vec<UidGidExtent>, KernelError> {
                 return Err(KernelError::InvalidArgument);
             }
         }
+        extents.ktry_reserve(1)?;
         extents.push(UidGidExtent {
             first,
             lower_first,
@@ -276,8 +289,11 @@ pub struct UserNamespace {
     /// Parent namespace (None for init_user_ns)
     pub parent: Option<Arc<UserNamespace>>,
 
-    /// Creator's kernel uid (Linux user_namespace.owner)
+    /// Creator's kernel effective uid (Linux user_namespace.owner)
     pub owner: u32,
+
+    /// Creator's kernel effective gid (Linux user_namespace.group)
+    pub group: u32,
 
     /// Its inode number and nsfs dentry (Linux ns)
     pub ns: super::NsCommon,
@@ -293,6 +309,7 @@ impl UserNamespace {
             level: 0,
             parent: None,
             owner: 0,
+            group: 0,
             ns: super::NsCommon::init(super::inum::Inum::fixed(super::inum::USER_INIT)),
         });
         // Linux user_namespaces_init: ns_tree_add(&init_user_ns)
@@ -306,15 +323,19 @@ impl UserNamespace {
     /// Clone this namespace (create a child namespace)
     ///
     /// Called when a process unshares or clones with CLONE_NEWUSER.
-    /// The child namespace starts with no UID/GID mappings. ENOSPC past
-    /// the maximum nesting level (Linux create_user_ns).
+    /// The child namespace starts with no UID/GID mappings. EPERM when
+    /// chrooted (CVE-2015-2925) and ENOSPC past the maximum nesting level
+    /// (Linux create_user_ns).
     pub fn clone_ns(parent: &Arc<UserNamespace>) -> Result<Arc<Self>, KernelError> {
+        if crate::fs::fsstruct::current_chrooted() {
+            return Err(KernelError::NotPermitted);
+        }
         if !may_nest(parent.level) {
             return Err(KernelError::NoSpace);
         }
 
-        // Get creator's real UID
-        let owner = current::current_uid().raw();
+        // Linux create_user_ns: ns->owner = cred->euid, ns->group = cred->egid
+        let (owner, group) = current::with_current_cred(|c| (c.euid.raw(), c.egid.raw()));
         let nodes = super::tree::Nodes::new()?;
         let inum = super::inum::Inum::alloc()?;
 
@@ -324,6 +345,7 @@ impl UserNamespace {
             level: parent.level + 1,
             parent: Some(parent.clone()),
             owner,
+            group,
             ns: super::NsCommon::new(inum),
         })?;
         // Linux create_user_ns: ns_tree_add once made
@@ -389,11 +411,40 @@ impl UserNamespace {
         !g.extents.is_empty() && !g.setgroups_denied
     }
 
+    /// True if `ns` is `self` or an ancestor of `self`.
+    fn is_self_or_ancestor(&self, ns: &UserNamespace) -> bool {
+        if core::ptr::eq(self, ns) {
+            return true;
+        }
+        let mut p = self.parent.as_deref();
+        while let Some(u) = p {
+            if core::ptr::eq(u, ns) {
+                return true;
+            }
+            p = u.parent.as_deref();
+        }
+        false
+    }
+
     /// Write `/proc/<pid>/setgroups` (`"allow"` or `"deny"`, Linux
-    /// proc_setgroups_write): `"deny"` fails with EPERM if `gid_map` is
-    /// already set; `"allow"` fails with EPERM once denied.
-    pub fn write_setgroups(&self, text: &str) -> Result<(), KernelError> {
+    /// proc_setgroups_write): checks both current and opener `f_cred`
+    /// (`CAP_SYS_ADMIN` or creator of a non-init user namespace); `"deny"`
+    /// fails with EPERM if `gid_map` is already set; `"allow"` fails with
+    /// EPERM once denied or without privilege.
+    pub fn write_setgroups(
+        &self,
+        text: &str,
+        f_cred: &crate::task::Cred,
+    ) -> Result<(), KernelError> {
         let s = text.strip_suffix('\n').unwrap_or(text);
+        let may = |c: &crate::task::Cred| -> bool {
+            c.has_cap(crate::task::CAP_SYS_ADMIN)
+                || (self.parent.is_some() && self.owner == c.euid.raw())
+        };
+        let cur_ok = current::with_current_cred(may);
+        if !cur_ok || !may(f_cred) {
+            return Err(KernelError::NotPermitted);
+        }
         match s {
             "deny" => {
                 let mut g = self.gid_map.inner.write();
@@ -414,8 +465,14 @@ impl UserNamespace {
     }
 
     /// Write `/proc/<pid>/uid_map` (`is_gid == false`) or `gid_map` (`true`)
-    /// (Linux map_write + new_idmap_permitted).
-    pub fn write_id_map(&self, text: &str, is_gid: bool) -> Result<(), KernelError> {
+    /// (Linux map_write + new_idmap_permitted), enforcing both current and
+    /// opener (`f_cred`) privileges and user-namespace ancestry.
+    pub fn write_id_map(
+        &self,
+        text: &str,
+        is_gid: bool,
+        f_cred: &crate::task::Cred,
+    ) -> Result<(), KernelError> {
         let mut extents = parse_id_map(text)?;
         let map = if is_gid { &self.gid_map } else { &self.uid_map };
         if map.is_set() {
@@ -424,33 +481,62 @@ impl UserNamespace {
         let Some(ref parent) = self.parent else {
             return Err(KernelError::NotPermitted);
         };
-        let parent_map = if is_gid {
-            &parent.gid_map
+        let opener_ns = f_cred.user_ns();
+        let (cur_euid, cur_egid, cur_cap, cur_ns) = current::with_current_cred(|c| {
+            let cap = if is_gid {
+                crate::task::CAP_SETGID
+            } else {
+                crate::task::CAP_SETUID
+            };
+            (c.euid.raw(), c.egid.raw(), c.has_cap(cap), c.user_ns())
+        });
+        if !self.is_self_or_ancestor(&cur_ns) || !self.is_self_or_ancestor(&opener_ns) {
+            return Err(KernelError::NotPermitted);
+        }
+        let lower_ns: &UserNamespace = if core::ptr::eq(Arc::as_ptr(&opener_ns), self) {
+            parent
         } else {
-            &parent.uid_map
+            &opener_ns
         };
-        // Linux map_write: translate each extent's lower_first through parent's
-        // map to kernel global IDs; fail EPERM if any range is unmapped.
+        let lower_map = if is_gid {
+            &lower_ns.gid_map
+        } else {
+            &lower_ns.uid_map
+        };
+        // Linux map_write: translate each extent's lower_first through
+        // lower_ns's map to kernel global IDs; fail EPERM if any range is
+        // unmapped.
         for ext in &mut extents {
-            let Some(klower) = parent_map.map_id_range_down(ext.lower_first, ext.count) else {
+            let Some(klower) = lower_map.map_id_range_down(ext.lower_first, ext.count) else {
                 return Err(KernelError::NotPermitted);
             };
             ext.lower_first = klower;
         }
 
-        let (euid, egid) = current::with_current_cred(|c| (c.euid.raw(), c.egid.raw()));
         let cap = if is_gid {
             crate::task::CAP_SETGID
         } else {
             crate::task::CAP_SETUID
         };
-        let has_cap = crate::task::capable(cap);
-        let single_self = extents.len() == 1 && extents[0].count == 1 && self.owner == euid;
+        let has_cap = cur_cap && f_cred.has_cap(cap);
+        let f_euid = f_cred.euid.raw();
+        let f_egid = f_cred.egid.raw();
+        let single_self = extents.len() == 1
+            && extents[0].count == 1
+            && self.owner == cur_euid
+            && self.owner == f_euid;
         if is_gid {
-            let egid_match = single_self && extents[0].lower_first == egid;
+            let egid_match = single_self
+                && self.group == cur_egid
+                && self.group == f_egid
+                && extents[0].lower_first == cur_egid
+                && extents[0].lower_first == f_egid;
             map.set_mapping_if(extents, |denied| has_cap || (egid_match && denied))
         } else {
-            if !(has_cap || (single_self && extents[0].lower_first == euid)) {
+            let euid_match = single_self
+                && extents[0].lower_first == cur_euid
+                && extents[0].lower_first == f_euid;
+            if !(has_cap || euid_match) {
                 return Err(KernelError::NotPermitted);
             }
             map.set_mapping(extents)
@@ -459,7 +545,11 @@ impl UserNamespace {
 
     /// Format `/proc/<pid>/{uid,gid}_map` from `reader`'s user namespace
     /// (Linux `uid_m_show` / `gid_m_show`).
-    pub fn format_id_map(&self, reader: &UserNamespace, is_gid: bool) -> Vec<u8> {
+    pub fn format_id_map(
+        &self,
+        reader: &UserNamespace,
+        is_gid: bool,
+    ) -> Result<Vec<u8>, KernelError> {
         let lower_ns: &UserNamespace = if core::ptr::eq(reader, self)
             && let Some(ref p) = reader.parent
         {

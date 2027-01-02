@@ -311,12 +311,17 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
     match ec {
         EC_SVC64 => {
             // System call: its number and first argument, for the
-            // restart (Linux el0_svc_common)
+            // restart (Linux el0_svc_common). Pre-seed x0 = -ENOSYS when
+            // syscallno is negative so a ptrace/seccomp skip never leaks
+            // arg0 as the return value.
             // SAFETY: field loads and stores
             unsafe {
                 frame.with(|f| {
                     f.orig_x0 = f.x[0];
                     f.syscallno = f.x[8];
+                    if f.syscallno.cast_signed() < 0 {
+                        f.x[0] = crate::util::error::KernelError::NotImplemented.sysret() as u64;
+                    }
                 })
             };
             // The user state is saved: run the syscall with IRQs
@@ -324,7 +329,7 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
             // an interrupt never switches tasks here (doc/LOCKING.md 7)
             super::cpu::enable_interrupts();
             // A PTRACE_SYSCALL entry stop or seccomp may skip or rewrite the syscall
-            if let crate::entry::SyscallAction::Run(nr) =
+            let exit = if let crate::entry::SyscallAction::Run(nr) =
                 crate::entry::syscall_enter_from_user_mode(frame)
             {
                 // Syscall number in x8, arguments in x0-x5, return value
@@ -334,12 +339,15 @@ extern "C" fn handle_el0_sync(frame: &UserFrame, esr: u64) {
                 let [a0, a1, a2, a3, a4, a5] = frame.syscall_args();
                 let ret = super::syscall::aarch64_syscall_dispatch(nr, a0, a1, a2, a3, a4, a5);
                 frame.set_ret(ret);
-            }
+                crate::entry::SyscallExit::Ran
+            } else {
+                crate::entry::SyscallExit::Skipped
+            };
             // Signals, -ERESTART* rules, rescheduling before returning to
             // user space (they may redirect the frame to a handler or
             // back up over the svc; rt_sigreturn restored a whole user
             // context and forgot the syscall); IRQs masked after
-            crate::entry::syscall_exit_to_user_mode(frame);
+            crate::entry::syscall_exit_to_user_mode(frame, exit);
             return;
         }
         EC_DABORT_LOWER | EC_IABORT_LOWER => el0_abort(frame, esr),

@@ -460,6 +460,19 @@ impl KNode {
         }
     }
 
+    /// Effective `(uid, gid, perm)` for DAC checks (`iattr` overrides `mode`).
+    pub fn dac_attrs(&self) -> (u32, u32, u16) {
+        let slot = self.iattr.lock();
+        match *slot {
+            Some(a) => (
+                a.uid.unwrap_or(0),
+                a.gid.unwrap_or(0),
+                a.mode.map_or(self.mode, |m| m & 0o7777),
+            ),
+            None => (0, 0, self.mode & 0o7777),
+        }
+    }
+
     /// Borrow typed private data attached to this node (Linux `kernfs_node.priv`).
     pub fn priv_data<T: core::any::Any + Send + Sync>(&self) -> Option<&T> {
         self.priv_data.as_deref()?.downcast_ref::<T>()

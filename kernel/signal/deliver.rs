@@ -318,8 +318,7 @@ pub fn do_signal(regs: &UserFrame) {
         crate::task::task_work::task_work_run_signal();
     }
     let err = regs.ret() as i64;
-    let restart = syscall_restarting(regs);
-    regs.forget_syscall();
+    let mut restart = syscall_restarting(regs);
 
     loop {
         // A notice SIGCONT left to the first thread out (Linux
@@ -385,7 +384,9 @@ pub fn do_signal(regs: &UserFrame) {
                     } else {
                         regs.set_ret(EINTR);
                     }
+                    restart = false;
                 }
+                regs.forget_syscall();
                 // A traced task's fault keeps its frame details
                 if deliver_to_handler(&me, sig, &action, &info, regs) {
                     return;
@@ -404,6 +405,7 @@ pub fn do_signal(regs: &UserFrame) {
     } else if restart {
         regs.restart_syscall();
     }
+    regs.forget_syscall();
 }
 
 /// The syscall returning on `regs` asks for a restart (-ERESTARTSYS,

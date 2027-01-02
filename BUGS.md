@@ -101,13 +101,6 @@ infallible, so each one is investigated, not written off.
 
 **Location**: `cgroup/mod.rs`, `cgroup/cgroupfs.rs`
 
-A task in a cgroup without a controller is charged nowhere for non-memory
-controllers; Linux charges the nearest ancestor that has it (the effective
-css; memory uses effective css). The no-internal-processes rule (EBUSY when
-enabling in a cgroup with tasks) is not enforced. A pids charge goes back
-when the task exits; Linux keeps a zombie charged until it is reaped
-(pids_release from release_task).
-
 Memory charging and cgroup OOM enforcement are implemented for user
 pages (`mm/memcontrol.rs` + `mm/vma/fault.rs` + `mm/reclaim/oom_kill.rs`). CPU
 bandwidth, IO limits, and `cgroup.freeze` are stored (and read back)
@@ -115,9 +108,7 @@ without throttling or freezing yet, and `cpu.stat`/`io.stat` report
 zeros. When they are applied, use Linux's shapes: CPU bandwidth under
 the bandwidth lock (`cfs_b->lock`, an `IrqSpinlock`: the period timer),
 the IO token bucket under the queue's lock (`blk-throttle`), and
-freezing under `cgroup_mutex`. `io.max` takes any `MAJ:MIN` a dev_t
-holds (`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole
-disk first (`blkg_conf_open_bdev`: `ENODEV` otherwise).
+freezing under `cgroup_mutex`.
 
 ## Network stack gaps
 
@@ -462,6 +453,10 @@ TP_STATUS_CSUM_VALID is never set (`csum_status`, `net/packet/rcv.rs`):
 verified (Linux CHECKSUM_UNNECESSARY, skb_csum_unnecessary in
 tpacket_rcv and packet_recvmsg's PACKET_AUXDATA).
 
+- **PACKET_FANOUT_DATA unlocked `filter_locked()` check**
+  (`net/packet/fanout.rs:558-585`): checks `s.sk.filter_locked()` without
+  holding `s.sk.lock`, so it can race with concurrent `SO_LOCK_FILTER`.
+
 ## fanotify gaps
 
 **Location**: `io/fanotify.rs`
@@ -548,8 +543,7 @@ No leases (F_SETLEASE).
 **Location**: `seccomp/`
 
 No user notification (SECCOMP_RET_USER_NOTIF; FLAG_NEW_LISTENER and
-FLAG_WAIT_KILLABLE_RECV are EINVAL), and nothing is logged for RET_LOG
-or FLAG_LOG.
+FLAG_WAIT_KILLABLE_RECV are EINVAL).
 
 ## AF_UNIX gaps
 
@@ -915,13 +909,13 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 ## No Spectre v1 clamp on user-indexed tables
 
-**Location**: `bpf/interp.rs`, `net/inet/` (fib lookup, ICMP type
-tables), `io/` fd tables, ioctl and netlink type tables
+**Location**: `net/inet/` (fib lookup, ICMP type tables), `io/` fd tables,
+ioctl and netlink type tables
 
-User- and network-indexed tables outside `syscall.rs` do not apply
-`util::array_index_nospec`: an index is bounds-checked, yet a mispredicted
-check can read past the table speculatively and leave a trace in the cache.
-The BPF interpreter running unprivileged classic filters is the most exposed.
+User- and network-indexed tables outside `syscall.rs`, `bpf/`, and
+`seccomp/filter.rs` do not apply `util::array_index_nospec`: an index is
+bounds-checked, yet a mispredicted check can read past the table
+speculatively and leave a trace in the cache.
 Ranked as P15 in `doc/res/hk-linux-cve-patterns.md`.
 
 ## Rare QEMU crash in the arm64 boot test (host CPU suspected)
@@ -1472,8 +1466,8 @@ Tag = roadmap phase (doc/ROADMAP.md).
 
 - **reboot(2) in a pid namespace checks `capable`** (B4). It checks
   CAP_SYS_BOOT with `capable`, not in the namespace's user namespace
-  (Linux ns_capable(pid_ns->user_ns)): a pid namespace has no owning
-  user namespace yet.
+  (Linux ns_capable(pid_ns->user_ns)): user namespaces grant no
+  capabilities yet.
 - **MM_LIFE_EXEC_CHAIN flake** (arm64 CI, TCG, NIC=e1000):
   `MM_LIFE_EXEC_CHAIN:FAIL -2`, a measured chain's child (busybox
   `env` x40 then `true`: 41 execs in one process) exited nonzero: a

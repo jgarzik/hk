@@ -136,6 +136,7 @@ pub fn run_tests() {
     action_avail();
     flags();
     neg_syscall_nr();
+    harden();
 }
 
 static READY: AtomicU32 = AtomicU32::new(0);
@@ -255,7 +256,22 @@ fn errno() {
         if install(RET_ERRNO | 5, 0) != 0 {
             return 1;
         }
-        if sys_getppid() == -5 { 0 } else { 2 }
+        if sys_getppid() != -5 {
+            return 2;
+        }
+        // ERESTARTSYS (512) and ERESTART_RESTARTBLOCK (516) returned by a
+        // seccomp filter must reach userspace verbatim without triggering
+        // syscall restart on either x86-64 or aarch64.
+        if install(RET_ERRNO | 512, 0) != 0 {
+            return 3;
+        }
+        if sys_getppid() != -512 {
+            return 4;
+        }
+        if install(RET_ERRNO | 516, 0) != 0 {
+            return 5;
+        }
+        if sys_getppid() != -516 { 6 } else { 0 }
     });
     report(b"SECCOMP_ERRNO", st == 0, st);
 }
@@ -324,17 +340,32 @@ fn kill_thread() {
 static TRAPPED: AtomicU32 = AtomicU32::new(0);
 
 extern "C" fn on_sigsys(_: i32) {
-    TRAPPED.store(1, Ordering::Release);
+    // load+store: RMW atomics on aarch64 need libc's getauxval.
+    let n = TRAPPED.load(Ordering::Relaxed);
+    TRAPPED.store(n + 1, Ordering::Release);
 }
 
 fn trap() {
     let handled = child(|| {
+        TRAPPED.store(0, Ordering::Release);
         sys_rt_sigaction(SIGSYS, Some(&SigAction::new(on_sigsys, 0)), None);
         if install(RET_TRAP, 0) != 0 {
             return 1;
         }
         sys_getppid();
-        if TRAPPED.load(Ordering::Acquire) == 1 {
+        // Passing arg0 = -512 (-ERESTARTSYS) on arm64 rolls x0 back to -512;
+        // SIGSYS delivery must not interpret it as a restartable syscall.
+        // Note: Linux 6.8 arm64 does not forget_syscall() on RET_TRAP, so its
+        // do_signal converts rolled-back -ERESTARTSYS into -EINTR (-4) when
+        // SA_RESTART is unset; hk preserves -512 cleanly.
+        // SAFETY: getppid ignores arg0 and is intercepted by RET_TRAP.
+        let r = unsafe { syscall6(SYS_GETPPID, (-512i64) as u64, 0, 0, 0, 0, 0) };
+        #[cfg(target_arch = "aarch64")]
+        if r != -512 && !(crate::helpers::host_mode() && r == -4) {
+            return 3;
+        }
+        let _ = r;
+        if TRAPPED.load(Ordering::Acquire) == 2 {
             0
         } else {
             2
@@ -430,7 +461,23 @@ fn strict() {
         sys_getppid();
         2
     });
-    report(b"SECCOMP_STRICT", st & 0x7f == SIGKILL, st);
+    // Linux mode1_syscalls allows only read, write, _exit, rt_sigreturn:
+    // exit_group must kill with SIGKILL.
+    let st_eg = child(|| {
+        if sys_seccomp(SECCOMP_SET_MODE_STRICT, 0, 0) != 0 {
+            return 1;
+        }
+        hk_syscall::sys_exit_group(0);
+    });
+    report(
+        b"SECCOMP_STRICT",
+        st & 0x7f == SIGKILL && st_eg & 0x7f == SIGKILL,
+        if st & 0x7f != SIGKILL {
+            st
+        } else {
+            1000 + st_eg
+        },
+    );
 }
 
 fn tsync() {
@@ -680,4 +727,98 @@ fn neg_syscall_nr() {
         2000 + st_strict
     };
     report(b"SECCOMP_NEG_NR", ok, detail);
+}
+
+/// Ring 2 seccomp hardening: full 64-bit prctl mode check (no u8 truncation),
+/// SECCOMP_RET_LOG + SECCOMP_FILTER_FLAG_LOG + seccomp sysctls, real
+/// `/proc/self/status` `Seccomp_filters:` count, and rejection of unprivileged
+/// `PTRACE_O_SUSPEND_SECCOMP`.
+fn harden() {
+    const PR_SET_SECCOMP: u64 = 22;
+    const SECCOMP_FILTER_FLAG_LOG: u32 = 1 << 1;
+    const RET_LOG: u32 = 0x7ffc_0000;
+    const PTRACE_O_SUSPEND_SECCOMP: u64 = 1 << 21;
+    let mut t = crate::harness::T::new(b"SECCOMP_HARDEN");
+
+    // 1. prctl(PR_SET_SECCOMP) must reject high bits (no u8 truncation).
+    let st_prctl = child(|| {
+        // SAFETY: invalid modes with high bits set; kernel must return EINVAL.
+        let r1 = unsafe { syscall6(hk_syscall::SYS_PRCTL, PR_SET_SECCOMP, 0x101, 0, 0, 0, 0) };
+        // SAFETY: invalid mode with high bits set; kernel must return EINVAL.
+        let r2 = unsafe { syscall6(hk_syscall::SYS_PRCTL, PR_SET_SECCOMP, 0x102, 0, 0, 0, 0) };
+        if r1 != EINVAL {
+            1
+        } else if r2 != EINVAL {
+            2
+        } else {
+            0
+        }
+    });
+    t.eq(b"prctl high bits", i64::from(st_prctl), 0);
+
+    // 2. /proc/sys/kernel/seccomp/{actions_avail,actions_logged} readable.
+    let mut buf = [0u8; 256];
+    let n_avail = crate::helpers::read_file(c"/proc/sys/kernel/seccomp/actions_avail", &mut buf);
+    t.ok(b"actions_avail", n_avail > 0, n_avail);
+    let n_logged = crate::helpers::read_file(c"/proc/sys/kernel/seccomp/actions_logged", &mut buf);
+    t.ok(b"actions_logged", n_logged > 0, n_logged);
+
+    // 3. RET_LOG + FLAG_LOG work and /proc/self/status reports Seccomp_filters: 2.
+    let st_log = child(|| {
+        if install(RET_LOG, 0) != 0 {
+            return 1;
+        }
+        if sys_getppid() <= 0 {
+            return 2;
+        }
+        if install(RET_ERRNO | 5, SECCOMP_FILTER_FLAG_LOG) != 0 {
+            return 3;
+        }
+        if sys_getppid() != -5 {
+            return 4;
+        }
+        let mut sbuf = [0u8; 4096];
+        let n = crate::helpers::read_file(c"/proc/self/status", &mut sbuf);
+        if n <= 0 {
+            return 5;
+        }
+        let text = &sbuf[..n as usize];
+        let needle = b"Seccomp_filters:\t2\n";
+        if text.windows(needle.len()).any(|w| w == needle) {
+            0
+        } else {
+            6
+        }
+    });
+    t.eq(b"log and filters count", i64::from(st_log), 0);
+
+    // 4. Unprivileged PTRACE_SEIZE with PTRACE_O_SUSPEND_SECCOMP must fail.
+    let st_ptrace = child(|| {
+        if hk_syscall::sys_setresuid(1000, 1000, 1000) != 0 {
+            return 1;
+        }
+        let c = sys_fork();
+        if c == 0 {
+            let ts = hk_syscall::Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            hk_syscall::sys_nanosleep(&ts, None);
+            sys_exit(0);
+        }
+        let r = hk_syscall::sys_ptrace(hk_syscall::PTRACE_SEIZE, c, 0, PTRACE_O_SUSPEND_SECCOMP);
+        let _ = hk_syscall::sys_kill(c, SIGKILL as u32);
+        let mut wst = 0i32;
+        sys_wait4(c, Some(&mut wst), 0, None);
+        // PTRACE_SEIZE returns EIO (-5) for unknown options (EINVAL on
+        // PTRACE_SETOPTIONS, or EPERM (-1) when CONFIG_CHECKPOINT_RESTORE is on).
+        if r == -5 || r == EINVAL || r == -1 {
+            0
+        } else {
+            2
+        }
+    });
+    t.eq(b"unpriv suspend seccomp", i64::from(st_ptrace), 0);
+
+    t.done();
 }

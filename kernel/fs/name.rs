@@ -30,6 +30,13 @@ impl FileName {
         Self(b.into())
     }
 
+    /// Fallibly copy `b` into an owned [`FileName`] without panicking on OOM.
+    pub fn try_new(b: &[u8]) -> Result<Self, KernelError> {
+        let mut v = crate::util::kmem::try_vec(b.len(), 0u8)?;
+        v.copy_from_slice(b);
+        Ok(Self(v.into_boxed_slice()))
+    }
+
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }

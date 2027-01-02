@@ -23,6 +23,14 @@ pub enum ControllerType {
 }
 
 impl ControllerType {
+    /// Total number of registered controllers (for fixed-size arrays).
+    pub const COUNT: usize = 5;
+
+    /// Fixed array index for this controller (`0..Self::COUNT`).
+    pub const fn idx(self) -> usize {
+        self as usize
+    }
+
     /// Get the controller name for cgroupfs
     pub fn name(&self) -> &'static str {
         match self {
@@ -136,6 +144,9 @@ pub struct ControlFile {
 
     /// File mode (typically 0o644 for writable, 0o444 for read-only)
     pub mode: u16,
+
+    /// Omit on the root cgroup (Linux `CFTYPE_NOT_ON_ROOT`)
+    pub not_on_root: bool,
 
     /// Read callback: generate file content
     pub read: Option<ControlFileReadFn>,

@@ -177,9 +177,9 @@ pub struct MapCharge {
 }
 
 impl MapCharge {
-    /// Charge `bytes` against the cumulative BPF map memory budget and, for
+    /// Charge `bytes` against the cumulative BPF memory budget and, for
     /// callers without `CAP_IPC_LOCK`, against `RLIMIT_MEMLOCK`.
-    fn try_new(bytes: u64) -> Result<Self, KernelError> {
+    pub(super) fn try_new(bytes: u64) -> Result<Self, KernelError> {
         #[cfg(not(test))]
         {
             let free = crate::FRAME_ALLOCATOR.stats().free_bytes;
@@ -308,6 +308,9 @@ impl Htab {
         let mut next = try_vec(n, NIL)?;
         for (i, x) in next.iter_mut().enumerate().take(n - 1) {
             *x = i as u32 + 1;
+            if i & 0x3fff == 0x3fff {
+                crate::task::sched::cond_resched();
+            }
         }
         Ok(Self {
             buckets: try_vec(nbuckets, NIL)?,
@@ -407,40 +410,46 @@ impl BpfMapOps for BpfHashMap {
     }
 
     fn read_slot(&self, slot: u32, off: usize, out: &mut [u8]) -> bool {
-        let Some(end) = off.checked_add(out.len()) else {
-            return false;
-        };
-        if slot >= self.max_entries || end > self.value_size as usize {
+        let len = out.len();
+        let vlen = self.value_size as usize;
+        if slot >= self.max_entries || len > vlen || off > vlen - len {
             return false;
         }
+        let slot = crate::util::array_index_nospec(slot as usize, self.max_entries as usize) as u32;
+        let off = crate::util::array_index_nospec(off, vlen - len + 1);
         let mut t = self.data.lock();
-        out.copy_from_slice(&self.value_of(&mut t, slot)[off..end]);
+        out.copy_from_slice(&self.value_of(&mut t, slot)[off..off + len]);
         true
     }
 
     fn write_slot(&self, slot: u32, off: usize, data: &[u8]) -> bool {
-        let Some(end) = off.checked_add(data.len()) else {
-            return false;
-        };
-        if slot >= self.max_entries || end > self.value_size as usize {
+        let len = data.len();
+        let vlen = self.value_size as usize;
+        if slot >= self.max_entries || len > vlen || off > vlen - len {
             return false;
         }
+        let slot = crate::util::array_index_nospec(slot as usize, self.max_entries as usize) as u32;
+        let off = crate::util::array_index_nospec(off, vlen - len + 1);
         let mut t = self.data.lock();
-        self.value_of(&mut t, slot)[off..end].copy_from_slice(data);
+        self.value_of(&mut t, slot)[off..off + len].copy_from_slice(data);
         true
     }
 
     fn atomic_slot(&self, slot: u32, off: usize, size: usize, op: SlotAtomic) -> Option<u64> {
-        if (size != 4 && size != 8) || !off.is_multiple_of(size) || slot >= self.max_entries {
+        let vlen = self.value_size as usize;
+        if (size != 4 && size != 8)
+            || !off.is_multiple_of(size)
+            || slot >= self.max_entries
+            || size > vlen
+            || off > vlen - size
+        {
             return None;
         }
-        let end = off.checked_add(size)?;
-        if end > self.value_size as usize {
-            return None;
-        }
+        let slot = crate::util::array_index_nospec(slot as usize, self.max_entries as usize) as u32;
+        let off = crate::util::array_index_nospec(off, vlen - size + 1);
         let mut t = self.data.lock();
         Some(apply_slot_atomic(
-            &mut self.value_of(&mut t, slot)[off..end],
+            &mut self.value_of(&mut t, slot)[off..off + size],
             op,
         ))
     }
@@ -619,6 +628,7 @@ impl BpfArrayMap {
             let bytes = count * value_size as usize;
             let buf = crate::util::kmem::try_vec(bytes, 0u8)?;
             shards.push(IrqSpinlock::new(buf));
+            crate::task::sched::cond_resched();
         }
 
         try_arc(Self {
@@ -639,13 +649,16 @@ impl BpfArrayMap {
         (shard, base)
     }
 
-    /// Convert key bytes to index
+    /// Convert key bytes to index (Linux `arraymap.c`: `array_index_nospec`)
     fn key_to_index(&self, key: &[u8]) -> Option<u32> {
         if key.len() != 4 {
             return None;
         }
         let index = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
-        (index < self.max_entries).then_some(index)
+        if index >= self.max_entries {
+            return None;
+        }
+        Some(crate::util::array_index_nospec(index as usize, self.max_entries as usize) as u32)
     }
 }
 
@@ -668,42 +681,51 @@ impl BpfMapOps for BpfArrayMap {
     }
 
     fn read_slot(&self, slot: u32, off: usize, out: &mut [u8]) -> bool {
-        let Some(end) = off.checked_add(out.len()) else {
-            return false;
-        };
-        if slot >= self.max_entries || end > self.value_size as usize {
+        let len = out.len();
+        let vlen = self.value_size as usize;
+        if slot >= self.max_entries || len > vlen || off > vlen - len {
             return false;
         }
+        let slot = crate::util::array_index_nospec(slot as usize, self.max_entries as usize) as u32;
+        let off = crate::util::array_index_nospec(off, vlen - len + 1);
         let (shard, base) = self.slot_loc(slot);
         let buf = shard.lock();
-        out.copy_from_slice(&buf[base + off..base + end]);
+        out.copy_from_slice(&buf[base + off..base + off + len]);
         true
     }
 
     fn write_slot(&self, slot: u32, off: usize, data: &[u8]) -> bool {
-        let Some(end) = off.checked_add(data.len()) else {
-            return false;
-        };
-        if slot >= self.max_entries || end > self.value_size as usize {
+        let len = data.len();
+        let vlen = self.value_size as usize;
+        if slot >= self.max_entries || len > vlen || off > vlen - len {
             return false;
         }
+        let slot = crate::util::array_index_nospec(slot as usize, self.max_entries as usize) as u32;
+        let off = crate::util::array_index_nospec(off, vlen - len + 1);
         let (shard, base) = self.slot_loc(slot);
         let mut buf = shard.lock();
-        buf[base + off..base + end].copy_from_slice(data);
+        buf[base + off..base + off + len].copy_from_slice(data);
         true
     }
 
     fn atomic_slot(&self, slot: u32, off: usize, size: usize, op: SlotAtomic) -> Option<u64> {
-        if (size != 4 && size != 8) || !off.is_multiple_of(size) || slot >= self.max_entries {
+        let vlen = self.value_size as usize;
+        if (size != 4 && size != 8)
+            || !off.is_multiple_of(size)
+            || slot >= self.max_entries
+            || size > vlen
+            || off > vlen - size
+        {
             return None;
         }
-        let end = off.checked_add(size)?;
-        if end > self.value_size as usize {
-            return None;
-        }
+        let slot = crate::util::array_index_nospec(slot as usize, self.max_entries as usize) as u32;
+        let off = crate::util::array_index_nospec(off, vlen - size + 1);
         let (shard, base) = self.slot_loc(slot);
         let mut buf = shard.lock();
-        Some(apply_slot_atomic(&mut buf[base + off..base + end], op))
+        Some(apply_slot_atomic(
+            &mut buf[base + off..base + off + size],
+            op,
+        ))
     }
 
     fn update(&self, key: &[u8], value: &[u8], flags: u64) -> Result<(), KernelError> {

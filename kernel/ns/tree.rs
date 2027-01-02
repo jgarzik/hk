@@ -356,14 +356,6 @@ pub fn owner_id(tree: Tree, id: u64) -> Option<u64> {
     NS_TREE.lock().get(tree, id)?.owner
 }
 
-/// The namespace with the smallest id >= `id` in `tree`, counted, None
-/// if there is none or it may not be handed out (Linux lookup_ns_id_at,
-/// lookup_ns_owner_at: a listns resume point)
-pub fn lookup_at(tree: Tree, id: u64) -> Option<NsRef> {
-    let s = NS_TREE.lock().at(tree, id)?.1.ns.upgrade()?;
-    s.get()
-}
-
 /// The first namespace after the one numbered `id` in `tree` that may
 /// be handed out, counted (a list walk skipping what Linux
 /// ns_get_unless_inactive refuses); with `previous`, the last one
@@ -386,6 +378,7 @@ fn adjoined_by(
     get: fn(Strong) -> Option<NsRef>,
 ) -> Option<NsRef> {
     let mut at = id;
+    let mut steps = 0u32;
     loop {
         let (k, s) = {
             let t = NS_TREE.lock();
@@ -401,6 +394,10 @@ fn adjoined_by(
             return Some(r);
         }
         at = k;
+        steps = steps.wrapping_add(1);
+        if steps & 0xff == 0 {
+            crate::task::sched::cond_resched();
+        }
     }
 }
 
@@ -453,6 +450,7 @@ mod tests {
             level: 1,
             parent: Some(init_user_ns().clone()),
             owner: 0,
+            group: 0,
             ns: NsCommon::new(Inum::alloc().unwrap()),
         })
         .unwrap();
@@ -511,21 +509,35 @@ mod tests {
     }
 
     #[test]
-    fn lookup_at_smallest_at_or_above() {
+    fn walk_from_smallest_at_or_above() {
         let u = user_ns();
         let a = uts_ns(&u);
         let b = uts_ns(&u);
         let o = Tree::owned_by(&u);
         let (ia, ib) = (a.ns.ns_id, b.ns.ns_id);
         assert!(ia < ib);
-        assert_eq!(lookup_at(o, 0).unwrap().common().ns_id, ia);
-        assert_eq!(lookup_at(o, ia).unwrap().common().ns_id, ia);
-        assert_eq!(lookup_at(o, ia + 1).unwrap().common().ns_id, ib);
-        assert!(lookup_at(o, ib + 1).is_none());
+        assert_eq!(walk_from(o, 1).next().unwrap().common().ns_id, ia);
+        assert_eq!(walk_from(o, ia).next().unwrap().common().ns_id, ia);
+        assert_eq!(walk_from(o, ia + 1).next().unwrap().common().ns_id, ib);
+        assert!(walk_from(o, ib + 1).next().is_none());
         // The type tree holds `b` at its id (other tests' namespaces,
         // some inactive, come and go between `a` and `b`)
-        let n = lookup_at(Tree::Type(CLONE_NEWUTS), ib).unwrap();
+        let n = walk_from(Tree::Type(CLONE_NEWUTS), ib).next().unwrap();
         assert_eq!(n.common().ns_id, ib);
+    }
+
+    #[test]
+    fn walk_from_skips_inactive() {
+        let u = user_ns();
+        let a = uts_ns(&u);
+        let inactive = new_uts_ns(&u);
+        let b = uts_ns(&u);
+        let o = Tree::owned_by(&u);
+        let (ia, i_inact, ib) = (a.ns.ns_id, inactive.ns.ns_id, b.ns.ns_id);
+        assert!(ia < i_inact && i_inact < ib);
+        assert!(!inactive.ns.is_active());
+        assert_eq!(walk_from(o, ia + 1).next().unwrap().common().ns_id, ib);
+        assert_eq!(walk_from(o, i_inact).next().unwrap().common().ns_id, ib);
     }
 
     #[test]
@@ -579,7 +591,7 @@ mod tests {
         drop(g1);
         assert!(!a.ns.is_active() && !u.ns.is_active());
         assert!(lookup(Tree::All, id).is_none());
-        assert!(lookup_at(Tree::owned_by(&u), 0).is_none());
+        assert!(walk_from(Tree::owned_by(&u), 1).next().is_none());
         // The initial ones are always active, never counted
         let init_g = NsActive::new_initial(init_uts_ns().clone());
         drop(init_g);

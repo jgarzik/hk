@@ -480,6 +480,7 @@ pub fn tables() -> &'static [&'static [Ctl]] {
         crate::fs::dac::PROTECTED_CTLS,
         crate::io::pipe::PIPE_CTLS,
         crate::bpf::syscall::BPF_CTLS,
+        crate::seccomp::SECCOMP_CTLS,
         crate::io::inotify::INOTIFY_CTLS,
         crate::io::aio::AIO_CTLS,
         crate::power::CAD_CTLS,

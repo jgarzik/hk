@@ -33,7 +33,7 @@ fn filter(p: &[Insn]) -> Arc<SeccompFilter> {
 }
 
 fn run(p: &[Insn], d: &SeccompData) -> u32 {
-    filter(p).run(d)
+    filter(p).run(d).0
 }
 
 const ERRNO5: u32 = SECCOMP_RET_ERRNO | 5;
@@ -177,16 +177,28 @@ fn chains() {
     let d = data(0, 0, 0);
     let kill = ret(SECCOMP_RET_KILL_PROCESS);
     assert_eq!(
-        on(&kill, SECCOMP_RET_ALLOW).run(&d),
+        on(&kill, SECCOMP_RET_ALLOW).run(&d).0,
         SECCOMP_RET_KILL_PROCESS
     );
     let trap = ret(SECCOMP_RET_TRAP | 1);
-    assert_eq!(on(&trap, SECCOMP_RET_ERRNO).run(&d), SECCOMP_RET_TRAP | 1);
+    assert_eq!(on(&trap, SECCOMP_RET_ERRNO).run(&d).0, SECCOMP_RET_TRAP | 1);
     let e1 = ret(SECCOMP_RET_ERRNO | 1);
     assert_eq!(
-        on(&e1, SECCOMP_RET_ERRNO | 2).run(&d),
+        on(&e1, SECCOMP_RET_ERRNO | 2).run(&d).0,
         SECCOMP_RET_ERRNO | 2
     );
+    assert_eq!(e1.depth(), 1);
+    assert_eq!(on(&e1, SECCOMP_RET_ERRNO | 2).depth(), 2);
+
+    // Winning-filter `log` flag: newest wins ties, stricter older wins.
+    let p_err1 = SeccompFilter::prepare(vec![stmt(RET | K, SECCOMP_RET_ERRNO | 1)]).unwrap();
+    let p_err2 = SeccompFilter::prepare(vec![stmt(RET | K, SECCOMP_RET_ERRNO | 2)]).unwrap();
+    let p_allow = SeccompFilter::prepare(vec![stmt(RET | K, SECCOMP_RET_ALLOW)]).unwrap();
+    let base = SeccompFilter::attach(&p_err1, None, true).unwrap();
+    let tied = SeccompFilter::attach(&p_err2, Some(base.clone()), false).unwrap();
+    assert_eq!(tied.run(&d), (SECCOMP_RET_ERRNO | 2, false));
+    let looser = SeccompFilter::attach(&p_allow, Some(base), false).unwrap();
+    assert_eq!(looser.run(&d), (SECCOMP_RET_ERRNO | 1, true));
 }
 
 /// Verdicts: ERRNO clamps to 4095, an unknown action kills the process
@@ -222,10 +234,13 @@ fn path_limit() {
 #[test]
 fn deep_drop() {
     let mut f = None;
-    for _ in 0..500_000 {
+    let empty = Arc::new(Vec::new());
+    for i in 0..500_000u32 {
         f = Some(Arc::new(SeccompFilter {
-            prog: Vec::new(),
+            prog: Arc::clone(&empty),
             cache: [0; CACHE_NR / 64],
+            log: false,
+            depth: i + 1,
             prev: f,
         }));
     }

@@ -184,7 +184,7 @@ extern "C" fn ret_from_fork() -> *mut super::PtRegs {
     super::interrupts::enable();
     crate::task::sched::write_child_tid_if_needed();
     let regs = crate::task::current::current_pt_regs();
-    crate::entry::syscall_exit_to_user_mode(regs);
+    crate::entry::syscall_exit_to_user_mode(regs, crate::entry::SyscallExit::Skipped);
     regs.as_ptr()
 }
 

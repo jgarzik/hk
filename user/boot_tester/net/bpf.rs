@@ -142,6 +142,7 @@ pub fn run_tests() {
     test_prog_map_ops();
     test_verifier_maps();
     test_sk_buff_ctx();
+    test_bpf_hardening();
 }
 
 /// BPF_MAP_UPDATE_ELEM of `key`/`value` with `flags`
@@ -1496,5 +1497,115 @@ fn test_sk_buff_ctx() {
             sys_close(fd as u64);
         }
     }
+    t.done();
+}
+
+/// Ring 2 BPF hardening checks: FD_CLOEXEC on map/prog fds, zero insn_cnt ->
+/// EINVAL, non-zero flags on lookup/delete/get_next_key -> EINVAL, zeroed
+/// unused fields in BPF_OBJ_GET_INFO_BY_FD, and unprivileged SO_ATTACH_BPF
+/// rejected on TCP (CVE-2026-53236; 6.8 reference kernel still permits it).
+fn test_bpf_hardening() {
+    const EINVAL: i64 = -22;
+    const E2BIG: i64 = -7;
+    const EPERM: i64 = -1;
+    const FD_CLOEXEC: i64 = 1;
+    let mut t = crate::harness::T::new(b"BPF_HARDEN");
+
+    let mfd = map_create(&mut hash_attr(4, 8, 4));
+    t.ok(b"map fd", mfd >= 0, mfd);
+    let mflags = hk_syscall::sys_fcntl(mfd as i32, hk_syscall::F_GETFD, 0);
+    t.eq(b"map FD_CLOEXEC", mflags & FD_CLOEXEC, FD_CLOEXEC);
+
+    let insns = [
+        BpfInsn::new(BPF_ALU64 | BPF_MOV | BPF_K, 0, 0, 0, 0),
+        BpfInsn::new(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+    ];
+    let pfd = load_prog(&insns);
+    t.ok(b"prog fd", pfd >= 0, pfd);
+    let pflags = hk_syscall::sys_fcntl(pfd as i32, hk_syscall::F_GETFD, 0);
+    t.eq(b"prog FD_CLOEXEC", pflags & FD_CLOEXEC, FD_CLOEXEC);
+
+    // BPF_PROG_LOAD with insn_cnt == 0 returns E2BIG (Linux bpf_prog_load).
+    let license = b"GPL\0";
+    let mut zero_prog = ProgLoadAttr {
+        prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
+        insn_cnt: 0,
+        insns: insns.as_ptr() as u64,
+        license: license.as_ptr() as u64,
+        ..Default::default()
+    };
+    // SAFETY: attr has valid pointers; insn_cnt is 0 so kernel rejects with E2BIG.
+    t.eq(
+        b"zero insn_cnt",
+        unsafe { sys_bpf(BPF_PROG_LOAD, &mut zero_prog) },
+        E2BIG,
+    );
+
+    // Non-zero flags on LOOKUP/DELETE/GET_NEXT_KEY return EINVAL.
+    let key = 1u32;
+    let mut val = 0u64;
+    let mut bad_elem = MapElemAttr {
+        map_fd: mfd as u32,
+        _pad0: 0,
+        key: &raw const key as u64,
+        value: &raw mut val as u64,
+        flags: 1,
+    };
+    // SAFETY: valid key/value pointers; non-zero flags rejected with EINVAL.
+    t.eq(
+        b"lookup bad flags",
+        unsafe { sys_bpf(BPF_MAP_LOOKUP_ELEM, &mut bad_elem) },
+        EINVAL,
+    );
+    // SAFETY: valid key/value pointers; non-zero flags rejected with EINVAL.
+    t.eq(
+        b"delete bad flags",
+        unsafe { sys_bpf(BPF_MAP_DELETE_ELEM, &mut bad_elem) },
+        EINVAL,
+    );
+    // SAFETY: valid key/value pointers; non-zero flags rejected with EINVAL.
+    t.eq(
+        b"next_key bad flags",
+        unsafe { sys_bpf(BPF_MAP_GET_NEXT_KEY, &mut bad_elem) },
+        EINVAL,
+    );
+
+    // BPF_OBJ_GET_INFO_BY_FD must zero unsupported fields rather than echoing caller bytes.
+    let mut ibuf = [0u8; 88];
+    ibuf[40..44].copy_from_slice(&0xdead_beefu32.to_ne_bytes()); // ifindex
+    let (r, ilen) = get_info(mfd, &mut ibuf, 88);
+    t.eq(b"info ok", r, 0);
+    t.eq(b"info len", i64::from(ilen), 88);
+    let ifindex = u32::from_ne_bytes([ibuf[40], ibuf[41], ibuf[42], ibuf[43]]);
+    t.eq(b"info ifindex zeroed", i64::from(ifindex), 0);
+
+    // Unprivileged SO_ATTACH_BPF on TCP requires CAP_NET_ADMIN (CVE-2026-53236).
+    let pid = hk_syscall::sys_fork();
+    if pid == 0 {
+        if hk_syscall::sys_setresuid(1000, 1000, 1000) != 0 {
+            hk_syscall::sys_exit(1);
+        }
+        let tcp = sys_socket(AF_INET, hk_syscall::SOCK_STREAM, 0) as i32;
+        let udp = sys_socket(AF_INET, SOCK_DGRAM, 0) as i32;
+        let rt = set_sock_int(tcp, SO_ATTACH_BPF, pfd as i32);
+        let ru = set_sock_int(udp, SO_ATTACH_BPF, pfd as i32);
+        let tcp_ok = rt == EPERM || (rt == 0 && crate::helpers::host_mode());
+        let st = if !tcp_ok {
+            2
+        } else if ru != 0 {
+            3
+        } else {
+            0
+        };
+        hk_syscall::sys_exit(st);
+    }
+    if t.ok(b"fork", pid > 0, pid) {
+        let mut wst = 0i32;
+        hk_syscall::sys_wait4(pid, Some(&mut wst), 0, None);
+        t.eq(b"unpriv tcp attach", i64::from(wst), 0);
+    }
+
+    sys_close(mfd as u64);
+    sys_close(pfd as u64);
     t.done();
 }

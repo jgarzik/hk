@@ -365,6 +365,7 @@ const KIND: Kind = Kind {
     ctx: CtxAccess::Flat(64),
     helpers: &[HelperProto::scalar(7, 2)],
     unreachable_ok: false,
+    allow_ptr_leaks: true,
 };
 
 fn check(p: &[BpfInsn]) -> Result<Verified, KernelError> {
@@ -795,11 +796,14 @@ fn gen_insn(r: &mut Rng, pc: usize, len: usize, sc: bool) -> CInsn {
             6 => c(MISC | if r.below(2) == 0 { TAX } else { TXA }, 0, 0, 0),
             7 if sc => c(LD | W | ABS, 0, 0, 4 * r.below(16) as u32),
             7 => {
-                let size = [W, H, B][r.below(3) as usize];
-                let k = match r.below(4) {
-                    0 => (SKF_AD_OFF as u32).wrapping_add(4 * r.below(16) as u32),
-                    1 => (SKF_LL_OFF as u32).wrapping_add(r.below(40) as u32),
-                    _ => r.below(48) as u32,
+                let (size, k) = match r.below(4) {
+                    // Linux bpf_anc_helper only accepts LD|W|ABS for SKF_AD_*.
+                    0 => (W, (SKF_AD_OFF as u32).wrapping_add(4 * r.below(16) as u32)),
+                    1 => (
+                        [W, H, B][r.below(3) as usize],
+                        (SKF_LL_OFF as u32).wrapping_add(r.below(40) as u32),
+                    ),
+                    _ => ([W, H, B][r.below(3) as usize], r.below(48) as u32),
                 };
                 c(LD | size | ABS, 0, 0, k)
             }
@@ -869,6 +873,7 @@ const SECCOMP: Kind = Kind {
     ctx: CtxAccess::Flat(64),
     helpers: &[],
     unreachable_ok: true,
+    allow_ptr_leaks: true,
 };
 
 /// Socket filters: everything through helpers, no context
@@ -882,6 +887,7 @@ const SOCKET: Kind = Kind {
         HelperProto::scalar(convert::helper::LEN, 0),
     ],
     unreachable_ok: true,
+    allow_ptr_leaks: true,
 };
 
 /// `p` converted, the result verified as a program of `kind`
@@ -1010,6 +1016,7 @@ fn verifier_ptr_overflow_and_cross_slot_atomic() {
         ctx: CtxAccess::Flat(64),
         helpers: &[],
         unreachable_ok: false,
+        allow_ptr_leaks: true,
     };
     // R1 += 1; R2 = i64::MAX; R1 += R2; R0 = 0; EXIT
     let add_ovf = [
@@ -1098,6 +1105,7 @@ const MAP_KIND: Kind = Kind {
     ctx: CtxAccess::Flat(64),
     helpers: MAP_HELPERS,
     unreachable_ok: false,
+    allow_ptr_leaks: true,
 };
 
 fn ld_map_fd(dst: u8, map_idx: i32) -> [BpfInsn; 2] {
@@ -1428,6 +1436,7 @@ fn verifier_sk_buff_access_rules() {
         ctx: CtxAccess::SkBuff,
         helpers: MAP_HELPERS,
         unreachable_ok: false,
+        allow_ptr_leaks: true,
     };
     let check_sk = |p: &[BpfInsn]| verify(p, &sk_kind, BPF_MAXINSNS);
     let ld = |sz: u8, off: i16| [i(BPF_LDX | BPF_MEM | sz, 0, 1, off, 0), EXIT];
@@ -1581,5 +1590,85 @@ fn verifier_spill_leak_and_map_flags() {
     assert_eq!(
         m.update(&k, &v, super::map::BPF_F_LOCK),
         Err(KernelError::InvalidArgument)
+    );
+}
+
+#[test]
+fn ring2_verifier_and_classic_hardening() {
+    // 1. Unaligned BPF_ATOMIC on stack is rejected (Linux check_atomic).
+    assert_eq!(
+        check(&[
+            i(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0),
+            mov64(2, 1),
+            i(BPF_STX | BPF_ATOMIC | BPF_W, 10, 2, -6, BPF_ADD as i32),
+            mov64(0, 0),
+            EXIT,
+        ]),
+        ACCES
+    );
+    // Naturally aligned 4-byte atomic on stack succeeds.
+    assert!(
+        check(&[
+            i(BPF_ST | BPF_MEM | BPF_DW, 10, 0, -8, 0),
+            mov64(2, 1),
+            i(BPF_STX | BPF_ATOMIC | BPF_W, 10, 2, -4, BPF_ADD as i32),
+            mov64(0, 0),
+            EXIT,
+        ])
+        .is_ok()
+    );
+
+    // 2. Conditional jump reading R10 as dst_reg is valid when privileged
+    // and rejected when unprivileged (!allow_ptr_leaks).
+    let r10_jmp = [
+        i(BPF_JMP | BPF_JEQ | BPF_X, 10, 10, 1, 0),
+        mov64(0, 1),
+        mov64(0, 0),
+        EXIT,
+    ];
+    assert!(check(&r10_jmp).is_ok());
+
+    let unpriv_kind = Kind {
+        ctx: CtxAccess::Flat(64),
+        helpers: &[],
+        unreachable_ok: false,
+        allow_ptr_leaks: false,
+    };
+    assert_eq!(verify(&r10_jmp, &unpriv_kind, BPF_MAXINSNS), ACCES);
+
+    // 3. Unprivileged pointer subtraction (R10 - R10) is rejected; privileged allowed.
+    let ptr_sub = [
+        i(BPF_ALU64 | BPF_MOV | BPF_X, 2, 10, 0, 0),
+        i(BPF_ALU64 | BPF_SUB | BPF_X, 2, 10, 0, 0),
+        mov64(0, 0),
+        EXIT,
+    ];
+    assert!(check(&ptr_sub).is_ok());
+    assert_eq!(verify(&ptr_sub, &unpriv_kind, BPF_MAXINSNS), ACCES);
+
+    // 4. Classic BPF rejects LD|H|ABS and LD|B|ABS at SKF_AD_OFF; accepts
+    // dead LD|MEM after RET.
+    let ad0 = cl::SKF_AD_OFF as u32;
+    assert_eq!(
+        cl::check(&[
+            c(cl::LD | cl::H | cl::ABS, 0, 0, ad0),
+            c(cl::RET | cl::K, 0, 0, 0)
+        ]),
+        Err(KernelError::InvalidArgument)
+    );
+    assert_eq!(
+        cl::check(&[
+            c(cl::LD | cl::B | cl::ABS, 0, 0, ad0),
+            c(cl::RET | cl::K, 0, 0, 0)
+        ]),
+        Err(KernelError::InvalidArgument)
+    );
+    assert!(
+        cl::check(&[
+            c(cl::RET | cl::K, 0, 0, 1),
+            c(cl::LD | cl::MEM, 0, 0, 3),
+            c(cl::RET | cl::K, 0, 0, 0),
+        ])
+        .is_ok()
     );
 }

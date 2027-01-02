@@ -159,6 +159,7 @@ impl NsProxy {
         flags: u64,
         user_ns: &Arc<UserNamespace>,
         fs: Option<&crate::fs::FsStruct>,
+        cgroup_root: Option<&Arc<crate::cgroup::Cgroup>>,
     ) -> KernelResult<Arc<Self>> {
         let uts_ns = if flags & CLONE_NEWUTS != 0 {
             NsActive::new_initial(self.uts_ns.clone_ns(user_ns)?)
@@ -202,9 +203,11 @@ impl NsProxy {
         };
 
         let cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
-            // Rooted at the caller's cgroup (Linux copy_cgroup_ns:
-            // current's css_set, the parent's for a clone)
-            let cg = crate::task::current::current().cgroup.lock().clone();
+            // Rooted at the target cgroup (CLONE_INTO_CGROUP, Linux
+            // ef2c41cf38a7) or else the caller's current cgroup.
+            let cg = cgroup_root
+                .cloned()
+                .or_else(|| crate::task::current::current().cgroup.lock().clone());
             NsActive::new_initial(
                 self.cgroup_ns
                     .clone_ns(cg.unwrap_or_else(|| self.cgroup_ns.root()), user_ns)?,
@@ -314,6 +317,7 @@ pub fn fork_nsproxy(
     flags: u64,
     user_ns: &Arc<UserNamespace>,
     child_fs: Option<&crate::fs::FsStruct>,
+    cgroup_root: Option<&Arc<crate::cgroup::Cgroup>>,
 ) -> KernelResult<Arc<NsProxy>> {
     let ns_flags = flags & (CLONE_NS_FLAGS & !CLONE_NEWUSER);
     // CLONE_NEWNS with a shared fs struct was refused before any work
@@ -335,7 +339,7 @@ pub fn fork_nsproxy(
     if ns_flags == 0 {
         return Ok(parent_ns);
     }
-    parent_ns.copy(ns_flags, user_ns, child_fs)
+    parent_ns.copy(ns_flags, user_ns, child_fs, cgroup_root)
 }
 
 // Accessor Functions (for syscall handlers)
@@ -440,7 +444,7 @@ pub fn unshare_nsproxy(
     let cur = current()
         .nsproxy()
         .unwrap_or_else(|| init_nsproxy().clone());
-    cur.copy(ns_flags, user_ns, fs).map(Some)
+    cur.copy(ns_flags, user_ns, fs, None).map(Some)
 }
 
 /// Switch task `t`'s non-user namespaces to a new nsproxy (Linux

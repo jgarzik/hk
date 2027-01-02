@@ -174,12 +174,14 @@ static IO_FILES: [ControlFile; 2] = [
     ControlFile {
         name: "io.max",
         mode: 0o644,
+        not_on_root: true,
         read: Some(io_max_read),
         write: Some(io_max_write),
     },
     ControlFile {
         name: "io.stat",
         mode: 0o444,
+        not_on_root: false,
         read: Some(io_stat_read),
         write: None,
     },
@@ -209,15 +211,26 @@ fn io_max_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelEr
 
 /// Write io.max (Linux `blkg_conf_open_bdev` + `tg_set_limit`):
 /// one device per write, `"MAJ:MIN rbps=N wbps=N riops=N wiops=N"`.
+/// Resolves `MAJ:MIN` to a live whole-disk block device (`ENODEV` otherwise)
+/// before parsing parameter tokens.
 fn io_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError> {
     let state = css.private_as::<IoState>().ok_or(KernelError::Io)?;
-    let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
-    let (dev, set) = parse_io_max(s)?;
+    let s = core::str::from_utf8(crate::util::string::until_nul(data))
+        .map_err(|_| KernelError::InvalidArgument)?;
+    let (dev, body) = parse_io_dev(s)?;
+    #[cfg(not(test))]
+    {
+        let bdev = crate::block::bdev::get_blkdev(dev).ok_or(KernelError::NoDevice)?;
+        if bdev.is_dead() || bdev.partno != 0 {
+            return Err(KernelError::NoDevice);
+        }
+    }
+    let set = parse_io_params(body)?;
     state.set_limits(dev, set)
 }
 
-/// Parse one `io.max` write as Linux `blkg_conf_open_bdev` + `tg_set_limit`
-fn parse_io_max(s: &str) -> Result<(DevId, IoMaxSet), KernelError> {
+/// Parse the leading `MAJ:MIN` device prefix of an `io.max` line.
+fn parse_io_dev(s: &str) -> Result<(DevId, &str), KernelError> {
     let trimmed = s.trim_start_matches(|c: char| c.is_ascii_whitespace());
     let (major, minor, body) = parse_dev(trimmed)?;
     // Numbers a dev_t has no room for name no disk (Linux
@@ -226,7 +239,11 @@ fn parse_io_max(s: &str) -> Result<(DevId, IoMaxSet), KernelError> {
         .ok()
         .and_then(|major| DevId::try_new(major, minor))
         .ok_or(KernelError::NoDevice)?;
+    Ok((dev, body))
+}
 
+/// Parse the `key=val` limit parameters following `MAJ:MIN`.
+fn parse_io_params(body: &str) -> Result<IoMaxSet, KernelError> {
     let mut set = IoMaxSet::default();
     for param in body.split_ascii_whitespace() {
         let (key, val_str) = param.split_once('=').ok_or(KernelError::InvalidArgument)?;
@@ -239,8 +256,14 @@ fn parse_io_max(s: &str) -> Result<(DevId, IoMaxSet), KernelError> {
             _ => return Err(KernelError::InvalidArgument),
         }
     }
+    Ok(set)
+}
 
-    Ok((dev, set))
+/// Parse one `io.max` write as Linux `blkg_conf_open_bdev` + `tg_set_limit`
+#[cfg(test)]
+fn parse_io_max(s: &str) -> Result<(DevId, IoMaxSet), KernelError> {
+    let (dev, body) = parse_io_dev(s)?;
+    Ok((dev, parse_io_params(body)?))
 }
 
 /// The device of an io.max line and what follows it (Linux

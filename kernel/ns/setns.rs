@@ -107,12 +107,16 @@ impl NsSet {
             NsRef::User(u) => {
                 // Linux userns_install: re-entering one's own user
                 // namespace would regain capabilities; a thread group
-                // and an fs context shared share a user namespace
+                // and an fs context shared share a user namespace;
+                // chrooted tasks cannot join a user namespace (CVE-2015-2925).
                 if Arc::ptr_eq(u, &super::current_user_ns())
                     || !crate::task::tasklist::thread_group_empty(&current())
                     || fs_shared()
                 {
                     return Err(KernelError::InvalidArgument);
+                }
+                if crate::fs::fsstruct::current_chrooted() {
+                    return Err(KernelError::NotPermitted);
                 }
                 may_install()?;
                 self.cred
@@ -168,19 +172,24 @@ impl NsSet {
     /// name, in Linux's order (validate_nsset): ESRCH once it is gone,
     /// EPERM without ptrace-read access to it (real ids)
     fn install_from(&mut self, pid: &crate::task::pid::Pid) -> KernelResult<()> {
-        // Linux pidfd_get_task -> get_pid_task, under RCU
+        // Linux pidfd_get_task -> get_pid_task, under RCU; pin exec_update_lock
+        // across ptrace check and namespace snapshot (Linux 6650527444da).
         let t = crate::task::tasklist::get_pid_task(pid).ok_or(KernelError::NoProcess)?;
-        if !crate::task::ptrace::may_access_task(&t, false) {
-            return Err(KernelError::NotPermitted);
-        }
-        let nsp = t
-            .task_lock()
-            .nsproxy()
-            .cloned()
-            .ok_or(KernelError::NoProcess)?;
-        let target_user_ns = {
-            let g = crate::sync::rcu::read_lock();
-            t.cred_rcu(&g).user_ns()
+        let (nsp, target_user_ns) = {
+            let _exec = crate::signal::ExecUpdateRead::lock(&t);
+            if !crate::task::ptrace::may_access_task(&t, false) {
+                return Err(KernelError::NotPermitted);
+            }
+            let nsp = t
+                .task_lock()
+                .nsproxy()
+                .cloned()
+                .ok_or(KernelError::NoProcess)?;
+            let target_user_ns = {
+                let g = crate::sync::rcu::read_lock();
+                t.cred_rcu(&g).user_ns()
+            };
+            (nsp, target_user_ns)
         };
         let order = [
             (CLONE_NEWUSER, NsRef::User(target_user_ns)),

@@ -253,11 +253,21 @@ pub(crate) fn cgroup_kn_creator_ugid() -> (u32, u32) {
 
 /// Populate the built-in `cgroup.*` kernfs files inside `cg.kn()`, inheriting
 /// the directory's owner UID/GID (Linux `cgroup_add_file` +
-/// `cgroup_kn_set_ugid`).
+/// `cgroup_kn_set_ugid`). Omits `cgroup.events` and `cgroup.type` on the root
+/// cgroup (`CFTYPE_NOT_ON_ROOT`).
 pub(crate) fn populate_core_files(cg: &Arc<Cgroup>) -> Result<(), KernelError> {
     let dir = cg.kn();
     let (uid, gid) = dir.ugid();
+    let is_root = cg.parent().is_none();
     for &file_type in CgroupControlFileType::all() {
+        if is_root
+            && matches!(
+                file_type,
+                CgroupControlFileType::Events | CgroupControlFileType::Type
+            )
+        {
+            continue;
+        }
         let attr: Arc<dyn Attr> = try_arc(ControlAttr {
             cgroup: Arc::downgrade(cg),
             file_type,
@@ -278,7 +288,7 @@ pub(crate) fn populate_core_files(cg: &Arc<Cgroup>) -> Result<(), KernelError> {
 
 /// Populate the kernfs files for `controller` inside `cg.kn()`, inheriting the
 /// directory's owner UID/GID (Linux `cgroup_addrm_files(..., is_add = true)` +
-/// `cgroup_add_file`).
+/// `cgroup_add_file`). Skips `CFTYPE_NOT_ON_ROOT` files on the root cgroup.
 pub(crate) fn populate_subsys_files(
     cg: &Arc<Cgroup>,
     controller: ControllerType,
@@ -286,8 +296,12 @@ pub(crate) fn populate_subsys_files(
     let ops = CGROUP_ROOT.get_controller(controller);
     let dir = cg.kn();
     let (uid, gid) = dir.ugid();
+    let is_root = cg.parent().is_none();
     let files = ops.control_files();
     for (idx, cf) in files.iter().enumerate() {
+        if is_root && cf.not_on_root {
+            continue;
+        }
         let attr: Arc<dyn Attr> = match try_arc(SubsysAttr {
             cgroup: Arc::downgrade(cg),
             controller,
@@ -296,14 +310,18 @@ pub(crate) fn populate_subsys_files(
             Ok(a) => a,
             Err(e) => {
                 for prev in &files[..idx] {
-                    dir.remove_child(prev.name.as_bytes());
+                    if !(is_root && prev.not_on_root) {
+                        dir.remove_child(prev.name.as_bytes());
+                    }
                 }
                 return Err(e);
             }
         };
         if let Err(e) = dir.create_file_ugid(cf.name.as_bytes(), cf.mode, uid, gid, attr) {
             for prev in &files[..idx] {
-                dir.remove_child(prev.name.as_bytes());
+                if !(is_root && prev.not_on_root) {
+                    dir.remove_child(prev.name.as_bytes());
+                }
             }
             return Err(e);
         }
@@ -348,12 +366,17 @@ fn show_control_file_content(
             Ok(())
         }
         CgroupControlFileType::Controllers => {
-            let controllers = CGROUP_ROOT.registered_controllers();
-            for (i, ctrl) in controllers.iter().enumerate() {
-                if i > 0 {
+            let is_root = cgroup.parent().is_none();
+            let mut first = true;
+            for ctrl in CGROUP_ROOT.registered_controllers() {
+                if !is_root && cgroup.css(ctrl).is_none() {
+                    continue;
+                }
+                if !first {
                     let _ = out.write_char(' ');
                 }
                 let _ = out.write_str(ctrl.name());
+                first = false;
             }
             let _ = out.write_char('\n');
             Ok(())
@@ -383,7 +406,7 @@ fn show_control_file_content(
             Ok(())
         }
         CgroupControlFileType::Stat => {
-            let nr_descendants = cgroup.children().len();
+            let nr_descendants = cgroup.nr_descendants();
             let nr_dying_descendants = 0u64;
             let _ = writeln!(
                 out,
@@ -422,17 +445,72 @@ fn handle_control_file_write(
     }
 }
 
+/// Transfer controller charges for every live task in `subtree` (a direct
+/// child and all its descendants) from `from_css` to `to_css`, under
+/// `CGROUP_MUTEX` and `CGROUP_THREADGROUP_RWSEM` write.
+///
+/// For `ControllerType::Pids`, charges `to_pids` before uncharging `from_pids`
+/// and swaps `Task.pids_charge`; because the caller keeps strong references to
+/// both `from_css` and `to_css` across this call, replacing `Task.pids_charge`
+/// never drops the last `Arc<PidsState>` under a spinlock.
+fn transfer_subtree_css(
+    subtree: &[Arc<Cgroup>],
+    ctrl: ControllerType,
+    ops: &'static dyn CgroupSubsysOps,
+    from_css: Option<&Arc<CgroupSubsysState>>,
+    to_css: Option<&Arc<CgroupSubsysState>>,
+) {
+    if ctrl == ControllerType::Pids {
+        let from_pids = from_css.and_then(|c| c.private_as::<crate::cgroup::PidsState>());
+        let to_pids = to_css
+            .and_then(|c| c.private_as::<crate::cgroup::PidsState>())
+            .filter(|p| !p.is_root());
+        for node in subtree {
+            node.for_each_task(|t| {
+                if let Some(ref tp) = to_pids {
+                    tp.charge();
+                }
+                let replaced = {
+                    let mut slot = t.pids_charge.lock();
+                    core::mem::replace(&mut *slot, to_pids.clone())
+                };
+                if let Some(old) = replaced {
+                    old.uncharge();
+                    // `from_pids` keeps `old`'s strong count >= 2 here when
+                    // `old` is the subtree's prior effective PidsState.
+                    drop(old);
+                }
+            });
+        }
+        drop(from_pids);
+        return;
+    }
+    for node in subtree {
+        node.for_each_task(|t| {
+            let tid = t.tid();
+            if let Some(dst) = to_css {
+                ops.attach(dst, tid);
+            }
+            if let Some(src) = from_css {
+                ops.detach(src, tid);
+            }
+        });
+    }
+}
+
 /// Parse and apply a `cgroup.subtree_control` write under `CGROUP_MUTEX`,
 /// dynamically creating/removing controller CSSs and kernfs control files on
-/// existing direct child cgroups (Linux `cgroup_subtree_control_write` +
-/// `cgroup_apply_control` / `cgroup_addrm_files`).
+/// existing direct child cgroups and transferring charges across all live
+/// descendants (Linux `cgroup_subtree_control_write` + `cgroup_apply_control`
+/// + `cgroup_addrm_files`).
 fn handle_subtree_control_write(
     hier: &mut CgroupHierarchy,
     cgroup: &Arc<Cgroup>,
     data: &[u8],
 ) -> Result<(), KernelError> {
-    let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
-    let mut changes = Vec::new();
+    let s = core::str::from_utf8(until_nul(data)).map_err(|_| KernelError::InvalidArgument)?;
+    let mut enable_mask = 0u64;
+    let mut disable_mask = 0u64;
     for token in s.split_whitespace() {
         let (on, name) = match (token.strip_prefix('+'), token.strip_prefix('-')) {
             (Some(n), _) => (true, n),
@@ -440,33 +518,36 @@ fn handle_subtree_control_write(
             _ => return Err(KernelError::InvalidArgument),
         };
         let ctrl = ControllerType::from_name(name).ok_or(KernelError::InvalidArgument)?;
-        changes.push((on, ctrl));
+        let bit = 1u64 << ctrl as u64;
+        // Linux cgroup_subtree_control_write: last token for a controller wins.
+        if on {
+            enable_mask |= bit;
+            disable_mask &= !bit;
+        } else {
+            disable_mask |= bit;
+            enable_mask &= !bit;
+        }
     }
+
     let is_root = cgroup.parent().is_none();
-    if changes
-        .iter()
-        .any(|&(on, c)| on && !is_root && cgroup.css(c).is_none())
-    {
-        return Err(KernelError::NotFound);
+    if !is_root && enable_mask != 0 {
+        for ctrl in CGROUP_ROOT.registered_controllers() {
+            let bit = 1u64 << ctrl as u64;
+            if enable_mask & bit != 0 && cgroup.css(ctrl).is_none() {
+                return Err(KernelError::NotFound);
+            }
+        }
     }
 
     let old_mask = cgroup.subtree_control_mask();
-    let mut new_mask = old_mask;
-    for (on, ctrl) in changes {
-        let bit = 1u64 << ctrl as u64;
-        if on {
-            new_mask |= bit;
-        } else {
-            new_mask &= !bit;
-        }
-    }
+    let new_mask = (old_mask | enable_mask) & !disable_mask;
     if new_mask == old_mask {
         return Ok(());
     }
 
     let added = new_mask & !old_mask;
     let removed = old_mask & !new_mask;
-    let children = cgroup.children();
+    let children = cgroup.try_children()?;
 
     // Refuse disabling a controller still enabled in a child's subtree_control.
     if removed != 0 {
@@ -477,16 +558,31 @@ fn handle_subtree_control_write(
         }
     }
 
+    // No-internal-processes rule (Linux cgroup_enable_threaded /
+    // cgroup_subtree_control_write): non-root cgroups with live direct tasks
+    // cannot enable controllers in subtree_control.
+    if !is_root && added != 0 && cgroup.has_tasks() {
+        return Err(KernelError::Busy);
+    }
+
+    // Pre-collect each direct child's full descendant subtree fallibly before
+    // mutating any CSS so rollback and disable never need to allocate.
+    let mut subtrees = crate::util::kmem::KVec::try_with_capacity(children.len())?;
+    for child in &children {
+        subtrees.try_push(child.collect_subtree()?)?;
+    }
+
     struct CreatedCss {
-        child: Arc<Cgroup>,
+        child_idx: usize,
         ctrl: ControllerType,
         ops: &'static dyn CgroupSubsysOps,
+        parent_css: Option<Arc<CgroupSubsysState>>,
         css: Arc<CgroupSubsysState>,
     }
 
     // Enable newly added controllers on existing children, rolling back cleanly
     // if any allocation fails.
-    let mut created: Vec<CreatedCss> = Vec::new();
+    let mut created: crate::util::kmem::KVec<CreatedCss> = crate::util::kmem::KVec::new();
     let add_res: Result<(), KernelError> = (|| {
         for ctrl in CGROUP_ROOT.registered_controllers() {
             let bit = 1u64 << ctrl as u64;
@@ -494,8 +590,8 @@ fn handle_subtree_control_write(
                 continue;
             }
             let ops = CGROUP_ROOT.get_controller(ctrl);
-            let parent_css = cgroup.css(ctrl);
-            for child in &children {
+            let parent_css = cgroup.effective_css(ctrl);
+            for (child_idx, child) in children.iter().enumerate() {
                 if child.css(ctrl).is_some() {
                     continue;
                 }
@@ -504,34 +600,53 @@ fn handle_subtree_control_write(
                 if ctrl == ControllerType::Memory {
                     crate::mm::memcontrol::bind_cgroup(&css, child);
                 }
+                created.try_reserve(1)?;
                 {
                     let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                    child.for_each_task(|t| ops.attach(&css, t.tid()));
+                    transfer_subtree_css(
+                        &subtrees[child_idx],
+                        ctrl,
+                        ops,
+                        parent_css.as_ref(),
+                        Some(&css),
+                    );
                     child.set_css(hier, ctrl, css.clone());
                 }
-                created.push(CreatedCss {
-                    child: child.clone(),
+                let _ = created.try_push(CreatedCss {
+                    child_idx,
                     ctrl,
                     ops,
+                    parent_css: parent_css.clone(),
                     css,
                 });
                 populate_subsys_files(child, ctrl)?;
+                if (child_idx + 1) & 0x3f == 0 {
+                    crate::task::sched::cond_resched();
+                }
             }
         }
         Ok(())
     })();
     if let Err(e) = add_res {
         for CreatedCss {
-            child,
+            child_idx,
             ctrl,
             ops,
+            parent_css,
             css,
-        } in created.into_iter().rev()
+        } in created.into_vec().into_iter().rev()
         {
-            clear_subsys_files(&child, ctrl);
+            let child = &children[child_idx];
+            clear_subsys_files(child, ctrl);
             {
                 let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                child.for_each_task(|t| ops.detach(&css, t.tid()));
+                transfer_subtree_css(
+                    &subtrees[child_idx],
+                    ctrl,
+                    ops,
+                    Some(&css),
+                    parent_css.as_ref(),
+                );
                 child.remove_css(hier, ctrl);
             }
             ops.css_free(&css);
@@ -540,22 +655,33 @@ fn handle_subtree_control_write(
     }
 
     // Disable removed controllers on existing children: remove kernfs files
-    // first (no threadgroup lock held across active drain), then detach & free.
+    // first (no threadgroup lock held across active drain), then transfer
+    // charges back to `parent`'s effective CSS and free.
     for ctrl in CGROUP_ROOT.registered_controllers() {
         let bit = 1u64 << ctrl as u64;
         if removed & bit == 0 {
             continue;
         }
         let ops = CGROUP_ROOT.get_controller(ctrl);
-        for child in &children {
+        let parent_css = cgroup.effective_css(ctrl);
+        for (child_idx, child) in children.iter().enumerate() {
             if let Some(css) = child.css(ctrl) {
                 clear_subsys_files(child, ctrl);
                 {
                     let _tg = CGROUP_THREADGROUP_RWSEM.write();
-                    child.for_each_task(|t| ops.detach(&css, t.tid()));
+                    transfer_subtree_css(
+                        &subtrees[child_idx],
+                        ctrl,
+                        ops,
+                        Some(&css),
+                        parent_css.as_ref(),
+                    );
                     child.remove_css(hier, ctrl);
                 }
                 ops.css_free(&css);
+            }
+            if (child_idx + 1) & 0x3f == 0 {
+                crate::task::sched::cond_resched();
             }
         }
     }
@@ -1402,5 +1528,67 @@ mod tests {
             .filter(|l| !l.is_empty())
             .collect();
         assert_eq!(lines.len(), 900);
+    }
+
+    #[test]
+    fn descendants_controllers_effective_css_and_conflicts() {
+        let sb = mount_test_sb();
+        let root = CGROUP_ROOT.root_cgroup().expect("root cgroup");
+        // Enable pids on root so direct children inherit it.
+        {
+            let mut hier = CGROUP_MUTEX.lock();
+            handle_subtree_control_write(&mut hier, &root, b"+pids").expect("+pids on root");
+        }
+        let a = cgroup_mkdir(&root, b"r2_a").expect("mkdir r2_a");
+        let b = cgroup_mkdir(&a, b"r2_b").expect("mkdir r2_b");
+        let c = cgroup_mkdir(&b, b"r2_c").expect("mkdir r2_c");
+
+        // nr_descendants counts full subtree (b + c = 2 under a, c = 1 under b).
+        assert_eq!(a.nr_descendants(), 2);
+        assert_eq!(b.nr_descendants(), 1);
+        assert_eq!(c.nr_descendants(), 0);
+
+        // Non-root cgroup.controllers lists only controllers enabled by parent.
+        let a_bytes = crate::fs::seq_file::try_generate(|buf| {
+            show_control_file_content(&a, CgroupControlFileType::Controllers, buf)
+        })
+        .unwrap();
+        let a_ctrls = core::str::from_utf8(&a_bytes).unwrap();
+        assert!(a_ctrls.contains("pids"), "a controllers: {a_ctrls:?}");
+        let b_bytes = crate::fs::seq_file::try_generate(|buf| {
+            show_control_file_content(&b, CgroupControlFileType::Controllers, buf)
+        })
+        .unwrap();
+        assert_eq!(b_bytes, b"\n", "b has no parent-enabled controllers");
+
+        // Effective CSS on grandchild c inherits a's pids CSS.
+        let a_css = a.css(ControllerType::Pids).expect("a pids css");
+        let c_eff = c
+            .effective_css(ControllerType::Pids)
+            .expect("c effective pids");
+        assert!(Arc::ptr_eq(&a_css, &c_eff));
+
+        // "+pids -pids" in one write: last token wins (matches Linux
+        // cgroup_subtree_control_write), leaving pids disabled on `a`.
+        {
+            let mut hier = CGROUP_MUTEX.lock();
+            handle_subtree_control_write(&mut hier, &a, b"+pids -pids").expect("+pids -pids");
+        }
+        assert!(!a.subtree_control_enabled(ControllerType::Pids));
+
+        // Root omits CFTYPE_NOT_ON_ROOT files like cgroup.freeze and pids.max.
+        assert!(root.kn().find(b"cgroup.freeze").is_none());
+        assert!(root.kn().find(b"pids.max").is_none());
+        assert!(root.kn().find(b"cgroup.events").is_none());
+
+        drop(c);
+        drop(b);
+        cgroup_rmdir(&a.lookup_child(b"r2_b").unwrap(), b"r2_c").unwrap();
+        assert_eq!(a.nr_descendants(), 1);
+        cgroup_rmdir(&a, b"r2_b").unwrap();
+        assert_eq!(a.nr_descendants(), 0);
+        drop(a);
+        cgroup_rmdir(&root, b"r2_a").unwrap();
+        drop(sb);
     }
 }

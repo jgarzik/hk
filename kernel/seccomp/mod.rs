@@ -22,6 +22,7 @@ pub mod check;
 mod filter;
 mod syscall;
 
+pub use check::SECCOMP_CTLS;
 pub use filter::{SeccompFilter, SeccompFilterSlot};
 pub use syscall::{prctl_get_seccomp, prctl_set_seccomp, sys_seccomp};
 

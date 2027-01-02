@@ -110,12 +110,11 @@ const PTRACE_O_TRACEVFORKDONE: u32 = 1 << 5;
 const PTRACE_O_TRACEEXIT: u32 = 1 << 6;
 /// Stop on seccomp event
 const PTRACE_O_TRACESECCOMP: u32 = 1 << 7;
-/// Don't stop when tracee exits
-const PTRACE_O_EXITKILL: u32 = 1 << 20;
 /// Send SIGKILL to tracee if tracer exits
-const PTRACE_O_SUSPEND_SECCOMP: u32 = 1 << 21;
+const PTRACE_O_EXITKILL: u32 = 1 << 20;
 
-/// All supported ptrace options
+/// All supported ptrace options (PTRACE_O_SUSPEND_SECCOMP is intentionally
+/// omitted until implemented with CAP_SYS_ADMIN and non-seccomp checks)
 const PTRACE_O_MASK: u32 = PTRACE_O_TRACESYSGOOD
     | PTRACE_O_TRACEFORK
     | PTRACE_O_TRACEVFORK
@@ -124,8 +123,7 @@ const PTRACE_O_MASK: u32 = PTRACE_O_TRACESYSGOOD
     | PTRACE_O_TRACEVFORKDONE
     | PTRACE_O_TRACEEXIT
     | PTRACE_O_TRACESECCOMP
-    | PTRACE_O_EXITKILL
-    | PTRACE_O_SUSPEND_SECCOMP;
+    | PTRACE_O_EXITKILL;
 
 // Ptrace events (reported via wait status)
 

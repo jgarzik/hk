@@ -128,7 +128,8 @@ fn pidns_ioctl(ns: &NsRef, cmd: u32, arg: u64) -> Result<i64, KernelError> {
 /// NS_MNT_GET_NEXT / NS_MNT_GET_PREV (Linux ns_ioctl): the mount
 /// namespace after or before `m` in id order the caller may see, as a
 /// new O_CLOEXEC descriptor, with its struct mnt_ns_info copied to
-/// `to` first (EFAULT leaves no descriptor)
+/// `to` first when `to != 0` (EFAULT leaves no descriptor; `to == 0`
+/// skips copying info and returns the fd).
 fn mnt_ns_adjoined_fd(
     m: &MntNamespace,
     previous: bool,
@@ -138,7 +139,9 @@ fn mnt_ns_adjoined_fd(
     let next = mnt_ns_adjoined(m.id(), previous)?;
     let fd = crate::task::fdtable::get_unused_fd_flags(crate::task::FD_CLOEXEC)?;
     let file = ns_file(NsRef::Mnt(next.clone()))?;
-    copy_ns_info(&next, to, usize)?;
+    if to != 0 {
+        copy_ns_info(&next, to, usize)?;
+    }
     Ok(i64::from(fd.install(file)))
 }
 
@@ -349,11 +352,53 @@ pub fn ns_of_dentry(d: &Dentry) -> Option<NsRef> {
     get_proc_ns(&inode)
 }
 
+/// Format `"<type>:[<inum>]"` into a fixed stack buffer (max 19 bytes:
+/// `"cgroup:[4294967295]"`).
+fn format_ns_name<'a>(ns: &NsRef, buf: &'a mut [u8; 32]) -> &'a [u8] {
+    let mut pos = 0usize;
+    let name = ns.name().as_bytes();
+    buf[..name.len()].copy_from_slice(name);
+    pos += name.len();
+    buf[pos] = b':';
+    buf[pos + 1] = b'[';
+    pos += 2;
+    let mut digits = [0u8; 10];
+    let mut v = ns.inum();
+    let mut k = digits.len();
+    if v == 0 {
+        k -= 1;
+        digits[k] = b'0';
+    } else {
+        while v > 0 {
+            k -= 1;
+            digits[k] = b'0' + (v % 10) as u8;
+            v /= 10;
+        }
+    }
+    let dlen = digits.len() - k;
+    buf[pos..pos + dlen].copy_from_slice(&digits[k..]);
+    pos += dlen;
+    buf[pos] = b']';
+    pos += 1;
+    &buf[..pos]
+}
+
+/// Fallibly allocate `"<type>:[<inum>]"` as a `Vec<u8>`.
+pub(crate) fn format_ns_name_vec(ns: &NsRef) -> Result<alloc::vec::Vec<u8>, KernelError> {
+    use crate::util::kmem::TryReserveExt;
+    let mut stack = [0u8; 32];
+    let slice = format_ns_name(ns, &mut stack);
+    let mut out = alloc::vec::Vec::new();
+    out.ktry_reserve_exact(slice.len())?;
+    out.extend_from_slice(slice);
+    Ok(out)
+}
+
 /// An nsfs mount's root, as mountinfo shows it: "<type>:[<inum>]"
 /// (Linux nsfs_show_path)
 pub(super) fn nsfs_show_path(root: &Dentry) -> Option<alloc::vec::Vec<u8>> {
     let ns = ns_of_dentry(root)?;
-    Some(alloc::format!("{}:[{}]", ns.name(), ns.inum()).into_bytes())
+    format_ns_name_vec(&ns).ok()
 }
 
 /// The mount namespace `d`'s file holds, if it is a mount namespace
@@ -408,10 +453,9 @@ fn stashed(ns: &NsRef) -> Result<DentryRef, *mut Dentry> {
 /// mount. ENOMEM.
 pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
     let mnt = NSFS.mnt()?;
-    let mut old = match stashed(&ns) {
-        Ok(d) => return Ok(Path::new(mnt, d)),
-        Err(ptr) => ptr,
-    };
+    if let Ok(d) = stashed(&ns) {
+        return Ok(Path::new(mnt, d));
+    }
     let inum = ns.inum();
     let inode = Inode::alloc(
         Inode::new(
@@ -426,10 +470,15 @@ pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
         )
         .with_fop(&NS_FILE_OPS),
     )?;
-    let name = alloc::format!("{}:[{inum}]", ns.name());
+    let mut name_buf = [0u8; 32];
+    let name = format_ns_name(&ns, &mut name_buf);
     inode.set_data(NsInode::new(ns.clone()))?;
-    let d = DentryRef::new(Dentry::new_pseudo(name.as_bytes(), inode, &mnt.sb)?)?;
+    let d = DentryRef::new(Dentry::new_pseudo(name, inode, &mnt.sb)?)?;
     let me = DentryRef::as_ptr(&d).cast_mut();
+    // Start CAS from null_mut() after sleeping allocations (Linux stash_dentry)
+    // so a stale dying-dentry address observed pre-allocation cannot ABA-match
+    // a newly allocated live dentry at the same slab address.
+    let mut old = null_mut();
     loop {
         match ns
             .common()
@@ -437,9 +486,8 @@ pub fn ns_get_path(ns: NsRef) -> Result<Path, KernelError> {
             .compare_exchange(old, me, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => return Ok(Path::new(mnt, d)),
-            // Another thread updated the stash concurrently: try grabbing the
-            // new live entry, or retry CAS against the newly observed dead/null
-            // pointer reusing our already-allocated `d`.
+            // Another thread holds or left a dying stash: grab the live entry
+            // or retry CAS against the freshly observed dead/null pointer.
             Err(_) => match stashed(&ns) {
                 Ok(live) => {
                     drop(d);

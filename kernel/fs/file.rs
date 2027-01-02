@@ -1108,7 +1108,7 @@ impl File {
         flags: RwFlags,
     ) -> Result<usize, KernelError> {
         if !self.is_readable() {
-            return Err(KernelError::PermissionDenied);
+            return Err(KernelError::BadFd);
         }
         debug_assert!(!flags.contains(RwFlags::NOAPPEND));
         let want = !to.is_empty();
@@ -1166,7 +1166,7 @@ impl File {
         flags: RwFlags,
     ) -> Result<usize, KernelError> {
         if !self.is_writable() {
-            return Err(KernelError::PermissionDenied);
+            return Err(KernelError::BadFd);
         }
         debug_assert!(!flags.contains(RwFlags::NOAPPEND));
         self.f_op.write_iter(self, from, at, flags)

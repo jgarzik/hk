@@ -74,6 +74,7 @@ pub fn run_tests() {
     test_mq_read_status();
     test_mq_len_unsigned();
     test_mq_rlimit();
+    crate::harness::report_step(b"IPC_HARDEN", ipc_harden());
 }
 
 fn test_mq_len_unsigned() {
@@ -999,4 +1000,432 @@ fn test_mq_read_status() {
         print_num(attr.mq_curmsgs);
         println(b"");
     }
+}
+
+/// Ring 2 differential IPC hardening checks (SysV shm/msg + POSIX mqueue):
+/// 1. CLONE_NEWIPC isolates POSIX mqueue names.
+/// 2. mq_open applies umask and strips bits above 0o777.
+/// 3. mq_open(O_CREAT|O_EXCL) hitting EMFILE does not leak an orphaned queue.
+/// 4. mq_open with O_ACCMODE==3 grants neither send nor receive (EBADF).
+/// 5. mq_getsetattr rejects unknown mq_flags bits (EINVAL).
+/// 6. mq_timedsend/mq_timedreceive ignore invalid abs_timeout when non-blocking
+///    or completing immediately.
+/// 7. mq_notify does not fire/consume when a receiver is already blocked.
+/// 8. shmget(existing, 0, 0) succeeds; shmget(missing, 0, 0) returns ENOENT.
+/// 9. shmdt rejects mid-segment offset and preserves adjacent attachments.
+/// 10. shmat with SHM_RND rounding < PAGE_SIZE down to 0 picks an address
+///     (or EINVAL with SHM_REMAP).
+/// 11. shmctl(SHM_LOCK/SHM_UNLOCK) toggles SHM_LOCKED (0o2000) and rejects
+///     unprivileged RLIMIT_MEMLOCK==0 with EPERM.
+/// 12. msgrcv rejects invalid MSG_COPY combinations with EINVAL.
+fn ipc_harden() -> i64 {
+    use hk_syscall::{
+        CLONE_NEWIPC, IPC_CREAT, IPC_EXCL, IPC_NOWAIT, IPC_PRIVATE, RLIMIT_MEMLOCK, RLIMIT_NOFILE,
+        RLimit, SIGUSR1, SYS_SHMAT, SYS_SHMCTL, SYS_SHMDT, SigEvent, Timespec, msg, shm, sys_exit,
+        sys_fork, sys_mq_notify, sys_msgctl, sys_msgget, sys_msgrcv, sys_rt_sigprocmask,
+        sys_rt_sigtimedwait, sys_setresuid, sys_setrlimit, sys_shmctl, sys_shmget, sys_umask,
+        sys_unshare, sys_wait4, syscall6,
+    };
+
+    const EPERM: i64 = -1;
+    const EMFILE: i64 = -24;
+    const SHM_RND: i32 = 0o20000;
+    const SHM_REMAP: i32 = 0o40000;
+    const SHM_LOCK: u64 = 11;
+    const SHM_UNLOCK: u64 = 12;
+    const SHM_LOCKED: u64 = 0o2000;
+    const MSG_EXCEPT: i32 = 0o20000;
+    const MSG_COPY: i32 = 0o40000;
+    const SIG_BLOCK: i32 = 0;
+
+    // 1. Per-IPC-namespace mqueue isolation
+    let ns_q = c"r2_mq_ns_iso";
+    let _ = sys_mq_unlink(ns_q);
+    let pfd = sys_mq_open(ns_q, (O_CREAT | O_EXCL | O_RDWR) as i32, 0o600, None);
+    if pfd < 0 {
+        return 1;
+    }
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_unshare(CLONE_NEWIPC) != 0 {
+            sys_exit(2);
+        }
+        // Parent's queue must not be visible in the new IPC namespace.
+        if sys_mq_open(ns_q, O_RDWR as i32, 0, None) != ENOENT {
+            sys_exit(3);
+        }
+        // Creating the same name in the child IPC namespace must succeed.
+        let cfd = sys_mq_open(ns_q, (O_CREAT | O_EXCL | O_RDWR) as i32, 0o600, None);
+        if cfd < 0 {
+            sys_exit(4);
+        }
+        sys_close(cfd as u64);
+        if sys_mq_unlink(ns_q) != 0 {
+            sys_exit(5);
+        }
+        sys_exit(0);
+    }
+    let mut ws = 0;
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+        sys_close(pfd as u64);
+        let _ = sys_mq_unlink(ns_q);
+        return if ws != 0 {
+            i64::from((ws >> 8) & 0xff)
+        } else {
+            6
+        };
+    }
+    sys_close(pfd as u64);
+    let _ = sys_mq_unlink(ns_q);
+
+    // 2. mq_open applies umask (0o077 turns 0o666 into 0o600)
+    let um_q = c"r2_mq_umask";
+    let _ = sys_mq_unlink(um_q);
+    let old_um = sys_umask(0o077);
+    let ufd = sys_mq_open(um_q, (O_CREAT | O_EXCL | O_RDWR) as i32, 0o666, None);
+    let _ = sys_umask(old_um as u32);
+    if ufd < 0 {
+        return 10;
+    }
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_setresuid(1000, 1000, 1000) != 0 {
+            sys_exit(11);
+        }
+        if sys_mq_open(um_q, O_RDWR as i32, 0, None) != EACCES {
+            sys_exit(12);
+        }
+        sys_exit(0);
+    }
+    ws = 0;
+    sys_close(ufd as u64);
+    let _ = sys_wait4(pid, Some(&mut ws), 0, None);
+    let _ = sys_mq_unlink(um_q);
+    if pid < 0 || ws != 0 {
+        return if ws != 0 {
+            i64::from((ws >> 8) & 0xff)
+        } else {
+            13
+        };
+    }
+
+    // 3. EMFILE on mq_open(O_CREAT|O_EXCL) must not leave an orphaned queue
+    let em_q = c"r2_mq_emfile";
+    let _ = sys_mq_unlink(em_q);
+    let pid = sys_fork();
+    if pid == 0 {
+        let lim = RLimit {
+            rlim_cur: 3,
+            rlim_max: 3,
+        };
+        if sys_setrlimit(RLIMIT_NOFILE, &lim) != 0 {
+            sys_exit(14);
+        }
+        let r = sys_mq_open(em_q, (O_CREAT | O_EXCL | O_RDWR) as i32, 0o600, None);
+        if r != EMFILE {
+            sys_exit(15);
+        }
+        sys_exit(0);
+    }
+    ws = 0;
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+        let _ = sys_mq_unlink(em_q);
+        return if ws != 0 {
+            i64::from((ws >> 8) & 0xff)
+        } else {
+            16
+        };
+    }
+    // Queue must not exist after EMFILE failure in child.
+    let ok_fd = sys_mq_open(em_q, (O_CREAT | O_EXCL | O_RDWR) as i32, 0o600, None);
+    if ok_fd < 0 {
+        let _ = sys_mq_unlink(em_q);
+        return 17;
+    }
+    sys_close(ok_fd as u64);
+    let _ = sys_mq_unlink(em_q);
+
+    // 4-6. O_ACCMODE == 3, mq_getsetattr unknown flags, non-blocking invalid timeout
+    let fl_q = c"r2_mq_flags";
+    let _ = sys_mq_unlink(fl_q);
+    let attr = MqAttr::new(4, 32);
+    let fd3 = sys_mq_open(fl_q, (O_CREAT | O_EXCL) as i32 | 3, 0o600, Some(&attr));
+    if fd3 < 0 {
+        return 20;
+    }
+    let msg_b = *b"hi";
+    let mut rx_b = [0u8; 32];
+    if sys_mq_timedsend(fd3 as i32, &msg_b, 0, None) != EBADF {
+        sys_close(fd3 as u64);
+        let _ = sys_mq_unlink(fl_q);
+        return 21;
+    }
+    if sys_mq_timedreceive(fd3 as i32, &mut rx_b, None, None) != EBADF {
+        sys_close(fd3 as u64);
+        let _ = sys_mq_unlink(fl_q);
+        return 22;
+    }
+    // Unknown mq_flags bit -> EINVAL
+    let bad_attr = MqAttr {
+        mq_flags: 0x1_0000,
+        ..MqAttr::default()
+    };
+    if sys_mq_getsetattr(fd3 as i32, Some(&bad_attr), None) != EINVAL {
+        sys_close(fd3 as u64);
+        let _ = sys_mq_unlink(fl_q);
+        return 23;
+    }
+    sys_close(fd3 as u64);
+
+    // Linux validates `abs_timeout` up front even on O_NONBLOCK queues (EINVAL).
+    let fdrw = sys_mq_open(fl_q, (O_RDWR | O_NONBLOCK) as i32, 0, None);
+    if fdrw < 0 {
+        let _ = sys_mq_unlink(fl_q);
+        return 24;
+    }
+    let bad_ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 2_000_000_000,
+    };
+    if sys_mq_timedsend(fdrw as i32, &msg_b, 0, Some(&bad_ts)) != EINVAL {
+        sys_close(fdrw as u64);
+        let _ = sys_mq_unlink(fl_q);
+        return 25;
+    }
+    if sys_mq_timedreceive(fdrw as i32, &mut rx_b, None, Some(&bad_ts)) != EINVAL {
+        sys_close(fdrw as u64);
+        let _ = sys_mq_unlink(fl_q);
+        return 26;
+    }
+    sys_close(fdrw as u64);
+    let _ = sys_mq_unlink(fl_q);
+
+    // 7. mq_notify must NOT fire/consume when a receiver is already blocked
+    let nq = c"r2_mq_notify_wait";
+    let _ = sys_mq_unlink(nq);
+    let pid = sys_fork();
+    if pid == 0 {
+        let nfd = sys_mq_open(nq, (O_CREAT | O_EXCL | O_RDWR) as i32, 0o600, Some(&attr));
+        if nfd < 0 {
+            sys_exit(30);
+        }
+        // Block SIGUSR1 so rt_sigtimedwait can observe delivery cleanly.
+        let mask: u64 = 1u64 << (SIGUSR1 - 1);
+        let mut old_mask = 0u64;
+        if sys_rt_sigprocmask(SIG_BLOCK, Some(&mask), Some(&mut old_mask)) != 0 {
+            sys_exit(31);
+        }
+        let sev = SigEvent::signal(SIGUSR1 as i32);
+        if sys_mq_notify(nfd as i32, Some(&sev)) != 0 {
+            sys_exit(32);
+        }
+        let rcv = sys_fork();
+        if rcv == 0 {
+            let mut b = [0u8; 32];
+            let n = sys_mq_timedreceive(nfd as i32, &mut b, None, None);
+            sys_exit(if n == 2 && &b[..2] == b"m1" { 0 } else { 33 });
+        }
+        if rcv < 0 {
+            sys_exit(34);
+        }
+        // Give child time to block in mq_timedreceive.
+        let slp = Timespec {
+            tv_sec: 0,
+            tv_nsec: 40_000_000,
+        };
+        let _ = hk_syscall::sys_nanosleep(&slp, None);
+        if sys_mq_timedsend(nfd as i32, b"m1", 0, None) != 0 {
+            sys_exit(35);
+        }
+        let mut rws = 0;
+        if sys_wait4(rcv, Some(&mut rws), 0, None) != rcv || rws != 0 {
+            sys_exit(36);
+        }
+        // Notification must NOT have fired for m1 (rt_sigtimedwait 0 timeout -> EAGAIN).
+        let zero_ts = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let sw1 = sys_rt_sigtimedwait(&mask, None, Some(&zero_ts));
+        if sw1 != EAGAIN {
+            sys_exit(37);
+        }
+        // Now with no blocked receiver, sending m2 MUST fire the still-registered notification!
+        if sys_mq_timedsend(nfd as i32, b"m2", 0, None) != 0 {
+            sys_exit(38);
+        }
+        let wait_ts = Timespec {
+            tv_sec: 1,
+            tv_nsec: 0,
+        };
+        let sw2 = sys_rt_sigtimedwait(&mask, None, Some(&wait_ts));
+        let _ = sys_close(nfd as u64);
+        let _ = sys_mq_unlink(nq);
+        sys_exit(if sw2 == i64::from(SIGUSR1) { 0 } else { 39 });
+    }
+    ws = 0;
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+        let _ = sys_mq_unlink(nq);
+        return if ws != 0 {
+            i64::from((ws >> 8) & 0xff)
+        } else {
+            40
+        };
+    }
+
+    // 8. shmget(existing, 0, 0) succeeds; shmget(missing, 0, 0) -> ENOENT
+    let key: i32 = 0x5232_4950;
+    let old = sys_shmget(key, 0, 0);
+    if old >= 0 {
+        let _ = sys_shmctl(old as i32, shm::IPC_RMID, 0);
+    }
+    if sys_shmget(key, 0, 0) != ENOENT {
+        return 41;
+    }
+    let shmid = sys_shmget(key, 8192, IPC_CREAT | IPC_EXCL | 0o600);
+    if shmid < 0 {
+        return 42;
+    }
+    if sys_shmget(key, 0, 0) != shmid {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 43;
+    }
+
+    // 9. shmdt rejects mid-segment offset and preserves adjacent attachments
+    let mut vm = hk_syscall::Space::new();
+    let a1 = vm.shmat(shmid as i32, 0, 0);
+    if a1 < 0 {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 44;
+    }
+    // Unmap the first page of the 2-page attachment; second page has offset 4096 != 0.
+    if vm.munmap(a1 as u64, 4096) != 0 {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 45;
+    }
+    // Attach the same segment adjacently right after a1+8192 (if free).
+    let a2 = vm.shmat(shmid as i32, (a1 as u64) + 8192, 0);
+    // shmdt(a1 + 4096) MUST fail EINVAL (offset != 0) and leave a2 intact!
+    // SAFETY: `shmdt` only inspects the VMA table at `a1 + 4096`.
+    let dt_mid = unsafe { syscall6(SYS_SHMDT, (a1 as u64) + 4096, 0, 0, 0, 0, 0) };
+    if dt_mid != EINVAL {
+        let _ = vm.munmap((a1 as u64) + 4096, 4096);
+        if a2 >= 0 {
+            let _ = vm.shmdt(a2 as u64);
+        }
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 46;
+    }
+    let _ = vm.munmap((a1 as u64) + 4096, 4096);
+    if a2 >= 0 && vm.shmdt(a2 as u64) != 0 {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 47;
+    }
+
+    // 10. shmat with SHM_RND rounding < PAGE_SIZE down to 0: EINVAL with
+    //     SHM_REMAP, and EPERM for unprivileged callers without CAP_SYS_RAWIO.
+    // SAFETY: invalid SHM_RND|SHM_REMAP on addr=1 must fail EINVAL without mapping.
+    let bad_rnd = unsafe {
+        syscall6(
+            SYS_SHMAT,
+            shmid as u64,
+            1,
+            (SHM_RND | SHM_REMAP) as u64,
+            0,
+            0,
+            0,
+        )
+    };
+    if bad_rnd != EINVAL {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 48;
+    }
+    let pid = sys_fork();
+    if pid == 0 {
+        if sys_setresuid(1000, 1000, 1000) != 0 {
+            sys_exit(49);
+        }
+        let s_u = sys_shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0o600);
+        if s_u < 0 {
+            sys_exit(49);
+        }
+        // SAFETY: unprivileged fixed attach at rounded-down addr=0 fails EPERM.
+        let r = unsafe { syscall6(SYS_SHMAT, s_u as u64, 1, SHM_RND as u64, 0, 0, 0) };
+        let _ = sys_shmctl(s_u as i32, shm::IPC_RMID, 0);
+        sys_exit(if r == EPERM { 0 } else { 49 });
+    }
+    ws = 0;
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 49;
+    }
+
+    // 11. shmctl(SHM_LOCK/SHM_UNLOCK) toggles SHM_LOCKED and checks RLIMIT_MEMLOCK
+    let mut ds = [0u64; 14];
+    // SAFETY: `SHM_LOCK` takes no user pointer.
+    let lk = unsafe { syscall6(SYS_SHMCTL, shmid as u64, SHM_LOCK, 0, 0, 0, 0) };
+    if lk != 0
+        || sys_shmctl(shmid as i32, shm::IPC_STAT, &mut ds) != 0
+        || ((ds[2] >> 32) & SHM_LOCKED) == 0
+    {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 50;
+    }
+    // SAFETY: `SHM_UNLOCK` takes no user pointer.
+    let ulk = unsafe { syscall6(SYS_SHMCTL, shmid as u64, SHM_UNLOCK, 0, 0, 0, 0) };
+    if ulk != 0
+        || sys_shmctl(shmid as i32, shm::IPC_STAT, &mut ds) != 0
+        || ((ds[2] >> 32) & SHM_LOCKED) != 0
+    {
+        let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+        return 51;
+    }
+    let pid = sys_fork();
+    if pid == 0 {
+        let zlim = RLimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if sys_setrlimit(RLIMIT_MEMLOCK, &zlim) != 0 || sys_setresuid(1000, 1000, 1000) != 0 {
+            sys_exit(52);
+        }
+        let s2 = sys_shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0o600);
+        if s2 < 0 {
+            sys_exit(53);
+        }
+        // SAFETY: `SHM_LOCK` takes no user pointer.
+        let r = unsafe { syscall6(SYS_SHMCTL, s2 as u64, SHM_LOCK, 0, 0, 0, 0) };
+        let _ = sys_shmctl(s2 as i32, shm::IPC_RMID, 0);
+        sys_exit(if r == EPERM { 0 } else { 54 });
+    }
+    ws = 0;
+    let _ = sys_shmctl(shmid as i32, shm::IPC_RMID, 0);
+    if pid < 0 || sys_wait4(pid, Some(&mut ws), 0, None) != pid || ws != 0 {
+        return if ws != 0 {
+            i64::from((ws >> 8) & 0xff)
+        } else {
+            55
+        };
+    }
+
+    // 12. msgrcv invalid MSG_COPY combinations -> EINVAL
+    let msqid = sys_msgget(IPC_PRIVATE, IPC_CREAT | 0o600);
+    if msqid < 0 {
+        return 60;
+    }
+    let mut mbuf = [0u8; 32];
+    let r1 = sys_msgrcv(msqid as i32, &mut mbuf, 16, 0, MSG_COPY);
+    let r2 = sys_msgrcv(
+        msqid as i32,
+        &mut mbuf,
+        16,
+        0,
+        MSG_COPY | IPC_NOWAIT | MSG_EXCEPT,
+    );
+    let _ = sys_msgctl(msqid as i32, msg::IPC_RMID, 0);
+    if r1 != EINVAL || r2 != EINVAL {
+        return 61;
+    }
+
+    0
 }

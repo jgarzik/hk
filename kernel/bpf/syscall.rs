@@ -28,13 +28,12 @@
 
 use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use super::fd::{
-    create_bpf_map_fd, create_bpf_prog_fd, get_bpf_map_from_fd, get_bpf_prog_info_from_fd,
+    BpfFdObj, create_bpf_map_fd, create_bpf_prog_fd, get_bpf_map_from_fd, get_bpf_obj_from_fd,
 };
 use super::insn::{
     BPF_DW, BPF_FUNC_GET_PRANDOM_U32, BPF_FUNC_GET_SMP_PROCESSOR_ID, BPF_FUNC_KTIME_GET_NS,
@@ -74,16 +73,19 @@ fn unpriv_ok() -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Store to kernel.unprivileged_bpf_disabled (Linux bpf_unpriv_handler)
+/// Store to kernel.unprivileged_bpf_disabled (Linux bpf_unpriv_handler).
+/// Uses an atomic CAS loop so concurrent writes cannot reset a permanent `1`.
 fn unpriv_store(v: &[i64]) -> Result<(), KernelError> {
     if !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
         return Err(KernelError::NotPermitted);
     }
     crate::sysctl::range(v[0], 0, 2)?;
-    if UNPRIV_DISABLED.load(Ordering::Relaxed) == 1 && v[0] != 1 {
-        return Err(KernelError::NotPermitted);
-    }
-    UNPRIV_DISABLED.store(v[0] as u32, Ordering::Relaxed);
+    let new = v[0] as u32;
+    UNPRIV_DISABLED
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            (cur != 1 || new == 1).then_some(new)
+        })
+        .map_err(|_| KernelError::NotPermitted)?;
     Ok(())
 }
 
@@ -108,17 +110,33 @@ const BPF_MAP_DELETE_ELEM: i32 = 3;
 const BPF_MAP_GET_NEXT_KEY: i32 = 4;
 /// Load a BPF program
 const BPF_PROG_LOAD: i32 = 5;
-/// Copy `n` instructions from user `ptr`, fallibly (ENOMEM past the
-/// heap's cap)
+/// Copy `n` instructions from user `ptr` in a single fallible allocation
+/// (ENOMEM past the heap's cap).
 fn copy_insns(ptr: u64, n: usize) -> Result<Vec<BpfInsn>, KernelError> {
-    let bytes = n * size_of::<BpfInsn>();
-    let mut raw = crate::util::kmem::try_vec(bytes, 0u8)?;
-    copy_from_user(&mut raw, ptr, bytes).map_err(|_| KernelError::BadAddress)?;
+    let bytes = n
+        .checked_mul(size_of::<BpfInsn>())
+        .ok_or(KernelError::ArgListTooLong)?;
     let mut insns = crate::util::kmem::try_vec(n, BpfInsn::default())?;
-    for (i, b) in insns.iter_mut().zip(raw.as_chunks::<8>().0) {
-        *i = BpfInsn::from_bytes(b);
-    }
+    copy_from_user(crate::util::pod::slice_bytes_mut(&mut insns), ptr, bytes)
+        .map_err(|_| KernelError::BadAddress)?;
     Ok(insns)
+}
+
+/// Verify that user bytes `[ptr + from, ptr + total)` are all zero
+/// (Linux `bpf_check_uarg_tail_zero`: `E2BIG` if any trailing byte is non-zero).
+fn check_tail_zero(ptr: u64, from: usize, total: usize) -> Result<(), KernelError> {
+    let mut tail = [0u8; 64];
+    let mut at = from;
+    while at < total {
+        let n = (total - at).min(tail.len());
+        let src = ptr.checked_add(at as u64).ok_or(KernelError::BadAddress)?;
+        copy_from_user(&mut tail[..n], src, n).map_err(|_| KernelError::BadAddress)?;
+        if tail[..n].iter().any(|&b| b != 0) {
+            return Err(KernelError::ArgListTooLong);
+        }
+        at += n;
+    }
+    Ok(())
 }
 
 /// Get object info by fd
@@ -320,12 +338,19 @@ crate::pod!(
 /// bpf(cmd, attr, size): a new descriptor (BPF_MAP_CREATE,
 /// BPF_PROG_LOAD) or 0
 pub fn sys_bpf(cmd: i32, attr: UserPtr<u8>, size: u32) -> KernelResult<i32> {
-    if size == 0 || size as usize > BPF_ATTR_SIZE {
+    let n = size as usize;
+    if n == 0 {
         return Err(KernelError::InvalidArgument);
     }
+    if n > crate::mm::PAGE_SIZE as usize {
+        return Err(KernelError::ArgListTooLong);
+    }
+    let copy = n.min(BPF_ATTR_SIZE);
     let mut attr_buf = [0u8; BPF_ATTR_SIZE];
-    let n = size as usize;
-    copy_from_user(&mut attr_buf[..n], attr.addr(), n)?;
+    copy_from_user(&mut attr_buf[..copy], attr.addr(), copy)?;
+    if n > BPF_ATTR_SIZE {
+        check_tail_zero(attr.addr(), BPF_ATTR_SIZE, n)?;
+    }
     let done = |r: KernelResult<()>| r.map(|()| 0);
     match cmd {
         BPF_MAP_CREATE => bpf_map_create(&attr_buf).map(crate::task::Fd::raw),
@@ -334,7 +359,7 @@ pub fn sys_bpf(cmd: i32, attr: UserPtr<u8>, size: u32) -> KernelResult<i32> {
         BPF_MAP_DELETE_ELEM => done(bpf_map_delete_elem(&attr_buf)),
         BPF_MAP_GET_NEXT_KEY => done(bpf_map_get_next_key(&attr_buf)),
         BPF_PROG_LOAD => bpf_prog_load(&attr_buf).map(crate::task::Fd::raw),
-        BPF_OBJ_GET_INFO_BY_FD => done(bpf_obj_get_info_by_fd(&attr_buf, attr.addr())),
+        BPF_OBJ_GET_INFO_BY_FD => done(bpf_obj_get_info_by_fd(&attr_buf, attr.addr(), n)),
         _ => Err(KernelError::InvalidArgument),
     }
 }
@@ -347,6 +372,9 @@ fn bpf_map_create(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
         BPF_MAP_TYPE_HASH | BPF_MAP_TYPE_ARRAY => {}
         _ => return Err(KernelError::InvalidArgument),
     }
+    if attr.map_flags != 0 || attr.inner_map_fd != 0 || attr.numa_node != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let map = create_map(
         attr.map_type,
         attr.key_size,
@@ -357,9 +385,9 @@ fn bpf_map_create(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
     create_bpf_map_fd(map)
 }
 
-/// `len` bytes from user address `at`
+/// `len` bytes from user address `at`, allocated fallibly.
 fn user_bytes(at: u64, len: usize) -> KernelResult<Vec<u8>> {
-    let mut v = vec![0u8; len];
+    let mut v = crate::util::kmem::try_vec(len, 0u8)?;
     copy_from_user(&mut v, at, len)?;
     Ok(v)
 }
@@ -367,6 +395,9 @@ fn user_bytes(at: u64, len: usize) -> KernelResult<Vec<u8>> {
 /// Look up an element in a map
 fn bpf_map_lookup_elem(attr_buf: &[u8]) -> KernelResult<()> {
     let attr = MapElemAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
+    if attr.flags != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let map = get_bpf_map_from_fd(crate::task::Fd::from_raw(attr.map_fd as i32))?;
     let key = user_bytes(attr.key, map.key_size() as usize)?;
     // Allocated before the map is locked (Linux bpf_map_copy_value)
@@ -402,6 +433,9 @@ fn op_flags_ok(flags: u64) -> KernelResult<()> {
 /// Delete an element from a map
 fn bpf_map_delete_elem(attr_buf: &[u8]) -> KernelResult<()> {
     let attr = MapElemAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
+    if attr.flags != 0 || attr.value != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let map = get_bpf_map_from_fd(crate::task::Fd::from_raw(attr.map_fd as i32))?;
     let key = user_bytes(attr.key, map.key_size() as usize)?;
     map.delete(&key)
@@ -411,6 +445,9 @@ fn bpf_map_delete_elem(attr_buf: &[u8]) -> KernelResult<()> {
 /// value pointer
 fn bpf_map_get_next_key(attr_buf: &[u8]) -> KernelResult<()> {
     let attr = MapElemAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
+    if attr.flags != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let map = get_bpf_map_from_fd(crate::task::Fd::from_raw(attr.map_fd as i32))?;
     let current_key = if attr.key == 0 {
         None
@@ -485,7 +522,15 @@ fn resolve_map_fds(insns: &mut [BpfInsn]) -> KernelResult<(Vec<Arc<BpfMap>>, Vec
     let mut used_maps: Vec<Arc<BpfMap>> = Vec::new();
     let mut metas: Vec<MapMeta> = Vec::new();
     let mut pc = 0;
+    let mut steps = 0usize;
     while pc < insns.len() {
+        steps += 1;
+        if steps & 1023 == 0 {
+            if crate::task::current::current().sigpending() {
+                return Err(KernelError::WouldBlock);
+            }
+            crate::task::sched::cond_resched();
+        }
         if insns[pc].code != BPF_LD | BPF_IMM | BPF_DW {
             pc += 1;
             continue;
@@ -555,7 +600,8 @@ fn resolve_map_fds(insns: &mut [BpfInsn]) -> KernelResult<(Vec<Arc<BpfMap>>, Vec
 fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
     let attr = ProgLoadAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
     unpriv_ok()?;
-    let max = if bpf_capable() {
+    let privileged = bpf_capable();
+    let max = if privileged {
         MAX_INSNS_CAP
     } else {
         super::insn::BPF_MAXINSNS
@@ -568,15 +614,19 @@ fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
         BPF_PROG_TYPE_SOCKET_FILTER => {}
         _ => return Err(KernelError::InvalidArgument),
     }
+    if attr.prog_flags != 0 || attr.prog_ifindex != 0 || attr.expected_attach_type != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
     let mut insns = copy_insns(attr.insns, n)?;
     let (used_maps, map_metas) = resolve_map_fds(&mut insns)?;
 
-    const SOCKET_FILTER: Kind = Kind {
+    let kind = Kind {
         ctx: CtxAccess::SkBuff,
         helpers: SOCKET_FILTER_HELPERS,
         unreachable_ok: false,
+        allow_ptr_leaks: privileged,
     };
-    verify_with_maps(&insns, &SOCKET_FILTER, &map_metas, max)?;
+    verify_with_maps(&insns, &kind, &map_metas, max)?;
     let prog = BpfProg::new_with_maps(insns, used_maps)?;
     create_bpf_prog_fd(prog, attr.prog_type)
 }
@@ -592,21 +642,13 @@ fn info_in<T: crate::util::pod::Pod>(ptr: u64, info_len: u32) -> Result<(T, usiz
     }
     let len = ulen.min(size_of::<T>());
     if ulen > len {
-        let mut tail = [0u8; 64];
-        let mut at = len;
-        while at < ulen {
-            let n = (ulen - at).min(tail.len());
-            let src = ptr.checked_add(at as u64).ok_or(KernelError::BadAddress)?;
-            copy_from_user(&mut tail[..n], src, n).map_err(|_| KernelError::BadAddress)?;
-            if tail[..n].iter().any(|&b| b != 0) {
-                return Err(KernelError::ArgListTooLong);
-            }
-            at += n;
-        }
+        check_tail_zero(ptr, len, ulen)?;
     }
     let mut info = T::zeroed();
-    copy_from_user(&mut info.as_bytes_mut()[..len], ptr, len)
-        .map_err(|_| KernelError::BadAddress)?;
+    if len > 0 {
+        copy_from_user(&mut info.as_bytes_mut()[..len], ptr, len)
+            .map_err(|_| KernelError::BadAddress)?;
+    }
     Ok((info, len))
 }
 
@@ -618,7 +660,9 @@ fn info_out<T: crate::util::pod::IntoBytes>(
     ptr: u64,
     uattr: u64,
 ) -> Result<(), KernelError> {
-    copy_to_user(ptr, &info.as_bytes()[..len]).map_err(|_| KernelError::BadAddress)?;
+    if len > 0 {
+        copy_to_user(ptr, &info.as_bytes()[..len]).map_err(|_| KernelError::BadAddress)?;
+    }
     let at = uattr.checked_add(4).ok_or(KernelError::BadAddress)?;
     put_user::<u32>(at, len as u32).map_err(|_| KernelError::BadAddress)
 }
@@ -629,83 +673,76 @@ fn map_info(
     attr: &ObjGetInfoAttr,
     uattr: u64,
 ) -> Result<(), KernelError> {
-    let (mut info, len) = info_in::<BpfMapInfo>(attr.info, attr.info_len)?;
+    let (uinfo, len) = info_in::<BpfMapInfo>(attr.info, attr.info_len)?;
+    // No map has a hash op (Linux: EINVAL for a hash request without
+    // one, or a hash size without a hash)
+    if uinfo.hash != 0 || uinfo.hash_size != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
+    // Always populate a fresh zeroed struct rather than echoing caller bytes.
+    let mut info = BpfMapInfo::zeroed();
     info.map_type = map.map_type();
     info.id = map.id;
     info.key_size = map.key_size();
     info.value_size = map.value_size();
     info.max_entries = map.max_entries();
     info.map_flags = map.flags;
-    info.map_extra = 0;
-    info.name = [0; 16];
-    // No map has a hash op (Linux: EINVAL for a hash request without
-    // one, or a hash size without a hash)
-    if info.hash != 0 || info.hash_size != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
     info_out(&info, len, attr.info, uattr)
 }
 
 /// BPF_OBJ_GET_INFO_BY_FD on a program (Linux bpf_prog_get_info_by_fd):
 /// the caller's array pointers and sizes in, the counts out; the
-/// translated instructions are copied when asked for
+/// translated instructions are copied when privileged and asked for
 fn prog_info(
     prog: &BpfProg,
     prog_type: u32,
     attr: &ObjGetInfoAttr,
     uattr: u64,
 ) -> Result<(), KernelError> {
-    let (mut info, len) = info_in::<BpfProgInfo>(attr.info, attr.info_len)?;
+    let (uinfo, len) = info_in::<BpfProgInfo>(attr.info, attr.info_len)?;
+    let mut info = BpfProgInfo::zeroed();
     info.prog_type = prog_type;
     info.id = prog.id();
-    info.tag = [0; 8];
-    info.name = [0; 16];
     let maps = prog.maps();
-    let req_maps = info.nr_map_ids as usize;
+    let req_maps = uinfo.nr_map_ids as usize;
     info.nr_map_ids = maps.len() as u32;
     let copy_maps = req_maps.min(maps.len());
     for (i, m) in maps.iter().take(copy_maps).enumerate() {
-        let dst = info
+        let dst = uinfo
             .map_ids
             .checked_add((i * size_of::<u32>()) as u64)
             .ok_or(KernelError::BadAddress)?;
         put_user::<u32>(dst, m.id).map_err(|_| KernelError::BadAddress)?;
     }
-    info.jited_prog_len = 0;
-    info.nr_jited_ksyms = 0;
-    info.nr_jited_func_lens = 0;
-    info.nr_func_info = 0;
-    info.nr_line_info = 0;
-    info.nr_jited_line_info = 0;
-    info.btf_id = 0;
-    info.verified_insns = 0;
-    let insns = crate::util::pod::slice_bytes(prog.insns());
-    let ulen = info.xlated_prog_len as usize;
-    info.xlated_prog_len = insns.len() as u32;
-    if !insns.is_empty() && ulen != 0 && info.xlated_prog_insns != 0 {
-        let n = ulen.min(insns.len());
-        copy_to_user(info.xlated_prog_insns, &insns[..n]).map_err(|_| KernelError::BadAddress)?;
+    if bpf_capable() {
+        let insns = crate::util::pod::slice_bytes(prog.insns());
+        let ulen = uinfo.xlated_prog_len as usize;
+        info.xlated_prog_len = insns.len() as u32;
+        if !insns.is_empty() && ulen != 0 {
+            let n = ulen.min(insns.len());
+            copy_to_user(uinfo.xlated_prog_insns, &insns[..n])
+                .map_err(|_| KernelError::BadAddress)?;
+        }
     }
     // One program, one tag (Linux: func_cnt or 1)
-    let tags = info.nr_prog_tags;
     info.nr_prog_tags = 1;
-    if tags != 0 && info.prog_tags != 0 {
-        copy_to_user(info.prog_tags, &[0u8; 8]).map_err(|_| KernelError::BadAddress)?;
+    if uinfo.nr_prog_tags != 0 {
+        copy_to_user(uinfo.prog_tags, &[0u8; 8]).map_err(|_| KernelError::BadAddress)?;
     }
     info_out(&info, len, attr.info, uattr)
 }
 
 /// Get object info by fd (Linux `bpf_obj_get_info_by_fd`: `EBADF` if closed,
 /// `EINVAL` if open fd is neither a BPF map nor a BPF program).
-fn bpf_obj_get_info_by_fd(attr_buf: &[u8], uattr: u64) -> KernelResult<()> {
+fn bpf_obj_get_info_by_fd(attr_buf: &[u8], uattr: u64, attr_size: usize) -> KernelResult<()> {
+    // Require `attr` to cover `info_len` (offset 4..8) before `info_out` writes back to it.
+    if attr_size < 8 {
+        return Err(KernelError::InvalidArgument);
+    }
     let attr = ObjGetInfoAttr::read_from(attr_buf).ok_or(KernelError::InvalidArgument)?;
     let bpf_fd = crate::task::Fd::from_raw(attr.bpf_fd as i32);
-    match get_bpf_map_from_fd(bpf_fd) {
-        Ok(map) => map_info(&map, &attr, uattr),
-        Err(KernelError::BadFd) => Err(KernelError::BadFd),
-        Err(_) => {
-            let (prog, prog_type) = get_bpf_prog_info_from_fd(bpf_fd)?;
-            prog_info(&prog, prog_type, &attr, uattr)
-        }
+    match get_bpf_obj_from_fd(bpf_fd)? {
+        BpfFdObj::Map(map) => map_info(&map, &attr, uattr),
+        BpfFdObj::Prog(prog, prog_type) => prog_info(&prog, prog_type, &attr, uattr),
     }
 }
