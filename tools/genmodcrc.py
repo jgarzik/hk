@@ -263,7 +263,14 @@ TYPE_TAGS = frozenset(
 # DIEs that matter only as children of a type or an exported function
 PART_TAGS = frozenset(
     f"DW_TAG_{t}"
-    for t in ("enumerator", "formal_parameter", "member", "subrange_type", "variant_part")
+    for t in (
+        "enumerator",
+        "formal_parameter",
+        "member",
+        "subrange_type",
+        "variant",
+        "variant_part",
+    )
 )
 
 REF_ATTRS = ("DW_AT_type", "DW_AT_abstract_origin", "DW_AT_specification")
@@ -272,6 +279,7 @@ INT_ATTRS = (
     "DW_AT_data_member_location",
     "DW_AT_encoding",
     "DW_AT_const_value",
+    "DW_AT_discr_value",
     "DW_AT_count",
     "DW_AT_upper_bound",
 )
@@ -279,7 +287,8 @@ INT_ATTRS = (
 
 def _set_attr(die: dict, attr: str, raw: str):
     """Store an attribute that signatures use, as readelf printed it."""
-    if attr in ("DW_AT_name", "DW_AT_linkage_name"):
+    # The list (a variant that several discriminants choose) as it is
+    if attr in ("DW_AT_name", "DW_AT_linkage_name", "DW_AT_discr_list"):
         die["attrs"][attr] = _extract_attr_str(raw)
     elif attr in REF_ATTRS:
         rm = RE_REF.search(raw)
@@ -356,6 +365,28 @@ def _format_subprogram(dies: dict[int, dict], die: dict) -> str:
     return f"fn({','.join(params)})->{ret_s}"
 
 
+def _format_members(dies: dict[int, dict], die: dict, visiting: set[int]) -> str:
+    """The members of a struct or a union, or of an enum's variant.
+
+    A Rust enum that holds data is a struct with a variant part: a member
+    for the discriminant, and a variant for each value of it, with a member
+    for what that one holds. The variant without a value is for all others.
+    """
+    out = []
+    for c in (dies[cid] for cid in die["children"]):
+        attrs = c["attrs"]
+        if c["tag"] == "DW_TAG_member":
+            off = attrs.get("DW_AT_data_member_location", 0)
+            held = _format_type(dies, attrs.get("DW_AT_type"), visiting)
+            out.append(f"{attrs.get('DW_AT_name', '')}@{off}:{held}")
+        elif c["tag"] == "DW_TAG_variant_part":
+            out.append(f"variants{{{_format_members(dies, c, visiting)}}}")
+        elif c["tag"] == "DW_TAG_variant":
+            value = attrs.get("DW_AT_discr_list", attrs.get("DW_AT_discr_value", "else"))
+            out.append(f"{value}=>{{{_format_members(dies, c, visiting)}}}")
+    return ";".join(out)
+
+
 def _format_type(dies: dict[int, dict], ref: int | None, visiting: set[int]) -> str:
     if ref is None:
         return "void"
@@ -404,18 +435,9 @@ def _format_type(dies: dict[int, dict], ref: int | None, visiting: set[int]) -> 
         name = attrs.get("DW_AT_name", "")
         sz = attrs.get("DW_AT_byte_size", 0)
         kind = "struct" if tag == "DW_TAG_structure_type" else "union"
-        members = []
-        for cid in d["children"]:
-            c = dies[cid]
-            if c["tag"] == "DW_TAG_member":
-                mn = c["attrs"].get("DW_AT_name", "")
-                moff = c["attrs"].get("DW_AT_data_member_location", 0)
-                mt = _format_type(dies, c["attrs"].get("DW_AT_type"), visiting)
-                members.append(f"{mn}@{moff}:{mt}")
-            elif c["tag"] == "DW_TAG_variant_part":
-                members.append("variant")
+        members = _format_members(dies, d, visiting)
         visiting.discard(ref)
-        return f"{kind}({name},sz={sz}){{{';'.join(members)}}}"
+        return f"{kind}({name},sz={sz}){{{members}}}"
     if tag == "DW_TAG_enumeration_type":
         name = attrs.get("DW_AT_name", "")
         sz = attrs.get("DW_AT_byte_size", 0)

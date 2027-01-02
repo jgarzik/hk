@@ -38,6 +38,27 @@ def opaque(depth: int, field: str = "x") -> list[str]:
     )
 
 
+def enum(values: str = "01", offsets: str = "48") -> list[str]:
+    """What a Rust enum with data is: the struct `Opaque`, whose variant `A`
+    holds two fields at `offsets` and is chosen by the first of `values`."""
+    return (
+        die(1, 0x80, "structure_type", name="Opaque", byte_size="12")
+        + die(2, 0x81, "variant_part", discr="<0x82>")
+        + die(3, 0x82, "member", type="<0x90>", data_member_location="0")
+        + die(3, 0x83, "variant", discr_value=values[0])
+        + die(4, 0x84, "member", name="A", type="<0x87>",
+              data_member_location="0")
+        + die(3, 0x85, "variant", discr_value=values[1])
+        + die(4, 0x86, "member", name="B", type="<0x90>",
+              data_member_location="1")
+        + die(2, 0x87, "structure_type", name="A", byte_size="12")
+        + die(3, 0x88, "member", name="x", type="<0x90>",
+              data_member_location=offsets[0])
+        + die(3, 0x89, "member", name="y", type="<0x90>",
+              data_member_location=offsets[1])
+    )
+
+
 WANT = "fn(ptr(struct(Opaque,sz=1){x@0:base(u8,1,7)}))->void"
 
 
@@ -58,6 +79,17 @@ class TestSigs(unittest.TestCase):
         head = cu(0) + FUNC + cu(0x70) + die(0, 0x71, "compile_unit")
         x, y = (self.sig(head + opaque(1, field) + U8) for field in "xy")
         self.assertNotEqual(x, y)
+
+    def test_enum_payload_change(self):
+        """Two fields of a variant trade places: the size is the same."""
+        a, b = (self.sig(cu(0) + FUNC + enum(offsets=o) + U8)
+                for o in ("48", "84"))
+        self.assertNotEqual(a, b)
+
+    def test_enum_discriminant_change(self):
+        a, b = (self.sig(cu(0) + FUNC + enum(values=v) + U8)
+                for v in ("01", "10"))
+        self.assertNotEqual(a, b)
 
     def test_type_in_nested_namespaces(self):
         nested = []
