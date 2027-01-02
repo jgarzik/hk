@@ -166,6 +166,8 @@ pub struct Kind {
     /// Unreachable instructions are allowed (converted classic
     /// programs: Linux accepts dead classic code)
     pub unreachable_ok: bool,
+    /// Caller holds `CAP_BPF`/`CAP_SYS_ADMIN` (Linux `env->allow_ptr_leaks`)
+    pub allow_ptr_leaks: bool,
 }
 
 /// What the verifier learned about a program it accepted
@@ -431,6 +433,12 @@ fn check_cfg(insns: &[BpfInsn], kind: &Kind, maps: &[MapMeta]) -> Result<Vec<boo
     let mut second = crate::util::kmem::try_vec(len, false)?;
     reach[0] = true;
     for pc in 0..len {
+        if pc & 1023 == 1023 {
+            if crate::task::current::current().sigpending() {
+                return Err(KernelError::WouldBlock);
+            }
+            crate::task::sched::cond_resched();
+        }
         let insn = &insns[pc];
         if insn.dst_reg() > BPF_REG_10 || insn.src_reg() > BPF_REG_10 {
             return inval();
@@ -470,8 +478,9 @@ fn check_cfg(insns: &[BpfInsn], kind: &Kind, maps: &[MapMeta]) -> Result<Vec<boo
         if !ok {
             return inval();
         }
-        // Only stores name R10 as their destination (its base)
-        if insn.dst_reg() == BPF_REG_10 && !matches!(class, BPF_ST | BPF_STX) {
+        // Only stores (base) and jumps (read-only operand) may name R10 as dst
+        if insn.dst_reg() == BPF_REG_10 && !matches!(class, BPF_ST | BPF_STX | BPF_JMP | BPF_JMP32)
+        {
             return inval();
         }
         if second[pc] {
@@ -501,8 +510,16 @@ fn check_cfg(insns: &[BpfInsn], kind: &Kind, maps: &[MapMeta]) -> Result<Vec<boo
         }
     }
     // Nothing may jump into the second half of a 64-bit immediate
-    if (0..len).any(|pc| second[pc] && reach[pc]) {
-        return inval();
+    for pc in 0..len {
+        if pc & 1023 == 1023 {
+            if crate::task::current::current().sigpending() {
+                return Err(KernelError::WouldBlock);
+            }
+            crate::task::sched::cond_resched();
+        }
+        if second[pc] && reach[pc] {
+            return inval();
+        }
     }
     Ok(target)
 }
@@ -586,7 +603,11 @@ impl Checker<'_> {
             (Val::Scalar(Some(c)), Val::Ptr(r, o)) if w64 && op == BPF_ADD => {
                 offset(r, o, c as i64)
             }
-            (Val::Ptr(r1, _), Val::Ptr(r2, _)) if w64 && op == BPF_SUB && r1 == r2 => Ok(UNKNOWN),
+            (Val::Ptr(r1, _), Val::Ptr(r2, _))
+                if self.kind.allow_ptr_leaks && w64 && op == BPF_SUB && r1 == r2 =>
+            {
+                Ok(UNKNOWN)
+            }
             _ => acces(),
         }
     }
@@ -697,7 +718,8 @@ impl Checker<'_> {
         let s = insn.src_reg() as usize;
         match r {
             Region::Stack => {
-                if !st.written(at, size)
+                if !at.is_multiple_of(size)
+                    || !st.written(at, size)
                     || st.spill[at / 8].is_some()
                     || st.spill[(at + size - 1) / 8].is_some()
                 {
@@ -877,6 +899,11 @@ impl Checker<'_> {
             Val::Scalar(Some(i64::from(insn.imm) as u64))
         };
         let w32 = bpf_class(insn.code) == BPF_JMP32;
+        if !self.kind.allow_ptr_leaks
+            && (!matches!(a, Val::Scalar(_)) || !matches!(b, Val::Scalar(_)))
+        {
+            return acces();
+        }
         Ok(match (a, b) {
             (Val::Scalar(Some(a)), Val::Scalar(Some(b))) => {
                 interp::cond(bpf_op(insn.code), w32, a, b)
@@ -890,11 +917,17 @@ impl Checker<'_> {
         if !self.target[pc] {
             return Ok(false);
         }
-        let seen = self.seen.entry(pc).or_default();
-        if seen.iter().any(|o| o.covers(st)) {
+        if let Some(seen) = self.seen.get(&pc)
+            && seen.iter().any(|o| o.covers(st))
+        {
             return Ok(true);
         }
-        if self.stored < MAX_STORED && seen.len() < MAX_PER_TARGET {
+        // Stop allocating new BTreeMap nodes once the global state cap is hit.
+        if self.stored >= MAX_STORED {
+            return Ok(false);
+        }
+        let seen = self.seen.entry(pc).or_default();
+        if seen.len() < MAX_PER_TARGET {
             seen.ktry_reserve(1)?;
             let copy = crate::util::kalloc::try_box_with(|| *st)?;
             seen.push(copy);

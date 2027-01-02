@@ -462,6 +462,10 @@ TP_STATUS_CSUM_VALID is never set (`csum_status`, `net/packet/rcv.rs`):
 verified (Linux CHECKSUM_UNNECESSARY, skb_csum_unnecessary in
 tpacket_rcv and packet_recvmsg's PACKET_AUXDATA).
 
+- **PACKET_FANOUT_DATA unlocked `filter_locked()` check**
+  (`net/packet/fanout.rs:558-585`): checks `s.sk.filter_locked()` without
+  holding `s.sk.lock`, so it can race with concurrent `SO_LOCK_FILTER`.
+
 ## fanotify gaps
 
 **Location**: `io/fanotify.rs`
@@ -914,13 +918,13 @@ IFLA_LINK_NETNSID are EINVAL (no namespace ids).
 
 ## No Spectre v1 clamp on user-indexed tables
 
-**Location**: `bpf/interp.rs`, `net/inet/` (fib lookup, ICMP type
-tables), `io/` fd tables, ioctl and netlink type tables
+**Location**: `net/inet/` (fib lookup, ICMP type tables), `io/` fd tables,
+ioctl and netlink type tables
 
-User- and network-indexed tables outside `syscall.rs` do not apply
-`util::array_index_nospec`: an index is bounds-checked, yet a mispredicted
-check can read past the table speculatively and leave a trace in the cache.
-The BPF interpreter running unprivileged classic filters is the most exposed.
+User- and network-indexed tables outside `syscall.rs`, `bpf/`, and
+`seccomp/filter.rs` do not apply `util::array_index_nospec`: an index is
+bounds-checked, yet a mispredicted check can read past the table
+speculatively and leave a trace in the cache.
 Ranked as P15 in `doc/res/hk-linux-cve-patterns.md`.
 
 ## Rare QEMU crash in the arm64 boot test (host CPU suspected)

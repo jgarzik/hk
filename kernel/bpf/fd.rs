@@ -96,23 +96,44 @@ impl FileOps for BpfProgFileOps {
 
 // File Descriptor Creation
 
-/// Create a file descriptor for a BPF map
+/// Create a file descriptor for a BPF map (Linux `bpf_map_new_fd`: `O_CLOEXEC`).
 pub fn create_bpf_map_fd(map: Arc<BpfMap>) -> Result<Fd, KernelError> {
     let file = anon_inode_getfile("bpf-map", &BPF_MAP_FOPS, map, flags::O_RDWR)?;
 
-    crate::task::fdtable::fd_install(file, 0)
+    crate::task::fdtable::fd_install(file, crate::task::FD_CLOEXEC)
 }
 
-/// Create a file descriptor for a BPF program
+/// Create a file descriptor for a BPF program (Linux `bpf_prog_new_fd`: `O_CLOEXEC`).
 pub fn create_bpf_prog_fd(prog: Arc<BpfProg>, prog_type: u32) -> Result<Fd, KernelError> {
     let private = try_arc(BpfProgFile { prog, prog_type })?;
 
     let file = anon_inode_getfile("bpf-prog", &BPF_PROG_FOPS, private, flags::O_RDWR)?;
 
-    crate::task::fdtable::fd_install(file, 0)
+    crate::task::fdtable::fd_install(file, crate::task::FD_CLOEXEC)
 }
 
 // File Descriptor Extraction
+
+/// Resolved BPF object behind a single `fget(fd)` lookup (capture-once for
+/// `BPF_OBJ_GET_INFO_BY_FD`).
+pub enum BpfFdObj {
+    Map(Arc<BpfMap>),
+    Prog(Arc<BpfProg>, u32),
+}
+
+/// Resolve a BPF map or program from `fd` in a single `fget` (`EBADF` if
+/// closed, `EINVAL` if open fd is neither a BPF map nor a BPF program).
+pub fn get_bpf_obj_from_fd(fd: Fd) -> Result<BpfFdObj, KernelError> {
+    let file = fget(fd)?;
+
+    if let Some(map) = file.private_arc::<BpfMap>() {
+        return Ok(BpfFdObj::Map(map));
+    }
+    if let Some(p) = file.private_ref::<BpfProgFile>() {
+        return Ok(BpfFdObj::Prog(Arc::clone(&p.prog), p.prog_type));
+    }
+    Err(KernelError::InvalidArgument)
+}
 
 /// Get a BPF map from a file descriptor (Linux `__bpf_map_get`:
 /// `EBADF` if `fd` is not open, `EINVAL` if it is not a BPF map fd).

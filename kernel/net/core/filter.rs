@@ -69,9 +69,14 @@ impl classic::Env for Ctx<'_> {
             return None;
         };
         // A word, half or byte, anywhere in the packet (Linux
-        // skb_copy_bits in bpf_skb_load_helper)
+        // skb_copy_bits in bpf_skb_load_helper), clamped for Spectre v1.
+        let size = size.min(4);
+        if size == 0 || size > from.len() || at > from.len() - size {
+            return None;
+        }
+        let at = crate::util::array_index_nospec(at, from.len() - size + 1);
         let mut b = [0u8; 4];
-        let to = b.get_mut(4 - size.min(4)..)?;
+        let to = b.get_mut(4 - size..)?;
         from.copy_bits(at, to).then(|| u32::from_be_bytes(b))
     }
 

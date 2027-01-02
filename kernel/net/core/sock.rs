@@ -1243,6 +1243,11 @@ pub fn sock_setsockopt(s: &dyn ProtoOps, opt: i32, v: OptIn) -> Result<(), Kerne
         return Ok(());
     }
     if opt == SO_ATTACH_BPF {
+        // Match SO_ATTACH_FILTER: an eBPF filter with bpf_skb_load_bytes
+        // would expose TCP sequence numbers on a TCP socket (CVE-2026-53236).
+        if sk_is_tcp(sk) && !cap(crate::task::CAP_NET_ADMIN) {
+            return Err(KernelError::NotPermitted);
+        }
         let val = v.int()?;
         if v.len != 4 {
             return Err(KernelError::InvalidArgument);

@@ -38,6 +38,7 @@ impl BpfInsn {
     }
 
     /// Decode the 8-byte user representation
+    #[cfg(test)]
     pub fn from_bytes(b: &[u8; 8]) -> Self {
         Self {
             code: b[0],

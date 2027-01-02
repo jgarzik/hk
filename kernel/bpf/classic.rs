@@ -210,10 +210,12 @@ fn check_insn(pc: usize, f: &Insn, flen: usize) -> Result<(), ()> {
                 return Err(());
             }
         }
-        c if (c == LD | W | ABS || c == LD | H | ABS || c == LD | B | ABS)
-            && f.k >= SKF_AD_OFF as u32
-            && !anc_known(f.k) =>
-        {
+        c if c == LD | W | ABS && f.k >= SKF_AD_OFF as u32 && !anc_known(f.k) => {
+            return Err(());
+        }
+        // Linux bpf_anc_helper only handles LD|W|ABS for SKF_AD_*; H and B at
+        // k >= SKF_AD_OFF are invalid.
+        c if (c == LD | H | ABS || c == LD | B | ABS) && f.k >= SKF_AD_OFF as u32 => {
             return Err(());
         }
         _ => {}
@@ -241,6 +243,11 @@ fn check_mem(insns: &[Insn]) -> Result<(), KernelError> {
             c if is_cond_jump(c) => {
                 masks[pc + 1 + f.jt as usize] &= valid;
                 masks[pc + 1 + f.jf as usize] &= valid;
+                valid = u16::MAX;
+            }
+            c if c == RET | K || c == RET | A => {
+                // Linux check_load_and_stores: RET ends this path so dead
+                // instructions after it start with all slots considered valid.
                 valid = u16::MAX;
             }
             _ => {}
