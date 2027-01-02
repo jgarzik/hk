@@ -96,11 +96,13 @@ impl FpuArea {
 
 static INIT_AREA: FpuArea = FpuArea::init();
 
-/// Load CR4 with the FP/SIMD bits of `v` set
-fn write_fp_cr4(v: u64) {
-    // SAFETY: the callers add only FP/SIMD/XSAVE enable bits the CPU has
-    // (SSE2 is part of x86-64; OSXSAVE by CPUID) to CR4's value
-    unsafe { super::cpu::write_cr4(v) };
+/// Turn on FP/SIMD in CR4, and XSAVE or not
+fn enable_fp(xsave: bool) {
+    let others = read_cr4() & !CR4_OSXSAVE;
+    let xsave = if xsave { CR4_OSXSAVE } else { 0 };
+    // SAFETY: only the FP/SIMD enable bits change. SSE2 is part of x86-64;
+    // OSXSAVE on a CPU without it is a #GP.
+    unsafe { super::cpu::write_cr4(others | CR4_OSFXSR | CR4_OSXMMEXCPT | xsave) };
 }
 
 fn xsetbv(xcr0: u64) {
@@ -118,11 +120,10 @@ fn xsetbv(xcr0: u64) {
 }
 
 /// Enable FP/SIMD for this CPU (CR4.OSFXSR/OSXMMEXCPT[/OSXSAVE], XCR0;
-/// CR0 is as boot code set it, `cpu::CR0_STATE`). The BSP (`bsp == true`) also probes the features and save size
-/// used everywhere; APs must run this after the BSP did.
+/// CR0 is as boot code set it, `cpu::CR0_STATE`). The BSP (`bsp == true`)
+/// also probes the features and save size used everywhere; APs must run
+/// this after the BSP did.
 pub fn init_cpu(bsp: bool) {
-    let mut cr4 = read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT;
-
     if bsp {
         let mut cfg = DEFAULT_FPU_CFG;
         let (_, _, ecx, _) = cpuid(1, 0);
@@ -135,7 +136,7 @@ pub fn init_cpu(bsp: bool) {
             if has_avx && supported & XFEATURE_AVX != 0 {
                 xcr0 |= XFEATURE_AVX;
             }
-            write_fp_cr4(cr4 | CR4_OSXSAVE);
+            enable_fp(true);
             xsetbv(xcr0);
             // EBX: size of the standard-format image for the enabled XCR0
             let (_, size, _, _) = cpuid(0xd, 0);
@@ -147,18 +148,14 @@ pub fn init_cpu(bsp: bool) {
                 };
             } else {
                 xsetbv(XFEATURE_X87 | XFEATURE_SSE);
-                write_fp_cr4(cr4);
             }
         }
         FPU_CFG.set(cfg);
     }
     let cfg = FPU_CFG.get_or(DEFAULT_FPU_CFG);
+    enable_fp(cfg.use_xsave);
     if cfg.use_xsave {
-        cr4 |= CR4_OSXSAVE;
-        write_fp_cr4(cr4);
         xsetbv(cfg.xcr0);
-    } else {
-        write_fp_cr4(cr4);
     }
     // SAFETY: x87 FPU is enabled above; `fninit` resets x87 control/tag state.
     unsafe { core::arch::asm!("fninit", options(nomem, nostack)) };
