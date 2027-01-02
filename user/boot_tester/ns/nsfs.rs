@@ -605,14 +605,12 @@ fn mountinfo_has(ty: &[u8], inum: u64) -> bool {
 /// 4. chrooted process cannot create a user namespace (EPERM, CVE-2015-2925).
 fn harden_child() -> u8 {
     use hk_syscall::{
-        CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, CloneArgs, SYS_SETHOSTNAME, sys_chroot, sys_clone3,
-        syscall6,
+        CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, CloneArgs, SYS_CLONE3, SYS_SETHOSTNAME, sys_chroot,
+        sys_clone3, syscall6,
     };
     const CLONE_DETACHED: u64 = 0x0040_0000;
     let sz = core::mem::size_of::<CloneArgs<'_>>();
     let bad_flags = [
-        CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_NEWPID,
-        CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_NEWUSER,
         17, // CSIGNAL (SIGCHLD) in flags
         CLONE_DETACHED,
         1u64 << 63,
@@ -621,6 +619,20 @@ fn harden_child() -> u8 {
         let args = CloneArgs::new(*f, 0);
         if sys_clone3(&args, sz) != EINVAL {
             return 1 + idx as u8;
+        }
+    }
+    // CLONE_THREAD + CLONE_NEWPID/CLONE_NEWUSER require CLONE_VM|CLONE_SIGHAND;
+    // invoke SYS_CLONE3 directly (safe sys_clone3 asserts !CLONE_VM).
+    let dummy_stack = [0u8; 64];
+    for (idx, ns_flag) in [CLONE_NEWPID, CLONE_NEWUSER].iter().enumerate() {
+        let mut raw_args = [0u64; 11];
+        raw_args[0] = CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | *ns_flag;
+        raw_args[5] = dummy_stack.as_ptr() as u64;
+        raw_args[6] = dummy_stack.len() as u64;
+        // SAFETY: invalid flag combination rejected with EINVAL before spawning.
+        let r = unsafe { syscall6(SYS_CLONE3, raw_args.as_ptr() as u64, 88, 0, 0, 0, 0) };
+        if r != EINVAL {
+            return 4 + idx as u8;
         }
     }
 

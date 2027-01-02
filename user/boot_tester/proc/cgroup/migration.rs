@@ -1282,7 +1282,7 @@ fn cgroup_harden() -> i64 {
     const WEXITED: i32 = 4;
     const WNOWAIT: i32 = 0x0100_0000;
 
-    let _ = write_file(b"", b"cgroup.subtree_control", b"+pids");
+    let _ = write_file(b"", b"cgroup.subtree_control", b"+pids +memory");
 
     // 1. Conflicting +pids -pids -> EINVAL; non-root cgroup.controllers
     const P: &[u8] = b"r2_p";
@@ -1307,9 +1307,11 @@ fn cgroup_harden() -> i64 {
             return 3;
         }
 
-        // 2. No-internal-processes: non-root with subtree_control != 0 rejects
-        //    cgroup.procs and CLONE_INTO_CGROUP with EBUSY.
-        if write_file(P, b"cgroup.subtree_control", b"+pids") <= 0 {
+        // 2. No-internal-processes: non-root with domain controller (+memory)
+        //    in subtree_control rejects cgroup.procs and CLONE_INTO_CGROUP
+        //    with EBUSY (using memory rather than pids so Linux does not treat
+        //    the empty cgroup as a potential threaded root).
+        if write_file(P, b"cgroup.subtree_control", b"+memory") <= 0 {
             return 4;
         }
         let pid = sys_fork();
@@ -1350,18 +1352,18 @@ fn cgroup_harden() -> i64 {
                 9
             };
         }
-        if write_file(P, b"cgroup.subtree_control", b"-pids") <= 0 {
+        if write_file(P, b"cgroup.subtree_control", b"-memory") <= 0 {
             return 10;
         }
 
         // 3. No-internal-processes reverse: non-root with a live task rejects
-        //    +pids in subtree_control with EBUSY.
+        //    +memory in subtree_control with EBUSY.
         let pid = sys_fork();
         if pid == 0 {
             if write_file(P, b"cgroup.procs", b"0") <= 0 {
                 sys_exit(11);
             }
-            if write_file(P, b"cgroup.subtree_control", b"+pids") != EBUSY {
+            if write_file(P, b"cgroup.subtree_control", b"+memory") != EBUSY {
                 sys_exit(12);
             }
             sys_exit(0);
@@ -1525,7 +1527,7 @@ fn cgroup_harden() -> i64 {
         0
     })();
 
-    let _ = write_file(P, b"cgroup.subtree_control", b"-pids");
+    let _ = write_file(P, b"cgroup.subtree_control", b"-pids -memory");
     remove_cgroup(C);
     remove_cgroup(P);
     remove_cgroup(D);
