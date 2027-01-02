@@ -50,12 +50,14 @@ pub fn local_flush_user() {
 }
 
 /// Invalidate every translation of this CPU, global ones too (Linux
-/// native_flush_tlb_global)
+/// __flush_tlb_all). Without CR4.PGE the CPU has no global ones.
 pub fn local_flush_all() {
     if INVPCID_ON.is_enabled() {
         invpcid_all();
-    } else {
+    } else if read_cr4() & CR4_PGE != 0 {
         toggle_pge();
+    } else {
+        local_flush_user();
     }
 }
 
@@ -150,15 +152,15 @@ fn invpcid_all() {
     };
 }
 
-/// Any change of CR4.PGE drops everything. Nothing else may change CR4
-/// meanwhile, so interrupts are off.
+/// Any change of CR4.PGE, which is on, drops everything. Nothing else may
+/// change CR4 meanwhile, so interrupts are off.
 fn toggle_pge() {
     let _irq = crate::sync::local_irq_guard();
     let cr4 = read_cr4();
     // SAFETY: global pages off and on again: translations are only
     // dropped; `cr4` is what the CPU ran with
     unsafe {
-        write_cr4(cr4 ^ CR4_PGE);
+        write_cr4(cr4 & !CR4_PGE);
         write_cr4(cr4);
     }
 }
@@ -242,7 +244,8 @@ impl crate::arch::TlbOps for super::X86_64Arch {
     #[inline]
     fn fix_spurious_fault(_ctx: &Self::ArchCtx, _va: u64) {}
 
-    /// Not worth an IPI: a switch of address space drops it soon
+    /// Not worth an IPI (Linux ptep_clear_flush_young): a page whose
+    /// translation stays cached for long looks idle, no more
     #[inline]
     fn flush_young(_ctx: &Self::ArchCtx, _va: u64) {}
 

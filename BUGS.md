@@ -1645,7 +1645,12 @@ Tag = roadmap phase (doc/ROADMAP.md).
   its DAD work has started or after it has ended
   (`addrconf_dad_failure` looks at the state). To tell: print how long
   after the address was added the claim went out.
-- **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, seen once,
+- **KBD raw mode flake** (LOCKDEP x86, seen once): `KBD:FAIL kbd_raw_a`:
+  in `K_RAW` mode a press and release of A gave two bytes, the press and
+  one that was not the release. A key repeat between the two would do
+  that, if they were 250 ms apart. To tell: the failure now has the
+  count, the place and the wrong byte (0x1e: a repeat).
+- **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, now and then,
   on a busy host): Slab grew 1004 kB for the second 1000 entries, where
   1 KB each is allowed and LOCKDEP boots otherwise show about 850.
   `meminfo` Slab counts every cache, so other slab users add to it. To
