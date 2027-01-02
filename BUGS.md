@@ -1500,17 +1500,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   connects in one boot. On failure the test prints the poll events:
   without POLLERR the shutdown bits were seen before the error, with
   POLLOUT alone something answered.
-- **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
-  runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked
-  before the group's SIGUSR1 showed pending in its parent did not
-  get it (`user/boot_tester/signal/delivery/fork_delay.rs` `round`). The
-  paths match Linux: a fork's multiprocess delay is linked under the
-  parent's siglock (`signal::fork_signals_begin`), a group kill
-  walks the group under TASKLIST read (`pgrp_send`), and the child
-  joins the group and takes the delayed set in one TASKLIST write
-  hold (`copy_process`, `install_fork_signal`). A failing round now
-  prints the children that missed it and their wait statuses (0:
-  SIGUSR2 came first, 2: the wait failed).
 - **FD_ALLOC_SCALE flake on Linux** (`check-linux`, under host load):
   `FD_ALLOC_SCALE:FAIL 5`: the batch of dup()s at ~33000 descriptors
   took 4x or more the batch at ~2000 on the reference Linux; uncached
@@ -1518,16 +1507,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   (`user/boot_tester/io/fd/scale.rs` `batch_ns`, best of three) is
   taken minutes apart in time and absorbs host contention; interleave
   the low and high batches, or compare more tries.
-- **MEM_SLAB_TIME_WAIT flake** (hk arm64 under TCG, seen once, with
-  three builds running on the host): `MEM_SLAB_TIME_WAIT:FAIL 1999`: of
-  2000 connections closed into TIME_WAIT one was not listed in
-  `/proc/net/tcp`, with no reset counted and every batch younger than
-  TIME_WAIT (`user/boot_tester/mm/accounting/memcore.rs`
-  `slab_time_wait`). Cause unknown: either a close that skipped
-  TIME_WAIT (`net/tcp` timewait entry creation failing, or a FIN lost
-  to the listener's backlog under load) or the listing missing an entry
-  that is in the table. To tell: on failure print the missing port and
-  whether its close saw the peer's FIN.
 - **SWAPOFF_MAJFLT flake** (real Linux 6.8, arm64 under TCG in CI, seen
   once): `SWAPOFF_MAJFLT:FAIL got 1`
   (`user/boot_tester/mm/reclaim/swapout.rs` `swapoff_swapped`). The
