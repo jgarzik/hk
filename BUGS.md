@@ -1243,11 +1243,6 @@ QEMU's xHCI hides all of them.
   character device's name. Remove the two arguments from the ABI
   (`abi/`, `kernel/module/exports/chardev.rs`, the callers in
   `modules/`).
-- `make test` builds each module's host tests with dead-code,
-  unused-import and unused-extern-crate warnings (`modules/net/e1000`,
-  `modules/virtio`, `modules/fs/ext4`, `modules/input` and others):
-  items only the module build uses are compiled into the test build
-  without their users.
 
 ## AHCI has no error recovery
 

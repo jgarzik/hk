@@ -9,6 +9,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(not(test))]
 extern crate alloc;
 
 /// VirtIO input config selectors (`virtio_input_config_select`).

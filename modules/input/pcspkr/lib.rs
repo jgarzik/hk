@@ -6,6 +6,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(not(test))]
 extern crate alloc;
 
 /// Standard PC PIT oscillator tick rate (Hz, Linux `PIT_TICK_RATE`).

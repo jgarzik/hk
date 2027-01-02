@@ -5,6 +5,10 @@
 //! `scsi.ko` (`hk_scsi_host_*`).
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(
+    test,
+    allow(dead_code, reason = "module entrypoints are cfg(not(test))")
+)]
 
 extern crate alloc;
 

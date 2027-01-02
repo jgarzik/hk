@@ -8,6 +8,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(not(test))]
 extern crate alloc;
 
 /// Linux `usb_kbd_keycode[256]` (HID Usage Page 0x07 -> Linux `KEY_*`).
