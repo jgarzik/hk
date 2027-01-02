@@ -428,6 +428,13 @@ pub fn account_dirtied(m: &AddressSpace, phys: u64) {
     if pg.mapping_key() == m.key() {
         count_dirty(1);
         pages.set_mark(pg.index(), MARK_DIRTY);
+        // Linux `folio_account_dirtied` -> `task_io_account_write(PAGE_SIZE)`:
+        // bill `ru_oublock` (512-byte sectors) to the task dirtying the page.
+        if !crate::sync::in_interrupt() {
+            crate::task::current::current()
+                .oublock
+                .fetch_add(PAGE_SIZE >> 9, Ordering::Relaxed);
+        }
     }
 }
 

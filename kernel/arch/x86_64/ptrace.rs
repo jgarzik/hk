@@ -93,6 +93,13 @@ const _: () = assert!(core::mem::size_of::<UserFpRegs>() == 512);
 /// x86-64 supports legacy `PTRACE_GETFPREGS` / `PTRACE_SETFPREGS`.
 pub const SUPPORTS_LEGACY_FPREGS: bool = true;
 
+/// `NT_PRFPREG` regset word size (`sizeof(long)` on x86-64, Linux `REGSET_FP`).
+pub const FPREG_ALIGN: u64 = core::mem::size_of::<u64>() as u64;
+
+/// x86-64 `xfpregs_set` requires the full 512-byte FXSAVE image so `MXCSR` is
+/// always validated.
+pub const FPREG_SET_FULL_ONLY: bool = true;
+
 /// Read the 512-byte FXSAVE legacy FP/SIMD state of stopped tracee `t`.
 pub fn get_fp_regs(t: &Task) -> KernelResult<UserFpRegs> {
     with_stopped_regs(t, |_| {
@@ -105,14 +112,15 @@ pub fn get_fp_regs(t: &Task) -> KernelResult<UserFpRegs> {
     })
 }
 
-/// Write a sanitized 512-byte FXSAVE legacy FP/SIMD state into stopped tracee `t`.
+/// Validate and write a 512-byte FXSAVE legacy FP/SIMD state into stopped
+/// tracee `t` (rejecting reserved `MXCSR` bits with `EINVAL`).
 pub fn set_fp_regs(t: &Task, regs: &UserFpRegs) -> KernelResult<()> {
     with_stopped_regs(t, |_| {
         // SAFETY: `t` is frozen in ptrace stop off every CPU (`with_stopped_regs`
         // + `ThreadStruct` invariant).
         let dst = unsafe { &mut *t.thread.fpu_ptr() };
-        super::fpu::sanitize_legacy_fp(dst, &regs.data);
-    })
+        super::fpu::write_legacy_fp(dst, &regs.data)
+    })?
 }
 
 /// Arch-specific `PTRACE_GETREGSET` / `PTRACE_SETREGSET` dispatch (none on x86-64).

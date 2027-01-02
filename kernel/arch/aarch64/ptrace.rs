@@ -45,6 +45,12 @@ pub type UserFpRegs = super::fpsimd::UserFpsimdState;
 /// (returns `EIO`; tracers use `PTRACE_GETREGSET` with `NT_PRFPREG`).
 pub const SUPPORTS_LEGACY_FPREGS: bool = false;
 
+/// `NT_PRFPREG` regset word size (`sizeof(u32)` on arm64, Linux `REGSET_FPR`).
+pub const FPREG_ALIGN: u64 = core::mem::size_of::<u32>() as u64;
+
+/// arm64 `fpr_set` allows partial writes of `user_fpsimd_state`.
+pub const FPREG_SET_FULL_ONLY: bool = false;
+
 /// Read the saved FP/SIMD state of stopped tracee `t` (`NT_PRFPREG`).
 pub fn get_fp_regs(t: &Task) -> KernelResult<UserFpRegs> {
     with_stopped_regs(t, |_| {

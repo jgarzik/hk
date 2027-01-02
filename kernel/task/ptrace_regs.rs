@@ -118,12 +118,14 @@ pub(super) fn regset(t: &Task, set: bool, kind: u64, data: u64) -> KernelResult<
             }
         }
         NT_PRFPREG => {
-            let word = size_of::<u32>() as u64;
-            if !iov.iov_len.is_multiple_of(word) {
+            if !iov.iov_len.is_multiple_of(arch::FPREG_ALIGN) {
                 return Err(KernelError::InvalidArgument);
             }
             let mut regs = arch::get_fp_regs(t)?;
             let n = (iov.iov_len as usize).min(size_of_val(&regs));
+            if set && arch::FPREG_SET_FULL_ONLY && n < size_of_val(&regs) {
+                return Err(KernelError::InvalidArgument);
+            }
             iov.iov_len = n as u64;
             if set {
                 copy_from_user(&mut regs.as_bytes_mut()[..n], iov.iov_base, n)?;

@@ -457,13 +457,11 @@ pub fn submit_bio(bdev: &BlockDevice, mut bio: Box<Bio>) {
             }
         }
         BioOp::Write => {
-            let sectors = bio.sectors();
-            count(Event::PgPgOut, sectors);
-            if !crate::sync::in_interrupt() {
-                crate::task::current::current()
-                    .oublock
-                    .fetch_add(sectors, Ordering::Relaxed);
-            }
+            // `ru_oublock` is charged to the dirtying task in
+            // `filemap::account_dirtied` and to direct I/O writers in
+            // `dio::Dio::send`, matching Linux `task_io_account_write` rather
+            // than billing background writeback threads here.
+            count(Event::PgPgOut, bio.sectors());
         }
         _ => {}
     }

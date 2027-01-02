@@ -13,10 +13,12 @@ use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::FromBytes;
 use core::sync::atomic::Ordering;
 
-/// Snapshot of a single task's non-time rusage counters (faults, block I/O,
-/// context switches, and its `Mm`'s peak RSS if still attached).
-pub fn task_rusage_counters(t: &Task) -> RusageCounters {
-    let maxrss = crate::mm::get_task_mm(t).map_or(0, |m| m.hiwater_rss());
+/// Snapshot of a single task's lock-free atomic rusage counters (faults,
+/// block I/O, context switches) with `maxrss = 0`.
+///
+/// Safe when `t`'s `Mm` is already torn down or when `alloc_lock` must not be
+/// taken (for example, around `siglock` in `tasklist::unhash`).
+pub fn task_rusage_counters_no_mm(t: &Task) -> RusageCounters {
     RusageCounters {
         min_flt: t.min_flt.load(Ordering::Relaxed),
         maj_flt: t.maj_flt.load(Ordering::Relaxed),
@@ -24,8 +26,16 @@ pub fn task_rusage_counters(t: &Task) -> RusageCounters {
         oublock: t.oublock.load(Ordering::Relaxed),
         nvcsw: t.nvcsw.load(Ordering::Relaxed),
         nivcsw: t.nivcsw.load(Ordering::Relaxed),
-        maxrss,
+        maxrss: 0,
     }
+}
+
+/// Snapshot of a single task's non-time rusage counters (faults, block I/O,
+/// context switches, and its `Mm`'s peak RSS if still attached).
+pub fn task_rusage_counters(t: &Task) -> RusageCounters {
+    let mut c = task_rusage_counters_no_mm(t);
+    c.maxrss = crate::mm::get_task_mm(t).map_or(0, |m| m.hiwater_rss());
+    c
 }
 
 /// Convert raw CPU times (ns) and [`RusageCounters`] into a Linux `Rusage`

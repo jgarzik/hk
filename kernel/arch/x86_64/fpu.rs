@@ -273,19 +273,26 @@ pub fn mxcsr_mask() -> u32 {
     FPU_CFG.get_or(DEFAULT_FPU_CFG).mxcsr_mask
 }
 
-/// Write a user-supplied 512-byte legacy FXSAVE image (`user_fpregs_struct` /
-/// `NT_PRFPREG`) into `area`, sanitizing `MXCSR` and the XSAVE header so
-/// subsequent `FXRSTOR`/`XRSTOR` cannot `#GP` (Linux `xfpregs_set`).
-pub fn sanitize_legacy_fp(area: &mut FpuArea, legacy: &[u8; FXSAVE_SIZE]) {
-    area.0[..FXSAVE_SIZE].copy_from_slice(legacy);
+/// Validate and write a user-supplied 512-byte legacy FXSAVE image
+/// (`user_fpregs_struct` / `NT_PRFPREG`) into `area` (Linux `xfpregs_set`).
+///
+/// Rejects reserved `MXCSR` bits outside [`mxcsr_mask`] with `EINVAL` without
+/// mutating `area`, and keeps the XSAVE header valid so subsequent
+/// `FXRSTOR`/`XRSTOR` cannot `#GP`.
+pub fn write_legacy_fp(
+    area: &mut FpuArea,
+    legacy: &[u8; FXSAVE_SIZE],
+) -> crate::util::error::KernelResult<()> {
     let raw_mxcsr = u32::from_le_bytes([
-        area.0[FXSAVE_MXCSR],
-        area.0[FXSAVE_MXCSR + 1],
-        area.0[FXSAVE_MXCSR + 2],
-        area.0[FXSAVE_MXCSR + 3],
+        legacy[FXSAVE_MXCSR],
+        legacy[FXSAVE_MXCSR + 1],
+        legacy[FXSAVE_MXCSR + 2],
+        legacy[FXSAVE_MXCSR + 3],
     ]);
-    let clean = (raw_mxcsr & mxcsr_mask()).to_le_bytes();
-    area.0[FXSAVE_MXCSR..FXSAVE_MXCSR + 4].copy_from_slice(&clean);
+    if (raw_mxcsr & !mxcsr_mask()) != 0 {
+        return Err(crate::util::error::KernelError::InvalidArgument);
+    }
+    area.0[..FXSAVE_SIZE].copy_from_slice(legacy);
     if use_xsave() {
         let mut bv = u64::from_le_bytes([
             area.0[XSAVE_HDR],
@@ -301,6 +308,7 @@ pub fn sanitize_legacy_fp(area: &mut FpuArea, legacy: &[u8; FXSAVE_SIZE]) {
         area.0[XSAVE_HDR..XSAVE_HDR + 8].copy_from_slice(&bv.to_le_bytes());
         area.0[XSAVE_HDR + 8..XSAVE_HDR + XSAVE_HDR_SIZE].fill(0);
     }
+    Ok(())
 }
 
 /// Load the initial FP/SIMD state (execve, signal handler entry)
@@ -414,13 +422,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_legacy_fp_masks_reserved_mxcsr_bits() {
+    fn write_legacy_fp_rejects_reserved_mxcsr_and_accepts_valid() {
         let mut area = FpuArea::init();
-        let mut legacy = [0u8; FXSAVE_SIZE];
-        // Set all 32 bits in MXCSR (including reserved upper 16 bits and bit 6)
-        legacy[FXSAVE_MXCSR..FXSAVE_MXCSR + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
-        legacy[160..168].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
-        sanitize_legacy_fp(&mut area, &legacy);
+        let orig_xmm0 = [0xaa; 8];
+        area.0[160..168].copy_from_slice(&orig_xmm0);
+
+        let mut bad = [0u8; FXSAVE_SIZE];
+        // Reserved upper MXCSR bits must be rejected with EINVAL without
+        // modifying the saved area (Linux xfpregs_set).
+        bad[FXSAVE_MXCSR..FXSAVE_MXCSR + 4].copy_from_slice(&0xffff_ffffu32.to_le_bytes());
+        bad[160..168].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(
+            write_legacy_fp(&mut area, &bad),
+            Err(crate::util::error::KernelError::InvalidArgument)
+        );
+        assert_eq!(&area.0[160..168], &orig_xmm0);
+
+        let mut good = bad;
+        good[FXSAVE_MXCSR..FXSAVE_MXCSR + 4].copy_from_slice(&MXCSR_MASK_DEFAULT.to_le_bytes());
+        assert_eq!(write_legacy_fp(&mut area, &good), Ok(()));
         let got_mxcsr = u32::from_le_bytes([
             area.0[FXSAVE_MXCSR],
             area.0[FXSAVE_MXCSR + 1],

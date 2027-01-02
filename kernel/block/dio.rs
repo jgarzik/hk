@@ -411,6 +411,11 @@ impl<'a> Dio<'a> {
             }
             bio.flags = self.bflags;
             bio.end_io = Some(w.get());
+            if self.op == BioOp::Write && !crate::sync::in_interrupt() {
+                crate::task::current::current()
+                    .oublock
+                    .fetch_add(bio.sectors(), Ordering::Relaxed);
+            }
             submit_bio(self.b, bio);
             at.advance(map, n);
             sent += n;

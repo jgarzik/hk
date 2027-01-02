@@ -625,6 +625,33 @@ fn test_fpregs() {
 
     #[cfg(target_arch = "x86_64")]
     {
+        const EINVAL: i64 = -22;
+        const MXCSR_OFF: usize = 24;
+
+        // Linux x86-64 NT_PRFPREG enforces 8-byte word alignment, requires the
+        // full 512-byte FXSAVE image on SETREGSET, and rejects reserved MXCSR
+        // bits with EINVAL (in both SETFPREGS and SETREGSET).
+        let mut bad_iov = [buf.as_mut_ptr() as u64, 516];
+        // SAFETY: `bad_iov` covers 516 bytes of `buf` on this stack.
+        t.eq(
+            b"getregset align einval",
+            unsafe { sys_ptrace_raw(GETREGSET, pid, NT_PRFPREG, bad_iov.as_mut_ptr() as u64) },
+            EINVAL,
+        );
+        // SAFETY: `bad_iov` covers 516 bytes of `buf` on this stack.
+        t.eq(
+            b"setregset align einval",
+            unsafe { sys_ptrace_raw(SETREGSET, pid, NT_PRFPREG, bad_iov.as_mut_ptr() as u64) },
+            EINVAL,
+        );
+        bad_iov[1] = 504;
+        // SAFETY: `bad_iov` covers 504 bytes of `buf` on this stack.
+        t.eq(
+            b"setregset short einval",
+            unsafe { sys_ptrace_raw(SETREGSET, pid, NT_PRFPREG, bad_iov.as_mut_ptr() as u64) },
+            EINVAL,
+        );
+
         // Legacy GETFPREGS / SETFPREGS on x86-64
         let mut leg = [0u8; 512];
         // SAFETY: `leg` is 512 writable bytes (`struct user_fpregs_struct`).
@@ -635,6 +662,32 @@ fn test_fpregs() {
         );
         let l0 = u64::from_le_bytes(leg[VEC0_OFF..VEC0_OFF + 8].try_into().unwrap());
         t.eq(b"legacy init", l0 as i64, init[0] as i64);
+
+        let mut bad_mxcsr = leg;
+        let orig_mxcsr = u32::from_le_bytes(leg[MXCSR_OFF..MXCSR_OFF + 4].try_into().unwrap());
+        bad_mxcsr[MXCSR_OFF..MXCSR_OFF + 4]
+            .copy_from_slice(&(orig_mxcsr | (1 << 31)).to_le_bytes());
+        // SAFETY: `bad_mxcsr` is 512 readable bytes with a reserved MXCSR bit.
+        t.eq(
+            b"setfpregs bad mxcsr",
+            unsafe { sys_ptrace_raw(SETFPREGS, pid, 0, bad_mxcsr.as_ptr() as u64) },
+            EINVAL,
+        );
+        let mut bad_mxcsr_iov = [bad_mxcsr.as_mut_ptr() as u64, REG_LEN as u64];
+        // SAFETY: `bad_mxcsr_iov` covers `bad_mxcsr` on this stack.
+        t.eq(
+            b"setregset bad mxcsr",
+            unsafe {
+                sys_ptrace_raw(
+                    SETREGSET,
+                    pid,
+                    NT_PRFPREG,
+                    bad_mxcsr_iov.as_mut_ptr() as u64,
+                )
+            },
+            EINVAL,
+        );
+
         leg[VEC0_OFF..VEC0_OFF + 8].copy_from_slice(&want[0].to_le_bytes());
         leg[VEC0_OFF + 8..VEC0_OFF + 16].copy_from_slice(&want[1].to_le_bytes());
         // SAFETY: `leg` is 512 readable bytes (`struct user_fpregs_struct`).

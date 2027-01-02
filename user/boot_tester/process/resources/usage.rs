@@ -1,10 +1,12 @@
 //! System and process resource accounting
 
 use crate::harness::{fail_num, pass};
-use crate::helpers::{print, print_num, println};
+use crate::helpers::{find_blkdev, print, print_num, println};
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, RUsage, Timespec, sys_exit, sys_fork,
-    sys_getrusage, sys_mmap, sys_munmap, sys_nanosleep, sys_sysinfo, sys_wait4,
+    MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_DIRECT, O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, RUsage,
+    Timespec, sys_close, sys_exit, sys_fork, sys_getrusage, sys_mkdir, sys_mmap, sys_mount,
+    sys_munmap, sys_nanosleep, sys_open, sys_pwrite64, sys_rmdir, sys_sysinfo, sys_umount2,
+    sys_unlink, sys_wait4, sys_write,
 };
 
 pub fn run_tests() {
@@ -13,6 +15,7 @@ pub fn run_tests() {
     test_getrusage_einval();
     test_getrusage_times();
     test_getrusage_full();
+    test_getrusage_oublock();
 }
 
 /// sysinfo syscall - get system information
@@ -268,4 +271,113 @@ fn test_getrusage_full() {
         return;
     }
     pass(b"GETRUSAGE_FULL");
+}
+
+/// Verify `ru_oublock` accounts both buffered writes (on dirtying, before
+/// writeback) and `O_DIRECT` writes to the writing task.
+#[inline(never)]
+fn test_getrusage_oublock() {
+    const IDX_OUBLOCK: usize = 8;
+    const MNT: &core::ffi::CStr = c"/tmp/ru_vfat";
+    const FILE: &core::ffi::CStr = c"/tmp/ru_vfat/oublock.dat";
+
+    let Some(p1) = find_blkdev(b"vd", 32768) else {
+        // No test disk attached (e.g. standalone invocation): nothing to verify.
+        pass(b"GETRUSAGE_OUBLOCK");
+        return;
+    };
+    let _ = sys_mkdir(MNT, 0o755);
+    let m = sys_mount(
+        Some(&p1.path()),
+        MNT,
+        Some(c"vfat"),
+        0,
+        Some(c"iocharset=cp437"),
+    );
+    if m != 0 {
+        let _ = sys_rmdir(MNT);
+        fail_num(b"GETRUSAGE_OUBLOCK:FAIL mount ", m);
+        return;
+    }
+
+    let ok = (|| -> Result<(), (&'static [u8], i64)> {
+        let fd = sys_open(FILE, O_RDWR | O_CREAT | O_TRUNC, 0o644);
+        if fd < 0 {
+            return Err((b"open buf", fd));
+        }
+        let mut before = RUsage::filled(0);
+        if sys_getrusage(RUSAGE_SELF, &mut before) != 0 {
+            let _ = sys_close(fd as u64);
+            return Err((b"before buf", -1));
+        }
+        // Write 32 KiB (8 pages = 64 512-byte blocks) buffered without fsync.
+        let buf = [0x5au8; 4096];
+        for _ in 0..8 {
+            let w = sys_write(fd as u64, &buf);
+            if w != buf.len() as i64 {
+                let _ = sys_close(fd as u64);
+                return Err((b"write buf", w));
+            }
+        }
+        let mut after_buf = RUsage::filled(0);
+        if sys_getrusage(RUSAGE_SELF, &mut after_buf) != 0 {
+            let _ = sys_close(fd as u64);
+            return Err((b"after buf", -1));
+        }
+        let _ = sys_close(fd as u64);
+        let d_buf = after_buf.rest[IDX_OUBLOCK] - before.rest[IDX_OUBLOCK];
+        if d_buf < 64 {
+            return Err((b"buffered oublock", d_buf));
+        }
+
+        // Now overwrite 4 KiB (8 blocks) via O_DIRECT with a page-aligned buffer.
+        let dfd = sys_open(FILE, O_RDWR | O_DIRECT, 0o644);
+        if dfd < 0 {
+            return Err((b"open dio", dfd));
+        }
+        let page = sys_mmap(
+            0,
+            4096,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if page < 0 {
+            let _ = sys_close(dfd as u64);
+            return Err((b"mmap dio", page));
+        }
+        // SAFETY: `page` is a freshly mapped 4 KiB RW anonymous page.
+        let slice = unsafe { core::slice::from_raw_parts_mut(page as *mut u8, 4096) };
+        slice.fill(0xa5);
+        let mut before_dio = RUsage::filled(0);
+        let _ = sys_getrusage(RUSAGE_SELF, &mut before_dio);
+        let dw = sys_pwrite64(dfd as i32, &*slice, 0);
+        let mut after_dio = RUsage::filled(0);
+        let _ = sys_getrusage(RUSAGE_SELF, &mut after_dio);
+        // SAFETY: unmapping the private 4 KiB buffer allocated above.
+        let _ = unsafe { sys_munmap(page as u64, 4096) };
+        let _ = sys_close(dfd as u64);
+        if dw != 4096 {
+            return Err((b"pwrite dio", dw));
+        }
+        let d_dio = after_dio.rest[IDX_OUBLOCK] - before_dio.rest[IDX_OUBLOCK];
+        if d_dio < 8 {
+            return Err((b"dio oublock", d_dio));
+        }
+        Ok(())
+    })();
+
+    let _ = sys_unlink(FILE);
+    let _ = sys_umount2(MNT, 0);
+    let _ = sys_rmdir(MNT);
+
+    match ok {
+        Ok(()) => pass(b"GETRUSAGE_OUBLOCK"),
+        Err((msg, val)) => {
+            print(b"GETRUSAGE_OUBLOCK:FAIL ");
+            print(msg);
+            fail_num(b" ", val);
+        }
+    }
 }
