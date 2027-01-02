@@ -331,18 +331,20 @@ impl Memblock {
         if !self.can_resize {
             return false;
         }
-        // If growing `memory` or `nomap`, ensure `reserved` can record the new
-        // array allocation first without overflowing.
+        let (old_cap, n, old_size) = {
+            let s = self.set_mut(which);
+            (s.cap, s.n, s.dyn_size)
+        };
+        // If growing `memory` or `nomap`, ensure `reserved` has room to record
+        // the new allocation (and split a merged range when freeing `old_size`)
+        // without overflowing.
+        let need_slots = 1 + usize::from(old_size != 0);
         if which != SetKind::Reserved
-            && self.reserved.n == self.reserved.cap
+            && self.reserved.n + need_slots > self.reserved.cap
             && !self.double_array(SetKind::Reserved)
         {
             return false;
         }
-        let (old_cap, n) = {
-            let s = self.set_mut(which);
-            (s.cap, s.n)
-        };
         let Some(new_cap) = old_cap.checked_mul(2) else {
             return false;
         };

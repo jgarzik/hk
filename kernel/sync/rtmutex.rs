@@ -56,6 +56,10 @@ pub struct TaskPiState {
     /// `task_struct::pi_state_list`), drained by `futex::exit_pi_state_list`.
     pub(crate) pi_state_list:
         PtrList<crate::task::futex::PiOwnerAdapter, Arc<crate::task::futex::FutexPiState>>,
+    /// Set by `futex::exit_pi_state_list` once `pi_state_list` is drained so
+    /// concurrent PI contenders cannot attach a new `FutexPiState` to a task
+    /// whose PI exit already finished.
+    pub(crate) exited: bool,
 }
 
 // SAFETY: `TaskPiState` is exclusively accessed while holding `Task::pi_lock`.
@@ -68,11 +72,12 @@ impl TaskPiState {
             pi_blocked_on: None,
             pi_waiters: List::new(),
             pi_state_list: PtrList::new(),
+            exited: false,
         }
     }
 
     /// Top priority among all waiters boosting this task, or [`NO_PI_BOOST`].
-    fn top_prio(&self) -> u8 {
+    pub(crate) fn top_prio(&self) -> u8 {
         self.pi_waiters.front().map_or(NO_PI_BOOST, |p| {
             // SAFETY: `p` is a live waiter linked on `self.pi_waiters` under
             // the owning task's `pi_lock`.
@@ -374,6 +379,29 @@ impl RtMutex {
             Self::finish_deboost_chain(owner);
         }
         true
+    }
+
+    /// Inspect who would receive ownership on unlock by `expected_owner`
+    /// without mutating lock state. Used by `futex_unlock_pi` (with `hb.lock`
+    /// held) to update `*uaddr` before committing `unlock_to_next`.
+    ///
+    /// Returns `Err(())` if `expected_owner` is not the current owner,
+    /// `Ok(None)` if no waiters are queued, or `Ok(Some((top_waiter_task, has_more_waiters)))`.
+    pub fn peek_unlock(&self, expected_owner: &Task) -> Result<Option<(TaskRef, bool)>, ()> {
+        let lg = self.wait_lock.lock();
+        let Some(cur_owner) = lg.owner.as_ref() else {
+            return Err(());
+        };
+        if !core::ptr::eq(&raw const **cur_owner, expected_owner) {
+            return Err(());
+        }
+        let Some(top_ptr) = lg.waiters.front() else {
+            return Ok(None);
+        };
+        // SAFETY: `top_ptr` is linked on `lg.waiters` under `wait_lock`.
+        let top = unsafe { &*top_ptr };
+        let has_more = lg.waiters.len() > 1;
+        Ok(Some((top.task.clone(), has_more)))
     }
 
     /// Release ownership held by `expected_owner`, handing the lock directly to

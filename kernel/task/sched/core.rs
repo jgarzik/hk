@@ -2050,8 +2050,20 @@ pub fn set_task_nice(t: &Task, nice: i32) -> KernelResult<()> {
 /// may preempt; the running one reschedules, so the next pick sees the
 /// change
 fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
-    let _pi = p.pi_lock.lock();
-    change_class_locked(p, &_pi, f);
+    let pi = p.pi_lock.lock();
+    let top = pi.top_prio();
+    change_class_locked(p, &pi, |se| {
+        f(se);
+        // Re-clamp active PI boost against the updated `normal_prio` so
+        // lowering priority while holding a contended RtMutex never drops
+        // below its highest-priority waiter.
+        let clamped = if top < se.normal_prio() {
+            top
+        } else {
+            entity::NO_PI_BOOST
+        };
+        se.set_pi_prio(clamped);
+    });
 }
 
 /// Apply priority-inheritance boost `new_pi_prio` (or `NO_PI_BOOST` to clear)

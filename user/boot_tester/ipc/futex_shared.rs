@@ -488,7 +488,6 @@ extern "C" fn wop_waiter2(_: u64) -> ! {
 fn wake_op_test() {
     const NAME: &[u8] = b"FUTEX_WAKE_OP";
     const ENOSYS: i64 = -38;
-    const EINVAL: i64 = -22;
     const EFAULT: i64 = -14;
 
     WOP_U1.store(0, Ordering::SeqCst);
@@ -550,7 +549,8 @@ fn wake_op_test() {
         sleep_ms(10);
     }
 
-    // 3. Error cases: unknown op -> ENOSYS, shift out of range -> EINVAL, RO uaddr2 -> EFAULT.
+    // 3. Error & edge cases: unknown op/cmp -> ENOSYS, out-of-range shift
+    //    masks to 5 bits (Linux `oparg &= 31`), RO uaddr2 -> EFAULT.
     let r_nosys = sys_futex_requeue(
         &WOP_U1,
         FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
@@ -559,7 +559,16 @@ fn wake_op_test() {
         &WOP_U2,
         futex_wake_op_arg(7, 0, FUTEX_OP_CMP_EQ, 0),
     );
-    let r_inval = sys_futex_requeue(
+    let r_nosys_cmp = sys_futex_requeue(
+        &WOP_U1,
+        FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
+        1,
+        1,
+        &WOP_U2,
+        futex_wake_op_arg(FUTEX_OP_ADD, 0, 6, 0),
+    );
+    WOP_U2.store(0, Ordering::SeqCst);
+    let r_shift = sys_futex_requeue(
         &WOP_U1,
         FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
         1,
@@ -567,6 +576,7 @@ fn wake_op_test() {
         &WOP_U2,
         futex_wake_op_arg(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 32, FUTEX_OP_CMP_EQ, 0),
     );
+    let v_shift = WOP_U2.load(Ordering::SeqCst);
     let ro = Map::new(PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     let r_ro = match &ro {
         Ok(m) => sys_futex_requeue(
@@ -590,7 +600,9 @@ fn wake_op_test() {
         && WOP_W1_DONE.load(Ordering::SeqCst) == 1
         && WOP_W2_DONE.load(Ordering::SeqCst) == 1
         && r_nosys == ENOSYS
-        && r_inval == EINVAL
+        && r_nosys_cmp == ENOSYS
+        && r_shift == 0
+        && v_shift == 1
         && r_ro == EFAULT;
     verdict(
         NAME,
@@ -670,9 +682,10 @@ extern "C" fn priv_key_waiter(_: u64) -> ! {
     sys_exit(0)
 }
 
-/// MAP_PRIVATE file-backed shared futex is keyed by (inode, offset) before
-/// CoW (woken by MAP_SHARED of the same file) and switches to (mm, addr)
-/// after CoW (no longer woken by MAP_SHARED).
+/// Read-only `MAP_PRIVATE` file-backed shared futex is keyed by
+/// `(inode, offset)` (woken by `MAP_SHARED` of the same file), while a
+/// writable/CoW'd `MAP_PRIVATE` mapping switches to `(mm, addr)` (no longer
+/// woken by `MAP_SHARED`; Linux `get_futex_key` tries `FOLL_WRITE` first).
 fn map_private_file_key() {
     const NAME: &[u8] = b"FUTEX_MAP_PRIVATE_FILE";
     let path = c"/tmp/futex_priv_file";
@@ -680,37 +693,59 @@ fn map_private_file_key() {
     if fd < 0 || sys_ftruncate(fd as i32, PAGE as i64) != 0 {
         return verdict(NAME, false, fd);
     }
-    let priv_map = map(MAP_PRIVATE, fd as i32);
+    let priv_ro = Map::new(PAGE, PROT_READ, MAP_PRIVATE, fd as i32, 0);
+    let priv_rw = map(MAP_PRIVATE, fd as i32);
     let shared_map = map(MAP_SHARED, fd as i32);
     sys_close(fd as u64);
     sys_unlink(path);
-    let (Ok(priv_map), Ok(shared_map)) = (priv_map, shared_map) else {
+    let (Ok(priv_ro), Ok(priv_rw), Ok(shared_map)) = (priv_ro, priv_rw, shared_map) else {
         return verdict(NAME, false, -1);
     };
 
-    ALIAS.set(priv_map);
-    // 1. Before CoW: MAP_SHARED wake wakes MAP_PRIVATE waiter.
+    // Populate the file's page-cache page before MAP_PRIVATE faults it in:
+    // on tmpfs, reading a sparse ftruncate hole maps ZERO_PAGE rather than a
+    // page-cache page, which Linux keys by mm instead of inode.
+    shared_map.word(0).store(0, Ordering::SeqCst);
+    ALIAS.set(priv_ro);
+    // 1. RO MAP_PRIVATE (un-CoW'd): MAP_SHARED wake wakes MAP_PRIVATE waiter.
     PRIV_KEY_EXP.store(0, Ordering::SeqCst);
     PRIV_KEY_RES.store(u32::MAX, Ordering::SeqCst);
-    let ok1 = spawn(priv_key_waiter, 0)
-        && wake_shared(shared_map.word(0)) == 1
-        && join()
-        && PRIV_KEY_RES.load(Ordering::SeqCst) == 0;
+    let spawned1 = spawn(priv_key_waiter, 0);
+    let w1 = if spawned1 {
+        wake_shared(shared_map.word(0))
+    } else {
+        0
+    };
+    if spawned1 && w1 != 1 {
+        // Ensure the waiter wakes before joining so THREAD is never left live.
+        let _ = sys_futex(ALIAS.get().word(0), FUTEX_WAKE, 1, None, None, 0);
+    }
+    let j1 = spawned1 && join();
+    let ok1 = spawned1 && w1 == 1 && j1 && PRIV_KEY_RES.load(Ordering::SeqCst) == 0;
+    if j1 {
+        // SAFETY: helper thread 1 has exited.
+        drop(unsafe { ALIAS.take() });
+    }
 
-    // 2. Trigger CoW on MAP_PRIVATE page, then verify MAP_SHARED no longer wakes it.
-    ALIAS.get().word(0).store(1, Ordering::SeqCst);
-    PRIV_KEY_EXP.store(1, Ordering::SeqCst);
-    PRIV_KEY_RES.store(u32::MAX, Ordering::SeqCst);
-    let spawned2 = spawn(priv_key_waiter, 0);
-    sleep_ms(30);
-    let w_shared = sys_futex(shared_map.word(0), FUTEX_WAKE, 1, None, None, 0);
-    let w_priv = wake_shared(ALIAS.get().word(0));
-    let j2 = join();
-    let ok2 =
-        spawned2 && w_shared == 0 && w_priv == 1 && j2 && PRIV_KEY_RES.load(Ordering::SeqCst) == 0;
+    // 2. Writable/CoW'd MAP_PRIVATE: MAP_SHARED must no longer wake it.
+    let (w_shared, w_priv, ok2, j2) = if j1 {
+        priv_rw.word(0).store(1, Ordering::SeqCst);
+        ALIAS.set(priv_rw);
+        PRIV_KEY_EXP.store(1, Ordering::SeqCst);
+        PRIV_KEY_RES.store(u32::MAX, Ordering::SeqCst);
+        let spawned2 = spawn(priv_key_waiter, 0);
+        sleep_ms(30);
+        let ws = sys_futex(shared_map.word(0), FUTEX_WAKE, 1, None, None, 0);
+        let wp = wake_shared(ALIAS.get().word(0));
+        let j2 = spawned2 && join();
+        let ok2 = spawned2 && ws == 0 && wp == 1 && j2 && PRIV_KEY_RES.load(Ordering::SeqCst) == 0;
+        (ws, wp, ok2, j2)
+    } else {
+        (-1, -1, false, false)
+    };
 
-    if j2 {
-        // SAFETY: both helper threads have exited.
+    if j1 && j2 {
+        // SAFETY: helper thread 2 has exited.
         drop(unsafe { ALIAS.take() });
     }
     verdict(NAME, ok1 && ok2, w_shared * 10 + w_priv);

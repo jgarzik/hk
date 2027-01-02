@@ -54,7 +54,7 @@ pub fn group_rusage_counters(
     sig: Option<&crate::signal::SignalStruct>,
 ) -> RusageCounters {
     let mut c = sig.map_or_default(|s| s.dead_rusage(table));
-    for t in table.iter().filter(|t| t.task.pid == pid) {
+    for t in table.threads(pid) {
         c.accumulate(task_rusage_counters(t.task));
     }
     c

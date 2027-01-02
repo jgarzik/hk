@@ -101,6 +101,10 @@ pub mod pf {
     /// files) does not wait on its behalf, e.g. no SO_LINGER wait in
     /// TCP close
     pub const EXITING: u32 = 0x0000_0004;
+    /// PI and robust futex exit cleanup finished (Linux PF_EXITPIDONE):
+    /// contending PI waiters must treat the owner as dead (`ESRCH`) rather
+    /// than yielding while waiting for exit cleanup.
+    pub const EXITPIDONE: u32 = 0x0000_0008;
     /// A real-uid change left the task over RLIMIT_NPROC: its next
     /// execve rechecks (Linux PF_NPROC_EXCEEDED)
     pub const NPROC_EXCEEDED: u32 = 0x0000_1000;

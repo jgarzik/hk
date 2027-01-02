@@ -1,8 +1,8 @@
-# Omitting the page-cache frame check for MAP_PRIVATE file futexes leaves
-# CoW'd private pages keyed by (inode, offset) so MAP_SHARED still wakes them.
+# Omitting the !vma.is_shared() check for MAP_PRIVATE file futexes leaves
+# writable/CoW'd private pages keyed by (inode, offset) so MAP_SHARED wakes them.
 scenario: x86_64
 mode: r1
 fails: FUTEX_MAP_PRIVATE_FILE
 file: kernel/task/futex.rs
-replace:                 if !crate::mm::cache::filemap::is_cached_frame(inode.i_mapping(), page_index, pa) {
-with:                 if false && !crate::mm::cache::filemap::is_cached_frame(inode.i_mapping(), page_index, pa) {
+replace:     if !vma.is_shared() {
+with:     if false && !vma.is_shared() {
