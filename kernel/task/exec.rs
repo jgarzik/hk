@@ -618,8 +618,9 @@ struct ExecIdentity {
     creds_raised: bool,
     /// Personality bits cleared on set-id/cap-gaining exec
     per_clear: u32,
-    /// Staged credentials to publish under `exec_update_lock`
-    cred: Option<Arc<crate::task::Cred>>,
+    /// Staged credentials published unconditionally under `exec_update_lock`
+    /// (matching Linux `commit_creds(bprm->cred)`).
+    cred: Arc<crate::task::Cred>,
 }
 
 /// The new image's identity, decided before the point of no return and
@@ -651,7 +652,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
         secure: staged.secure,
         creds_raised: staged.creds_raised,
         per_clear: staged.per_clear,
-        cred: staged.changed.then_some(staged.cred),
+        cred: staged.cred,
     }
 }
 
@@ -764,6 +765,14 @@ fn exec_file(
     // Point of no return (Linux begin_new_exec): failures below kill the
     // process instead of returning to the old image.
     let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
+
+    // Linux checks RLIMIT_AS via may_expand_vm in setup_arg_pages / elf_map
+    // after begin_new_exec (point of no return): exceeding RLIMIT_AS is
+    // fatal (SIGSEGV).
+    if !loaded.mm.mmap_read().may_expand(0, 0) {
+        exec_fatal();
+        return Err(KernelError::OutOfMemory);
+    }
 
     // exec_replace_image never returns: free everything owned here first.
     let LoadedExec {
@@ -1261,10 +1270,8 @@ fn exec_replace_image(
             a.set_comm(ident.name);
             a.set_mm(Some(mm))
         };
-        if let Some(cred) = ident.cred {
-            // SAFETY: the task itself, under cred_guard and exec_update
-            unsafe { me.set_cred(cred) };
-        }
+        // SAFETY: the task itself, under cred_guard and exec_update
+        unsafe { me.set_cred(ident.cred) };
         old
     });
 

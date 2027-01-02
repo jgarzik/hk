@@ -848,7 +848,7 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // (Linux do_exit: io_uring_files_cancel, which runs the task's
         // callbacks as it waits)
         crate::io::io_uring::task_cancel(false);
-        crate::task::task_work::task_work_run();
+        crate::task::task_work::exit_signal_task_work();
         // PF_EXITING, set under the group lock and Task.sig, then the
         // group signals this thread would have taken go to another
         // (Linux exit_signals)

@@ -312,9 +312,10 @@ pub fn do_signal(regs: &UserFrame) {
     const EINTR: u64 = KernelError::Interrupted.sysret() as u64;
 
     let me = crate::task::current::current();
-    // Queued callbacks run before any signal (Linux get_signal)
+    // Queued signal callbacks run before any signal (Linux get_signal);
+    // Twa::Resume callbacks (deferred fput/mntput) wait for user return.
     if me.has_tif(crate::task::tif::NOTIFY_SIGNAL) {
-        crate::task::task_work::task_work_run();
+        crate::task::task_work::task_work_run_signal();
     }
     let err = regs.ret() as i64;
     let restart = syscall_restarting(regs);

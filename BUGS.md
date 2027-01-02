@@ -386,7 +386,6 @@ Missing:
   (Linux gup_must_unshare).
 - shmdt needs the address an attachment starts at (Linux also finds a
   piece moved by mremap); SHM_EXEC is ignored.
-- exec does not check RLIMIT_AS for the new image and stack (`task/exec.rs`): Linux maps each segment with vm_mmap, whose may_expand_vm makes an image past the limit fail the exec (fatal past the point of no return); hk counts them in total_vm but runs the image.
 
 ## NUMA gaps
 
@@ -441,7 +440,7 @@ without it).
 `ru_nivcsw` are 0. The tasks count faults already; what is missing is the
 sum over a process's ended threads and its reaped children (Linux
 signal->min_flt, signal->cmin_flt, ..).
-## Process accounting, kcmp and capget gaps
+## Process accounting and kcmp gaps
 
 - **acct(2) records** (`task/acct.rs`, `write_record`, `get_task_info`):
   `ac_mem` and `ac_tty` are 0. Linux fill_ac writes the process's
@@ -450,9 +449,6 @@ signal->min_flt, signal->cmin_flt, ..).
 - **kcmp(KCMP_EPOLL_TFD)** (`task/kcmp.rs`, `sys_kcmp`) is EOPNOTSUPP;
   Linux kcmp_epoll_target compares the file an epoll instance watches
   for a descriptor with a file of the other task.
-- **capget of another process** (`task/cred.rs`, `sys_capget`) is ESRCH
-  for any pid but the caller's; Linux cap_get_target_pid reads the
-  named task's capabilities under RCU.
 
 
 ## AF_PACKET gaps
@@ -621,19 +617,6 @@ operations, as Linux has them:
   ->open): FD_NSFS_ROOT is accepted as a mount fd, but nothing there
   decodes.
 - pidfs (FD_PIDFS_ROOT is EBADF: pidfds are anonymous inodes).
-
-## `linkat(AT_EMPTY_PATH)` compares credentials by value
-
-**Location**: `task/cred.rs` (`Cred`), `fs/namei/mod.rs` (`may_linkat_empty`)
-
-Although `Cred` is refcounted (`Arc<Cred>`) with `prepare_creds`/
-`commit_creds`, `may_linkat_empty` compares `f_cred` with the caller's creds
-by value (`*file.f_cred == *c`) rather than by pointer identity, and fork's
-`copy_creds` shares the `Arc<Cred>` rather than allocating a distinct object.
-So an fd inherited across fork by a same-uid child, or passed between
-same-cred processes, can be linked on hk without `CAP_DAC_READ_SEARCH`; Linux
-gives `ENOENT`. The capability is checked in the caller's namespace (Linux:
-the opener's `user_ns`); hk has one user namespace.
 
 ## SysV IPC gaps
 
@@ -1125,19 +1108,6 @@ exec maps PT_LOAD segments from the page cache, except a static PIE
 with no interpreter (hk relocates it in the kernel, so its pages are
 private copies; Linux applies no relocations at all) and the partial
 last page and bss of each segment (copied).
-
-## Deferred file release gaps
-
-**Location**: `fs/file.rs` (`FileRef`, `fput`), `task/task_work.rs`,
-`signal/send.rs` (`signal_pending_run_work`)
-
-- Queued releases run inside futex and nanosleep sleeps when
-  TIF_NOTIFY_SIGNAL is set (`signal_pending_run_work` runs task_work
-  there); Linux runs TWA_RESUME work only on the return to user mode
-  (and io_uring's own waits).
-- Between the io_uring cancel and `exit_task_work` the task_work list
-  is still open: a late io_uring callback's TIF_NOTIFY_SIGNAL can
-  interrupt sleeps in that part of exit.
 
 ## Scheduler gaps (deviations from Linux)
 

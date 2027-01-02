@@ -12,8 +12,8 @@ use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
 use hk_syscall::{
     _LINUX_CAPABILITY_VERSION_3, CAP_SYS_ADMIN, CAP_SYS_BOOT, CapUserData, CapUserHeader,
-    LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC2, sys_capget, sys_capset, sys_exit, sys_fork,
-    sys_reboot_ret, sys_wait4,
+    LINUX_REBOOT_CMD_POWER_OFF, LINUX_REBOOT_MAGIC2, sys_capget, sys_capset, sys_close, sys_exit,
+    sys_fork, sys_pipe2, sys_read, sys_reboot_ret, sys_wait4, sys_write,
 };
 
 /// Run all capabilities tests
@@ -21,6 +21,7 @@ pub fn run_tests() {
     test_capget_self();
     test_capget_pid_zero();
     test_capget_invalid_version();
+    test_capget_other_pid();
     test_capset_drop_cap();
     test_capset_restore_fails();
     test_reboot_needs_cap();
@@ -228,5 +229,63 @@ fn test_capset_restore_fails() {
         pass(b"CAPSET_RESTORE");
     } else {
         fail_num(b"CAPSET_RESTORE:FAIL: capset returned ", ret);
+    }
+}
+
+/// Test capget() reading another live process's capabilities and returning
+/// -ESRCH for a nonexistent PID.
+fn test_capget_other_pid() {
+    const ESRCH: i64 = -3;
+    let mut ready = [0i32; 2];
+    let mut done = [0i32; 2];
+    if sys_pipe2(&mut ready, 0) != 0 || sys_pipe2(&mut done, 0) != 0 {
+        println(b"CAPGET_OTHER_PID:FAIL pipe2");
+        return;
+    }
+    let pid = sys_fork();
+    if pid < 0 {
+        println(b"CAPGET_OTHER_PID:FAIL fork");
+        return;
+    }
+    if pid == 0 {
+        sys_close(ready[0] as u64);
+        sys_close(done[1] as u64);
+        let ok = drop_cap(CAP_SYS_ADMIN);
+        let b = [u8::from(ok)];
+        let _ = sys_write(ready[1] as u64, &b);
+        let mut ack = [0u8; 1];
+        let _ = sys_read(done[0] as u64, &mut ack);
+        sys_exit(0);
+    }
+    sys_close(ready[1] as u64);
+    sys_close(done[0] as u64);
+    let mut b = [0u8; 1];
+    let _ = sys_read(ready[0] as u64, &mut b);
+
+    let mut hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: pid as i32,
+    };
+    let mut data = [CapUserData::default(); 2];
+    let r_other = sys_capget(&mut hdr, Some(&mut data));
+
+    let _ = sys_write(done[1] as u64, &[1u8]);
+    sys_close(ready[0] as u64);
+    sys_close(done[1] as u64);
+    let mut wstatus = 0i32;
+    sys_wait4(pid, Some(&mut wstatus), 0, None);
+
+    let mut dead_hdr = CapUserHeader {
+        version: _LINUX_CAPABILITY_VERSION_3,
+        pid: 999_999,
+    };
+    let mut dead_data = [CapUserData::default(); 2];
+    let r_dead = sys_capget(&mut dead_hdr, Some(&mut dead_data));
+
+    let cap_mask = 1u32 << CAP_SYS_ADMIN;
+    if b[0] == 1 && r_other == 0 && (data[0].effective & cap_mask) == 0 && r_dead == ESRCH {
+        pass(b"CAPGET_OTHER_PID");
+    } else {
+        fail_num(b"CAPGET_OTHER_PID:FAIL r_other=", r_other);
     }
 }

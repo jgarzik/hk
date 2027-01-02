@@ -32,7 +32,7 @@ pub fn signal_pending_run_work() -> bool {
     let me = crate::task::current::current();
     if me.has_tif(tif::NOTIFY_SIGNAL) && !me.sigpending() {
         crate::task::sched::set_current_state(crate::task::sched::SleepState::Running);
-        crate::task::task_work::task_work_run();
+        crate::task::task_work::task_work_run_signal();
     }
     me.sigpending()
 }

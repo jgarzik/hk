@@ -54,6 +54,7 @@ pub fn run_tests() {
     symlinks();
     empty_path();
     empty_nocap();
+    empty_fork_cred();
     empty_unlinked();
     race_unlink();
     for p in [F, G, S, R, E].iter().chain(NAMES.iter()) {
@@ -178,6 +179,48 @@ fn empty_nocap() {
     sys_close(fd as u64);
     let ok = status == 0 && st(NAMES[3], true).0 == ENOENT;
     verdict(b"LINKAT_EMPTY_PATH_NOCAP", ok, i64::from(status));
+}
+
+/// Without CAP_DAC_READ_SEARCH, a child that inherited an fd across fork()
+/// has a distinct Cred object even with identical credential values, so
+/// linkat(AT_EMPTY_PATH) must fail with ENOENT (Linux pointer identity).
+fn empty_fork_cred() {
+    let want_own = if linux_at_least(6, 10) { 0 } else { ENOENT };
+    let pid = sys_fork();
+    if pid == 0 {
+        if !drop_dac_read_search() {
+            sys_exit(2);
+        }
+        let own = sys_open(F, O_RDONLY, 0) as i32;
+        if own < 0 {
+            sys_exit(3);
+        }
+        let self_r = link(own, c"", NAMES[5], EMPTY);
+        sys_unlink(NAMES[5]);
+        if self_r != want_own {
+            sys_close(own as u64);
+            sys_exit(4);
+        }
+        let child = sys_fork();
+        if child < 0 {
+            sys_close(own as u64);
+            sys_exit(5);
+        }
+        if child == 0 {
+            // Same uid/gid/caps values as opener, but new Cred from fork().
+            let r = link(own, c"", NAMES[5], EMPTY);
+            sys_unlink(NAMES[5]);
+            sys_exit(if r == ENOENT { 0 } else { 6 });
+        }
+        let mut cst = 0i32;
+        sys_wait4(child, Some(&mut cst), 0, None);
+        sys_close(own as u64);
+        sys_exit(if cst == 0 { 0 } else { 7 });
+    }
+    let mut status = 0i32;
+    sys_wait4(pid, Some(&mut status), 0, None);
+    let ok = status == 0 && st(NAMES[5], true).0 == ENOENT;
+    verdict(b"LINKAT_EMPTY_PATH_FORK_CRED", ok, i64::from(status));
 }
 
 /// An open but unlinked file stays unlinked

@@ -298,15 +298,13 @@ pub fn capable(cap: Cap) -> bool {
 /// ADDR_COMPAT_LAYOUT | MMAP_PAGE_ZERO`)
 const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
 
-/// Creds staged for the new image: the creds its auxv and identity
-/// report, the allocation to publish in `exec_replace_image` (None when
-/// they are identical to the caller's), whether the exec is secure
-/// (`bprm->secureexec`, AT_SECURE), whether effective/fs ids or
-/// permitted caps changed (`commit_creds` dumpability / pdeath_signal
-/// trigger), and personality bits to clear (`bprm->per_clear`)
+/// Creds staged for the new image: the fresh credential object published
+/// in `exec_replace_image` (matching Linux `commit_creds(bprm->cred)`),
+/// whether the exec is secure (`bprm->secureexec`, AT_SECURE), whether
+/// effective/fs ids or permitted caps changed (`commit_creds` dumpability /
+/// pdeath_signal trigger), and personality bits to clear (`bprm->per_clear`)
 pub(super) struct ExecCreds {
     pub(super) cred: Arc<Cred>,
-    pub(super) changed: bool,
     pub(super) secure: bool,
     pub(super) creds_raised: bool,
     pub(super) per_clear: u32,
@@ -391,7 +389,7 @@ pub(super) fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCr
     let fcaps = read_exec_privs(file, no_new_privs, &ns, &mut new, &mut per_clear)?;
 
     // Linux `cap_bprm_creds_from_file` (runs unconditionally on every exec)
-    let (secure, creds_raised, changed) = with_current_cred(|old| -> KernelResult<_> {
+    let (secure, creds_raised) = with_current_cred(|old| -> KernelResult<_> {
         new.cap_permitted = CAP_EMPTY_SET;
         let mut effective = false;
         let mut has_fcap = false;
@@ -470,12 +468,10 @@ pub(super) fn exec_creds(file: &File, unsafe_share: bool) -> KernelResult<ExecCr
             || old.fsuid != new.fsuid
             || old.fsgid != new.fsgid
             || !new.cap_permitted.is_subset(&old.cap_permitted);
-        let changed = *new != *old;
-        Ok((secure, creds_raised, changed))
+        Ok((secure, creds_raised))
     })?;
     Ok(ExecCreds {
         cred: new.into_arc(),
-        changed,
         secure,
         creds_raised,
         per_clear,
