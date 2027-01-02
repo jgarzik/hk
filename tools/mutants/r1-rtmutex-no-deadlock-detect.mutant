@@ -1,0 +1,8 @@
+# Passing `detect_deadlock = false` to adjust_prio_chain disables transitive
+# PI lock cycle detection (A -> L2 -> B -> L1 -> A) instead of returning EDEADLK.
+scenario: host
+filter: sync::rtmutex::tests::rt_mutex_deadlock_detection_direct_and_transitive
+fails: rt_mutex_deadlock_detection_direct_and_transitive
+file: kernel/sync/rtmutex.rs
+replace:         adjust_prio_chain(owner, Some(self), Some(waiter), detect_deadlock)
+with:         adjust_prio_chain(owner, Some(self), Some(waiter), false)

@@ -1,0 +1,8 @@
+# Omitting FUTEX_OWNER_DIED when handing off a PI futex on owner exit hides
+# inconsistent mutex state from the recovering waiter.
+scenario: x86_64
+mode: r1
+fails: FUTEX_PI_OWNER_DIED
+file: kernel/task/futex.rs
+replace:                         | FUTEX_OWNER_DIED
+with:                         | 0

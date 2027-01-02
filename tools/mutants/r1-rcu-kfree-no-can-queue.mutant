@@ -1,0 +1,8 @@
+# Skipping the !can_queue() immediate-drop fallback in kfree_rcu leaks
+# deferred objects onto an unpolled RDP queue before RCU threads exist.
+scenario: host
+filter: sync::rcu::tests::kfree_and_put_rcu_drop_immediately_without_queueing
+fails: kfree_and_put_rcu_drop_immediately_without_queueing
+file: kernel/sync/rcu.rs
+replace:     if !can_queue() {
+with:     if false && !can_queue() {

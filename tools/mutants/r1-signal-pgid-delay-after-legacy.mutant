@@ -1,0 +1,8 @@
+# Skipping ForkDelay recording on Pgid signals drops multiprocess signals
+# for children being forked concurrently when a legacy signal is already pending.
+scenario: host
+filter: signal::send::tests::pgid_send_records_fork_delay_even_when_legacy_pending
+fails: pgid_send_records_fork_delay_even_when_legacy_pending
+file: kernel/signal/send.rs
+replace:                 if to.ty == PidType::Pgid {
+with:                 if false && to.ty == PidType::Pgid {

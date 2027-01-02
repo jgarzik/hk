@@ -1,0 +1,8 @@
+# Checking signal_pending_state before timeout == 0 in WaitQueue::wait_ctx
+# violates Linux wait_event_interruptible_timeout(0) returning 0 on timeout.
+scenario: host
+filter: sync::waitqueue::link_tests::wait_ctx_zero_timeout_returns_zero
+fails: wait_ctx_zero_timeout_returns_zero
+file: kernel/sync/waitqueue.rs
+replace:         if timeout == 0 {
+with:         if false && timeout == 0 {
