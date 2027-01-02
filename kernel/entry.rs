@@ -81,13 +81,22 @@ pub fn exit_to_user_mode(regs: &UserFrame) {
     crate::arch::ptrace::exit_to_user();
 }
 
+/// Whether the syscall body ran or was skipped by ptrace/seccomp/fork.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyscallExit {
+    /// Syscall dispatch ran and may return `-ERESTART*`.
+    Ran,
+    /// Syscall was skipped (or returning from fork); never trigger `-ERESTART*`.
+    Skipped,
+}
+
 /// The return from a syscall (Linux syscall_exit_to_user_mode), with
 /// interrupts on: the syscall's signal work first (a signal, a temporary
 /// mask to restore, or an -ERESTART* code to rewind even with no signal,
 /// as Linux arch_do_signal_or_restart does), then the common work with
 /// interrupts off. Returns with them off. The common case takes no
 /// lock: only the thread flags and the result register are read.
-pub fn syscall_exit_to_user_mode(regs: &UserFrame) {
+pub fn syscall_exit_to_user_mode(regs: &UserFrame, exit: SyscallExit) {
     let me = crate::task::current::current();
     let mut flags = me.thread_flags.load(Ordering::Acquire);
     if flags & tif::SYSCALL_TRACE != 0 {
@@ -95,6 +104,9 @@ pub fn syscall_exit_to_user_mode(regs: &UserFrame) {
         crate::task::ptrace::ptrace_report_syscall(false);
         // A signal may have arrived during the ptrace stop.
         flags = me.thread_flags.load(Ordering::Acquire);
+    }
+    if exit == SyscallExit::Skipped {
+        regs.forget_syscall();
     }
     if (flags & SIGNAL_WORK) != 0 || crate::signal::syscall_restarting(regs) {
         crate::signal::do_signal(regs);

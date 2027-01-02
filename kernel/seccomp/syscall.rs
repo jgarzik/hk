@@ -5,7 +5,7 @@
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 
-use super::filter::{SeccompFilter, SockFprog, create_filter_from_user, read_fprog};
+use super::filter::{SeccompFilter, SockFprog, prepare_filter_from_user, read_fprog};
 use super::{
     SECCOMP_FILTER_FLAG_LOG, SECCOMP_FILTER_FLAG_SPEC_ALLOW, SECCOMP_FILTER_FLAG_TSYNC,
     SECCOMP_FILTER_FLAG_TSYNC_ESRCH, SECCOMP_GET_ACTION_AVAIL, SECCOMP_GET_NOTIF_SIZES,
@@ -40,7 +40,8 @@ pub fn sys_seccomp(op: u64, flags: u64, args: u64) -> KernelResult<i64> {
                 return Err(KernelError::InvalidArgument);
             }
             let tsync = f & SECCOMP_FILTER_FLAG_TSYNC != 0;
-            let r = set_seccomp_filter(UserPtr::new(args), tsync)?;
+            let log = f & SECCOMP_FILTER_FLAG_LOG != 0;
+            let r = set_seccomp_filter(UserPtr::new(args), tsync, log)?;
             // Linux seccomp_set_mode_filter: a thread TSYNC cannot
             // cover is ESRCH, not its tid, with TSYNC_ESRCH
             if r > 0 && f & SECCOMP_FILTER_FLAG_TSYNC_ESRCH != 0 {
@@ -90,7 +91,7 @@ fn set_seccomp_strict() -> KernelResult<()> {
 /// Enable FILTER seccomp mode with a BPF program; `tsync` puts it on
 /// every thread of the group (Linux SECCOMP_FILTER_FLAG_TSYNC): 0, or
 /// with TSYNC the tid of a thread that cannot take it
-fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i64> {
+fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool, log: bool) -> KernelResult<i64> {
     let cur = crate::task::current::current();
     let tid = cur.tid();
 
@@ -98,11 +99,15 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
     // caller's privilege (Linux seccomp_prepare_user_filter, then
     // seccomp_prepare_filter): EFAULT for a NULL program, EINVAL for an
     // empty or too long one, then EACCES without no_new_privs or
-    // CAP_SYS_ADMIN
+    // CAP_SYS_ADMIN.
     let prog = read_fprog(fprog.addr())?;
     if !cur.no_new_privs() && !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
         return Err(KernelError::PermissionDenied);
     }
+
+    // Capture, validate, and convert the user instruction array once
+    // before acquiring CredGuard or entering the TSYNC retry loop.
+    let prepared = prepare_filter_from_user(&prog)?;
 
     // TSYNC holds the group's cred_guard (Linux: killable) so no exec
     // changes the threads meanwhile
@@ -112,21 +117,29 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         None
     };
 
-    // The filter stacks on the thread's current one. It is built from
-    // user memory without holding siglock, so another thread's TSYNC may
-    // replace the current one meanwhile: then build again on that one,
-    // never dropping it (Linux installs under sighand->siglock).
+    // The filter stacks on the thread's current one. It is built without
+    // holding siglock, so another thread's TSYNC may replace the current
+    // one meanwhile: then attach again on that one, reusing `prepared`
+    // without re-reading user memory (Linux installs under sighand->siglock).
     loop {
         let existing_filter = {
             let rcu = crate::sync::rcu::read_lock();
             let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
+            let mode = cur.seccomp_mode();
+            if mode != SECCOMP_MODE_DISABLED && mode != SECCOMP_MODE_FILTER {
+                return Err(KernelError::InvalidArgument);
+            }
             // SAFETY: `g` is `cur`'s `siglock`.
             unsafe { cur.seccomp_filter.clone_locked(&g) }
         };
-        let new_filter = create_filter_from_user(&prog, existing_filter.clone())?;
+        let new_filter = SeccompFilter::attach(&prepared, existing_filter.clone(), log)?;
 
         let rcu = crate::sync::rcu::read_lock();
         let g = crate::signal::lock_task_sighand(&cur, &rcu).ok_or(KernelError::NoProcess)?;
+        let cur_mode = cur.seccomp_mode();
+        if cur_mode != SECCOMP_MODE_DISABLED && cur_mode != SECCOMP_MODE_FILTER {
+            return Err(KernelError::InvalidArgument);
+        }
         let expected_ptr = existing_filter
             .as_deref()
             .map_or(core::ptr::null(), core::ptr::from_ref);
@@ -140,7 +153,8 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
         let nnp = cur.no_new_privs();
         if tsync && let Some(group) = cur.signal() {
             // Linux seccomp_can_sync_threads: every other live thread's
-            // filter is ours or one ours stacks on; else that thread's tid.
+            // filter is ours or one ours stacks on; else that thread's tid
+            // in the caller's PID namespace (ESRCH if not visible).
             // Exiting threads have PF_EXITING set under this same siglock.
             for t in group.threads(&g) {
                 if t.tid() == tid || t.has_flag(crate::task::pf::EXITING) {
@@ -153,9 +167,13 @@ fn set_seccomp_filter(fprog: UserPtr<SockFprog>, tsync: bool) -> KernelResult<i6
                 let ok = (mode == SECCOMP_MODE_DISABLED || mode == SECCOMP_MODE_FILTER)
                     && SeccompFilter::is_ancestor_of(t_filter, existing_filter.as_deref());
                 if !ok {
+                    let vnr = t.pid_nr_ns(cur.pid_ns(), &rcu);
                     // `return` drops the iterator, `g`, and `rcu` before
                     // dropping `new_filter` (reverse declaration order).
-                    return Ok(t.tid() as i64);
+                    if vnr == 0 {
+                        return Err(KernelError::NoProcess);
+                    }
+                    return Ok(i64::from(vnr));
                 }
             }
         }
@@ -235,9 +253,9 @@ pub fn prctl_get_seccomp() -> i64 {
 /// prctl(PR_SET_SECCOMP) handler: `mode` is SECCOMP_MODE_STRICT or
 /// SECCOMP_MODE_FILTER, `filter` the program of the latter
 pub fn prctl_set_seccomp(mode: u64, filter: UserPtr<SockFprog>) -> KernelResult<i64> {
-    match mode as u8 {
-        SECCOMP_MODE_STRICT => set_seccomp_strict().map(|()| 0),
-        SECCOMP_MODE_FILTER => set_seccomp_filter(filter, false),
+    match mode {
+        m if m == u64::from(SECCOMP_MODE_STRICT) => set_seccomp_strict().map(|()| 0),
+        m if m == u64::from(SECCOMP_MODE_FILTER) => set_seccomp_filter(filter, false, false),
         _ => Err(KernelError::InvalidArgument),
     }
 }

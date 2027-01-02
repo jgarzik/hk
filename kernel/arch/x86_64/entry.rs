@@ -109,16 +109,21 @@ pub unsafe extern "C" fn syscall_entry() {
 /// off again on return; true if the return may use SYSRET
 extern "C" fn do_syscall_64(regs: &crate::arch::UserFrame) -> bool {
     crate::arch::x86_64::interrupts::enable();
-    if let crate::entry::SyscallAction::Run(nr) = crate::entry::syscall_enter_from_user_mode(regs) {
+    let exit = if let crate::entry::SyscallAction::Run(nr) =
+        crate::entry::syscall_enter_from_user_mode(regs)
+    {
         let [a0, a1, a2, a3, a4, a5] = regs.syscall_args();
         let ret = super::syscall::x86_64_syscall_dispatch(nr, a0, a1, a2, a3, a4, a5);
         regs.set_ret(ret);
-    }
+        crate::entry::SyscallExit::Ran
+    } else {
+        crate::entry::SyscallExit::Skipped
+    };
     // Signals, -ERESTART* rules, rescheduling before returning to user
     // space (they may redirect the frame to a handler or back up over
     // the syscall instruction; rt_sigreturn restored a whole user
     // context, orig_ax -1, and is not restarted); interrupts off after
-    crate::entry::syscall_exit_to_user_mode(regs);
+    crate::entry::syscall_exit_to_user_mode(regs, exit);
     // SAFETY: sysret_ok only reads the registers
     unsafe { regs.with(|r| sysret_ok(r)) }
 }

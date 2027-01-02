@@ -21,17 +21,16 @@ pub const MINSIGSTKSZ: usize = 2048;
 /// The RELATIVE relocation type (Linux R_X86_64_RELATIVE)
 pub const R_RELATIVE: u32 = 8;
 
-/// The syscalls seccomp strict mode allows: read, write, exit,
-/// exit_group, rt_sigreturn (Linux __NR_seccomp_*; an int, like the
-/// number seccomp checks)
-pub const SECCOMP_STRICT: [i32; 5] = {
+/// The syscalls seccomp strict mode allows: read, write, _exit,
+/// rt_sigreturn (Linux mode1_syscalls / __NR_seccomp_*; an int, like
+/// the number seccomp checks)
+pub const SECCOMP_STRICT: [i32; 4] = {
     use crate::syscall::{Sys, x86_nr_of};
     // Syscall numbers fit an int
     [
         x86_nr_of(Sys::Read) as i32,
         x86_nr_of(Sys::Write) as i32,
         x86_nr_of(Sys::Exit) as i32,
-        x86_nr_of(Sys::ExitGroup) as i32,
         super::syscall::SYS_RT_SIGRETURN as i32,
     ]
 };

@@ -813,22 +813,26 @@ pub fn lock_sighand_in<'a>(
     t.sighand.protected(table).map(SigGuard::lock)
 }
 
-/// /proc's view of task `t`'s signal state under TASKLIST (`table`):
-/// blocked, private and group pending masks, in a ptrace stop, in a
-/// group stop (Linux task_sig, task_state: under lock_task_sighand);
-/// none once released
+/// /proc's view of task `t`'s signal and seccomp filter count under
+/// TASKLIST (`table`): blocked, private and group pending masks, in a
+/// ptrace stop, in a group stop, and stacked seccomp filter count
+/// (Linux task_sig, task_state: under lock_task_sighand); none once
+/// released
 pub fn proc_sig(
     table: &crate::task::tasklist::GlobalTaskTable,
     t: &Task,
-) -> (u64, u64, u64, bool, bool) {
-    lock_sighand_in(t, table).map_or((0, 0, 0, false, false), |g| {
+) -> (u64, u64, u64, bool, bool, u32) {
+    lock_sighand_in(t, table).map_or((0, 0, 0, false, false, 0), |g| {
         let s = sig_of(t, &g);
+        // SAFETY: `g` is `t`'s `siglock` acquired via `lock_sighand_in`.
+        let filters = unsafe { t.seccomp_filter.borrow_locked(&g) }.map_or(0, |f| f.depth());
         (
             s.blocked.0,
             s.pending.signal.0,
             shared_signal(&g, t).0,
             s.traced(),
             s.jobctl & jobctl::STOPPED != 0,
+            filters,
         )
     })
 }

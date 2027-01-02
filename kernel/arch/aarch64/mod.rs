@@ -119,8 +119,8 @@ impl crate::arch::UserRegs for Aarch64TrapFrame {
         self.syscallno = NO_SYSCALL;
     }
 
-    /// ELR back over the `svc`, x0 back to its value at entry (x8 still
-    /// holds the number; Linux regs[0] = orig_x0, pc -= 4)
+    /// x0 back to its value at entry (x8 still holds the number;
+    /// Linux arch/arm64/include/asm/syscall.h `syscall_rollback`)
     fn syscall_rollback(&mut self) {
         self.x[0] = self.orig_x0;
     }

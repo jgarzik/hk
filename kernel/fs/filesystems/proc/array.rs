@@ -84,6 +84,7 @@ struct Snap {
     tracer: Pid,
     no_new_privs: bool,
     seccomp: u8,
+    seccomp_filters: u32,
     blocked: u64,
     pending: u64,
     /// The group's pending set (Linux task_sig: shared_pending)
@@ -130,7 +131,8 @@ fn snap(task: &Task, ns: &PidNamespace) -> Option<Box<Snap>> {
         let a = t.task.task_lock();
         (a.comm(), a.fs().cloned(), a.files().cloned())
     };
-    let (blocked, pending, shared, traced, stopped) = crate::signal::proc_sig(&table, t.task);
+    let (blocked, pending, shared, traced, stopped, seccomp_filters) =
+        crate::signal::proc_sig(&table, t.task);
     // The whole thread group's CPU time (Linux do_task_stat with whole:
     // thread_group_cputime_adjusted)
     let (utime, stime) = crate::task::sched::cputime::thread_group_cputime_adjusted(&table, pid);
@@ -179,6 +181,7 @@ fn snap(task: &Task, ns: &PidNamespace) -> Option<Box<Snap>> {
         tracer,
         no_new_privs: t.task.no_new_privs(),
         seccomp: t.task.seccomp_mode(),
+        seccomp_filters,
         blocked,
         pending,
         shared,
@@ -350,7 +353,11 @@ pub fn gen_status(t: &TaskRef, ns: &PidNamespace, o: &mut SeqBuf) -> Result<(), 
     hex_line(o, "CapBnd", c.cap_bset.0);
     hex_line(o, "CapAmb", c.cap_ambient.0);
     let _ = writeln!(o, "NoNewPrivs:\t{}", u8::from(s.no_new_privs));
-    let _ = writeln!(o, "Seccomp:\t{}\nSeccomp_filters:\t0", s.seccomp);
+    let _ = writeln!(
+        o,
+        "Seccomp:\t{}\nSeccomp_filters:\t{}",
+        s.seccomp, s.seccomp_filters
+    );
     let _ = writeln!(o, "Speculation_Store_Bypass:\tunknown");
     let _ = writeln!(o, "SpeculationIndirectBranch:\tunknown");
     let n = crate::cpu::nr_cpu_ids();
@@ -662,6 +669,7 @@ mod tests {
             tracer: 0,
             no_new_privs: false,
             seccomp: 0,
+            seccomp_filters: 0,
             blocked: 1 << 1,
             pending: 0,
             shared: 0,

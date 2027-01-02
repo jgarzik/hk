@@ -548,8 +548,7 @@ No leases (F_SETLEASE).
 **Location**: `seccomp/`
 
 No user notification (SECCOMP_RET_USER_NOTIF; FLAG_NEW_LISTENER and
-FLAG_WAIT_KILLABLE_RECV are EINVAL), and nothing is logged for RET_LOG
-or FLAG_LOG.
+FLAG_WAIT_KILLABLE_RECV are EINVAL).
 
 ## AF_UNIX gaps
 
