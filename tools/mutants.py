@@ -4,7 +4,7 @@
 Each file in `tools/mutants/*.mutant` describes one deliberate break:
 
     # Why this break matters.
-    scenario: x86_64        # host | x86_64 | aarch64
+    scenario: x86_64        # host | x86_64 | aarch64 (a module: host only)
     fails: MOV_SS_DB        # test name token or `scenario`
     file: kernel/arch/x86_64/entry.rs
     replace: idt_stub!(exception_handler_1, 1, 0, db_common);
@@ -70,7 +70,15 @@ def parse(path: Path) -> dict[str, str]:
         raise ValueError(f"{path.name}: replace needs with")
     if fields["scenario"] not in ("host", "x86_64", "aarch64"):
         raise ValueError(f"{path.name}: invalid scenario {fields['scenario']!r}")
+    if in_module(fields) and fields["scenario"] != "host":
+        # It would pass for a mutant that no test catches
+        raise ValueError(f"{path.name}: boots reuse the prebuilt modules")
     return fields
+
+
+def in_module(fields: dict[str, str]) -> bool:
+    """Whether the mutant is in a loadable module."""
+    return fields["file"].startswith("modules/")
 
 
 def mutate(text: str, fields: dict[str, str], name: str) -> str:
@@ -148,7 +156,9 @@ def run_host_mutant(
 ) -> tuple[bool, str]:
     """Run a `scenario: host` mutant via cargo test."""
     test_arch = fields.get("arch", "x86_64")
-    cmd = ["cargo", "test", "-p", "hk-kernel"]
+    # As `make test` runs them
+    area, args = ("modules", "--lib") if in_module(fields) else ("kernel", "-phk-kernel")
+    cmd = ["cargo", "test", args]
     run_env = dict(env)
     if test_arch == "aarch64":
         run_env.pop("QEMU_CPU", None)
@@ -161,7 +171,7 @@ def run_host_mutant(
     if filt:
         cmd.append(filt)
     proc = subprocess.run(
-        cmd, cwd=wt / "kernel", capture_output=True, text=True, env=run_env
+        cmd, cwd=wt / area, capture_output=True, text=True, env=run_env
     )
     out = proc.stdout + "\n" + proc.stderr
     if proc.returncode != 0 and "could not compile" in out:

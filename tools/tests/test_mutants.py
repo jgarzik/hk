@@ -28,6 +28,17 @@ class TestMutants(unittest.TestCase):
             out = mutants.mutate("fn f() {\n    let x = 1;\n}\n", f, "sample")
             self.assertEqual(out, "fn f() {\n    let x = 2;\n}\n")
 
+    def test_boot_mutant_of_a_module_is_refused(self):
+        """Boots reuse the prebuilt modules: nothing would change."""
+        spec = "scenario: {}\nfails: KBD\nfile: modules/a/lib.rs\nremove: x\n"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "module.mutant"
+            p.write_text(spec.format("x86_64"))
+            with self.assertRaises(ValueError):
+                mutants.parse(p)
+            p.write_text(spec.format("host"))
+            self.assertEqual(mutants.parse(p)["scenario"], "host")
+
     def test_mutate_remove_occurrence(self):
         fields = {
             "scenario": "x86_64",

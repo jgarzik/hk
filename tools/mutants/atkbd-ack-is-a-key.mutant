@@ -1,6 +1,7 @@
 # The keyboard's answer to a command goes on to the readers as a key.
-scenario: x86_64
-fails: KBD
+scenario: host
+filter: tests::replies_are_no_keys
+fails: replies_are_no_keys
 file: modules/input/atkbd/lib.rs
 replace:         self.awaited = false;
 occurrence: 2
