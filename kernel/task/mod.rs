@@ -262,9 +262,9 @@ pub struct Task {
     /// Woken for the first time (`wake_up_new_task`): from then on only
     /// the task itself changes its owner fields ([`OwnCell`])
     pub started: AtomicBool,
-    /// Serializes the task's wakers (Linux pi_lock): IrqSpinlock, taken
-    /// before its CPU's rq lock (`try_to_wake_up`)
-    pub pi_lock: crate::sync::IrqSpinlock<()>,
+    /// Serializes the task's wakers and PI state (Linux `pi_lock`): IrqSpinlock,
+    /// ordered `RtMutex.wait_lock -> Task.pi_lock -> rq.lock`.
+    pub pi_lock: crate::sync::IrqSpinlock<crate::sync::rtmutex::TaskPiState>,
 
     /// Arch thread state (Linux `thread_struct`): x86-64 emulated IOPL and
     /// user FS/GS bases; arm64 `TPIDR_EL0` and lazy user FP/SIMD state; its
@@ -959,8 +959,8 @@ impl TaskLock<'_> {
 // Distinct `const fn` constructors for each `Task` spinlock so `#[track_caller]`
 // gives every field its own lockdep class (a macro expansion inside `task_literal!`
 // would otherwise collapse all five locks onto the macro's call site).
-const fn new_task_pi_lock() -> crate::sync::IrqSpinlock<()> {
-    crate::sync::IrqSpinlock::new(())
+const fn new_task_pi_lock() -> crate::sync::IrqSpinlock<crate::sync::rtmutex::TaskPiState> {
+    crate::sync::IrqSpinlock::new(crate::sync::rtmutex::TaskPiState::new())
 }
 
 const fn new_task_keyrings_lock() -> crate::sync::Spinlock<crate::keys::keyring::TaskKeyrings> {

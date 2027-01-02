@@ -891,6 +891,16 @@ Wakeups (3.1; any context, under any of the above):
     list is lock-free (pushed under pi_lock). Nothing else is taken
     under pi_lock or an rq lock: no TASKLIST, no allocation.
 
+PI locks (`sync::rtmutex`, 1.4, 3.1):
+    futex hb.lock (Spinlock) → RtMutex.wait_lock (IrqSpinlock)
+    → Task.pi_lock (IrqSpinlock, at most one task at a time)
+    → per-CPU rq lock (IrqSpinlock).
+    Never two RtMutex.wait_locks or two Task.pi_locks simultaneously;
+    transitive PI chain walks (`adjust_prio_chain`) release `Task.pi_lock`
+    before acquiring the next `RtMutex.wait_lock` and re-validate under
+    both locks. `Task.pi_lock` guards `TaskPiState` (`pi_blocked_on`,
+    `pi_waiters`).
+
 Timers (3.3 Timers): Alarm.st → TimerBase.wheel (IrqSpinlock leaf,
     per CPU; callbacks run with it dropped). Owner locks
     (PosixTimer.inner, Timerfd.inner) → HrBase.q (IrqSpinlock leaf, per

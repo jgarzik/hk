@@ -36,12 +36,14 @@ const PRIO_TO_WEIGHT: [u32; 40] = [
     70, 56, 45, 36, 29, 23, 18, 15,
 ];
 
-/// A fair task's weight
+/// A fair task's weight (accounting for PI boost when boosted above normal).
 pub fn weight(se: &SchedEntity) -> u64 {
-    if se.policy() == super::SCHED_IDLE {
+    let boosted = se.pi_prio() < se.normal_prio();
+    if !boosted && se.policy() == super::SCHED_IDLE {
         return WEIGHT_IDLEPRIO;
     }
-    u64::from(PRIO_TO_WEIGHT[(se.nice() + 20).clamp(0, 39) as usize])
+    let nice = if boosted { se.eff_nice() } else { se.nice() };
+    u64::from(PRIO_TO_WEIGHT[(nice + 20).clamp(0, 39) as usize])
 }
 
 /// The base slice in ns (Linux sysctl_sched_base_slice, 0.75 ms scaled

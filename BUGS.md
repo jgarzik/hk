@@ -733,9 +733,8 @@ hub6, where Linux moves the port (uart_change_port).
 
 **Location:** `task/futex.rs`
 
-- **PI futexes** (`FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`, `FUTEX_TRYLOCK_PI`,
-  `FUTEX_UNLOCK_PI`, `FUTEX_WAIT_REQUEUE_PI`, `FUTEX_CMP_REQUEUE_PI`) are
-  missing.
+- **PI requeue ops** (`FUTEX_WAIT_REQUEUE_PI`, `FUTEX_CMP_REQUEUE_PI`) are
+  not implemented.
 - **FUTEX2_MPOL:** MPOL_BIND and MPOL_PREFERRED_MANY policies name no
   node (Linux: their home_node; hk has no set_mempolicy_home_node).
 

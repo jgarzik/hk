@@ -934,7 +934,9 @@ pub fn exit_current(status: Option<i32>) -> ! {
             crate::time::posix_timer::exit_itimers(sig);
         }
 
-        // Clean up robust futex list for exiting task
+        // Release contended PI futexes first (handing off with OWNER_DIED),
+        // then walk the user robust list for uncontended PI and non-PI futexes.
+        crate::task::futex::exit_pi_state_list(&current());
         crate::task::futex::exit_robust_list(&current());
 
         // Handle CLONE_CHILD_CLEARTID: write 0 and wake futex waiters

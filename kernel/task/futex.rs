@@ -33,25 +33,29 @@
 //! sleep
 //! ```
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::marker::PhantomPinned;
 use core::pin::Pin;
-use core::sync::atomic::{AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::signal::restart::{RestartBlock, set_restart};
 use crate::sync::Spinlock;
+use crate::sync::rtmutex::{RtMutex, RtMutexWaiter, UnlockResult};
 use crate::task::Task;
 use crate::task::Tid;
 use crate::task::sched::SleepState;
 use crate::task::sched::wake_q::WakeQ;
+use crate::task::tasklist::TaskRef;
 use crate::time::ClockId;
 use crate::time::hrtimer::{HrClock, WakeReason, sleep_until_woken};
 use crate::time::uapi::LinuxTimespec;
 use crate::uaccess::{UserPtr, get_user};
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::jhash::jhash2;
-use crate::util::list::{CursorMut, Link, List};
+use crate::util::kalloc::try_arc;
+use crate::util::list::{CursorMut, Link, List, PtrList};
 
 // Futex Operation Constants (Linux ABI compatible)
 
@@ -67,10 +71,18 @@ pub mod futex_op {
     pub const FUTEX_CMP_REQUEUE: u32 = 4;
     /// Atomically modify *uaddr2, wake uaddr, conditionally wake uaddr2
     pub const FUTEX_WAKE_OP: u32 = 5;
+    /// Lock a PI futex (absolute CLOCK_REALTIME timeout)
+    pub const FUTEX_LOCK_PI: u32 = 6;
+    /// Unlock a PI futex
+    pub const FUTEX_UNLOCK_PI: u32 = 7;
+    /// Try to lock a PI futex without blocking
+    pub const FUTEX_TRYLOCK_PI: u32 = 8;
     /// Wait with bitset matching
     pub const FUTEX_WAIT_BITSET: u32 = 9;
     /// Wake with bitset matching
     pub const FUTEX_WAKE_BITSET: u32 = 10;
+    /// Lock a PI futex (CLOCK_MONOTONIC unless FUTEX_CLOCK_REALTIME)
+    pub const FUTEX_LOCK_PI2: u32 = 13;
 
     // FUTEX_WAKE_OP operation and comparison codes (Linux uapi/linux/futex.h)
     pub const FUTEX_OP_SET: u32 = 0;
@@ -247,12 +259,12 @@ impl FutexQ {
             let Some(bucket) = (unsafe { b.as_ref() }) else {
                 return false;
             };
-            let mut list = bucket.waiters.lock();
+            let mut bucket_inner = bucket.waiters.lock();
             if self.lock_ptr.load(Ordering::Relaxed) != b {
                 continue;
             }
             // SAFETY: on this bucket (lock_ptr, under its lock)
-            unsafe { list.remove(self) };
+            unsafe { bucket_inner.waiters.remove(self) };
             bucket.dec_waiters();
             self.lock_ptr
                 .store(core::ptr::null_mut(), Ordering::Relaxed);
@@ -291,15 +303,55 @@ fn wake_mark_current(b: &FutexHashBucket, cur: &mut CursorMut<'_, QAdapter>, wq:
 
 // Futex Hash Bucket
 
-/// Hash bucket containing futex waiters (Linux futex_hash_bucket)
+/// Contended PI futex state (Linux `struct futex_pi_state`), linked on its
+/// hash bucket's `pi_states` (under `hb.lock`) and on its current owner's
+/// `TaskPiState::pi_state_list` (under `owner.pi_lock`).
+pub struct FutexPiState {
+    hb_link: Link,
+    owner_link: Link,
+    pi_mutex: Arc<RtMutex>,
+    key: FutexKey,
+    uaddr: u64,
+    /// Set by `exit_pi_state_list` if the dying owner could not update `*uaddr`
+    /// with `FUTEX_OWNER_DIED` under `hb.lock`, so the woken new owner fixes it.
+    owner_died_fixup: AtomicBool,
+}
+
+// SAFETY: `hb_link` is guarded by `hb.lock`, `owner_link` by `owner.pi_lock`,
+// `pi_mutex` is `Sync`, and remaining fields are immutable or atomic.
+unsafe impl Sync for FutexPiState {}
+// SAFETY: all fields are `Send` or lock-protected as above.
+unsafe impl Send for FutexPiState {}
+
+crate::adapter!(PiHbAdapter, FutexPiState, hb_link);
+crate::adapter!(pub(crate) PiOwnerAdapter, FutexPiState, owner_link);
+
+impl FutexPiState {
+    fn try_new(key: FutexKey, uaddr: u64, owner: TaskRef) -> KernelResult<Arc<Self>> {
+        let pi_mutex = RtMutex::try_new_proxy_locked(owner)?;
+        try_arc(Self {
+            hb_link: Link::new(),
+            owner_link: Link::new(),
+            pi_mutex,
+            key,
+            uaddr,
+            owner_died_fixup: AtomicBool::new(false),
+        })
+    }
+}
+
+struct BucketInner {
+    waiters: List<QAdapter>,
+    pi_states: PtrList<PiHbAdapter, Arc<FutexPiState>>,
+}
+
+/// Hash bucket containing futex waiters and PI states (Linux futex_hash_bucket)
 ///
-/// The waiter list is under a plain spin lock (futexes are used from
-/// syscalls only; Linux hb->lock); wakeups go through a WakeQ after it
-/// is dropped. The waiter_count provides a fast-path check to avoid
-/// lock acquisition when there are no waiters.
+/// Protected by a plain spin lock (futexes are used from syscalls only; Linux
+/// `hb->lock`); wakeups go through a `WakeQ` after it is dropped.
 struct FutexHashBucket {
-    /// Queued entries (FIFO)
-    waiters: Spinlock<List<QAdapter>>,
+    /// Queued entries (FIFO) and active PI states
+    waiters: Spinlock<BucketInner>,
     /// Waiter count for fast-path optimization
     waiter_count: AtomicU32,
 }
@@ -308,7 +360,10 @@ impl FutexHashBucket {
     /// Create a new empty hash bucket
     pub const fn new() -> Self {
         Self {
-            waiters: Spinlock::new(List::new()),
+            waiters: Spinlock::new(BucketInner {
+                waiters: List::new(),
+                pi_states: PtrList::new(),
+            }),
             waiter_count: AtomicU32::new(0),
         }
     }
@@ -584,14 +639,14 @@ fn queue_if(
 ) -> KernelResult<()> {
     bucket.inc_waiters();
     core::sync::atomic::fence(Ordering::SeqCst);
-    let mut list = bucket.waiters.lock();
+    let mut inner = bucket.waiters.lock();
     let r = match get_value_locked(uaddr) {
         Ok(v) if v == expected => Ok(()),
         Ok(_) => Err(KernelError::WouldBlock),
         Err(e) => Err(e),
     };
     match r {
-        Ok(()) => q.queue(bucket, &mut list),
+        Ok(()) => q.queue(bucket, &mut inner.waiters),
         Err(_) => bucket.dec_waiters(),
     }
     r
@@ -620,8 +675,8 @@ pub fn futex_wake(uaddr: u64, num_wake: i32, bitset: u32, is_private: bool) -> K
     let mut woken = 0i32;
     let mut to_wake = WakeQ::new();
     {
-        let mut list = bucket.waiters.lock();
-        let mut cur = list.cursor_front_mut();
+        let mut inner = bucket.waiters.lock();
+        let mut cur = inner.waiters.cursor_front_mut();
         while let Some(q) = cur.current() {
             if q.key() == key && q.bitset & bitset != 0 {
                 wake_mark_current(bucket, &mut cur, &mut to_wake);
@@ -681,7 +736,7 @@ fn futex_requeue(
             nr_requeue,
             cmp: cmpval.map(|v| (uaddr, v)),
         };
-        op.run(b1, &mut l, b2, None, &mut to_wake)
+        op.run(b1, &mut l.waiters, b2, None, &mut to_wake)
     } else {
         let (first, second) =
             if core::ptr::from_ref::<FutexHashBucket>(b1) < core::ptr::from_ref(b2) {
@@ -692,9 +747,9 @@ fn futex_requeue(
         let mut g1 = first.waiters.lock();
         let mut g2 = second.waiters.lock();
         let (l1, l2) = if core::ptr::eq(first, b1) {
-            (&mut *g1, &mut *g2)
+            (&mut g1.waiters, &mut g2.waiters)
         } else {
-            (&mut *g2, &mut *g1)
+            (&mut g2.waiters, &mut g1.waiters)
         };
         let op = Requeue {
             key1,
@@ -916,9 +971,9 @@ fn futex_wake_op(
         let attempt = if core::ptr::eq(b1, b2) {
             let mut l = b1.waiters.lock();
             atomic_op_locked(uaddr2, op).map(|old| {
-                let mut n = wake_bucket_locked(b1, &mut l, key1, nr_wake, &mut to_wake);
+                let mut n = wake_bucket_locked(b1, &mut l.waiters, key1, nr_wake, &mut to_wake);
                 if op.matches(old) {
-                    n += wake_bucket_locked(b1, &mut l, key2, nr_wake2, &mut to_wake);
+                    n += wake_bucket_locked(b1, &mut l.waiters, key2, nr_wake2, &mut to_wake);
                 }
                 n
             })
@@ -932,9 +987,9 @@ fn futex_wake_op(
             let mut g1 = first.waiters.lock();
             let mut g2 = second.waiters.lock();
             let (l1, l2) = if core::ptr::eq(first, b1) {
-                (&mut *g1, &mut *g2)
+                (&mut g1.waiters, &mut g2.waiters)
             } else {
-                (&mut *g2, &mut *g1)
+                (&mut g2.waiters, &mut g1.waiters)
             };
             atomic_op_locked(uaddr2, op).map(|old| {
                 let mut n = wake_bucket_locked(b1, l1, key1, nr_wake, &mut to_wake);
@@ -956,6 +1011,496 @@ fn futex_wake_op(
                 key2 = make_key(uaddr2, is_private)?;
             }
             Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+// Priority-Inheritance (PI) Futex Operations
+
+/// Atomic compare-exchange on a user futex word with page faults disabled
+/// (safe to call under `hb.lock`).
+fn cmpxchg_user_u32_locked(uaddr: u64, old: u32, new: u32) -> crate::uaccess::UaccessResult<u32> {
+    crate::uaccess::pagefault_disable();
+    let r = crate::uaccess::cmpxchg_user_u32(uaddr, old, new);
+    crate::uaccess::pagefault_enable();
+    r
+}
+
+/// Attach `ps` to `owner`'s `pi_state_list` under `owner.pi_lock`.
+fn attach_pi_owner(owner: &Task, ps: &Arc<FutexPiState>) {
+    let mut pi = owner.pi_lock.lock();
+    pi.pi_state_list.push_back(ps.clone());
+}
+
+/// Detach `ps` from `owner`'s `pi_state_list` under `owner.pi_lock`, returning
+/// the removed reference to drop outside spinlocks.
+fn detach_pi_owner(owner: &Task, ps: &Arc<FutexPiState>) -> Option<Arc<FutexPiState>> {
+    let mut pi = owner.pi_lock.lock();
+    pi.pi_state_list
+        .remove_first(|item| core::ptr::eq(item, &raw const **ps))
+}
+
+/// Detach `ps` from its hash bucket's `pi_states` list under `hb.lock`.
+fn detach_pi_hb(inner: &mut BucketInner, ps: &Arc<FutexPiState>) -> Option<Arc<FutexPiState>> {
+    inner
+        .pi_states
+        .remove_first(|item| core::ptr::eq(item, &raw const **ps))
+}
+
+/// Clean up a `FutexPiState` that has no remaining waiters on `hb.lock`
+/// (clearing `FUTEX_WAITERS` on `*uaddr` if owned by `owner`). Returns removed
+/// `Arc` references to drop after releasing `hb.lock`.
+fn cleanup_empty_pi_state(
+    inner: &mut BucketInner,
+    ps: &Arc<FutexPiState>,
+    uaddr: u64,
+    owner: Option<&Task>,
+) -> (Option<Arc<FutexPiState>>, Option<Arc<FutexPiState>>) {
+    if ps.pi_mutex.has_waiters() {
+        return (None, None);
+    }
+    if let Some(o) = owner {
+        let ovpid = crate::task::pid::vnr(o.tid());
+        if let Ok(uval) = get_value_locked(uaddr)
+            && (uval & futex_op::FUTEX_TID_MASK) == ovpid
+            && (uval & futex_op::FUTEX_WAITERS) != 0
+        {
+            let _ = cmpxchg_user_u32_locked(uaddr, uval, uval & !futex_op::FUTEX_WAITERS);
+        }
+    }
+    let hb_ref = detach_pi_hb(inner, ps);
+    let owner_ref = owner.and_then(|o| detach_pi_owner(o, ps));
+    (hb_ref, owner_ref)
+}
+
+/// Acquire a PI futex (`FUTEX_LOCK_PI`, `FUTEX_LOCK_PI2`, `FUTEX_TRYLOCK_PI`).
+fn futex_lock_pi(
+    uaddr: u64,
+    deadline_ns: Option<u64>,
+    realtime: bool,
+    trylock: bool,
+    is_private: bool,
+) -> KernelResult<()> {
+    use futex_op::*;
+
+    let mut key = make_key(uaddr, is_private)?;
+    // Pre-fault `uaddr` writable outside bucket locks (reports EFAULT up front).
+    fault_in_user_writeable(uaddr)?;
+
+    let me = crate::task::current::current();
+    let me_ref = crate::task::tasklist::task_ref(&me);
+    let my_vpid = crate::task::pid::vnr(me.tid());
+
+    // Pre-allocate waiter outside `hb.lock` (only needed if contended).
+    let mut prealloc_waiter: Option<Arc<RtMutexWaiter>> = None;
+    let mut prealloc_ps: Option<(u32, TaskRef, Arc<FutexPiState>)> = None;
+
+    enum LockAction {
+        Acquired,
+        NeedFault,
+        NeedYield,
+        NeedAllocPi(u32, TaskRef),
+        Enqueued {
+            ps: Arc<FutexPiState>,
+            waiter: Arc<RtMutexWaiter>,
+            owner: Option<TaskRef>,
+        },
+        Retry,
+    }
+
+    loop {
+        let hb = futex_bucket(&key);
+        let action = {
+            let mut inner = hb.waiters.lock();
+            let Ok(uval) = get_value_locked(uaddr) else {
+                drop(inner);
+                fault_in_user_writeable(uaddr)?;
+                key = make_key(uaddr, is_private)?;
+                continue;
+            };
+
+            let owner_vpid = uval & FUTEX_TID_MASK;
+            if owner_vpid == my_vpid {
+                return Err(KernelError::Deadlock);
+            }
+
+            if owner_vpid == 0 {
+                // Unowned (possibly with FUTEX_OWNER_DIED): acquire directly,
+                // preserving FUTEX_OWNER_DIED for userspace recovery.
+                let newval = (uval & FUTEX_OWNER_DIED) | my_vpid;
+                match cmpxchg_user_u32_locked(uaddr, uval, newval) {
+                    Ok(cur) if cur == uval => LockAction::Acquired,
+                    Ok(_) => LockAction::Retry,
+                    Err(
+                        crate::uaccess::UaccessError::Fault | crate::uaccess::UaccessError::Again,
+                    ) => LockAction::NeedFault,
+                    Err(e) => return Err(e.into()),
+                }
+            } else if trylock {
+                // Contended by another task: trylock fails with EAGAIN.
+                return Err(KernelError::WouldBlock);
+            } else if let Some(ps) = inner.pi_states.find_arc(|p| p.key == key) {
+                // Existing PI state on this bucket: ensure FUTEX_WAITERS is set
+                // and enqueue our waiter atomically under `hb.lock`.
+                if uval & FUTEX_WAITERS == 0 {
+                    match cmpxchg_user_u32_locked(uaddr, uval, uval | FUTEX_WAITERS) {
+                        Ok(cur) if cur == uval => {}
+                        Ok(_) => {
+                            drop(inner);
+                            continue;
+                        }
+                        Err(
+                            crate::uaccess::UaccessError::Fault
+                            | crate::uaccess::UaccessError::Again,
+                        ) => {
+                            drop(inner);
+                            fault_in_user_writeable(uaddr)?;
+                            key = make_key(uaddr, is_private)?;
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                let Some(waiter) = prealloc_waiter.take() else {
+                    drop(inner);
+                    prealloc_waiter = Some(RtMutexWaiter::try_new_unbound(me_ref.clone())?);
+                    continue;
+                };
+                let owner = ps.pi_mutex.enqueue_locked(&waiter)?;
+                LockAction::Enqueued { ps, waiter, owner }
+            } else {
+                // First contender: need a new FutexPiState bound to `owner_vpid`.
+                let ready = prealloc_ps.take().filter(|(vpid, owner, _)| {
+                    *vpid == owner_vpid && !owner.has_flag(crate::task::pf::EXITING)
+                });
+                if let Some((_, owner, ps)) = ready {
+                    let Some(waiter) = prealloc_waiter.take() else {
+                        prealloc_ps = Some((owner_vpid, owner, ps));
+                        drop(inner);
+                        prealloc_waiter = Some(RtMutexWaiter::try_new_unbound(me_ref.clone())?);
+                        continue;
+                    };
+                    if uval & FUTEX_WAITERS == 0 {
+                        match cmpxchg_user_u32_locked(uaddr, uval, uval | FUTEX_WAITERS) {
+                            Ok(cur) if cur == uval => {}
+                            Ok(_) => {
+                                prealloc_ps = Some((owner_vpid, owner, ps));
+                                prealloc_waiter = Some(waiter);
+                                drop(inner);
+                                continue;
+                            }
+                            Err(
+                                crate::uaccess::UaccessError::Fault
+                                | crate::uaccess::UaccessError::Again,
+                            ) => {
+                                prealloc_ps = Some((owner_vpid, owner, ps));
+                                prealloc_waiter = Some(waiter);
+                                drop(inner);
+                                fault_in_user_writeable(uaddr)?;
+                                key = make_key(uaddr, is_private)?;
+                                continue;
+                            }
+                            Err(e) => return Err(e.into()),
+                        }
+                    }
+                    inner.pi_states.push_back(ps.clone());
+                    attach_pi_owner(&owner, &ps);
+                    match ps.pi_mutex.enqueue_locked(&waiter) {
+                        Ok(walk_owner) => LockAction::Enqueued {
+                            ps,
+                            waiter,
+                            owner: walk_owner,
+                        },
+                        Err(e) => {
+                            let d1 = detach_pi_hb(&mut inner, &ps);
+                            let d2 = detach_pi_owner(&owner, &ps);
+                            drop(inner);
+                            drop(d1);
+                            drop(d2);
+                            return Err(e);
+                        }
+                    }
+                } else {
+                    // Look up owner task under RCU.
+                    let owner = {
+                        let rcu = crate::sync::rcu::read_lock();
+                        crate::task::tasklist::vpid_task(u64::from(owner_vpid), &rcu)
+                            .map(crate::task::tasklist::task_ref)
+                    };
+                    match owner {
+                        None => return Err(KernelError::NoProcess),
+                        Some(o) if o.has_flag(crate::task::pf::EXITING) => LockAction::NeedYield,
+                        Some(o) => LockAction::NeedAllocPi(owner_vpid, o),
+                    }
+                }
+            }
+        };
+
+        match action {
+            LockAction::Acquired => return Ok(()),
+            LockAction::Retry => continue,
+            LockAction::NeedFault => {
+                fault_in_user_writeable(uaddr)?;
+                key = make_key(uaddr, is_private)?;
+            }
+            LockAction::NeedYield => crate::task::sched::cond_resched(),
+            LockAction::NeedAllocPi(vpid, owner) => {
+                let ps = FutexPiState::try_new(key, uaddr, owner.clone())?;
+                prealloc_ps = Some((vpid, owner, ps));
+                if prealloc_waiter.is_none() {
+                    prealloc_waiter = Some(RtMutexWaiter::try_new_unbound(me_ref.clone())?);
+                }
+            }
+            LockAction::Enqueued { ps, waiter, owner } => {
+                // Transitive PI boost & cycle detection outside `hb.lock`.
+                if let Some(owner) = owner
+                    && let Err(e) = ps.pi_mutex.finish_enqueue_chain(owner, &waiter, true)
+                {
+                    // Deadlock detected: undo enqueue under `hb.lock`.
+                    let (to_walk, drop1, drop2) = {
+                        let mut inner = hb.waiters.lock();
+                        match ps.pi_mutex.remove_waiter_locked(&waiter) {
+                            None => {
+                                // Ownership was handed to us concurrently (cycle broke).
+                                return Ok(());
+                            }
+                            Some(to_walk) => {
+                                let cur_owner = ps.pi_mutex.owner();
+                                let (d1, d2) = cleanup_empty_pi_state(
+                                    &mut inner,
+                                    &ps,
+                                    uaddr,
+                                    cur_owner.as_deref(),
+                                );
+                                (to_walk, d1, d2)
+                            }
+                        }
+                    };
+                    drop(drop1);
+                    drop(drop2);
+                    if let Some(o) = to_walk {
+                        RtMutex::finish_deboost_chain(o);
+                    }
+                    return Err(e);
+                }
+
+                // Block until granted ownership, timeout, or signal.
+                let why = RtMutex::sleep_waiter(
+                    &waiter,
+                    deadline_ns,
+                    realtime,
+                    SleepState::Interruptible,
+                );
+
+                // Resolve wake outcome under `hb.lock`.
+                let (removed, to_walk, drop1, drop2) = {
+                    let mut inner = hb.waiters.lock();
+                    match ps.pi_mutex.remove_waiter_locked(&waiter) {
+                        None => (false, None, None, None),
+                        Some(to_walk) => {
+                            let cur_owner = ps.pi_mutex.owner();
+                            let (d1, d2) = cleanup_empty_pi_state(
+                                &mut inner,
+                                &ps,
+                                uaddr,
+                                cur_owner.as_deref(),
+                            );
+                            (true, to_walk, d1, d2)
+                        }
+                    }
+                };
+                drop(drop1);
+                drop(drop2);
+                if let Some(o) = to_walk {
+                    RtMutex::finish_deboost_chain(o);
+                }
+
+                if !removed {
+                    // Ownership was handed to us! Apply deferred OWNER_DIED
+                    // fixup if `exit_pi_state_list` faulted while writing `*uaddr`.
+                    if ps.owner_died_fixup.swap(false, Ordering::AcqRel) {
+                        let _ = fault_in_user_writeable(uaddr);
+                        while let Ok(cur) = read_user_u32(uaddr) {
+                            let want = (cur & FUTEX_WAITERS) | FUTEX_OWNER_DIED | my_vpid;
+                            match crate::uaccess::cmpxchg_user_u32(uaddr, cur, want) {
+                                Ok(v) if v == cur => break,
+                                Ok(_) => {}
+                                Err(crate::uaccess::UaccessError::Again) => {
+                                    crate::task::sched::cond_resched();
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+
+                return match why {
+                    WakeReason::Woken => Ok(()),
+                    WakeReason::Timeout => Err(KernelError::TimedOut),
+                    WakeReason::Signal => Err(KernelError::Interrupted),
+                };
+            }
+        }
+    }
+}
+
+/// Unlock a PI futex (`FUTEX_UNLOCK_PI`): verifies ownership, hands off to the
+/// highest-priority waiter (if any) updating `*uaddr` and waking it, or clears
+/// `*uaddr` to 0.
+fn futex_unlock_pi(uaddr: u64, is_private: bool) -> KernelResult<()> {
+    use futex_op::*;
+
+    let mut key = make_key(uaddr, is_private)?;
+    fault_in_user_writeable(uaddr)?;
+
+    let me = crate::task::current::current();
+    let my_vpid = crate::task::pid::vnr(me.tid());
+
+    loop {
+        let hb = futex_bucket(&key);
+        let (wake_task, drop1, drop2, retry_fault) = {
+            let mut inner = hb.waiters.lock();
+            let Ok(uval) = get_value_locked(uaddr) else {
+                drop(inner);
+                fault_in_user_writeable(uaddr)?;
+                key = make_key(uaddr, is_private)?;
+                continue;
+            };
+            if (uval & FUTEX_TID_MASK) != my_vpid {
+                return Err(KernelError::NotPermitted);
+            }
+
+            if let Some(ps) = inner.pi_states.find_arc(|p| p.key == key) {
+                match ps.pi_mutex.unlock_to_next(&me) {
+                    UnlockResult::NotOwner => return Err(KernelError::NotPermitted),
+                    UnlockResult::HandedTo {
+                        new_owner,
+                        has_more_waiters,
+                    } => {
+                        let old_ref = detach_pi_owner(&me, &ps);
+                        let hb_ref = if has_more_waiters {
+                            attach_pi_owner(&new_owner, &ps);
+                            None
+                        } else {
+                            detach_pi_hb(&mut inner, &ps)
+                        };
+                        let new_vpid = crate::task::pid::vnr(new_owner.tid());
+                        let newval = new_vpid | if has_more_waiters { FUTEX_WAITERS } else { 0 };
+                        let _ = cmpxchg_user_u32_locked(uaddr, uval, newval);
+                        (Some(new_owner), old_ref, hb_ref, false)
+                    }
+                    UnlockResult::Unlocked => match cmpxchg_user_u32_locked(uaddr, uval, 0) {
+                        Ok(cur) if cur == uval => {
+                            let old_ref = detach_pi_owner(&me, &ps);
+                            let hb_ref = detach_pi_hb(&mut inner, &ps);
+                            (None, old_ref, hb_ref, false)
+                        }
+                        Ok(_) => (None, None, None, false),
+                        Err(
+                            crate::uaccess::UaccessError::Fault
+                            | crate::uaccess::UaccessError::Again,
+                        ) => (None, None, None, true),
+                        Err(e) => return Err(e.into()),
+                    },
+                }
+            } else {
+                // No kernel PI state (uncontended unlock via syscall).
+                match cmpxchg_user_u32_locked(uaddr, uval, 0) {
+                    Ok(cur) if cur == uval => return Ok(()),
+                    Ok(_) => (None, None, None, false),
+                    Err(
+                        crate::uaccess::UaccessError::Fault | crate::uaccess::UaccessError::Again,
+                    ) => (None, None, None, true),
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        drop(drop1);
+        drop(drop2);
+        if retry_fault {
+            fault_in_user_writeable(uaddr)?;
+            key = make_key(uaddr, is_private)?;
+            continue;
+        }
+        if let Some(t) = wake_task {
+            let _ = crate::task::sched::try_to_wake_up(&t, crate::task::sched::WakeMode::Any);
+            return Ok(());
+        }
+        // Only reached when CAS raced without wakeup: check if unlocked.
+        if let Ok(cur) = read_user_u32(uaddr)
+            && (cur & FUTEX_TID_MASK) != my_vpid
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Release all contended PI futexes still owned by exiting task `me` (Linux
+/// `exit_pi_state_list`), handing each to its highest-priority waiter with
+/// `FUTEX_OWNER_DIED` set in the userspace futex word.
+pub fn exit_pi_state_list(me: &crate::task::Task) {
+    use futex_op::*;
+
+    loop {
+        // Peek one owned `FutexPiState` under `me.pi_lock`, then drop
+        // `me.pi_lock` BEFORE acquiring `hb.lock` (strict lock ordering).
+        let ps = {
+            let pi = me.pi_lock.lock();
+            pi.pi_state_list.find_arc(|_| true)
+        };
+        let Some(ps) = ps else {
+            break;
+        };
+
+        let hb = futex_bucket(&ps.key);
+        let (wake_task, drop1, drop2) = {
+            let mut inner = hb.waiters.lock();
+            match ps.pi_mutex.unlock_on_exit(me) {
+                UnlockResult::NotOwner => {
+                    let old_ref = detach_pi_owner(me, &ps);
+                    (None, old_ref, None)
+                }
+                UnlockResult::HandedTo {
+                    new_owner,
+                    has_more_waiters,
+                } => {
+                    let old_ref = detach_pi_owner(me, &ps);
+                    let hb_ref = if has_more_waiters {
+                        attach_pi_owner(&new_owner, &ps);
+                        None
+                    } else {
+                        detach_pi_hb(&mut inner, &ps)
+                    };
+                    let new_vpid = crate::task::pid::vnr(new_owner.tid());
+                    let newval = new_vpid
+                        | FUTEX_OWNER_DIED
+                        | if has_more_waiters { FUTEX_WAITERS } else { 0 };
+                    let updated = get_value_locked(ps.uaddr)
+                        .ok()
+                        .and_then(|uval| cmpxchg_user_u32_locked(ps.uaddr, uval, newval).ok())
+                        .is_some();
+                    if !updated {
+                        ps.owner_died_fixup.store(true, Ordering::Release);
+                    }
+                    (Some(new_owner), old_ref, hb_ref)
+                }
+                UnlockResult::Unlocked => {
+                    let old_ref = detach_pi_owner(me, &ps);
+                    let hb_ref = detach_pi_hb(&mut inner, &ps);
+                    if let Ok(uval) = get_value_locked(ps.uaddr)
+                        && (uval & FUTEX_TID_MASK) == crate::task::pid::vnr(me.tid())
+                    {
+                        let _ = cmpxchg_user_u32_locked(ps.uaddr, uval, FUTEX_OWNER_DIED);
+                    }
+                    (None, old_ref, hb_ref)
+                }
+            }
+        };
+        drop(drop1);
+        drop(drop2);
+        if let Some(t) = wake_task {
+            let _ = crate::task::sched::try_to_wake_up(&t, crate::task::sched::WakeMode::Any);
         }
     }
 }
@@ -1126,17 +1671,18 @@ pub fn sys_futex(
     // A timeout pointer for the waits, a count for the requeues
     let timeout = UserPtr::<LinuxTimespec>::new(timeout_or_val2);
     // A wait's timeout is read first (Linux sys_futex): relative and on
-    // CLOCK_MONOTONIC for FUTEX_WAIT, absolute for FUTEX_WAIT_BITSET
-    let deadline = match op {
-        FUTEX_WAIT => read_user_timeout(timeout, false, false)?,
-        FUTEX_WAIT_BITSET => read_user_timeout(timeout, true, use_realtime)?,
-        _ => None,
-    };
-    // Only an absolute wait takes a clock (Linux do_futex; the PI
-    // commands that do are not implemented)
-    if use_realtime && op != FUTEX_WAIT_BITSET {
+    // CLOCK_MONOTONIC for FUTEX_WAIT, absolute for FUTEX_WAIT_BITSET /
+    // FUTEX_LOCK_PI (CLOCK_REALTIME) / FUTEX_LOCK_PI2 (CLOCK_MONOTONIC unless
+    // FUTEX_CLOCK_REALTIME).
+    if use_realtime && !matches!(op, FUTEX_WAIT_BITSET | FUTEX_LOCK_PI2) {
         return Err(KernelError::NotImplemented);
     }
+    let deadline = match op {
+        FUTEX_WAIT => read_user_timeout(timeout, false, false)?,
+        FUTEX_WAIT_BITSET | FUTEX_LOCK_PI2 => read_user_timeout(timeout, true, use_realtime)?,
+        FUTEX_LOCK_PI => read_user_timeout(timeout, true, true)?,
+        _ => None,
+    };
 
     match op {
         FUTEX_WAIT => {
@@ -1188,6 +1734,26 @@ pub fn sys_futex(
         FUTEX_WAKE_OP => {
             let nr_wake2 = timeout_or_val2 as i32;
             futex_wake_op(uaddr, uaddr2, val as i32, nr_wake2, val3, is_private)
+        }
+
+        FUTEX_LOCK_PI => {
+            futex_lock_pi(uaddr, deadline, true, false, is_private)?;
+            Ok(0)
+        }
+
+        FUTEX_LOCK_PI2 => {
+            futex_lock_pi(uaddr, deadline, use_realtime, false, is_private)?;
+            Ok(0)
+        }
+
+        FUTEX_TRYLOCK_PI => {
+            futex_lock_pi(uaddr, None, false, true, is_private)?;
+            Ok(0)
+        }
+
+        FUTEX_UNLOCK_PI => {
+            futex_unlock_pi(uaddr, is_private)?;
+            Ok(0)
         }
 
         _ => Err(KernelError::NotImplemented),
