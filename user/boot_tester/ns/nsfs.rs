@@ -596,7 +596,7 @@ fn mountinfo_has(ty: &[u8], inum: u64) -> bool {
 }
 
 /// NS_HARDEN: namespace boundary & permission checks matching Linux:
-/// 1. clone3 rejects CLONE_PARENT|CLONE_NEWPID, CLONE_PARENT|CLONE_NEWUSER,
+/// 1. clone3 rejects CLONE_THREAD with CLONE_NEWPID/CLONE_NEWUSER,
 ///    CSIGNAL bits, CLONE_DETACHED, and unknown high flag bits (EINVAL).
 /// 2. sethostname takes int len: rejects negative len (EINVAL) and ignores
 ///    dirty upper 32 bits of the length register.
@@ -604,12 +604,15 @@ fn mountinfo_has(ty: &[u8], inum: u64) -> bool {
 ///    before unshare(CLONE_NEWUSER) remains bound to init_user_ns (EPERM).
 /// 4. chrooted process cannot create a user namespace (EPERM, CVE-2015-2925).
 fn harden_child() -> u8 {
-    use hk_syscall::{CLONE_PARENT, CloneArgs, SYS_SETHOSTNAME, sys_chroot, sys_clone3, syscall6};
+    use hk_syscall::{
+        CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, CloneArgs, SYS_SETHOSTNAME, sys_chroot, sys_clone3,
+        syscall6,
+    };
     const CLONE_DETACHED: u64 = 0x0040_0000;
     let sz = core::mem::size_of::<CloneArgs<'_>>();
     let bad_flags = [
-        CLONE_PARENT | CLONE_NEWPID,
-        CLONE_PARENT | CLONE_NEWUSER,
+        CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_NEWPID,
+        CLONE_THREAD | CLONE_SIGHAND | CLONE_VM | CLONE_NEWUSER,
         17, // CSIGNAL (SIGCHLD) in flags
         CLONE_DETACHED,
         1u64 << 63,

@@ -706,10 +706,10 @@ fn clone_flags_ok(config: &CloneConfig, me: &Cur) -> KernelResult<()> {
     if flags & CLONE_PARENT != 0 && me.signal().is_some_and(|s| s.unkillable()) {
         return Err(KernelError::InvalidArgument);
     }
-    // Threads and CLONE_PARENT siblings stay in their parent's pid/user
-    // namespaces: reject CLONE_NEWPID or CLONE_NEWUSER, or a pending
+    // A thread stays in its group's pid and user namespaces: reject
+    // CLONE_THREAD with CLONE_NEWPID or CLONE_NEWUSER, or after
     // unshare(CLONE_NEWPID) (Linux copy_process).
-    if flags & (CLONE_THREAD | CLONE_PARENT) != 0 {
+    if flags & CLONE_THREAD != 0 {
         let for_children = me.nsproxy().map(|ns| Arc::as_ptr(ns.pid_ns.passive()));
         let own: *const crate::ns::PidNamespace = me.pid_ns();
         if flags & (CLONE_NEWPID | CLONE_NEWUSER) != 0 || for_children.is_some_and(|p| p != own) {

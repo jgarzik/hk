@@ -519,16 +519,14 @@ fn handle_subtree_control_write(
         };
         let ctrl = ControllerType::from_name(name).ok_or(KernelError::InvalidArgument)?;
         let bit = 1u64 << ctrl as u64;
+        // Linux cgroup_subtree_control_write: last token for a controller wins.
         if on {
             enable_mask |= bit;
+            disable_mask &= !bit;
         } else {
             disable_mask |= bit;
+            enable_mask &= !bit;
         }
-    }
-    // Linux cgroup_subtree_control_write: conflicting +ctrl and -ctrl in one
-    // write is EINVAL.
-    if enable_mask & disable_mask != 0 {
-        return Err(KernelError::InvalidArgument);
     }
 
     let is_root = cgroup.parent().is_none();
@@ -1570,14 +1568,13 @@ mod tests {
             .expect("c effective pids");
         assert!(Arc::ptr_eq(&a_css, &c_eff));
 
-        // Conflicting "+pids -pids" in one write is EINVAL.
+        // "+pids -pids" in one write: last token wins (matches Linux
+        // cgroup_subtree_control_write), leaving pids disabled on `a`.
         {
             let mut hier = CGROUP_MUTEX.lock();
-            assert_eq!(
-                handle_subtree_control_write(&mut hier, &a, b"+pids -pids"),
-                Err(KernelError::InvalidArgument)
-            );
+            handle_subtree_control_write(&mut hier, &a, b"+pids -pids").expect("+pids -pids");
         }
+        assert!(!a.subtree_control_enabled(ControllerType::Pids));
 
         // Root omits CFTYPE_NOT_ON_ROOT files like cgroup.freeze and pids.max.
         assert!(root.kn().find(b"cgroup.freeze").is_none());

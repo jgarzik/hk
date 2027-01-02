@@ -1296,7 +1296,8 @@ fn cgroup_harden() -> i64 {
     }
 
     let step = (|| -> i64 {
-        if write_file(P, b"cgroup.subtree_control", b"+pids -pids") != EINVAL {
+        // "+pids -pids" in one write: last token wins on Linux, leaving pids disabled.
+        if write_file(P, b"cgroup.subtree_control", b"+pids -pids") <= 0 {
             return 2;
         }
         // `c` has no parent-enabled controllers yet -> empty cgroup.controllers
