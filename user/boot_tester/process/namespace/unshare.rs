@@ -15,8 +15,8 @@ use core::ffi::CStr;
 use hk_syscall::{
     CLONE_NEWNET, CLONE_NEWNS, CLONE_NEWPID, CLONE_NEWUSER, CLONE_NEWUTS, O_CREAT, O_RDONLY,
     O_WRONLY, Stat, UtsName, sys_chdir, sys_close, sys_exit, sys_fork, sys_getpid, sys_mkdir,
-    sys_mount, sys_open, sys_pivot_root, sys_sethostname, sys_setns, sys_stat, sys_umount2,
-    sys_uname, sys_unshare, sys_wait4,
+    sys_mount, sys_open, sys_pivot_root, sys_set_tid_address, sys_sethostname, sys_setns, sys_stat,
+    sys_umount2, sys_uname, sys_unshare, sys_wait4,
 };
 
 const EINVAL: i64 = -22;
@@ -32,6 +32,7 @@ pub fn run_tests() {
     test_unshare_newuser();
     in_child(b"PIDNS_ENOSPC", pidns_depth);
     in_child(b"PIDNS_UNSHARE_TWICE", pidns_twice);
+    in_child(b"PIDNS_SET_TID_ADDRESS", pidns_set_tid_address);
     test_unshare_newns();
     test_setns_ebadf();
     test_setns_uts();
@@ -347,6 +348,35 @@ fn test_unshare_newpid() {
             fail_num(b"UNSHARE_NEWPID:FAIL exit_status=", i64::from(exit_status));
         }
     }
+}
+
+/// set_tid_address(2) inside a non-root PID namespace must return the
+/// caller's virtual TID in its own PID namespace (1 for namespace init).
+fn pidns_set_tid_address() -> i32 {
+    if sys_unshare(CLONE_NEWPID) != 0 {
+        return 1;
+    }
+    let pid = sys_fork();
+    if pid < 0 {
+        return 2;
+    }
+    if pid == 0 {
+        static WORD: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+        let my_pid = sys_getpid();
+        let tid = sys_set_tid_address(&WORD);
+        if my_pid != 1 {
+            sys_exit(3);
+        }
+        if tid != my_pid {
+            sys_exit(4);
+        }
+        sys_exit(0);
+    }
+    let mut wstatus: i32 = 0;
+    if sys_wait4(pid, Some(&mut wstatus), 0, None) != pid {
+        return 5;
+    }
+    (wstatus >> 8) & 0xff
 }
 
 /// unshare(CLONE_NEWPID) nested past MAX_PID_NS_LEVEL (32) levels is

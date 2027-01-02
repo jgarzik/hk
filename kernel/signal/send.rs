@@ -525,7 +525,7 @@ fn send_locked(
     to: &Send<'_>,
 ) -> Sent {
     let sig = to.sig;
-    if drops(g, t, state, to) {
+    if ignored_or_exiting(g, t, state, to) {
         return Sent::Dropped;
     }
     let exiting = t.has_flag(crate::task::pf::EXITING);
@@ -537,30 +537,40 @@ fn send_locked(
     let pending = match to.ty {
         PidType::Pid => &mut state.pending,
         PidType::Tgid | PidType::Pgid => match t.signal() {
-            Some(s) => &mut group.insert(s.shared(g)).pending,
+            Some(s) => {
+                let gp = group.insert(s.shared(g));
+                // Let multiprocess signals appear after forks in progress
+                // even when a legacy signal is already pending or RT queue
+                // allocation overflows (Linux __send_signal_locked).
+                if to.ty == PidType::Pgid {
+                    gp.delay(sig);
+                }
+                &mut gp.pending
+            }
             None => return Sent::Dropped,
         },
     };
+    if pending.legacy(sig) {
+        return Sent::Dropped;
+    }
     match to.entry.as_ref().and_then(|e| e.make(sig)) {
         Some(e) => pending.queue(e),
         None if to.info.must_queue(sig) => return Sent::Overflow,
         None => {}
     }
     pending.add(sig);
-    // Let multiprocess signals appear after forks in progress (Linux)
-    if to.ty == PidType::Pgid
-        && let Some(p) = &group
-    {
-        p.delay(sig);
-    }
     Sent::Queued(wants)
 }
 
-/// `to.sig` for task `t` is dropped, `state` its Task.sig's: its own
-/// signal while it exits, ignored, a non-RT signal already pending
-/// where it would go, or a group signal for a task with no group
-/// (Linux task_can_queue_signal, prepare_signal, legacy_queue)
-fn drops(g: &SigGuard<'_>, t: &crate::task::Task, state: &TaskSignalState, to: &Send<'_>) -> bool {
+/// `to.sig` for task `t` is dropped before queueing: its own signal while
+/// it exits, ignored, or protected init (Linux task_can_queue_signal,
+/// prepare_signal).
+fn ignored_or_exiting(
+    g: &SigGuard<'_>,
+    t: &crate::task::Task,
+    state: &TaskSignalState,
+    to: &Send<'_>,
+) -> bool {
     let sig = to.sig;
     if to.ty == PidType::Pid && t.has_flag(crate::task::pf::EXITING) {
         return true;
@@ -568,13 +578,7 @@ fn drops(g: &SigGuard<'_>, t: &crate::task::Task, state: &TaskSignalState, to: &
     // A tracer sees every signal but SIGKILL, an init's too (Linux
     // sig_ignored: t->ptrace before sig_task_ignored)
     let shown = to.traced && sig != SIGKILL;
-    if sig_ignored(state, g, sig, to.traced) || (to.init && !shown && init_ignores(state, g, sig)) {
-        return true;
-    }
-    match to.ty {
-        PidType::Pid => state.pending.legacy(sig),
-        PidType::Tgid | PidType::Pgid => t.signal().is_none_or(|s| s.shared(g).pending.legacy(sig)),
-    }
+    sig_ignored(state, g, sig, to.traced) || (to.init && !shown && init_ignores(state, g, sig))
 }
 
 /// Find a thread to take `sig` just queued for `p` and wake it (Linux
@@ -589,7 +593,7 @@ pub(super) fn complete_signal(
     init: bool,
 ) {
     let chosen = choose(g, p, sig, ty, p_wants, init);
-    deliver(g, p, sig, chosen);
+    deliver(g, sig, chosen);
 }
 
 /// The thread [`choose`] picked for a signal, and whether the signal
@@ -628,12 +632,14 @@ fn choose(
 /// Act on [`choose`]'s choice for `sig` queued for `p`, under its
 /// table's siglock `g`: end the group if decided, mark and wake the
 /// chosen thread
-fn deliver(g: &SigGuard<'_>, p: &Task, sig: Signal, chosen: Option<Chosen>) {
+fn deliver(g: &SigGuard<'_>, sig: Signal, chosen: Option<Chosen>) {
     let Some(Chosen { t: c, kill }) = chosen else {
         return;
     };
     if kill {
-        group_kill(g, p, sig);
+        // Check ptrace on the chosen thread `c`, not the initial target `p`,
+        // so a traced sibling's tracer intercepts fatal signals.
+        group_kill(g, &c, sig);
     }
     use crate::task::sched::WakeMode;
     let mode = if sig == SIGKILL {
@@ -1129,5 +1135,81 @@ fn group_exit_code(status: i32) -> i32 {
             // Lost a race with an exec's start (no siglock): look again
             GroupExit::None => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signal::{SIGUSR1, SigHand, SignalStruct};
+    use crate::task::tasklist::TASKLIST;
+    use crate::task::{Cred, Task, TaskAlloc, TaskInit, TaskInner, TaskKind};
+    use crate::util::cpumask::CpuSet;
+    use alloc::sync::Arc;
+
+    #[test]
+    fn pgid_send_records_fork_delay_even_when_legacy_pending() {
+        let cred = Arc::new(Cred::root());
+        let task = Task::alloc(TaskInit {
+            tid: 100,
+            pid: 100,
+            thread_pid: None,
+            kind: TaskKind::UserProcess,
+            kstack_top: 0,
+            cpu: 0,
+            cpus: CpuSet::all(),
+            cred,
+            mm: None,
+            alloc: TaskAlloc::named(b"sigdelay"),
+            sig: TaskSignalState::new(),
+            inner: TaskInner::new(0),
+        })
+        .expect("Task::alloc");
+        let sighand = Arc::new(SigHand::new());
+        let signal = SignalStruct::alloc().expect("SignalStruct::alloc");
+        {
+            let mut table = TASKLIST.write();
+            let mut g = SigGuard::lock(&sighand);
+            signal.set_owner(&mut table, &mut g, &sighand);
+            task.sig.set_owner(&mut g, &sighand);
+            // Block SIGUSR1 so fork_signals_begin proceeds while legacy
+            // SIGUSR1 is already pending in the group.
+            sig_of(&task, &g).blocked.add(SIGUSR1);
+            signal.shared(&g).pending.add(SIGUSR1);
+            drop(g);
+            task.sighand
+                .replace(Some(sighand.clone()), &mut table)
+                .defer_put();
+            task.set_signal(&signal);
+            drop(table);
+        }
+
+        // Start a concurrent fork delay watcher and send SIGUSR1 to the pgrp.
+        let mut delay =
+            crate::signal::fork_signals_begin(&task, false).expect("fork_signals_begin");
+        let delayed = {
+            let rcu = crate::sync::rcu::read_lock();
+            let g = lock_task_sighand(&task, &rcu).expect("lock_task_sighand");
+            let mut state = sig_of(&task, &g);
+            let info = SendInfo::Kernel;
+            let req = Send {
+                sig: SIGUSR1,
+                init: false,
+                info: &info,
+                ty: PidType::Pgid,
+                traced: false,
+                entry: None,
+            };
+            // Legacy SIGUSR1 is already pending in the group so it returns
+            // Dropped, yet the concurrent fork MUST still record SIGUSR1 in
+            // its ForkDelay.
+            assert!(matches!(
+                send_locked(&g, &task, &mut state, &req),
+                Sent::Dropped
+            ));
+            drop(state);
+            delay.take_locked(&g)
+        };
+        assert!(delayed.contains(SIGUSR1));
     }
 }

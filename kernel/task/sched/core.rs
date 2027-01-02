@@ -479,8 +479,16 @@ impl CpuRunQueue {
     /// Place fair `p`, joining this run queue, by its lag (Linux
     /// place_entity; `initial`: a new task)
     fn place_fair(&mut self, p: &Task, initial: bool) {
+        self.place_fair_with_curr(p, initial, true);
+    }
+
+    /// Place fair `p` using `fair_avg(with_curr)` / `fair_load(with_curr)`.
+    /// Pass `with_curr = false` when `p` itself is currently running and
+    /// transitioning into the fair class so its stale `vruntime` does not
+    /// skew the average.
+    fn place_fair_with_curr(&mut self, p: &Task, initial: bool, with_curr: bool) {
         if p.se.class() == Class::Fair {
-            let (avg, load) = (self.fair_avg(true), self.fair_load(true));
+            let (avg, load) = (self.fair_avg(with_curr), self.fair_load(with_curr));
             self.with_ent(p, |e| super::fair::place(&p.se, e, avg, load, initial));
         }
     }
@@ -1705,9 +1713,14 @@ pub fn sleep_until(
             set_current_state(SleepState::Running);
             return Ok(());
         }
-        if interruptible && crate::signal::signal_pending_run_work() {
+        if interruptible && crate::signal::signal_pending() {
             set_current_state(SleepState::Running);
-            return Err(deadline - now);
+            if crate::signal::signal_pending_run_work() {
+                return Err(deadline - now);
+            }
+            // Only TIF_NOTIFY_SIGNAL task_work ran; loop back to restore
+            // SleepState::Interruptible and re-check the deadline.
+            continue;
         }
         if this_rq().is_none() || current_tid() == 0 {
             set_current_state(SleepState::Running);
@@ -2042,6 +2055,11 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
     let running = core::ptr::eq(rq.curr, pp);
     let queued = p.se.on_rq() && !running && !core::ptr::eq(rq.idle, pp);
     let (old, old_rt, old_prio) = (p.se.class(), p.se.rt_priority(), prio(&p.se));
+    if running {
+        // Account runtime spent under the previous class/weight before
+        // changing parameters (Linux __sched_setscheduler / set_user_nice).
+        rq.update_curr(crate::time::monotonic_ns());
+    }
     f(&p.se);
     let new_prio = prio(&p.se);
     // An rt task whose priority stays keeps its place (sched(7); Linux
@@ -2053,10 +2071,12 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
         // SAFETY: queued on the list of its old class and priority
         unsafe { rq.queue().remove(p, old, old_rt) }
     });
-    // Into the fair class: placed at the average (Linux switched_to_fair)
+    // Into the fair class: placed at the average (Linux switched_to_fair),
+    // excluding `p` itself when running so its stale vruntime cannot drag
+    // down the average.
     if old != Class::Fair && p.se.class() == Class::Fair {
         rq.with_ent(p, |e| e.vlag = 0);
-        rq.place_fair(p, false);
+        rq.place_fair_with_curr(p, false, !running);
     }
     if let Some(raw) = raw {
         // Lowered: the head of its new level, else the tail (Linux

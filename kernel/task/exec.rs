@@ -823,14 +823,18 @@ fn load_exec_image(
     } else {
         0
     };
+    let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
+    let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
+    let interp_map = interp_file.as_ref().filter(|f| maps(f));
+
     let stack = StackSize::new(argv, envp, pathname, staged.secure);
-    check_segments(&elf, base_addr, stack.bottom())?;
+    check_segments(&elf, base_addr, stack.bottom(), exe_map.is_some())?;
     let interp_base = match &interp {
         Some(ie) => interp_base(ie, &elf, base_addr)?,
         None => 0,
     };
     if let Some(ie) = &interp {
-        check_segments(ie, interp_base, stack.bottom())?;
+        check_segments(ie, interp_base, stack.bottom(), interp_map.is_some())?;
     }
     let entry_point = match &interp {
         Some(ie) => ie.entry + interp_base,
@@ -843,9 +847,6 @@ fn load_exec_image(
     new_page_table.copy_kernel_mappings();
     let mm = crate::mm::mm_alloc(new_page_table.root_table_phys())?;
 
-    let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
-    let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
-    let interp_map = interp_file.as_ref().filter(|f| maps(f));
     let (segments_end, args, vmas) = {
         let map = mm.mmap_read();
         let tables = PgTables::new(&mm, &map);
