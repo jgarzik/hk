@@ -410,26 +410,13 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let size = (shm_kernel.segsz as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
     let file = shm_kernel.file.clone();
 
-    // Normalize `shmaddr` (Linux do_shmat): `SHM_RND` rounding `0 < shmaddr <
-    // PAGE_SIZE` down to `0` fails `EINVAL` with `SHM_REMAP`, and otherwise
-    // falls back to kernel address selection.
-    let effective_addr = if shmaddr == 0 {
-        if shmflg & SHM_REMAP != 0 {
-            return Err(einval);
-        }
-        0
-    } else if shmflg & SHM_RND != 0 {
-        let aligned = page_align_down(shmaddr);
-        if aligned == 0 && shmflg & SHM_REMAP != 0 {
-            return Err(einval);
-        }
-        aligned
-    } else if offset_in_page(shmaddr) != 0 {
+    // Linux do_shmat: SHM_REMAP requires a non-zero address (both before and
+    // after SHM_RND rounding down); a non-zero `shmaddr` that rounds down to 0
+    // without SHM_REMAP stays a fixed attach at 0 (rejected with EPERM below
+    // mmap_min_addr unless CAP_SYS_RAWIO).
+    if shmaddr == 0 && shmflg & SHM_REMAP != 0 {
         return Err(einval);
-    } else {
-        shmaddr
-    };
-
+    }
     let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
@@ -439,7 +426,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         .map_err(|_| KernelError::Interrupted)?;
     // SHM_REMAP over something mapped
     let mut remap = false;
-    let (addr, attach) = if effective_addr == 0 {
+    let (addr, attach) = if shmaddr == 0 {
         // RLIMIT_AS, as for any mapping (Linux may_expand_vm)
         if !mm_guard.may_expand(size, 0) {
             return Err(KernelError::OutOfMemory);
@@ -450,7 +437,16 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
         (free, att)
     } else {
-        let aligned = effective_addr;
+        let aligned = if shmflg & SHM_RND != 0 {
+            page_align_down(shmaddr)
+        } else if offset_in_page(shmaddr) != 0 {
+            return Err(einval);
+        } else {
+            shmaddr
+        };
+        if aligned == 0 && shmflg & SHM_REMAP != 0 {
+            return Err(einval);
+        }
         // A user address range (Linux do_shmat / do_mmap MAP_FIXED):
         // EINVAL if it wraps, EPERM below mmap_min_addr, ENOMEM past
         // TASK_SIZE

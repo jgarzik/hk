@@ -85,6 +85,8 @@ pub struct IpcNamespace {
     sem_ids: IpcIds<sem::SemArray>,
     msg_ids: IpcIds<msg::MsgQueue>,
     shm_ids: IpcIds<shm::ShmidKernel>,
+    /// Per-namespace POSIX message queue registry and queue accounting
+    mq: mqueue::MqNamespace,
 
     // Semaphore limits (SEMMSL, SEMMNS, SEMOPM, SEMMNI)
     pub sem_ctls: [i32; 4],
@@ -115,6 +117,7 @@ impl IpcNamespace {
             sem_ids: IpcIds::new(),
             msg_ids: IpcIds::new(),
             shm_ids: IpcIds::new(),
+            mq: mqueue::MqNamespace::new(),
 
             // Semaphore defaults (from Linux)
             sem_ctls: [
@@ -151,6 +154,7 @@ impl IpcNamespace {
             sem_ids: IpcIds::new(),
             msg_ids: IpcIds::new(),
             shm_ids: IpcIds::new(),
+            mq: mqueue::MqNamespace::new(),
             sem_ctls: self.sem_ctls,
             used_sems: AtomicU32::new(0),
             msg_ctlmax: self.msg_ctlmax,
