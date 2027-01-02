@@ -7,7 +7,7 @@
 
 use crate::arch::fpu::{cpus, pin};
 use crate::harness::fail_num;
-use crate::helpers::sleep_ms;
+use crate::helpers::yield_for_us;
 use crate::helpers::{print, println};
 use crate::thread::Thread;
 use core::ffi::CStr;
@@ -248,7 +248,9 @@ fn replaced_while_away(busy: bool) -> i64 {
     for i in 1..=100 {
         put(&vm, p, 2 * i);
         stale += i64::from(read_there() != 2 * i);
-        sleep_ms(1);
+        // Time to fall asleep, but not for the CPU to sleep so deep that it
+        // loses its TLB
+        yield_for_us(i);
         // The frame goes to the second page, and the first gets another
         vm.madvise(p + PAGE, PAGE, MADV_DONTNEED);
         vm.madvise(p, PAGE, MADV_DONTNEED);

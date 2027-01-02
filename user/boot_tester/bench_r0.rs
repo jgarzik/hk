@@ -8,27 +8,14 @@ use core::hint::black_box;
 
 use hk_syscall::Space;
 use hk_syscall::{
-    CLOCK_MONOTONIC, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, Timespec,
-    sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_getpid, sys_mmap, sys_munmap, sys_pipe,
-    sys_read, sys_wait4, sys_write,
+    MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, sys_close, sys_exit, sys_fork, sys_getpid,
+    sys_mmap, sys_munmap, sys_pipe, sys_read, sys_wait4, sys_write,
 };
 
 use crate::arch::fpu::{cpus, pin};
-use crate::helpers::{PAGE, print, print_num, println};
+use crate::helpers::{PAGE, now_ns, print, print_num, println};
 
 const SAMPLES: usize = 31;
-
-#[inline]
-fn mono_ns() -> u64 {
-    let mut ts = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    sys_clock_gettime(CLOCK_MONOTONIC, &mut ts);
-    (ts.tv_sec as u64)
-        .saturating_mul(1_000_000_000)
-        .saturating_add(ts.tv_nsec as u64)
-}
 
 #[inline]
 fn read_cycles() -> u64 {
@@ -85,13 +72,13 @@ fn measure(name: &[u8], batch: u64, ops_per_call: u64, mut f: impl FnMut()) {
     let mut cyc = [0u64; SAMPLES];
     let mut ns = [0u64; SAMPLES];
     for s in 0..SAMPLES {
-        let t0 = mono_ns();
+        let t0 = now_ns() as u64;
         let c0 = read_cycles();
         for _ in 0..batch {
             f();
         }
         let c1 = read_cycles();
-        let t1 = mono_ns();
+        let t1 = now_ns() as u64;
         cyc[s] = c1.wrapping_sub(c0);
         ns[s] = t1.saturating_sub(t0);
     }

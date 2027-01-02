@@ -5,7 +5,8 @@
 //! sleep)
 
 use super::{Ctx, IOCB_CMD_PREAD, IoEvent, Iocb};
-use crate::blk::dio_bench::{line, now_ns};
+use crate::blk::dio_bench::line;
+use crate::helpers::now_ns;
 use crate::uring::dio::Buf;
 
 /// Reads per run

@@ -17,8 +17,8 @@ use hk_syscall::{
     sys_read, sys_unshare, sys_write,
 };
 
-use crate::blk::dio_bench::{now_ns, wanted};
-use crate::helpers::{print, print_num, println, read_file, sleep_ms};
+use crate::blk::dio_bench::wanted;
+use crate::helpers::{now_ns, print, print_num, println, read_file, sleep_ms};
 use crate::net::device::vdev::{create_veth_req, get_link_by_name};
 use crate::net::netlink::rtnl_ack::in_netns;
 use crate::net::nl::*;
