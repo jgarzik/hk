@@ -108,14 +108,32 @@ pub fn set_modules_disabled() {
 /// Sorted physical addresses of all frames belonging to loaded modules whose
 /// direct-map aliases are sealed read-only (used by `swapper::selftest`).
 pub fn direct_ro_frames() -> Vec<u64> {
-    let mut frames = Vec::new();
-    let mods = MODULES.read();
-    for m in mods.iter() {
-        if let Some(r) = &m.mem.text {
-            r.push_direct_ro_frames(&mut frames);
-        }
-        if let Some(r) = &m.mem.rodata {
-            r.push_direct_ro_frames(&mut frames);
+    // Serialize against module load/unload with the sleeping mutex so we can
+    // pre-size `frames` outside the `MODULES` spinlock (zero heap allocation
+    // under `MODULES.read()`).
+    let _guard = MODULE_MUTEX.lock();
+    let count: usize = {
+        let mods = MODULES.read();
+        mods.iter()
+            .map(|m| {
+                m.mem.text.as_ref().map_or(0, |r| r.direct_ro_page_count())
+                    + m.mem
+                        .rodata
+                        .as_ref()
+                        .map_or(0, |r| r.direct_ro_page_count())
+            })
+            .sum()
+    };
+    let mut frames = Vec::with_capacity(count);
+    {
+        let mods = MODULES.read();
+        for m in mods.iter() {
+            if let Some(r) = &m.mem.text {
+                r.push_direct_ro_frames(&mut frames);
+            }
+            if let Some(r) = &m.mem.rodata {
+                r.push_direct_ro_frames(&mut frames);
+            }
         }
     }
     frames.sort_unstable();

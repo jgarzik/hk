@@ -83,8 +83,14 @@ impl ModRegion {
         self.pages * PAGE_SIZE as usize
     }
 
+    /// Number of pages whose direct-map alias this region has sealed read-only.
+    pub fn direct_ro_page_count(&self) -> usize {
+        if self.direct_ro { self.pages } else { 0 }
+    }
+
     /// Append the physical addresses of all frames whose direct-map alias this
-    /// region has sealed read-only.
+    /// region has sealed read-only. Caller must reserve capacity up front if
+    /// calling under a spinlock.
     pub fn push_direct_ro_frames(&self, out: &mut alloc::vec::Vec<u64>) {
         if !self.direct_ro {
             return;
