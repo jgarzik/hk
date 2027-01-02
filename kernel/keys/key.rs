@@ -105,7 +105,7 @@ pub struct Key {
     pub serial: KeySerial,
 
     /// Key type name (e.g., "user", "keyring")
-    pub type_name: String,
+    pub type_name: &'static str,
 
     /// Key description (user-visible identifier)
     pub description: String,
@@ -155,7 +155,7 @@ impl Key {
     ) -> Self {
         Self {
             serial,
-            type_name: String::from(key_type.name()),
+            type_name: key_type.name(),
             description,
             payload: RwSem::new(None),
             uid: AtomicU32::new(uid),
@@ -197,7 +197,8 @@ impl Key {
     pub fn update(&self, data: Vec<u8>) -> Result<(), KernelError> {
         let mut payload = self.payload.write();
         match self.state() {
-            KeyState::Revoked | KeyState::Dead => return Err(KernelError::KeyRevoked),
+            KeyState::Revoked => return Err(KernelError::KeyRevoked),
+            KeyState::Dead => return Err(KernelError::NoKey),
             _ => {}
         }
         // The charge follows the payload's size (Linux user_update ->
@@ -208,24 +209,32 @@ impl Key {
             super::key_user_resize(self.quota_uid.load(Ordering::Relaxed), old, new)?;
             self.quota_bytes.store(new, Ordering::Relaxed);
         }
-        *payload = Some(data);
+        if let Some(mut prev) = payload.replace(data) {
+            zeroize_bytes(&mut prev);
+        }
         self.state
             .store(KeyState::Instantiated as u32, Ordering::Release);
         Ok(())
     }
 
-    /// Copy the key's payload into `dst` without allocating, returning the
-    /// full payload length.
-    pub fn read_payload_into(&self, dst: &mut [u8]) -> usize {
+    /// Copy the key's payload into `dst` under the payload read lock,
+    /// rejecting revoked/dead keys atomically with the read, returning
+    /// `(total_len, bytes_written)`.
+    pub fn read_payload_into(&self, dst: &mut [u8]) -> Result<(usize, usize), KernelError> {
         let payload = self.payload.read();
+        match self.state() {
+            KeyState::Dead => return Err(KernelError::NoKey),
+            KeyState::Revoked => return Err(KernelError::KeyRevoked),
+            _ => {}
+        }
         let Some(data) = payload.as_ref() else {
-            return 0;
+            return Ok((0, 0));
         };
         let len = dst.len().min(data.len());
         if len > 0 {
             dst[..len].copy_from_slice(&data[..len]);
         }
-        data.len()
+        Ok((data.len(), len))
     }
 
     /// Get the key's current state
@@ -243,21 +252,48 @@ impl Key {
         self.state() == KeyState::Revoked
     }
 
-    /// Revoke the key (Linux key_revoke, under key->sem): an
-    /// invalidated key stays dead
-    pub fn revoke(&self) {
-        let _sem = self.payload.write();
-        if self.state() != KeyState::Dead {
-            self.state
-                .store(KeyState::Revoked as u32, Ordering::Release);
+    /// Release payload bytes and return the payload portion of quota while
+    /// holding `self.payload.write()`.
+    fn release_payload_locked(&self, payload: &mut Option<Vec<u8>>) {
+        if let Some(mut prev) = payload.take() {
+            zeroize_bytes(&mut prev);
+        }
+        let old = self.quota_bytes.load(Ordering::Relaxed);
+        let base = self.description.len() + 1;
+        if old > base {
+            let _ = super::key_user_resize(self.quota_uid.load(Ordering::Relaxed), old, base);
+            self.quota_bytes.store(base, Ordering::Relaxed);
         }
     }
 
-    /// Invalidate the key (mark as dead; Linux key_invalidate, under
-    /// key->sem)
+    /// Revoke the key (Linux `key_revoke` + `user_revoke` / `keyring_revoke`):
+    /// an invalidated key stays dead; payload is zeroized and uncharged and
+    /// keyring links are cleared outside `payload.write()`.
+    pub fn revoke(&self) {
+        {
+            let mut payload = self.payload.write();
+            if self.state() != KeyState::Dead {
+                self.state
+                    .store(KeyState::Revoked as u32, Ordering::Release);
+            }
+            self.release_payload_locked(&mut payload);
+        }
+        if self.is_keyring() {
+            let _ = self.keyring_clear();
+        }
+    }
+
+    /// Invalidate the key (mark as dead; Linux `key_invalidate`, under
+    /// `key->sem`), releasing payload and clearing keyring links.
     pub fn invalidate(&self) {
-        let _sem = self.payload.write();
-        self.state.store(KeyState::Dead as u32, Ordering::Release);
+        {
+            let mut payload = self.payload.write();
+            self.state.store(KeyState::Dead as u32, Ordering::Release);
+            self.release_payload_locked(&mut payload);
+        }
+        if self.is_keyring() {
+            let _ = self.keyring_clear();
+        }
     }
 
     /// Check if this key is a keyring
@@ -319,30 +355,52 @@ impl Key {
     /// SEARCH on this keyring, on each nested keyring it enters and on
     /// `key`; all are possessed as it goes, so the possessor bits count.
     pub(crate) fn keyring_finds(&self, key: &Key) -> bool {
-        self.is_keyring()
-            && may(self, true, KEY_NEED_SEARCH)
-            && (self.serial == key.serial
-                || (may(key, true, KEY_NEED_SEARCH)
-                    && self.finds(key.serial, KEYRING_SEARCH_MAX_DEPTH)))
+        if !self.is_keyring() || !may(self, true, KEY_NEED_SEARCH) {
+            return false;
+        }
+        if self.serial == key.serial {
+            return true;
+        }
+        if !may(key, true, KEY_NEED_SEARCH) {
+            return false;
+        }
+        let mut seen = DagMemo::new();
+        self.finds(key.serial, KEYRING_SEARCH_MAX_DEPTH, &mut seen)
+            .unwrap_or(false)
     }
 
     /// `serial` is linked in this keyring, or in a nested one the caller
     /// may search, at most `depth` levels down; a keyring's own links
     /// before its nested keyrings (Linux search_nested_keyrings). Revoked
     /// and invalidated keyrings are never descended into.
-    fn finds(&self, serial: KeySerial, depth: u32) -> bool {
+    fn finds(
+        &self,
+        serial: KeySerial,
+        depth: u32,
+        seen: &mut DagMemo,
+    ) -> Result<bool, KernelError> {
         if !self.is_instantiated() {
-            return false;
+            return Ok(false);
         }
-        let links = self.links();
+        if !seen.visit_at_least(self.serial, depth)? {
+            return Ok(false);
+        }
+        let links = self.try_links()?;
         if links.iter().any(|k| k.serial == serial) {
-            return true;
+            return Ok(true);
         }
-        depth != 0
-            && links
-                .iter()
-                .filter(|k| k.is_keyring() && k.is_instantiated() && may(k, true, KEY_NEED_SEARCH))
-                .any(|k| k.finds(serial, depth - 1))
+        if depth == 0 {
+            return Ok(false);
+        }
+        for k in links
+            .iter()
+            .filter(|k| k.is_keyring() && k.is_instantiated() && may(k, true, KEY_NEED_SEARCH))
+        {
+            if k.finds(serial, depth - 1, seen)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether `serial` is this keyring or reachable from it through
@@ -352,14 +410,25 @@ impl Key {
     /// when `too_deep` (KEYRING_SEARCH_DETECT_TOO_DEEP), else not
     /// searched. Each keyring's own links are matched before any nested
     /// keyring is entered, as Linux search_nested_keyrings does.
-    fn reaches(&self, serial: KeySerial, depth: u32, too_deep: bool) -> Result<bool, KernelError> {
+    fn reaches(
+        &self,
+        serial: KeySerial,
+        depth: u32,
+        too_deep: bool,
+        seen: &mut DagMemo,
+    ) -> Result<bool, KernelError> {
         if self.serial == serial {
             return Ok(true);
         }
         if !self.is_keyring() {
             return Ok(false);
         }
-        let links = self.links();
+        // When `too_deep` is set, a smaller remaining `depth` can trigger ELOOP
+        // even if a larger `depth` succeeded, so memoize exact `(serial, depth)`.
+        if !seen.visit_exact(self.serial, depth)? {
+            return Ok(false);
+        }
+        let links = self.try_links()?;
         if links.iter().any(|k| k.serial == serial) {
             return Ok(true);
         }
@@ -370,20 +439,21 @@ impl Key {
                 }
                 continue;
             }
-            if k.reaches(serial, depth - 1, too_deep)? {
+            if k.reaches(serial, depth - 1, too_deep, seen)? {
                 return Ok(true);
             }
         }
         Ok(false)
     }
 
-    /// The live keys linked in this keyring
-    pub(crate) fn links(&self) -> Vec<Arc<Key>> {
+    /// The live keys linked in this keyring, allocated fallibly.
+    pub(crate) fn try_links(&self) -> Result<Vec<Arc<Key>>, KernelError> {
         let keys = self.keyring_keys.read();
-        keys.iter()
-            .filter(|k| k.state() != KeyState::Dead)
-            .cloned()
-            .collect()
+        let mut out = crate::util::kmem::KVec::try_with_capacity(keys.len())?;
+        for k in keys.iter().filter(|k| k.state() != KeyState::Dead) {
+            out.try_push(k.clone())?;
+        }
+        Ok(out.into_vec())
     }
 
     /// Get the permission mask
@@ -427,9 +497,10 @@ impl Key {
         // each other. Links of keyrings are serialized from the check to
         // the link (Linux keyring_serialise_link_lock), else two links in
         // opposite directions could both pass the check.
-        let _serial = key.is_keyring().then(|| KEYRING_LINK.lock());
+        let serial_guard = key.is_keyring().then(|| KEYRING_LINK.lock());
         if key.is_keyring() {
-            match key.reaches(self.serial, KEYRING_SEARCH_MAX_DEPTH, true) {
+            let mut seen = DagMemo::new();
+            match key.reaches(self.serial, KEYRING_SEARCH_MAX_DEPTH, true, &mut seen) {
                 Ok(false) => {}
                 Ok(true) => return Err(KernelError::Deadlock),
                 Err(e) => return Err(e),
@@ -438,7 +509,17 @@ impl Key {
 
         let displaced = {
             let mut keys = self.keyring_keys.write();
-            if keys.iter().any(|k| k.serial == key.serial) {
+            match self.state() {
+                KeyState::Dead => return Err(KernelError::NoKey),
+                KeyState::Revoked => return Err(KernelError::KeyRevoked),
+                _ => {}
+            }
+            match key.state() {
+                KeyState::Dead => return Err(KernelError::NoKey),
+                KeyState::Revoked => return Err(KernelError::KeyRevoked),
+                _ => {}
+            }
+            if keys.iter().any(|k| Arc::ptr_eq(k, key)) {
                 return Ok(()); // Already linked, success
             }
             // A keyring holds one key of a type and description: the
@@ -457,8 +538,9 @@ impl Key {
                 }
             }
         };
-        // The displaced link's reference goes after the lock (it may be
-        // the last)
+        // Release KEYRING_LINK before dropping `displaced` so KEYRING_LINK
+        // never nests KEY_DATABASE -> KEY_USERS on last-ref drop.
+        drop(serial_guard);
         drop(displaced);
         Ok(())
     }
@@ -495,6 +577,26 @@ impl Key {
         }
     }
 
+    /// Unlink the exact `Arc<Key>` `target` from this keyring (used by
+    /// invalidation so serial reuse can never unlink a newer key).
+    pub fn keyring_remove_ptr(&self, target: &Arc<Key>) -> Result<(), KernelError> {
+        if !self.is_keyring() {
+            return Err(KernelError::NotDirectory);
+        }
+        let gone = {
+            let mut keys = self.keyring_keys.write();
+            let pos = keys.iter().position(|k| Arc::ptr_eq(k, target));
+            pos.map(|i| keys.remove(i))
+        };
+        match gone {
+            Some(k) => {
+                drop(k);
+                Ok(())
+            }
+            None => Err(KernelError::NotFound),
+        }
+    }
+
     /// Unlink every key from this keyring
     pub fn keyring_clear(&self) -> Result<(), KernelError> {
         if !self.is_keyring() {
@@ -506,19 +608,25 @@ impl Key {
     }
 
     /// Write live linked key serials into `dst` (as `i32` native-endian
-    /// bytes) without allocating, returning the full byte length needed.
-    pub fn read_keyring_serials(&self, dst: &mut [u8]) -> usize {
+    /// bytes) in a single read-lock pass, returning `(total_bytes, written_bytes)`.
+    /// Partial reads write as many complete 4-byte serials as fit in `dst`.
+    pub fn read_keyring_serials(&self, dst: &mut [u8]) -> Result<(usize, usize), KernelError> {
         let keys = self.keyring_keys.read();
-        let count = keys.iter().filter(|k| k.state() != KeyState::Dead).count();
-        let needed = count * 4;
-        if !dst.is_empty() && dst.len() >= needed {
-            let mut off = 0;
-            for k in keys.iter().filter(|k| k.state() != KeyState::Dead) {
-                dst[off..off + 4].copy_from_slice(&k.serial.to_ne_bytes());
-                off += 4;
+        match self.state() {
+            KeyState::Dead => return Err(KernelError::NoKey),
+            KeyState::Revoked => return Err(KernelError::KeyRevoked),
+            _ => {}
+        }
+        let mut total = 0usize;
+        let mut written = 0usize;
+        for k in keys.iter().filter(|k| k.state() != KeyState::Dead) {
+            total += 4;
+            if written + 4 <= dst.len() {
+                dst[written..written + 4].copy_from_slice(&k.serial.to_ne_bytes());
+                written += 4;
             }
         }
-        needed
+        Ok((total, written))
     }
 
     /// Search this keyring, held by a reference that is `possessed` or
@@ -544,12 +652,19 @@ impl Key {
         }
         let mut denied = false;
         let mut revoked = false;
+        let mut seen = DagMemo::new();
         let s = Search {
             possessed,
             type_name,
             description,
         };
-        match self.search_depth(&s, KEYRING_SEARCH_MAX_DEPTH, &mut denied, &mut revoked) {
+        match self.search_depth(
+            &s,
+            KEYRING_SEARCH_MAX_DEPTH,
+            &mut denied,
+            &mut revoked,
+            &mut seen,
+        )? {
             Some(key) => Ok(KeyRef { key, possessed }),
             None if revoked => Err(KernelError::KeyRevoked),
             None if denied => Err(KernelError::PermissionDenied),
@@ -565,11 +680,15 @@ impl Key {
         depth: u32,
         denied: &mut bool,
         revoked: &mut bool,
-    ) -> Option<Arc<Key>> {
+        seen: &mut DagMemo,
+    ) -> Result<Option<Arc<Key>>, KernelError> {
         if !self.is_keyring() || !self.is_instantiated() {
-            return None;
+            return Ok(None);
         }
-        let links = self.links();
+        if !seen.visit_at_least(self.serial, depth)? {
+            return Ok(None);
+        }
+        let links = self.try_links()?;
         for key in links
             .iter()
             .filter(|k| k.type_name == s.type_name && k.description == s.description)
@@ -582,19 +701,83 @@ impl Key {
                 continue;
             }
             if may(key, s.possessed, KEY_NEED_SEARCH) {
-                return Some(key.clone());
+                return Ok(Some(key.clone()));
             }
             *denied = true;
         }
         if depth == 0 {
-            return None;
+            return Ok(None);
         }
-        links
-            .iter()
-            .filter(|k| {
-                k.is_keyring() && k.is_instantiated() && may(k, s.possessed, KEY_NEED_SEARCH)
-            })
-            .find_map(|k| k.search_depth(s, depth - 1, denied, revoked))
+        for k in links.iter().filter(|k| {
+            k.is_keyring() && k.is_instantiated() && may(k, s.possessed, KEY_NEED_SEARCH)
+        }) {
+            if let Some(found) = k.search_depth(s, depth - 1, denied, revoked, seen)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Overwrite secret key bytes with zeros before release so payload bytes do
+/// not linger in freed slab/heap memory.
+fn zeroize_bytes(buf: &mut [u8]) {
+    buf.fill(0);
+    core::hint::black_box(buf.as_ptr());
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
+}
+
+/// Fallible memo table preventing exponential DFS blowup on diamond keyring DAGs.
+/// Periodically yields and checks for fatal signals on large graphs.
+struct DagMemo {
+    visited: crate::util::kmem::KVec<(KeySerial, u32)>,
+    steps: usize,
+}
+
+impl DagMemo {
+    const fn new() -> Self {
+        Self {
+            visited: crate::util::kmem::KVec::new(),
+            steps: 0,
+        }
+    }
+
+    fn tick(&mut self) -> Result<(), KernelError> {
+        self.steps += 1;
+        if self.steps & 63 == 0 {
+            if crate::signal::fatal_signal_pending() {
+                return Err(KernelError::Interrupted);
+            }
+            crate::task::sched::cond_resched();
+        }
+        Ok(())
+    }
+
+    /// Record `(serial, depth)` when no prior visit already explored `serial`
+    /// with at least `depth` remaining levels. Returns `false` if already covered.
+    fn visit_at_least(&mut self, serial: KeySerial, depth: u32) -> Result<bool, KernelError> {
+        self.tick()?;
+        for (s, max_d) in self.visited.iter_mut() {
+            if *s == serial {
+                if *max_d >= depth {
+                    return Ok(false);
+                }
+                *max_d = depth;
+                return Ok(true);
+            }
+        }
+        self.visited.try_push((serial, depth))?;
+        Ok(true)
+    }
+
+    /// Record exact `(serial, depth)` (preserves exact `ELOOP` depth semantics).
+    fn visit_exact(&mut self, serial: KeySerial, depth: u32) -> Result<bool, KernelError> {
+        self.tick()?;
+        if self.visited.contains(&(serial, depth)) {
+            return Ok(false);
+        }
+        self.visited.try_push((serial, depth))?;
+        Ok(true)
     }
 }
 
@@ -636,28 +819,29 @@ pub fn check_key_permission_unpossessed(key: &Key, needed: u32) -> bool {
 /// key_task_permission): the owner's by the fsuid, the group's by the
 /// fsgid or a supplementary group (only if the key grants any group
 /// bits), else other's
-fn class_perm(key: &Key) -> KeyPerm {
+fn class_perm(key: &Key, raw_perm: KeyPerm) -> KeyPerm {
     let me = crate::task::current::current();
     let c = me.cred();
-    let perm = key.perm();
     let gid = key.gid();
     if key.uid() == c.fsuid.raw() {
-        perm >> 16
-    } else if gid != u32::MAX && perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
-        perm >> 8
+        raw_perm >> 16
+    } else if gid != u32::MAX && raw_perm & KEY_GRP_ALL != 0 && crate::fs::dac::in_group(&c, gid) {
+        raw_perm >> 8
     } else {
-        perm
+        raw_perm
     }
 }
 
 /// Whether the current task may do `needed` (KEY_NEED_* bits) to `key`
 /// (Linux key_task_permission): its class's bits, and if it holds the
-/// key `possessed` the possessor's too. No root bypass: privileged
-/// operations check their own capability.
+/// key `possessed` the possessor's too (from a single atomic load of
+/// `key.perm()`). No root bypass: privileged operations check their own
+/// capability.
 fn may(key: &Key, possessed: bool, needed: u32) -> bool {
-    let mut perm = class_perm(key);
+    let raw_perm = key.perm();
+    let mut perm = class_perm(key, raw_perm);
     if possessed {
-        perm |= key.perm() >> 24;
+        perm |= raw_perm >> 24;
     }
     perm & needed & 0xff == needed
 }
@@ -698,9 +882,13 @@ impl Drop for Key {
     /// The last link and reference went (Linux key_put -> key GC): the
     /// key leaves the registry and its quota charge is returned
     fn drop(&mut self) {
+        if let Some(mut data) = self.payload.get_mut().take() {
+            zeroize_bytes(&mut data);
+        }
         // The keyrings this one alone held are freed here in a loop, not
         // by nested drops (a chain of linked keyrings may be as deep as
-        // the key quota allows: Linux's key GC is iterative too)
+        // the key quota allows: Linux's key GC is iterative too). Use
+        // fallible reserve so Drop never panics under OOM.
         let mut stack = core::mem::take(self.keyring_keys.get_mut());
         while let Some(k) = stack.pop() {
             // Its entry names its Arc's address, not the one it is moved
@@ -708,7 +896,19 @@ impl Drop for Key {
             let at = Arc::as_ptr(&k);
             if let Some(mut key) = Arc::into_inner(k) {
                 super::remove_entry(key.serial, at);
-                stack.append(key.keyring_keys.get_mut());
+                if let Some(mut data) = key.payload.get_mut().take() {
+                    zeroize_bytes(&mut data);
+                }
+                let children = core::mem::take(key.keyring_keys.get_mut());
+                if crate::util::kmem::TryReserveExt::ktry_reserve(&mut stack, children.len())
+                    .is_ok()
+                {
+                    stack.extend(children);
+                } else {
+                    for child in children {
+                        drop(child);
+                    }
+                }
             }
         }
         super::remove_key(self);
@@ -806,5 +1006,103 @@ mod tests {
             let listed = super::super::KEY_DATABASE.read().get(&s).is_some();
             assert!(!listed, "serial {} left in the tree", s);
         }
+    }
+
+    #[test]
+    fn ring2_partial_read_revoke_dead_link_and_dag_memo() {
+        let kr_ty = super::super::types::keyring_key_type();
+        let u_ty = super::super::types::user_key_type();
+        let mk_kr = |s: i32, name: &str| {
+            let k = Arc::new(Key::new(s, kr_ty, String::from(name), 0, 0, KEY_POS_ALL));
+            k.instantiate(Vec::new()).unwrap();
+            k
+        };
+        let mk_u = |s: i32, name: &str, data: &[u8]| {
+            let k = Arc::new(Key::new(s, u_ty, String::from(name), 0, 0, KEY_POS_ALL));
+            k.instantiate(data.to_vec()).unwrap();
+            k
+        };
+
+        // 1. Partial keyring read writes complete 4-byte serials up to dst.len().
+        let ring = mk_kr(100, "r");
+        let k1 = mk_u(101, "a", b"one");
+        let k2 = mk_u(102, "b", b"two");
+        let k3 = mk_u(103, "c", b"three");
+        ring.keyring_add(&k1).unwrap();
+        ring.keyring_add(&k2).unwrap();
+        ring.keyring_add(&k3).unwrap();
+        let mut partial = [0u8; 6];
+        let (total, written) = ring.read_keyring_serials(&mut partial).unwrap();
+        assert_eq!((total, written), (12, 4));
+        assert_eq!(i32::from_ne_bytes(partial[..4].try_into().unwrap()), 101);
+
+        // 2. Revoking a keyring clears links and rejects new links; dead key rejected.
+        let dead = mk_u(104, "d", b"dead");
+        dead.invalidate();
+        assert_eq!(ring.keyring_add(&dead), Err(KernelError::NoKey));
+        ring.revoke();
+        assert_eq!(ring.keyring_add(&k1), Err(KernelError::KeyRevoked));
+        assert_eq!(
+            ring.read_keyring_serials(&mut partial),
+            Err(KernelError::KeyRevoked)
+        );
+        assert!(ring.try_links().unwrap().is_empty());
+
+        // 3. Revoking a user key releases payload bytes back to quota.
+        let uid = 0x7002_0001;
+        let charge = "secret".len() + 1 + 100;
+        super::super::key_user_charge(uid, charge).unwrap();
+        let sk = Arc::new(Key::new(
+            105,
+            u_ty,
+            String::from("secret"),
+            uid,
+            0,
+            KEY_POS_ALL,
+        ));
+        sk.set_quota(uid, charge);
+        sk.instantiate(vec![0xaa; 100]).unwrap();
+        sk.revoke();
+        let used_after_revoke = super::super::KEY_USERS
+            .read()
+            .get(&uid)
+            .map(|u| (u.nkeys, u.nbytes))
+            .unwrap();
+        assert_eq!(used_after_revoke, (1, "secret".len() + 1));
+        drop(sk);
+        assert_eq!(
+            super::super::KEY_USERS
+                .read()
+                .get(&uid)
+                .map(|u| (u.nkeys, u.nbytes))
+                .unwrap(),
+            (0, 0)
+        );
+
+        // 4. Diamond keyring DAG (6 layers x 4 nodes) completes immediately via DagMemo.
+        let mut layers: Vec<Vec<Arc<Key>>> = Vec::new();
+        let mut next_s = 200;
+        for l in 0..6 {
+            let mut layer = Vec::new();
+            for j in 0..4 {
+                layer.push(mk_kr(next_s, &alloc::format!("d_{l}_{j}")));
+                next_s += 1;
+            }
+            layers.push(layer);
+        }
+        for l in 0..5 {
+            for parent in &layers[l] {
+                for child in &layers[l + 1] {
+                    parent.keyring_add(child).unwrap();
+                }
+            }
+        }
+        let mut memo = DagMemo::new();
+        assert!(
+            !layers[0][0]
+                .reaches(999_999, KEYRING_SEARCH_MAX_DEPTH, true, &mut memo)
+                .unwrap()
+        );
+        assert!(memo.steps < 200);
     }
 }

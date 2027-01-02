@@ -901,12 +901,7 @@ fn fork_creds(t: &mut Task, me: &Cur, flags: u64) -> KernelResult<NprocCharge> {
     }
     // Its keyrings, made before it is visible
     let parent_keys = me.keyrings.lock().clone();
-    let keys = crate::keys::keyring::fork_keyrings(
-        &parent_keys,
-        flags & CLONE_THREAD != 0,
-        parent_cred.fsuid.raw(),
-        parent_cred.fsgid.raw(),
-    );
+    let keys = crate::keys::keyring::fork_keyrings(&parent_keys, flags & CLONE_THREAD != 0);
     *t.keyrings.get_mut() = keys;
     // Every task, threads included, is charged to its real uid until
     // it is released

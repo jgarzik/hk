@@ -29,7 +29,7 @@ pub use types::KeyType;
 
 use crate::sync::SpinRwLock;
 use crate::util::error::KernelError;
-use crate::util::kalloc::{arc_cyclic_nofail, try_arc_cyclic};
+use crate::util::kalloc::try_arc_cyclic;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 
 use alloc::sync::{Arc, Weak};
@@ -109,12 +109,6 @@ pub fn alloc_key(make: impl FnOnce(KeySerial) -> Key) -> Result<Arc<Key>, Kernel
     try_arc_cyclic(|key| make(alloc_serial(key, node)))
 }
 
-/// `alloc_key` where a failure cannot be reported (`kalloc::*_nofail`)
-pub fn alloc_key_nofail(make: impl FnOnce(KeySerial) -> Key) -> Arc<Key> {
-    let node = SerialNode::new_nofail();
-    arc_cyclic_nofail(|key| make(alloc_serial(key, node)))
-}
-
 /// Reserve a serial number for `key`, being built (Linux
 /// key_alloc_serial): a random start, never below 3, moved up past
 /// serials in use (wrapping back to 3). `node` takes it in the tree,
@@ -191,15 +185,19 @@ pub(super) fn next_key(from: KeySerial) -> Option<Arc<Key>> {
         .find_map(|(_, e)| e.registered.then(|| e.key.upgrade()).flatten())
 }
 
-/// Unlink `serial` from every keyring (Linux key_gc_keyring for an
-/// invalidated key): the tree is walked one key per lock hold, nothing
-/// collected (Linux key_garbage_collector drops key_serial_lock around
-/// keyring_gc)
-pub fn unlink_everywhere(serial: KeySerial) {
+/// Unlink `target` (matched by `Arc::ptr_eq`, not serial reuse) from every
+/// live keyring (Linux key_gc_keyring for an invalidated key): the tree is
+/// walked one key per lock hold, nothing collected.
+pub fn unlink_everywhere(target: &Arc<Key>) {
     let mut from = 0;
+    let mut visited = 0usize;
     while let Some(k) = next_key(from) {
         if k.is_keyring() {
-            let _ = k.keyring_remove(serial);
+            let _ = k.keyring_remove_ptr(target);
+        }
+        visited += 1;
+        if visited & 63 == 0 {
+            crate::task::sched::cond_resched();
         }
         match k.serial.checked_add(1) {
             Some(s) => from = s,

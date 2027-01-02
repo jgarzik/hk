@@ -60,11 +60,23 @@ fn need(key: &KeyRef, perm: u32) -> KernelResult<()> {
     }
 }
 
+/// Validate key state (Linux `key_validate` in `lookup_user_key`):
+/// `Dead` is always `ENOKEY`; `Revoked` is `EKEYREVOKED` unless `partial`
+/// (`KEY_LOOKUP_PARTIAL` for DESCRIBE/CHOWN/SETPERM/REVOKE/INVALIDATE/UNLINK id).
+pub(super) fn validate_key(key: &Key, partial: bool) -> KernelResult<()> {
+    match key.state() {
+        super::KeyState::Dead => Err(KernelError::NoKey),
+        super::KeyState::Revoked if !partial => Err(KernelError::KeyRevoked),
+        _ => Ok(()),
+    }
+}
+
 /// KEYCTL_GET_KEYRING_ID: the serial of special keyring `special_id`,
 /// created first if `create`; SEARCH on it (Linux
 /// keyctl_get_keyring_ID: lookup_user_key KEY_NEED_SEARCH)
 pub fn keyctl_get_keyring_id(special_id: i32, create: bool) -> KernelResult<i32> {
     let key = find_key_create(special_id, create)?;
+    validate_key(&key, false)?;
     need(&key, KEY_NEED_SEARCH)?;
     Ok(key.serial)
 }
@@ -84,15 +96,13 @@ pub fn keyctl_join_session_keyring(name_ptr: UserPtr<u8>) -> KernelResult<i32> {
 /// KEYCTL_UPDATE: a new payload of `plen` bytes for key `key_serial`
 pub fn keyctl_update(key_serial: i32, payload_ptr: UserPtr<u8>, plen: usize) -> KernelResult<()> {
     let key = find_key(key_serial)?;
+    validate_key(&key, false)?;
     need(&key, KEY_NEED_WRITE)?;
-    if key.is_revoked() {
-        return Err(KernelError::KeyRevoked);
-    }
     // At most a page (Linux keyctl_update)
     if plen > crate::mm::PAGE_SIZE as usize {
         return Err(KernelError::InvalidArgument);
     }
-    let payload = if plen > 0 && !payload_ptr.is_null() {
+    let payload = if plen > 0 {
         let mut buf = crate::util::kmem::try_vec(plen, 0u8)?;
         UserSlice::new(payload_ptr.addr(), plen)
             .reader()
@@ -108,6 +118,7 @@ pub fn keyctl_update(key_serial: i32, payload_ptr: UserPtr<u8>, plen: usize) -> 
 /// SETATTR (Linux keyctl_revoke_key)
 pub fn keyctl_revoke(key_serial: i32) -> KernelResult<()> {
     let key = find_key(key_serial)?;
+    validate_key(&key, true)?;
     need(&key, KEY_NEED_WRITE).or_else(|_| need(&key, KEY_NEED_SETATTR))?;
     key.revoke();
     Ok(())
@@ -116,12 +127,28 @@ pub fn keyctl_revoke(key_serial: i32) -> KernelResult<()> {
 /// KEYCTL_CHOWN: a new owner and/or group for key `key_serial` (-1
 /// leaves an id alone, Linux keyctl_chown_key)
 pub fn keyctl_chown(key_serial: i32, new_uid: i32, new_gid: i32) -> KernelResult<()> {
-    let uid = (new_uid != -1).then_some(new_uid as u32);
-    let gid = (new_gid != -1).then_some(new_gid as u32);
+    let ns = crate::ns::current_user_ns();
+    let uid = if new_uid == -1 {
+        None
+    } else {
+        Some(
+            ns.to_kuid(new_uid as u32)
+                .ok_or(KernelError::InvalidArgument)?,
+        )
+    };
+    let gid = if new_gid == -1 {
+        None
+    } else {
+        Some(
+            ns.to_kgid(new_gid as u32)
+                .ok_or(KernelError::InvalidArgument)?,
+        )
+    };
     if uid.is_none() && gid.is_none() {
         return Ok(());
     }
     let key = find_key_create(key_serial, true)?;
+    validate_key(&key, true)?;
     need(&key, KEY_NEED_SETATTR)?;
     // Another owner, or a group the caller is not in, takes
     // CAP_SYS_ADMIN (EACCES); decided under the key's lock
@@ -145,6 +172,7 @@ pub fn keyctl_setperm(key_serial: i32, perm: u32) -> KernelResult<()> {
         return Err(KernelError::InvalidArgument);
     }
     let key = find_key_create(key_serial, true)?;
+    validate_key(&key, true)?;
     need(&key, KEY_NEED_SETATTR)?;
     // The owner (fsuid) or CAP_SYS_ADMIN, else EACCES; decided under
     // the key's lock
@@ -161,8 +189,9 @@ pub fn keyctl_setperm(key_serial: i32, perm: u32) -> KernelResult<()> {
 /// (truncated, NUL-terminated if room); its full size with the NUL
 pub fn keyctl_describe(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> KernelResult<usize> {
     let key = find_key(key_serial)?;
+    validate_key(&key, true)?;
     need(&key, KEY_NEED_VIEW)?;
-    let desc = key.key_type().describe(&key);
+    let desc = key.key_type().describe(&key)?;
     let desc_bytes = desc.as_bytes();
     let total_len = desc_bytes.len() + 1;
     // No buffer: just the size needed
@@ -183,6 +212,7 @@ pub fn keyctl_describe(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> K
 /// KEYCTL_CLEAR: unlink every key from keyring `keyring_serial`
 pub fn keyctl_clear(keyring_serial: i32) -> KernelResult<()> {
     let keyring = find_keyring_create(keyring_serial, true)?;
+    validate_key(&keyring, false)?;
     need(&keyring, KEY_NEED_WRITE)?;
     keyring.keyring_clear()
 }
@@ -190,7 +220,9 @@ pub fn keyctl_clear(keyring_serial: i32) -> KernelResult<()> {
 /// KEYCTL_LINK: link key `key_serial` into keyring `keyring_serial`
 pub fn keyctl_link(key_serial: i32, keyring_serial: i32) -> KernelResult<()> {
     let key = find_key_create(key_serial, true)?;
+    validate_key(&key, false)?;
     let keyring = find_keyring_create(keyring_serial, true)?;
+    validate_key(&keyring, false)?;
     // WRITE on the keyring, and LINK on the key being linked (Linux
     // lookup_user_key: KEY_NEED_LINK), else any user could link another
     // user's key into its own keyring and then possess it
@@ -202,7 +234,9 @@ pub fn keyctl_link(key_serial: i32, keyring_serial: i32) -> KernelResult<()> {
 /// KEYCTL_UNLINK: unlink key `key_serial` from keyring `keyring_serial`
 pub fn keyctl_unlink(key_serial: i32, keyring_serial: i32) -> KernelResult<()> {
     let key = find_key(key_serial)?;
+    validate_key(&key, true)?;
     let keyring = find_keyring(keyring_serial)?;
+    validate_key(&keyring, false)?;
     need(&keyring, KEY_NEED_WRITE)?;
     keyring_unlink(&keyring, &key)
 }
@@ -220,19 +254,13 @@ pub fn keyctl_search(
     let type_name = user_str(type_ptr, MAX_TYPE_LEN)?;
     let description = user_str(desc_ptr, MAX_DESC_LEN)?;
     let keyring = find_keyring(keyring_serial)?;
-    match keyring.state() {
-        super::KeyState::Dead => return Err(KernelError::NoKey),
-        super::KeyState::Revoked => return Err(KernelError::KeyRevoked),
-        _ => {}
-    }
+    validate_key(&keyring, false)?;
     // SEARCH on the keyring being searched (Linux lookup_user_key
     // KEY_NEED_SEARCH)
     need(&keyring, KEY_NEED_SEARCH)?;
     let dest = self::dest_keyring(dest_keyring, &current::current(), uid, gid)?;
     let key = keyring.keyring_search_recursive(keyring.possessed, &type_name, &description)?;
-    if key.is_revoked() {
-        return Err(KernelError::KeyRevoked);
-    }
+    validate_key(&key, false)?;
     link_found(dest.as_deref(), &key)?;
     Ok(key.serial)
 }
@@ -251,6 +279,7 @@ pub(super) fn dest_keyring(
         return Ok(None);
     }
     let dest = resolve_special_keyring(id, true, t, uid, gid)?;
+    validate_key(&dest, false)?;
     need(&dest, KEY_NEED_WRITE)?;
     Ok(Some(dest.key))
 }
@@ -272,49 +301,64 @@ pub(super) fn link_found(dest: Option<&Key>, key: &KeyRef) -> KernelResult<()> {
 pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> KernelResult<usize> {
     // Linux keyctl_read_key maps every lookup_user_key error to ENOKEY.
     let key = find_key(key_serial).map_err(|_| KernelError::NoKey)?;
-    // READ on it, or it is possessed: the search of the caller's
-    // keyrings finds it (Linux keyctl_read_key: is_key_possessed)
-    if !key.possessed {
+    validate_key(&key, false)?;
+    // Linux keyctl_read_key: READ on the key, or else BOTH possessed AND SEARCH
+    // (a special keyring with perm == 0 is possessed but lacks SEARCH).
+    if !(key.possessed && check_key_permission(&key, KEY_NEED_SEARCH)) {
         need(&key, KEY_NEED_READ)?;
     }
-    if key.is_revoked() {
-        return Err(KernelError::KeyRevoked);
-    }
-    // Sized first: query mode returns just that; the read goes to a
-    // buffer no larger than the payload (Linux keyctl_read_key sizes
-    // it by the key)
-    let need = key.key_type().read(&key, &mut [])?;
+    let (mut need_len, _) = key.key_type().read(&key, &mut [])?;
     if buflen == 0 || buffer.is_null() {
-        return Ok(need);
+        return Ok(need_len);
     }
-    let mut kbuf = crate::util::kmem::try_vec(buflen.min(need), 0u8)?;
-    let actual_len = key.key_type().read(&key, &mut kbuf)?;
-    // The payload may have grown since it was sized: copy only what
-    // the buffer holds
-    let copy_len = actual_len.min(kbuf.len());
-    if copy_len > 0 {
-        UserSlice::new(buffer.addr(), copy_len)
+    // Retry if a concurrent update/link grew the payload while we still have
+    // caller buffer room, so we never report actual_len <= buflen while only
+    // writing fewer bytes.
+    for _ in 0..4 {
+        let cap = buflen.min(need_len);
+        if cap == 0 {
+            return Ok(0);
+        }
+        let mut kbuf = crate::util::kmem::try_vec(cap, 0u8)?;
+        let (total, written) = key.key_type().read(&key, &mut kbuf)?;
+        if total > kbuf.len() && kbuf.len() < buflen {
+            need_len = total;
+            continue;
+        }
+        if written > 0 {
+            UserSlice::new(buffer.addr(), written)
+                .writer()
+                .write_slice(&kbuf[..written])?;
+        }
+        return Ok(total);
+    }
+    // Fallback on continuous concurrent growth: allocate full caller cap
+    // bounded by MAX_PAYLOAD_SIZE.
+    let cap = buflen.min(crate::mm::PAGE_SIZE as usize * 16);
+    let mut kbuf = crate::util::kmem::try_vec(cap, 0u8)?;
+    let (total, written) = key.key_type().read(&key, &mut kbuf)?;
+    if written > 0 {
+        UserSlice::new(buffer.addr(), written)
             .writer()
-            .write_slice(&kbuf[..copy_len])?;
+            .write_slice(&kbuf[..written])?;
     }
-    Ok(actual_len)
+    Ok(total)
 }
 
 /// KEYCTL_INVALIDATE: make key `key_serial` unfindable and unlink it
 /// everywhere
 pub fn keyctl_invalidate(key_serial: i32) -> KernelResult<()> {
     let key = find_key(key_serial)?;
-    let serial = key.serial;
+    validate_key(&key, true)?;
     // SEARCH (Linux keyctl_invalidate_key; its CAP_SYS_ADMIN override is
     // for keys flagged KEY_FLAG_ROOT_CAN_INVAL, which nothing here sets)
     need(&key, KEY_NEED_SEARCH)?;
+    // Mark Dead and clear payload/links first, then unlink by Arc::ptr_eq
+    // across all keyrings BEFORE freeing the serial in KEY_DATABASE so no
+    // concurrent keyring_add can pin a dead key and serial reuse cannot
+    // unlink a newly allocated key.
     key.invalidate();
-    if key.is_keyring() {
-        let _ = key.keyring_clear();
-    }
-    // Lookups no longer find it, and no keyring links it: it is freed
-    // with its last reference (Linux: the key GC unlinks invalidated keys)
+    crate::keys::unlink_everywhere(&key.key);
     remove_key(&key);
-    crate::keys::unlink_everywhere(serial);
     Ok(())
 }

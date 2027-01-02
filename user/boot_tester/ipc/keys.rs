@@ -89,6 +89,7 @@ pub fn run_tests() {
     crate::harness::isolated(b"KEY_REVOKED_KEYRING", key_revoked_keyring);
     crate::harness::isolated(b"KEY_INVALIDATED_KEYRING", key_invalidated_keyring);
     crate::harness::isolated(b"KEY_DEFAULT_PERM", key_default_perm);
+    crate::harness::isolated(b"KEY_HARDEN", key_harden);
     test_spec_einval();
 }
 
@@ -1116,5 +1117,149 @@ fn test_spec_einval() {
             ENOKEY,
         );
     }
+    t.done();
+}
+
+/// Ring 2 keys hardening: special-keyring READ bypass, partial keyring read,
+/// revoked keyring ops, add_key boundary validation, INVALID_GID "-1" in
+/// DESCRIBE, and session-keyring quota enforcement.
+fn key_harden() {
+    const EFAULT: i64 = -14;
+    const ENODEV: i64 = -19;
+    const EDQUOT: i64 = -122;
+    let mut t = crate::harness::T::new(b"KEY_HARDEN");
+    if sys_setresuid(4247, 4247, 4247) != 0 {
+        t.ok(b"setresuid", false, 0);
+        t.done();
+        return;
+    }
+
+    // 1. Partial keyring read returns full byte size and writes first serial.
+    let kr = sys_add_key(c"keyring", c"h_ring", b"", KEY_SPEC_PROCESS_KEYRING);
+    t.ok(b"ring", kr > 0, kr);
+    let k1 = sys_add_key(c"user", c"h_k1", b"one", kr as i32);
+    let k2 = sys_add_key(c"user", c"h_k2", b"two", kr as i32);
+    t.ok(b"k1 k2", k1 > 0 && k2 > 0, k1.min(k2));
+    let mut sbuf = [0u8; 4];
+    let n = sys_keyctl_get(KEYCTL_READ, kr as u64, &mut sbuf);
+    let first = i32::from_ne_bytes(sbuf);
+    t.eq(b"partial ring read len", n, 8);
+    t.ok(
+        b"partial ring read serial",
+        first == k1 as i32 || first == k2 as i32,
+        i64::from(first),
+    );
+
+    // 2. Revoked keyring rejects add_key, link, clear, unlink, get_keyring_id.
+    t.eq(
+        b"revoke kr",
+        sys_keyctl(KEYCTL_REVOKE, kr as u64, 0, 0, 0),
+        0,
+    );
+    t.eq(
+        b"add to revoked",
+        sys_add_key(c"user", c"h_k3", b"x", kr as i32),
+        EKEYREVOKED,
+    );
+    t.eq(b"link to revoked", link(k1, kr as u64), EKEYREVOKED);
+    t.eq(
+        b"clear revoked",
+        sys_keyctl(KEYCTL_CLEAR, kr as u64, 0, 0, 0),
+        EKEYREVOKED,
+    );
+    t.eq(b"unlink from revoked", unlink(k1, kr as u64), EKEYREVOKED);
+    t.eq(
+        b"get_id revoked",
+        sys_keyctl(KEYCTL_GET_KEYRING_ID, kr as u64, 0, 0, 0),
+        EKEYREVOKED,
+    );
+
+    // 3. add_key boundary validation matches Linux errnos.
+    t.eq(
+        b"user empty desc",
+        sys_add_key(c"user", c"", b"x", KEY_SPEC_PROCESS_KEYRING),
+        EINVAL,
+    );
+    t.eq(
+        b"user empty payload",
+        sys_add_key(c"user", c"h_empty", b"", KEY_SPEC_PROCESS_KEYRING),
+        EINVAL,
+    );
+    t.eq(
+        b"keyring with payload",
+        sys_add_key(c"keyring", c"h_kr_pay", b"x", KEY_SPEC_PROCESS_KEYRING),
+        EINVAL,
+    );
+    t.eq(
+        b"unknown type",
+        sys_add_key(c"nosuchtype", c"h_bad", b"x", KEY_SPEC_PROCESS_KEYRING),
+        ENODEV,
+    );
+    t.eq(
+        b"dot type",
+        sys_add_key(c".internal", c"h_dot", b"x", KEY_SPEC_PROCESS_KEYRING),
+        EPERM,
+    );
+    // SAFETY: NULL payload pointer with plen=1; kernel must fault with EFAULT.
+    let null_pay = unsafe {
+        hk_syscall::syscall6(
+            hk_syscall::SYS_ADD_KEY,
+            c"user".as_ptr() as u64,
+            c"h_null".as_ptr() as u64,
+            0,
+            1,
+            PROCESS,
+            0,
+        )
+    };
+    t.eq(b"null payload plen=1", null_pay, EFAULT);
+
+    // 4. KEYCTL_DESCRIBE on _uid keyring formats INVALID_GID as "-1".
+    let uk = sys_keyctl(KEYCTL_GET_KEYRING_ID, USER, 0, 0, 0);
+    t.ok(b"user keyring", uk > 0, uk);
+    t.ok(b"uid kr gid -1", describe_has(uk as u64, b";4247;-1;"), 0);
+
+    // 5. Special keyring KEYCTL_READ with perm == 0 must fail with EACCES.
+    let tk = sys_keyctl(
+        KEYCTL_GET_KEYRING_ID,
+        spec(KEY_SPEC_THREAD_KEYRING),
+        1,
+        0,
+        0,
+    );
+    t.ok(b"thread kr", tk > 0, tk);
+    t.eq(
+        b"zero thread perm",
+        setperm(spec(KEY_SPEC_THREAD_KEYRING), 0),
+        0,
+    );
+    let mut rbuf = [0u8; 16];
+    t.eq(
+        b"read perm=0 special",
+        sys_keyctl_get(KEYCTL_READ, spec(KEY_SPEC_THREAD_KEYRING), &mut rbuf),
+        EACCES,
+    );
+
+    // 6. Session keyring quota enforcement: pinning >200 named session keyrings hits EDQUOT.
+    let mut hit_edquot = false;
+    let mut name_buf = [0u8; 16];
+    for i in 0..220u32 {
+        name_buf[0] = b's';
+        name_buf[1] = b'k';
+        name_buf[2] = b'0' + ((i / 100) % 10) as u8;
+        name_buf[3] = b'0' + ((i / 10) % 10) as u8;
+        name_buf[4] = b'0' + (i % 10) as u8;
+        name_buf[5] = 0;
+        let cname = core::ffi::CStr::from_bytes_until_nul(&name_buf).unwrap();
+        let s = sys_keyctl_join(Some(cname));
+        if s == EDQUOT {
+            hit_edquot = true;
+            break;
+        }
+        if s > 0 {
+            let _ = link(s, PROCESS);
+        }
+    }
+    t.ok(b"session quota EDQUOT", hit_edquot, 0);
     t.done();
 }
