@@ -355,10 +355,13 @@ fn trap() {
         sys_getppid();
         // Passing arg0 = -512 (-ERESTARTSYS) on arm64 rolls x0 back to -512;
         // SIGSYS delivery must not interpret it as a restartable syscall.
+        // Note: Linux 6.8 arm64 does not forget_syscall() on RET_TRAP, so its
+        // do_signal converts rolled-back -ERESTARTSYS into -EINTR (-4) when
+        // SA_RESTART is unset; hk preserves -512 cleanly.
         // SAFETY: getppid ignores arg0 and is intercepted by RET_TRAP.
         let r = unsafe { syscall6(SYS_GETPPID, (-512i64) as u64, 0, 0, 0, 0, 0) };
         #[cfg(target_arch = "aarch64")]
-        if r != -512 {
+        if r != -512 && !(crate::helpers::host_mode() && r == -4) {
             return 3;
         }
         let _ = r;
