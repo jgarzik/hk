@@ -1604,16 +1604,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   (`user/boot_tester/io/fd/scale.rs` `batch_ns`, best of three) is
   taken minutes apart in time and absorbs host contention; interleave
   the low and high batches, or compare more tries.
-- **CPU_ACCT_USER flake** (hk arm64 under TCG, seen once, in a gate
-  with another run on the host): `CPU_ACCT_USER:FAIL got 96`: of
-  about 200 ms spinning in user mode, 96 counted as user time, 100
-  wanted (`user/boot_tester/proc/system/cpu_acct.rs` `user`). Cause
-  unproven. The split is the exact runtime scaled by the ticks of the
-  process's whole life (`task/sched/cputime.rs` `cputime_adjust`, as
-  Linux), so ticks that a busy host delays or merges leave part of
-  the new runtime to the old ratio, and boot_tester's life so far is
-  mostly system time. To tell: print the raw tick counts, or spin in
-  a fresh child.
 - **MEM_SLAB_TIME_WAIT flake** (hk arm64 under TCG, seen once, with
   three builds running on the host): `MEM_SLAB_TIME_WAIT:FAIL 1999`: of
   2000 connections closed into TIME_WAIT one was not listed in
@@ -1641,11 +1631,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   its DAD work has started or after it has ended
   (`addrconf_dad_failure` looks at the state). To tell: print how long
   after the address was added the claim went out.
-- **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, now and then,
-  on a busy host): Slab grew 1004 kB for the second 1000 entries, where
-  1 KB each is allowed and LOCKDEP boots otherwise show about 850.
-  `meminfo` Slab counts every cache, so other slab users add to it. To
-  tell: read the TIME_WAIT caches' own counts from `/proc/slabinfo`.
 - **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
   seen once, on the reference Linux 6.8 under TCG, with other VMs on
   the host): `apt-get update` in `tools/debian/guest-test.sh` failed
