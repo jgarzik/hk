@@ -280,10 +280,10 @@ owner is running).
   queued readers too). Release (last reader, writer) wakes the front
   waiter (`mark_wake`): a front writer, which then competes for the
   lock, or every queued reader (up to 256, writers skipped:
-  phase-fair), granted the lock by the waker before it runs. A waiter
-  past `RWSEM_WAIT_TIMEOUT` (4 ms, at least a tick; at once for an RT
-  writer) that still finds the lock held sets `HANDOFF`: no stealing,
-  and only the front waiter may take the lock, until it has. A front
+  phase-fair), granted the lock by the waker before it runs. A front
+  waiter past `RWSEM_WAIT_TIMEOUT` (4 ms, at least a tick; at once for
+  an RT writer) that still finds the lock held sets `HANDOFF`: no
+  stealing, and only the front waiter may take the lock, until it has. A front
   waiter that gives up (signal) wakes the waiters behind it; the last
   waiter leaving clears `HANDOFF`.
 - Rules: thread context only; never taken in IRQ context or while any

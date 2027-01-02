@@ -40,6 +40,12 @@ impl CpuMask {
         self.0[w].fetch_or(b, Ordering::Relaxed);
     }
 
+    /// Add `cpu` with Release ordering, pairing with [`Self::snapshot_acquire`].
+    pub fn set_release(&self, cpu: u32) {
+        let (w, b) = bit(cpu);
+        self.0[w].fetch_or(b, Ordering::Release);
+    }
+
     /// Remove `cpu`
     pub fn clear(&self, cpu: u32) {
         let (w, b) = bit(cpu);
@@ -71,6 +77,16 @@ impl CpuMask {
         let mut s = CpuSet::default();
         for (d, w) in s.0.iter_mut().zip(&self.0) {
             *d = w.load(Ordering::Relaxed);
+        }
+        s
+    }
+
+    /// The CPUs in the mask now with Acquire ordering, pairing with
+    /// [`Self::set_release`].
+    pub fn snapshot_acquire(&self) -> CpuSet {
+        let mut s = CpuSet::default();
+        for (d, w) in s.0.iter_mut().zip(&self.0) {
+            *d = w.load(Ordering::Acquire);
         }
         s
     }

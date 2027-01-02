@@ -588,12 +588,19 @@ where
             drop(a);
         }
         let Some(a) = self.0.take() else { return };
+        if !crate::sync::rcu::can_queue() {
+            // SAFETY: no concurrent RCU readers exist when callbacks cannot
+            // be queued (host tests / early boot).
+            unsafe { A::link(&a).reset() };
+            drop(a);
+            return;
+        }
         let h = core::ptr::from_ref(a.rcu_head());
         let p = Arc::into_raw(a).cast::<()>();
         // SAFETY: the head is a field of the item (HasRcuHead), kept by
         // the reference `p` until `release` drops it; the item is Send
         // + Sync
-        unsafe { call_rcu(&*h, release::<A>, p) };
+        unsafe { call_rcu(h, release::<A>, p) };
     }
 
     /// As [`defer`](Self::defer), for one entry taken off two lists
@@ -625,10 +632,20 @@ where
         assert!(Arc::ptr_eq(&a, &b), "RcuUnlinked: two entries");
         // `a`'s reference keeps the item until the callback
         drop(b);
+        if !crate::sync::rcu::can_queue() {
+            // SAFETY: no concurrent RCU readers exist when callbacks cannot
+            // be queued (host tests / early boot).
+            unsafe {
+                A::link(&a).reset();
+                B::link(&a).reset();
+            }
+            drop(a);
+            return;
+        }
         let h = core::ptr::from_ref(a.rcu_head());
         let p = Arc::into_raw(a).cast::<()>();
         // SAFETY: as in `defer`
-        unsafe { call_rcu(&*h, release2::<A, B>, p) };
+        unsafe { call_rcu(h, release2::<A, B>, p) };
     }
 }
 

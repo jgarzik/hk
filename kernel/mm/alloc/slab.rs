@@ -447,7 +447,11 @@ impl KmemCache {
         // of a slab of this cache, never dropped (`typesafe_by_rcu`'s
         // contract); it neither sleeps nor cares which CPU runs it
         unsafe {
-            crate::sync::rcu::call_rcu(h, rcu_free_slab, core::ptr::from_ref(pg).cast());
+            crate::sync::rcu::call_rcu(
+                core::ptr::from_ref(h),
+                rcu_free_slab,
+                core::ptr::from_ref(pg).cast(),
+            );
         }
     }
 

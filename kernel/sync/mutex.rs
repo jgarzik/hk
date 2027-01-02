@@ -298,10 +298,19 @@ impl<T> Mutex<T> {
             Ok(())
         } else {
             loop {
+                // Release the leaf wait lock before checking signal state so
+                // no signal lock nests under `self.wait`.
+                drop(list);
                 if signal_pending_state(state) {
+                    list = self.wait.lock();
+                    // Re-check before aborting so a concurrent unlock_slow
+                    // handoff (PICKUP) is never leaked.
+                    let first = list.front() == Some(&raw const *w);
+                    if self.trylock_common(me, first) {
+                        break Ok(());
+                    }
                     break Err(KernelError::Interrupted);
                 }
-                drop(list);
                 schedule();
                 list = self.wait.lock();
                 set_current_state(state);

@@ -301,3 +301,28 @@ fn exclusion() {
     assert_eq!(l.count.load(Ordering::Relaxed), 0);
     assert!(l.wait.lock().is_empty());
 }
+
+/// A queued RT writer that is NOT at the front of the wait list must not
+/// set `HANDOFF` or flip `front.handoff_set`.
+#[test]
+fn non_first_rt_writer_does_not_set_handoff() {
+    let s = RwSem::new(());
+    let _held = s.write();
+    let w1 = core::pin::pin!(Waiter::with(Kind::Read, 0, core::ptr::null(), false));
+    let w2 = core::pin::pin!(Waiter::with(Kind::Write, 0, core::ptr::null(), true));
+    let mut l = s.wait.lock();
+    // SAFETY: pinned on the stack and removed before drop below.
+    unsafe {
+        l.push_back(&raw const *w1);
+        l.push_back(&raw const *w2);
+    }
+    assert!(!s.try_write_lock(&mut l, &w2, 0));
+    assert_eq!(s.count.load(Ordering::Relaxed) & HANDOFF, 0);
+    assert!(!w1.handoff_set.get());
+    assert!(!w2.handoff_set.get());
+    // SAFETY: both waiters are linked on `l`.
+    unsafe {
+        l.remove(&raw const *w2);
+        l.remove(&raw const *w1);
+    }
+}
