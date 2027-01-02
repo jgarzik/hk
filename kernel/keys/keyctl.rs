@@ -311,17 +311,23 @@ pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> Kerne
     if buflen == 0 || buffer.is_null() {
         return Ok(need_len);
     }
-    // Retry if a concurrent update/link grew the payload while we still have
-    // caller buffer room, so we never report actual_len <= buflen while only
-    // writing fewer bytes.
+    // Linux keyctl_read_key: if the caller's buffer is too small, return the
+    // required length without touching userspace memory; if a concurrent
+    // update/link grew the payload while we still have room, retry so we
+    // never report total <= buflen while writing fewer bytes.
     for _ in 0..4 {
-        let cap = buflen.min(need_len);
-        if cap == 0 {
+        if need_len > buflen {
+            return Ok(need_len);
+        }
+        if need_len == 0 {
             return Ok(0);
         }
-        let mut kbuf = crate::util::kmem::try_vec(cap, 0u8)?;
+        let mut kbuf = crate::util::kmem::try_vec(need_len, 0u8)?;
         let (total, written) = key.key_type().read(&key, &mut kbuf)?;
-        if total > kbuf.len() && kbuf.len() < buflen {
+        if total > buflen {
+            return Ok(total);
+        }
+        if total > kbuf.len() {
             need_len = total;
             continue;
         }
@@ -333,11 +339,11 @@ pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> Kerne
         return Ok(total);
     }
     // Fallback on continuous concurrent growth: allocate full caller cap
-    // bounded by MAX_PAYLOAD_SIZE.
+    // bounded by 64 KiB.
     let cap = buflen.min(crate::mm::PAGE_SIZE as usize * 16);
     let mut kbuf = crate::util::kmem::try_vec(cap, 0u8)?;
     let (total, written) = key.key_type().read(&key, &mut kbuf)?;
-    if written > 0 {
+    if total <= buflen && written > 0 {
         UserSlice::new(buffer.addr(), written)
             .writer()
             .write_slice(&kbuf[..written])?;

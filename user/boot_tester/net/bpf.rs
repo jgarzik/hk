@@ -1506,6 +1506,7 @@ fn test_sk_buff_ctx() {
 /// rejected on TCP (CVE-2026-53236; 6.8 reference kernel still permits it).
 fn test_bpf_hardening() {
     const EINVAL: i64 = -22;
+    const E2BIG: i64 = -7;
     const EPERM: i64 = -1;
     const FD_CLOEXEC: i64 = 1;
     let mut t = crate::harness::T::new(b"BPF_HARDEN");
@@ -1524,7 +1525,7 @@ fn test_bpf_hardening() {
     let pflags = hk_syscall::sys_fcntl(pfd as i32, hk_syscall::F_GETFD, 0);
     t.eq(b"prog FD_CLOEXEC", pflags & FD_CLOEXEC, FD_CLOEXEC);
 
-    // BPF_PROG_LOAD with insn_cnt == 0 returns EINVAL.
+    // BPF_PROG_LOAD with insn_cnt == 0 returns E2BIG (Linux bpf_prog_load).
     let license = b"GPL\0";
     let mut zero_prog = ProgLoadAttr {
         prog_type: BPF_PROG_TYPE_SOCKET_FILTER,
@@ -1533,11 +1534,11 @@ fn test_bpf_hardening() {
         license: license.as_ptr() as u64,
         ..Default::default()
     };
-    // SAFETY: attr has valid pointers; insn_cnt is 0 so kernel rejects with EINVAL.
+    // SAFETY: attr has valid pointers; insn_cnt is 0 so kernel rejects with E2BIG.
     t.eq(
         b"zero insn_cnt",
         unsafe { sys_bpf(BPF_PROG_LOAD, &mut zero_prog) },
-        EINVAL,
+        E2BIG,
     );
 
     // Non-zero flags on LOOKUP/DELETE/GET_NEXT_KEY return EINVAL.

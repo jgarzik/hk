@@ -1134,20 +1134,30 @@ fn key_harden() {
         return;
     }
 
-    // 1. Partial keyring read returns full byte size and writes first serial.
+    // 1. Short keyring read returns full byte size without corrupting buffer;
+    // full read returns both linked serials.
     let kr = sys_add_key(c"keyring", c"h_ring", b"", KEY_SPEC_PROCESS_KEYRING);
     t.ok(b"ring", kr > 0, kr);
     let k1 = sys_add_key(c"user", c"h_k1", b"one", kr as i32);
     let k2 = sys_add_key(c"user", c"h_k2", b"two", kr as i32);
     t.ok(b"k1 k2", k1 > 0 && k2 > 0, k1.min(k2));
-    let mut sbuf = [0u8; 4];
+    let mut sbuf = [0x55u8; 4];
     let n = sys_keyctl_get(KEYCTL_READ, kr as u64, &mut sbuf);
-    let first = i32::from_ne_bytes(sbuf);
-    t.eq(b"partial ring read len", n, 8);
+    t.eq(b"short ring read len", n, 8);
     t.ok(
-        b"partial ring read serial",
-        first == k1 as i32 || first == k2 as i32,
-        i64::from(first),
+        b"short ring read untouched",
+        sbuf == [0x55; 4],
+        i64::from(sbuf[0]),
+    );
+    let mut full = [0u8; 8];
+    let n2 = sys_keyctl_get(KEYCTL_READ, kr as u64, &mut full);
+    let s0 = i32::from_ne_bytes([full[0], full[1], full[2], full[3]]);
+    let s1 = i32::from_ne_bytes([full[4], full[5], full[6], full[7]]);
+    t.eq(b"full ring read len", n2, 8);
+    t.ok(
+        b"full ring read serials",
+        (s0 == k1 as i32 && s1 == k2 as i32) || (s0 == k2 as i32 && s1 == k1 as i32),
+        i64::from(s0),
     );
 
     // 2. Revoked keyring rejects add_key, link, clear, unlink, get_keyring_id.

@@ -607,10 +607,7 @@ fn bpf_prog_load(attr_buf: &[u8]) -> KernelResult<crate::task::Fd> {
         super::insn::BPF_MAXINSNS
     };
     let n = attr.insn_cnt as usize;
-    if n == 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    if n > max {
+    if n == 0 || n > max {
         return Err(KernelError::ArgListTooLong);
     }
     match attr.prog_type {
