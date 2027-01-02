@@ -7,7 +7,7 @@ use crate::fs::dentry::LookupBits;
 use crate::fs::file::{DirContext, DirEntry, File, FileOps};
 use crate::fs::inode::{FileType, Found, Inode, InodeMode, Link, current_time};
 
-use super::base::{link_task, task_dump_owner};
+use super::base::task_dump_owner;
 use super::pde::emit_dots;
 use super::{ProcInodeOps, ProcIops, ProcPid, ProcfsInodeData, pid_ino, set_data, task_nsproxy};
 
@@ -162,7 +162,7 @@ impl ProcInodeOps for PidNsLinkIops {
             return Err(KernelError::Io);
         };
         let ns = task_ns(pid, *ns_type)?;
-        Ok(alloc::format!("{}:[{}]", ns.name(), ns.inum()).into_bytes())
+        crate::fs::filesystems::pseudo::nsfs::format_ns_name_vec(&ns)
     }
 
     fn get_link(&self, inode: &Inode) -> Result<Link, KernelError> {
@@ -180,7 +180,13 @@ impl ProcInodeOps for PidNsLinkIops {
 static PID_NS_LINK_IOPS: ProcIops<PidNsLinkIops> = ProcIops(PidNsLinkIops);
 
 fn task_ns(pid: &ProcPid, ns_type: NamespaceType) -> Result<crate::ns::NsRef, KernelError> {
-    let t = link_task(pid)?;
+    let t = pid.task().ok_or(KernelError::PermissionDenied)?;
+    // Hold exec_update_lock across ptrace check and namespace read
+    // (Linux 6650527444da: prevents racing setuid exec privilege elevation).
+    let _exec = crate::signal::ExecUpdateRead::lock(&t);
+    if !crate::task::ptrace::may_access_task(&t, true) {
+        return Err(KernelError::PermissionDenied);
+    }
     ns_type.get(&t).ok_or(KernelError::NotFound)
 }
 

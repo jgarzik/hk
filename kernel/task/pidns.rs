@@ -133,7 +133,7 @@ pub fn reboot_pid_ns(cmd: u32) -> Option<crate::util::error::KernelError> {
         child_reaper(&table, ns)
     };
     if let Some(r) = reaper {
-        let _ = crate::signal::send_sig_info(&r, SIGKILL, SendInfo::Kernel);
+        let _ = crate::signal::send_group_signal(&r, SIGKILL, SendInfo::Kernel);
     }
     crate::task::exit::do_exit(0)
 }

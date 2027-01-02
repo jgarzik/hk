@@ -53,14 +53,10 @@ impl Inum {
 
     /// A new namespace's number (Linux ns_alloc_inum), ENOMEM
     pub fn alloc() -> Result<Self, KernelError> {
-        let id = INUMS.try_alloc()?;
-        match id.checked_add(DYNAMIC_FIRST) {
-            Some(n) => Ok(Self(n)),
-            None => {
-                INUMS.free(id);
-                Err(KernelError::OutOfMemory)
-            }
-        }
+        let id = INUMS
+            .try_alloc_range(0, u32::MAX - DYNAMIC_FIRST)
+            .map_err(|_| KernelError::OutOfMemory)?;
+        Ok(Self(id + DYNAMIC_FIRST))
     }
 
     pub fn get(&self) -> u32 {

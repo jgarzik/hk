@@ -191,15 +191,15 @@ pub fn sys_uname(buf: UserPtr<NewUtsname>) -> KernelResult<()> {
 
 /// The new value of a UTS name field from `name`, `len` bytes (Linux
 /// sethostname/setdomainname): CAP_SYS_ADMIN (in the UTS namespace's
-/// user namespace; hk has one set of capabilities), at most 64 bytes
-fn uts_field(name: UserPtr<u8>, len: u64) -> KernelResult<[u8; UTS_FIELD_SIZE]> {
+/// user namespace; hk has one set of capabilities), 0..=64 bytes (`int` arg)
+fn uts_field(name: UserPtr<u8>, len: i32) -> KernelResult<[u8; UTS_FIELD_SIZE]> {
     if !crate::task::capable(crate::task::CAP_SYS_ADMIN) {
         return Err(KernelError::NotPermitted);
     }
-    let len = len as usize;
-    if len > __NEW_UTS_LEN {
+    if !(0..=__NEW_UTS_LEN as i32).contains(&len) {
         return Err(KernelError::InvalidArgument);
     }
+    let len = len as usize;
     let mut tmp = [0u8; UTS_FIELD_SIZE];
     UserSlice::new(name.addr(), len)
         .reader()
@@ -208,14 +208,14 @@ fn uts_field(name: UserPtr<u8>, len: u64) -> KernelResult<[u8; UTS_FIELD_SIZE]> 
 }
 
 /// sethostname(name, len)
-pub fn sys_sethostname(name: UserPtr<u8>, len: u64) -> KernelResult<()> {
+pub fn sys_sethostname(name: UserPtr<u8>, len: i32) -> KernelResult<()> {
     let tmp = uts_field(name, len)?;
     super::current_uts_ns().name.write().nodename = tmp;
     Ok(())
 }
 
 /// setdomainname(name, len)
-pub fn sys_setdomainname(name: UserPtr<u8>, len: u64) -> KernelResult<()> {
+pub fn sys_setdomainname(name: UserPtr<u8>, len: i32) -> KernelResult<()> {
     let tmp = uts_field(name, len)?;
     super::current_uts_ns().name.write().domainname = tmp;
     Ok(())

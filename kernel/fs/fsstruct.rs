@@ -358,6 +358,20 @@ pub fn kthread_fs(t: &Task) -> Option<Arc<FsStruct>> {
         .flatten()
 }
 
+/// True if the current task's root directory differs from its mount
+/// namespace's root (Linux `current_chrooted`, `fs/namespace.c`). Used to
+/// forbid chrooted tasks from creating or joining user namespaces
+/// (CVE-2015-2925).
+pub fn current_chrooted() -> bool {
+    let Some(fs) = crate::task::current::current_fs() else {
+        return false;
+    };
+    let Some(ns_root) = crate::ns::current_mnt_ns().root_path() else {
+        return false;
+    };
+    !fs.get_root().same(&ns_root)
+}
+
 /// Remove filesystem context when task exits
 ///
 /// This decrements the Arc refcount. If this was the last reference

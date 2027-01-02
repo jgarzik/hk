@@ -562,9 +562,6 @@ impl PidFileOps for PidRwOps {
 struct ExeLinkOps;
 impl PidLinkOps for ExeLinkOps {
     fn target(&self, t: &TaskRef) -> Result<crate::fs::Path, KernelError> {
-        if !crate::task::ptrace::may_access_task(t, true) {
-            return Err(KernelError::PermissionDenied);
-        }
         let mm = mm_access(t)?.ok_or(KernelError::NotFound)?;
         let exe = mm.mmap_read_killable()?.exe();
         exe.ok_or(KernelError::NotFound)
@@ -574,6 +571,7 @@ impl PidLinkOps for ExeLinkOps {
 struct CwdLinkOps;
 impl PidLinkOps for CwdLinkOps {
     fn target(&self, t: &TaskRef) -> Result<crate::fs::Path, KernelError> {
+        let _exec = crate::signal::ExecUpdateRead::lock(t);
         if !crate::task::ptrace::may_access_task(t, true) {
             return Err(KernelError::PermissionDenied);
         }
@@ -585,11 +583,143 @@ impl PidLinkOps for CwdLinkOps {
 struct RootLinkOps;
 impl PidLinkOps for RootLinkOps {
     fn target(&self, t: &TaskRef) -> Result<crate::fs::Path, KernelError> {
+        let _exec = crate::signal::ExecUpdateRead::lock(t);
         if !crate::task::ptrace::may_access_task(t, true) {
             return Err(KernelError::PermissionDenied);
         }
         let fs = crate::fs::get_task_fs(t).ok_or(KernelError::NotFound)?;
         Ok(fs.get_root())
+    }
+}
+
+/// Per-open state for `/proc/<pid>/{uid_map,gid_map,setgroups}`: captures the
+/// target task's user namespace at `open()` (Linux `proc_id_map_open` /
+/// `proc_setgroups_open`) so a later `unshare(CLONE_NEWUSER)` or `setns` on
+/// the target cannot redirect an open fd.
+struct UserNsOpen(Arc<crate::ns::UserNamespace>);
+
+struct ProcIdMapOps {
+    is_gid: bool,
+}
+
+impl PidFileOps for ProcIdMapOps {
+    fn open(&self, file: &File, pid: &ProcPid) -> Result<(), KernelError> {
+        let t = pid.task().ok_or(KernelError::NoProcess)?;
+        let open = try_arc(UserNsOpen(task_user_ns(&t)))?;
+        file.private.call_once(|| open);
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let open = file.private_arc::<UserNsOpen>().ok_or(KernelError::Io)?;
+        file.with_pos(at, |pos| {
+            let data = open
+                .0
+                .format_id_map(&crate::ns::current_user_ns(), self.is_gid)?;
+            let n = copy_slice_at(&data, to, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
+    }
+
+    fn write_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        from: &mut IovSource<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let pos = at.unwrap_or_else(|| file.get_pos());
+        if pos != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let open = file.private_arc::<UserNsOpen>().ok_or(KernelError::Io)?;
+        // Linux map_write: count >= PAGE_SIZE is EINVAL; stop at first NUL.
+        let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize - 1)?;
+        let len = kbuf.len();
+        let text =
+            core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
+        open.0.write_id_map(text, self.is_gid, &file.f_cred)?;
+        Ok(len)
+    }
+}
+
+struct ProcSetgroupsOps;
+
+impl PidFileOps for ProcSetgroupsOps {
+    fn open(&self, file: &File, pid: &ProcPid) -> Result<(), KernelError> {
+        let t = pid.task().ok_or(KernelError::NoProcess)?;
+        let open = try_arc(UserNsOpen(task_user_ns(&t)))?;
+        file.private.call_once(|| open);
+        Ok(())
+    }
+
+    fn read_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        to: &mut IovDest<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        let open = file.private_arc::<UserNsOpen>().ok_or(KernelError::Io)?;
+        file.with_pos(at, |pos| {
+            let data: &[u8] = if open.0.setgroups_denied() {
+                b"deny\n"
+            } else {
+                b"allow\n"
+            };
+            let n = copy_slice_at(data, to, *pos)?;
+            *pos += n as u64;
+            Ok(n)
+        })
+    }
+
+    fn write_iter(
+        &self,
+        file: &File,
+        _pid: &ProcPid,
+        from: &mut IovSource<'_>,
+        at: Option<u64>,
+        rw: RwFlags,
+    ) -> Result<usize, KernelError> {
+        if rw.nowait() {
+            return Err(KernelError::OperationNotSupported);
+        }
+        if from.is_empty() {
+            return Ok(0);
+        }
+        let pos = at.unwrap_or_else(|| file.get_pos());
+        if pos != 0 {
+            return Err(KernelError::InvalidArgument);
+        }
+        let open = file.private_arc::<UserNsOpen>().ok_or(KernelError::Io)?;
+        let kbuf = copy_text_write(from, 32)?;
+        let len = kbuf.len();
+        let text =
+            core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
+        open.0.write_setgroups(text, &file.f_cred)?;
+        Ok(len)
     }
 }
 
@@ -632,18 +762,9 @@ static COMM_OPS: PidRwOps = PidRwOps {
     read: read_comm,
     write: write_comm,
 };
-static UID_MAP_OPS: PidRwOps = PidRwOps {
-    read: read_uid_map,
-    write: write_uid_map,
-};
-static GID_MAP_OPS: PidRwOps = PidRwOps {
-    read: read_gid_map,
-    write: write_gid_map,
-};
-static SETGROUPS_OPS: PidRwOps = PidRwOps {
-    read: read_setgroups,
-    write: write_setgroups,
-};
+static UID_MAP_OPS: ProcIdMapOps = ProcIdMapOps { is_gid: false };
+static GID_MAP_OPS: ProcIdMapOps = ProcIdMapOps { is_gid: true };
+static SETGROUPS_OPS: ProcSetgroupsOps = ProcSetgroupsOps;
 
 static EXE_LINK_OPS: ExeLinkOps = ExeLinkOps;
 static CWD_LINK_OPS: CwdLinkOps = CwdLinkOps;
@@ -1473,59 +1594,6 @@ fn write_comm(t: &TaskRef, from: &mut IovSource<'_>, _pos: u64) -> Result<usize,
     let end = strnlen(&comm);
     comm[end..].fill(0);
     t.task_lock().set_comm(comm);
-    Ok(len)
-}
-
-fn read_uid_map(t: &TaskRef) -> Vec<u8> {
-    task_user_ns(t).format_id_map(&crate::ns::current_user_ns(), false)
-}
-
-fn write_uid_map(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usize, KernelError> {
-    if pos != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    // Linux map_write: count >= PAGE_SIZE is EINVAL; stop at first NUL.
-    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize - 1)?;
-    let len = kbuf.len();
-    let text = core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
-    task_user_ns(t).write_id_map(text, false)?;
-    Ok(len)
-}
-
-fn read_gid_map(t: &TaskRef) -> Vec<u8> {
-    task_user_ns(t).format_id_map(&crate::ns::current_user_ns(), true)
-}
-
-fn write_gid_map(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usize, KernelError> {
-    if pos != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    // Linux map_write: count >= PAGE_SIZE is EINVAL; stop at first NUL.
-    let kbuf = copy_text_write(from, crate::mm::PAGE_SIZE as usize - 1)?;
-    let len = kbuf.len();
-    let text = core::str::from_utf8(until_nul(&kbuf)).map_err(|_| KernelError::InvalidArgument)?;
-    task_user_ns(t).write_id_map(text, true)?;
-    Ok(len)
-}
-
-fn read_setgroups(t: &TaskRef) -> Vec<u8> {
-    if task_user_ns(t).setgroups_denied() {
-        b"deny\n".to_vec()
-    } else {
-        b"allow\n".to_vec()
-    }
-}
-
-fn write_setgroups(t: &TaskRef, from: &mut IovSource<'_>, pos: u64) -> Result<usize, KernelError> {
-    if pos != 0 {
-        return Err(KernelError::InvalidArgument);
-    }
-    let kbuf = copy_text_write(from, 32)?;
-    let len = kbuf.len();
-    let text = core::str::from_utf8(&kbuf)
-        .map_err(|_| KernelError::InvalidArgument)?
-        .trim_end_matches('\0');
-    task_user_ns(t).write_setgroups(text)?;
     Ok(len)
 }
 

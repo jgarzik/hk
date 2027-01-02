@@ -59,6 +59,8 @@ pub fn run_tests() {
     verdict_detail(b"NSFS_IDS", r == 0, r);
     let r = in_child(xlate_child);
     verdict_detail(b"NSFS_PIDNS_XLATE", r == 0, r);
+    let r = in_child(harden_child);
+    verdict_detail(b"NS_HARDEN", r == 0, r);
 }
 
 /// Each link's name and what it reads
@@ -428,7 +430,7 @@ fn ids_child() -> u8 {
     let v612 = linux_at_least(6, 12);
     let v618 = linux_at_least(6, 18);
     let err = |r: Result<u64, i64>| r.err().unwrap_or(0);
-    let mut steps = [true; 11];
+    let mut steps = [true; 12];
     steps[0] = want(v611, mid.is_ok_and(|i| i != 0), err(mid));
     let uts_mid = err(get_id(uts, NS_GET_MNTNS_ID));
     steps[1] = want(v611, uts_mid == EINVAL, uts_mid);
@@ -485,6 +487,14 @@ fn ids_child() -> u8 {
     steps[9] = want(v612, r == ENOENT, r);
     let uts_info = mnt_info(uts, NS_MNT_GET_INFO).0;
     steps[10] = want(v612, uts_info == EINVAL, uts_info);
+    // NS_MNT_GET_NEXT with arg == NULL skips info copy and returns a new fd.
+    // SAFETY: NS_MNT_GET_NEXT with arg == 0 is valid on Linux 6.12+ (skips copy).
+    let null_next =
+        unsafe { hk_syscall::syscall6(hk_syscall::SYS_IOCTL, mnt as u64, 0x8010_b70b, 0, 0, 0, 0) };
+    steps[11] = want(v612, null_next >= 0, null_next);
+    if null_next >= 0 {
+        sys_close(null_next as u64);
+    }
     for fd in [mnt, uts, mine] {
         if fd >= 0 {
             sys_close(fd as u64);
@@ -583,4 +593,115 @@ fn mountinfo_has(ty: &[u8], inum: u64) -> bool {
     }
     sys_close(fd as u64);
     found
+}
+
+/// NS_HARDEN: namespace boundary & permission checks matching Linux:
+/// 1. clone3 rejects CLONE_PARENT|CLONE_NEWPID, CLONE_PARENT|CLONE_NEWUSER,
+///    CSIGNAL bits, CLONE_DETACHED, and unknown high flag bits (EINVAL).
+/// 2. sethostname takes int len: rejects negative len (EINVAL) and ignores
+///    dirty upper 32 bits of the length register.
+/// 3. /proc/self/uid_map pins the user namespace at open(): an fd opened
+///    before unshare(CLONE_NEWUSER) remains bound to init_user_ns (EPERM).
+/// 4. chrooted process cannot create a user namespace (EPERM, CVE-2015-2925).
+fn harden_child() -> u8 {
+    use hk_syscall::{CLONE_PARENT, CloneArgs, SYS_SETHOSTNAME, sys_chroot, sys_clone3, syscall6};
+    const CLONE_DETACHED: u64 = 0x0040_0000;
+    let sz = core::mem::size_of::<CloneArgs<'_>>();
+    let bad_flags = [
+        CLONE_PARENT | CLONE_NEWPID,
+        CLONE_PARENT | CLONE_NEWUSER,
+        17, // CSIGNAL (SIGCHLD) in flags
+        CLONE_DETACHED,
+        1u64 << 63,
+    ];
+    for (idx, f) in bad_flags.iter().enumerate() {
+        let args = CloneArgs::new(*f, 0);
+        if sys_clone3(&args, sz) != EINVAL {
+            return 1 + idx as u8;
+        }
+    }
+
+    // sethostname in a fresh UTS ns: negative i32 -> EINVAL; dirty upper 32 bits -> OK
+    if sys_unshare(CLONE_NEWUTS) != 0 {
+        return 10;
+    }
+    let name = b"nsh1";
+    // SAFETY: valid pointer to stack slice; kernel rejects negative i32 length.
+    let r_neg = unsafe {
+        syscall6(
+            SYS_SETHOSTNAME,
+            name.as_ptr() as u64,
+            u64::from((-1i32) as u32),
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if r_neg != EINVAL {
+        return 11;
+    }
+    // SAFETY: valid pointer to 4-byte stack slice; kernel narrows length to i32 (4).
+    let r_hi = unsafe {
+        syscall6(
+            SYS_SETHOSTNAME,
+            name.as_ptr() as u64,
+            (1u64 << 32) | 4,
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    if r_hi != 0 || !hostname_is(b"nsh1") {
+        return 12;
+    }
+
+    // chrooted process cannot unshare(CLONE_NEWUSER) (EPERM, CVE-2015-2925).
+    // Run before unshare(CLONE_NEWUSER) while we still hold CAP_SYS_CHROOT.
+    let c = sys_fork();
+    if c == 0 {
+        sys_mkdir(c"/tmp", 0o1777);
+        sys_mkdir(c"/tmp/nsh_root", 0o755);
+        if sys_chroot(c"/tmp/nsh_root") != 0 {
+            sys_exit(31);
+        }
+        if sys_unshare(CLONE_NEWUSER) != EPERM {
+            sys_exit(32);
+        }
+        sys_exit(0);
+    }
+    if c < 0 {
+        return 30;
+    }
+    let mut ws = 0;
+    if sys_wait4(c, Some(&mut ws), 0, None) != c || ws != 0 {
+        return 33;
+    }
+
+    // /proc/self/uid_map opened before unshare(CLONE_NEWUSER) stays pinned to
+    // the pre-unshare user namespace (init_user_ns), rejecting writes with EPERM.
+    let pre_fd = sys_open(c"/proc/self/uid_map", O_WRONLY, 0);
+    if pre_fd < 0 {
+        return 20;
+    }
+    if sys_unshare(CLONE_NEWUSER) != 0 {
+        sys_close(pre_fd as u64);
+        return 21;
+    }
+    let w_old = sys_write(pre_fd as u64, b"0 0 1\n");
+    sys_close(pre_fd as u64);
+    if w_old != EPERM {
+        return 22;
+    }
+    let post_fd = sys_open(c"/proc/self/uid_map", O_WRONLY, 0);
+    if post_fd < 0 {
+        return 23;
+    }
+    let w_new = sys_write(post_fd as u64, b"0 0 1\n");
+    sys_close(post_fd as u64);
+    if w_new != 6 {
+        return 24;
+    }
+    0
 }

@@ -318,6 +318,8 @@ fn errno_child() -> u8 {
     let short = with(|r| r.size = 24);
     let page = with(|r| r.size = 8192);
     let spare = with(|r| r.spare = 1);
+    let spare2 = with(|r| r.spare2 = 1);
+    let max_id = req(u64::MAX, 0, 0);
     let longer = with(|r| r.size = 40);
     let unknown = with(|r| {
         r.size = 40;
@@ -335,6 +337,8 @@ fn errno_child() -> u8 {
             raw(at(&short), p, 4, 0) == EINVAL,
             raw(at(&page), p, 4, 0) == E2BIG,
             raw(at(&spare), p, 4, 0) == EINVAL,
+            raw(at(&spare2), p, 4, 0) == EINVAL,
+            raw(at(&max_id), p, 4, 0) == EINVAL,
             raw(at(&longer), p, 4, 0) == 4,
             raw(at(&unknown), p, 4, 0) == E2BIG,
             raw(at(&bad_type), p, 4, 0) == EOPNOTSUPP,

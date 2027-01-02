@@ -704,9 +704,10 @@ fn clone_flags_ok(config: &CloneConfig, me: &Cur) -> KernelResult<()> {
     if flags & CLONE_PARENT != 0 && me.signal().is_some_and(|s| s.unkillable()) {
         return Err(KernelError::InvalidArgument);
     }
-    // A thread stays in its group's pid namespace: CLONE_THREAD with
-    // CLONE_NEWPID or CLONE_NEWUSER, or after an unshare(CLONE_NEWPID)
-    if flags & CLONE_THREAD != 0 {
+    // Threads and CLONE_PARENT siblings stay in their parent's pid/user
+    // namespaces: reject CLONE_NEWPID or CLONE_NEWUSER, or a pending
+    // unshare(CLONE_NEWPID) (Linux copy_process).
+    if flags & (CLONE_THREAD | CLONE_PARENT) != 0 {
         let for_children = me.nsproxy().map(|ns| Arc::as_ptr(ns.pid_ns.passive()));
         let own: *const crate::ns::PidNamespace = me.pid_ns();
         if flags & (CLONE_NEWPID | CLONE_NEWUSER) != 0 || for_children.is_some_and(|p| p != own) {
@@ -1733,6 +1734,31 @@ pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
     };
 
     // Validate clone3-specific constraints
+
+    // Reject CSIGNAL bits (0x00..=0xff, including unsupported CLONE_NEWTIME),
+    // legacy CLONE_DETACHED, and any unknown flag bits (Linux clone3_args_valid).
+    const CLONE3_VALID_FLAGS: u64 = super::clone_flags::CLONE_VM
+        | super::clone_flags::CLONE_FS
+        | super::clone_flags::CLONE_FILES
+        | super::clone_flags::CLONE_SIGHAND
+        | super::clone_flags::CLONE_PIDFD
+        | super::clone_flags::CLONE_PTRACE
+        | super::clone_flags::CLONE_VFORK
+        | super::clone_flags::CLONE_PARENT
+        | super::clone_flags::CLONE_THREAD
+        | super::clone_flags::CLONE_SYSVSEM
+        | super::clone_flags::CLONE_SETTLS
+        | super::clone_flags::CLONE_PARENT_SETTID
+        | super::clone_flags::CLONE_CHILD_CLEARTID
+        | super::clone_flags::CLONE_UNTRACED
+        | super::clone_flags::CLONE_CHILD_SETTID
+        | super::clone_flags::CLONE_IO
+        | super::clone_flags::CLONE_CLEAR_SIGHAND
+        | super::clone_flags::CLONE_INTO_CGROUP
+        | crate::ns::CLONE_NS_FLAGS;
+    if args.flags & !CLONE3_VALID_FLAGS != 0 {
+        return Err(KernelError::InvalidArgument);
+    }
 
     // exit_signal: CSIGNAL bits only, then a signal or 0 (Linux
     // copy_clone_args_from_user, clone3_args_valid: valid_signal)
