@@ -302,9 +302,10 @@ pub fn keyctl_read(key_serial: i32, buffer: UserPtr<u8>, buflen: usize) -> Kerne
     // Linux keyctl_read_key maps every lookup_user_key error to ENOKEY.
     let key = find_key(key_serial).map_err(|_| KernelError::NoKey)?;
     validate_key(&key, false)?;
-    // Linux keyctl_read_key: READ on the key, or else BOTH possessed AND SEARCH
-    // (a special keyring with perm == 0 is possessed but lacks SEARCH).
-    if !(key.possessed && check_key_permission(&key, KEY_NEED_SEARCH)) {
+    // Linux keyctl_read_key: READ on the key, or else possessed (which for
+    // positive serials already required SEARCH through process keyrings, and
+    // for KEY_SPEC_*_KEYRING is unconditionally true).
+    if !key.possessed {
         need(&key, KEY_NEED_READ)?;
     }
     let (mut need_len, _) = key.key_type().read(&key, &mut [])?;

@@ -1234,7 +1234,8 @@ fn key_harden() {
         0,
     );
 
-    // 5. Special keyring KEYCTL_READ with perm == 0 must fail with EACCES.
+    // 5. Special keyring with perm == 0: KEYCTL_READ via KEY_SPEC_THREAD_KEYRING
+    // succeeds (possessed), while KEYCTL_READ by numeric serial fails with EACCES.
     let tk = sys_keyctl(
         KEYCTL_GET_KEYRING_ID,
         spec(KEY_SPEC_THREAD_KEYRING),
@@ -1252,6 +1253,11 @@ fn key_harden() {
     t.eq(
         b"read perm=0 special",
         sys_keyctl_get(KEYCTL_READ, spec(KEY_SPEC_THREAD_KEYRING), &mut rbuf),
+        0,
+    );
+    t.eq(
+        b"read perm=0 serial",
+        sys_keyctl_get(KEYCTL_READ, tk as u64, &mut rbuf),
         EACCES,
     );
 
