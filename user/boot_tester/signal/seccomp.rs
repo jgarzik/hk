@@ -807,7 +807,13 @@ fn harden() {
         let _ = hk_syscall::sys_kill(c, SIGKILL as u32);
         let mut wst = 0i32;
         sys_wait4(c, Some(&mut wst), 0, None);
-        if r == EINVAL || r == -1 { 0 } else { 2 }
+        // PTRACE_SEIZE returns EIO (-5) for unknown options (EINVAL on
+        // PTRACE_SETOPTIONS, or EPERM (-1) when CONFIG_CHECKPOINT_RESTORE is on).
+        if r == -5 || r == EINVAL || r == -1 {
+            0
+        } else {
+            2
+        }
     });
     t.eq(b"unpriv suspend seccomp", i64::from(st_ptrace), 0);
 

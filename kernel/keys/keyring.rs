@@ -104,6 +104,13 @@ pub fn exec_keyrings(t: &Task) {
     set_task_keyrings(t, k);
 }
 
+/// Release all task keyring references in `do_exit` (thread context) so
+/// quota is returned before the parent's `wait4` returns and `Key::drop`
+/// never runs in RCU teardown.
+pub fn exit_keyrings(t: &Task) {
+    set_task_keyrings(t, TaskKeyrings::new());
+}
+
 /// Allocate a `String` copy of `s` fallibly (`ENOMEM` on OOM).
 fn try_string(s: &str) -> Result<String, KernelError> {
     let bytes = crate::util::kmem::try_to_vec(s.as_bytes())?;

@@ -266,21 +266,18 @@ impl Key {
         }
     }
 
-    /// Revoke the key (Linux `key_revoke` + `user_revoke` / `keyring_revoke`):
-    /// an invalidated key stays dead; payload is zeroized and uncharged and
-    /// keyring links are cleared outside `payload.write()`.
+    /// Revoke the key (Linux `key_revoke` + `user_revoke`): an invalidated
+    /// key stays dead; user payloads are zeroized and uncharged immediately.
+    /// Keyring links are kept until clear/invalidate/drop so revoking a
+    /// keyring stops possession/search immediately (EKEYREVOKED) without
+    /// synchronously evicting singly-linked children from KEY_DATABASE.
     pub fn revoke(&self) {
-        {
-            let mut payload = self.payload.write();
-            if self.state() != KeyState::Dead {
-                self.state
-                    .store(KeyState::Revoked as u32, Ordering::Release);
-            }
-            self.release_payload_locked(&mut payload);
+        let mut payload = self.payload.write();
+        if self.state() != KeyState::Dead {
+            self.state
+                .store(KeyState::Revoked as u32, Ordering::Release);
         }
-        if self.is_keyring() {
-            let _ = self.keyring_clear();
-        }
+        self.release_payload_locked(&mut payload);
     }
 
     /// Invalidate the key (mark as dead; Linux `key_invalidate`, under
@@ -1036,7 +1033,7 @@ mod tests {
         assert_eq!((total, written), (12, 4));
         assert_eq!(i32::from_ne_bytes(partial[..4].try_into().unwrap()), 101);
 
-        // 2. Revoking a keyring clears links and rejects new links; dead key rejected.
+        // 2. Revoking a keyring rejects new links/reads; dead key rejected.
         let dead = mk_u(104, "d", b"dead");
         dead.invalidate();
         assert_eq!(ring.keyring_add(&dead), Err(KernelError::NoKey));
@@ -1046,6 +1043,8 @@ mod tests {
             ring.read_keyring_serials(&mut partial),
             Err(KernelError::KeyRevoked)
         );
+        // Invalidation clears keyring links immediately.
+        ring.invalidate();
         assert!(ring.try_links().unwrap().is_empty());
 
         // 3. Revoking a user key releases payload bytes back to quota.

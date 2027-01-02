@@ -928,6 +928,9 @@ pub fn exit_current(status: Option<i32>) -> ! {
         // Clean up seccomp state for exiting task
         crate::seccomp::exit_seccomp(&current());
 
+        // Release task keyring references (and key quota) in thread context
+        crate::keys::keyring::exit_keyrings(&current());
+
         // The group's last thread deletes its timers (Linux exit_itimers
         // when group_dead)
         if group_dead && let Some(sig) = current().signal() {
