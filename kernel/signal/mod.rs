@@ -40,7 +40,8 @@ pub use fork::{
     init_fresh_signal_locked, install_fork_signal,
 };
 pub use group::{
-    CredGuard, ExecUpdateRead, GroupExit, SignalStruct, current_signal, with_current_signal,
+    CredGuard, ExecUpdateRead, GroupExit, RusageCounters, SignalStruct, current_signal,
+    with_current_signal,
 };
 pub use pending::{SigPending, SigQueue};
 pub use send::{

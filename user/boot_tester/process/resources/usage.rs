@@ -2,13 +2,17 @@
 
 use crate::harness::{fail_num, pass};
 use crate::helpers::{print, print_num, println};
-use hk_syscall::{RUsage, sys_getrusage, sys_sysinfo};
+use hk_syscall::{
+    MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, RUsage, Timespec, sys_exit, sys_fork,
+    sys_getrusage, sys_mmap, sys_munmap, sys_nanosleep, sys_sysinfo, sys_wait4,
+};
 
 pub fn run_tests() {
     test_sysinfo();
     test_getrusage();
     test_getrusage_einval();
     test_getrusage_times();
+    test_getrusage_full();
 }
 
 /// sysinfo syscall - get system information
@@ -140,4 +144,128 @@ fn test_getrusage_times() {
     } else {
         fail_num(b"GETRUSAGE_TIMES:FAIL negative time total=", total);
     }
+}
+
+/// Verify getrusage(RUSAGE_SELF / RUSAGE_THREAD / RUSAGE_CHILDREN) and wait4
+/// populate ru_maxrss, ru_minflt, and ru_nvcsw.
+#[inline(never)]
+fn test_getrusage_full() {
+    const RUSAGE_CHILDREN: i32 = -1;
+    const RUSAGE_THREAD: i32 = 1;
+    const IDX_MAXRSS: usize = 0;
+    const IDX_MINFLT: usize = 4;
+    const IDX_NVCSW: usize = 12;
+
+    let mut before = RUsage::filled(0);
+    if sys_getrusage(RUSAGE_SELF, &mut before) != 0 {
+        println(b"GETRUSAGE_FULL:FAIL self before");
+        return;
+    }
+
+    // Touch 64 fresh anonymous pages (256 KiB) to provoke minor faults & RSS.
+    let len = 64 * 4096u64;
+    let p = sys_mmap(
+        0,
+        len,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0,
+    );
+    if p < 0 {
+        fail_num(b"GETRUSAGE_FULL:FAIL mmap ", p);
+        return;
+    }
+    for i in 0..64usize {
+        // SAFETY: `p` is a freshly mapped anonymous RW region of `len` bytes.
+        unsafe { core::ptr::write_volatile((p as usize + i * 4096) as *mut u8, (i as u8) | 1) };
+    }
+    // SAFETY: `p` is the private mapping of `len` bytes created above and not
+    // referenced after unmap.
+    let _ = unsafe { sys_munmap(p as u64, len) };
+
+    // One brief sleep forces at least one voluntary context switch.
+    let ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 1_000_000,
+    };
+    let _ = sys_nanosleep(&ts, None);
+
+    let mut after = RUsage::filled(0);
+    let mut thr = RUsage::filled(0);
+    if sys_getrusage(RUSAGE_SELF, &mut after) != 0 || sys_getrusage(RUSAGE_THREAD, &mut thr) != 0 {
+        println(b"GETRUSAGE_FULL:FAIL self/thread after");
+        return;
+    }
+    if after.rest[IDX_MAXRSS] <= 0
+        || thr.rest[IDX_MAXRSS] <= 0
+        || after.rest[IDX_MINFLT] < before.rest[IDX_MINFLT] + 32
+        || after.rest[IDX_NVCSW] <= before.rest[IDX_NVCSW]
+    {
+        print(b"GETRUSAGE_FULL:FAIL self maxrss=");
+        print_num(after.rest[IDX_MAXRSS]);
+        print(b" dminflt=");
+        print_num(after.rest[IDX_MINFLT] - before.rest[IDX_MINFLT]);
+        print(b" dnvcsw=");
+        print_num(after.rest[IDX_NVCSW] - before.rest[IDX_NVCSW]);
+        println(b"");
+        return;
+    }
+
+    // Reap a child that faults 32 pages and sleeps once; check wait4 rusage
+    // and RUSAGE_CHILDREN accumulation.
+    let mut ch_before = RUsage::filled(0);
+    let _ = sys_getrusage(RUSAGE_CHILDREN, &mut ch_before);
+    let pid = sys_fork();
+    if pid < 0 {
+        println(b"GETRUSAGE_FULL:FAIL fork");
+        return;
+    }
+    if pid == 0 {
+        let clen = 32 * 4096u64;
+        let cp = sys_mmap(
+            0,
+            clen,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if cp >= 0 {
+            for i in 0..32usize {
+                // SAFETY: freshly mapped anonymous RW region of `clen` bytes.
+                unsafe { core::ptr::write_volatile((cp as usize + i * 4096) as *mut u8, 7) };
+            }
+        }
+        let _ = sys_nanosleep(&ts, None);
+        sys_exit(0);
+    }
+    let mut wstatus = 0i32;
+    let mut wru = RUsage::filled(0);
+    if sys_wait4(pid, Some(&mut wstatus), 0, Some(&mut wru)) != pid {
+        println(b"GETRUSAGE_FULL:FAIL wait4");
+        return;
+    }
+    let mut ch_after = RUsage::filled(0);
+    if sys_getrusage(RUSAGE_CHILDREN, &mut ch_after) != 0 {
+        println(b"GETRUSAGE_FULL:FAIL children");
+        return;
+    }
+    if wru.rest[IDX_MAXRSS] <= 0
+        || wru.rest[IDX_MINFLT] < 16
+        || wru.rest[IDX_NVCSW] < 1
+        || ch_after.rest[IDX_MAXRSS] < wru.rest[IDX_MAXRSS]
+        || ch_after.rest[IDX_MINFLT] < ch_before.rest[IDX_MINFLT] + wru.rest[IDX_MINFLT]
+        || ch_after.rest[IDX_NVCSW] < ch_before.rest[IDX_NVCSW] + wru.rest[IDX_NVCSW]
+    {
+        print(b"GETRUSAGE_FULL:FAIL child maxrss=");
+        print_num(wru.rest[IDX_MAXRSS]);
+        print(b" minflt=");
+        print_num(wru.rest[IDX_MINFLT]);
+        print(b" nvcsw=");
+        print_num(wru.rest[IDX_NVCSW]);
+        println(b"");
+        return;
+    }
+    pass(b"GETRUSAGE_FULL");
 }

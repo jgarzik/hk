@@ -4,7 +4,9 @@
 
 use super::current::{current, current_pgid, current_pid, current_pid_ns, current_tid};
 use super::fork::{do_clear_child_tid, signal_vfork_done};
-use super::rusage::{Rusage, Times, rusage_both};
+use super::rusage::{
+    Rusage, put_rusage, rusage_both, rusage_both_raw, rusage_from, task_rusage_counters,
+};
 use super::sched::do_task_dead;
 use super::tasklist::{GlobalTaskTable, TASKLIST, TaskRef, TaskView, task_ref};
 use crate::signal::SigInfo;
@@ -58,9 +60,13 @@ pub fn reap_zombie_child_times(
 }
 
 /// A reaped zombie's tid (a leader's: its pid; reported in the
-/// waiter's namespace), wait status, user and system time, and real
-/// uid (the kernel's)
-type WaitReport = (Pid, i32, u64, u64, u32);
+/// waiter's namespace), wait status, resource usage, and real uid.
+pub struct WaitReport {
+    pub pid: Pid,
+    pub status: i32,
+    pub rusage: Rusage,
+    pub uid: u32,
+}
 
 /// What a wait4/waitid asks for: the waiting process, wait4's pid,
 /// the flags, the caller's process group
@@ -132,17 +138,14 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
         tb.find(|t| reapable(tb, t, w))
             .map(|z| (zombie_report(tb, &z), reap_kind(&z)))
     };
-    let (report, kind) = found?;
+    let ((raw_report, times, counters), kind) = found?;
     // Numbered for the waiter while the zombie is still listed (Linux
     // wait_task_zombie: task_pid_vnr)
-    let tid = report.0;
-    let report = (
-        Pid::from(crate::task::pid::nr_ns(tid, w.ns)),
-        report.1,
-        report.2,
-        report.3,
-        report.4,
-    );
+    let tid = raw_report.pid;
+    let report = WaitReport {
+        pid: Pid::from(crate::task::pid::nr_ns(tid, w.ns)),
+        ..raw_report
+    };
     // WNOWAIT (waitid): report the zombie, leave it waitable
     if w.wflags & super::wait_options::WNOWAIT != 0 {
         return Some((report, Unhashed::default()));
@@ -172,9 +175,11 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
             .and_then(|t| thread_teller(table, t.task.pid, tid));
         return Some((report, unhash_thread(table, tid, z)));
     }
-    // The reaper's cutime/cstime
+    // The reaper's cutime/cstime and child rusage counters (Linux
+    // wait_task_zombie: psig->cutime += ..., psig->cmin_flt += ..., cmaxrss = max)
     if let Some(s) = current().signal().cloned() {
-        s.add_child_times(table, (report.2, report.3));
+        s.add_child_times(table, times);
+        s.add_child_rusage(table, counters);
     }
     let gone = reap_locked(table, tid);
     Some((
@@ -186,27 +191,34 @@ fn wait_zombie(table: &mut GlobalTaskTable, w: &Wait) -> Option<(WaitReport, Unh
     ))
 }
 
-/// Zombie `z`'s wait report `(tid, status, utime, stime, uid)`: a leader's
-/// time is its group's (every thread gone) and its children's (wait's
-/// rusage, Linux RUSAGE_BOTH); a thread's its own
-fn zombie_report(table: &GlobalTaskTable, z: &TaskView<'_>) -> WaitReport {
+/// Zombie `z`'s wait report, plus raw times and counters for folding into
+/// the reaper's child totals: a leader's includes its group and reaped
+/// children (Linux `RUSAGE_BOTH`); a thread's is its own.
+fn zombie_report(
+    table: &GlobalTaskTable,
+    z: &TaskView<'_>,
+) -> (WaitReport, (u64, u64), crate::signal::RusageCounters) {
     let own = z.exit_code();
-    // Linux wait_task_zombie: thread_group_cputime_adjusted
-    let (mut utime, mut stime) = if z.leader {
-        crate::task::sched::cputime::thread_group_cputime_adjusted(table, z.task.pid)
+    let (times, counters) = if z.leader {
+        rusage_both_raw(table, z.task.pid)
     } else {
-        crate::task::sched::cputime::task_cputime_adjusted(z.task)
+        (
+            crate::task::sched::cputime::task_cputime_adjusted(z.task),
+            task_rusage_counters(z.task),
+        )
     };
-    if z.leader
-        && let Some(s) = z.task.signal()
-    {
-        let (cu, cs) = s.child_times(table);
-        utime = utime.saturating_add(cu);
-        stime = stime.saturating_add(cs);
-    }
     // Linux wait_task_zombie: task_uid(p)
     let uid = z.task.cred_rcu(&crate::sync::rcu::read_lock()).uid.raw();
-    (z.task.tid(), group_status(z, own), utime, stime, uid)
+    (
+        WaitReport {
+            pid: z.task.tid(),
+            status: group_status(z, own),
+            rusage: rusage_from(times, counters),
+            uid,
+        },
+        times,
+        counters,
+    )
 }
 
 /// The wait status a zombie leader reports (Linux wait_task_zombie):
@@ -226,7 +238,7 @@ fn group_status(t: &TaskView<'_>, own: i32) -> i32 {
 /// under siglock), with its process's CPU time ([`rusage_both`]). The
 /// tracees are walked under the read lock, each stop read and its code
 /// taken under the tracee's siglock.
-fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(Tid, u32, u32, Times)> {
+fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(Tid, u32, u32, Rusage)> {
     let table = TASKLIST.read();
     let pgid = current_pgid();
     let (tid, pid, code, uid) = table.iter().find_map(|t| {
@@ -248,14 +260,14 @@ fn wait_traced(tracer_pid: Pid, target_pid: i64, wnowait: bool) -> Option<(Tid, 
         let uid = t.task.cred_rcu(&crate::sync::rcu::read_lock()).uid.raw();
         Some((t.task.tid(), t.task.pid, code, uid))
     })?;
-    let times = rusage_both(&table, pid);
+    let ru = rusage_both(&table, pid);
     // The tracee as the tracer numbers it (Linux wait_task_stopped:
     // task_pid_vnr)
     Some((
         Tid::from(crate::task::pid::nr_ns(tid, current_pid_ns())),
         code,
         uid,
-        times,
+        ru,
     ))
 }
 
@@ -282,7 +294,7 @@ fn wait_jobctl(
     parent_pid: Pid,
     target_pid: i64,
     wflags: i32,
-) -> Option<(Tid, JobReport, u32, Times)> {
+) -> Option<(Tid, JobReport, u32, Rusage)> {
     use super::wait_options::{WCONTINUED, WNOWAIT, WUNTRACED};
     if wflags & (WUNTRACED | WCONTINUED) == 0 {
         return None;
@@ -313,12 +325,12 @@ fn wait_jobctl(
         (wflags & WCONTINUED != 0 && crate::signal::stop::take_continued(&g, s, wnowait))
             .then(|| (t.task.tid(), t.task.pid, JobReport::Continued, uid))
     })?;
-    let times = rusage_both(&table, pid);
+    let ru = rusage_both(&table, pid);
     Some((
         Tid::from(crate::task::pid::nr_ns(tid, current_pid_ns())),
         r,
         uid,
-        times,
+        ru,
     ))
 }
 
@@ -1026,8 +1038,7 @@ pub fn sys_wait4(
         Report {
             pid: i64,
             status: i32,
-            utime: u64,
-            stime: u64,
+            rusage: Rusage,
         },
     }
     let w = core::pin::pin!(WaitEntry::new());
@@ -1036,31 +1047,27 @@ pub fn sys_wait4(
 
         // A tracee's ptrace stop: (code << 8) | 0x7f (Linux
         // wait_task_stopped)
-        if let Some((tid, code, _, (utime, stime))) = wait_traced(current_pid, pid, false) {
+        if let Some((tid, code, _, ru)) = wait_traced(current_pid, pid, false) {
             break Ok(Wait4Hit::Report {
                 pid: tid as i64,
                 status: ((code as i32) << 8) | 0x7f,
-                utime,
-                stime,
+                rusage: ru,
             });
         }
-        if let Some((child_pid, wait_status, utime, stime, _)) =
-            reap_zombie_child_times(current_pid, pid, options)
-        {
+        if let Some(rep) = reap_zombie_child_times(current_pid, pid, options) {
             // The zombie holds the Linux wait status word; the child's
-            // and its children's CPU time (Linux getrusage(RUSAGE_BOTH))
+            // and its children's rusage (Linux getrusage(RUSAGE_BOTH))
             break Ok(Wait4Hit::Report {
-                pid: child_pid as i64,
-                status: wait_status,
-                utime,
-                stime,
+                pid: rep.pid as i64,
+                status: rep.status,
+                rusage: rep.rusage,
             });
         }
         // A group stop (WUNTRACED): (sig << 8) | 0x7f; a continue
-        // (WCONTINUED): 0xffff; the child's CPU time either way (Linux
+        // (WCONTINUED): 0xffff; the child's rusage either way (Linux
         // wait_task_stopped, wait_task_continued: getrusage(p,
         // RUSAGE_BOTH))
-        if let Some((tid, r, _, (utime, stime))) = wait_jobctl(current_pid, pid, options) {
+        if let Some((tid, r, _, ru)) = wait_jobctl(current_pid, pid, options) {
             let status = match r {
                 JobReport::Stopped(code) => ((code as i32) << 8) | 0x7f,
                 JobReport::Continued => 0xffff,
@@ -1068,8 +1075,7 @@ pub fn sys_wait4(
             break Ok(Wait4Hit::Report {
                 pid: tid as i64,
                 status,
-                utime,
-                stime,
+                rusage: ru,
             });
         }
 
@@ -1095,11 +1101,10 @@ pub fn sys_wait4(
         Wait4Hit::Report {
             pid,
             status,
-            utime,
-            stime,
+            rusage: ru,
         } => {
             put_status(wstatus, status)?;
-            put_times(rusage, utime, stime)?;
+            put_wait_rusage(rusage, &ru)?;
             Ok(pid)
         }
     }
@@ -1113,10 +1118,10 @@ fn put_status(wstatus: UserPtr<i32>, st: i32) -> KernelResult<()> {
     Ok(())
 }
 
-/// Store a reported child's CPU times, if asked for
-fn put_times(rusage: UserPtr<Rusage>, utime: u64, stime: u64) -> KernelResult<()> {
+/// Store a reported child's resource usage, if asked for
+fn put_wait_rusage(rusage: UserPtr<Rusage>, ru: &Rusage) -> KernelResult<()> {
     if !rusage.is_null() {
-        super::rusage::put_rusage_times(rusage, utime, stime)?;
+        put_rusage(rusage, ru)?;
     }
     Ok(())
 }
@@ -1224,8 +1229,8 @@ pub fn sys_waitid(
     // Finish wait (back to Running & unqueued) BEFORE faulting usercopy.
     wq.finish_wait(w.as_ref());
     match result? {
-        Some((info, utime, stime)) => {
-            put_times(rusage, utime, stime)?;
+        Some((info, ru)) => {
+            put_wait_rusage(rusage, &ru)?;
             put_waitid_info(infop, &info)?;
             Ok(0)
         }
@@ -1275,45 +1280,37 @@ fn waitid_resolve_target(idtype: i32, id: u64, mut nohang: bool) -> KernelResult
 }
 
 /// Poll for a reportable traced, zombie, or job-control child event.
-fn waitid_try_collect(
-    current_pid: Pid,
-    wait_pid: i64,
-    options: i32,
-) -> Option<(SigInfo, u64, u64)> {
+fn waitid_try_collect(current_pid: Pid, wait_pid: i64, options: i32) -> Option<(SigInfo, Rusage)> {
     use super::wait_options::{WEXITED, WNOWAIT};
     use crate::signal::si_code;
 
-    if let Some((tid, code, uid, (utime, stime))) =
-        wait_traced(current_pid, wait_pid, options & WNOWAIT != 0)
-    {
+    if let Some((tid, code, uid, ru)) = wait_traced(current_pid, wait_pid, options & WNOWAIT != 0) {
         return Some((
             chld_info(si_code::CLD_TRAPPED, tid as i32, uid, code as i32),
-            utime,
-            stime,
+            ru,
         ));
     }
 
     if options & WEXITED != 0
-        && let Some((child_pid, wait_status, utime, stime, uid)) =
-            reap_zombie_child_times(current_pid, wait_pid, options)
+        && let Some(rep) = reap_zombie_child_times(current_pid, wait_pid, options)
     {
-        let termsig = wait_status & 0x7f;
+        let termsig = rep.status & 0x7f;
         let (code, status) = if termsig == 0 {
-            (si_code::CLD_EXITED, (wait_status >> 8) & 0xff)
-        } else if wait_status & 0x80 != 0 {
+            (si_code::CLD_EXITED, (rep.status >> 8) & 0xff)
+        } else if rep.status & 0x80 != 0 {
             (si_code::CLD_DUMPED, termsig)
         } else {
             (si_code::CLD_KILLED, termsig)
         };
-        return Some((chld_info(code, child_pid as i32, uid, status), utime, stime));
+        return Some((chld_info(code, rep.pid as i32, rep.uid, status), rep.rusage));
     }
 
-    if let Some((tid, r, uid, (utime, stime))) = wait_jobctl(current_pid, wait_pid, options) {
+    if let Some((tid, r, uid, ru)) = wait_jobctl(current_pid, wait_pid, options) {
         let (code, status) = match r {
             JobReport::Stopped(c) => (si_code::CLD_STOPPED, c as i32),
             JobReport::Continued => (si_code::CLD_CONTINUED, crate::signal::SIGCONT.nr() as i32),
         };
-        return Some((chld_info(code, tid as i32, uid, status), utime, stime));
+        return Some((chld_info(code, tid as i32, uid, status), ru));
     }
     None
 }

@@ -447,8 +447,24 @@ pub fn nr_blockdev_pages() -> u64 {
 pub fn submit_bio(bdev: &BlockDevice, mut bio: Box<Bio>) {
     use crate::mm::alloc::vmstat::{Event, count};
     match bio.op {
-        BioOp::Read => count(Event::PgPgIn, bio.sectors()),
-        BioOp::Write => count(Event::PgPgOut, bio.sectors()),
+        BioOp::Read => {
+            let sectors = bio.sectors();
+            count(Event::PgPgIn, sectors);
+            if !crate::sync::in_interrupt() {
+                crate::task::current::current()
+                    .inblock
+                    .fetch_add(sectors, Ordering::Relaxed);
+            }
+        }
+        BioOp::Write => {
+            let sectors = bio.sectors();
+            count(Event::PgPgOut, sectors);
+            if !crate::sync::in_interrupt() {
+                crate::task::current::current()
+                    .oublock
+                    .fetch_add(sectors, Ordering::Relaxed);
+            }
+        }
         _ => {}
     }
     // A removed disk's I/O fails with EIO (Linux bio_queue_enter on a

@@ -641,6 +641,7 @@ impl GlobalTaskTable {
             self.unlink_thread(&t, &mut g);
             if let Some(s) = t.signal() {
                 s.add_dead_times(self, crate::task::sched::cputime::task_cputime(&t));
+                s.add_dead_rusage(self, crate::task::rusage::task_rusage_counters(&t));
             }
             h.leave(&t, None, self, &g);
         }

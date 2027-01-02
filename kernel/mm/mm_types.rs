@@ -59,6 +59,8 @@ pub struct Mm {
     mmlist_owner: crate::util::list::Owner,
     /// Resident 4 KiB pages mapped in user page tables (Linux mm->rss_stat)
     rss_pages: AtomicI64,
+    /// Peak resident 4 KiB pages (Linux mm->hiwater_rss)
+    hiwater_rss: AtomicU64,
     /// Swap PTEs in user page tables (Linux MM_SWAPENTS)
     swap_ents: AtomicI64,
     /// Skip this mm in OOM selection (Linux MMF_OOM_SKIP): set once `exit_mmap`
@@ -202,7 +204,20 @@ impl Mm {
     /// Adjust mapped resident 4 KiB page count (lock-free, Linux add_mm_counter)
     #[inline]
     pub fn add_rss(&self, delta: i64) {
-        self.rss_pages.fetch_add(delta, Ordering::Relaxed);
+        let prev = self.rss_pages.fetch_add(delta, Ordering::Relaxed);
+        if delta > 0 {
+            let cur = prev.saturating_add(delta).max(0) as u64;
+            self.hiwater_rss.fetch_max(cur, Ordering::Relaxed);
+        }
+    }
+
+    /// Peak resident 4 KiB pages observed for this address space (Linux
+    /// `get_mm_hiwater_rss`)
+    #[inline]
+    pub fn hiwater_rss(&self) -> u64 {
+        self.hiwater_rss
+            .load(Ordering::Relaxed)
+            .max(self.rss_pages())
     }
 
     /// Adjust swap PTE count (lock-free, Linux add_mm_counter(MM_SWAPENTS))
@@ -323,6 +338,7 @@ impl MmRef {
                 mmlist: crate::util::list::Link::new(),
                 mmlist_owner: crate::util::list::Owner::new(),
                 rss_pages: AtomicI64::new(0),
+                hiwater_rss: AtomicU64::new(0),
                 swap_ents: AtomicI64::new(0),
                 oom_skip: AtomicBool::new(false),
                 unstable: AtomicBool::new(false),
@@ -410,9 +426,13 @@ pub fn get_task_mm_users(t: &crate::task::Task) -> Option<MmRef> {
 /// The top-level table is still loaded on this CPU, which keeps it as for
 /// a kernel thread.
 pub fn exit_mm() {
-    let Some(mm) = crate::task::current::current().task_lock().set_mm(None) else {
+    let me = crate::task::current::current();
+    let Some(mm) = me.task_lock().set_mm(None) else {
         return;
     };
+    if let Some(sig) = me.signal() {
+        sig.record_maxrss(mm.hiwater_rss());
+    }
     crate::task::sched::keep_lazy_mm(mm.arc().clone());
     drop(mm);
 }

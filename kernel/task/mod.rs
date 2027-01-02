@@ -416,6 +416,10 @@ pub struct Task {
     pub nr_dirtied: AtomicU64,
     /// Major page faults (swap-in required - I/O needed)
     pub maj_flt: AtomicU64,
+    /// Block input operations (512-byte sectors read, Linux `ru_inblock`)
+    pub inblock: AtomicU64,
+    /// Block output operations (512-byte sectors written, Linux `ru_oublock`)
+    pub oublock: AtomicU64,
 
     /// Its place in the task list (Linux task->tasks; under TASKLIST)
     pub tasks_link: crate::util::list::Link,
@@ -1070,6 +1074,8 @@ macro_rules! task_literal {
             min_flt: AtomicU64::new(0),
             nr_dirtied: AtomicU64::new(0),
             maj_flt: AtomicU64::new(0),
+            inblock: AtomicU64::new(0),
+            oublock: AtomicU64::new(0),
             tasks_link: crate::util::list::Link::new(),
             sibling: crate::util::list::Link::new(),
             thread_node: crate::util::list::Link::new(),

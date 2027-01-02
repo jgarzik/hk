@@ -15,6 +15,34 @@ use super::*;
 
 use crate::task::rlimit::{RLIM_NLIMITS, RLimit};
 
+/// Non-CPU-time resource usage counters accumulated across exited threads
+/// and reaped children (Linux `signal_struct::{min_flt,maj_flt,inblock,
+/// oublock,nvcsw,nivcsw,maxrss}` and `c*` counterparts).
+#[derive(Clone, Copy, Default)]
+pub struct RusageCounters {
+    pub min_flt: u64,
+    pub maj_flt: u64,
+    pub inblock: u64,
+    pub oublock: u64,
+    pub nvcsw: u64,
+    pub nivcsw: u64,
+    /// Peak resident set size in 4 KiB pages
+    pub maxrss: u64,
+}
+
+impl RusageCounters {
+    /// Accumulate `other` into `self` (summing counts and taking peak `maxrss`).
+    pub fn accumulate(&mut self, other: Self) {
+        self.min_flt = self.min_flt.wrapping_add(other.min_flt);
+        self.maj_flt = self.maj_flt.wrapping_add(other.maj_flt);
+        self.inblock = self.inblock.wrapping_add(other.inblock);
+        self.oublock = self.oublock.wrapping_add(other.oublock);
+        self.nvcsw = self.nvcsw.wrapping_add(other.nvcsw);
+        self.nivcsw = self.nivcsw.wrapping_add(other.nivcsw);
+        self.maxrss = self.maxrss.max(other.maxrss);
+    }
+}
+
 /// Per-process signal structure (mirrors Linux signal_struct)
 ///
 /// This structure is shared by all threads in a thread group (CLONE_THREAD).
@@ -107,6 +135,14 @@ pub struct SignalStruct {
     /// signal->cutime/cstime): updated under TASKLIST's write lock and
     /// read under its read lock
     child_times: crate::task::TableCell<(u64, u64)>,
+    /// Non-time rusage counters of exited threads in this group, updated
+    /// under TASKLIST's write lock and read under its read lock
+    dead_rusage: crate::task::TableCell<RusageCounters>,
+    /// Non-time rusage counters of reaped children and theirs (Linux
+    /// signal->cmin_flt..cmaxrss), updated under TASKLIST's write lock
+    child_rusage: crate::task::TableCell<RusageCounters>,
+    /// Peak RSS (pages) folded in on `exit_mm` / `exec_replace_image`
+    maxrss: AtomicU64,
     /// Process CPU timers' state (Linux signal->cputimer)
     pub cputimer: crate::time::cpu_timer::GroupCputimer,
     /// The group's utime/stime last reported, adjusted (Linux
@@ -332,6 +368,9 @@ impl SignalStruct {
             quick: crate::sync::InstanceCell::new(1),
             dead_times: crate::task::TableCell::new(crate::task::sched::cputime::TaskCputime::default()),
             child_times: crate::task::TableCell::new((0, 0)),
+            dead_rusage: crate::task::TableCell::new(RusageCounters::default()),
+            child_rusage: crate::task::TableCell::new(RusageCounters::default()),
+            maxrss: AtomicU64::new(0),
             cputimer: crate::time::cpu_timer::GroupCputimer::new(),
             prev_cputime: crate::task::sched::cputime::PrevCputime::new(),
             shared: crate::sync::InstanceCell::new(GroupPending::new()),
@@ -534,6 +573,49 @@ impl SignalStruct {
     /// (cutime, cstime), TASKLIST held
     pub fn child_times(&self, table: &crate::task::tasklist::GlobalTaskTable) -> (u64, u64) {
         *self.child_times.access(table)
+    }
+
+    /// Fold an address space's peak RSS (pages) into the group's `maxrss`
+    /// (called on `exit_mm` and `exec_replace_image`).
+    pub fn record_maxrss(&self, pages: u64) {
+        self.maxrss.fetch_max(pages, Ordering::Relaxed);
+    }
+
+    /// Peak RSS (pages) recorded across exited/exec'd `Mm`s.
+    pub fn maxrss(&self) -> u64 {
+        self.maxrss.load(Ordering::Relaxed)
+    }
+
+    /// Fold a departing thread's rusage counters into the group's dead
+    /// totals, under TASKLIST's write lock.
+    pub fn add_dead_rusage(
+        &self,
+        table: &mut crate::task::tasklist::GlobalTaskTable,
+        c: RusageCounters,
+    ) {
+        self.dead_rusage.access_mut(table).accumulate(c);
+    }
+
+    /// Dead threads' rusage counters, TASKLIST held.
+    pub fn dead_rusage(&self, table: &crate::task::tasklist::GlobalTaskTable) -> RusageCounters {
+        let mut r = *self.dead_rusage.access(table);
+        r.maxrss = r.maxrss.max(self.maxrss());
+        r
+    }
+
+    /// Fold a reaped child's rusage counters into the reaper's child totals,
+    /// under TASKLIST's write lock.
+    pub fn add_child_rusage(
+        &self,
+        table: &mut crate::task::tasklist::GlobalTaskTable,
+        c: RusageCounters,
+    ) {
+        self.child_rusage.access_mut(table).accumulate(c);
+    }
+
+    /// Reaped children's rusage counters, TASKLIST held.
+    pub fn child_rusage(&self, table: &crate::task::tasklist::GlobalTaskTable) -> RusageCounters {
+        *self.child_rusage.access(table)
     }
 
     /// Its threads that have not started exiting, the caller included if

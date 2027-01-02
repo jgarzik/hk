@@ -1277,6 +1277,11 @@ fn exec_replace_image(
 
     // Leave the old tables before releasing them: their frames may be
     // reused at once by another CPU
+    if let Some(old_mm) = &old
+        && let Some(sig) = me.signal()
+    {
+        sig.record_maxrss(old_mm.hiwater_rss());
+    }
     crate::task::sched::exec_mm(&new);
     drop(new);
     drop(old);
