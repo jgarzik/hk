@@ -173,16 +173,22 @@ pub fn tick() {
     }
 }
 
-/// A CPU's part folds past this (Linux calculate_normal_threshold:
-/// 2 * fls(CPUs) * (1 + fls(memory in 128 MiB units)), at most 125),
-/// fixed once the CPUs and memory are known
+/// Per-CPU fold threshold (Linux `calculate_normal_threshold`:
+/// `2 * fls(CPUs) * (1 + fls(memory in 128 MiB units))`, at most 125).
+/// Starts at the 1-CPU minimum (`2`) during early boot and is recomputed once
+/// SMP CPUs and RAM are online via [`refresh_thresholds`].
+static THRESHOLD: AtomicI64 = AtomicI64::new(2);
+
 fn threshold() -> i64 {
-    static T: spin::Once<i64> = spin::Once::new();
-    *T.call_once(|| {
-        let cpus = u64::from(crate::cpu::nr_cpu_ids());
-        let mem = crate::FRAME_ALLOCATOR.stats().total_bytes >> 27;
-        calc_threshold(cpus, mem)
-    })
+    THRESHOLD.load(Ordering::Relaxed)
+}
+
+/// Recompute the per-CPU vmstat fold threshold after SMP bring-up and memory
+/// initialization (Linux `refresh_zone_stat_thresholds`).
+pub fn refresh_thresholds() {
+    let cpus = u64::from(crate::cpu::nr_cpu_ids().max(1));
+    let mem = crate::FRAME_ALLOCATOR.stats().total_bytes >> 27;
+    THRESHOLD.store(calc_threshold(cpus, mem), Ordering::Relaxed);
 }
 
 fn fls(v: u64) -> i64 {

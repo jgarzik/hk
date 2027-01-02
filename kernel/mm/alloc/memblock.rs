@@ -21,10 +21,10 @@
 use crate::mm::{PAGE_MASK, PAGE_SIZE};
 use crate::sync::Spinlock;
 
-/// Ranges per set: four times Linux INIT_MEMBLOCK_REGIONS (hk does not
-/// grow the arrays later, Linux memblock_double_array); the largest
-/// firmware maps have a few hundred entries
-const MAX_REGIONS: usize = 512;
+/// Initial inline capacity per set: four times Linux `INIT_MEMBLOCK_REGIONS`;
+/// once the direct map is live (`Memblock::allow_resize`), arrays double on
+/// demand (`memblock_double_array`).
+const INIT_REGIONS: usize = 512;
 
 /// A physical range [base, end)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -51,22 +51,76 @@ impl Range {
     }
 }
 
-/// Sorted, non-overlapping, non-adjacent ranges
+/// Sorted, non-overlapping, non-adjacent ranges.
+///
+/// Starts inline with [`INIT_REGIONS`] slots so [`Self::new`] is `const fn`
+/// before the direct map exists; once [`Memblock::allow_resize`] is enabled,
+/// [`Memblock::double_array`] can move the backing array to dynamically
+/// allocated RAM.
+///
+/// # Invariants
+/// - When `dyn_ptr` is null, `cap == INIT_REGIONS` and `inline[..n]` holds the
+///   sorted ranges.
+/// - When `dyn_ptr` is non-null, it points to a properly aligned writable
+///   allocation of `cap` initialized `Range` entries and `n <= cap`.
 pub struct RangeSet {
-    r: [Range; MAX_REGIONS],
+    inline: [Range; INIT_REGIONS],
+    dyn_ptr: *mut Range,
+    cap: usize,
+    dyn_phys: u64,
+    dyn_size: u64,
     n: usize,
+}
+
+// SAFETY: `RangeSet` exclusively owns its optional dynamic backing buffer and
+// is only accessed through `&mut self` or under `MEMBLOCK`.
+unsafe impl Send for RangeSet {}
+
+#[cfg(test)]
+impl Drop for RangeSet {
+    fn drop(&mut self) {
+        if !self.dyn_ptr.is_null() {
+            let layout =
+                core::alloc::Layout::array::<Range>(self.cap).expect("valid RangeSet layout");
+            // SAFETY: in `#[cfg(test)]`, `dyn_ptr` was allocated with `alloc::alloc::alloc`
+            // using this exact `layout`.
+            unsafe { alloc::alloc::dealloc(self.dyn_ptr.cast::<u8>(), layout) };
+        }
+    }
 }
 
 impl RangeSet {
     pub const fn new() -> Self {
         Self {
-            r: [Range { base: 0, end: 0 }; MAX_REGIONS],
+            inline: [Range { base: 0, end: 0 }; INIT_REGIONS],
+            dyn_ptr: core::ptr::null_mut(),
+            cap: INIT_REGIONS,
+            dyn_phys: 0,
+            dyn_size: 0,
             n: 0,
         }
     }
 
+    fn slice(&self) -> &[Range] {
+        if self.dyn_ptr.is_null() {
+            &self.inline
+        } else {
+            // SAFETY: type invariant: `dyn_ptr` points to `cap` initialized `Range`s.
+            unsafe { core::slice::from_raw_parts(self.dyn_ptr, self.cap) }
+        }
+    }
+
+    fn slice_mut(&mut self) -> &mut [Range] {
+        if self.dyn_ptr.is_null() {
+            &mut self.inline
+        } else {
+            // SAFETY: type invariant: `dyn_ptr` is uniquely owned and holds `cap` `Range`s.
+            unsafe { core::slice::from_raw_parts_mut(self.dyn_ptr, self.cap) }
+        }
+    }
+
     pub fn ranges(&self) -> &[Range] {
-        &self.r[..self.n]
+        &self.slice()[..self.n]
     }
 
     /// Add [base, end), merging with overlapping or adjacent ranges.
@@ -75,20 +129,23 @@ impl RangeSet {
         if base >= end {
             return true;
         }
+        let n = self.n;
+        let cap = self.cap;
+        let buf = self.slice_mut();
         // First range ending at or after `base`
-        let lo = self.r[..self.n].partition_point(|x| x.end < base);
+        let lo = buf[..n].partition_point(|x| x.end < base);
         // First range starting after `end`
-        let hi = self.r[..self.n].partition_point(|x| x.base <= end);
+        let hi = buf[..n].partition_point(|x| x.base <= end);
         if lo < hi {
-            base = base.min(self.r[lo].base);
-            end = end.max(self.r[hi - 1].end);
-        } else if self.n == MAX_REGIONS {
+            base = base.min(buf[lo].base);
+            end = end.max(buf[hi - 1].end);
+        } else if n == cap {
             return false;
         }
-        // Replace r[lo..hi] with the merged range
-        let tail = self.n - hi;
-        self.r.copy_within(hi..self.n, lo + 1);
-        self.r[lo] = Range { base, end };
+        // Replace buf[lo..hi] with the merged range
+        let tail = n - hi;
+        buf.copy_within(hi..n, lo + 1);
+        buf[lo] = Range { base, end };
         self.n = lo + 1 + tail;
         true
     }
@@ -100,13 +157,16 @@ impl RangeSet {
         if base >= end {
             return true;
         }
-        let lo = self.r[..self.n].partition_point(|x| x.end <= base);
-        let hi = self.r[..self.n].partition_point(|x| x.base < end);
+        let old_n = self.n;
+        let cap = self.cap;
+        let buf = self.slice_mut();
+        let lo = buf[..old_n].partition_point(|x| x.end <= base);
+        let hi = buf[..old_n].partition_point(|x| x.base < end);
         if lo >= hi {
             return true;
         }
-        let first = self.r[lo];
-        let last = self.r[hi - 1];
+        let first = buf[lo];
+        let last = buf[hi - 1];
         let left = (first.base < base).then_some(Range {
             base: first.base,
             end: base,
@@ -116,13 +176,13 @@ impl RangeSet {
             end: last.end,
         });
         let keep = usize::from(left.is_some()) + usize::from(right.is_some());
-        let n = self.n - (hi - lo) + keep;
-        if n > MAX_REGIONS {
+        let n = old_n - (hi - lo) + keep;
+        if n > cap {
             return false;
         }
-        self.r.copy_within(hi..self.n, lo + keep);
+        buf.copy_within(hi..old_n, lo + keep);
         for (i, piece) in left.into_iter().chain(right).enumerate() {
-            self.r[lo + i] = piece;
+            buf[lo + i] = piece;
         }
         self.n = n;
         true
@@ -217,12 +277,27 @@ pub enum NomapError {
     Full,
 }
 
+/// Which `RangeSet` inside [`Memblock`] is being resized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetKind {
+    Memory,
+    Reserved,
+    #[cfg_attr(
+        all(not(test), not(target_arch = "aarch64")),
+        expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
+    )]
+    Nomap,
+}
+
 /// RAM and reserved ranges
 pub struct Memblock {
     pub memory: RangeSet,
     pub reserved: RangeSet,
     /// Ranges left out of the linear map (Linux MEMBLOCK_NOMAP)
     nomap: RangeSet,
+    /// True once the direct map is live and `double_array` may allocate RAM
+    /// (Linux `memblock_can_resize`).
+    can_resize: bool,
 }
 
 impl Memblock {
@@ -231,7 +306,111 @@ impl Memblock {
             memory: RangeSet::new(),
             reserved: RangeSet::new(),
             nomap: RangeSet::new(),
+            can_resize: false,
         }
+    }
+
+    /// Allow `memory`, `reserved`, and `nomap` arrays to grow dynamically via
+    /// [`Self::double_array`] once the direct map of RAM is live (Linux
+    /// `memblock_allow_resize`).
+    pub fn allow_resize(&mut self) {
+        self.can_resize = true;
+    }
+
+    fn set_mut(&mut self, which: SetKind) -> &mut RangeSet {
+        match which {
+            SetKind::Memory => &mut self.memory,
+            SetKind::Reserved => &mut self.reserved,
+            SetKind::Nomap => &mut self.nomap,
+        }
+    }
+
+    /// Double the backing array of `which` (Linux `memblock_double_array`).
+    /// Returns `false` if resizing is not yet permitted or allocation fails.
+    fn double_array(&mut self, which: SetKind) -> bool {
+        if !self.can_resize {
+            return false;
+        }
+        // If growing `memory` or `nomap`, ensure `reserved` can record the new
+        // array allocation first without overflowing.
+        if which != SetKind::Reserved
+            && self.reserved.n == self.reserved.cap
+            && !self.double_array(SetKind::Reserved)
+        {
+            return false;
+        }
+        let (old_cap, n) = {
+            let s = self.set_mut(which);
+            (s.cap, s.n)
+        };
+        let Some(new_cap) = old_cap.checked_mul(2) else {
+            return false;
+        };
+        let Some(raw_bytes) = new_cap.checked_mul(core::mem::size_of::<Range>()) else {
+            return false;
+        };
+        let new_bytes = (raw_bytes as u64).next_multiple_of(PAGE_SIZE);
+
+        #[cfg(not(test))]
+        let (new_ptr, new_phys) = {
+            let mut found = None;
+            self.for_each_free(|base, end| {
+                if let Some(top) = end.checked_sub(new_bytes).map(|t| t & PAGE_MASK)
+                    && top >= base
+                {
+                    found = Some(top);
+                }
+            });
+            let Some(pa) = found else {
+                return false;
+            };
+            let ptr = crate::arch::phys_to_virt(pa).cast::<Range>();
+            (ptr, pa)
+        };
+
+        #[cfg(test)]
+        let (new_ptr, new_phys) = {
+            let Ok(layout) = core::alloc::Layout::array::<Range>(new_cap) else {
+                return false;
+            };
+            // SAFETY: non-zero layout (`new_cap >= 1024`, `size_of::<Range>() == 16`).
+            let raw = unsafe { alloc::alloc::alloc(layout) }.cast::<Range>();
+            if raw.is_null() {
+                return false;
+            }
+            (raw, 0u64)
+        };
+
+        let (old_phys, old_size) = {
+            let s = self.set_mut(which);
+            // SAFETY: `new_ptr` points to `new_cap` writable, aligned `Range`
+            // slots (at least `new_bytes` bytes from `for_each_free` or `alloc`).
+            unsafe {
+                core::ptr::copy_nonoverlapping(s.ranges().as_ptr(), new_ptr, n);
+                core::ptr::write_bytes(new_ptr.add(n), 0, new_cap - n);
+            }
+            #[cfg(test)]
+            if !s.dyn_ptr.is_null() {
+                let old_layout = core::alloc::Layout::array::<Range>(s.cap)
+                    .expect("valid previous RangeSet layout");
+                // SAFETY: matches the `alloc::alloc::alloc` in the previous resize.
+                unsafe { alloc::alloc::dealloc(s.dyn_ptr.cast::<u8>(), old_layout) };
+            }
+            let prev = (s.dyn_phys, s.dyn_size);
+            s.dyn_ptr = new_ptr;
+            s.cap = new_cap;
+            s.dyn_phys = new_phys;
+            s.dyn_size = if new_phys != 0 { new_bytes } else { 0 };
+            prev
+        };
+
+        if new_phys != 0 {
+            let _ = self.reserved.add(new_phys, new_phys + new_bytes);
+        }
+        if old_size != 0 {
+            let _ = self.reserved.remove(old_phys, old_phys + old_size);
+        }
+        true
     }
 
     /// RAM at [base, base + size), trimmed to whole pages; firmware
@@ -241,7 +420,8 @@ impl Memblock {
     /// resizing is allowed)
     pub fn add(&mut self, base: u64, size: u64) {
         let (b, e) = inner(base, size);
-        if !self.memory.add(b, e) {
+        if !self.memory.add(b, e) && !(self.double_array(SetKind::Memory) && self.memory.add(b, e))
+        {
             warn_dropped(b, e);
         }
     }
@@ -251,7 +431,9 @@ impl Memblock {
     /// whole range straddling the hole is dropped
     pub fn remove(&mut self, base: u64, size: u64) {
         let (b, e) = outer(base, size);
-        if !self.memory.remove(b, e) {
+        if !self.memory.remove(b, e)
+            && !(self.double_array(SetKind::Memory) && self.memory.remove(b, e))
+        {
             self.drop_straddling(b, e);
         }
     }
@@ -259,11 +441,13 @@ impl Memblock {
     /// Remove every memory range meeting [b, e) whole
     fn drop_straddling(&mut self, b: u64, e: u64) {
         let m = &mut self.memory;
+        let n = m.n;
+        let buf = m.slice_mut();
         let mut kept = 0;
-        for i in 0..m.n {
-            let x = m.r[i];
+        for i in 0..n {
+            let x = buf[i];
             if x.end <= b || x.base >= e {
-                m.r[kept] = x;
+                buf[kept] = x;
                 kept += 1;
             } else {
                 warn_dropped(x.base, x.end);
@@ -275,18 +459,20 @@ impl Memblock {
     /// Mark [base, base + size) in use: no page it touches is free
     pub fn reserve(&mut self, base: u64, size: u64) {
         let (b, e) = clip(base, size);
-        assert!(
-            self.reserved.add(b, e),
-            "memblock: too many reserved ranges"
-        );
+        if !self.reserved.add(b, e) {
+            assert!(
+                self.double_array(SetKind::Reserved) && self.reserved.add(b, e),
+                "memblock: too many reserved ranges"
+            );
+        }
     }
 
     /// Keep the whole pages of [base, base + size) out of the linear map,
     /// and every page it touches out of use (Linux
     /// early_init_dt_reserve_memory, memblock_mark_nomap). RAM in use
     /// already is refused, as Linux does: the kernel needs it mapped. A
-    /// range the table has no room for (Linux's grows) is reserved
-    /// instead: mapped, but not used
+    /// range the table has no room for is reserved instead: mapped, but
+    /// not used
     #[cfg_attr(
         all(not(test), not(target_arch = "aarch64")),
         expect(dead_code, reason = "nomap memblock tracking is aarch64-only")
@@ -296,7 +482,7 @@ impl Memblock {
         if self.memory.overlaps(b, e) && self.reserved.overlaps(b, e) {
             return Err(NomapError::Busy);
         }
-        if !self.nomap.add(b, e) {
+        if !self.nomap.add(b, e) && !(self.double_array(SetKind::Nomap) && self.nomap.add(b, e)) {
             self.reserve(base, size);
             return Err(NomapError::Full);
         }
@@ -422,7 +608,7 @@ mod tests {
     #[test]
     fn full_set_refuses() {
         let mut s = RangeSet::new();
-        for i in 0..MAX_REGIONS as u64 {
+        for i in 0..INIT_REGIONS as u64 {
             assert!(s.add(i * 10, i * 10 + 5));
         }
         assert!(!s.add(10_000, 10_005));
@@ -437,11 +623,32 @@ mod tests {
     #[test]
     fn huge_memory_map_does_not_panic() {
         let mut m = Memblock::new();
-        for i in 0..(MAX_REGIONS as u64 + 100) {
+        for i in 0..(INIT_REGIONS as u64 + 100) {
             m.add(0x10_0000 + i * 0x2000, 0x1000);
         }
-        assert_eq!(m.memory.ranges().len(), MAX_REGIONS);
+        assert_eq!(m.memory.ranges().len(), INIT_REGIONS);
         assert!(m.alloc(0x1000, 0x1000).is_some());
+    }
+
+    /// Once resizing is enabled, `memory`, `reserved`, and `nomap` double
+    /// dynamically past `INIT_REGIONS` without panicking.
+    #[test]
+    fn resize_past_initial_capacity() {
+        let mut m = Memblock::new();
+        m.add(0x10_0000, 0x4000_0000);
+        m.allow_resize();
+        for i in 0..(INIT_REGIONS as u64 + 200) {
+            m.reserve(0x20_0000 + i * 0x2000, 0x1000);
+        }
+        assert_eq!(m.reserved.ranges().len(), INIT_REGIONS + 200);
+        for i in 0..(INIT_REGIONS as u64 + 100) {
+            m.add(0x8000_0000 + i * 0x2000, 0x1000);
+        }
+        assert_eq!(m.memory.ranges().len(), 1 + INIT_REGIONS + 100);
+        for i in 0..(INIT_REGIONS as u64 + 50) {
+            assert!(m.mark_nomap(0x4000_0000 + i * 0x2000, 0x1000).is_ok());
+        }
+        assert_eq!(m.nomap.ranges().len(), INIT_REGIONS + 50);
     }
 
     #[test]

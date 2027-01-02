@@ -97,6 +97,7 @@ pub unsafe fn init() {
         core::arch::asm!("mov cr3, {}", in(reg) swapper_phys(), options(nostack));
         map_ram();
     }
+    MEMBLOCK.lock().allow_resize();
 }
 
 /// Page table for the AP trampoline: the boot table's identity map of

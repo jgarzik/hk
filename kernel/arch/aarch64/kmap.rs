@@ -169,6 +169,7 @@ pub unsafe fn init() {
     drop_idmap();
     // SAFETY: once, on the table just installed
     unsafe { map_ram() };
+    crate::mm::alloc::memblock::MEMBLOCK.lock().allow_resize();
 }
 
 /// Leave the boot identity map on this CPU (APs, after reaching the

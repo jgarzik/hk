@@ -356,16 +356,6 @@ Sockets (`net/socket.rs`, `net/sock.rs`):
 
 Missing:
 
-- The per-CPU counter threshold is fixed too early
-  (`mm/alloc/vmstat.rs` `threshold`): a `spin::Once` computes it at the
-  first counter update, which is the first page allocation of the
-  boot, when one CPU is known and the frame allocator may not have all
-  its memory. It stays at the one-CPU value, so each CPU folds its
-  part into the global counters far more often than Linux's would
-  (calculate_normal_threshold uses num_online_cpus() and
-  refresh_zone_stat_thresholds recomputes it at init and at each CPU
-  or memory change). Recompute it when the CPUs are up and memory is
-  final. A cost only: the counters stay right.
 - No inode LRU (Linux inode_lru, prune_icache_sb): an inode put to
   zero while its superblock is active is evicted at once, so
   `iput_final` writes it back first (WB_SYNC_NONE) where Linux keeps
@@ -1536,13 +1526,6 @@ layout (file splits and moves), C6 redesign.
 
 Tag = roadmap phase (doc/ROADMAP.md).
 
-- **pcp_free drains the hot end** (J). `mm/alloc/page_alloc.rs` `pcp_free`: a
-  freed page is pushed at the head and a drain pops from the head;
-  Linux returns the cold tail.
-- **memblock does not grow its arrays** (J). `mm/alloc/memblock.rs`: 512
-  ranges per set; RAM ranges past that are dropped with a warning (as
-  Linux before memblock_allow_resize), but a reservation past it still
-  panics; Linux doubles the arrays then (memblock_double_array).
 - **reboot(2) in a pid namespace checks `capable`** (B4). It checks
   CAP_SYS_BOOT with `capable`, not in the namespace's user namespace
   (Linux ns_capable(pid_ns->user_ns)): a pid namespace has no owning

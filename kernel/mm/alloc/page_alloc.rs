@@ -169,12 +169,25 @@ pub(super) fn alloc_mark(wmark: &[AtomicUsize; 3], gfp: Gfp) -> usize {
 
 // Per-CPU page lists
 
+/// Doubly-linked per-CPU order-0 page list (`head` = cache-hot LIFO end,
+/// `tail` = cache-cold drain end; `pfn + 1`, `0` = empty).
+struct PcpList {
+    head: u64,
+    tail: u64,
+}
+
+impl PcpList {
+    const fn new() -> Self {
+        Self { head: 0, tail: 0 }
+    }
+}
+
 /// One CPU's order-0 page list (Linux per_cpu_pages): a zone's are a
 /// per-CPU variable (Linux zone->per_cpu_pageset, alloc_percpu)
 pub struct Pcp {
-    /// First page (pfn + 1, 0 = empty), linked through `Page.next`
-    /// (under `lock`)
-    lock: IrqSpinlock<u64>,
+    /// Head and tail pointers (pfn + 1, 0 = empty), linked through
+    /// `Page.next` / `Page.prev` under `lock`
+    lock: IrqSpinlock<PcpList>,
     /// Pages on the list (written under `lock`, read lock-free for
     /// statistics and to skip empty lists when draining)
     count: AtomicUsize,
@@ -183,7 +196,7 @@ pub struct Pcp {
 impl Pcp {
     pub const fn new() -> Self {
         Self {
-            lock: IrqSpinlock::new(0),
+            lock: IrqSpinlock::new(PcpList::new()),
             count: AtomicUsize::new(0),
         }
     }
@@ -439,16 +452,47 @@ impl Zone {
         this_cpu().map(|c| (self.pcp.get(c as u32), size))
     }
 
-    fn pcp_push(&self, p: &Pcp, head: &mut u64, pfn: u64) {
-        self.page(pfn).as_buddy().set_next(*head);
-        *head = pfn + 1;
-        // Under `p.lock` (`head`): Linux pcp->count++
+    /// Push `pfn` at the cache-hot head of the per-CPU list.
+    fn pcp_push(&self, p: &Pcp, list: &mut PcpList, pfn: u64) {
+        let old = list.head;
+        let pg = self.page(pfn).as_buddy();
+        pg.set_next(old);
+        pg.set_prev(0);
+        if old != 0 {
+            self.page(old - 1).as_buddy().set_prev(pfn + 1);
+        } else {
+            list.tail = pfn + 1;
+        }
+        list.head = pfn + 1;
+        // Under `p.lock` (`list`): Linux pcp->count++
         crate::sync::Sole::sole_add(&p.count, 1);
     }
 
-    fn pcp_pop(&self, p: &Pcp, head: &mut u64) -> Option<u64> {
-        let pfn = head.checked_sub(1)?;
-        *head = self.page(pfn).as_buddy().next();
+    /// Pop from the cache-hot head for allocation (LIFO).
+    fn pcp_pop_head(&self, p: &Pcp, list: &mut PcpList) -> Option<u64> {
+        let pfn = list.head.checked_sub(1)?;
+        let next = self.page(pfn).as_buddy().next();
+        list.head = next;
+        if next != 0 {
+            self.page(next - 1).as_buddy().set_prev(0);
+        } else {
+            list.tail = 0;
+        }
+        // Under `p.lock`: Linux pcp->count--
+        crate::sync::Sole::sole_add(&p.count, usize::MAX);
+        Some(pfn)
+    }
+
+    /// Pop from the cache-cold tail for buddy drain (Linux `free_pcppages_bulk`).
+    fn pcp_pop_tail(&self, p: &Pcp, list: &mut PcpList) -> Option<u64> {
+        let pfn = list.tail.checked_sub(1)?;
+        let prev = self.page(pfn).as_buddy().prev();
+        list.tail = prev;
+        if prev != 0 {
+            self.page(prev - 1).as_buddy().set_next(0);
+        } else {
+            list.head = 0;
+        }
         // Under `p.lock`: Linux pcp->count--
         crate::sync::Sole::sole_add(&p.count, usize::MAX);
         Some(pfn)
@@ -460,32 +504,32 @@ impl Zone {
         let Some((p, size)) = self.pcp() else {
             return self.take(&mut self.lock.lock(), 0);
         };
-        let mut head = p.lock.lock();
-        if *head == 0 {
+        let mut list = p.lock.lock();
+        if list.head == 0 {
             let mut fa = self.lock.lock();
             for _ in 0..size.batch {
                 match self.take(&mut fa, 0) {
-                    Some(pfn) => self.pcp_push(p, &mut head, pfn),
+                    Some(pfn) => self.pcp_push(p, &mut list, pfn),
                     None => break,
                 }
             }
         }
-        self.pcp_pop(p, &mut head)
+        self.pcp_pop_head(p, &mut list)
     }
 
-    /// Order-0 page onto this CPU's list; past `high`, `batch` pages go
-    /// back to the buddy lists (Linux free_unref_page)
+    /// Order-0 page onto this CPU's list; past `high`, `batch` cold pages
+    /// from the tail go back to the buddy lists (Linux free_unref_page)
     fn pcp_free(&self, pfn: u64) {
         let Some((p, size)) = self.pcp() else {
             self.free_one(&mut self.lock.lock(), pfn, 0);
             return;
         };
-        let mut head = p.lock.lock();
-        self.pcp_push(p, &mut head, pfn);
+        let mut list = p.lock.lock();
+        self.pcp_push(p, &mut list, pfn);
         if p.count.load(Ordering::Relaxed) > size.high {
             let mut fa = self.lock.lock();
             for _ in 0..size.batch {
-                match self.pcp_pop(p, &mut head) {
+                match self.pcp_pop_tail(p, &mut list) {
                     Some(pfn) => self.free_one(&mut fa, pfn, 0),
                     None => break,
                 }
@@ -503,9 +547,9 @@ impl Zone {
             if p.count.load(Ordering::Relaxed) == 0 {
                 continue;
             }
-            let mut head = p.lock.lock();
+            let mut list = p.lock.lock();
             let mut fa = self.lock.lock();
-            while let Some(pfn) = self.pcp_pop(p, &mut head) {
+            while let Some(pfn) = self.pcp_pop_tail(p, &mut list) {
                 self.free_one(&mut fa, pfn, 0);
             }
         }

@@ -413,6 +413,27 @@ fn watermarks_order_user_kernel_atomic() {
 }
 
 #[test]
+fn pcp_free_drains_cold_tail() {
+    let t = node(0, 64);
+    t.n.free_range(0, 64);
+    t.z().size_pcp(4, 8);
+    // Allocate 9 order-0 pages and free them in order: oldest (coldest) is
+    // pages[0], newest (hottest) is pages[8]. Freeing the 9th crosses high=8
+    // and drains batch=4 pages from the cold tail (pages[0..4]) back to buddy.
+    let mut pages = Vec::new();
+    for _ in 0..9 {
+        pages.push(t.n.alloc_pages(0, Gfp::KERNEL).unwrap());
+    }
+    for &p in &pages {
+        assert!(t.z().put(p));
+    }
+    // The 5 remaining PCP pages must pop in LIFO order: pages[8], 7, 6, 5, 4.
+    for &want in pages[4..].iter().rev() {
+        assert_eq!(t.n.alloc_pages(0, Gfp::KERNEL).unwrap(), want);
+    }
+}
+
+#[test]
 fn unaligned_span_never_merges_outside() {
     // Buddies of pfns 100..103 lie below the span
     let t = node(100, 28);
