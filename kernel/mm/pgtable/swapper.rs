@@ -173,11 +173,31 @@ fn block_shift(p: u64, end: u64, gb: bool) -> u32 {
 /// # Safety
 /// Boot CPU, before SMP. The virtual range is unmapped and not in use;
 /// `p` and `end` are page aligned, `offset` is a multiple of 1GB.
-unsafe fn map_range(offset: u64, mut p: u64, end: u64, prot: u64, mapped: fn(u64) -> u64) {
+unsafe fn map_range(offset: u64, p: u64, end: u64, prot: u64, mapped: fn(u64) -> u64) {
+    // SAFETY: forwarded from caller.
+    unsafe { map_range_gran(offset, p, end, prot, mapped, false) };
+}
+
+/// Like [`map_range`], using 4 KiB pages when `page_granular` is true.
+///
+/// # Safety
+/// Same as [`map_range`].
+unsafe fn map_range_gran(
+    offset: u64,
+    mut p: u64,
+    end: u64,
+    prot: u64,
+    mapped: fn(u64) -> u64,
+    page_granular: bool,
+) {
     let gb = CurrentArch::gb_pages();
     while p < end {
         let va = offset + p;
-        let shift = block_shift(p, end, gb);
+        let shift = if page_granular {
+            12
+        } else {
+            block_shift(p, end, gb)
+        };
         // SAFETY: tables of the swapper, which this CPU alone changes,
         // reached through the direct map; `va`'s entry is unused (the
         // caller's guarantee)
@@ -245,16 +265,17 @@ pub unsafe fn map_ram() {
     let prot = CurrentArch::PROT_KERNEL;
     MEMBLOCK.lock().remove(CurrentArch::DIRECT_SPAN, u64::MAX);
     let mut from = CurrentArch::DIRECT_LOW;
+    let gran = CurrentArch::DIRECT_PAGE_GRANULAR;
     // SAFETY: not mapped yet; no RAM is
-    unsafe { map_range(PAGE_OFFSET, 0, from, prot, |_| 0) };
-    // The lock is dropped for `map_range`, which allocates tables
+    unsafe { map_range_gran(PAGE_OFFSET, 0, from, prot, |_| 0, gran) };
+    // The lock is dropped for `map_range_gran`, which allocates tables
     let next = |from| MEMBLOCK.lock().next_mapped(from);
     while let Some(r) = next(from) {
         // SAFETY: RAM not mapped yet, in the direct map's window; it is
         // mapped lowest first, so all below `p` is when `p` is next
         unsafe {
-            map_range(PAGE_OFFSET, r.base, r.end.min(image), prot, |p| p);
-            map_range(PAGE_OFFSET, r.base.max(image_end), r.end, prot, |p| p);
+            map_range_gran(PAGE_OFFSET, r.base, r.end.min(image), prot, |p| p, gran);
+            map_range_gran(PAGE_OFFSET, r.base.max(image_end), r.end, prot, |p| p, gran);
         }
         from = r.end;
     }

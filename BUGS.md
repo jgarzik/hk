@@ -1349,10 +1349,6 @@ Found by reading against Linux; not reproduced unless noted.
   entry_64.S): kernel memory is mapped while user code runs. Haswell
   is affected. Needs a second top-level table and entry trampolines,
   and PCID to be affordable: a phase of its own.
-- **The direct map's alias of module text and rodata is writable** on
-  both arches (`mm/pgtable/ioremap.rs` changes only the module area's
-  own mapping); Linux makes the alias read-only too (x86 cpa_process_alias,
-  arm64 change_memory_common).
 - **No arm64 CPU errata workarounds** (Linux `cpu_errata.c`). Those that
   break page tables on real cores: TLBI must be done twice on
   Cortex-A76 before r3p1, all A55 and A510 before r1p2

@@ -1560,6 +1560,11 @@ pub trait KmapOps: IoremapOps {
     /// The direct map has all of physical [0, this), RAM or not (x86:
     /// the first MB, as Linux init_mem_mapping); the image is above it
     const DIRECT_LOW: u64;
+    /// Map the direct map at 4 KiB page granularity (`true` on arm64 so
+    /// direct-map permission changes avoid ARMv8 Break-Before-Make on live
+    /// blocks, matching Linux `rodata=full`; `false` on x86-64, which splits
+    /// 1 GiB / 2 MiB blocks live under `KTABLES`).
+    const DIRECT_PAGE_GRANULAR: bool;
     /// The CPU has 1GB pages
     fn gb_pages() -> bool;
     /// A 2MB or 1GB leaf entry mapping `pa` with `prot`

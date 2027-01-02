@@ -42,6 +42,7 @@ impl KmapOps for Aarch64Arch {
     const PAGE_OFFSET: u64 = PAGE_OFFSET;
     const DIRECT_SPAN: u64 = KIMAGE_OFFSET - PAGE_OFFSET;
     const DIRECT_LOW: u64 = 0;
+    const DIRECT_PAGE_GRANULAR: bool = true;
 
     fn gb_pages() -> bool {
         true
