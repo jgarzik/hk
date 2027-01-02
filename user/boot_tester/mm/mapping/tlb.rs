@@ -7,8 +7,7 @@
 
 use crate::arch::fpu::{cpus, pin};
 use crate::harness::fail_num;
-use crate::helpers::yield_for_us;
-use crate::helpers::{print, println};
+use crate::helpers::{print, println, skip, yield_for_us};
 use crate::thread::Thread;
 use core::ffi::CStr;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -37,8 +36,8 @@ pub fn run_tests() {
     expect(b"TLB_MUNMAP_LARGE_SEGV", munmap_large, SIGSEGV);
     expect(b"TLB_MPROTECT_RO_SEGV", mprotect_ro_write, SIGSEGV);
     expect(b"TLB_COW_CHURN", cow_churn, 0);
-    expect(b"TLB_REPLACED_WHILE_IDLE", || replaced_while_away(false), 0);
-    expect(b"TLB_REPLACED_WHILE_BUSY", || replaced_while_away(true), 0);
+    replaced(b"TLB_REPLACED_WHILE_IDLE", || replaced_while_away(false));
+    replaced(b"TLB_REPLACED_WHILE_BUSY", || replaced_while_away(true));
     expect(b"TLB_EXEC_MPROTECT", exec_mprotect, 42);
     expect(b"TLB_EXEC_FILE", exec_file, 42);
     expect(b"TLB_EXEC_COW", exec_cow, 42);
@@ -202,16 +201,36 @@ extern "C" fn page_reader(cpu: u64) -> ! {
     sys_exit(0)
 }
 
-/// A process that keeps `cpu` busy until it is killed
-fn rival(cpu: u64) -> i64 {
-    let pid = sys_fork();
-    if pid == 0 {
-        pin(cpu);
-        loop {
-            sys_sched_yield();
+/// A process that keeps a CPU busy until this is dropped
+struct Rival(i64);
+
+impl Rival {
+    fn start(cpu: u64) -> Option<Self> {
+        let pid = sys_fork();
+        if pid == 0 {
+            pin(cpu);
+            loop {
+                sys_sched_yield();
+            }
         }
+        (pid > 0).then_some(Self(pid))
     }
-    pid
+}
+
+impl Drop for Rival {
+    fn drop(&mut self) {
+        sys_kill(self.0, SIGKILL);
+        sys_wait4(self.0, None, 0, None);
+    }
+}
+
+/// Run `f`, a case of `replaced_while_away`, if there are two CPUs
+fn replaced(name: &[u8], f: fn() -> i64) {
+    let all = cpus();
+    if all.isolate_lowest_one() == all.isolate_highest_one() {
+        return skip(name, b"needs two CPUs");
+    }
+    expect(name, f, 0);
 }
 
 /// A page that a thread on another CPU read gets another frame while that
@@ -222,11 +241,11 @@ fn replaced_while_away(busy: bool) -> i64 {
     static READER: Thread = Thread::new();
     let all = cpus();
     let (here, there) = (all.isolate_lowest_one(), all.isolate_highest_one());
-    if here == there {
-        return 0;
-    }
     pin(here);
-    let other = if busy { rival(there) } else { 0 };
+    let rival = if busy { Rival::start(there) } else { None };
+    if busy && rival.is_none() {
+        return 102;
+    }
     let mut vm = Space::new();
     let p = map(&mut vm, 2 * PAGE, RW);
     let (mut ask, mut answer) = ([0i32; 2], [0i32; 2]);
@@ -236,7 +255,7 @@ fn replaced_while_away(busy: bool) -> i64 {
     ASK.store(ask[0] as u64, Ordering::Relaxed);
     ANSWER.store(answer[1] as u64, Ordering::Relaxed);
     if READER.start(page_reader, there) <= 0 {
-        return 1;
+        return 103;
     }
     let read_there = || {
         let mut v = [0u8; 8];
@@ -260,10 +279,6 @@ fn replaced_while_away(busy: bool) -> i64 {
     }
     // The reader ends
     sys_close(ask[1] as u64);
-    if busy {
-        sys_kill(other, SIGKILL);
-        sys_wait4(other, None, 0, None);
-    }
     stale.min(100)
 }
 

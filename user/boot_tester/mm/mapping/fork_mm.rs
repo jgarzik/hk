@@ -557,8 +557,11 @@ fn shmem_dontneed() {
 }
 
 /// A forked child's page faults for writing to `n` pages at `p` that the
-/// parent wrote, having locked them in memory first if `lock`
+/// parent wrote, having locked them in memory first if `lock`. A child that
+/// did not count them gives more than any count: 254 if it could not, 255 if
+/// mlock failed, 0x100 and the signal that killed it. -1 without a child.
 fn faults_of_child(vm: &Space, p: u64, n: u64, lock: bool) -> i64 {
+    const NO_COUNT: u64 = 254;
     const LOCK_FAILED: u64 = 255;
     let pid = sys_fork();
     if pid == 0 {
@@ -569,11 +572,13 @@ fn faults_of_child(vm: &Space, p: u64, n: u64, lock: bool) -> i64 {
         for i in 0..n {
             put(vm, p + i * PAGE, CHILD);
         }
-        sys_exit((minflt() - before).min(254) as u64);
+        let after = minflt();
+        if before < 0 || after < 0 {
+            sys_exit(NO_COUNT);
+        }
+        sys_exit((after - before).min(253) as u64);
     }
-    let mut st = 0i32;
-    sys_wait4(pid, Some(&mut st), 0, None);
-    i64::from(st >> 8)
+    reap(pid)
 }
 
 fn child_write_faults() {
@@ -592,7 +597,8 @@ fn child_write_faults() {
     let one_each = (N as i64..=N as i64 + OTHER).contains(&n);
     report_code(b"FORK_WRITE_FAULTS", if one_each { 0 } else { n.max(1) });
     let n = faults_of_child(&vm, p, N, true);
-    report_code(b"FORK_MLOCK_COW", if n <= OTHER { 0 } else { n });
+    let few = (0..=OTHER).contains(&n);
+    report_code(b"FORK_MLOCK_COW", if few { 0 } else { n });
     vm.munmap(p, N * PAGE);
 }
 
