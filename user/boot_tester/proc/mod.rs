@@ -25,3 +25,8 @@ pub fn run_tests() {
     cgroup::run_tests();
     syslog::run_tests();
 }
+
+/// Fast Ring 1 `/proc/<pid>/mem` and pidfs subset for `hk.r1_test`.
+pub fn r1_tests() {
+    pid::run_tests();
+}

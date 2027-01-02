@@ -36,6 +36,7 @@ pub fn run_tests() {
     pi_deadlock();
     pi_owner_died();
     pi_boost();
+    pi_soak();
 }
 
 fn wait_thread(t: &Thread) -> bool {
@@ -529,4 +530,144 @@ fn pi_boost() {
 
     let ok = j_high && j_low && j_med && BOOST_HIGH_DONE.load(Ordering::SeqCst) == 1;
     verdict(NAME, ok, i64::from(BOOST_HIGH_DONE.load(Ordering::SeqCst)));
+}
+
+const SOAK_THREADS: usize = 4;
+const SOAK_ITERS: u32 = 80;
+const SOAK_DIED_ROUNDS: u32 = 6;
+
+static SOAK_LOCK: AtomicU32 = AtomicU32::new(0);
+static SOAK_COUNT: AtomicU32 = AtomicU32::new(0);
+static SOAK_ERR: AtomicU32 = AtomicU32::new(0);
+static SOAK_T: [Thread; SOAK_THREADS] = [const { Thread::new() }; SOAK_THREADS];
+
+static DIED_SOAK_LOCK: AtomicU32 = AtomicU32::new(0);
+static DIED_SOAK_READY: AtomicU32 = AtomicU32::new(0);
+static DIED_SOAK_T: Thread = Thread::new();
+
+extern "C" fn pi_soak_worker(_: u64) -> ! {
+    for _ in 0..SOAK_ITERS {
+        let dl = abs_deadline(CLOCK_MONOTONIC, 5000);
+        let r = sys_futex(
+            &SOAK_LOCK,
+            FUTEX_LOCK_PI2 | FUTEX_PRIVATE_FLAG,
+            0,
+            Some(&dl),
+            None,
+            0,
+        );
+        if r != 0 {
+            // Store rather than fetch_add: RMW atomics on aarch64 need getauxval.
+            SOAK_ERR.store(1, Ordering::SeqCst);
+            break;
+        }
+        // Non-atomic read-modify-write inside the PI lock proves mutual exclusion.
+        let v = SOAK_COUNT.load(Ordering::Relaxed);
+        SOAK_COUNT.store(v + 1, Ordering::Relaxed);
+        let u = sys_futex(
+            &SOAK_LOCK,
+            FUTEX_UNLOCK_PI | FUTEX_PRIVATE_FLAG,
+            0,
+            None,
+            None,
+            0,
+        );
+        if u != 0 {
+            SOAK_ERR.store(2, Ordering::SeqCst);
+            break;
+        }
+    }
+    sys_exit(0)
+}
+
+extern "C" fn pi_soak_dier(_: u64) -> ! {
+    let r = sys_futex(
+        &DIED_SOAK_LOCK,
+        FUTEX_LOCK_PI2 | FUTEX_PRIVATE_FLAG,
+        0,
+        None,
+        None,
+        0,
+    );
+    DIED_SOAK_READY.store(if r == 0 { 1 } else { 2 }, Ordering::Release);
+    sleep_ms(10);
+    // Exit while still holding the PI futex so the blocked waiter gets OWNER_DIED.
+    sys_exit(0)
+}
+
+/// Multi-thread PI futex contention + repeated OWNER_DIED handoff soak.
+fn pi_soak() {
+    const NAME: &[u8] = b"R1_FUTEX_PI_SOAK";
+    SOAK_LOCK.store(0, Ordering::SeqCst);
+    SOAK_COUNT.store(0, Ordering::SeqCst);
+    SOAK_ERR.store(0, Ordering::SeqCst);
+
+    let mut started = true;
+    for t in &SOAK_T {
+        if t.start(pi_soak_worker, 0) <= 0 {
+            started = false;
+        }
+    }
+    let mut joined = true;
+    for t in &SOAK_T {
+        if !wait_thread(t) {
+            joined = false;
+        }
+    }
+    let want = (SOAK_THREADS as u32) * SOAK_ITERS;
+    let part1 = started
+        && joined
+        && SOAK_ERR.load(Ordering::SeqCst) == 0
+        && SOAK_COUNT.load(Ordering::SeqCst) == want
+        && SOAK_LOCK.load(Ordering::SeqCst) == 0;
+
+    let mut died_ok = true;
+    for _ in 0..SOAK_DIED_ROUNDS {
+        DIED_SOAK_LOCK.store(0, Ordering::SeqCst);
+        DIED_SOAK_READY.store(0, Ordering::SeqCst);
+        if DIED_SOAK_T.start(pi_soak_dier, 0) <= 0 {
+            died_ok = false;
+            break;
+        }
+        for _ in 0..200 {
+            if DIED_SOAK_READY.load(Ordering::Acquire) != 0 {
+                break;
+            }
+            sleep_ms(2);
+        }
+        if DIED_SOAK_READY.load(Ordering::Acquire) != 1 {
+            died_ok = false;
+            let _ = wait_thread(&DIED_SOAK_T);
+            break;
+        }
+        let dl = abs_deadline(CLOCK_MONOTONIC, 3000);
+        let r = sys_futex(
+            &DIED_SOAK_LOCK,
+            FUTEX_LOCK_PI2 | FUTEX_PRIVATE_FLAG,
+            0,
+            Some(&dl),
+            None,
+            0,
+        );
+        let j = wait_thread(&DIED_SOAK_T);
+        let word = DIED_SOAK_LOCK.load(Ordering::SeqCst);
+        let u = sys_futex(
+            &DIED_SOAK_LOCK,
+            FUTEX_UNLOCK_PI | FUTEX_PRIVATE_FLAG,
+            0,
+            None,
+            None,
+            0,
+        );
+        if r != 0 || !j || (word & FUTEX_OWNER_DIED) == 0 || u != 0 {
+            died_ok = false;
+            break;
+        }
+    }
+
+    verdict(
+        NAME,
+        part1 && died_ok,
+        i64::from(SOAK_COUNT.load(Ordering::SeqCst)),
+    );
 }

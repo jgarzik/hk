@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Mutation checks: break Ring 0 on purpose and require a test to fail.
+"""Mutation checks: break Ring 0 / Ring 1 on purpose and require a test to fail.
 
 Each file in `tools/mutants/*.mutant` describes one deliberate break:
 
@@ -16,15 +16,18 @@ Optional fields:
     occurrence: N           # 1-based matching line (default 1)
     filter: <substr>        # cargo test filter for `scenario: host`
     arch: aarch64           # host test arch (`x86_64` default, or `aarch64`)
-    full: true              # run full boot_tester instead of fast hk.r0_test
+    mode: r0 | r1 | full    # boot_tester subset (default: r0 -> hk.r0_test)
+    cmdline: <args>         # explicit boot_tester kernel cmdline override
+    full: true              # legacy alias for `mode: full`
 
-Usage: mutants.py [--jobs N] [name...]   (default: every mutant)
+Usage: mutants.py [--jobs N] [--ring r0|r1] [name_or_glob...]
 """
 
 from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import fnmatch
 import os
 import shutil
 import subprocess
@@ -39,6 +42,9 @@ WORKTREES = ROOT / "target" / "mutant-worktrees"
 
 # The whole boot_tester (make check's own limit)
 FULL_BOOT_TIMEOUT = 600
+# Fast Ring 1 boot subset (allows TCG headroom on aarch64)
+R1_BOOT_TIMEOUT = 120
+VALID_MODES = ("r0", "r1", "full")
 
 sys.path.insert(0, str(ROOT / "tools"))
 import check_boot  # noqa: E402
@@ -70,6 +76,11 @@ def parse(path: Path) -> dict[str, str]:
         raise ValueError(f"{path.name}: replace needs with")
     if fields["scenario"] not in ("host", "x86_64", "aarch64"):
         raise ValueError(f"{path.name}: invalid scenario {fields['scenario']!r}")
+    if "mode" in fields:
+        if fields["mode"] not in VALID_MODES:
+            raise ValueError(f"{path.name}: invalid mode {fields['mode']!r}")
+        if "full" in fields:
+            raise ValueError(f"{path.name}: cannot specify both mode and full")
     if in_module(fields) and fields["scenario"] != "host":
         # It would pass for a mutant that no test catches
         raise ValueError(f"{path.name}: boots reuse the prebuilt modules")
@@ -137,10 +148,64 @@ def check_caught(
     return False, f"SURVIVED ({fails} did not fail)"
 
 
-def boot_timeout(fields: dict[str, str], fast: int) -> int:
-    """Seconds for a boot: `fast` covers hk.r0_test only."""
-    full = fields.get("full", "").lower() == "true"
-    return FULL_BOOT_TIMEOUT if full else fast
+def boot_mode(fields: dict[str, str]) -> str:
+    """Resolve the boot mode (`r0`, `r1`, or `full`) from mutant fields."""
+    if "mode" in fields:
+        return fields["mode"]
+    if fields.get("full", "").lower() == "true":
+        return "full"
+    return "r0"
+
+
+def boot_cmdline(fields: dict[str, str]) -> str:
+    """Extra boot_tester cmdline tokens for a boot mutant."""
+    if "cmdline" in fields:
+        return fields["cmdline"]
+    mode = boot_mode(fields)
+    if mode == "r1":
+        return "hk.r1_test"
+    if mode == "full":
+        return ""
+    return "hk.r0_test"
+
+
+def boot_timeout(
+    fields: dict[str, str], fast: int, r1_fast: int = R1_BOOT_TIMEOUT
+) -> int:
+    """Seconds for a boot based on mode (`r0`, `r1`, or `full`)."""
+    mode = boot_mode(fields)
+    if mode == "full":
+        return FULL_BOOT_TIMEOUT
+    if mode == "r1":
+        return r1_fast
+    return fast
+
+
+def select_names(
+    available: list[str], patterns: list[str], ring: str | None = None
+) -> list[str]:
+    """Select mutant stems by optional `--ring` prefix and name/glob filters."""
+    pool = available
+    if ring:
+        prefix = f"{ring}-"
+        pool = [n for n in pool if n.startswith(prefix)]
+    if not patterns:
+        return pool
+    selected: list[str] = []
+    seen: set[str] = set()
+    for raw in patterns:
+        pat = raw.removesuffix(".mutant")
+        if any(ch in pat for ch in "*?["):
+            matches = [n for n in pool if fnmatch.fnmatchcase(n, pat)]
+            if not matches:
+                raise ValueError(f"no mutants match pattern {raw!r}")
+        else:
+            matches = [pat]
+        for m in matches:
+            if m not in seen:
+                seen.add(m)
+                selected.append(m)
+    return selected
 
 
 def build_env(parallel_workers: int, timeout_s: int) -> dict[str, str]:
@@ -303,7 +368,7 @@ def run_boot_mutant(
     log_dir.mkdir(parents=True, exist_ok=True)
     run_env = dict(env)
     run_env["QEMU_LOG_DIR"] = str(log_dir)
-    cmdline = "" if fields.get("full", "").lower() == "true" else "hk.r0_test"
+    cmdline = boot_cmdline(fields)
     if cmdline:
         run_env["HK_CMDLINE"] = f"virtio_blk.poll_queues=1 {cmdline}"
 
@@ -369,13 +434,19 @@ def remove_worktree(wt: Path) -> None:
 
 
 def run_one(
-    name: str, wt: Path, parallel_workers: int, timeout_s: int
+    name: str,
+    wt: Path,
+    parallel_workers: int,
+    timeout_s: int,
+    r1_timeout_s: int = R1_BOOT_TIMEOUT,
 ) -> tuple[str, bool, str, float]:
     t0 = time.monotonic()
     fields = parse(MUTANTS / f"{name}.mutant")
     source = wt / fields["file"]
     original = source.read_bytes()
-    env = build_env(parallel_workers, boot_timeout(fields, timeout_s))
+    env = build_env(
+        parallel_workers, boot_timeout(fields, timeout_s, r1_timeout_s)
+    )
     try:
         source.write_text(mutate(original.decode(), fields, name))
         if fields["scenario"] == "host":
@@ -406,13 +477,18 @@ def main() -> int:
     ap.add_argument("--jobs", "-j", type=int, default=default_jobs())
     ap.add_argument("--timeout", "-T", type=int, default=45,
                     help="seconds for an hk.r0_test boot")
+    ap.add_argument("--r1-timeout", type=int, default=R1_BOOT_TIMEOUT,
+                    help="seconds for an hk.r1_test boot")
+    ap.add_argument("--ring", choices=("r0", "r1"), default=None,
+                    help="run only mutants with the given ring prefix")
     ap.add_argument("names", nargs="*")
     args = ap.parse_args()
 
-    if args.names:
-        names = [n.removesuffix(".mutant") for n in args.names]
-    else:
-        names = sorted(p.stem for p in MUTANTS.glob("*.mutant"))
+    available = sorted(p.stem for p in MUTANTS.glob("*.mutant"))
+    try:
+        names = select_names(available, args.names, args.ring)
+    except ValueError as e:
+        sys.exit(f"mutants: {e}")
 
     if not names:
         sys.exit("mutants: no .mutant files found")
@@ -435,7 +511,7 @@ def main() -> int:
         with lock:
             wt = free_wts.pop()
         try:
-            return run_one(name, wt, jobs, args.timeout)
+            return run_one(name, wt, jobs, args.timeout, args.r1_timeout)
         finally:
             with lock:
                 free_wts.append(wt)

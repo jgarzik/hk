@@ -14,3 +14,8 @@ pub fn pressure() {
     accounting::pressure();
     mapping::pressure();
 }
+
+/// Fast Ring 1 MM/reclaim/memcg subset for `hk.r1_test`.
+pub fn r1_tests() {
+    reclaim::r1_tests();
+}

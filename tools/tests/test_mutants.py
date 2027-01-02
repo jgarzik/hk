@@ -77,6 +77,53 @@ class TestMutants(unittest.TestCase):
             mutants.check_caught({"fails": "scenario"}, True, "BOOT_COMPLETE")[0]
         )
 
+    def test_mode_cmdline_and_timeout(self):
+        self.assertEqual(mutants.boot_cmdline({}), "hk.r0_test")
+        self.assertEqual(mutants.boot_cmdline({"mode": "r0"}), "hk.r0_test")
+        self.assertEqual(mutants.boot_cmdline({"mode": "r1"}), "hk.r1_test")
+        self.assertEqual(mutants.boot_cmdline({"mode": "full"}), "")
+        self.assertEqual(mutants.boot_cmdline({"full": "true"}), "")
+        self.assertEqual(
+            mutants.boot_cmdline({"mode": "r1", "cmdline": "hk.net_test"}),
+            "hk.net_test",
+        )
+        self.assertEqual(mutants.boot_timeout({}, 45, 120), 45)
+        self.assertEqual(mutants.boot_timeout({"mode": "r1"}, 45, 120), 120)
+        self.assertEqual(
+            mutants.boot_timeout({"mode": "full"}, 45, 120),
+            mutants.FULL_BOOT_TIMEOUT,
+        )
+        self.assertEqual(
+            mutants.boot_timeout({"full": "true"}, 45, 120),
+            mutants.FULL_BOOT_TIMEOUT,
+        )
+
+    def test_invalid_mode_or_conflict_rejected(self):
+        base = "scenario: x86_64\nfails: T\nfile: kernel/a.rs\nremove: x\n"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bad.mutant"
+            p.write_text(base + "mode: r9\n")
+            with self.assertRaises(ValueError):
+                mutants.parse(p)
+            p.write_text(base + "mode: r1\nfull: true\n")
+            with self.assertRaises(ValueError):
+                mutants.parse(p)
+            p.write_text(base + "mode: r1\n")
+            self.assertEqual(mutants.parse(p)["mode"], "r1")
+
+    def test_select_names_ring_and_glob(self):
+        avail = ["cow-no-flush", "r0-a", "r0-b", "r1-x", "r1-y"]
+        self.assertEqual(mutants.select_names(avail, []), avail)
+        self.assertEqual(
+            mutants.select_names(avail, [], ring="r1"), ["r1-x", "r1-y"]
+        )
+        self.assertEqual(
+            mutants.select_names(avail, ["r0-*", "r1-x.mutant"]),
+            ["r0-a", "r0-b", "r1-x"],
+        )
+        with self.assertRaises(ValueError):
+            mutants.select_names(avail, ["nope-*"])
+
     def test_all_repo_mutants_parse_and_match_source(self):
         root = TOOLS_DIR.parent
         files = sorted((TOOLS_DIR / "mutants").glob("*.mutant"))

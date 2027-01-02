@@ -622,7 +622,8 @@ fn get_robust_list_other() {
         let addr = &raw const head as u64;
         head.list.store(addr, Ordering::Relaxed);
         // SAFETY: `head` stays live until child exits below after parent reads it.
-        let r = unsafe { sys_set_robust_list(&head, core::mem::size_of::<RobustListHead>()) };
+        let r =
+            unsafe { sys_set_robust_list(&raw const head, core::mem::size_of::<RobustListHead>()) };
         let payload = if r == 0 { addr } else { 0u64 };
         let _ = sys_write(ready[1] as u64, &payload.to_ne_bytes());
         let mut ack = [0u8; 1];
