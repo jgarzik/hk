@@ -4,7 +4,8 @@
 //! IOPOLL ring, polled completion
 
 use super::Ring;
-use crate::blk::dio_bench::{line, now_ns};
+use crate::blk::dio_bench::line;
+use crate::helpers::now_ns;
 use crate::uring::dio::Buf;
 use hk_syscall::{IORING_OP_READ, IORING_OP_READ_FIXED, IORING_SETUP_IOPOLL, IoUringParams};
 use hk_syscall::{IoUringSqe, RegBuf, sys_io_uring_register_buffers};

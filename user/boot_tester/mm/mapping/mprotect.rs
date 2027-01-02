@@ -36,6 +36,10 @@
 //! - MAPS_MATCH_MREMAP: mremap shrinking or moving only the start of a
 //!   mapping leaves the rest mapped with its data (maps and access
 //!   agree), the moved pages answer at the new address only
+//! - MREMAP_MOVE_SEVERAL: MREMAP_FIXED with equal lengths moves all
+//!   mappings in the range (Linux 6.17), each with its protection and
+//!   data; a gap between two stays one, and what is at the new address
+//!   there is left alone; a range that starts in a gap is EFAULT
 //! - MREMAP_EDGES: growing a range that does not end its VMA cannot stay
 //!   in place (ENOMEM without MREMAP_MAYMOVE; with it the range moves
 //!   and the rest stays); a length past user space fails; a
@@ -54,7 +58,7 @@ use hk_syscall::{
     sys_open, sys_pipe, sys_read, sys_wait4, sys_write,
 };
 
-use crate::helpers::PAGE;
+use crate::helpers::{PAGE, linux_at_least};
 const HUGE: u64 = 2 << 20;
 const MADV_HUGEPAGE: i32 = 14;
 const RW: u32 = PROT_READ | PROT_WRITE;
@@ -85,6 +89,7 @@ pub fn run_tests() {
     maps_match_mprotect();
     maps_match_mremap();
     mremap_edges();
+    mremap_move_several();
 }
 
 fn mremap_edges() {
@@ -151,6 +156,47 @@ fn mremap_edges() {
         code = mremap_shrink_across();
     }
     report_code(NAME, code);
+}
+
+/// Two mappings (the second read-only), a gap and a third, moved at once
+fn mremap_move_several() {
+    const NAME: &[u8] = b"MREMAP_MOVE_SEVERAL";
+    let mut vm = Space::new();
+    let p = vm.mmap(0, 8 * PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if p < 0 {
+        return report_code(NAME, -1);
+    }
+    let p = p as u64;
+    let dst = p + 4 * PAGE;
+    fill(&vm, p, 8 * PAGE);
+    vm.mprotect(p + PAGE, PAGE, PROT_READ);
+    vm.munmap(p + 2 * PAGE, PAGE);
+    let code = move_several(&mut vm, p, dst);
+    vm.munmap(p, 8 * PAGE);
+    report_code(NAME, code);
+}
+
+fn move_several(vm: &mut Space, p: u64, dst: u64) -> i64 {
+    let flags = MREMAP_MAYMOVE | MREMAP_FIXED;
+    if vm.mremap(p + 2 * PAGE, 2 * PAGE, 2 * PAGE, flags, dst) != EFAULT {
+        return 1;
+    }
+    let r = vm.mremap(p, 4 * PAGE, 4 * PAGE, flags, dst);
+    if !linux_at_least(6, 17) {
+        return i64::from(r != EFAULT) * 2;
+    }
+    if r != dst as i64 {
+        return 3;
+    }
+    let page = |i: u64| moved_intact(vm, dst + i * PAGE, p + i * PAGE, PAGE);
+    if !page(0) || !page(1) || !page(3) || !intact(vm, dst + 2 * PAGE, PAGE, 0, 0) {
+        return 4;
+    }
+    if !agrees(dst, b"rw-p") || !agrees(dst + PAGE, b"r--p") || !agrees(dst + 3 * PAGE, b"rw-p") {
+        return 5;
+    }
+    let left = (0..4).any(|i| maps_perm(p + i * PAGE).is_some());
+    i64::from(left) * 6
 }
 
 /// Shrinking may unmap a tail that crosses VMAs: four pages, the third

@@ -337,6 +337,11 @@ pub mod paging {
     }
 
     #[inline]
+    pub fn pte_mkclean(pte: u64) -> u64 {
+        <CurrentArch as UserPteOps>::pte_mkclean(Pte::new(pte)).raw()
+    }
+
+    #[inline]
     pub fn pte_mkyoung(pte: u64) -> u64 {
         <CurrentArch as UserPteOps>::pte_mkyoung(Pte::new(pte)).raw()
     }
@@ -397,6 +402,13 @@ pub mod tlb {
 
     pub const FLUSH_CEILING: u64 = <CurrentArch as TlbOps>::FLUSH_CEILING;
 
+    pub const NR_SLOTS: usize = <CurrentArch as TlbOps>::NR_SLOTS;
+
+    #[inline]
+    pub fn keeps_slots() -> bool {
+        <CurrentArch as TlbOps>::keeps_slots()
+    }
+
     #[inline]
     pub fn new_ctx() -> ArchCtx {
         <CurrentArch as TlbOps>::new_ctx()
@@ -405,6 +417,11 @@ pub mod tlb {
     #[inline]
     pub fn local_flush_one(va: u64) {
         <CurrentArch as TlbOps>::local_flush_one(va);
+    }
+
+    #[inline]
+    pub fn local_flush_user() {
+        <CurrentArch as TlbOps>::local_flush_user();
     }
 
     #[inline]
@@ -429,6 +446,11 @@ pub mod tlb {
     }
 
     #[inline]
+    pub fn flush_young(ctx: &ArchCtx, va: u64) {
+        <CurrentArch as TlbOps>::flush_young(ctx, va);
+    }
+
+    #[inline]
     pub fn flush_kernel_range(start: u64, end: u64) -> bool {
         <CurrentArch as TlbOps>::flush_kernel_range(start, end)
     }
@@ -436,9 +458,9 @@ pub mod tlb {
     /// # Safety
     /// See [`TlbOps::load_mm`].
     #[inline]
-    pub unsafe fn load_mm(root: u64, ctx: Option<&ArchCtx>) {
+    pub unsafe fn load_mm(root: u64, ctx: Option<&ArchCtx>, slot: super::TlbSlot) {
         // SAFETY: forwarded from caller.
-        unsafe { <CurrentArch as TlbOps>::load_mm(root, ctx) };
+        unsafe { <CurrentArch as TlbOps>::load_mm(root, ctx, slot) };
     }
 }
 
@@ -763,6 +785,10 @@ pub trait UserPteOps: Sized {
     /// Clear accessed bit for LRU aging (Linux `pte_mkold`).
     fn pte_mkold(e: Pte) -> Pte;
 
+    /// Clear the MMU's dirty bit, if the arch uses one (Linux
+    /// `pte_mkclean`).
+    fn pte_mkclean(e: Pte) -> Pte;
+
     /// Set accessed bit (Linux `pte_mkyoung`).
     fn pte_mkyoung(e: Pte) -> Pte;
 
@@ -821,6 +847,16 @@ pub trait UserPteOps: Sized {
     }
 }
 
+/// Where a CPU keeps the translations of an address space it loads (Linux
+/// struct new_asid)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlbSlot {
+    /// Which of the CPU's slots, below [`TlbOps::NR_SLOTS`]
+    pub index: usize,
+    /// Drop what the slot has first
+    pub flush: bool,
+}
+
 /// TLB maintenance and address-space loading primitives behind `mm::pgtable::tlb`.
 pub trait TlbOps {
     /// Per-address-space architecture TLB context (x86-64: ZST; aarch64: ASID).
@@ -832,10 +868,14 @@ pub trait TlbOps {
     /// Create an initial per-address-space context.
     fn new_ctx() -> Self::ArchCtx;
 
-    /// Invalidate this CPU's translation of `va`.
+    /// Invalidate this CPU's translation of `va`: a user address in the
+    /// address space loaded, a kernel address in every one.
     fn local_flush_one(va: u64);
 
-    /// Invalidate every translation on this CPU.
+    /// Invalidate this CPU's user translations of the address space loaded.
+    fn local_flush_user();
+
+    /// Invalidate every translation on this CPU, the kernel's too.
     fn local_flush_all();
 
     /// Hardware-broadcast flush of user range `[start, end)` with stride
@@ -855,16 +895,32 @@ pub trait TlbOps {
     /// CPU's goes when it faults there.
     fn fix_spurious_fault(ctx: &Self::ArchCtx, va: u64);
 
+    /// The entry for `va` of `ctx`'s address space lost its accessed bit,
+    /// nothing else (the flush of Linux ptep_clear_flush_young). A CPU
+    /// that keeps the translation does not set the bit again, so the page
+    /// may look idle: that is all, so nothing need be waited for.
+    fn flush_young(ctx: &Self::ArchCtx, va: u64);
+
     /// Hardware-broadcast flush of kernel range `[start, end)`; returns `true`
     /// if handled in hardware, `false` if IPI shootdown is required.
     fn flush_kernel_range(start: u64, end: u64) -> bool;
 
-    /// Load top-level table `root` (and optional `ctx`) on this CPU with
-    /// interrupts disabled.
+    /// Slots for the translations of the address spaces a CPU ran last
+    /// (Linux TLB_NR_DYN_ASIDS); 1 where the arch tags them itself (arm64)
+    const NR_SLOTS: usize;
+
+    /// This machine's CPUs keep the translations of slots not loaded (x86
+    /// PCID)
+    fn keeps_slots() -> bool;
+
+    /// Load top-level table `root` (and optional `ctx`) on this CPU, in
+    /// `slot`, with interrupts disabled.
     ///
     /// # Safety
     /// `root` is a live top-level table that remains alive while loaded.
-    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>);
+    /// Unless `slot.flush`, the translations the slot has are of this
+    /// address space, and none is stale.
+    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>, slot: TlbSlot);
 }
 
 /// A user mapping met while tearing down an address space
@@ -1504,9 +1560,6 @@ pub trait KmapOps: IoremapOps {
     /// The direct map has all of physical [0, this), RAM or not (x86:
     /// the first MB, as Linux init_mem_mapping); the image is above it
     const DIRECT_LOW: u64;
-    /// Kept in the TLB when the address space changes, for mappings that
-    /// stay (x86 _PAGE_GLOBAL; arm64 kernel entries are global as such)
-    const PROT_GLOBAL: u64;
     /// The CPU has 1GB pages
     fn gb_pages() -> bool;
     /// A 2MB or 1GB leaf entry mapping `pa` with `prot`

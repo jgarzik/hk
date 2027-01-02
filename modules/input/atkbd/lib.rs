@@ -100,7 +100,7 @@ impl ScancodeDecoder {
                 self.emul = 0;
                 return None;
             }
-            0xFA | 0xFE => {
+            RET_ACK | RET_NAK => {
                 return None;
             }
             _ => {}
@@ -124,6 +124,86 @@ impl ScancodeDecoder {
     }
 }
 
+const RET_ACK: u8 = 0xFA;
+const RET_NAK: u8 = 0xFE;
+const RET_ERR: u8 = 0xFC;
+
+/// What the keyboard said to a byte sent to it
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    Ack,
+    /// Send it again
+    Nak,
+    /// It refused it twice
+    Error,
+}
+
+/// The keyboard's side of a command (Linux `ps2dev`): its answer to a byte
+/// is for the sender, and no key.
+#[derive(Default)]
+pub struct Replies {
+    awaited: bool,
+    answer: Option<Answer>,
+    /// The command's last byte was refused
+    naked: bool,
+    /// A key that comes before the answer goes to the readers
+    /// (PS2_FLAG_PASS_NOACK)
+    pass: bool,
+}
+
+impl Replies {
+    pub const fn new() -> Self {
+        Self {
+            awaited: false,
+            answer: None,
+            naked: false,
+            pass: false,
+        }
+    }
+
+    /// A command that may come between keys begins
+    pub fn begin(&mut self) {
+        *self = Self {
+            pass: true,
+            ..Self::new()
+        };
+    }
+
+    /// A byte is about to be sent
+    pub fn expect(&mut self) {
+        self.awaited = true;
+        self.answer = None;
+    }
+
+    pub fn answered(&self) -> bool {
+        !self.awaited
+    }
+
+    /// Wait no longer: the answer, if it came
+    pub fn take(&mut self) -> Option<Answer> {
+        self.awaited = false;
+        self.answer.take()
+    }
+
+    /// Take `byte` if it is the answer (Linux `ps2_handle_ack`). Whether it
+    /// is for the readers: until the answer, only one byte is.
+    pub fn receive(&mut self, byte: u8) -> bool {
+        if !self.awaited {
+            return true;
+        }
+        let answer = match byte {
+            RET_ACK => Answer::Ack,
+            RET_NAK => Answer::Nak,
+            RET_ERR if self.naked => Answer::Error,
+            _ => return core::mem::take(&mut self.pass),
+        };
+        self.naked = answer == Answer::Nak;
+        self.answer = Some(answer);
+        self.awaited = false;
+        false
+    }
+}
+
 #[cfg(not(test))]
 mod ko {
     use alloc::sync::{Arc, Weak};
@@ -138,11 +218,11 @@ mod ko {
     use hk_mod::input::{InputDev, InputDevBuilder, InputDevOps};
     use hk_mod::ioport::PortRange;
     use hk_mod::irq::{IrqRegistration, IrqReturn};
-    use hk_mod::sync::{IrqSpinlock, OnceSlot, udelay};
+    use hk_mod::sync::{IrqSpinlock, OnceSlot, WaitQueue, udelay};
     use hk_mod::work::Work;
     use hk_mod::{printkln, try_arc};
 
-    use super::{ATKBD_KEYMAP_SIZE, ScancodeDecoder, TRANSLATED_KEYMAP};
+    use super::{ATKBD_KEYMAP_SIZE, Answer, Replies, ScancodeDecoder, TRANSLATED_KEYMAP};
 
     /// The i8042's data port
     // SAFETY: the keyboard controller's data port, which this driver
@@ -171,12 +251,18 @@ mod ko {
 
     const KBD_IRQ: u32 = 1;
 
+    /// How long the keyboard has to answer (Linux ps2_do_sendbyte)
+    const ANSWER_MS: u64 = 200;
+
     struct HwState {
         decoder: ScancodeDecoder,
+        replies: Replies,
     }
 
     struct AtkbdShared {
         hw: IrqSpinlock<HwState>,
+        /// Woken when the keyboard answered
+        answered: WaitQueue,
         input: InputDev,
         led_bits: Arc<AtomicU8>,
         unloading: Arc<AtomicBool>,
@@ -268,30 +354,49 @@ mod ko {
         false
     }
 
+    /// Write `byte` to the keyboard, whose answer is for the caller from
+    /// then on
+    fn write_byte(shared: &AtkbdShared, byte: u8) -> bool {
+        // Wait for IBF == 0 outside `hw.lock()` so IRQs stay enabled during spin.
+        if !wait_write_short() {
+            return false;
+        }
+        let mut hw = shared.hw.lock();
+        if I8042_CTL.inb(0) & I8042_STR_IBF != 0 {
+            return false;
+        }
+        hw.replies.expect();
+        I8042_DATA.outb(0, byte);
+        true
+    }
+
+    /// Send `byte` and wait until the keyboard took it, once more if it asks
+    /// for that (Linux ps2_do_sendbyte)
+    fn send_byte(shared: &AtkbdShared, byte: u8) -> bool {
+        for _ in 0..2 {
+            if !write_byte(shared, byte) {
+                return false;
+            }
+            let answered = || shared.hw.lock().replies.answered();
+            shared.answered.wait_event_timeout_ms(answered, ANSWER_MS);
+            let answer = shared.hw.lock().replies.take();
+            if answer != Some(Answer::Nak) {
+                return answer == Some(Answer::Ack);
+            }
+        }
+        false
+    }
+
+    /// Set the LEDs (Linux atkbd_set_leds). Only the one LED work does, so
+    /// no two commands mix.
     fn write_leds(shared: &AtkbdShared) {
         if shared.unloading.load(Ordering::Acquire) {
             return;
         }
-        let bits = shared.led_bits.load(Ordering::Acquire);
-        // Wait for IBF == 0 outside `hw.lock()` so IRQs stay enabled during spin.
-        if !wait_write_short() {
-            return;
-        }
-        {
-            let _g = shared.hw.lock();
-            if I8042_CTL.inb(0) & I8042_STR_IBF != 0 {
-                return;
-            }
-            I8042_DATA.outb(0, ATKBD_CMD_SETLEDS);
-        }
-        if !wait_write_short() {
-            return;
-        }
-        {
-            let _g = shared.hw.lock();
-            if I8042_CTL.inb(0) & I8042_STR_IBF == 0 {
-                I8042_DATA.outb(0, bits);
-            }
+        shared.hw.lock().replies.begin();
+        if send_byte(shared, ATKBD_CMD_SETLEDS) {
+            let bits = shared.led_bits.load(Ordering::Acquire);
+            send_byte(shared, bits);
         }
     }
 
@@ -364,9 +469,11 @@ mod ko {
         let hw = IrqSpinlock::try_new(
             HwState {
                 decoder: ScancodeDecoder::new(),
+                replies: Replies::new(),
             },
             1,
         )?;
+        let answered = WaitQueue::try_new()?;
 
         // Defer LED writes via SYSTEM_WQ using a Weak<AtkbdShared> published into
         // a lock-free OnceSlot once `shared` exists (no Arc cycle; flushed in Drop).
@@ -391,6 +498,7 @@ mod ko {
 
         let shared = match try_arc(AtkbdShared {
             hw,
+            answered,
             input,
             led_bits: led_bits_arc,
             unloading: Arc::clone(&unloading_arc),
@@ -415,6 +523,7 @@ mod ko {
             let mut raw_bytes = [0u8; 8];
             let mut decoded = [None; 8];
             let mut count = 0usize;
+            let mut answers = 0usize;
             {
                 let mut hw = irq_shared.hw.lock();
                 let mut spins = 0usize;
@@ -429,13 +538,24 @@ mod ko {
                         // Drain and discard any stray AUX byte so OBF cannot stay wedged.
                         continue;
                     }
+                    if !hw.replies.receive(data) {
+                        answers += 1;
+                        continue;
+                    }
                     raw_bytes[count] = data;
                     decoded[count] = hw.decoder.feed(data);
                     count += 1;
                 }
             }
+            if answers > 0 {
+                irq_shared.answered.wake_all();
+            }
             if count == 0 {
-                return IrqReturn::None;
+                return if answers > 0 {
+                    IrqReturn::Handled
+                } else {
+                    IrqReturn::None
+                };
             }
             for i in 0..count {
                 irq_shared
@@ -494,6 +614,48 @@ mod ko {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An answer goes to the sender, a key before it to the readers
+    #[test]
+    fn replies_are_no_keys() {
+        let mut r = Replies::new();
+        // Nobody waits: a byte like any other
+        assert!(r.receive(RET_ACK));
+        r.begin();
+        r.expect();
+        assert!(r.receive(0x1e));
+        assert!(!r.answered());
+        // Only one key passes (Linux ps2_handle_ack)
+        assert!(!r.receive(0x9e));
+        assert!(!r.receive(RET_ACK));
+        assert!(r.answered());
+        assert_eq!(r.take(), Some(Answer::Ack));
+        assert!(r.receive(0x1e));
+    }
+
+    /// An error is an answer only to a byte that was sent again
+    #[test]
+    fn refused_twice() {
+        let mut r = Replies::new();
+        r.begin();
+        r.expect();
+        assert!(r.receive(RET_ERR));
+        assert!(!r.receive(RET_NAK));
+        assert_eq!(r.take(), Some(Answer::Nak));
+        r.expect();
+        assert!(!r.receive(RET_ERR));
+        assert_eq!(r.take(), Some(Answer::Error));
+    }
+
+    /// The sender gave up: what comes later is not its answer
+    #[test]
+    fn no_answer() {
+        let mut r = Replies::new();
+        r.begin();
+        r.expect();
+        assert_eq!(r.take(), None);
+        assert!(r.receive(0x1e));
+    }
 
     #[test]
     fn translated_keymap_and_decoder() {

@@ -162,7 +162,7 @@ pub unsafe fn try_to_unmap(phys: u64, e: crate::mm::SwapEntry) -> UnmapResult {
 
 /// Atomically clear the accessed/young bit on PTE `p` mapping `phys` (PTE lock
 /// held). Returns true if the young bit was set.
-fn clear_young_one(p: &core::sync::atomic::AtomicU64, pte: u64, phys: u64) -> bool {
+pub(super) fn clear_young_one(p: &core::sync::atomic::AtomicU64, pte: u64, phys: u64) -> bool {
     use crate::arch::paging;
     let mut cur = pte;
     loop {
@@ -233,7 +233,7 @@ pub unsafe fn folio_referenced_anon(phys: u64) -> (usize, bool) {
             return false;
         }
         if clear_young_one(t.entry(addr), pte, phys) {
-            crate::mm::pgtable::tlb::flush_tlb_page(mm, addr);
+            crate::mm::pgtable::tlb::flush_tlb_young(mm, addr);
             referenced += 1;
         }
         true
@@ -284,7 +284,7 @@ pub fn folio_referenced_file(
             break;
         }
         if clear_young_one(t.entry(addr), pte, phys) {
-            crate::mm::pgtable::tlb::flush_tlb_page(&mm, addr);
+            crate::mm::pgtable::tlb::flush_tlb_young(&mm, addr);
             referenced += 1;
             if snap.exec {
                 exec = true;

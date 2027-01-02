@@ -1,0 +1,8 @@
+# A write fault on an old read-only entry only marks it accessed: the
+# write faults again.
+scenario: x86_64
+fails: FORK_WRITE_FAULTS
+file: kernel/mm/vma/fault.rs
+replace:         if access == Access::Write && !paging::pte_write(pte) {
+with:         if access == Access::Write && !paging::pte_write(pte) && paging::pte_young(pte) {
+full: true

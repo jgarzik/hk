@@ -10,9 +10,9 @@
 //! arch/arm64/mm/context.c): TTBR0 carries the ASID (TCR_EL1.A1 = 0;
 //! Linux puts it in TTBR1 for KPTI/SW PAN, which hk has neither of), user
 //! entries are non-global (nG), so a switch flushes nothing; flushes of
-//! one address space name its ASID. ASID 0 is never handed out: kernel
-//! threads run on the empty table with it, and only global (kernel)
-//! entries exist there.
+//! one address space name its ASID. ASID 0 is never handed out: the
+//! empty table is loaded with it, and only global (kernel) entries exist
+//! there.
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -174,6 +174,21 @@ pub fn fix_spurious_fault(ctx: &ArchCtx, va: u64) {
     unsafe { asm!("dsb nshst", "tlbi vale1, {}", "dsb nsh", "isb", in(reg) op, options(nostack)) };
 }
 
+/// Broadcast-invalidate the last-level translation of `va` in the address
+/// space of `ctx`, and do not wait for it: `context_switch`'s barrier does
+/// (Linux __ptep_clear_flush_young, TLBF_NOSYNC)
+fn flush_young(ctx: &ArchCtx, va: u64) {
+    // The entry's store completes before the ASID is read, which a rollover
+    // may change (Linux ASID(): nothing after a DSB runs before it is
+    // done). One for stores only: a full one would wait for the TLBI of the
+    // page before.
+    // SAFETY: memory barrier only
+    unsafe { asm!("dsb ishst", options(nostack)) };
+    let op = ctx.asid() | tlbi_va(va);
+    // SAFETY: TLB maintenance only
+    unsafe { asm!("tlbi vale1is, {}", in(reg) op, options(nostack)) };
+}
+
 /// Broadcast-invalidate every user translation of an address space (its
 /// ASID; Linux flush_tlb_mm)
 fn flush_mm(ctx: &ArchCtx) {
@@ -242,8 +257,8 @@ fn rollover_flush() {
 /// disabled) with the address space's ASID (Linux
 /// check_and_switch_context + cpu_switch_mm): no flush, unless an ASID
 /// rollover asks this CPU for one; no instruction-cache maintenance
-/// either (done where a page becomes executable: `paging::sync_page`). Kernel threads (`ctx` None) run on
-/// the empty table with ASID 0.
+/// either (done where a page becomes executable: `paging::sync_page`).
+/// Without a `ctx`, `root` is the empty table, and its ASID is 0.
 ///
 /// # Safety
 /// `root` is a live user top-level table, alive while loaded.
@@ -298,6 +313,12 @@ impl crate::arch::TlbOps for super::Aarch64Arch {
         local_flush_one(va);
     }
 
+    /// The kernel's go too: a CPU's own flush is rare here
+    #[inline]
+    fn local_flush_user() {
+        local_flush_all();
+    }
+
     #[inline]
     fn local_flush_all() {
         local_flush_all();
@@ -320,12 +341,25 @@ impl crate::arch::TlbOps for super::Aarch64Arch {
     }
 
     #[inline]
+    fn flush_young(ctx: &Self::ArchCtx, va: u64) {
+        flush_young(ctx, va);
+    }
+
+    #[inline]
     fn flush_kernel_range(start: u64, end: u64) -> bool {
         flush_kernel_range(start, end)
     }
 
+    /// The ASID allocator (`asid.rs`) does it, for all CPUs at once
+    const NR_SLOTS: usize = 1;
+
     #[inline]
-    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>) {
+    fn keeps_slots() -> bool {
+        false
+    }
+
+    #[inline]
+    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>, _slot: crate::arch::TlbSlot) {
         // SAFETY: forwarded from caller.
         unsafe { load_mm(root, ctx) };
     }

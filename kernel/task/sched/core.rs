@@ -101,6 +101,13 @@ pub struct CpuRunQueue {
     /// stack (`finish_task_switch`). Kept alive by the scheduler's
     /// reference, or by `dead`.
     prev: *const Task,
+    /// The address space a kernel thread (or a task past exit_mm) runs on:
+    /// that of the last user task here, still loaded (`mm::pgtable::tlb`;
+    /// Linux the task's active_mm). None once a user task runs.
+    lazy_mm: Option<Arc<crate::mm::Mm>>,
+    /// What `lazy_mm` was before this switch: the task switched to drops
+    /// it (Linux rq->prev_mm)
+    prev_mm: Option<Arc<crate::mm::Mm>>,
     /// The CPU this run queue belongs to (Linux rq->cpu)
     cpu: u32,
     /// Fair: a vruntime no fair task here is behind (Linux
@@ -114,13 +121,11 @@ pub struct CpuRunQueue {
 // under the rq lock
 unsafe impl Send for CpuRunQueue {}
 
-/// What an exited task still holds while its CPU runs on its stack and
-/// its page tables: freed by the next task (`DeadTask::drop`)
+/// What an exited task still holds while its CPU runs on its stack: freed
+/// by the next task (`DeadTask::drop`)
 pub struct DeadTask {
     /// Its kernel stack, if it owned one
     stack: Option<crate::mm::alloc::vmstack::VmStack>,
-    /// mm_count reference on the address space it last ran in (mmdrop)
-    mm: Option<alloc::sync::Arc<crate::mm::Mm>>,
     /// The run queue's reference (per-CPU `curr` pointed at it)
     task: Option<TaskRef>,
 }
@@ -173,8 +178,6 @@ impl Drop for DeadTask {
         if let Some(stack) = self.stack.take() {
             check_stack_usage(&stack, self.task.as_deref());
         }
-        // mmdrop: the last reference frees the top-level table
-        drop(self.mm.take());
         drop(self.task.take());
     }
 }
@@ -188,6 +191,8 @@ impl CpuRunQueue {
             idle: core::ptr::null(),
             dead: None,
             prev: core::ptr::null(),
+            lazy_mm: None,
+            prev_mm: None,
             cpu: 0,
             min_vruntime: 0,
             rt_bw: super::rt::RtBandwidth::new(),
@@ -756,9 +761,9 @@ pub fn can_sleep() -> bool {
 }
 
 /// The exiting current task's last switch (Linux do_task_dead): Dead
-/// under its pi_lock, off the run queue for good, its stack, `dead_mm`
-/// (mmdrop) and the run queue's reference freed by the next task
-pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
+/// under its pi_lock, off the run queue for good, its stack and the run
+/// queue's reference freed by the next task
+pub(in crate::task) fn do_task_dead() -> ! {
     // No wakeup touches the task from here on (Linux TASK_DEAD): they
     // see Dead under its pi_lock
     let me = current();
@@ -774,7 +779,7 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // and rt bandwidth
     rq.update_curr(crate::time::monotonic_ns());
 
-    // Off the run queue for good; its stack, mm and the run queue's
+    // Off the run queue for good; its stack and the run queue's
     // reference go once this CPU runs something else
     me.se.set_on_rq(false);
     rq.add_nr(-1);
@@ -785,11 +790,7 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // SAFETY: `prev` is the run queue's `Arc::into_raw` reference to the
     // running task
     let task = Some(unsafe { Arc::from_raw(prev) });
-    rq.dead = Some(DeadTask {
-        stack,
-        mm: dead_mm,
-        task,
-    });
+    rq.dead = Some(DeadTask { stack, task });
 
     let next = rq.pick_next();
     // The arch thread state while `current` is still the outgoing task
@@ -803,6 +804,9 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
 
+    // SAFETY: `next_mm` is the next task's (`make_current`). The exiting
+    // task has left its own (exit_mm).
+    unsafe { switch_mm(&mut rq, None, next_mm) };
     // The rq lock stays held across the switch, as for any switch: the
     // next task releases it (finish_task_switch), and only then frees our
     // stack (`rq.dead`)
@@ -813,10 +817,7 @@ pub(in crate::task) fn do_task_dead(dead_mm: Option<Arc<crate::mm::Mm>>) -> ! {
     // SAFETY: interrupts are off (rq lock held across the switch), `next`
     // is a runnable task owned by this run queue with a valid context and
     // kernel stack, and `finish_task_switch` will release the rq lock.
-    unsafe {
-        switch_mm(next_mm);
-        CurrentArch::context_switch_first((*next).se.ctx(), next_kstack);
-    }
+    unsafe { CurrentArch::context_switch_first((*next).se.ctx(), next_kstack) }
 }
 
 /// Make `next` (on this run queue) this CPU's current task: per-CPU
@@ -870,13 +871,41 @@ fn make_current(rq: &mut CpuRunQueue, next: *const Task) -> (u64, *const crate::
     (kstack, mm)
 }
 
-/// Load the address space of the task switched to (`make_current`)
+/// The address spaces of a switch (Linux context_switch) from a task with
+/// `prev` to one with `next`. A task without one runs on what is loaded,
+/// with a reference of the run queue. Under the rq lock none is dropped:
+/// one no longer needed waits in `prev_mm` (`finish_task_switch`).
 ///
 /// # Safety
-/// `mm` is null or an address space kept alive by that task.
-unsafe fn switch_mm(mm: *const crate::mm::Mm) {
+/// `next` is null or an address space kept alive by the task switched to.
+unsafe fn switch_mm(
+    rq: &mut CpuRunQueue,
+    prev: Option<&Arc<crate::mm::Mm>>,
+    next: *const crate::mm::Mm,
+) {
+    use crate::mm::pgtable::tlb;
     // SAFETY: see above
-    crate::mm::pgtable::tlb::switch_mm(unsafe { mm.as_ref() });
+    if let Some(next) = unsafe { next.as_ref() } {
+        tlb::switch_mm(next);
+        rq.prev_mm = rq.lazy_mm.take();
+        return;
+    }
+    tlb::enter_lazy_tlb();
+    if let Some(prev) = prev {
+        rq.prev_mm = rq.lazy_mm.replace(prev.clone());
+    }
+}
+
+/// The current task just gave up `mm`, loaded on this CPU: run on it like a
+/// kernel thread from here (Linux exit_mm: mmgrab_lazy_tlb,
+/// enter_lazy_tlb)
+pub fn keep_lazy_mm(mm: Arc<crate::mm::Mm>) {
+    let sched = this_rq().expect("No scheduler");
+    let mut rq = sched.lock.lock();
+    crate::mm::pgtable::tlb::enter_lazy_tlb();
+    let old = rq.lazy_mm.replace(mm);
+    drop(rq);
+    drop(old);
 }
 
 /// Switch from the current task `prev` to `next` with `rq` held (Linux
@@ -917,9 +946,12 @@ fn context_switch_locked(
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
 
     let fpu_switch = FpuSwitch::for_task_flags(prev.flags());
-    // SAFETY: both frames are under the rq lock we hold
+    // SAFETY: the task switching out itself: no one else changes its mm
+    let prev_mm = unsafe { prev.mm() }.as_ref().map(|m| m.arc());
+    // SAFETY: both frames are under the rq lock we hold; `next_mm` is the
+    // next task's (`make_current`)
     unsafe {
-        switch_mm(next_mm);
+        switch_mm(&mut rq, prev_mm, next_mm);
         CurrentArch::context_switch(prev.se.ctx(), n.se.ctx(), next_kstack, fpu_switch);
     }
     // Back on `prev`, holding the rq lock of the CPU it runs on now
@@ -933,7 +965,8 @@ fn context_switch_locked(
 /// Complete a switch on the task switched to, with this CPU's rq lock
 /// (Linux finish_task_switch): the task switched away from is off its
 /// stack now, so its `on_cpu` clears; release the lock, then free what
-/// a task that exited here left
+/// a task that exited here left, and the address space the CPU was lazy
+/// on, if it has left it
 fn finish_task_switch(mut rq: crate::sync::IrqSpinlockGuard<'_, CpuRunQueue>) {
     // SAFETY: kept alive by the scheduler's reference or by `rq.dead`
     if let Some(prev) = unsafe { rq.prev.as_ref() } {
@@ -941,7 +974,13 @@ fn finish_task_switch(mut rq: crate::sync::IrqSpinlockGuard<'_, CpuRunQueue>) {
     }
     rq.prev = core::ptr::null();
     let dead = rq.dead.take();
+    let lazy_mm = rq.prev_mm.take();
     drop(rq);
+    if let Some(mm) = lazy_mm {
+        super::membarrier::sync_core_before_usermode(&mm);
+        // mmdrop: the last reference frees the top-level table
+        drop(mm);
+    }
     drop(dead);
 }
 
@@ -1851,11 +1890,14 @@ fn esrch_if_reaped(t: &Task) -> KernelResult<()> {
     }
 }
 
-/// Update this CPU's cached `curr_mm` and `membarrier_state` after
-/// `exec_replace_image` switches away from the old `Mm` (Linux
-/// `membarrier_exec_mmap`).
-pub fn membarrier_exec_mm(mm: &crate::mm::Mm) {
+/// Load `mm`, which exec just gave the current task (Linux exec_mmap):
+/// this CPU's cached `curr_mm` and `membarrier_state` follow
+/// (membarrier_exec_mmap), and a kernel thread is no longer lazy
+pub fn exec_mm(mm: &crate::mm::Mm) {
+    crate::mm::pgtable::tlb::switch_mm(mm);
     if let Some(s) = this_rq() {
+        let lazy_mm = s.lock.lock().lazy_mm.take();
+        drop(lazy_mm);
         s.curr_mm
             .store(core::ptr::from_ref(mm).addr(), Ordering::SeqCst);
         core::sync::atomic::fence(Ordering::SeqCst);
@@ -2050,6 +2092,9 @@ pub fn try_schedule() {
     rq.curr = next;
     // Under the rq lock (Linux rq->nr_switches++)
     crate::sync::Sole::sole_add(&sched.nr_switches, 1);
+    // SAFETY: `next_mm` is the next task's (`make_current`). The boot
+    // context has none.
+    unsafe { switch_mm(&mut rq, None, next_mm) };
     // Held across the switch like any other: the task switched to
     // releases it (finish_context_switch or its own guard), so this
     // guard must not (the preempt count would be dropped twice)
@@ -2057,8 +2102,5 @@ pub fn try_schedule() {
     // SAFETY: interrupts are off (rq lock held across the switch), `next`
     // is a runnable task owned by this run queue with a valid context and
     // kernel stack, and the incoming task releases the rq lock.
-    unsafe {
-        switch_mm(next_mm);
-        CurrentArch::context_switch_first((*next).se.ctx(), next_kstack);
-    }
+    unsafe { CurrentArch::context_switch_first((*next).se.ctx(), next_kstack) }
 }

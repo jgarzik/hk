@@ -583,20 +583,30 @@ impl Vma {
         Ok(v)
     }
 
-    /// Clone the upper half `[split_addr, end)` of this VMA for
-    /// `VmaMap::split_vma`: None if `split_addr` is not inside it, or
-    /// without memory for the copy
-    pub(in crate::mm) fn clone_for_split(&self, split_addr: u64) -> Option<Self> {
+    /// The metadata of the part `[addr, end)`, None if `addr` is not in
+    /// this VMA
+    fn core_from(&self, addr: u64) -> Option<VmaCore> {
         let mut core = self.core();
-        if split_addr <= core.start || split_addr >= core.end {
+        if !(core.start..core.end).contains(&addr) {
             return None;
         }
-        let delta = split_addr - core.start;
+        let delta = addr - core.start;
         core.pgoff = core.pgoff.checked_add(delta / PAGE_SIZE)?;
         if self.file.is_some() {
             core.offset = core.offset.checked_add(delta)?;
         }
-        core.start = split_addr;
+        core.start = addr;
+        Some(core)
+    }
+
+    /// Clone the upper half `[split_addr, end)` of this VMA for
+    /// `VmaMap::split_vma`: None if `split_addr` is not inside it, or
+    /// without memory for the copy
+    pub(in crate::mm) fn clone_for_split(&self, split_addr: u64) -> Option<Self> {
+        let core = self.core_from(split_addr)?;
+        if split_addr == self.start() {
+            return None;
+        }
         Some(Self::from_parts(
             core,
             self.file.clone(),
@@ -607,14 +617,17 @@ impl Vma {
         ))
     }
 
-    /// Clone this VMA relocated to `[new_start, new_end)` for `mremap`,
-    /// preserving `pgoff` and `offset`; ENOMEM
+    /// Clone this VMA from `old_start` on, relocated to
+    /// `[new_start, new_end)` for `mremap`: the same page of the file (and
+    /// the same page index) is at `new_start`. EFAULT if `old_start` is
+    /// not in it, or ENOMEM.
     pub(in crate::mm) fn clone_for_move(
         &self,
+        old_start: u64,
         new_start: u64,
         new_end: u64,
     ) -> Result<Self, KernelError> {
-        let mut core = self.core();
+        let mut core = self.core_from(old_start).ok_or(KernelError::BadAddress)?;
         core.start = new_start;
         core.end = new_end;
         Ok(Self::from_parts(

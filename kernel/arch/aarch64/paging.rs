@@ -327,6 +327,12 @@ impl UserPteOps for Aarch64Arch {
     }
 
     #[inline]
+    fn pte_mkclean(e: Pte) -> Pte {
+        // No dirty bit in the entry (see `pte_dirty`)
+        e
+    }
+
+    #[inline]
     fn pte_mkyoung(e: Pte) -> Pte {
         Pte::new(e.0 | AF)
     }

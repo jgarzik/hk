@@ -170,6 +170,14 @@ extern "C" fn ret_from_fork(regs: &crate::arch::UserFrame) {
     crate::entry::syscall_exit_to_user_mode(regs);
 }
 
+/// Complete the cache and TLB maintenance that the old task began on this
+/// CPU, its own at EL0 included: it may go on on another CPU, whose
+/// barriers do not wait for this one's (Linux __switch_to)
+fn complete_maintenance() {
+    // SAFETY: memory barrier only
+    unsafe { core::arch::asm!("dsb ish", options(nostack, preserves_flags)) };
+}
+
 /// Switch from the current task context to a new task context.
 ///
 /// User TLS (`TPIDR_EL0`) and FP/SIMD state are switched beforehand in
@@ -186,6 +194,7 @@ pub unsafe fn context_switch(
     new_ctx: *const Aarch64TaskContext,
     new_kstack: u64,
 ) {
+    complete_maintenance();
     // SAFETY: caller guarantees `old_ctx`, `new_ctx`, and `new_kstack` are
     // valid, TTBR0 is switched, and interrupts are disabled.
     unsafe {
@@ -201,6 +210,7 @@ pub unsafe fn context_switch(
 /// # Safety
 /// Same requirements as context_switch, except old_ctx is not used.
 pub unsafe fn context_switch_first(new_ctx: *const Aarch64TaskContext, new_kstack: u64) -> ! {
+    complete_maintenance();
     // SAFETY: caller guarantees `new_ctx` and `new_kstack` are valid, TTBR0 is
     // switched, and interrupts are disabled; `__switch_to_asm_first` does not
     // return.

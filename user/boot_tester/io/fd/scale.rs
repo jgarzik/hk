@@ -8,10 +8,9 @@
 //!   scan from fd 0 per allocation is ~16x)
 
 use crate::harness::fail_num;
-use crate::helpers::{print, print_num, println};
+use crate::helpers::{now_ns, print, print_num, println};
 use hk_syscall::{
-    CLOCK_MONOTONIC, O_RDONLY, RLIMIT_NOFILE, RLimit, Timespec, sys_clock_gettime, sys_close_range,
-    sys_dup, sys_open, sys_setrlimit,
+    O_RDONLY, RLIMIT_NOFILE, RLimit, sys_close_range, sys_dup, sys_open, sys_setrlimit,
 };
 
 const LOW: i64 = 1000;
@@ -27,15 +26,6 @@ pub fn run_tests() {
     } else {
         fail_num(b":FAIL ", r);
     }
-}
-
-fn now_ns() -> i64 {
-    let mut ts = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    sys_clock_gettime(CLOCK_MONOTONIC, &mut ts);
-    ts.tv_sec * 1_000_000_000 + ts.tv_nsec
 }
 
 /// dup `fd` until the newest descriptor is at least `top`; false on error

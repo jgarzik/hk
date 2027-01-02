@@ -8,6 +8,8 @@ use hk_syscall::{
 };
 
 use super::{host_mode, print, print_num, println, read_file};
+use crate::proc::sysfs::write_str;
+
 /// Pseudo-filesystems are init's to mount, on both kernels
 pub fn fs_setup() {
     sys_mkdir(c"/proc", 0o555);
@@ -15,6 +17,14 @@ pub fn fs_setup() {
     sys_mkdir(c"/sys", 0o555);
     sys_mount(Some(c"sysfs"), c"/sys", Some(c"sysfs"), 0, None);
     sys_mkdir(c"/tmp", 0o1777);
+}
+
+/// 2MB pages where madvise asks for them, hk's policy and the default of
+/// Linux, which turns them off at boot with less than 512MB of memory
+pub fn thp_setup() {
+    if host_mode() {
+        write_str(c"/sys/kernel/mm/transparent_hugepage/enabled", b"madvise");
+    }
 }
 
 /// devtmpfs on /dev, as init does on both kernels (device nodes of

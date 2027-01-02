@@ -1,0 +1,8 @@
+# MADV_COLD clears an entry's accessed bit and does not flush it: the CPU
+# keeps the translation, and the next access does not show.
+scenario: x86_64
+fails: MADV_COLD_YOUNG
+file: kernel/mm/vma/madvise.rs
+replace:                     tlb.flush_page(addr);
+with:                     let _ = (&tlb, addr);
+full: true

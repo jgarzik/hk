@@ -130,6 +130,19 @@ fn ipi_sync_core() {
     crate::arch::barrier::sync_core();
 }
 
+/// This CPU was lazy on `mm` until the switch now ending. If the task
+/// switched to has it, no table was loaded, which would have serialized
+/// the CPU's instruction stream; a SYNC_CORE caller that saw a kernel
+/// thread here counts on it (Linux membarrier_mm_sync_core_before_usermode).
+pub(super) fn sync_core_before_usermode(mm: &Arc<Mm>) {
+    let registered = mm.membarrier_state().load(Ordering::Relaxed);
+    if registered & STATE_PRIVATE_EXPEDITED_SYNC_CORE != 0
+        && crate::mm::current_mm().is_some_and(|m| Arc::ptr_eq(&m, mm))
+    {
+        crate::arch::barrier::sync_core();
+    }
+}
+
 /// Refresh this CPU's cached registrations if it runs address space
 /// `mm` (Linux ipi_sync_rq_state)
 fn ipi_sync_state(mm: &Mm) {

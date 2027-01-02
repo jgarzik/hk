@@ -1369,9 +1369,9 @@ skips its `/proc/self/mem` writes when the open fails.
 
 Found by reading against Linux; not reproduced unless noted.
 
-- **Flushes Linux batches or skips**: reclaim once per page, both for
-  cleared young bits (`mm/vma/rmap.rs` `clear_young_one`; none on x86 in Linux)
-  and for unmapped pages (`try_to_unmap`; Linux TTU_BATCH_FLUSH).
+- **Reclaim flushes the TLB once per unmapped page** (`mm/vma/rmap.rs`
+  `try_to_unmap`, `try_to_unmap_file`), an IPI each on x86; Linux
+  batches them (TTU_BATCH_FLUSH).
 - **No kernel page-table isolation** (Meltdown; Linux pti.c,
   entry_64.S): kernel memory is mapped while user code runs. Haswell
   is affected. Needs a second top-level table and entry trampolines,
@@ -1390,17 +1390,13 @@ Found by reading against Linux; not reproduced unless noted.
   madvise, munmap, mremap, mlock, msync, mincore, mbind; Linux
   untagged_addr, whatever the prctl says).
 - **Coarse locks**: the page_table_lock is one per mm (Linux split PMD
-  locks), a fault takes the mmap_lock and keeps it across I/O (Linux
-  per-VMA locks), and `wp_locked` copies the page under the PTE lock
-  (Linux copies before taking it).
+  locks), and a fault takes the mmap_lock and keeps it across I/O
+  (Linux per-VMA locks).
 
 ## TLB gaps
 
 **Location**: `arch/x86_64/tlb.rs`, `mm/pgtable/tlb.rs`, `arch/aarch64/`
 
-- x86 has no PCID: every CR3 write drops all non-global translations
-  (Linux: PCID-tagged ASIDs per CPU), and no lazy TLB mode for kernel
-  threads (Linux switch_mm_irqs_off leaves the old mm loaded).
 - No ranged or broadcast invalidation hardware: arm64 FEAT_TLBIRANGE
   (Linux __flush_tlb_range_op), AMD INVLPGB/TLBSYNC (Linux
   invlpgb_flush_user_nr_nosync) and Intel RAR; every remote flush is
@@ -1632,7 +1628,24 @@ Tag = roadmap phase (doc/ROADMAP.md).
   to the listener's backlog under load) or the listing missing an entry
   that is in the table. To tell: on failure print the missing port and
   whether its close saw the peer's FIN.
-- **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, seen once,
+- **SWAPOFF_MAJFLT flake** (real Linux 6.8, arm64 under TCG in CI, seen
+  once): `SWAPOFF_MAJFLT:FAIL got 1`
+  (`user/boot_tester/mm/reclaim/swapout.rs` `swapoff_swapped`). The
+  test wants no major fault of the process across swapoff, which reads
+  in more than 1000 pages; one was counted, so not those. Cause
+  unknown: maybe a page of the test itself, swapped out or retried
+  (Linux counts a retried fault as major, `mm_account_fault`). To tell:
+  read the count twice with no swapoff in between, and print
+  `/proc/vmstat` pgmajfault beside it.
+- **NDISC_DAD_STOP flake** (real Linux 6.8, x86 KVM, seen once):
+  `NDISC_DAD_STOP:FAIL flags got 192` (`user/boot_tester/net/ndisc_ns.rs`
+  `dad_stop`). The address stayed tentative without IFA_F_DADFAILED:
+  the other node's claim was not taken for a duplicate within the
+  test's wait. Cause unknown; Linux ignores a claim that comes before
+  its DAD work has started or after it has ended
+  (`addrconf_dad_failure` looks at the state). To tell: print how long
+  after the address was added the claim went out.
+- **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, now and then,
   on a busy host): Slab grew 1004 kB for the second 1000 entries, where
   1 KB each is allowed and LOCKDEP boots otherwise show about 850.
   `meminfo` Slab counts every cache, so other slab users add to it. To

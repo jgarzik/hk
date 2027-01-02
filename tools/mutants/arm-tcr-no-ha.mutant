@@ -1,0 +1,6 @@
+# TCR_EL1.HA stays clear: each access to a page made old takes a fault.
+scenario: aarch64
+fails: ctl_fixed
+file: kernel/arch/aarch64/boot.S
+replace:     orr     x1, x1, #(1 << 39)
+with:     nop

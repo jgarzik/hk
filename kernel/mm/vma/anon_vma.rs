@@ -611,7 +611,8 @@ mod tests {
             VmFlags::ANONYMOUS,
             av.clone(),
         );
-        let moved = arc_nofail(orig.clone_for_move(0x50000, 0x52000).unwrap());
+        let moved = orig.clone_for_move(0x10000, 0x50000, 0x52000).unwrap();
+        let moved = arc_nofail(moved);
         let c = Avc::new(&moved, &Weak::new(), 1);
         let snap = c.snapshot(false).unwrap();
         assert_eq!(snap.address(0x10), Some(0x50000));
@@ -619,6 +620,14 @@ mod tests {
         assert_eq!(snap.address(0x12), None);
         assert_eq!(snap.address(0xf), None);
         assert_eq!(snap.address(u64::MAX), None);
+
+        // From its second page on: that page's index is at the start
+        let part = orig.clone_for_move(0x11000, 0x60000, 0x61000).unwrap();
+        assert_eq!(
+            (part.range(), part.index_of(0x60000)),
+            ((0x60000, 0x61000), 0x11)
+        );
+        assert!(orig.clone_for_move(0x12000, 0x60000, 0x61000).is_err());
     }
 
     #[test]

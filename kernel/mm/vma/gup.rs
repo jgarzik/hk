@@ -348,6 +348,63 @@ pub fn user_page_phys(addr: u64) -> Result<u64, KernelError> {
     }
 }
 
+/// The end of the page, of either size, that is at `addr` for `access`
+/// (Linux follow_page_mask without FOLL_GET): present, and writable for a
+/// write, so a private mapping has its own page. None if there is none.
+fn mapped_for(t: PgTables<'_>, addr: u64, access: Access) -> Option<u64> {
+    use super::huge_page::{HUGE_PAGE_MASK, HUGE_PAGE_SIZE};
+    let allows = |e| access != Access::Write || paging::pte_write(e);
+    let pmd = t.pmd(addr).map_or(0, |p| p.settled());
+    if paging::pmd_huge(pmd) {
+        return allows(pmd).then_some((addr & !HUGE_PAGE_MASK) + HUGE_PAGE_SIZE);
+    }
+    let pte = t.pte(addr).map_or(0, |p| p.get());
+    let there = paging::pte_present(pte) && !paging::pte_protnone(pte) && allows(pte);
+    there.then_some(page_align_down(addr) + PAGE_SIZE)
+}
+
+/// The first address of [addr, end) in `mm` without a page for `access`,
+/// None if all have one. Looked up under one hold of the mmap_lock; a
+/// long run ends with Interrupted on SIGKILL and lets others run (Linux
+/// __get_user_pages).
+fn next_unmapped(
+    mm: &Mm,
+    mut addr: u64,
+    end: u64,
+    access: Access,
+) -> Result<Option<u64>, KernelError> {
+    let map = mm.mmap_read();
+    let t = PgTables::new(mm, &map);
+    while addr < end {
+        if crate::signal::fatal_signal_pending() {
+            return Err(KernelError::Interrupted);
+        }
+        crate::task::sched::cond_resched();
+        match mapped_for(t, addr, access) {
+            Some(next) => addr = next,
+            None => return Ok(Some(addr)),
+        }
+    }
+    Ok(None)
+}
+
+/// Fault in the pages of [addr, end) that are not there yet for `access`,
+/// stopping at the first one that fails (Linux populate_vma_page_range).
+/// Each is looked at again after its fault, which may only get part of the
+/// way, or find the entry changed. The mmap_lock is dropped for a fault.
+pub(super) fn populate(
+    mm: &Mm,
+    mut addr: u64,
+    end: u64,
+    access: Access,
+) -> Result<(), KernelError> {
+    while let Some(missing) = next_unmapped(mm, addr, end, access)? {
+        fault_in(mm, missing, access)?;
+        addr = missing;
+    }
+    Ok(())
+}
+
 /// What pinning one page found
 enum Follow {
     /// Pinned: its frame

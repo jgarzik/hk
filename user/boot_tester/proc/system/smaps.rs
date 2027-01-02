@@ -8,6 +8,13 @@
 //! - PROC_SMAPS_FILE: a file's page one process maps is private whatever
 //!   else holds it (a disk filesystem's buffer heads, a pipe it was
 //!   spliced into), and shared while a forked child maps it too
+//! - MADV_COLD_YOUNG: a touched page counts as Referenced until
+//!   MADV_COLD makes its entry old, and again once it is read after that
+//!   (the entry is flushed from the TLB, so that the CPU marks it again)
+//! - MADV_COLD_THP: the same for a 2MB page, which stays one, and its
+//!   data is there
+//! - FORK_CHILD_OLD: pages the parent touched do not count as Referenced
+//!   in a forked child until it touches them
 //! - PROC_SMAPS_ROLLUP: one entry whose Rss is at least the pages just
 //!   written; opening a kernel thread's smaps_rollup returns ESRCH while
 //!   its maps reads empty
@@ -95,6 +102,99 @@ fn shared_with_child(vm: &Space, t: &mut T, p: u64, buf: &mut [u8]) {
         sys_close(fd as u64);
     }
     sys_wait4(pid, None, 0, None);
+}
+
+/// Referenced kB of two touched pages, after MADV_COLD, and after one is
+/// read again
+fn cold_cycle(buf: &mut [u8]) -> [i64; 3] {
+    let mut vm = Space::new();
+    let p = map(&mut vm, MAP_PRIVATE);
+    vm.mprotect(p + 3 * PAGE, PAGE, 0);
+    poke(&vm, p);
+    poke(&vm, p + PAGE);
+    let touched = kb(entry(p, buf), b"Referenced");
+    vm.madvise(p, 2 * PAGE, MADV_COLD);
+    let cold = kb(entry(p, buf), b"Referenced");
+    vm.get::<u32>(p);
+    let again = kb(entry(p, buf), b"Referenced");
+    vm.munmap(p, 4 * PAGE);
+    [touched, cold, again]
+}
+
+/// Linux skips a page still in another CPU's batch of pages to add to
+/// the LRU, which a task moved in between leaves there: tried again with
+/// new pages
+fn test_cold(buf: &mut [u8]) {
+    const WANT: [i64; 3] = [8, 0, 4];
+    let mut got = [0; 3];
+    for _ in 0..5 {
+        got = cold_cycle(buf);
+        if got == WANT {
+            break;
+        }
+    }
+    let mut t = T::new(b"MADV_COLD_YOUNG");
+    t.eq(b"touched", got[0], WANT[0]);
+    t.eq(b"cold", got[1], WANT[1]);
+    t.eq(b"read again", got[2], WANT[2]);
+    t.done();
+}
+
+/// A 2MB page made cold as a whole, then read
+fn test_cold_thp(buf: &mut [u8]) {
+    const NAME: &[u8] = b"MADV_COLD_THP";
+    const HUGE: u64 = 2 << 20;
+    const MADV_HUGEPAGE: i32 = 14;
+    let mut vm = Space::new();
+    let rw = PROT_READ | PROT_WRITE;
+    let p = vm.mmap(0, 2 * HUGE, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) as u64;
+    let base = (p + HUGE - 1) & !(HUGE - 1);
+    // A mapping of its own, by its advice
+    vm.madvise(base, HUGE, MADV_HUGEPAGE);
+    poke(&vm, base);
+    let e = entry(base, buf);
+    let (size, touched) = (kb(e, b"AnonHugePages"), kb(e, b"Referenced"));
+    if size != 2048 && host_mode() {
+        vm.munmap(p, 2 * HUGE);
+        return skip(NAME, b"no free 2MB page, or a kernel without them");
+    }
+    let mut t = T::new(NAME);
+    t.eq(b"AnonHugePages", size, 2048);
+    t.eq(b"touched", touched, 2048);
+    t.eq(b"madvise", vm.madvise(base, HUGE, MADV_COLD), 0);
+    let e = entry(base, buf);
+    t.eq(b"cold: AnonHugePages", kb(e, b"AnonHugePages"), 2048);
+    t.eq(b"cold: Referenced", kb(e, b"Referenced"), 0);
+    t.eq(b"data", i64::from(vm.get::<u32>(base)), 1);
+    let again = kb(entry(base, buf), b"Referenced");
+    t.eq(b"read again", again, 2048);
+    vm.munmap(p, 2 * HUGE);
+    t.done();
+}
+
+/// Referenced kB of two pages in a forked child, before and after it
+/// reads one
+fn test_fork_old(buf: &mut [u8]) {
+    let mut vm = Space::new();
+    let p = map(&mut vm, MAP_PRIVATE);
+    vm.mprotect(p + 3 * PAGE, PAGE, 0);
+    poke(&vm, p);
+    poke(&vm, p + PAGE);
+    let pid = sys_fork();
+    if pid == 0 {
+        let first = kb(entry(p, buf), b"Referenced");
+        vm.get::<u32>(p);
+        let then = kb(entry(p, buf), b"Referenced");
+        sys_exit(match (first, then) {
+            (0, 4) => 0,
+            (0, _) => 1,
+            _ => 2,
+        });
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    vm.munmap(p, 4 * PAGE);
+    verdict_detail(b"FORK_CHILD_OLD", pid > 0 && st == 0, i64::from(st >> 8));
 }
 
 fn test_smaps(buf: &mut [u8]) {
@@ -295,6 +395,9 @@ pub fn run_tests() {
     };
     let buf = mem.bytes_mut(0, LEN);
     test_smaps(buf);
+    test_cold(buf);
+    test_cold_thp(buf);
+    test_fork_old(buf);
     test_file(buf);
     test_rollup(buf);
 }

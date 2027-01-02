@@ -1,0 +1,8 @@
+# Populating a range steps one page too far past a 2MB page: the page
+# after it is left for its first user to fault in.
+scenario: x86_64
+fails: MLOCK_MIXED_SIZES
+file: kernel/mm/vma/gup.rs
+replace:         return allows(pmd).then_some((addr & !HUGE_PAGE_MASK) + HUGE_PAGE_SIZE);
+with:         return allows(pmd).then_some((addr & !HUGE_PAGE_MASK) + HUGE_PAGE_SIZE + PAGE_SIZE);
+full: true

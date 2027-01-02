@@ -7,6 +7,8 @@
 //!   the file's end stops at the first page that cannot be faulted in
 //!   (SIGBUS): ENOMEM. MAP_POPULATE of the same mapping still succeeds
 //!   (mmap ignores populate errors).
+//! - MLOCK_MIXED_SIZES: mlock of a mapping with a 2MB page between 4KB
+//!   ones (where MADV_HUGEPAGE gives one) leaves no page out
 //! - MLOCK_KILLABLE: SIGKILL ends a process in the middle of mlock of a
 //!   large range: it dies long before the mlock would have finished
 //!   (timed against a full mlock of the same size; skipped when that
@@ -37,6 +39,7 @@ const SIGKILL: u32 = 9;
 
 pub fn run_tests() {
     beyond_eof();
+    mixed_sizes();
     killable();
     resched();
 }
@@ -66,6 +69,33 @@ fn beyond_eof() {
         b"MLOCK_BEYOND_EOF",
         lock == ENOMEM && q >= 0,
         if lock != ENOMEM { lock } else { 1000 + q },
+    );
+}
+
+/// A 2MB page's worth with a few pages on either side, in one mapping
+fn mixed_sizes() {
+    const HUGE: u64 = 2 << 20;
+    const MADV_HUGEPAGE: i32 = 14;
+    const SIDE: u64 = 4 * PAGE;
+    const LEN: u64 = SIDE + HUGE + SIDE;
+    let name = b"MLOCK_MIXED_SIZES";
+    let mut vm = Space::new();
+    let rw = PROT_READ | PROT_WRITE;
+    let raw = vm.mmap(0, 3 * HUGE, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if raw < 0 {
+        return verdict(name, false, raw);
+    }
+    vm.madvise(raw as u64, 3 * HUGE, MADV_HUGEPAGE);
+    let at = (raw as u64 + SIDE).next_multiple_of(HUGE) - SIDE;
+    let r = sys_mlock(at, LEN);
+    let mut there = [0u8; (LEN / PAGE) as usize];
+    let m = hk_syscall::sys_mincore(at, LEN, &mut there);
+    vm.munmap(raw as u64, 3 * HUGE);
+    let absent = there.iter().filter(|&&p| p & 1 == 0).count() as i64;
+    verdict(
+        name,
+        r == 0 && m == 0 && absent == 0,
+        if r < 0 { r } else { absent },
     );
 }
 

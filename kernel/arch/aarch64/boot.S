@@ -339,6 +339,13 @@ enable_mmu:
 .Lips_ok:
     ldr     x1, =TCR_BASE
     orr     x1, x1, x2, lsl #32
+    /* HA (39) where the CPU has it (ID_AA64MMFR1_EL1.HAFDBS): it marks an
+     * old page accessed itself, rather than fault (Linux __cpu_setup) */
+    mrs     x2, id_aa64mmfr1_el1
+    tst     x2, #0xf
+    b.eq    .Lno_hw_af
+    orr     x1, x1, #(1 << 39)
+.Lno_hw_af:
     msr     tcr_el1, x1
 
     msr     ttbr1_el1, x0

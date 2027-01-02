@@ -1275,16 +1275,15 @@ only at that task's return to user mode (`entry::exit_to_user_mode`).
      never matches a stale `fpsimd_last_state`.
 
 8. **Dead tasks are freed by the next task (Linux finish_task_switch)** -
-   `exit_current` cannot free the kernel stack it runs on, nor the
-   top-level page table still loaded in CR3/TTBR0. It leaves them as a
-   `DeadTask` (stack, mm_count reference, the run queue's task
-   reference) in its rq's `dead` slot (one: the next task takes it
+   `exit_current` cannot free the kernel stack it runs on. It leaves it as
+   a `DeadTask` (stack, the run queue's task reference) in its rq's `dead`
+   slot (one: the next task takes it
    before anything else can exit here), under
    the rq lock held across the switch. The task switched to takes it
    under the rq lock and frees it after releasing the lock
-   (`finish_task_switch`):
-   frame frees and the last `Arc<Mm>` drop (top-level table, heap) never
-   happen under the rq lock.
+   (`finish_task_switch`), as it does the address space a lazy CPU left
+   (`prev_mm`, TLB Flushing): frame frees and the last `Arc<Mm>` drop
+   (top-level table, heap) never happen under the rq lock.
 
 #### Sleep / Wakeup Protocol (Linux set_current_state / try_to_wake_up)
 
@@ -2201,14 +2200,13 @@ pub struct Zone {
 - `Arc<Mm>` (Linux mm_count) keeps the struct and its top-level table,
   freed on the last drop (`Mm::drop`, __mmdrop). Holders: every `MmRef`,
   `get_task_mm` callers (the task's own user reference keeps the mappings),
-  an open /proc/<pid>/maps (Linux proc_mem_open: mmgrab only), and an
-  exited task's `DeadTask` until its CPU has switched away (scheduler
-  rule 8).
+  an open /proc/<pid>/maps (Linux proc_mem_open: mmgrab only), and the
+  run queue of a CPU that is lazy on it (TLB Flushing).
 - `Task.mm` is set and taken under the task's `alloc_lock` (Linux
   task_lock; 3.1.1): at clone (`dup_mm` or a
   shared `MmRef`), at exec (`exec_replace_image` loads the new table, then
   drops the old user reference: a vfork parent or other CLONE_VM threads
-  keep it alive), at exit (`exit_task_mm`, after the robust list and
+  keep it alive), at exit (`exit_mm`, after the robust list and
   CLEARTID writes that still need the mappings, Linux mm_release before
   exit_mm). A task becomes a zombie only after that, so a reaping parent
   never drops a task that still uses its mm.
@@ -2393,8 +2391,12 @@ pub struct Zone {
   (frees under it are fine). Allocations that must not fail are made first: fork
   and mremap allocate the destination tables before the source's PTE
   lock (`PteWalk::prepare`, mremap's prep walk reads entries unlocked
-  under the write-held mmap_lock), a copy-on-write break retries its
-  page allocation without the lock. A holder may flush other CPUs' TLBs: their waiters spin with
+  under the write-held mmap_lock). A copy-on-write break references the
+  old page under the PTE lock, drops the lock, allocates the new page and
+  copies, then takes it again and switches the entry only if it is still
+  the same (`fault::wp_page_copy`, Linux): the reference keeps the page's
+  other mappings from taking it for their own and writing to it
+  meanwhile. A holder may flush other CPUs' TLBs: their waiters spin with
   interrupts on (syscalls and faults run with them on, 7.5) and answer
   the IPI, as in Linux. The PTE lock is a queued spin lock (1.1) in the
   table's struct page (Linux: a `spinlock_t` in the ptdesc), so faults
@@ -2612,7 +2614,10 @@ pub struct Zone {
     `opts.ignore_references` (`MADV_PAGEOUT`) uniformly for anon, shmem,
     and file pages; otherwise checks PTE accessed bits
     (`folio_referenced_anon`: `AnonVmaRoot.rwsem` read -> PTE lock;
-    `folio_referenced_file`: `i_mmap` read -> PTE lock).
+    `folio_referenced_file`: `i_mmap` read -> PTE lock). A bit cleared
+    is not flushed from the TLB on x86, and not waited for on arm64
+    (`flush_tlb_young`, Linux ptep_clear_flush_young): a CPU that keeps
+    the translation may make a page in use look idle, no more.
   - Unmap (`try_to_unmap` / `try_to_unmap_file`): anon allocates a swap
     slot and inserts into the swap cache (`add_to_swap`: cache lock, then
     slot counts) before replacing PTEs with swap entries; file and shmem
@@ -2764,51 +2769,73 @@ pub struct Zone {
 
 No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
 
-- `Mm.ctx` (`MmContext`): `cpumask` (atomic bit per CPU that has the
-  address space loaded), `tlb_gen` (AtomicU64, bumped by every flush,
-  SeqCst: a full barrier after the PTE stores), `ctx_id` and the arch
-  part (arm64 ASID). Shared by every CPU: the cpumask and generation
-  must be seen by all flushers, as in Linux.
+- `Mm.ctx` (`MmContext`): `ctx_id` (a number no other address space
+  gets, from the global `LAST_CTX_ID`), `cpumask` (atomic bit per CPU
+  that loaded the address space and may have left it), `tlb_gen`
+  (AtomicU64, bumped by every flush, SeqCst: a full barrier after the PTE
+  stores), `next_trim` and the arch part (arm64 ASID). Shared by every
+  CPU: the cpumask and generation must be seen by all flushers, as in
+  Linux.
 - `TLB_STATE[cpu]` (`TlbState`, per CPU): `loaded_mm` (the `Mm` loaded,
-  0 for the kernel table, `SWITCHING` during a switch) and `loaded_gen`.
-  Written only by its own CPU with interrupts disabled (a switch, a
-  local flush, the flush IPI handler); never read by another CPU.
+  0 for the kernel table, `SWITCHING` during a switch) and `slots`: the
+  `ctx_id` and generation of the address spaces whose translations the
+  CPU has, the one loaded and, with PCID (x86), those before it. Written
+  only by its own CPU with interrupts disabled (a switch, a local flush,
+  the flush IPI handler); a flusher reads `loaded_mm` and `lazy`.
 - `switch_mm` (scheduler, before the register switch, rq lock held:
   interrupts off; exec; init's first entry) follows Linux
-  switch_mm_irqs_off: `loaded_mm` = SWITCHING, the previous address
-  space's cpumask bit cleared (x86 without PCID: the CR3 write drops
-  all its entries), this CPU's bit set in the next one's, a full
-  barrier, `tlb_gen` read, the table loaded (x86 CR3; arm64 TTBR0),
-  then `loaded_mm`/`loaded_gen` set. A flusher that misses the bit made
-  its PTE change before its barrier, so the walk after the load sees
-  it. The loaded `Mm` stays alive until its CPU switched away: its task
-  (or an exited task's `DeadTask`, scheduler rule 8) holds an mm_count
-  reference until then, so a raw `loaded_mm` is safe to dereference
-  there.
-- A flush (`flush_tlb_mm_range`, `flush_tlb_page`, `flush_tlb_mm`)
-  bumps `tlb_gen` and, with interrupts disabled, brings this CPU up to
-  date if it has the address space loaded (`flush_func`: nothing if its
-  `loaded_gen` already covers the flush, a ranged flush if it misses
-  just this one, else all; ranges over `FLUSH_CEILING` pages flush
-  all). arm64 emits `dsb ish` before reading `ctx.asid()` and broadcasts
-  instead (`tlbi vale1is` / `vae1is` when page tables were freed,
-  `aside1is` past the ceiling; the DSB ISH waits for every CPU). On x86
-  the other CPUs of the cpumask are then sent the flush and waited for
-  (`smp_call_function_many`, Cross-CPU Calls: the wait answers this
-  CPU's own queue, so it may run with interrupts off), their handler
-  doing the same `flush_func`.
+  switch_mm_irqs_off: `loaded_mm` = SWITCHING, this CPU's bit set in the
+  next address space's cpumask, a full barrier, `tlb_gen` read, the table
+  loaded (x86 CR3; arm64 TTBR0), then `loaded_mm` set. The load flushes
+  the slot if it is behind `tlb_gen`, or was another address space's
+  (`choose_slot`, Linux choose_new_asid). A flusher that sees neither
+  SWITCHING nor the address space here made its PTE change before its
+  barrier, so the switch sees the new generation. The loaded `Mm` stays
+  alive until its CPU switched away: its task holds an mm_count reference
+  until then, or the run queue (`lazy_mm`).
+- Lazy CPUs (Linux enter_lazy_tlb): a kernel thread uses no user memory,
+  so a switch to one loads no table and sets `TlbState.lazy`; so does a
+  task that gives up its address space (`exit_mm`). `CpuRunQueue.lazy_mm`
+  (Linux active_mm) then holds the mm_count reference of the address
+  space loaded, under the rq lock. The next switch to a user task moves it
+  to `prev_mm`, and `finish_task_switch` drops that after unlocking. A
+  flusher does not interrupt a lazy CPU, unless page tables are freed,
+  which it may walk: its handler then loads the kernel table. If the user
+  task has the address space still loaded, no table is loaded either:
+  `lazy` is cleared, then a full barrier, and the slot is flushed if it
+  is behind `tlb_gen`. So a flusher that sees `lazy` made its change
+  before the barrier. Without a table loaded nothing serialized the
+  instruction stream, so `finish_task_switch` does for an address space
+  registered for membarrier's SYNC_CORE.
+- A flush (`flush_tlb_mm_range`, `flush_tlb_page`, `flush_tlb_mm`) bumps
+  `tlb_gen` and, with interrupts disabled, brings this CPU up to date if
+  it has the address space loaded (`flush_func`: nothing if its slot
+  already covers the flush, a ranged flush if it misses just this one,
+  else all; ranges over `FLUSH_CEILING` pages flush all). arm64 emits
+  `dsb ish` before reading `ctx.asid()` and broadcasts instead (`tlbi
+  vale1is` / `vae1is` when page tables were freed, `aside1is` past the
+  ceiling; the DSB ISH waits for every CPU). Aging an entry does not
+  wait: the DSB ISH of `context_switch` does, as it does for cache
+  maintenance a task began at EL0 (Linux __switch_to). On x86 the other
+  CPUs of the cpumask that have it loaded (or are SWITCHING) are then
+  sent the flush and waited for (`smp_call_function_many`, Cross-CPU
+  Calls: the wait answers this CPU's own queue, so it may run with
+  interrupts off), their handler doing the same `flush_func`. All of the
+  cpumask are if page tables were freed, and once a second
+  (`next_trim`): one that left the address space then clears its bit.
 - A page fault flushes other CPUs only for an entry that lost a right or
   maps another page (`fault.rs` `replace_pte`: cleared, flushed, then
   written). An entry that was not valid is cached by no CPU, so
-  installing it, restoring a PROT_NONE one or setting its young bit
-  flushes nothing. An entry that only gained rights (a page reused in
-  place, a huge page's too), or already had them, is a matter for the
-  CPU that faulted (`fix_spurious_fault`, Linux
-  flush_tlb_fix_spurious_fault: nothing on x86, where the fault drops
-  the translation; a local `tlbi vale1` on arm64): another CPU with the
-  old translation faults too, and ends here. So whatever takes a right
-  away must flush before it drops the PTE's or the mm's lock: no later
-  fault does it.
+  installing it or restoring a PROT_NONE one flushes nothing. Nor does
+  setting a young bit, though a CPU may hold the entry from before it
+  was made old: the right it has is the same. An entry that only gained
+  rights (a page reused in place, a huge page's too), or already had
+  them, is a matter for the CPU that faulted (`fix_spurious_fault`,
+  Linux flush_tlb_fix_spurious_fault: nothing on x86, where the fault
+  drops the translation; a local `tlbi vale1` on arm64): another CPU
+  with the old translation faults too, and ends here. So whatever takes
+  a right away must flush before it drops the PTE's or the mm's lock: no
+  later fault does it.
 - A change flushed only after its PTE locks are dropped is counted
   meanwhile (`MmContext.flush_pending`, held by `tlb::FlushPending`;
   Linux mm->tlb_flush_pending): raised before the first entry changes,
@@ -2846,7 +2873,10 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   LOCKDEP builds allocate from 31 ASIDs, so the boot tests roll over
   hundreds of times on real switches.
 - `flush_tlb_kernel_range` (vmalloc/vmstack/module unmaps, ioremap):
-  arm64 `tlbi vaae1is` (all CPUs); x86 every active CPU (`on_each_cpu`).
+  arm64 `tlbi vaae1is` (all CPUs); x86 every active CPU (`on_each_cpu`):
+  the kernel half is mapped global, so a switch of address space drops
+  none of it, INVLPG drops it under every PCID, and a range over
+  `FLUSH_CEILING` flushes global entries too.
   Called under sleeping `LazyVmap.flush` mutexes (`vmalloc:1`/`vmstack:1`/
   `module_mem:1`) or with no lock held (ioremap), never under a spin lock.
 - Who may flush: thread context, never under an IrqSpinlock or a lock
@@ -2929,8 +2959,8 @@ layout in `doc/MEMORY.md`
   including the (empty) vmalloc table, and never changes afterwards:
   x86 copies PML4[256..512] into each new address space
   (`copy_kernel_mappings`); arm64 keeps the kernel in TTBR1, which no
-  address space owns (TTBR0 is user-only; kernel threads get an empty
-  table). Linux: `preallocate_vmalloc_pages`, swapper_pg_dir.
+  address space owns (TTBR0 is user-only, and empty when no address
+  space is loaded). Linux: `preallocate_vmalloc_pages`, swapper_pg_dir.
 - Direct-map and image entries are immutable after boot: read without a
   lock (page walks, `phys_to_virt`/`virt_to_phys` are pure arithmetic).
 - The vmalloc area (ioremap window, kernel stack area, module window)
@@ -6198,7 +6228,7 @@ ISRs only ack the device, set atomics and use IRQ-safe deferral
 | `UsbHidKbd.old_report` (`modules/input/usbhid/lib.rs`) | `IrqSpinlock<[u8; 8]>` | `usb_bh` URB completion (`intr_complete`) | Leaf; released before calling `InputDev::event` / `sync`; `LedOps::event` is lock-free (`AtomicU8` + `Work::queue_system`) |
 | `ViShared.evt` (`modules/input/virtio_input/lib.rs`) | `IrqSpinlock<Option<EventQueue>>` | VirtIO IRQ handler (`vq_interrupt`), `probe`, and `remove` | Leaf; drains completed events to a stack buffer and drops lock before calling `InputDev::event` |
 | `ViShared.sts` (`modules/input/virtio_input/lib.rs`) | `IrqSpinlock<Option<StatusQueue>>` | `InputDevOps::event` (under `InputDev.event_lock`), VirtIO `statusq` IRQ, and `remove` | Leaf under `InputDev.event_lock`; pre-allocated DMA slots with zero allocation |
-| `AtkbdShared.hw` (`modules/input/atkbd/lib.rs`) | `IrqSpinlock<HwState>` | IRQ 1 handler and `SYSTEM_WQ` LED write work | Leaf; drains raw bytes to a stack buffer and drops lock before calling `InputDev::lookup_keycode`/`event`/`sync`; `AtkbdLedOps::event` is lock-free (`AtomicU8` + `Work::queue_system`) |
+| `AtkbdShared.hw` (`modules/input/atkbd/lib.rs`) | `IrqSpinlock<HwState>` | IRQ 1 handler and `SYSTEM_WQ` LED write work | Leaf; drains raw bytes to a stack buffer and drops lock before calling `InputDev::lookup_keycode`/`event`/`sync`, and before it wakes `AtkbdShared.answered` (the LED work, which sleeps up to 200 ms for the keyboard's answer to each byte with no lock held and looks at it under `hw`; Linux `ps2dev.wait`); `AtkbdLedOps::event` is lock-free (`AtomicU8` + `Work::queue_system`) |
 | `PitSpeaker.lock` (`modules/input/pcspkr/lib.rs`) | `IrqSpinlock<()>` | `InputDevOps::event` (under `InputDev.event_lock`) and the module's unload (`PcspkrState::drop`) | Leaf under `InputDev.event_lock`; serializes PIT channel 2 port writes (`0x42`/`0x43`/`0x61`) |
 
 #### Device IRQ Registration (irq.rs)
@@ -7541,7 +7571,6 @@ Features present in Linux that differ or remain unimplemented in hk:
 | Threaded IRQs | IRQ handlers in thread context | Not implemented | All IRQs run in interrupt context |
 | lockdep | Runtime deadlock detection | Full lockdep (1.5): transitive BFS cycle detection across spin, `IrqSpinlock`/`IrqRwLock`, and per-task sleeping locks, IRQ-safety and atomic-sleep/alloc checks (`make check LOCKDEP=1`) | Fixed BSS table bounds (classes/edges); no dynamic lock-class freeing on module unload |
 | RCU | Read-Copy-Update (preemptible/tree) | Non-preemptible classic RCU (`sync/rcu.rs`, 1.4.2): `read_lock`, `synchronize`, `call_rcu`, `kfree_rcu`, `put_rcu`, `rcu_barrier` | Non-preemptible kernel makes classic RCU exact; no SRCU or preemptible RCU |
-| Lazy TLB, PCID, global pages | kernel threads keep the last user mm; PCID tags; PGE | Kernel threads load the kernel table; every x86 CR3 write flushes all but the global entries, those of the kernel image and direct map (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
 | PTE locks | `spinlock_t` in the page-table page (ptdesc) | Queued spin lock in the table's struct page (lockdep-tracked as one class) | Same |
 
 ### Implications

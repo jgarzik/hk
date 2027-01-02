@@ -11,20 +11,19 @@
 //! to compare hk with Linux on the same QEMU. Only when the kernel
 //! command line has `hk.bench` (`make check BENCH=1`).
 
-use crate::helpers::{find_blkdev, print, print_num, println, read_file};
+use crate::helpers::{find_blkdev, now_ns, print, print_num, println, read_file};
 use core::ffi::CStr;
 use hk_syscall::{Anon, Map};
 use hk_syscall::{
     BLKFLSBUF, IoIn, IoOut, MAP_ANONYMOUS, MAP_SHARED, O_CREAT, O_RDONLY, O_RDWR, O_TRUNC,
-    O_WRONLY, PROT_READ, PROT_WRITE, Timespec, sys_clock_gettime, sys_close, sys_exit, sys_fork,
-    sys_fsync, sys_ioctl, sys_mkdir, sys_mount, sys_open, sys_pipe2, sys_pread64, sys_preadv2,
-    sys_pwrite64, sys_pwritev2, sys_read, sys_rmdir, sys_umount2, sys_unlink, sys_wait4, sys_write,
+    O_WRONLY, PROT_READ, PROT_WRITE, sys_close, sys_exit, sys_fork, sys_fsync, sys_ioctl,
+    sys_mkdir, sys_mount, sys_open, sys_pipe2, sys_pread64, sys_preadv2, sys_pwrite64,
+    sys_pwritev2, sys_read, sys_rmdir, sys_umount2, sys_unlink, sys_wait4, sys_write,
 };
 
 const O_DIRECT: u32 = hk_syscall::O_DIRECT;
 const RWF_HIPRI: i32 = 0x01;
 const RWF_DSYNC: i32 = 0x02;
-const CLOCK_MONOTONIC: i32 = 1;
 const MIB: u64 = 1 << 20;
 /// Bytes read sequentially per run (vda3 is 16 MiB)
 const SEQ: u64 = 8 * MIB;
@@ -158,15 +157,6 @@ fn dsync(ro: i32, buf: &mut [u8]) -> i64 {
     }
     sys_close(fd as u64);
     ns
-}
-
-pub fn now_ns() -> i64 {
-    let mut t = Timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    sys_clock_gettime(CLOCK_MONOTONIC, &mut t);
-    t.tv_sec * 1_000_000_000 + t.tv_nsec
 }
 
 /// Nanoseconds for one process's run, or the first error

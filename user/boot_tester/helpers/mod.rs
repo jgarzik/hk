@@ -5,7 +5,8 @@ use core::ffi::CStr;
 use core::sync::atomic::AtomicU32;
 
 use hk_syscall::{
-    O_RDONLY, SIGKILL, Timespec, sys_close, sys_kill, sys_nanosleep, sys_open, sys_read, sys_wait4,
+    CLOCK_MONOTONIC, O_RDONLY, SIGKILL, Timespec, sys_clock_gettime, sys_close, sys_kill,
+    sys_nanosleep, sys_open, sys_read, sys_sched_yield, sys_wait4,
 };
 
 mod environment;
@@ -156,6 +157,24 @@ pub fn freeswap_within(want: i64, tol: i64) -> Result<i64, i64> {
         hk_syscall::sys_nanosleep(&ts, None);
     }
     Err(got)
+}
+
+/// The monotonic clock, in nanoseconds
+pub fn now_ns() -> i64 {
+    let mut t = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    sys_clock_gettime(CLOCK_MONOTONIC, &mut t);
+    t.tv_sec * 1_000_000_000 + t.tv_nsec
+}
+
+/// Let others run for `us` microseconds, without sleeping
+pub fn yield_for_us(us: u64) {
+    let end = now_ns() + us as i64 * 1000;
+    while now_ns() < end {
+        sys_sched_yield();
+    }
 }
 
 /// Sleep `ms` milliseconds

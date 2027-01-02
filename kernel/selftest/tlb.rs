@@ -42,8 +42,17 @@ fn canary_wait(phase: u64) -> bool {
 /// A kernel page (ioremap window) read on another CPU, then pointed at
 /// another frame (`ioremap::retarget`: clear, flush_tlb_kernel_range,
 /// map): the reader must see the new frame. A missed cross-CPU flush
-/// leaves it reading the old one through its TLB (x86 under KVM).
+/// leaves it reading the old one through its TLB (x86 under KVM). Once
+/// with a flush of the page, once with one of a range so long that it
+/// becomes a flush of everything.
 pub(super) fn run() -> TestResult {
+    const WIDE: u64 = 2 * crate::arch::tlb::FLUSH_CEILING;
+    canary(1)?;
+    canary(WIDE)
+}
+
+/// [`run`] with flushes of `pages` pages
+fn canary(pages: u64) -> TestResult {
     const OLD: u64 = 0x01d0_1d01_d01d_0001;
     const NEW: u64 = 0x0ee0_0ee0_0ee0_0002;
     let me = crate::cpu::this_id();
@@ -58,7 +67,7 @@ pub(super) fn run() -> TestResult {
         .ok_or(("tlb_canary_alloc", 0))?;
     f1.as_bytes_mut()[..8].copy_from_slice(&OLD.to_ne_bytes());
     f2.as_bytes_mut()[..8].copy_from_slice(&NEW.to_ne_bytes());
-    let r = canary_run(f1.phys_u64(), f2.phys_u64(), other);
+    let r = canary_run(f1.phys_u64(), f2.phys_u64(), other, pages);
     drop((f1, f2));
     match r? {
         (OLD, NEW) => Ok(()),
@@ -68,8 +77,8 @@ pub(super) fn run() -> TestResult {
 }
 
 /// Map `f1`, have `cpu` read it, retarget to `f2`, have it read again:
-/// what it saw
-fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u64)> {
+/// what it saw. The flushes are of `pages` pages.
+fn canary_run(f1: u64, f2: u64, cpu: u32, pages: u64) -> Result<(u64, u64), (&'static str, u64)> {
     use crate::mm::pgtable::ioremap::{ioremap, iounmap, retarget};
     // SAFETY: a frame this test owns and does not touch through the
     // direct map while the uncached alias exists (lockdep self-test)
@@ -86,7 +95,8 @@ fn canary_run(f1: u64, f2: u64, cpu: u32) -> Result<(u64, u64), (&'static str, u
         }
         // SAFETY: `va` is this test's ioremap page; `f2` a frame it owns
         // and touches through no other mapping meanwhile
-        unsafe { retarget(va, f2) }.map_err(|_| ("tlb_canary_remap", 0))?;
+        unsafe { retarget(va, f2, pages * crate::mm::PAGE_SIZE) }
+            .map_err(|_| ("tlb_canary_remap", 0))?;
         CANARY_PHASE.store(2, Ordering::Release);
         if !canary_wait(3) {
             return Err(("tlb_canary_hang", 3));

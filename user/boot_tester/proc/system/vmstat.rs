@@ -85,14 +85,24 @@ fn counts() -> Result<(), Why> {
     Ok(())
 }
 
-/// This process's major faults (/proc/self/stat, field 12)
+/// This process's major faults
 pub fn majflt() -> i64 {
+    stat_field(12)
+}
+
+/// This process's minor faults
+pub fn minflt() -> i64 {
+    stat_field(10)
+}
+
+/// Field `n` of /proc/self/stat (proc_pid_stat(5)), one after the name
+fn stat_field(n: usize) -> i64 {
     let mut buf = [0u8; 512];
-    let n = read_file(c"/proc/self/stat", &mut buf).max(0) as usize;
-    let comm_end = buf[..n].iter().rposition(|&c| c == b')').unwrap_or(0);
-    buf[comm_end..n]
+    let len = read_file(c"/proc/self/stat", &mut buf).max(0) as usize;
+    let comm_end = buf[..len].iter().rposition(|&c| c == b')').unwrap_or(0);
+    buf[comm_end..len]
         .split(|&c| c == b' ')
-        .nth(12 - 2)
+        .nth(n - 2)
         .and_then(|v| core::str::from_utf8(v).ok()?.parse().ok())
         .unwrap_or(-1)
 }

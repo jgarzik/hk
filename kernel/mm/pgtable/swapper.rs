@@ -215,9 +215,9 @@ pub unsafe fn map_image() {
         &raw const __kernel_end,
     ]
     .map(|s| pa_symbol(s as u64));
-    let rw = CurrentArch::PROT_KERNEL | CurrentArch::PROT_GLOBAL;
-    let ro = CurrentArch::PROT_KERNEL_RO | CurrentArch::PROT_GLOBAL;
-    let rox = CurrentArch::PROT_KERNEL_ROX | CurrentArch::PROT_GLOBAL;
+    let rw = CurrentArch::PROT_KERNEL;
+    let ro = CurrentArch::PROT_KERNEL_RO;
+    let rox = CurrentArch::PROT_KERNEL_ROX;
     let image = CurrentArch::KIMAGE_OFFSET;
     // No RAM is in the direct map yet
     let none = |_| 0;
@@ -242,7 +242,7 @@ pub unsafe fn map_image() {
 /// Once, on the boot CPU, on this table, after `map_image`.
 pub unsafe fn map_ram() {
     let (image, image_end) = image_range();
-    let prot = CurrentArch::PROT_KERNEL | CurrentArch::PROT_GLOBAL;
+    let prot = CurrentArch::PROT_KERNEL;
     MEMBLOCK.lock().remove(CurrentArch::DIRECT_SPAN, u64::MAX);
     let mut from = CurrentArch::DIRECT_LOW;
     // SAFETY: not mapped yet; no RAM is

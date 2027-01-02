@@ -1,0 +1,8 @@
+# The child's entries keep the parent's accessed bit: reclaim counts one
+# use of a page twice.
+scenario: x86_64
+fails: FORK_CHILD_OLD
+file: kernel/mm/vma/memory.rs
+replace:     dp.store(paging::pte_mkold(child), Ordering::Release);
+with:     dp.store(child, Ordering::Release);
+full: true

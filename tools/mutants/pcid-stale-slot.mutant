@@ -1,0 +1,8 @@
+# A slot behind the address space's generation is loaded without a flush:
+# a process reads pages that were replaced while its CPU ran another.
+scenario: x86_64
+fails: TLB_REPLACED_WHILE_BUSY
+file: kernel/mm/pgtable/tlb.rs
+replace:                 flush: behind,
+with:                 flush: behind && ctx_id == NO_CTX,
+full: true

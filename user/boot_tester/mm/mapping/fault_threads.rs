@@ -20,8 +20,9 @@ use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, Space, sys_exit, sys_fork, sys_wait4,
 };
 
-use crate::blk::dio_bench::{now_ns, wanted};
+use crate::blk::dio_bench::wanted;
 use crate::harness::{fail_num, verdict};
+use crate::helpers::now_ns;
 use crate::helpers::{PAGE, cas, print, print_num, println};
 use crate::net::sk::now_ms;
 use crate::thread::{Slot, Thread};

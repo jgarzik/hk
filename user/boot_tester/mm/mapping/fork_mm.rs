@@ -33,10 +33,18 @@
 //!   (mapping grown by mremap) is harmless
 //! - SHMEM_MREMAP_DONTUNMAP: after mremap(MREMAP_DONTUNMAP) of shared
 //!   anonymous memory both ranges map the same pages
+//! - SHMEM_MREMAP_DUPLICATE: mremap of shared memory with an old length
+//!   of 0 maps its pages once more and leaves the old mapping; it cannot
+//!   stay in place (ENOMEM without MREMAP_MAYMOVE), and private memory
+//!   is EINVAL
 //! - SHMEM_BEYOND_SIZE: shared anonymous memory keeps the size it was
 //!   mapped with: a page past it (mapping grown by mremap) is SIGBUS
 //! - FORK_PRIVATE_COW: a MAP_PRIVATE page is copy-on-write: neither side
 //!   sees the other's write
+//! - FORK_WRITE_FAULTS: a child's first write to a page the parent wrote
+//!   takes one fault
+//! - FORK_MLOCK_COW: mlock in a child gives it its own pages: writing to
+//!   them then takes no fault
 //! - FORK_MPROTECT_COW: mprotect read-only then read-write after fork does
 //!   not make the shared copy-on-write page writable
 //! - FORK_RDONLY_COW: same for a page that was read-only at fork
@@ -88,6 +96,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::harness::report_code;
 use crate::helpers::{host_mode, print, print_num, println};
 use crate::mm::reclaim::lifetime::meminfo;
+use crate::proc::system::vmstat::minflt;
 use crate::thread::Slot;
 use hk_syscall::Space;
 use hk_syscall::load;
@@ -95,7 +104,7 @@ use hk_syscall::{
     IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, MADV_DONTFORK, MADV_DONTNEED, MADV_REMOVE,
     MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_MAYMOVE, O_CREAT, O_RDONLY,
     O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Remote, Timespec, shm, sys_close, sys_exit, sys_fork,
-    sys_ftruncate, sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv,
+    sys_ftruncate, sys_mlock, sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv,
     sys_process_vm_writev, sys_pwrite64, sys_read, sys_sched_yield, sys_setresuid, sys_shmctl,
     sys_shmget, sys_unlink, sys_wait4, sys_write,
 };
@@ -107,6 +116,8 @@ const BEFORE: u64 = 0x1111_0000_0000_0001;
 const CHILD: u64 = 0x2222_0000_0000_0002;
 const PARENT: u64 = 0x3333_0000_0000_0003;
 const SIGSEGV: i32 = 11;
+const ENOMEM: i64 = -12;
+const EINVAL: i64 = -22;
 const SIGBUS: i64 = 7;
 const RW: u32 = PROT_READ | PROT_WRITE;
 
@@ -117,10 +128,12 @@ pub fn run_tests() {
     shmem_dontneed();
     shmem_beyond_size();
     shmem_dontunmap();
+    shmem_duplicate();
     shmem_remove_shared();
     shmem_remove_past_size();
     private_cow();
     mprotect_cow();
+    child_write_faults();
     rdonly_cow();
     cow_race();
     zero_shared_fork();
@@ -543,6 +556,52 @@ fn shmem_dontneed() {
     });
 }
 
+/// A forked child's page faults for writing to `n` pages at `p` that the
+/// parent wrote, having locked them in memory first if `lock`. A child that
+/// did not count them gives more than any count: 254 if it could not, 255 if
+/// mlock failed, 0x100 and the signal that killed it. -1 without a child.
+fn faults_of_child(vm: &Space, p: u64, n: u64, lock: bool) -> i64 {
+    const NO_COUNT: u64 = 254;
+    const LOCK_FAILED: u64 = 255;
+    let pid = sys_fork();
+    if pid == 0 {
+        if lock && sys_mlock(p, n * PAGE) != 0 {
+            sys_exit(LOCK_FAILED);
+        }
+        let before = minflt();
+        for i in 0..n {
+            put(vm, p + i * PAGE, CHILD);
+        }
+        let after = minflt();
+        if before < 0 || after < 0 {
+            sys_exit(NO_COUNT);
+        }
+        sys_exit((after - before).min(253) as u64);
+    }
+    reap(pid)
+}
+
+fn child_write_faults() {
+    const N: u64 = 64;
+    /// Pages of the child's own, its stack and such
+    const OTHER: i64 = 8;
+    let mut vm = Space::new();
+    let p = map(&mut vm, N * PAGE, MAP_PRIVATE);
+    if p == 0 {
+        return report_code(b"FORK_WRITE_FAULTS", -1);
+    }
+    for i in 0..N {
+        put(&vm, p + i * PAGE, PARENT);
+    }
+    let n = faults_of_child(&vm, p, N, false);
+    let one_each = (N as i64..=N as i64 + OTHER).contains(&n);
+    report_code(b"FORK_WRITE_FAULTS", if one_each { 0 } else { n.max(1) });
+    let n = faults_of_child(&vm, p, N, true);
+    let few = (0..=OTHER).contains(&n);
+    report_code(b"FORK_MLOCK_COW", if few { 0 } else { n });
+    vm.munmap(p, N * PAGE);
+}
+
 fn shmem_dontunmap() {
     const MREMAP_DONTUNMAP: u32 = 4;
     one_page(b"SHMEM_MREMAP_DONTUNMAP", MAP_SHARED, |vm, p| {
@@ -564,6 +623,46 @@ fn shmem_dontunmap() {
         vm.munmap(q, PAGE);
         code
     });
+}
+
+/// mremap with an old length of 0: the second of two pages mapped again
+fn duplicate(vm: &mut Space, p: u64) -> i64 {
+    let at = p + PAGE;
+    put(vm, at, BEFORE);
+    if vm.mremap(at, 0, PAGE, 0, 0) != ENOMEM {
+        return 1;
+    }
+    let q = vm.mremap(at, 0, PAGE, MREMAP_MAYMOVE, 0);
+    if q < 0 {
+        return 1000 + q;
+    }
+    let q = q as u64;
+    put(vm, q + 8, CHILD);
+    let same = get(vm, q) == BEFORE && get(vm, at + 8) == CHILD;
+    vm.munmap(q, PAGE);
+    if !same {
+        return 2;
+    }
+    // The old mapping is as it was
+    i64::from(get(vm, at) != BEFORE) * 3
+}
+
+fn shmem_duplicate() {
+    const NAME: &[u8] = b"SHMEM_MREMAP_DUPLICATE";
+    let mut vm = Space::new();
+    let p = map(&mut vm, 2 * PAGE, MAP_SHARED);
+    let private = map(&mut vm, PAGE, MAP_PRIVATE);
+    if p == 0 || private == 0 {
+        return report_code(NAME, -1);
+    }
+    let code = if vm.mremap(private, 0, PAGE, MREMAP_MAYMOVE, 0) != EINVAL {
+        4
+    } else {
+        duplicate(&mut vm, p)
+    };
+    vm.munmap(p, 2 * PAGE);
+    vm.munmap(private, PAGE);
+    report_code(NAME, code);
 }
 
 fn shmem_remove_shared() {

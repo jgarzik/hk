@@ -28,6 +28,17 @@ class TestMutants(unittest.TestCase):
             out = mutants.mutate("fn f() {\n    let x = 1;\n}\n", f, "sample")
             self.assertEqual(out, "fn f() {\n    let x = 2;\n}\n")
 
+    def test_boot_mutant_of_a_module_is_refused(self):
+        """Boots reuse the prebuilt modules: nothing would change."""
+        spec = "scenario: {}\nfails: KBD\nfile: modules/a/lib.rs\nremove: x\n"
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "module.mutant"
+            p.write_text(spec.format("x86_64"))
+            with self.assertRaises(ValueError):
+                mutants.parse(p)
+            p.write_text(spec.format("host"))
+            self.assertEqual(mutants.parse(p)["scenario"], "host")
+
     def test_mutate_remove_occurrence(self):
         fields = {
             "scenario": "x86_64",
@@ -46,8 +57,19 @@ class TestMutants(unittest.TestCase):
         # Another test's failure, or a boot cut short, proves nothing
         for log in ("MOV_SS_DB:OK\nOTHER:FAIL", "MOV_SS_DB:OK", ""):
             self.assertFalse(mutants.check_caught(fields, False, log)[0])
+        msg = mutants.check_caught(fields, False, "MOV_SS_DB:OK\nOTHER:FAIL 3")[1]
+        self.assertIn("OTHER:FAIL 3", msg)
+        self.assertNotIn("MOV_SS_DB:OK", msg)
         host = "test sync::tests::MOV_SS_DB ... FAILED"
         self.assertTrue(mutants.check_caught(fields, False, host)[0])
+        panic = {"fails": "BAD_IRET", "panics": "General Protection"}
+        log = "!!! KERNEL PANIC !!!\nMessage: Fatal exception: {} at RIP=0x1"
+        gp, pf = log.format("General Protection"), log.format("Page Fault")
+        self.assertTrue(mutants.check_caught(panic, False, gp)[0])
+        caught, why = mutants.check_caught(panic, False, pf)
+        self.assertFalse(caught)
+        self.assertIn("Page Fault", why)
+        self.assertFalse(mutants.check_caught(panic, True, "BAD_IRET:OK")[0])
         self.assertTrue(
             mutants.check_caught({"fails": "scenario"}, False, "PANIC")[0]
         )

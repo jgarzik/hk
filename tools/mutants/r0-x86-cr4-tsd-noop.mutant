@@ -3,5 +3,5 @@
 scenario: x86_64
 fails: PRCTL_TSC
 file: kernel/arch/x86_64/process.rs
-replace:             cr4 |= CR4_TSD;
-with:             cr4 &= !CR4_TSD;
+replace:     let tsd = if disable { CR4_TSD } else { 0 };
+with:     let tsd = if disable { 0 } else { 0 };
