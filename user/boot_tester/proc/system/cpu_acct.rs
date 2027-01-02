@@ -234,17 +234,31 @@ fn utime_ms() -> i64 {
 }
 
 fn user() {
-    let (u0, s0) = (utime_ms(), stime_ms());
-    // About 200 ms of CPU, a syscall only every few million spins
-    loop {
-        for _ in 0..2_000_000 {
-            core::hint::spin_loop();
+    use hk_syscall::{sys_exit, sys_fork, sys_wait4};
+    // Spin in a fresh child so prior system time in PID 1 cannot skew
+    // cputime_adjust's user/system tick ratio if a busy host merges ticks.
+    let pid = sys_fork();
+    if pid == 0 {
+        let (u0, s0) = (utime_ms(), stime_ms());
+        // About 200 ms of CPU, a syscall only every few million spins
+        loop {
+            for _ in 0..2_000_000 {
+                core::hint::spin_loop();
+            }
+            if utime_ms() + stime_ms() - u0 - s0 >= 200 {
+                break;
+            }
         }
-        if utime_ms() + stime_ms() - u0 - s0 >= 200 {
-            break;
-        }
+        let du = (utime_ms() - u0).clamp(0, 250) as u64;
+        sys_exit(du);
     }
-    let du = utime_ms() - u0;
+    let mut st = 0i32;
+    let r = sys_wait4(pid, Some(&mut st), 0, None);
+    let du = if r == pid && (st & 0x7f) == 0 {
+        i64::from((st >> 8) & 0xff)
+    } else {
+        -1
+    };
     verdict(b"CPU_ACCT_USER", du >= 100, du);
 }
 

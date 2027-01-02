@@ -1,6 +1,7 @@
 //! Extended networking, RTNL link ops, Netfilter, Netlink, Genetlink,
 //! iSCSI netlink, and dynamic net sysctl exports for loadable `.ko` modules.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -462,7 +463,7 @@ impl NetDeviceOps for ModVirtNetDevOps {
         // SAFETY: `buf` is writable for `buf.len()` bytes.
         let n = unsafe { f(self.vops.ops.ctx, buf.as_mut_ptr(), buf.len()) };
         let n = n.min(buf.len());
-        if n > 0 && out.try_reserve(n).is_ok() {
+        if n > 0 && out.ktry_reserve(n).is_ok() {
             out.extend_from_slice(&buf[..n]);
         }
     }
@@ -857,7 +858,7 @@ pub unsafe extern "C" fn hk_nl_unicast(
         unsafe { core::slice::from_raw_parts(data, len) }
     };
     let mut v = Vec::new();
-    if v.try_reserve_exact(slice.len()).is_err() {
+    if v.ktry_reserve_exact(slice.len()).is_err() {
         return -KernelError::OutOfMemory.errno();
     }
     v.extend_from_slice(slice);
@@ -894,7 +895,7 @@ pub unsafe extern "C" fn hk_nl_unicast_pid(
         unsafe { core::slice::from_raw_parts(data, len) }
     };
     let mut v = Vec::new();
-    if v.try_reserve_exact(slice.len()).is_err() {
+    if v.ktry_reserve_exact(slice.len()).is_err() {
         return -KernelError::OutOfMemory.errno();
     }
     v.extend_from_slice(slice);
@@ -931,7 +932,7 @@ pub unsafe extern "C" fn hk_nl_broadcast(
         unsafe { core::slice::from_raw_parts(data, len) }
     };
     let mut v = Vec::new();
-    if v.try_reserve_exact(slice.len()).is_err() {
+    if v.ktry_reserve_exact(slice.len()).is_err() {
         return -KernelError::OutOfMemory.errno();
     }
     v.extend_from_slice(slice);
@@ -970,7 +971,7 @@ pub unsafe extern "C" fn hk_genl_register_family(
     };
     let mut ops_vec = Vec::new();
     if ops_len > 0 {
-        if ops_vec.try_reserve_exact(ops_len).is_err() {
+        if ops_vec.ktry_reserve_exact(ops_len).is_err() {
             return -KernelError::OutOfMemory.errno();
         }
         // SAFETY: caller contract.

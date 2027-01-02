@@ -2,10 +2,11 @@
 
 use crate::harness::pass;
 use crate::helpers::{print, print_num, println};
-use hk_syscall::{sys_execve, sys_exit, sys_fork, sys_wait4};
+use hk_syscall::{RLIMIT_AS, RLimit, sys_execve, sys_exit, sys_fork, sys_setrlimit, sys_wait4};
 
 pub fn run_tests() {
     test_execve();
+    test_exec_rlimit_as();
 }
 
 /// execve() - execute a new program
@@ -50,5 +51,40 @@ fn test_execve() {
             print_num(i64::from(exit_status));
             println(b"EXECVE:FAIL");
         }
+    }
+}
+
+/// execve() with RLIMIT_AS smaller than the new image + stack fails past
+/// the point of no return with SIGSEGV (Linux may_expand_vm -> force_fatal_sig).
+fn test_exec_rlimit_as() {
+    const SIGSEGV: i32 = 11;
+    let pid = sys_fork();
+    if pid < 0 {
+        println(b"EXEC_RLIMIT_AS:FAIL fork");
+        return;
+    }
+    if pid == 0 {
+        let lim = RLimit {
+            rlim_cur: 64 * 1024,
+            rlim_max: 64 * 1024,
+        };
+        if sys_setrlimit(RLIMIT_AS, &lim) != 0 {
+            sys_exit(2);
+        }
+        let argv = [c"boot_tester2"];
+        let _ = sys_execve(c"/bin/boot_tester2", &argv, &[]);
+        sys_exit(3);
+    }
+    let mut wstatus: i32 = 0;
+    let wr = sys_wait4(pid, Some(&mut wstatus), 0, None);
+    let sig = wstatus & 0x7f;
+    if wr == pid && sig == SIGSEGV {
+        pass(b"EXEC_RLIMIT_AS");
+    } else {
+        print(b"EXEC_RLIMIT_AS:FAIL wr=");
+        print_num(wr);
+        print(b" wstatus=");
+        print_num(i64::from(wstatus));
+        println(b"");
     }
 }

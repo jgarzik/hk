@@ -26,6 +26,7 @@
 //! programs needs CAP_BPF or CAP_SYS_ADMIN (EPERM). The sysctl takes
 //! 0..2 from CAP_SYS_ADMIN only, and 1 is permanent.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -533,10 +534,8 @@ fn resolve_map_fds(insns: &mut [BpfInsn]) -> KernelResult<(Vec<Arc<BpfMap>>, Vec
             if used_maps.len() >= MAX_USED_MAPS {
                 return Err(KernelError::ArgListTooLong);
             }
-            used_maps
-                .try_reserve(1)
-                .map_err(|_| KernelError::OutOfMemory)?;
-            metas.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+            used_maps.ktry_reserve(1)?;
+            metas.ktry_reserve(1)?;
             metas.push(MapMeta {
                 map_type: map.map_type(),
                 key_size: map.key_size(),

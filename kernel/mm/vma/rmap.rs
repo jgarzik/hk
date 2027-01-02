@@ -357,6 +357,11 @@ pub fn try_to_unmap_file(
     if dirtied {
         crate::mm::cache::filemap::dirty_page(m, phys);
     }
+    if status == UnmapResult::Unmapped
+        && !phys_to_page(crate::mm::PhysAddr::new(phys)).is_some_and(|p| p.mapcount() == 0)
+    {
+        return UnmapResult::Busy;
+    }
     status
 }
 

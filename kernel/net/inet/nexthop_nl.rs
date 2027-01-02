@@ -1,6 +1,7 @@
 //! `RTM_{NEW,DEL,GET}NEXTHOP` handlers, nexthop dump cursor, and
 //! serialization/notification (Linux `net/ipv4/nexthop.c`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 use crate::net::NetNamespace;
@@ -196,7 +197,7 @@ fn parse_nh_group(data: &[u8], ext: &ExtAck) -> Result<Vec<(u32, u32)>, KernelEr
         return bad("Invalid length for nexthop group attribute");
     }
     let mut out = Vec::new();
-    out.try_reserve_exact(data.len() / NH_GRP_LEN)
+    out.ktry_reserve_exact(data.len() / NH_GRP_LEN)
         .map_err(|_| KernelError::OutOfMemory)?;
     for chunk in data.as_chunks::<NH_GRP_LEN>().0 {
         let id = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);

@@ -1,0 +1,8 @@
+# Making x86-64 ptrace::set_fp_regs a no-op breaks PTRACE_SETFPREGS and
+# PTRACE_SETREGSET(NT_PRFPREG) debugger FP/SIMD register writes.
+scenario: x86_64
+mode: r1
+fails: PTRACE_FPREGS
+file: kernel/arch/x86_64/ptrace.rs
+replace:         super::fpu::write_legacy_fp(dst, &regs.data)
+with:         let _ = (dst, regs); Ok(())

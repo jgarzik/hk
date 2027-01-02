@@ -1412,11 +1412,8 @@ pub fn delete_entry(p: &Parent, isdir: bool) -> Result<(), KernelError> {
 /// ENAMETOOLONG without a NUL in PATH_MAX bytes, ENOENT for an empty name
 /// unless `empty_ok` (AT_EMPTY_PATH)
 pub fn getname(ptr: UserPtr<u8>, empty_ok: bool) -> Result<Vec<u8>, KernelError> {
-    use crate::uaccess::{UaccessError, strndup_user_bytes};
-    let name = strndup_user_bytes(ptr.addr(), PATH_MAX).map_err(|e| match e {
-        UaccessError::TooLong => KernelError::NameTooLong,
-        _ => KernelError::BadAddress,
-    })?;
+    use crate::uaccess::strndup_user_bytes;
+    let name = strndup_user_bytes(ptr.addr(), PATH_MAX)?;
     if name.is_empty() && !empty_ok {
         return Err(KernelError::NotFound);
     }
@@ -1466,14 +1463,13 @@ pub fn path_start(dirfd: i32, path: &[u8], f: LookupFlags) -> Result<Dfd, Kernel
 }
 
 /// Whether linkat may link `file` (Linux path_init LOOKUP_LINKAT_EMPTY):
-/// its opener creds are the caller's, or the caller has
-/// CAP_DAC_READ_SEARCH, so a descriptor passed to a less privileged
-/// process cannot be linked back into the tree. Checked on the same fd
-/// lookup the walk starts from. Linux compares cred pointers and uses
-/// ns_capable(f_cred->user_ns); hk compares values (BUGS.md) and has
-/// one user namespace.
+/// its opener creds are the caller's (by pointer identity, matching Linux
+/// `file->f_cred == current_cred()`), or the caller has
+/// `CAP_DAC_READ_SEARCH`, so a descriptor inherited across fork/exec or
+/// passed to another process cannot be linked back into the tree without
+/// capability.
 fn may_linkat_empty(file: &File) -> bool {
-    crate::task::with_current_cred(|c| *file.f_cred == *c)
+    crate::task::with_current_cred(|c| core::ptr::eq(alloc::sync::Arc::as_ptr(&file.f_cred), c))
         || crate::task::capable(crate::task::CAP_DAC_READ_SEARCH)
 }
 

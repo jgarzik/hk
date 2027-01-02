@@ -8,6 +8,7 @@
 //! `/proc/sys/net` file acts on the namespace it was looked up in
 //! (`sysctl::Entry`), whoever reads it.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec;
@@ -919,7 +920,7 @@ pub fn register_dyn_int(
     if g.iter().any(|c| c.path == ctl.path) {
         return Err(KernelError::AlreadyExists);
     }
-    g.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    g.ktry_reserve(1)?;
     g.push(Arc::clone(&ctl));
     Ok(ctl)
 }

@@ -367,10 +367,42 @@ pub const FUTEX_WAKE: u32 = 1;
 pub const FUTEX_REQUEUE: u32 = 3;
 /// Requeue if *uaddr == val3
 pub const FUTEX_CMP_REQUEUE: u32 = 4;
+/// Atomically modify *uaddr2, wake uaddr, conditionally wake uaddr2
+pub const FUTEX_WAKE_OP: u32 = 5;
+/// Lock a PI futex (CLOCK_REALTIME timeout)
+pub const FUTEX_LOCK_PI: u32 = 6;
+/// Unlock a PI futex
+pub const FUTEX_UNLOCK_PI: u32 = 7;
+/// Try to lock a PI futex without blocking
+pub const FUTEX_TRYLOCK_PI: u32 = 8;
 /// Wait with bitset matching
 pub const FUTEX_WAIT_BITSET: u32 = 9;
 /// Wake with bitset matching
 pub const FUTEX_WAKE_BITSET: u32 = 10;
+/// Lock a PI futex (CLOCK_MONOTONIC unless FUTEX_CLOCK_REALTIME)
+pub const FUTEX_LOCK_PI2: u32 = 13;
+
+pub const FUTEX_OP_SET: u32 = 0;
+pub const FUTEX_OP_ADD: u32 = 1;
+pub const FUTEX_OP_OR: u32 = 2;
+pub const FUTEX_OP_ANDN: u32 = 3;
+pub const FUTEX_OP_XOR: u32 = 4;
+pub const FUTEX_OP_OPARG_SHIFT: u32 = 8;
+
+pub const FUTEX_OP_CMP_EQ: u32 = 0;
+pub const FUTEX_OP_CMP_NE: u32 = 1;
+pub const FUTEX_OP_CMP_LT: u32 = 2;
+pub const FUTEX_OP_CMP_LE: u32 = 3;
+pub const FUTEX_OP_CMP_GT: u32 = 4;
+pub const FUTEX_OP_CMP_GE: u32 = 5;
+
+/// Encode the `val3` argument of `FUTEX_WAKE_OP` (Linux `FUTEX_OP`).
+pub const fn futex_wake_op_arg(op: u32, oparg: i32, cmp: u32, cmparg: i32) -> u32 {
+    ((op & 0x0f) << 28)
+        | ((cmp & 0x0f) << 24)
+        | (((oparg as u32) & 0x0fff) << 12)
+        | ((cmparg as u32) & 0x0fff)
+}
 
 /// Private futex (no shared memory)
 pub const FUTEX_PRIVATE_FLAG: u32 = 128;

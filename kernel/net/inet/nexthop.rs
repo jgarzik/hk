@@ -7,6 +7,7 @@
 //! allocations or other locks) so `NLM_F_REPLACE` atomically updates the
 //! nexthop definition seen by referencing groups and FIB routes.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{
@@ -403,7 +404,7 @@ fn build_nh_kind(net: &NetNamespace, cfg: &NhConfig) -> Result<NhKind, KernelErr
         }
         let mut members = Vec::new();
         members
-            .try_reserve_exact(specs.len())
+            .ktry_reserve_exact(specs.len())
             .map_err(|_| KernelError::OutOfMemory)?;
         for (idx, &(mid, weight)) in specs.iter().enumerate() {
             if mid == 0 || weight == 0 {
@@ -610,7 +611,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
             .count()
     };
     let mut affected_groups: Vec<Arc<Nexthop>> = Vec::new();
-    if count > 0 && affected_groups.try_reserve_exact(count).is_ok() {
+    if count > 0 && affected_groups.ktry_reserve_exact(count).is_ok() {
         let g = crate::sync::rcu::read_lock();
         for other in net.nexthops.iter(&g) {
             if affected_groups.len() >= affected_groups.capacity() {
@@ -636,7 +637,7 @@ fn remove_nexthop(rtnl: &RtnlGuard, net: &NetNamespace, nh: &Arc<Nexthop>, nl: N
         };
         let mut remaining: Vec<NhGroupMember> = Vec::new();
         for m in &grp.members {
-            if m.nh.id != id && remaining.try_reserve(1).is_ok() {
+            if m.nh.id != id && remaining.ktry_reserve(1).is_ok() {
                 remaining.push(m.clone());
             }
         }
@@ -681,7 +682,7 @@ pub fn nexthop_flush_dev(rtnl: &RtnlGuard, net: &NetNamespace, dev: &NetDevice, 
         net.nexthops.iter(&g).filter(|nh| matches_nh(nh)).count()
     };
     let mut doomed: Vec<Arc<Nexthop>> = Vec::new();
-    if count > 0 && doomed.try_reserve_exact(count).is_ok() {
+    if count > 0 && doomed.ktry_reserve_exact(count).is_ok() {
         let g = crate::sync::rcu::read_lock();
         for nh in net.nexthops.iter(&g) {
             if doomed.len() >= doomed.capacity() {

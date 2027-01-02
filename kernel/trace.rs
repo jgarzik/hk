@@ -31,6 +31,7 @@
 //! under it (`EVENT_MUTEX` -> the tracefs directory's i_rwsem); an
 //! enable file's write takes it under that file's i_rwsem.
 
+use crate::util::kmem::TryReserveExt;
 use crate::util::string::until_nul;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
@@ -438,9 +439,7 @@ fn register_system_inner(sys: Arc<TraceSystem>) -> Result<(), KernelError> {
     // so `BOOT_EVENTS` stays an isolated spin leaf.
     let boot_events = snapshot_boot_events()?;
     let mut systems = EVENT_MUTEX.lock();
-    systems
-        .try_reserve(1)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    systems.ktry_reserve(1)?;
     let dir = if let Some(events) = EVENTS_DIR.get()
         && let Ok(d) = tracefs::create_dir(sys.name.as_bytes(), Some(events))
     {
@@ -502,11 +501,11 @@ pub fn register_dynamic_system(
 ) -> Result<TraceSystemReg, KernelError> {
     let mut events: Vec<TraceEvent> = Vec::new();
     events
-        .try_reserve_exact(event_names.len())
+        .ktry_reserve_exact(event_names.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     for &en in event_names {
         let mut s = String::new();
-        s.try_reserve_exact(en.len())
+        s.ktry_reserve_exact(en.len())
             .map_err(|_| KernelError::OutOfMemory)?;
         s.push_str(en);
         events.push(TraceEvent::new_owned(s));
@@ -720,9 +719,7 @@ fn trace_text() -> Result<Vec<u8>, KernelError> {
             written += r.written;
             entries += r.written - r.overrun;
         }
-        copies
-            .try_reserve(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        copies.ktry_reserve(1)?;
         copies.push((cpu, b));
     }
     crate::fs::seq_file::try_generate(|out| {

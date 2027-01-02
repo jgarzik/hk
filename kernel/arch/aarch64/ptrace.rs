@@ -3,9 +3,11 @@
 //! This module provides aarch64-specific register structures and functions
 //! for ptrace operations.
 
+use crate::fs::iov::IoVec;
 use crate::task::Task;
 use crate::task::ptrace::with_stopped_regs;
-use crate::util::error::KernelResult;
+use crate::uaccess::{copy_from_user, copy_to_user};
+use crate::util::error::{KernelError, KernelResult};
 
 // User register structure (matches Linux struct user_pt_regs)
 
@@ -35,6 +37,71 @@ crate::pod!(UserPtRegs {
 
 /// The register block PTRACE_GETREGS / PTRACE_SETREGS copy
 pub type UserRegs = UserPtRegs;
+
+/// aarch64 `struct user_fpsimd_state` (528 bytes), used by `NT_PRFPREG`.
+pub type UserFpRegs = super::fpsimd::UserFpsimdState;
+
+/// Linux arm64 does not support legacy `PTRACE_GETFPREGS` / `PTRACE_SETFPREGS`
+/// (returns `EIO`; tracers use `PTRACE_GETREGSET` with `NT_PRFPREG`).
+pub const SUPPORTS_LEGACY_FPREGS: bool = false;
+
+/// `NT_PRFPREG` regset word size (`sizeof(u32)` on arm64, Linux `REGSET_FPR`).
+pub const FPREG_ALIGN: u64 = core::mem::size_of::<u32>() as u64;
+
+/// arm64 `fpr_set` allows partial writes of `user_fpsimd_state`.
+pub const FPREG_SET_FULL_ONLY: bool = false;
+
+/// Read the saved FP/SIMD state of stopped tracee `t` (`NT_PRFPREG`).
+pub fn get_fp_regs(t: &Task) -> KernelResult<UserFpRegs> {
+    with_stopped_regs(t, |_| {
+        // SAFETY: `t` is frozen in ptrace stop off every CPU (`with_stopped_regs`),
+        // and `fpsimd::thread_switch` saved its live registers on switch-out.
+        unsafe { *t.thread.st() }
+    })
+}
+
+/// Replace the saved FP/SIMD state of stopped tracee `t` (`NT_PRFPREG`),
+/// marking its CPU binding stale so the new registers load on return to EL0.
+pub fn set_fp_regs(t: &Task, regs: &UserFpRegs) -> KernelResult<()> {
+    with_stopped_regs(t, |_| {
+        // SAFETY: `t` is frozen in ptrace stop off every CPU (`with_stopped_regs`).
+        unsafe { *t.thread.st() = *regs };
+        super::fpsimd::flush_task_state(t);
+    })
+}
+
+/// Linux `NT_ARM_SYSTEM_CALL` (`include/uapi/linux/elf.h`): active syscall
+/// number (`i32`; `-1` skips the syscall at a syscall-entry stop).
+const NT_ARM_SYSTEM_CALL: u64 = 0x404;
+
+/// Arch-specific `PTRACE_GETREGSET` / `PTRACE_SETREGSET` dispatch (`NT_ARM_SYSTEM_CALL`).
+pub fn regset_arch(t: &Task, set: bool, kind: u64, iov: &mut IoVec) -> KernelResult<Option<()>> {
+    if kind != NT_ARM_SYSTEM_CALL {
+        return Ok(None);
+    }
+    let word = core::mem::size_of::<i32>() as u64;
+    if !iov.iov_len.is_multiple_of(word) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let n = (iov.iov_len as usize).min(core::mem::size_of::<i32>());
+    iov.iov_len = n as u64;
+    if n == 0 {
+        return Ok(Some(()));
+    }
+    if set {
+        let mut buf = [0u8; 4];
+        copy_from_user(&mut buf, iov.iov_base, 4)?;
+        let nr = i32::from_ne_bytes(buf);
+        with_stopped_regs(t, |tf| {
+            // `-1i32` sign-extends to `u64::MAX` (`NO_SYSCALL`), skipping the syscall.
+            tf.syscallno = i64::from(nr) as u64;
+        })?;
+    } else {
+        let nr = with_stopped_regs(t, |tf| tf.syscallno as i32)?;
+        copy_to_user(iov.iov_base, &nr.to_ne_bytes())?;
+    }
+    Ok(Some(()))
+}
 
 // Register access functions
 
@@ -154,9 +221,9 @@ pub fn el0_softstep(frame: &crate::arch::UserFrame) {
     }
 }
 
-/// SPSR.SS of registers a tracer sets follows the task's step state
-/// (Linux user_regs_reset_single_step)
-fn reset_single_step(t: &Task, spsr: u64) -> u64 {
+/// SPSR.SS of registers a tracer sets or rt_sigreturn restores follows
+/// the task's step state (Linux user_regs_reset_single_step)
+pub(super) fn reset_single_step(t: &Task, spsr: u64) -> u64 {
     if stepping(t) {
         spsr | SPSR_SS
     } else {

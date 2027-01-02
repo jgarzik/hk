@@ -911,6 +911,32 @@ fn ptrace_setregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
     Ok(0)
 }
 
+/// Read floating-point registers for tracee (`PTRACE_GETFPREGS`).
+#[inline(never)]
+fn ptrace_getfpregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
+    let task = tracee(target_pid)?;
+    let _frozen = ptrace_check_attach(&task)?;
+    if !crate::arch::ptrace::SUPPORTS_LEGACY_FPREGS {
+        return Err(KernelError::Io);
+    }
+    let regs = crate::arch::ptrace::get_fp_regs(&task)?;
+    UserPtr::new(data).write(&regs)?;
+    Ok(0)
+}
+
+/// Set floating-point registers for tracee (`PTRACE_SETFPREGS`).
+#[inline(never)]
+fn ptrace_setfpregs(target_pid: Pid, data: u64) -> KernelResult<i64> {
+    let task = tracee(target_pid)?;
+    let _frozen = ptrace_check_attach(&task)?;
+    if !crate::arch::ptrace::SUPPORTS_LEGACY_FPREGS {
+        return Err(KernelError::Io);
+    }
+    let regs = UserPtr::<crate::arch::ptrace::UserFpRegs>::new(data).read()?;
+    crate::arch::ptrace::set_fp_regs(&task, &regs)?;
+    Ok(0)
+}
+
 // Ptrace stop handling
 
 /// Stop for the tracer (Linux ptrace_stop): the stop is reported to its
@@ -1321,6 +1347,8 @@ pub fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> KernelResult<
 
         PTRACE_GETREGS => ptrace_getregs(pid as Pid, data),
         PTRACE_SETREGS => ptrace_setregs(pid as Pid, data),
+        PTRACE_GETFPREGS => ptrace_getfpregs(pid as Pid, data),
+        PTRACE_SETFPREGS => ptrace_setfpregs(pid as Pid, data),
 
         PTRACE_GET_SYSCALL_INFO => {
             let t = tracee(pid as Pid)?;
@@ -1334,9 +1362,7 @@ pub fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> KernelResult<
         }
 
         // Not supported (BUGS.md, ptrace request gaps)
-        PTRACE_PEEKUSER | PTRACE_POKEUSER | PTRACE_GETFPREGS | PTRACE_SETFPREGS => {
-            Err(KernelError::InvalidArgument)
-        }
+        PTRACE_PEEKUSER | PTRACE_POKEUSER => Err(KernelError::InvalidArgument),
 
         _ => ptrace_unknown(pid as Pid),
     }

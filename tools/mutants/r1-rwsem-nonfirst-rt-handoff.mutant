@@ -1,0 +1,8 @@
+# Allowing a non-front RT writer in rwsem_try_write_lock to set HANDOFF
+# lets it steal priority from an earlier front waiter (Linux rwsem.c).
+scenario: host
+filter: sync::rwsem::tests::non_first_rt_writer_does_not_set_handoff
+fails: non_first_rt_writer_does_not_set_handoff
+file: kernel/sync/rwsem.rs
+replace:                 if !is_front || handoff || (!w.rt && !w.expired(now)) {
+with:                 if handoff || (!w.rt && !w.expired(now)) {

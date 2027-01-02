@@ -20,6 +20,7 @@
 //! uses trylock on `AnonVmaRoot.rwsem`, `i_mmap`, page locks, and
 //! `s_umount` under `PF_MEMALLOC`.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -289,13 +290,19 @@ fn reclaim_writepage(inode: &Inode, lock: &FolioLock<'_>, index: u64) -> Result<
     }
     // `try_to_unmap_file()` already unmapped every PTE under the page lock,
     // so no blocking `mkclean()` (`i_mmap.read()`) is needed here.
-    let write_res = if filemap::test_clear_dirty(pg) {
+    let was_dirty = filemap::test_clear_dirty(pg);
+    let write_res = if was_dirty {
+        // `writepage` (`mpage_write_folio` / `block_write_full_folio`) sets
+        // and clears `PG_writeback` itself (asserting it starts clear).
         m.aops().writepage(inode, lock, index)
     } else {
         Ok(())
     };
     m.i_pages.lock().clear_mark(index, MARK_WRITEBACK);
     if let Err(e) = write_res {
+        // Restore dirty state so a transient writepage error cannot silently
+        // discard dirty file data on the next reclaim pass.
+        filemap::dirty_page(m, phys);
         filemap::mapping_set_error(inode, e);
         return Err(e);
     }
@@ -779,6 +786,11 @@ struct ScanControl<'a> {
     highest: ZoneType,
     /// Target memcg slot bitmask (`None` = global reclaim, `Some` = memcg reclaim)
     target_memcg: Option<&'a [u64; crate::mm::memcontrol::MEMCG_SLOT_WORDS]>,
+    /// Charged page count of the target memcg subtree (bounds `scan_targets`)
+    memcg_pages: Option<usize>,
+    /// Per-LRU scan cursors preserved across batches during memcg reclaim so
+    /// successive batches advance past cold foreign pages instead of re-walking.
+    cursors: core::cell::Cell<[u64; 4]>,
 }
 
 impl ScanControl<'_> {
@@ -802,18 +814,33 @@ impl ScanControl<'_> {
     /// reference
     fn isolate(&self, l: Lru, nr: usize) -> Vec<u64> {
         let mut pages = Vec::new();
-        if pages.try_reserve(nr).is_ok() {
-            lru::isolate_tail(l, self.highest, nr, &mut pages, |p| {
-                self.target_memcg
-                    .is_none_or(|m| crate::mm::memcontrol::page_matches_slot_mask(p, m))
-            });
+        if pages.ktry_reserve(nr).is_ok() {
+            let mut cursors = self.cursors.get();
+            lru::isolate_tail(
+                l,
+                self.highest,
+                nr,
+                &mut cursors[l as usize],
+                &mut pages,
+                |p| {
+                    self.target_memcg
+                        .is_none_or(|m| crate::mm::memcontrol::page_matches_slot_mask(p, m))
+                },
+            );
+            self.cursors.set(cursors);
         }
         pages
     }
 
-    /// Pages on list `l` in the zones this pass may take from
+    /// Pages on list `l` in the zones this pass may take from (capped by the
+    /// target memcg's charged page count during memcg reclaim so global page
+    /// cache size never inflates a small cgroup's scan loop).
     fn len(&self, l: Lru) -> usize {
-        lru::LRUVEC.len_to(l, self.highest)
+        let global = lru::LRUVEC.len_to(l, self.highest);
+        match self.memcg_pages {
+            Some(cap) => global.min(cap),
+            None => global,
+        }
     }
 }
 
@@ -1024,16 +1051,20 @@ pub fn try_to_free_pages(nr: usize, highest: ZoneType) -> usize {
         may_writepage: false,
         highest,
         target_memcg: None,
+        memcg_pages: None,
+        cursors: core::cell::Cell::new([0; 4]),
     };
     do_try_to_free_pages(&mut sc)
 }
 
 /// Memcg-scoped direct reclaim (Linux `try_to_free_mem_cgroup_pages`):
 /// reclaims only LRU pages charged to slots set in `mask`, leaving all other
-/// cgroups' pages untouched in place.
+/// cgroups' pages untouched in place. `memcg_pages` bounds the scan count to
+/// the target cgroup's own resident pages.
 pub fn try_to_free_memcg_pages(
     nr: usize,
     mask: &[u64; crate::mm::memcontrol::MEMCG_SLOT_WORDS],
+    memcg_pages: usize,
 ) -> usize {
     let mut sc = ScanControl {
         nr_to_reclaim: nr,
@@ -1042,6 +1073,8 @@ pub fn try_to_free_memcg_pages(
         may_writepage: false,
         highest: ZoneType::Normal,
         target_memcg: Some(mask),
+        memcg_pages: Some(memcg_pages),
+        cursors: core::cell::Cell::new([0; 4]),
     };
     do_try_to_free_pages(&mut sc)
 }
@@ -1057,7 +1090,10 @@ static KSWAPD_STARTED: AtomicBool = AtomicBool::new(false);
 /// `ZoneType` + 1; 0: nobody asked since it last looked (Linux
 /// `pgdat->kswapd_highest_zoneidx`). A lone word: wakers raise it, `kswapd0`
 /// takes it with a swap and sleeps only while it is 0.
-static KSWAPD_HIGHEST: AtomicU32 = AtomicU32::new(0);
+/// Bitmask of zones requested for `kswapd0` balancing (bit `ZoneType as u32`),
+/// so a pending `ZoneType::Normal` wakeup never swallows a `ZoneType::Dma32`
+/// wakeup on >4 GiB machines.
+static KSWAPD_ZONES: AtomicU32 = AtomicU32::new(0);
 /// Consecutive no-progress runs (Linux `pgdat->kswapd_failures`). Once this
 /// reaches `MAX_RECLAIM_RETRIES`, `wakeup_kswapd()` stops waking `kswapd0`
 /// until page frees or direct reclaim make progress.
@@ -1086,9 +1122,10 @@ pub fn wakeup_kswapd(highest: ZoneType) {
     {
         return;
     }
-    // Whoever raises it from 0 wakes kswapd0, which rechecks it once
-    // queued on KSWAPD_WAIT: no request is lost
-    if KSWAPD_HIGHEST.fetch_max(highest as u32 + 1, Ordering::SeqCst) == 0 {
+    // Whoever raises the mask from 0 wakes kswapd0, which rechecks it once
+    // queued on KSWAPD_WAIT: no zone request is lost
+    let bit = 1u32 << (highest as u32);
+    if KSWAPD_ZONES.fetch_or(bit, Ordering::SeqCst) == 0 {
         KSWAPD_WAIT.wake_one();
     }
 }
@@ -1119,21 +1156,27 @@ fn kswapd_main() {
     let cur = crate::task::current::current();
     cur.set_flag(crate::task::pf::MEMALLOC | crate::task::pf::KSWAPD);
 
-    let mut highest = ZoneType::Normal;
+    let mut mask = 1u32 << (ZoneType::Normal as u32);
     loop {
+        // Balance every requested zone independently (Dma32 before Normal so a
+        // full Normal zone above Wmark::High cannot mask DMA32 starvation).
+        let mut ok = true;
+        if mask & (1u32 << (ZoneType::Dma32 as u32)) != 0 {
+            ok &= balance_pgdat(ZoneType::Dma32);
+        }
+        if mask & (1u32 << (ZoneType::Normal as u32)) != 0 {
+            ok &= balance_pgdat(ZoneType::Normal);
+        }
         // After a run without progress too: the next request tries again,
         // MAX_RECLAIM_RETRIES times at most, so kswapd0 does not burn CPU
         // when all memory is pinned/unevictable with no swap.
-        if balance_pgdat(highest) {
+        if ok {
             KSWAPD_FAILURES.store(0, Ordering::Relaxed);
         } else {
             KSWAPD_FAILURES.fetch_add(1, Ordering::Relaxed);
         }
-        KSWAPD_WAIT.wait_event(|| KSWAPD_HIGHEST.load(Ordering::SeqCst) != 0);
-        highest = match KSWAPD_HIGHEST.swap(0, Ordering::SeqCst) {
-            1 => ZoneType::Dma32,
-            _ => ZoneType::Normal,
-        };
+        KSWAPD_WAIT.wait_event(|| KSWAPD_ZONES.load(Ordering::SeqCst) != 0);
+        mask = KSWAPD_ZONES.swap(0, Ordering::SeqCst);
     }
 }
 
@@ -1149,6 +1192,8 @@ fn balance_pgdat(highest: ZoneType) -> bool {
         may_writepage: true,
         highest,
         target_memcg: None,
+        memcg_pages: None,
+        cursors: core::cell::Cell::new([0; 4]),
     };
     loop {
         let mut made_progress = false;

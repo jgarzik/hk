@@ -268,7 +268,7 @@ Extended attributes:
 
 7.2 Futex
 
-- [x] futex (WAIT, WAKE, *_BITSET, REQUEUE, CMP_REQUEUE)
+- [x] futex (WAIT, WAKE, *_BITSET, REQUEUE, CMP_REQUEUE, WAKE_OP, LOCK_PI, LOCK_PI2, TRYLOCK_PI, UNLOCK_PI)
 - [x] set_robust_list
 - [x] get_robust_list
 - [x] futex_waitv

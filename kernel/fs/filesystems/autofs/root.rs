@@ -1,6 +1,7 @@
 //! Autofs directory/inode/file/dentry operations and mount-fd `AUTOFS_IOC_*`
 //! ioctls (Linux `fs/autofs/root.c`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::sync::atomic::Ordering;
 
@@ -213,7 +214,7 @@ impl InodeOps for AutofsInodeOps {
             let (fsuid, fsgid) = with_current_cred(|c| (c.fsuid.raw(), c.fsgid.raw()));
             let now = crate::fs::inode::current_time();
             let mut t = Vec::new();
-            t.try_reserve_exact(target.len())
+            t.ktry_reserve_exact(target.len())
                 .map_err(|_| KernelError::OutOfMemory)?;
             t.extend_from_slice(target);
             let child = Inode::alloc(Inode::new(

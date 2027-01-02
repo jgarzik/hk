@@ -8,7 +8,12 @@
 //! deferred `SYSTEM_WQ` work.
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(
+    test,
+    allow(dead_code, reason = "module entrypoints are cfg(not(test))")
+)]
 
+#[cfg(not(test))]
 extern crate alloc;
 
 /// Size of Linux `atkbd` scancode-to-keycode table (`ATKBD_KEYMAP_SIZE`).

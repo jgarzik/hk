@@ -34,6 +34,7 @@
 //!
 //! [`find_rcu`]: NullsHead::find_rcu
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -217,8 +218,7 @@ impl<A: NullsAdapter> NullsHead<A> {
     #[track_caller]
     pub fn table(n: usize) -> Result<Box<[Self]>, KernelError> {
         let mut v = Vec::new();
-        v.try_reserve_exact(n)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        v.ktry_reserve_exact(n)?;
         for i in 0..n {
             v.push(Self::new(i));
         }

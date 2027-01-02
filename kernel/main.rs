@@ -185,6 +185,7 @@ fn boot_platform_smp() {
 
     let online = CurrentArch::smp_init(&platform);
     smp::init(online as u32);
+    mm::alloc::vmstat::refresh_thresholds();
     mm::alloc::numa::print_topology();
 
     let ticks_per_ms = CurrentArch::timer_init(10);

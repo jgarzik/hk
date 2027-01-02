@@ -40,6 +40,7 @@ use crate::fs::mount::{
 };
 use crate::fs::path_ref::Path;
 use crate::sync::rcu::RcuReadGuard;
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 /// Where an RCU walk stands (Linux nameidata's path, inode and seq
@@ -429,7 +430,7 @@ impl<T> EmbStack<T> {
     /// Room for every level past the embedded ones; false on ENOMEM
     fn reserve_more(&mut self) -> bool {
         let n = super::MAX_SYMLINK_DEPTH - EMBEDDED;
-        self.more.try_reserve_exact(n).is_ok()
+        self.more.ktry_reserve_exact(n).is_ok()
     }
 
     /// Push a level, room reserved

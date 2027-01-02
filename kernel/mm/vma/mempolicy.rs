@@ -13,6 +13,7 @@ use crate::mm::alloc::numa::{MAX_NUMA_NODES, NUMA_TOPOLOGY};
 use crate::mm::{PAGE_SIZE, offset_in_page, page_align};
 use crate::uaccess::{UserPtr, access_ok, copy_to_user};
 use crate::util::error::{KernelError, KernelResult};
+use crate::util::kmem::TryReserveExt;
 
 // Policy modes (MPOL_*)
 
@@ -549,9 +550,7 @@ fn do_mbind(
     let new = mpol_new(mode, mode_flags, nmask)?;
     let allowed = mems_allowed();
     let mut spans = alloc::vec::Vec::new();
-    spans
-        .try_reserve_exact(crate::mm::alloc::numa::MAX_NUMA_NODES)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    spans.ktry_reserve_exact(crate::mm::alloc::numa::MAX_NUMA_NODES)?;
     NUMA_TOPOLOGY.lock().spans_into(&mut spans);
     let mm = crate::task::current::current()
         .mm()

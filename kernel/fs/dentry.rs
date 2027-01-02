@@ -15,6 +15,7 @@
 //! (dentry_hashtable, d_hash). Neither allocates to add or remove a
 //! child.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -144,7 +145,7 @@ pub fn dcache_init(pages: u64) {
     DENTRY_HASHTABLE.call_once(|| {
         let n = dhash_entries(pages);
         let mut v = Vec::new();
-        v.try_reserve_exact(n)
+        v.ktry_reserve_exact(n)
             .expect("dcache: no memory for the dentry hash table");
         v.extend((0..n).map(|_| BlHead::new()));
         // Host tests have no console

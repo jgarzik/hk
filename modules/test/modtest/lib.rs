@@ -2,6 +2,10 @@
 //! heap/printk exports.
 
 #![no_std]
+#![cfg_attr(
+    test,
+    allow(dead_code, reason = "module entrypoints are cfg(not(test))")
+)]
 
 extern crate alloc;
 

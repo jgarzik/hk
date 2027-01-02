@@ -293,7 +293,7 @@ fn rt_ioctl(net: &NetNamespace, cmd: u32, arg: u64) -> Result<i64, KernelError> 
         let dev_label = if rt.rt_dev != 0 {
             let raw = strndup_user_bytes(rt.rt_dev, IFNAMSIZ).map_err(|e| match e {
                 UaccessError::TooLong => KernelError::NoDevice,
-                _ => KernelError::BadAddress,
+                other => KernelError::from(other),
             })?;
             Some(raw)
         } else {

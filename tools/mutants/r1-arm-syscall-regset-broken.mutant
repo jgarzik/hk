@@ -1,0 +1,8 @@
+# Dropping the NT_ARM_SYSTEM_CALL syscallno update breaks arm64 syscall
+# number rewriting via PTRACE_SETREGSET(NT_ARM_SYSTEM_CALL).
+scenario: aarch64
+mode: r1
+fails: PTRACE_SYSCALL_STOP
+file: kernel/arch/aarch64/ptrace.rs
+replace:             tf.syscallno = i64::from(nr) as u64;
+with:             let _ = (tf, nr);

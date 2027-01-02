@@ -1,0 +1,8 @@
+# Draining from the cache-hot head instead of the cache-cold tail in
+# pcp_free defeats per-CPU LIFO cache locality (Linux free_pcppages_bulk).
+scenario: host
+filter: mm::alloc::page_alloc::tests::pcp_free_drains_cold_tail
+fails: pcp_free_drains_cold_tail
+file: kernel/mm/alloc/page_alloc.rs
+replace:                 match self.pcp_pop_tail(p, &mut list) {
+with:                 match self.pcp_pop_head(p, &mut list) {

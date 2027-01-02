@@ -405,15 +405,18 @@ impl<T: ?Sized> RwSem<T> {
         let Some(front) = first(l) else {
             return false;
         };
+        let is_front = is_first(l, w);
         let mut c = self.count.load(Ordering::Relaxed);
         let new = loop {
             let handoff = c & HANDOFF != 0;
-            if handoff && front.handoff_set.get() && !is_first(l, w) {
+            if handoff && front.handoff_set.get() && !is_front {
                 return false;
             }
             let mut new = c;
             if c & LOCK_MASK != 0 {
-                if handoff || (!w.rt && !w.expired(now)) {
+                // Only the front waiter may request a handoff (Linux
+                // rwsem_try_write_lock: `if (!first || handoff || ...)`).
+                if !is_front || handoff || (!w.rt && !w.expired(now)) {
                     return false;
                 }
                 new |= HANDOFF;
@@ -433,7 +436,7 @@ impl<T: ?Sized> RwSem<T> {
             }
         };
         if new & HANDOFF != 0 {
-            front.handoff_set.set(true);
+            w.handoff_set.set(true);
             return false;
         }
         // SAFETY: `w` is queued on `l`; when `l.len() == 1` the CAS above

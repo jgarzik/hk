@@ -278,16 +278,16 @@ pub(crate) unsafe fn vunmap_page(va: u64) -> Option<u64> {
 }
 
 /// Update protection bits on an already-mapped kernel page (Linux
-/// `set_memory_ro` / `set_memory_rox` / `set_memory_nx` per-page step).
-/// The caller flushes the kernel TLB (`flush_tlb_kernel_range`) and syncs
-/// icache when making code executable.
+/// `set_memory_ro` / `set_memory_rox` / `set_memory_nx` per-page step),
+/// returning the mapped physical address. The caller flushes the kernel TLB
+/// (`flush_tlb_kernel_range`) and syncs icache when making code executable.
 ///
 /// # Safety
 ///
 /// `va` is a mapped 4 KiB page of a kernel range the caller holds alone
 /// (e.g. a loadable module region during formation), and `prot` is one of
 /// `CurrentArch::PROT_KERNEL*`.
-pub(crate) unsafe fn vmap_set_prot(va: u64, prot: u64) -> Result<(), KernelError> {
+pub(crate) unsafe fn vmap_set_prot(va: u64, prot: u64) -> Result<u64, KernelError> {
     let mut t = swapper_phys();
     for shift in [39, 30, 21] {
         // SAFETY: the swapper root or a kernel table under it, never freed
@@ -306,6 +306,117 @@ pub(crate) unsafe fn vmap_set_prot(va: u64, prot: u64) -> Result<(), KernelError
     let pa = CurrentArch::pte_addr(old);
     e.store(CurrentArch::mk_pte(pa, prot), Ordering::Release);
     CurrentArch::sync_pte(e);
+    Ok(pa)
+}
+
+/// Return the physical address mapped at vmalloc-area page `va`, or `None`.
+pub(crate) fn vmap_phys(va: u64) -> Option<u64> {
+    let mut t = swapper_phys();
+    for shift in [39, 30, 21] {
+        // SAFETY: swapper root or kernel page table under it, never freed.
+        let e = unsafe { entry(t, idx(va, shift)) }.load(Ordering::Acquire);
+        if !CurrentArch::pte_is_table(e) {
+            return None;
+        }
+        t = CurrentArch::pte_addr(e);
+    }
+    // SAFETY: leaf kernel page table under swapper, never freed.
+    let e = unsafe { entry(t, idx(va, 12)) }.load(Ordering::Acquire);
+    CurrentArch::pte_present(e).then(|| CurrentArch::pte_addr(e))
+}
+
+/// Split a live direct-map 1 GiB (`shift == 30`) or 2 MiB (`shift == 21`)
+/// block entry into a 512-entry table preserving identical mappings and
+/// permissions (Linux x86 `split_large_page`). Only called when
+/// `!CurrentArch::DIRECT_PAGE_GRANULAR` (x86-64).
+///
+/// # Safety
+/// `e` is a direct-map upper entry under `swapper_phys()` at level `shift`.
+unsafe fn split_direct_block(e: &AtomicU64, shift: u32, block_va: u64) -> Result<u64, KernelError> {
+    use crate::arch::KmapOps;
+    let new = alloc_table()?;
+    let tables = KTABLES.lock();
+    let v = e.load(Ordering::Acquire);
+    if CurrentArch::pte_is_table(v) {
+        drop(tables);
+        drop(new);
+        return Ok(CurrentArch::pte_addr(v));
+    }
+    if !CurrentArch::pte_present(v) {
+        drop(tables);
+        drop(new);
+        return Err(KernelError::InvalidArgument);
+    }
+    let new_phys = new.into_raw_u64();
+    let block_pa = CurrentArch::pte_addr(v);
+    let sub_prot = if CurrentArch::pte_kwrite(v) {
+        CurrentArch::PROT_KERNEL
+    } else {
+        CurrentArch::PROT_KERNEL_RO
+    };
+    let sub_shift = shift - 9;
+    let step = 1u64 << sub_shift;
+    // SAFETY: `new_phys` is a freshly allocated, unshared page-table frame
+    // reached through the direct map; all 512 entries are populated before
+    // `table_install_barrier` and Release publish.
+    unsafe {
+        let tbl = phys_to_virt_table(new_phys);
+        for i in 0..512usize {
+            let pa = block_pa + i as u64 * step;
+            *swapper::ent(tbl, i) = if sub_shift == 12 {
+                CurrentArch::mk_pte(pa, sub_prot)
+            } else {
+                CurrentArch::mk_block(pa, sub_prot)
+            };
+        }
+    }
+    CurrentArch::table_install_barrier();
+    e.store(CurrentArch::mk_table(new_phys), Ordering::Release);
+    drop(tables);
+    flush_tlb_kernel_range(block_va, block_va + (1u64 << shift));
+    Ok(new_phys)
+}
+
+/// Update the direct-map alias protection of physical page `pa` to `prot`
+/// (`PROT_KERNEL_RO` or `PROT_KERNEL`, never executable; Linux x86
+/// `cpa_process_alias` / arm64 `change_memory_common`), splitting live x86-64
+/// direct-map blocks under `KTABLES` if needed and flushing the alias TLB.
+///
+/// # Safety
+/// `pa` is a page-aligned RAM frame exclusively owned by the caller (e.g., a
+/// module section frame), and `prot` is `PROT_KERNEL_RO` or `PROT_KERNEL`.
+pub(crate) unsafe fn direct_map_set_prot(pa: u64, prot: u64) -> Result<(), KernelError> {
+    use crate::arch::KmapOps;
+    if !pa.is_multiple_of(PAGE_SIZE) {
+        return Err(KernelError::InvalidArgument);
+    }
+    let va = <CurrentArch as KmapOps>::PAGE_OFFSET
+        .checked_add(pa)
+        .ok_or(KernelError::InvalidArgument)?;
+    let mut t = swapper_phys();
+    for shift in [39u32, 30, 21] {
+        // SAFETY: swapper root or kernel table under it (never freed).
+        let e = unsafe { entry(t, idx(va, shift)) };
+        let v = e.load(Ordering::Acquire);
+        if CurrentArch::pte_is_table(v) {
+            t = CurrentArch::pte_addr(v);
+        } else if shift != 39 && CurrentArch::pte_present(v) && !CurrentArch::DIRECT_PAGE_GRANULAR {
+            let block_va = va & !((1u64 << shift) - 1);
+            // SAFETY: `e` is a direct-map block entry under `swapper_phys()`.
+            t = unsafe { split_direct_block(e, shift, block_va)? };
+        } else {
+            return Err(KernelError::InvalidArgument);
+        }
+    }
+    // SAFETY: 4 KiB leaf entry in the direct map for caller-owned frame `pa`.
+    let e = unsafe { entry(t, idx(va, 12)) };
+    let old = e.load(Ordering::Acquire);
+    if !CurrentArch::pte_present(old) {
+        return Err(KernelError::InvalidArgument);
+    }
+    e.store(CurrentArch::mk_pte(pa, prot), Ordering::Release);
+    CurrentArch::sync_pte(e);
+    flush_tlb_kernel_range(va, va + PAGE_SIZE);
     Ok(())
 }
 

@@ -33,10 +33,13 @@ impl Completion {
         }
     }
 
-    /// Signal one waiter (any context, including IRQ handlers)
+    /// Signal one waiter (any context, including IRQ handlers).
+    ///
+    /// Saturates at `ALL - 1` so repeated `complete()` calls never collide
+    /// with the `complete_all()` sentinel `ALL` (`u32::MAX`).
     pub fn complete(&self) {
         let mut d = self.done.lock();
-        if *d != ALL {
+        if *d < ALL - 1 {
             *d += 1;
         }
         self.wait.wake_one();
@@ -92,5 +95,25 @@ impl Completion {
         self.wait
             .wait_event_exclusive_timeout(|| self.try_wait(), ticks)
             != 0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn complete_saturates_below_all() {
+        let c = Completion::new();
+        *c.done.lock() = ALL - 1;
+        c.complete();
+        assert_eq!(*c.done.lock(), ALL - 1);
+        assert!(c.try_wait());
+        assert_eq!(*c.done.lock(), ALL - 2);
+
+        c.complete_all();
+        assert_eq!(*c.done.lock(), ALL);
+        assert!(c.try_wait());
+        assert_eq!(*c.done.lock(), ALL);
     }
 }

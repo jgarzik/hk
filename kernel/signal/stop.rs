@@ -344,7 +344,6 @@ pub fn do_signal_stop(signr: Option<Signal>) -> bool {
     }
     let notify = participate(&mut g, &mut s);
     s.jobctl |= STOPPED;
-    set_current_state(SleepState::Killable);
     drop(s);
     drop(g);
     // Dropped before the parent's notice, which takes its siglock

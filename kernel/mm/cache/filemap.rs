@@ -428,6 +428,13 @@ pub fn account_dirtied(m: &AddressSpace, phys: u64) {
     if pg.mapping_key() == m.key() {
         count_dirty(1);
         pages.set_mark(pg.index(), MARK_DIRTY);
+        // Linux `folio_account_dirtied` -> `task_io_account_write(PAGE_SIZE)`:
+        // bill `ru_oublock` (512-byte sectors) to the task dirtying the page.
+        if !crate::sync::in_interrupt() {
+            crate::task::current::current()
+                .oublock
+                .fetch_add(PAGE_SIZE >> 9, Ordering::Relaxed);
+        }
     }
 }
 
@@ -634,6 +641,15 @@ pub(super) fn lookup_entry(m: &AddressSpace, index: u64) -> Lookup {
     } else {
         Lookup::None
     }
+}
+
+/// Return true if `phys` is currently the resident page-cache frame at
+/// `index` in `m` (non-sleeping check under `i_pages`, without taking a
+/// page reference). Used by `MAP_PRIVATE` file futex keying to distinguish
+/// an un-CoW'd page-cache mapping from a CoW'd anonymous copy.
+pub fn is_cached_frame(m: &AddressSpace, index: u64, phys: u64) -> bool {
+    let v = m.i_pages.lock().load(index);
+    v != 0 && !xa_is_swap(v) && v == phys
 }
 
 /// The page of `index` is in core (Linux mincore_page): in the page

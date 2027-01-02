@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(test), no_std)]
 
+#[cfg(not(test))]
 extern crate alloc;
 
 /// VirtIO GPU 2D command and response types (VirtIO 1.2 §5.7.6.7).

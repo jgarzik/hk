@@ -6,6 +6,7 @@
 //! modifiers, CapsLock/NumLock/ScrollLock LED propagation, diacritics,
 //! `Alt+Fn` / `Alt+Left` / `Alt+Right` VT switching, and `Ctrl+Alt+Del`.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -1081,7 +1082,7 @@ impl InputHandler for KbdInputHandler {
         }
         {
             let mut list = KBD_HANDLES.lock();
-            if list.try_reserve(1).is_err() {
+            if list.ktry_reserve(1).is_err() {
                 drop(list);
                 input_close_device(&handle);
                 input_unregister_handle(&handle);

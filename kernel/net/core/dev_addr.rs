@@ -2,6 +2,7 @@
 //! (Linux net/core/dev_addr_lists.c): unicast ones and multicast groups,
 //! each with a count of its users.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 use crate::util::error::KernelError;
@@ -43,8 +44,8 @@ impl HwAddrList {
             }
             Err(i) => {
                 let oom = |_| KernelError::OutOfMemory;
-                self.addrs.try_reserve(1).map_err(oom)?;
-                self.refs.try_reserve(1).map_err(oom)?;
+                self.addrs.ktry_reserve(1).map_err(oom)?;
+                self.refs.ktry_reserve(1).map_err(oom)?;
                 self.addrs.insert(i, a);
                 self.refs.insert(i, 1);
             }

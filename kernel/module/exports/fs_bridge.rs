@@ -3,6 +3,7 @@
 //! `DentryOps`, `ExportOps`), pinning the owning module's refcount for the
 //! lifetime of every mounted superblock.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::borrow::Cow;
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -917,7 +918,7 @@ impl SuperOps for ModSuperOps {
             let out = unsafe { &mut *ctx.cast::<Vec<u8>>() };
             // SAFETY: caller contract.
             let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-            let _ = out.try_reserve(slice.len());
+            let _ = out.ktry_reserve(slice.len());
             if out.capacity() - out.len() >= slice.len() {
                 out.extend_from_slice(slice);
             }
@@ -1522,7 +1523,7 @@ fn mod_fs_fill(fs: &ModuleFs, fc: &FsContext<'_>, sb: &Arc<SuperBlock>) -> Resul
     }
     let mut source = Vec::new();
     source
-        .try_reserve_exact(fc.source.len())
+        .ktry_reserve_exact(fc.source.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     source.extend_from_slice(fc.source);
     let sb_data = try_arc(ModuleSbData {
@@ -1573,7 +1574,7 @@ pub(super) fn register_mod_fs(
         .map_err(|_| KernelError::InvalidArgument)?;
     let mut name_buf = String::new();
     name_buf
-        .try_reserve_exact(name_str.len())
+        .ktry_reserve_exact(name_str.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     name_buf.push_str(name_str);
 

@@ -47,3 +47,8 @@ pub fn stress() {
 pub fn r0_tests() {
     security::r0_tests();
 }
+
+/// Fast Ring 1 subset for `hk.r1_test` (scheduler, rusage, RCU/sync soak).
+pub fn r1_tests() {
+    resources::r1_tests();
+}

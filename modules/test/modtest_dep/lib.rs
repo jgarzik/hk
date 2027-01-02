@@ -3,6 +3,10 @@
 //! signatures and transitive struct layouts.
 
 #![no_std]
+#![cfg_attr(
+    test,
+    allow(dead_code, reason = "module entrypoints are cfg(not(test))")
+)]
 
 use core::sync::atomic::{AtomicU64, Ordering};
 

@@ -23,6 +23,8 @@ const INFO_SECCOMP: u8 = 3;
 
 /// The general registers (struct elf_prstatus's pr_reg)
 const NT_PRSTATUS: u64 = 1;
+/// The floating-point / SIMD registers (user_fpregs_struct / user_fpsimd_state)
+const NT_PRFPREG: u64 = 2;
 
 /// struct ptrace_syscall_info, filled in field by field: `len` is how
 /// much of it the stop's kind has
@@ -98,19 +100,45 @@ pub(super) fn get_syscall_info(t: &Task, size: u64, data: u64) -> KernelResult<i
 pub(super) fn regset(t: &Task, set: bool, kind: u64, data: u64) -> KernelResult<i64> {
     let uiov = UserPtr::<IoVec>::new(data);
     let mut iov = uiov.read()?;
-    let word = size_of::<u64>() as u64;
-    if kind != NT_PRSTATUS || !iov.iov_len.is_multiple_of(word) {
-        return Err(KernelError::InvalidArgument);
-    }
-    let mut regs = arch::get_user_regs(t)?;
-    let n = (iov.iov_len as usize).min(size_of_val(&regs));
-    iov.iov_len = n as u64;
-    if set {
-        // The registers past a short set stay
-        copy_from_user(&mut regs.as_bytes_mut()[..n], iov.iov_base, n)?;
-        arch::set_user_regs(t, &regs)?;
-    } else {
-        copy_to_user(iov.iov_base, &regs.as_bytes()[..n])?;
+    match kind {
+        NT_PRSTATUS => {
+            let word = size_of::<u64>() as u64;
+            if !iov.iov_len.is_multiple_of(word) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let mut regs = arch::get_user_regs(t)?;
+            let n = (iov.iov_len as usize).min(size_of_val(&regs));
+            iov.iov_len = n as u64;
+            if set {
+                // The registers past a short set stay
+                copy_from_user(&mut regs.as_bytes_mut()[..n], iov.iov_base, n)?;
+                arch::set_user_regs(t, &regs)?;
+            } else {
+                copy_to_user(iov.iov_base, &regs.as_bytes()[..n])?;
+            }
+        }
+        NT_PRFPREG => {
+            if !iov.iov_len.is_multiple_of(arch::FPREG_ALIGN) {
+                return Err(KernelError::InvalidArgument);
+            }
+            let mut regs = arch::get_fp_regs(t)?;
+            let n = (iov.iov_len as usize).min(size_of_val(&regs));
+            if set && arch::FPREG_SET_FULL_ONLY && n < size_of_val(&regs) {
+                return Err(KernelError::InvalidArgument);
+            }
+            iov.iov_len = n as u64;
+            if set {
+                copy_from_user(&mut regs.as_bytes_mut()[..n], iov.iov_base, n)?;
+                arch::set_fp_regs(t, &regs)?;
+            } else {
+                copy_to_user(iov.iov_base, &regs.as_bytes()[..n])?;
+            }
+        }
+        _ => {
+            if arch::regset_arch(t, set, kind, &mut iov)?.is_none() {
+                return Err(KernelError::InvalidArgument);
+            }
+        }
     }
     uiov.write(&iov)?;
     Ok(0)

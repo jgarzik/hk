@@ -77,7 +77,9 @@ impl core::ops::Deref for Area {
 impl Area {
     /// Byte offset of the page at `addr` in the mapped object
     fn pgoff(&self, addr: u64) -> u64 {
-        self.core.offset + page_align_down(addr) - self.core.start
+        self.core
+            .offset
+            .wrapping_add(page_align_down(addr) - self.core.start)
     }
 
     /// Private anonymous: its pages go on the rmap and LRU
@@ -488,6 +490,7 @@ fn do_huge_anon(mm: &Mm, t: PgTables<'_>, addr: u64, area: &Area) -> bool {
     };
     super::huge_page::deposit(&pmd, &l, pt.into_raw_u64());
     let _ = frame.into_raw_u64();
+    set_exclusive(phys);
     add_anon(phys, area, base);
     mm.add_rss((HUGE_PAGE_SIZE / PAGE_SIZE) as i64);
     true

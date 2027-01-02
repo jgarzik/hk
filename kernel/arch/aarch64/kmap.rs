@@ -42,6 +42,7 @@ impl KmapOps for Aarch64Arch {
     const PAGE_OFFSET: u64 = PAGE_OFFSET;
     const DIRECT_SPAN: u64 = KIMAGE_OFFSET - PAGE_OFFSET;
     const DIRECT_LOW: u64 = 0;
+    const DIRECT_PAGE_GRANULAR: bool = true;
 
     fn gb_pages() -> bool {
         true
@@ -169,6 +170,7 @@ pub unsafe fn init() {
     drop_idmap();
     // SAFETY: once, on the table just installed
     unsafe { map_ram() };
+    crate::mm::alloc::memblock::MEMBLOCK.lock().allow_resize();
 }
 
 /// Leave the boot identity map on this CPU (APs, after reaching the

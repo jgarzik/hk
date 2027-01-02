@@ -4,6 +4,7 @@
 //! and shown after it: the peer, the bound inode and a listener's queue
 //! are read under the socket's own locks.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::mem::size_of;
@@ -146,7 +147,7 @@ impl UnixSock {
         let mut v: Vec<Arc<UnixSock>> = Vec::new();
         loop {
             let n = self.sk.rxq.len();
-            v.try_reserve(n).map_err(|_| KernelError::OutOfMemory)?;
+            v.ktry_reserve(n)?;
             let q = self.sk.rxq.lock();
             if q.len() > v.capacity() {
                 continue;

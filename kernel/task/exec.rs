@@ -618,8 +618,9 @@ struct ExecIdentity {
     creds_raised: bool,
     /// Personality bits cleared on set-id/cap-gaining exec
     per_clear: u32,
-    /// Staged credentials to publish under `exec_update_lock`
-    cred: Option<Arc<crate::task::Cred>>,
+    /// Staged credentials published unconditionally under `exec_update_lock`
+    /// (matching Linux `commit_creds(bprm->cred)`).
+    cred: Arc<crate::task::Cred>,
 }
 
 /// The new image's identity, decided before the point of no return and
@@ -651,7 +652,7 @@ fn exec_identity(path: &[u8], file: &File, staged: ExecCreds) -> ExecIdentity {
         secure: staged.secure,
         creds_raised: staged.creds_raised,
         per_clear: staged.per_clear,
-        cred: staged.changed.then_some(staged.cred),
+        cred: staged.cred,
     }
 }
 
@@ -765,6 +766,14 @@ fn exec_file(
     // process instead of returning to the old image.
     let exec_event = begin_new_exec_state(in_exec, loaded.ident.secure)?;
 
+    // Linux checks RLIMIT_AS via may_expand_vm in setup_arg_pages / elf_map
+    // after begin_new_exec (point of no return): exceeding RLIMIT_AS is
+    // fatal (SIGSEGV).
+    if !loaded.mm.mmap_read().may_expand(0, 0) {
+        exec_fatal();
+        return Err(KernelError::OutOfMemory);
+    }
+
     // exec_replace_image never returns: free everything owned here first.
     let LoadedExec {
         mm,
@@ -823,14 +832,18 @@ fn load_exec_image(
     } else {
         0
     };
+    let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
+    let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
+    let interp_map = interp_file.as_ref().filter(|f| maps(f));
+
     let stack = StackSize::new(argv, envp, pathname, staged.secure);
-    check_segments(&elf, base_addr, stack.bottom())?;
+    check_segments(&elf, base_addr, stack.bottom(), exe_map.is_some())?;
     let interp_base = match &interp {
         Some(ie) => interp_base(ie, &elf, base_addr)?,
         None => 0,
     };
     if let Some(ie) = &interp {
-        check_segments(ie, interp_base, stack.bottom())?;
+        check_segments(ie, interp_base, stack.bottom(), interp_map.is_some())?;
     }
     let entry_point = match &interp {
         Some(ie) => ie.entry + interp_base,
@@ -843,9 +856,6 @@ fn load_exec_image(
     new_page_table.copy_kernel_mappings();
     let mm = crate::mm::mm_alloc(new_page_table.root_table_phys())?;
 
-    let maps = |f: &File| f.get_inode().is_some_and(|i| i.i_op().maps_cache());
-    let exe_map = (maps(file) && !(elf.is_pie && interp.is_none())).then_some(file);
-    let interp_map = interp_file.as_ref().filter(|f| maps(f));
     let (segments_end, args, vmas) = {
         let map = mm.mmap_read();
         let tables = PgTables::new(&mm, &map);
@@ -1234,6 +1244,11 @@ fn exec_replace_image(
     let me = current();
     let new = mm.arc().clone();
 
+    // Release any held PI futexes and robust-list entries while the old
+    // address space is still active, then reset PI exit state for the new image
+    // (Linux `exec_mm_release` -> `futex_exec_release`).
+    crate::task::futex::futex_exec_release(&me);
+
     // The new mm, name, dumpability, personality and staged creds
     // together (Linux `exec_mmap`, `__set_task_comm`, `set_dumpable`,
     // `commit_creds`), under `cred_guard_mutex` and `exec_update_lock`
@@ -1260,15 +1275,18 @@ fn exec_replace_image(
             a.set_comm(ident.name);
             a.set_mm(Some(mm))
         };
-        if let Some(cred) = ident.cred {
-            // SAFETY: the task itself, under cred_guard and exec_update
-            unsafe { me.set_cred(cred) };
-        }
+        // SAFETY: the task itself, under cred_guard and exec_update
+        unsafe { me.set_cred(ident.cred) };
         old
     });
 
     // Leave the old tables before releasing them: their frames may be
     // reused at once by another CPU
+    if let Some(old_mm) = &old
+        && let Some(sig) = me.signal()
+    {
+        sig.record_maxrss(old_mm.hiwater_rss());
+    }
     crate::task::sched::exec_mm(&new);
     drop(new);
     drop(old);

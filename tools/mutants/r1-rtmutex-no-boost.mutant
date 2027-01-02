@@ -1,0 +1,8 @@
+# Skipping sched::rt_mutex_setprio_locked disables priority inheritance on
+# RtMutex lock contention, reintroducing unbounded priority inversion.
+scenario: host
+filter: sync::rtmutex::tests::rt_mutex_direct_boost_and_deboost
+fails: rt_mutex_direct_boost_and_deboost
+file: kernel/sync/rtmutex.rs
+replace:     crate::task::sched::rt_mutex_setprio_locked(task, pi, top_prio);
+with:     let _ = (task, pi, top_prio);

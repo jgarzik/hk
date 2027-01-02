@@ -356,16 +356,6 @@ Sockets (`net/socket.rs`, `net/sock.rs`):
 
 Missing:
 
-- The per-CPU counter threshold is fixed too early
-  (`mm/alloc/vmstat.rs` `threshold`): a `spin::Once` computes it at the
-  first counter update, which is the first page allocation of the
-  boot, when one CPU is known and the frame allocator may not have all
-  its memory. It stays at the one-CPU value, so each CPU folds its
-  part into the global counters far more often than Linux's would
-  (calculate_normal_threshold uses num_online_cpus() and
-  refresh_zone_stat_thresholds recomputes it at init and at each CPU
-  or memory change). Recompute it when the CPUs are up and memory is
-  final. A cost only: the counters stay right.
 - No inode LRU (Linux inode_lru, prune_icache_sb): an inode put to
   zero while its superblock is active is evicted at once, so
   `iput_final` writes it back first (WB_SYNC_NONE) where Linux keeps
@@ -396,7 +386,6 @@ Missing:
   (Linux gup_must_unshare).
 - shmdt needs the address an attachment starts at (Linux also finds a
   piece moved by mremap); SHM_EXEC is ignored.
-- exec does not check RLIMIT_AS for the new image and stack (`task/exec.rs`): Linux maps each segment with vm_mmap, whose may_expand_vm makes an image past the limit fail the exec (fatal past the point of no return); hk counts them in total_vm but runs the image.
 
 ## NUMA gaps
 
@@ -442,16 +431,7 @@ process's registry (Linux posix_cpu_nsleep's timer is not hashed: the
 next timer_create id does not move). rseq is ENOSYS (glibc runs
 without it).
 
-## getrusage gaps
-
-**Location**: `task/rusage.rs` (`sys_getrusage`, `put_rusage_times`)
-
-`getrusage`, `wait4` and `waitid` report CPU times only: `ru_maxrss`,
-`ru_minflt`, `ru_majflt`, `ru_inblock`, `ru_oublock`, `ru_nvcsw` and
-`ru_nivcsw` are 0. The tasks count faults already; what is missing is the
-sum over a process's ended threads and its reaped children (Linux
-signal->min_flt, signal->cmin_flt, ..).
-## Process accounting, kcmp and capget gaps
+## Process accounting and kcmp gaps
 
 - **acct(2) records** (`task/acct.rs`, `write_record`, `get_task_info`):
   `ac_mem` and `ac_tty` are 0. Linux fill_ac writes the process's
@@ -460,9 +440,6 @@ signal->min_flt, signal->cmin_flt, ..).
 - **kcmp(KCMP_EPOLL_TFD)** (`task/kcmp.rs`, `sys_kcmp`) is EOPNOTSUPP;
   Linux kcmp_epoll_target compares the file an epoll instance watches
   for a descriptor with a file of the other task.
-- **capget of another process** (`task/cred.rs`, `sys_capget`) is ESRCH
-  for any pid but the caller's; Linux cap_get_target_pid reads the
-  named task's capabilities under RCU.
 
 
 ## AF_PACKET gaps
@@ -632,19 +609,6 @@ operations, as Linux has them:
   decodes.
 - pidfs (FD_PIDFS_ROOT is EBADF: pidfds are anonymous inodes).
 
-## `linkat(AT_EMPTY_PATH)` compares credentials by value
-
-**Location**: `task/cred.rs` (`Cred`), `fs/namei/mod.rs` (`may_linkat_empty`)
-
-Although `Cred` is refcounted (`Arc<Cred>`) with `prepare_creds`/
-`commit_creds`, `may_linkat_empty` compares `f_cred` with the caller's creds
-by value (`*file.f_cred == *c`) rather than by pointer identity, and fork's
-`copy_creds` shares the `Arc<Cred>` rather than allocating a distinct object.
-So an fd inherited across fork by a same-uid child, or passed between
-same-cred processes, can be linked on hk without `CAP_DAC_READ_SEARCH`; Linux
-gives `ENOENT`. The capability is checked in the caller's namespace (Linux:
-the opener's `user_ns`); hk has one user namespace.
-
 ## SysV IPC gaps
 
 **Location**: `ipc/`
@@ -733,7 +697,8 @@ hub6, where Linux moves the port (uart_change_port).
 - **Serial ports:** ttyS1 is registered without probing COM2. The
   PL011 has no startup or
   shutdown (Linux pl011_startup/pl011_shutdown): its interrupts stay
-  on while the port is down.
+  on while the port is down, and a single static `UART` instance serves
+  one PL011 device.
 - **VT setterm sequences:** the Linux-private `CSI ... ]` sequences
   (`tty/vt/parse.rs`; Linux setterm_command: underline and half-bright
   colours, bell pitch and duration, blank interval, VESA power-down,
@@ -768,19 +733,10 @@ hub6, where Linux moves the port (uart_change_port).
 
 **Location:** `task/futex.rs`
 
-- **FUTEX_WAKE_OP and PI futexes** are missing.
-- **get_robust_list of another task** is ESRCH (`sys_get_robust_list`;
-  Linux: any thread's list head, with PTRACE_MODE_READ_REALCREDS
-  access to it).
+- **PI requeue ops** (`FUTEX_WAIT_REQUEUE_PI`, `FUTEX_CMP_REQUEUE_PI`) are
+  not implemented.
 - **FUTEX2_MPOL:** MPOL_BIND and MPOL_PREFERRED_MANY policies name no
   node (Linux: their home_node; hk has no set_mempolicy_home_node).
-- **FUTEX2_NUMA:** each call takes the global `NUMA_TOPOLOGY` lock for
-  the node checks (Linux numa_node_id and node_possible read per-CPU
-  and static state).
-- **MAP_PRIVATE file mappings:** a shared futex there is keyed by
-  (mm, address) from the VMA; Linux keys a page still in the page
-  cache (not yet COW'd) by inode and offset, so a MAP_SHARED mapping
-  of the same file wakes it.
 
 ## Mount flag gaps
 
@@ -841,11 +797,9 @@ switch.
 
 **Location**: `task/ptrace.rs`, `task/ptrace_regs.rs`
 
-PTRACE_PEEKUSER/POKEUSER, PTRACE_GETFPREGS/SETFPREGS and, but for
-NT_PRSTATUS, PTRACE_GETREGSET/SETREGSET are EINVAL (Linux arch_ptrace,
-user_regset: gdb reads debug registers and FP state through them, arm64
-tracers change the syscall with NT_ARM_SYSTEM_CALL).
-PTRACE_SET_SYSCALL_INFO is unknown (EIO).
+PTRACE_PEEKUSER/POKEUSER and regsets beyond `NT_PRSTATUS`, `NT_PRFPREG`, and
+`NT_ARM_SYSTEM_CALL` (e.g. `NT_X86_XSTATE`) are EINVAL (Linux `arch_ptrace`,
+`user_regset`). `PTRACE_SET_SYSCALL_INFO` is unknown (EIO).
 
 ## NETLINK_ROUTE / SIOC* subset gaps
 
@@ -1106,16 +1060,12 @@ fail under heavy pressure.
 - Whether a heap allocation may fail is the task's
   `pf::KMALLOC_MAYFAIL`, set by `kalloc::may_fail` around the
   allocating call alone: the `kalloc` `try_*` forms and `util::kmem`
-  do it, and failslab (`should_failslab`) is theirs too. An allocation
-  that has an error path but reaches the allocator outside that scope
-  is taken for one with none: it waits (`Gfp::NOFAIL`) where the
-  caller could have returned ENOMEM, and fail-nth never picks it.
-  Those are `try_reserve` called on a `Vec`, `VecDeque`, `String` or
-  hash map directly, not through `util::kmem`, in `kernel/`; and
-  every fallible allocation of a module, which has no `may_fail`:
-  `hk_kmalloc`, `hk_kzalloc` and `hk_krealloc` (`module/exports/mod.rs`)
-  serve its global allocator and its `try_reserve` alike. Route the
-  kernel's through `kmem`; export a fallible allocation to modules.
+  (`TryReserveExt`) do it, and failslab (`should_failslab`) is theirs too.
+  Kernel `try_reserve*` calls are enforced through `util::kmem` via
+  `kernel/clippy.toml`, while fallible allocations inside loadable modules
+  still share `hk_kmalloc`/`hk_kzalloc`/`hk_krealloc`
+  (`module/exports/mod.rs`) without `may_fail`; export a fallible
+  allocation to modules at the next ABI revision.
 - Allocations with no error path that a syscall reaches, where Linux
   returns ENOMEM (they wait for memory instead):
   `fs/mount/mod.rs` `Mount::alloc_nofail` and `get_mountpoint`;
@@ -1140,19 +1090,6 @@ exec maps PT_LOAD segments from the page cache, except a static PIE
 with no interpreter (hk relocates it in the kernel, so its pages are
 private copies; Linux applies no relocations at all) and the partial
 last page and bss of each segment (copied).
-
-## Deferred file release gaps
-
-**Location**: `fs/file.rs` (`FileRef`, `fput`), `task/task_work.rs`,
-`signal/send.rs` (`signal_pending_run_work`)
-
-- Queued releases run inside futex and nanosleep sleeps when
-  TIF_NOTIFY_SIGNAL is set (`signal_pending_run_work` runs task_work
-  there); Linux runs TWA_RESUME work only on the return to user mode
-  (and io_uring's own waits).
-- Between the io_uring cancel and `exit_task_work` the task_work list
-  is still open: a late io_uring callback's TIF_NOTIFY_SIGNAL can
-  interrupt sleeps in that part of exit.
 
 ## Scheduler gaps (deviations from Linux)
 
@@ -1243,11 +1180,6 @@ QEMU's xHCI hides all of them.
   character device's name. Remove the two arguments from the ABI
   (`abi/`, `kernel/module/exports/chardev.rs`, the callers in
   `modules/`).
-- `make test` builds each module's host tests with dead-code,
-  unused-import and unused-extern-crate warnings (`modules/net/e1000`,
-  `modules/virtio`, `modules/fs/ext4`, `modules/input` and others):
-  items only the module build uses are compiled into the test build
-  without their users.
 
 ## AHCI has no error recovery
 
@@ -1308,17 +1240,6 @@ commands do.
   but has no usb-serial bus, no modem control (DTR/RTS) requests, and
   the bulk IN endpoint is never read.
 
-## No `/proc/<pid>/mem`
-
-procfs (`fs/filesystems/proc`) has no `mem` file in a pid directory, so
-an open of `/proc/self/mem` is ENOENT; debuggers and sanitizers read and
-write a process through it. Linux fs/proc/base.c proc_mem_operations:
-`proc_mem_open` (PTRACE_MODE_ATTACH), `mem_rw` over access_remote_vm
-with FOLL_FORCE as `proc_mem.force_override` allows.
-`mm::vma::remote::access_remote_vm_read` and `_write` are the pieces.
-`test_remote_cow_race` (`user/boot_tester/mm/accounting/mmlock.rs`)
-skips its `/proc/self/mem` writes when the open fails.
-
 ## /proc/<pid>/smaps gaps
 
 **Location**: `fs/filesystems/proc/task_mmu.rs`
@@ -1376,10 +1297,6 @@ Found by reading against Linux; not reproduced unless noted.
   entry_64.S): kernel memory is mapped while user code runs. Haswell
   is affected. Needs a second top-level table and entry trampolines,
   and PCID to be affordable: a phase of its own.
-- **The direct map's alias of module text and rodata is writable** on
-  both arches (`mm/pgtable/ioremap.rs` changes only the module area's
-  own mapping); Linux makes the alias read-only too (x86 cpa_process_alias,
-  arm64 change_memory_common).
 - **No arm64 CPU errata workarounds** (Linux `cpu_errata.c`). Those that
   break page tables on real cores: TLBI must be done twice on
   Cortex-A76 before r3p1, all A55 and A510 before r1p2
@@ -1553,13 +1470,6 @@ layout (file splits and moves), C6 redesign.
 
 Tag = roadmap phase (doc/ROADMAP.md).
 
-- **pcp_free drains the hot end** (J). `mm/alloc/page_alloc.rs` `pcp_free`: a
-  freed page is pushed at the head and a drain pops from the head;
-  Linux returns the cold tail.
-- **memblock does not grow its arrays** (J). `mm/alloc/memblock.rs`: 512
-  ranges per set; RAM ranges past that are dropped with a warning (as
-  Linux before memblock_allow_resize), but a reservation past it still
-  panics; Linux doubles the arrays then (memblock_double_array).
 - **reboot(2) in a pid namespace checks `capable`** (B4). It checks
   CAP_SYS_BOOT with `capable`, not in the namespace's user namespace
   (Linux ns_capable(pid_ns->user_ns)): a pid namespace has no owning
@@ -1590,17 +1500,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   connects in one boot. On failure the test prints the poll events:
   without POLLERR the shutdown bits were seen before the error, with
   POLLOUT alone something answered.
-- **FORK_PGRP_SIGNAL flake** (hk x86, once in three local `check`
-  runs): `FORK_PGRP_SIGNAL:FAIL got 11`: in round 1 a child forked
-  before the group's SIGUSR1 showed pending in its parent did not
-  get it (`user/boot_tester/signal/delivery/fork_delay.rs` `round`). The
-  paths match Linux: a fork's multiprocess delay is linked under the
-  parent's siglock (`signal::fork_signals_begin`), a group kill
-  walks the group under TASKLIST read (`pgrp_send`), and the child
-  joins the group and takes the delayed set in one TASKLIST write
-  hold (`copy_process`, `install_fork_signal`). A failing round now
-  prints the children that missed it and their wait statuses (0:
-  SIGUSR2 came first, 2: the wait failed).
 - **FD_ALLOC_SCALE flake on Linux** (`check-linux`, under host load):
   `FD_ALLOC_SCALE:FAIL 5`: the batch of dup()s at ~33000 descriptors
   took 4x or more the batch at ~2000 on the reference Linux; uncached
@@ -1608,26 +1507,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   (`user/boot_tester/io/fd/scale.rs` `batch_ns`, best of three) is
   taken minutes apart in time and absorbs host contention; interleave
   the low and high batches, or compare more tries.
-- **CPU_ACCT_USER flake** (hk arm64 under TCG, seen once, in a gate
-  with another run on the host): `CPU_ACCT_USER:FAIL got 96`: of
-  about 200 ms spinning in user mode, 96 counted as user time, 100
-  wanted (`user/boot_tester/proc/system/cpu_acct.rs` `user`). Cause
-  unproven. The split is the exact runtime scaled by the ticks of the
-  process's whole life (`task/sched/cputime.rs` `cputime_adjust`, as
-  Linux), so ticks that a busy host delays or merges leave part of
-  the new runtime to the old ratio, and boot_tester's life so far is
-  mostly system time. To tell: print the raw tick counts, or spin in
-  a fresh child.
-- **MEM_SLAB_TIME_WAIT flake** (hk arm64 under TCG, seen once, with
-  three builds running on the host): `MEM_SLAB_TIME_WAIT:FAIL 1999`: of
-  2000 connections closed into TIME_WAIT one was not listed in
-  `/proc/net/tcp`, with no reset counted and every batch younger than
-  TIME_WAIT (`user/boot_tester/mm/accounting/memcore.rs`
-  `slab_time_wait`). Cause unknown: either a close that skipped
-  TIME_WAIT (`net/tcp` timewait entry creation failing, or a FIN lost
-  to the listener's backlog under load) or the listing missing an entry
-  that is in the table. To tell: on failure print the missing port and
-  whether its close saw the peer's FIN.
 - **SWAPOFF_MAJFLT flake** (real Linux 6.8, arm64 under TCG in CI, seen
   once): `SWAPOFF_MAJFLT:FAIL got 1`
   (`user/boot_tester/mm/reclaim/swapout.rs` `swapoff_swapped`). The
@@ -1645,19 +1524,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   its DAD work has started or after it has ended
   (`addrconf_dad_failure` looks at the state). To tell: print how long
   after the address was added the claim went out.
-- **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, now and then,
-  on a busy host): Slab grew 1004 kB for the second 1000 entries, where
-  1 KB each is allowed and LOCKDEP boots otherwise show about 850.
-  `meminfo` Slab counts every cache, so other slab users add to it. To
-  tell: read the TIME_WAIT caches' own counts from `/proc/slabinfo`.
-- **tcp orphan-cache host unit test flake** (`make test`, a minority
-  of runs): `net::tcp::mem::tests::orphan_cache_from_timer` fails one
-  of its `ORPHAN_CACHE` comparisons, off by one. The test reads the
-  global orphan count and its cache (`net/tcp/mem.rs` `orphans`,
-  `ORPHAN_CACHE`) while other tests, which run in parallel threads,
-  orphan and free TCP sockets (`net/tcp/mod.rs`: `mem::Orphan`). Give
-  the test counters of its own, or keep the tests that touch them
-  from running at once.
 - **DEB_DISK apt flake on Linux** (`check-debian-arm`, L6 disk-rw,
   seen once, on the reference Linux 6.8 under TCG, with other VMs on
   the host): `apt-get update` in `tools/debian/guest-test.sh` failed
@@ -1722,36 +1588,3 @@ systemd degrades around cleanly:
 - **`autofs4` idle expiry (`fs/filesystems/autofs/`)**: `AUTOFS_IOC_EXPIRE_MULTI` and
   `AUTOFS_DEV_IOCTL_EXPIRE` support `AUTOFS_EXP_IMMEDIATE`, while
   time-based idle-timeout expiry returns `EAGAIN` (nothing expired).
-
-## Outer-ring gaps found during Ring 0 audit
-
-Logged rather than patched ad hoc while hardening Ring 0:
-
-- **x86-64 signal FP save/restore unbounded retry (`arch/x86_64/signal.rs`)**:
-  `copy_fpstate_to_sigframe` and `fpu_restore_sig` retry user page faults
-  in an unbounded loop without checking `fatal_signal_pending`; a sibling
-  thread racing `mprotect`/`MADV_DONTNEED` can spin a task indefinitely in
-  Ring 0. `fpu_restore_sig` also checks `access_ok(buf, fpu::sigframe_size())`
-  even for a 512-byte legacy `fx_only` frame.
-- **x86-64 `ptrace` `RFLAGS` and segment selectors (`arch/x86_64/ptrace.rs`)**:
-  `sanitize_rflags` omits `TF`/`RF`/`AC`, so `PTRACE_SETREGS` clears
-  single-stepping on a traced thread; `get_user_regs` reports `ds`/`es` as
-  `0x2b` instead of `USER_DATA_SELECTOR` (`0x1b`).
-- **x86-64 PIC `enable_irq` missing upper bound (`arch/x86_64/pic.rs`)**:
-  `enable_irq` lacks the `irq < 16` guard that `disable_irq` has, so
-  `irq >= 16` shifts past 7 in `1 << (irq - 8)`.
-- **aarch64 early RTC hardcodes `0x0901_0000` (`arch/aarch64/rtc.rs`,
-  `arch/aarch64/mod.rs`)**: `early_init` accesses hardcoded QEMU `virt`
-  PL031 MMIO without consulting the DTB, which triggers an external abort
-  on other boards.
-- **aarch64 `sys_rt_sigreturn` permits `PSTATE.SS` overwrite
-  (`arch/aarch64/signal.rs`)**: `PSTATE_USER_MASK` lets userspace modify
-  `PSTATE.SS` directly from a signal frame, bypassing ptrace
-  `TIF_SINGLESTEP` enforcement.
-- **aarch64 PL011 unbounded polling and single static UART
-  (`arch/aarch64/serial.rs`)**: `write_byte`/`flush` spin on `FR.BUSY` /
-  `FR.TXFF` with no timeout under lock/IRQs off, and a single `BootOnce`
-  UART cannot re-probe after remove or support multiple PL011 devices.
-- **aarch64 `pci_irq` ignores `status` and `linux,phandle`
-  (`arch/aarch64/pci_irq.rs`)**: `init_from_dt` picks the first GIC node
-  without checking `is_available()` or legacy `linux,phandle`.

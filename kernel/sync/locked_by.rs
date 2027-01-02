@@ -184,6 +184,7 @@ pub struct InstanceGuard<'a, B: InstanceLock> {
 
 impl<'a, B: InstanceLock> InstanceGuard<'a, B> {
     /// Take `b`'s lock
+    #[track_caller]
     pub fn lock(b: &'a B) -> Self {
         // INVARIANT: the lock taken is `b`'s own
         Self {

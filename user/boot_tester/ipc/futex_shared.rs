@@ -30,9 +30,12 @@ use hk_syscall::Space;
 use crate::helpers::sleep_ms;
 use crate::thread::{Slot, Thread};
 use hk_syscall::{
-    FUTEX_WAIT, FUTEX_WAKE, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED, MREMAP_MAYMOVE,
-    O_CREAT, O_RDWR, PROT_READ, PROT_WRITE, RobustListHead, Timespec, sys_close, sys_exit,
-    sys_fork, sys_ftruncate, sys_futex, sys_open, sys_set_robust_list, sys_unlink, sys_wait4,
+    FUTEX_OP_ADD, FUTEX_OP_CMP_EQ, FUTEX_OP_OPARG_SHIFT, FUTEX_OP_OR, FUTEX_PRIVATE_FLAG,
+    FUTEX_WAIT, FUTEX_WAKE, FUTEX_WAKE_OP, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_FIXED,
+    MREMAP_MAYMOVE, O_CREAT, O_RDWR, PROT_READ, PROT_WRITE, RobustListHead, Timespec,
+    futex_wake_op_arg, sys_close, sys_exit, sys_fork, sys_ftruncate, sys_futex, sys_futex_requeue,
+    sys_get_robust_list, sys_open, sys_pipe2, sys_read, sys_set_robust_list, sys_unlink, sys_wait4,
+    sys_write,
 };
 
 use crate::helpers::PAGE;
@@ -49,6 +52,9 @@ pub fn run_tests() {
     robust_death_wake();
     robust_death_other_owner();
     robust_death_waiters();
+    wake_op_test();
+    get_robust_list_other();
+    map_private_file_key();
 }
 
 use crate::harness::verdict;
@@ -437,4 +443,310 @@ fn robust_death_waiters() {
         }
     }
     verdict(NAME, true, 0);
+}
+
+static WOP_U1: AtomicU32 = AtomicU32::new(0);
+static WOP_U2: AtomicU32 = AtomicU32::new(5);
+static WOP_W1_DONE: AtomicU32 = AtomicU32::new(0);
+static WOP_W2_DONE: AtomicU32 = AtomicU32::new(0);
+static WOP_T2: Thread = Thread::new();
+
+extern "C" fn wop_waiter1(_: u64) -> ! {
+    let ts = Timespec {
+        tv_sec: 3,
+        tv_nsec: 0,
+    };
+    let r = sys_futex(
+        &WOP_U1,
+        FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+        0,
+        Some(&ts),
+        None,
+        0,
+    );
+    WOP_W1_DONE.store(if r == 0 { 1 } else { 2 }, Ordering::SeqCst);
+    sys_exit(0)
+}
+
+extern "C" fn wop_waiter2(_: u64) -> ! {
+    let ts = Timespec {
+        tv_sec: 3,
+        tv_nsec: 0,
+    };
+    let r = sys_futex(
+        &WOP_U2,
+        FUTEX_WAIT | FUTEX_PRIVATE_FLAG,
+        5,
+        Some(&ts),
+        None,
+        0,
+    );
+    WOP_W2_DONE.store(if r == 0 { 1 } else { 2 }, Ordering::SeqCst);
+    sys_exit(0)
+}
+
+fn wake_op_test() {
+    const NAME: &[u8] = b"FUTEX_WAKE_OP";
+    const ENOSYS: i64 = -38;
+    const EFAULT: i64 = -14;
+
+    WOP_U1.store(0, Ordering::SeqCst);
+    WOP_U2.store(5, Ordering::SeqCst);
+    WOP_W1_DONE.store(0, Ordering::SeqCst);
+    WOP_W2_DONE.store(0, Ordering::SeqCst);
+
+    if !spawn(wop_waiter1, 0) || WOP_T2.start(wop_waiter2, 0) <= 0 {
+        return verdict(NAME, false, -1);
+    }
+    sleep_ms(30);
+
+    // 1. Add 2 to u2 (5 -> 7), compare old==99 (false): wakes u1 only.
+    let op1 = futex_wake_op_arg(FUTEX_OP_ADD, 2, FUTEX_OP_CMP_EQ, 99);
+    let mut r1 = 0;
+    for _ in 0..100 {
+        if WOP_U2.load(Ordering::SeqCst) == 5 {
+            r1 = sys_futex_requeue(
+                &WOP_U1,
+                FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
+                1,
+                1,
+                &WOP_U2,
+                op1,
+            );
+            if r1 == 1 {
+                break;
+            }
+            // Retry if waiter1 hadn't slept yet; restore u2 to 5 first.
+            WOP_U2.store(5, Ordering::SeqCst);
+            sleep_ms(10);
+        } else {
+            break;
+        }
+    }
+    let v_mid = WOP_U2.load(Ordering::SeqCst);
+    sleep_ms(20);
+    let w2_still_sleeping = WOP_W2_DONE.load(Ordering::SeqCst) == 0;
+
+    // 2. OR (1 << 4) into u2 (7 -> 23), compare old==7 (true): wakes u2.
+    let op2 = futex_wake_op_arg(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 4, FUTEX_OP_CMP_EQ, 7);
+    let r2 = sys_futex_requeue(
+        &WOP_U1,
+        FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
+        1,
+        1,
+        &WOP_U2,
+        op2,
+    );
+    let v_end = WOP_U2.load(Ordering::SeqCst);
+
+    let j1 = join();
+    let mut j2 = false;
+    for _ in 0..300 {
+        if !WOP_T2.running() {
+            j2 = true;
+            break;
+        }
+        sleep_ms(10);
+    }
+
+    // 3. Error & edge cases: unknown op/cmp -> ENOSYS, out-of-range shift
+    //    masks to 5 bits (Linux `oparg &= 31`), RO uaddr2 -> EFAULT.
+    let r_nosys = sys_futex_requeue(
+        &WOP_U1,
+        FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
+        1,
+        1,
+        &WOP_U2,
+        futex_wake_op_arg(7, 0, FUTEX_OP_CMP_EQ, 0),
+    );
+    let r_nosys_cmp = sys_futex_requeue(
+        &WOP_U1,
+        FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
+        1,
+        1,
+        &WOP_U2,
+        futex_wake_op_arg(FUTEX_OP_ADD, 0, 6, 0),
+    );
+    WOP_U2.store(0, Ordering::SeqCst);
+    let r_shift = sys_futex_requeue(
+        &WOP_U1,
+        FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
+        1,
+        1,
+        &WOP_U2,
+        futex_wake_op_arg(FUTEX_OP_OR | FUTEX_OP_OPARG_SHIFT, 32, FUTEX_OP_CMP_EQ, 0),
+    );
+    let v_shift = WOP_U2.load(Ordering::SeqCst);
+    let ro = Map::new(PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let r_ro = match &ro {
+        Ok(m) => sys_futex_requeue(
+            &WOP_U1,
+            FUTEX_WAKE_OP | FUTEX_PRIVATE_FLAG,
+            1,
+            1,
+            m.word(0),
+            futex_wake_op_arg(FUTEX_OP_ADD, 1, FUTEX_OP_CMP_EQ, 0),
+        ),
+        Err(e) => *e,
+    };
+
+    let ok = j1
+        && j2
+        && r1 == 1
+        && v_mid == 7
+        && w2_still_sleeping
+        && r2 == 1
+        && v_end == 23
+        && WOP_W1_DONE.load(Ordering::SeqCst) == 1
+        && WOP_W2_DONE.load(Ordering::SeqCst) == 1
+        && r_nosys == ENOSYS
+        && r_nosys_cmp == ENOSYS
+        && r_shift == 0
+        && v_shift == 1
+        && r_ro == EFAULT;
+    verdict(
+        NAME,
+        ok,
+        r1 * 1000 + r2 * 100 + i64::from(v_end) + (if r_ro == EFAULT { 0 } else { r_ro }),
+    );
+}
+
+fn get_robust_list_other() {
+    const NAME: &[u8] = b"FUTEX_GET_ROBUST_LIST_OTHER";
+    const ESRCH: i64 = -3;
+    let mut ready = [0i32; 2];
+    let mut done = [0i32; 2];
+    if sys_pipe2(&mut ready, 0) != 0 || sys_pipe2(&mut done, 0) != 0 {
+        return verdict(NAME, false, -1);
+    }
+    let pid = sys_fork();
+    if pid < 0 {
+        return verdict(NAME, false, pid);
+    }
+    if pid == 0 {
+        sys_close(ready[0] as u64);
+        sys_close(done[1] as u64);
+        let head = RobustListHead {
+            list: AtomicU64::new(0),
+            futex_offset: 0,
+            list_op_pending: AtomicU64::new(0),
+        };
+        let addr = &raw const head as u64;
+        head.list.store(addr, Ordering::Relaxed);
+        // SAFETY: `head` stays live until child exits below after parent reads it.
+        let r =
+            unsafe { sys_set_robust_list(&raw const head, core::mem::size_of::<RobustListHead>()) };
+        let payload = if r == 0 { addr } else { 0u64 };
+        let _ = sys_write(ready[1] as u64, &payload.to_ne_bytes());
+        let mut ack = [0u8; 1];
+        let _ = sys_read(done[0] as u64, &mut ack);
+        sys_exit(0);
+    }
+    sys_close(ready[1] as u64);
+    sys_close(done[0] as u64);
+    let mut buf = [0u8; 8];
+    let n = sys_read(ready[0] as u64, &mut buf);
+    let expected_head = u64::from_ne_bytes(buf);
+
+    let mut got_head = 0u64;
+    let mut got_len = 0usize;
+    let r_other = sys_get_robust_list(pid as i32, &mut got_head, &mut got_len);
+
+    let _ = sys_write(done[1] as u64, &[1u8]);
+    sys_close(ready[0] as u64);
+    sys_close(done[1] as u64);
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+
+    let r_dead = sys_get_robust_list(999_999, &mut got_head, &mut got_len);
+    let ok = n == 8
+        && expected_head != 0
+        && r_other == 0
+        && got_head == expected_head
+        && got_len == core::mem::size_of::<RobustListHead>()
+        && r_dead == ESRCH;
+    verdict(NAME, ok, r_other);
+}
+
+static PRIV_KEY_RES: AtomicU32 = AtomicU32::new(u32::MAX);
+static PRIV_KEY_EXP: AtomicU32 = AtomicU32::new(0);
+
+extern "C" fn priv_key_waiter(_: u64) -> ! {
+    let ts = Timespec {
+        tv_sec: 3,
+        tv_nsec: 0,
+    };
+    let exp = PRIV_KEY_EXP.load(Ordering::SeqCst);
+    let r = sys_futex(ALIAS.get().word(0), FUTEX_WAIT, exp, Some(&ts), None, 0);
+    PRIV_KEY_RES.store(r as u32, Ordering::SeqCst);
+    sys_exit(0)
+}
+
+/// Read-only `MAP_PRIVATE` file-backed shared futex is keyed by
+/// `(inode, offset)` (woken by `MAP_SHARED` of the same file), while a
+/// writable/CoW'd `MAP_PRIVATE` mapping switches to `(mm, addr)` (no longer
+/// woken by `MAP_SHARED`; Linux `get_futex_key` tries `FOLL_WRITE` first).
+fn map_private_file_key() {
+    const NAME: &[u8] = b"FUTEX_MAP_PRIVATE_FILE";
+    let path = c"/tmp/futex_priv_file";
+    let fd = sys_open(path, O_CREAT | O_RDWR, 0o600);
+    if fd < 0 || sys_ftruncate(fd as i32, PAGE as i64) != 0 {
+        return verdict(NAME, false, fd);
+    }
+    let priv_ro = Map::new(PAGE, PROT_READ, MAP_PRIVATE, fd as i32, 0);
+    let priv_rw = map(MAP_PRIVATE, fd as i32);
+    let shared_map = map(MAP_SHARED, fd as i32);
+    sys_close(fd as u64);
+    sys_unlink(path);
+    let (Ok(priv_ro), Ok(priv_rw), Ok(shared_map)) = (priv_ro, priv_rw, shared_map) else {
+        return verdict(NAME, false, -1);
+    };
+
+    // Populate the file's page-cache page before MAP_PRIVATE faults it in:
+    // on tmpfs, reading a sparse ftruncate hole maps ZERO_PAGE rather than a
+    // page-cache page, which Linux keys by mm instead of inode.
+    shared_map.word(0).store(0, Ordering::SeqCst);
+    ALIAS.set(priv_ro);
+    // 1. RO MAP_PRIVATE (un-CoW'd): MAP_SHARED wake wakes MAP_PRIVATE waiter.
+    PRIV_KEY_EXP.store(0, Ordering::SeqCst);
+    PRIV_KEY_RES.store(u32::MAX, Ordering::SeqCst);
+    let spawned1 = spawn(priv_key_waiter, 0);
+    let w1 = if spawned1 {
+        wake_shared(shared_map.word(0))
+    } else {
+        0
+    };
+    if spawned1 && w1 != 1 {
+        // Ensure the waiter wakes before joining so THREAD is never left live.
+        let _ = sys_futex(ALIAS.get().word(0), FUTEX_WAKE, 1, None, None, 0);
+    }
+    let j1 = spawned1 && join();
+    let ok1 = spawned1 && w1 == 1 && j1 && PRIV_KEY_RES.load(Ordering::SeqCst) == 0;
+    if j1 {
+        // SAFETY: helper thread 1 has exited.
+        drop(unsafe { ALIAS.take() });
+    }
+
+    // 2. Writable/CoW'd MAP_PRIVATE: MAP_SHARED must no longer wake it.
+    let (w_shared, w_priv, ok2, j2) = if j1 {
+        priv_rw.word(0).store(1, Ordering::SeqCst);
+        ALIAS.set(priv_rw);
+        PRIV_KEY_EXP.store(1, Ordering::SeqCst);
+        PRIV_KEY_RES.store(u32::MAX, Ordering::SeqCst);
+        let spawned2 = spawn(priv_key_waiter, 0);
+        sleep_ms(30);
+        let ws = sys_futex(shared_map.word(0), FUTEX_WAKE, 1, None, None, 0);
+        let wp = wake_shared(ALIAS.get().word(0));
+        let j2 = spawned2 && join();
+        let ok2 = spawned2 && ws == 0 && wp == 1 && j2 && PRIV_KEY_RES.load(Ordering::SeqCst) == 0;
+        (ws, wp, ok2, j2)
+    } else {
+        (-1, -1, false, false)
+    };
+
+    if j1 && j2 {
+        // SAFETY: helper thread 2 has exited.
+        drop(unsafe { ALIAS.take() });
+    }
+    verdict(NAME, ok1 && ok2, w_shared * 10 + w_priv);
 }

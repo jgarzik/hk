@@ -11,6 +11,7 @@
 //! (`SpinRwLock`, leaf). Readers take RCU only (plus `Inet6Ifaddr.meta` read
 //! when inspecting lifetimes/origin) and never allocate under a lock.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering, Ordering::Relaxed};
@@ -511,7 +512,7 @@ impl Inet6Dev {
             e.1 = e.1.saturating_add(1);
         } else {
             crate::util::kalloc::with_gfp(crate::mm::alloc::page_alloc::Gfp::ATOMIC, || {
-                if l.try_reserve(1).is_ok() {
+                if l.ktry_reserve(1).is_ok() {
                     l.push((mc, 1));
                 }
             });

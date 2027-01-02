@@ -7,6 +7,7 @@
 //! type, rejecting malformed ones like Linux's deprecated (liberal)
 //! validation.
 
+use crate::util::kmem::TryReserveExt;
 use crate::util::string::strnlen;
 use alloc::vec::Vec;
 
@@ -71,8 +72,7 @@ pub const fn attr_size(payload: usize) -> usize {
 /// it
 pub fn nlmsg_new(size: usize) -> Result<Vec<u8>, KernelError> {
     let mut v = Vec::new();
-    v.try_reserve_exact(size)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    v.ktry_reserve_exact(size)?;
     Ok(v)
 }
 

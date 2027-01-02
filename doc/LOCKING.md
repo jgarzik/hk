@@ -280,10 +280,10 @@ owner is running).
   queued readers too). Release (last reader, writer) wakes the front
   waiter (`mark_wake`): a front writer, which then competes for the
   lock, or every queued reader (up to 256, writers skipped:
-  phase-fair), granted the lock by the waker before it runs. A waiter
-  past `RWSEM_WAIT_TIMEOUT` (4 ms, at least a tick; at once for an RT
-  writer) that still finds the lock held sets `HANDOFF`: no stealing,
-  and only the front waiter may take the lock, until it has. A front
+  phase-fair), granted the lock by the waker before it runs. A front
+  waiter past `RWSEM_WAIT_TIMEOUT` (4 ms, at least a tick; at once for
+  an RT writer) that still finds the lock held sets `HANDOFF`: no
+  stealing, and only the front waiter may take the lock, until it has. A front
   waiter that gives up (signal) wakes the waiters behind it; the last
   waiter leaving clears `HANDOFF`.
 - Rules: thread context only; never taken in IRQ context or while any
@@ -891,6 +891,17 @@ Wakeups (3.1; any context, under any of the above):
     list is lock-free (pushed under pi_lock). Nothing else is taken
     under pi_lock or an rq lock: no TASKLIST, no allocation.
 
+PI locks (`sync::rtmutex`, 1.4, 3.1):
+    futex hb.lock (Spinlock) → RtMutex.wait_lock (IrqSpinlock)
+    → Task.pi_lock (IrqSpinlock, at most one task at a time)
+    → per-CPU rq lock (IrqSpinlock).
+    Never two RtMutex.wait_locks or two Task.pi_locks simultaneously;
+    transitive PI chain walks (`adjust_prio_chain`) release `Task.pi_lock`
+    before acquiring the next `RtMutex.wait_lock` and re-validate under
+    both locks. `Task.pi_lock` guards `TaskPiState` (`pi_blocked_on`,
+    `pi_waiters`, `pi_state_list`, `exited`). `PI_WAIT_WQ` (futex exit /
+    owner-died fixup wait queue) is waited on only after releasing `hb.lock`.
+
 Timers (3.3 Timers): Alarm.st → TimerBase.wheel (IrqSpinlock leaf,
     per CPU; callbacks run with it dropped). Owner locks
     (PosixTimer.inner, Timerfd.inner) → HrBase.q (IrqSpinlock leaf, per
@@ -1034,6 +1045,10 @@ Under TASKLIST itself:
 - Run-queue and pi locks are innermost (nothing but the ASID leaf is
   taken under them), so holding TASKLIST across a wakeup is allowed,
   though wakers drop it first where they can
+- `RtMutex.wait_lock` may be taken under TASKLIST's read lock or RCU
+  read lock (`sys_setpriority` -> `set_one_prio` -> `change_class` ->
+  `rt_mutex_adjust_pi`): `RtMutex.wait_lock` only nests `Task.pi_lock`,
+  the run-queue lock, and allocator leaves, never TASKLIST
 - Leaves may be taken under TASKLIST (a wait queue head,
   `SigHand.siglock`,
   `SignalStruct.rlim`): they take nothing that leads back to it
@@ -1764,8 +1779,9 @@ takes only spin leaves (PIDMAP_LOCK, `UCOUNTS`, the key registry,
 `Task.alloc_lock` is a `Spinlock` (thread context only, not IRQ-safe,
 one lockdep class for every task; never two tasks' at once). Owner
 rule (`OwnCell`): only the task itself changes them (or its creator
-before it first runs: fork attaches the child's fs, files, nsproxy,
-I/O context and SysV semaphore undo list after inserting it), always
+before it first runs: fork installs the child's fs, files, nsproxy,
+I/O context, and SysV semaphore undo list under TASKLIST before
+inserting it into the task table), always
 under its alloc_lock; the task reads its own lock-free
 (`current().mm()`, `files()`, `fs()`, `nsproxy()`, `comm()`,
 `sysvsem()`; Linux current->mm etc.; fork's `fork_fs`, `fork_task_fd`,

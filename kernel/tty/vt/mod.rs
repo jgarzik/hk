@@ -5,6 +5,7 @@
 //! the `Consw` renderer interface (`dummycon`, `vgacon`, `fbcon`),
 //! and the `vt` kernel console driver (`console=tty0` / `console=ttyN`).
 
+use crate::util::kmem::TryReserveExt;
 mod console;
 pub mod consolemap;
 pub mod consw;
@@ -472,7 +473,7 @@ pub fn do_take_over_console(sw: &'static dyn Consw, first: usize, last: usize) -
         return false;
     }
     let mut resized: alloc::vec::Vec<(usize, u16, u16)> = alloc::vec::Vec::new();
-    let _ = resized.try_reserve_exact(last - first + 1);
+    let _ = resized.ktry_reserve_exact(last - first + 1);
 
     {
         let mut g = CONSOLE_SEM.lock();

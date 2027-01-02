@@ -151,6 +151,9 @@ impl Params {
 /// Linux NICE_TO_PRIO(0): static_prio of nice 0
 pub const DEFAULT_PRIO: u8 = 120;
 
+/// Sentinel stored in `SchedEntity::pi_prio` when no PI boost is active.
+pub const NO_PI_BOOST: u8 = u8::MAX;
+
 /// SCHED_RR's time slice in ticks (Linux RR_TIMESLICE, 100 ms)
 pub const RR_TICKS: u32 = 10;
 
@@ -237,6 +240,10 @@ pub struct SchedEntity {
     /// (p->rt_priority); set under pi_lock and the rq lock, read
     /// lock-free (getpriority, sched_getattr, /proc, wakeup placement)
     params: AtomicU32,
+    /// Effective priority inherited from `RtMutex` waiters (`NO_PI_BOOST` when
+    /// unboosted), updated under `pi_lock` + `rq.lock` via
+    /// `sched::rt_mutex_setprio_locked`.
+    pi_prio: AtomicU8,
     /// A fork child starts with SCHED_NORMAL and nice >= 0 (Linux
     /// p->sched_reset_on_fork): set under pi_lock and the rq lock, read
     /// lock-free by fork and sched_getattr
@@ -276,6 +283,7 @@ impl SchedEntity {
             on_rq: AtomicBool::new(false),
             on_cpu: AtomicBool::new(false),
             params: AtomicU32::new(Params::pack(Class::Fair, 0, DEFAULT_PRIO, 0)),
+            pi_prio: AtomicU8::new(NO_PI_BOOST),
             reset_on_fork: AtomicBool::new(false),
             rq: LockedCell::new(SeRq::new()),
             sum_exec_runtime: AtomicU64::new(0),
@@ -384,6 +392,61 @@ impl SchedEntity {
 
     pub fn rt_priority(&self) -> u8 {
         self.params().rt_priority()
+    }
+
+    /// Normal (unboosted) Linux priority (0..98 for RT, 100..139 for Fair, 140 Idle).
+    pub fn normal_prio(&self) -> u8 {
+        let p = self.params();
+        match p.class() {
+            Class::Stop => 0,
+            Class::Rt => 99u8.saturating_sub(p.rt_priority()),
+            Class::Fair => p.static_prio(),
+            Class::Idle => 140,
+        }
+    }
+
+    /// Current PI boost priority (`NO_PI_BOOST` if none).
+    pub fn pi_prio(&self) -> u8 {
+        self.pi_prio.load(Ordering::Acquire)
+    }
+
+    /// Update PI boost priority (under `task.pi_lock` + `rq.lock`).
+    pub(crate) fn set_pi_prio(&self, prio: u8) {
+        self.pi_prio.store(prio, Ordering::Release);
+    }
+
+    /// Effective Linux priority: `min(normal_prio, pi_prio)` (lower is higher).
+    pub fn eff_prio(&self) -> u8 {
+        self.normal_prio().min(self.pi_prio())
+    }
+
+    /// Effective scheduling class accounting for active PI priority boost.
+    pub fn eff_class(&self) -> Class {
+        let base = self.class();
+        if base == Class::Stop {
+            return Class::Stop;
+        }
+        let pi = self.pi_prio();
+        if pi < self.normal_prio() {
+            if pi < 100 { Class::Rt } else { Class::Fair }
+        } else {
+            base
+        }
+    }
+
+    /// Effective RT priority (1..=99) when `eff_class() == Class::Rt`.
+    pub fn eff_rt_priority(&self) -> u8 {
+        let pi = self.pi_prio();
+        if pi < self.normal_prio() && pi < 100 {
+            99u8.saturating_sub(pi)
+        } else {
+            self.rt_priority()
+        }
+    }
+
+    /// Effective nice value (-20..=19) for fair-class weight calculation.
+    pub fn eff_nice(&self) -> i32 {
+        i32::from(self.eff_prio().clamp(100, 139)) - i32::from(DEFAULT_PRIO)
     }
 
     pub fn reset_on_fork(&self) -> bool {

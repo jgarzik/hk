@@ -579,6 +579,8 @@ fn unified_do_try_to_free_pages_priority_loop() {
         may_writepage: false,
         highest: ZoneType::Normal,
         target_memcg: None,
+        memcg_pages: None,
+        cursors: core::cell::Cell::new([0; 4]),
     };
     let mut seen_prios = Vec::new();
     let mut fallback_calls = 0usize;
@@ -613,6 +615,8 @@ fn unified_do_try_to_free_pages_priority_loop() {
         may_writepage: false,
         highest: ZoneType::Normal,
         target_memcg: None,
+        memcg_pages: None,
+        cursors: core::cell::Cell::new([0; 4]),
     };
     let mut global_prios = Vec::new();
     let mut global_fallback = 0usize;
@@ -645,6 +649,8 @@ fn unified_do_try_to_free_pages_priority_loop() {
         may_writepage: false,
         highest: ZoneType::Normal,
         target_memcg: Some(&mask),
+        memcg_pages: Some(64),
+        cursors: core::cell::Cell::new([0; 4]),
     };
     let mut memcg_prios = Vec::new();
     let mut memcg_fallback = 0usize;

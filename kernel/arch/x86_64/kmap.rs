@@ -38,6 +38,7 @@ impl KmapOps for X86_64Arch {
     const PAGE_OFFSET: u64 = PAGE_OFFSET;
     const DIRECT_SPAN: u64 = VMALLOC_START - PAGE_OFFSET;
     const DIRECT_LOW: u64 = LOW_MEM;
+    const DIRECT_PAGE_GRANULAR: bool = false;
 
     /// CPUID 0x80000001 EDX.Page1GB
     fn gb_pages() -> bool {
@@ -97,6 +98,7 @@ pub unsafe fn init() {
         core::arch::asm!("mov cr3, {}", in(reg) swapper_phys(), options(nostack));
         map_ram();
     }
+    MEMBLOCK.lock().allow_resize();
 }
 
 /// Page table for the AP trampoline: the boot table's identity map of

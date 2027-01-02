@@ -11,6 +11,7 @@
 //! - `SUBSYS_TABLE`: `SpinRwLock<Vec<SubsysEntry>>`, thread context only.
 //!   Read-locked briefly to copy the handler pointer before invoking it.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ffi::c_void;
@@ -69,7 +70,7 @@ pub fn register_subsys(
     if tbl.iter().any(|e| e.subsys_id == subsys_id) {
         return Err(KernelError::Busy);
     }
-    tbl.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    tbl.ktry_reserve(1)?;
     tbl.push(SubsysEntry {
         subsys_id,
         handler,

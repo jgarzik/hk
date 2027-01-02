@@ -1,0 +1,8 @@
+# Disabling dynamic Memblock array resizing drops memory/reserved regions
+# once early allocations exceed the initial static capacity.
+scenario: host
+filter: mm::alloc::memblock::tests::resize_past_initial_capacity
+fails: resize_past_initial_capacity
+file: kernel/mm/alloc/memblock.rs
+replace:         self.can_resize = true;
+with:         self.can_resize = false;

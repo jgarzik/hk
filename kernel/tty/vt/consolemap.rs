@@ -3,6 +3,7 @@
 //! and per-VC Unicode-to-font unimaps (`GIO_UNIMAP`/`PIO_UNIMAP`/`PIO_UNIMAPCLR`)
 //! (`consolemap.rs`, Linux `drivers/tty/vt/consolemap.c`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 use crate::sync::IrqSpinlock;
@@ -186,9 +187,7 @@ pub fn translate_byte(ch: u8, map: CharsetMap) -> u32 {
 /// Build the default sorted `(unicode, fontpos)` unimap pairs from CP437.
 pub fn default_unimap_pairs() -> Result<Vec<(u16, u16)>, crate::util::error::KernelError> {
     let mut pairs = Vec::new();
-    pairs
-        .try_reserve_exact(256)
-        .map_err(|_| crate::util::error::KernelError::OutOfMemory)?;
+    pairs.ktry_reserve_exact(256)?;
     for (pos, &uni) in CP437_TO_UNI.iter().enumerate() {
         pairs.push((uni as u16, pos as u16));
     }

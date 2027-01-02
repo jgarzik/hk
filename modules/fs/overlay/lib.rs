@@ -9,7 +9,14 @@
 //! - Merged `lookup` and `readdir` with duplicate/whiteout suppression
 
 #![cfg_attr(not(test), no_std)]
-#![cfg_attr(test, allow(dead_code))]
+#![cfg_attr(
+    test,
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "module entrypoints are cfg(not(test))"
+    )
+)]
 
 extern crate alloc;
 

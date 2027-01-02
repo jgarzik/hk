@@ -4,6 +4,7 @@
 //! that are usually tiny and bounded by the kernel: bio segments, the
 //! pages of a direct I/O.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
@@ -31,8 +32,7 @@ impl<T: Default, const N: usize> SmallVec<T, N> {
             return Ok(Self::new());
         }
         let mut v = Vec::new();
-        v.try_reserve_exact(n)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        v.ktry_reserve_exact(n)?;
         Ok(Self(Repr::Heap(v)))
     }
 

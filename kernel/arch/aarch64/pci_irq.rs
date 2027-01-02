@@ -43,40 +43,32 @@ fn prop_u32(node: &Node<'_>, name: &str) -> Option<u32> {
 }
 
 /// Parse the PCI host bridge interrupt-map (called while parsing the DTB)
-pub fn init_from_dt(dt: &DeviceTree<'_>) {
-    let Some(host) = dt
+fn parse_intx_map(dt: &DeviceTree<'_>) -> Option<IntxMap> {
+    let host = dt
         .find_compatible("pci-host-ecam-generic")
         .into_iter()
-        .next()
-    else {
-        return;
-    };
-    let (Some(map), Some(mask)) = (
-        host.property("interrupt-map"),
-        host.property("interrupt-map-mask"),
-    ) else {
-        return;
-    };
+        .find(|n| n.is_available())?;
+    let (map, mask) = (
+        host.property("interrupt-map")?,
+        host.property("interrupt-map-mask")?,
+    );
     let child_addr_cells = prop_u32(&host, "#address-cells").unwrap_or(3) as usize;
     let child_irq_cells = prop_u32(&host, "#interrupt-cells").unwrap_or(1) as usize;
     if child_addr_cells != 3 || child_irq_cells != 1 {
-        return;
+        return None;
     }
     let mask = mask.data();
-    let (Some(mask_hi), Some(mask_pin)) = (be32(mask, 0), be32(mask, 3)) else {
-        return;
-    };
+    let (mask_hi, mask_pin) = (be32(mask, 0)?, be32(mask, 3)?);
 
-    // The interrupt parent must be the GIC (we know its specifier format)
+    // The interrupt parent must be an available GIC (we know its specifier format)
     let gic = ["arm,gic-v3", "arm,gic-400", "arm,cortex-a15-gic"]
         .iter()
-        .find_map(|c| dt.find_compatible(c).into_iter().next());
-    let Some(gic) = gic else { return };
-    let gic_phandle = prop_u32(&gic, "phandle");
+        .find_map(|c| dt.find_compatible(c).into_iter().find(|n| n.is_available()))?;
+    let gic_phandle = prop_u32(&gic, "phandle").or_else(|| prop_u32(&gic, "linux,phandle"))?;
     let parent_addr_cells = prop_u32(&gic, "#address-cells").unwrap_or(0) as usize;
     let parent_irq_cells = prop_u32(&gic, "#interrupt-cells").unwrap_or(3) as usize;
     if parent_irq_cells < 3 {
-        return;
+        return None;
     }
 
     let data = map.data();
@@ -90,7 +82,7 @@ pub fn init_from_dt(dt: &DeviceTree<'_>) {
         let spec = cell + 5 + parent_addr_cells;
         let spec: Vec<u32> = (spec..spec + 3).filter_map(|c| be32(data, c)).collect();
         cell += entry_cells;
-        if Some(phandle) != gic_phandle {
+        if phandle != gic_phandle {
             continue; // routed to some other controller: not supported
         }
         let Some(IrqSpec { intid, trigger }) = gic::translate(&spec) else {
@@ -103,12 +95,23 @@ pub fn init_from_dt(dt: &DeviceTree<'_>) {
             trigger,
         });
     }
-    crate::printkln!("PCI: {} INTx routes from DT interrupt-map", entries.len());
-    *INTX_MAP.lock() = Some(IntxMap {
+    Some(IntxMap {
         mask_hi,
         mask_pin,
         entries,
-    });
+    })
+}
+
+/// Parse the PCI host bridge interrupt-map (called while parsing the DTB)
+pub fn init_from_dt(dt: &DeviceTree<'_>) {
+    let Some(map) = parse_intx_map(dt) else {
+        return;
+    };
+    crate::printkln!(
+        "PCI: {} INTx routes from DT interrupt-map",
+        map.entries.len()
+    );
+    *INTX_MAP.lock() = Some(map);
 }
 
 /// GIC INTID for (bus, device, function, pin); pin 1 = INTA, 0 = none
@@ -133,4 +136,42 @@ pub fn intx_to_intid(bus: u8, device: u8, function: u8, pin: u8) -> Option<u32> 
         },
     );
     gic::map_irq(irq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arch::aarch64::dtb::builder::Fdt;
+
+    #[test]
+    fn skips_disabled_gic_and_accepts_linux_phandle() {
+        // First GIC is disabled; second uses legacy `linux,phandle`.
+        let blob = Fdt::new()
+            .begin("")
+            .begin("intc@0")
+            .str("compatible", "arm,gic-v3")
+            .str("status", "disabled")
+            .cells("phandle", &[1])
+            .cells("#interrupt-cells", &[3])
+            .end()
+            .begin("intc@1")
+            .str("compatible", "arm,gic-v3")
+            .cells("linux,phandle", &[0x42])
+            .cells("#interrupt-cells", &[3])
+            .end()
+            .begin("pcie@10000000")
+            .str("compatible", "pci-host-ecam-generic")
+            .cells("#address-cells", &[3])
+            .cells("#interrupt-cells", &[1])
+            .cells("interrupt-map-mask", &[0x1800, 0, 0, 7])
+            // dev 0 INTA -> phandle 0x42, SPI 3, level-high (4)
+            .cells("interrupt-map", &[0, 0, 0, 1, 0x42, 0, 3, 4])
+            .end()
+            .end()
+            .build();
+        let dt = DeviceTree::from_fdt(&blob).unwrap();
+        let map = parse_intx_map(&dt).expect("parsed map");
+        assert_eq!(map.entries.len(), 1);
+        assert_eq!(map.entries[0].intid, 35);
+    }
 }

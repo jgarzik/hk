@@ -1,0 +1,8 @@
+# Skipping the post-PONR RLIMIT_AS check in exec_file allows an exec'd
+# image to bypass the process's virtual address space limit.
+scenario: x86_64
+mode: r1
+fails: EXEC_RLIMIT_AS
+file: kernel/task/exec.rs
+replace:     if !loaded.mm.mmap_read().may_expand(0, 0) {
+with:     if false && !loaded.mm.mmap_read().may_expand(0, 0) {

@@ -137,7 +137,7 @@ impl Drop for RcuReadGuard {
 /// This CPU takes part in grace periods (its scheduler starts; before
 /// it runs any reader)
 pub fn cpu_online(cpu: u32) {
-    ONLINE.set(cpu);
+    ONLINE.set_release(cpu);
 }
 
 /// Report a quiescent state for this CPU if the running grace period
@@ -211,10 +211,10 @@ pub fn synchronize() {
     // A reader of this CPU would wait for itself, or (one CPU) not at
     // all: a use after free in the caller
     assert!(
-        percpu::preempt_count() == 0 && !crate::sync::irqs_disabled(),
+        !crate::sync::in_atomic(),
         "synchronize_rcu in atomic context"
     );
-    if ONLINE.snapshot().count() <= 1 {
+    if ONLINE.snapshot_acquire().count() <= 1 {
         fence(Ordering::SeqCst);
         return;
     }
@@ -241,7 +241,7 @@ fn grace_period() {
     fence(Ordering::SeqCst);
     {
         let mut n = NODE.lock();
-        *n = ONLINE.snapshot();
+        *n = ONLINE.snapshot_acquire();
         // Single writer (`rcu_gp` under `NODE`): plain load + Release store.
         GP_SEQ.store(
             GP_SEQ.load(Ordering::Relaxed).wrapping_add(1),
@@ -874,7 +874,7 @@ pub unsafe fn call_rcu_box<T: Send + 'static>(h: *const RcuHead, ptr: core::ptr:
         // SAFETY: caller guarantees `h` points to a valid `RcuHead` inside
         // `*ptr` that stays alive until `drop_boxed` runs, and `T::drop` is
         // safe in `rcuc/N`.
-        unsafe { call_rcu(&*h, drop_boxed::<T>, raw) };
+        unsafe { call_rcu(h, drop_boxed::<T>, raw) };
     } else {
         // SAFETY: RCU is not yet active (single CPU, no concurrent readers),
         // and no reference into `*ptr` is live.
@@ -887,22 +887,29 @@ pub unsafe fn call_rcu_box<T: Send + 'static>(h: *const RcuHead, ptr: core::ptr:
 /// releases. Any context; never sleeps, never allocates. Panics if `h`
 /// is queued already.
 ///
+/// Takes a raw pointer `*const RcuHead` (not `&RcuHead`) so no shared
+/// reference remains live after `l.push` and `drop(l)`, when `rcuc/N` may
+/// run `func(arg)` and free the enclosing object concurrently.
+///
 /// # Safety
-/// `h` lives until `func(arg)` runs (it is in the object `arg` keeps),
-/// and `func(arg)` may run on any CPU with preemption off.
-pub unsafe fn call_rcu(h: &RcuHead, func: RcuFn, arg: *const ()) {
-    let claimed = h
-        .next
-        .compare_exchange(
-            IDLE,
-            core::ptr::null_mut(),
-            Ordering::Acquire,
-            Ordering::Relaxed,
-        )
-        .is_ok();
+/// `h` is a valid, aligned pointer to an `RcuHead` that lives until
+/// `func(arg)` runs (it is in the object `arg` keeps), and `func(arg)`
+/// may run on any CPU with preemption off.
+pub unsafe fn call_rcu(h: *const RcuHead, func: RcuFn, arg: *const ()) {
+    // SAFETY: caller guarantees `h` is valid and unqueued until linked below.
+    let claimed = unsafe {
+        (*h).next
+            .compare_exchange(
+                IDLE,
+                core::ptr::null_mut(),
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    };
     assert!(claimed, "call_rcu: head already queued");
     // SAFETY: claimed just now, not linked yet
-    unsafe { h.set(func, arg) };
+    unsafe { (*h).set(func, arg) };
     let d = RDP.this();
     let (want, ask) = {
         let mut l = d.cbs.lock();
@@ -910,10 +917,13 @@ pub unsafe fn call_rcu(h: &RcuHead, func: RcuFn, arg: *const ()) {
         // (Linux's full barrier in __call_rcu_common)
         fence(Ordering::SeqCst);
         let want = snap(GP_SEQ.load(Ordering::Acquire));
-        h.gp.store(want, Ordering::Relaxed);
+        // SAFETY: still claimed and unlinked under `d.cbs`; last access to
+        // `*h` before publishing it to `l`.
+        unsafe { (*h).gp.store(want, Ordering::Relaxed) };
         let first = l.head.is_null();
-        // SAFETY: claimed above, live until its callback (the caller)
-        unsafe { l.push(core::ptr::from_ref(h).cast_mut()) };
+        // SAFETY: claimed above, live until its callback (the caller); `h` is
+        // never dereferenced again after this push.
+        unsafe { l.push(h.cast_mut()) };
         if first {
             d.next_gp.store(want, Ordering::Release);
         }
@@ -955,11 +965,15 @@ pub fn kfree_rcu<T: HasRcuHead + Send + Sync + 'static>(a: Arc<T>) {
         // SAFETY: `Arc::into_raw` of `kfree_rcu`, taken back once
         drop(unsafe { Arc::from_raw(p.cast::<T>()) });
     }
+    if !can_queue() {
+        drop(a);
+        return;
+    }
     let h = core::ptr::from_ref(a.rcu_head());
     let p = Arc::into_raw(a).cast::<()>();
     // SAFETY: the head is a field of the object (HasRcuHead), kept by
     // the reference `p` until `put` drops it; T is Send + Sync
-    unsafe { call_rcu(&*h, put::<T>, p) };
+    unsafe { call_rcu(h, put::<T>, p) };
 }
 
 /// Deferred reference drops that may be queued again before earlier
@@ -1039,16 +1053,24 @@ macro_rules! rcu_puts {
 /// drop runs in `rcuc/N`, preemption off: the object's last drop must
 /// not sleep, and allocates only with a GFP named.
 pub fn put_rcu<T: HasRcuPuts + Send + Sync + 'static>(a: Arc<T>) {
+    if !can_queue() {
+        drop(a);
+        return;
+    }
     let h = core::ptr::from_ref(a.rcu_puts());
+    // SAFETY: `head` is a field of `*h`, kept alive by `a` -> `p` until the
+    // callback drops the counted reference.
+    let head = unsafe { &raw const (*h).head };
     // INVARIANT: leaked here, counted below
     let p = Arc::into_raw(a).cast::<()>();
-    // SAFETY: a field of the object (HasRcuPuts), kept by `p`
-    let puts = unsafe { &*h };
-    if puts.get() {
+    // SAFETY: a field of the object (HasRcuPuts), kept by `p`; no `&RcuPuts`
+    // reference is held across the handoff so a concurrent `rcuc/N` drop of
+    // the last reference cannot invalidate a live reference.
+    if unsafe { (*h).get() } {
         // SAFETY: the head is idle (`n` was 0: type invariant), a field
         // of the object kept by the counted references until the last
         // callback drops them; T is Send + Sync
-        unsafe { call_rcu(&puts.head, puts_cb::<T>, p) };
+        unsafe { call_rcu(head, puts_cb::<T>, p) };
     }
 }
 
@@ -1060,13 +1082,16 @@ pub fn put_rcu<T: HasRcuPuts + Send + Sync + 'static>(a: Arc<T>) {
 /// period after the head was queued.
 unsafe fn puts_cb<T: HasRcuPuts + Send + Sync + 'static>(p: *const ()) {
     let t = p.cast::<T>();
-    // SAFETY: a counted reference (the caller's) keeps it until the
-    // drop below
-    let puts = unsafe { &*t }.rcu_puts();
-    if puts.put() {
+    // SAFETY: a counted reference (the caller's) keeps `*t` live until the
+    // drop below; derive raw pointers before `put()` decrements `n`.
+    let puts = core::ptr::from_ref(unsafe { &*t }.rcu_puts());
+    // SAFETY: `head` is a field of `*puts`.
+    let head = unsafe { &raw const (*puts).head };
+    // SAFETY: `*puts` is live under our counted reference `t`.
+    if unsafe { (*puts).put() } {
         // SAFETY: references remain counted (leaked), so the object and
         // its head live until a later callback; the head is idle again
-        unsafe { call_rcu(&puts.head, puts_cb::<T>, p) };
+        unsafe { call_rcu(head, puts_cb::<T>, p) };
     }
     // SAFETY: one of the counted references (all clones of one Arc,
     // so which is fungible), taken back once
@@ -1144,7 +1169,7 @@ fn rcuc(cpu: u32) {
 /// Start `rcuc/N` on every CPU with a scheduler (Linux
 /// rcu_spawn_core_kthreads); callbacks queued before wait for it
 pub fn spawn_core_kthreads() {
-    for cpu in 0..crate::cpu::num_online_cpus() {
+    for (cpu, _) in RDP.for_each_possible() {
         if !crate::task::sched::cpu_has_scheduler(cpu) {
             continue;
         }
@@ -1248,7 +1273,7 @@ pub fn selftest() -> crate::selftest::TestResult {
     drop(cell.replace(b));
     let after = GP_SEQ.load(Ordering::Acquire);
     // Only our reference is left; with several CPUs a grace period ran
-    let gp_ok = ONLINE.snapshot().count() <= 1 || done(after, snap(before));
+    let gp_ok = ONLINE.snapshot_acquire().count() <= 1 || done(after, snap(before));
     if read_ok && Arc::strong_count(&a) == 1 && *cell.get() == 2 && gp_ok && callback_selftest() {
         Ok(())
     } else {
@@ -1366,5 +1391,46 @@ mod tests {
         assert_eq!(chain(c), [6]);
         assert!(l.head.is_null() && l.tail.is_null());
         assert_eq!((l.first_gp(), l.pending), (u64::MAX, 4));
+    }
+
+    /// In host unit tests (`!can_queue()`), `kfree_rcu` and `put_rcu` drop
+    /// their references immediately instead of leaking onto `RDP`.
+    #[test]
+    fn kfree_and_put_rcu_drop_immediately_without_queueing() {
+        struct HeadObj {
+            rcu: RcuHead,
+            dropped: Arc<AtomicBool>,
+        }
+        crate::rcu_head!(HeadObj, rcu);
+        impl Drop for HeadObj {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        struct PutsObj {
+            rcu: RcuPuts,
+            dropped: Arc<AtomicBool>,
+        }
+        crate::rcu_puts!(PutsObj, rcu);
+        impl Drop for PutsObj {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let d1 = Arc::new(AtomicBool::new(false));
+        kfree_rcu(Arc::new(HeadObj {
+            rcu: RcuHead::new(),
+            dropped: d1.clone(),
+        }));
+        assert!(d1.load(Ordering::Acquire));
+
+        let d2 = Arc::new(AtomicBool::new(false));
+        put_rcu(Arc::new(PutsObj {
+            rcu: RcuPuts::new(),
+            dropped: d2.clone(),
+        }));
+        assert!(d2.load(Ordering::Acquire));
     }
 }

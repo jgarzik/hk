@@ -6,6 +6,7 @@
 //! in `__ksymtab` via `export_symbol!`. All signatures are verified against
 //! `hk-abi` at compile time in `kernel/module/abi_check.rs`.
 
+use crate::util::kmem::TryReserveExt;
 pub(super) mod bdev;
 pub(super) mod blk;
 pub(super) mod chardev;
@@ -685,7 +686,7 @@ pub unsafe extern "C" fn hk_trace_register_system(
         return core::ptr::null_mut();
     }
     let mut names: Vec<&str> = Vec::new();
-    if names.try_reserve_exact(event_count).is_err() {
+    if names.ktry_reserve_exact(event_count).is_err() {
         return core::ptr::null_mut();
     }
     for i in 0..event_count {

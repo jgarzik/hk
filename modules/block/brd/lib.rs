@@ -10,6 +10,14 @@
 //! - `rd_size`: size of each RAM disk in KiB (default 8192 = 8 MiB)
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(
+    test,
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "module entrypoints are cfg(not(test))"
+    )
+)]
 
 extern crate alloc;
 

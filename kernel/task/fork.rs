@@ -191,7 +191,6 @@ enum PublishMode<'a> {
         trace: u32,
         child_init: bool,
         child_tidptr: u64,
-        io_thread: Option<crate::task::IoThreadFn>,
     },
 }
 
@@ -378,11 +377,11 @@ impl UnpublishedTask {
             self.publish_locked(&mut table, &mode)?;
         }
 
-        // Published in TASKLIST: disarm Drop unwind and install remaining
-        // resources (all infallible).
+        // Published in TASKLIST: disarm Drop unwind and finish post-publish
+        // resources that take locks outside TASKLIST (cgroup, pidfd, nproc).
         self.published = true;
         let task = self.task.take().expect("UnpublishedTask: missing task");
-        self.install_resources(&task);
+        self.install_post_publish_resources(&task);
         Self::finish_publish(&task, mode);
         Ok(task)
     }
@@ -402,7 +401,13 @@ impl UnpublishedTask {
         }
 
         // --- Point of no return: everything below is infallible ---
+        // Install per-task resources (fs, files, nsproxy, io_context) BEFORE
+        // making the task visible in `TASKLIST`, so concurrent /proc or
+        // signal/ptrace readers never observe a published task with missing
+        // resources. None of these fields are populated yet, so nothing is
+        // dropped under `TASKLIST`.
         let task = self.task().clone();
+        self.install_task_resources(&task);
         match mode {
             PublishMode::Idle { .. } => unreachable!(),
             PublishMode::Kthread => {
@@ -504,7 +509,9 @@ impl UnpublishedTask {
         }
     }
 
-    fn install_resources(&mut self, task: &TaskRef) {
+    /// Install task-owned resources under `task.task_lock()` before the task
+    /// is inserted into `TASKLIST`.
+    fn install_task_resources(&mut self, task: &TaskRef) {
         if let Some(fs) = self.fs.take() {
             fs.install(task);
         }
@@ -514,11 +521,16 @@ impl UnpublishedTask {
         if let Some(ns) = self.nsproxy.take() {
             crate::ns::init_task_ns(task, ns);
         }
-        if let Some(fc) = self.cgroup.take() {
-            fc.post_fork(task);
-        }
         if let Some(io) = self.io_context.take() {
             crate::block::ioprio::set_task_io_context(task, io);
+        }
+    }
+
+    /// Finish resources that must be committed after `TASKLIST` is dropped
+    /// (cgroup post-fork hooks, installing the reserved pidfd, keeping nproc).
+    fn install_post_publish_resources(&mut self, task: &TaskRef) {
+        if let Some(fc) = self.cgroup.take() {
+            fc.post_fork(task);
         }
         if let Some((fd, file)) = self.pidfd.take() {
             fd.install(file);
@@ -543,7 +555,6 @@ impl UnpublishedTask {
                 parent,
                 flags,
                 child_tidptr,
-                io_thread,
                 ..
             } => {
                 if flags & CLONE_THREAD != 0 {
@@ -554,9 +565,6 @@ impl UnpublishedTask {
                 }
                 install_clone_tid_ptrs(task, task.tid(), flags, child_tidptr);
                 parent.clear_flag(crate::task::pf::NPROC_EXCEEDED);
-                if let Some(f) = io_thread {
-                    init_io_worker_task(task, parent.tid(), f);
-                }
             }
         }
     }
@@ -1094,6 +1102,9 @@ fn copy_fork_resources(guard: &mut UnpublishedTask, config: &CloneConfig) -> Ker
             priv_state.clear_child_tid = config.child_tidptr;
         }
     }
+    if let Some(func) = config.io_thread.clone() {
+        init_io_worker_task(t, me.tid(), func);
+    }
     let delay = guard
         .delay
         .take()
@@ -1258,7 +1269,6 @@ fn copy_process(spec: CopySpec<'_>) -> KernelResult<TaskRef> {
             trace,
             child_init,
             child_tidptr: config.child_tidptr,
-            io_thread: config.io_thread.clone(),
         },
     };
     guard.publish(mode)
@@ -1413,16 +1423,16 @@ fn install_clone_tid_ptrs(child_task: &TaskRef, child_tid: Tid, flags: u64, chil
     }
 }
 
-/// Configure a `PF_IO_WORKER` child thread (blocked signals + comm name).
-fn init_io_worker_task(child_task: &TaskRef, current_tid: Tid, func: crate::task::IoThreadFn) {
+/// Configure a `PF_IO_WORKER` child thread (blocked signals + comm name)
+/// before publication so no concurrent ptrace or signal sender sees it
+/// unconfigured.
+fn init_io_worker_task(child_task: &mut Task, current_tid: Tid, func: crate::task::IoThreadFn) {
     child_task.io_thread.call_once(|| func);
     child_task.set_flag(crate::task::pf::IO_WORKER);
     let mut keep = crate::signal::SigSet::new();
     keep.add(crate::signal::SIGKILL);
     keep.add(crate::signal::SIGSTOP);
-    crate::signal::with_task_signal_state(child_task, |s| {
-        s.blocked = crate::signal::SigSet::from_bits(!keep.bits());
-    });
+    child_task.sig.get_mut().blocked = crate::signal::SigSet::from_bits(!keep.bits());
     let mut name = [0u8; 16];
     io_thread_name(&mut name, current_tid);
     child_task.task_lock().set_comm(name);
@@ -1649,7 +1659,7 @@ pub fn sys_vfork() -> KernelResult<i64> {
 pub fn sys_set_tid_address(tidptr: UserPtr<i32>) -> i64 {
     let me = current();
     me.with_private_mut(|p| p.clear_child_tid = tidptr.addr());
-    me.tid() as i64
+    i64::from(crate::task::pid::vnr(me.tid()))
 }
 
 // clone3 syscall - Modern extensible process/thread creation

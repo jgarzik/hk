@@ -38,6 +38,7 @@ pub fn run_tests() {
     test_fault_storm();
     test_shootdown_blocked_reader();
     test_kill_mmap_storm();
+    test_proc_pid_mem();
     test_remote_cow_race();
     test_regs_survive();
     test_thp_zap_split();
@@ -370,8 +371,61 @@ extern "C" fn cow_dropper(_: u64) -> ! {
     sys_exit(0)
 }
 
+/// `/proc/self/mem` read/write: `pread64`/`pwrite64` on RW and RO private
+/// mappings (`FOLL_FORCE`), and `-EIO` on unmapped addresses.
+fn test_proc_pid_mem() {
+    const EIO: i64 = -5;
+    let fd = sys_open(c"/proc/self/mem", O_RDWR, 0);
+    if fd < 0 {
+        verdict(b"PROC_PID_MEM", false, fd);
+        return;
+    }
+    let mut vm = Space::new();
+    let rw = vm.mmap(0, PAGE, RW, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    let ro = vm.mmap(0, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if rw < 0 || ro < 0 {
+        sys_close(fd as u64);
+        verdict(b"PROC_PID_MEM", false, -100);
+        return;
+    }
+    let rw = rw as u64;
+    let ro = ro as u64;
+    vm.put::<u64>(rw, 0x1122_3344_5566_7788);
+
+    let mut back = [0u8; 8];
+    let r1 = sys_pread64(fd as i32, &mut back, rw as i64);
+    let ok_read = r1 == 8 && u64::from_le_bytes(back) == 0x1122_3344_5566_7788;
+
+    let pat = 0xdead_beef_cafe_babeu64.to_le_bytes();
+    let w1 = sys_pwrite64(fd as i32, &pat, rw as i64);
+    let ok_write = w1 == 8 && vm.get::<u64>(rw) == 0xdead_beef_cafe_babe;
+
+    // Forced write into a PROT_READ private anonymous mapping (FOLL_FORCE)
+    let pat2 = 0x0123_4567_89ab_cdefu64.to_le_bytes();
+    let w2 = sys_pwrite64(fd as i32, &pat2, ro as i64);
+    let ok_ro = w2 == 8 && vm.get::<u64>(ro) == 0x0123_4567_89ab_cdef;
+
+    // Unmapped address returns -EIO (Linux mem_rw)
+    let r_unmapped = sys_pread64(fd as i32, &mut back, 0x1000);
+    let ok_eio = r_unmapped == EIO;
+
+    sys_close(fd as u64);
+    let step = if !ok_read {
+        1
+    } else if !ok_write {
+        2
+    } else if !ok_ro {
+        3
+    } else if !ok_eio {
+        4
+    } else {
+        0
+    };
+    verdict(b"PROC_PID_MEM", step == 0, step);
+}
+
 /// A file the process may only read, mapped private and writable:
-/// remote writes (process_vm_writev to itself, and on Linux pwrite to
+/// remote writes (process_vm_writev to itself, and pwrite to
 /// /proc/self/mem) racing MADV_DONTNEED of the page must only ever
 /// reach a private copy (CVE-2016-5195): the file stays unchanged
 fn test_remote_cow_race() {
@@ -416,6 +470,11 @@ fn cow_race_child() -> u64 {
     }
     let me = sys_getpid() as i32;
     let mem = sys_open(c"/proc/self/mem", O_RDWR, 0);
+    if mem < 0 {
+        COW_STOP.store(1, Ordering::Relaxed);
+        let _ = wait_thread(0);
+        return 5;
+    }
     let b = [b'B'; 8];
     for i in 0..2000u64 {
         let off = (i * 8) % PAGE;
@@ -426,13 +485,12 @@ fn cow_race_child() -> u64 {
         }];
         // SAFETY: the mapping at `a`, with no reference to it
         unsafe { sys_process_vm_writev(me, &local, &remote, 0) };
-        if mem >= 0 {
-            sys_pwrite64(mem as i32, &b, (a + off) as i64);
-        }
+        sys_pwrite64(mem as i32, &b, (a + off) as i64);
         if i % 8 == 0 {
             sys_sched_yield();
         }
     }
+    sys_close(mem as u64);
     COW_STOP.store(1, Ordering::Relaxed);
     if !wait_thread(0) {
         return 4;

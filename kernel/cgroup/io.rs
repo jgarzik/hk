@@ -15,6 +15,7 @@
 
 use crate::sync::Spinlock;
 use crate::util::kalloc::try_arc;
+use crate::util::kmem::TryReserveExt;
 use crate::util::rbtree::{RbTree, RbTreeNodeReservation};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -91,8 +92,7 @@ impl IoState {
         let mut n = self.devices.lock().len();
         loop {
             let mut v = Vec::new();
-            v.try_reserve_exact(n)
-                .map_err(|_| KernelError::OutOfMemory)?;
+            v.ktry_reserve_exact(n)?;
             let devices = self.devices.lock();
             if devices.len() <= n {
                 v.extend(devices.iter().map(|(&d, &m)| (d, m)));

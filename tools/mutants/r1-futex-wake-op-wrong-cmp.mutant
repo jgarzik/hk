@@ -1,0 +1,8 @@
+# Inverting FUTEX_OP_CMP_LT in WakeOp::matches silently breaks conditional
+# wakeups for FUTEX_WAKE_OP callers.
+scenario: host
+filter: task::futex::tests::wake_op_decode_apply_and_cmp
+fails: wake_op_decode_apply_and_cmp
+file: kernel/task/futex.rs
+replace:             FUTEX_OP_CMP_LT => old < self.cmparg,
+with:             FUTEX_OP_CMP_LT => old > self.cmparg,

@@ -6,6 +6,14 @@
 //! type-checked across module boundaries by `tools/genmodcrc.py`.
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(
+    test,
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "module entrypoints are cfg(not(test))"
+    )
+)]
 
 extern crate alloc;
 

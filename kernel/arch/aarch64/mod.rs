@@ -238,8 +238,12 @@ fn early_init() {
     // Select PSCI conduit (`smc` vs `hvc`) from DTB before SMP or power calls
     power::init();
 
-    // Initialize PL031 RTC (ensure it's enabled)
-    rtc::init();
+    // Initialize PL031 RTC from DTB (fallback to QEMU virt only without a DTB)
+    if let Some(base) = dtb::extract_pl031()
+        .or_else(|| (dtb::boot_phys() == 0).then_some(rtc::QEMU_VIRT_PL031_PHYS))
+    {
+        rtc::init(base);
+    }
 }
 
 // PlatformOps trait implementation (device tree)

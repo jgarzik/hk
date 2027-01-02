@@ -27,6 +27,7 @@
 //! starts over. Slot counts change under their slot's lock; receive reads
 //! them unlocked (Linux `hslot->count > 10`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -102,7 +103,7 @@ static UDP_TABLE: spin::Once<Table> = spin::Once::new();
 #[track_caller]
 fn slots<A: crate::util::hlist_nulls::NullsAdapter>(n: usize) -> Box<[Slot<A>]> {
     let mut v = Vec::new();
-    v.try_reserve_exact(n).expect("udp: hash table");
+    v.ktry_reserve_exact(n).expect("udp: hash table");
     for i in 0..n {
         v.push(Slot {
             head: NullsHead::new(i),

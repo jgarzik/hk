@@ -251,6 +251,55 @@ fn out_rsts() -> i64 {
     0
 }
 
+/// Slab pages (kB) held by cache `name` in `/proc/slabinfo`, or -1 if absent.
+/// Format: `<name> <active_objs> <num_objs> <objsize> <objperslab> <pagesperslab> : ... : slabdata <active_slabs> <num_slabs> <sharedavail>`
+fn slabinfo_cache_kb(name: &[u8]) -> i64 {
+    let mut buf = [0u8; 8192];
+    let n = read_file(c"/proc/slabinfo", &mut buf);
+    if n <= 0 {
+        return -1;
+    }
+    for line in buf[..n as usize].split(|&b| b == b'\n') {
+        let mut fields = line.split(|&b| b == b' ').filter(|f| !f.is_empty());
+        if fields.next() != Some(name) {
+            continue;
+        }
+        let mut pages_per_slab = 0i64;
+        let mut num_slabs = 0i64;
+        let mut seen_slabdata = false;
+        let mut after_slabdata = 0usize;
+        for (idx, f) in (1usize..).zip(fields) {
+            if idx == 5 {
+                pages_per_slab = parse_dec(f);
+            }
+            if seen_slabdata {
+                after_slabdata += 1;
+                if after_slabdata == 2 {
+                    num_slabs = parse_dec(f);
+                    break;
+                }
+            } else if f == b"slabdata" {
+                seen_slabdata = true;
+            }
+        }
+        return num_slabs * pages_per_slab * 4;
+    }
+    -1
+}
+
+fn parse_dec(tok: &[u8]) -> i64 {
+    tok.iter()
+        .fold(0i64, |a, &c| a * 10 + i64::from(c.wrapping_sub(b'0')))
+}
+
+/// Slab pages (kB) held by TIME_WAIT entries (`tw_sock_TCP` + `kmalloc-128`),
+/// isolating the measurement from unrelated caches under LOCKDEP/host load.
+fn tw_slab_kb() -> Option<i64> {
+    let tw = slabinfo_cache_kb(b"tw_sock_TCP");
+    let km = slabinfo_cache_kb(b"kmalloc-128");
+    (tw >= 0 && km >= 0).then_some(tw + km)
+}
+
 fn slab_time_wait() {
     const N: i64 = 2000;
     const BASE: u16 = 20000;
@@ -271,6 +320,7 @@ fn slab_time_wait() {
     // (sockets, skbs, files) have the slabs they keep, so the second half
     // grows by its entries
     let mut half = 0;
+    let mut half_tw = None;
     // When each batch of 100 began closing: on a loaded TCG host the
     // loop can outlast TIME_WAIT (60 s), and the oldest entries expire
     let mut batch = [0u64; (N / 100) as usize];
@@ -278,6 +328,7 @@ fn slab_time_wait() {
         if i == N / 2 {
             sleep_ms(200);
             half = meminfo(b"Slab:");
+            half_tw = tw_slab_kb();
         }
         if i % 100 == 0 {
             batch[(i / 100) as usize] = now_ms();
@@ -291,6 +342,8 @@ fn slab_time_wait() {
     sleep_ms(200);
     let tw = time_wait_count(BASE..BASE + N as u16);
     let grew = meminfo(b"Slab:") - half;
+    let tw_grew = half_tw.zip(tw_slab_kb()).map(|(a, b)| b - a);
+    let measured = tw_grew.unwrap_or(grew);
     let reset = out_rsts() - rsts;
     // Batches begun less than TIME_WAIT (minus slack) ago are all listed
     let t = now_ms();
@@ -298,9 +351,11 @@ fn slab_time_wait() {
     close(l);
     print(b"MEM_SLAB_TIME_WAIT: ");
     print_num(tw);
-    print(b" entries, Slab +");
+    print(b" entries, tw+k128 +");
+    print_num(measured);
+    print(b" kB (Slab +");
     print_num(grew);
-    print(b" kB in the second half, ");
+    print(b" kB) in the second half, ");
     print_num(reset);
     println(b" resets");
     if tw + reset < live {
@@ -311,5 +366,9 @@ fn slab_time_wait() {
         verdict_detail(b"MEM_SLAB_TIME_WAIT", true, 0);
         return;
     }
-    verdict_detail(b"MEM_SLAB_TIME_WAIT", grew * 1024 <= N / 2 * 1024, grew);
+    verdict_detail(
+        b"MEM_SLAB_TIME_WAIT",
+        measured * 1024 <= N / 2 * 1024,
+        measured,
+    );
 }

@@ -4,6 +4,7 @@
 //! DTB simple-framebuffer). Uses write-only dirty-row rendering (`con_scroll`
 //! returns `false`) to avoid slow reads from write-combining framebuffer memory.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::ptr::NonNull;
@@ -607,8 +608,7 @@ impl Consw for FbCon {
         let stride = width.div_ceil(8) as usize;
         let out_len = stride * (vpitch as usize) * (charcount as usize);
         let mut data = Vec::new();
-        data.try_reserve_exact(out_len)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        data.ktry_reserve_exact(out_len)?;
         data.resize(out_len, 0u8);
 
         let guard = self.state.lock();
@@ -659,9 +659,7 @@ impl Consw for FbCon {
         let glyph_in = stride * (font.vpitch as usize);
         let total = glyph_out * (font.charcount as usize);
         let mut packed = Vec::new();
-        packed
-            .try_reserve_exact(total)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        packed.ktry_reserve_exact(total)?;
         packed.resize(total, 0u8);
         for c in 0..font.charcount as usize {
             let src_off = c * glyph_in;

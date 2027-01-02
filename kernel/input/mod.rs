@@ -9,6 +9,7 @@
 //! - Designed so loadable `.ko` input drivers (`usbhid`, `atkbd`,
 //!   `virtio_input`) can construct and register `InputDev`s directly.
 
+use crate::util::kmem::TryReserveExt;
 pub mod codes;
 mod evdev;
 mod uinput;
@@ -193,8 +194,7 @@ const DEFAULT_REP_PERIOD_MS: u32 = 33;
 #[inline(never)]
 pub fn alloc_absinfo_box() -> Result<Box<[InputAbsInfo; ABS_CNT]>, KernelError> {
     let mut v = Vec::new();
-    v.try_reserve_exact(ABS_CNT)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    v.ktry_reserve_exact(ABS_CNT)?;
     v.resize(ABS_CNT, InputAbsInfo::default());
     v.into_boxed_slice()
         .try_into()
@@ -224,9 +224,7 @@ impl InputDev {
         };
         // Pre-allocate handle vector capacity so attach under `event_lock` never allocates.
         let mut handles = Vec::new();
-        handles
-            .try_reserve(8)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        handles.ktry_reserve(8)?;
 
         try_arc(Self {
             name: cfg.name,
@@ -558,7 +556,7 @@ pub fn input_register_handle(handle: &Arc<InputHandle>) -> Result<(), KernelErro
         let mut new_vec = Vec::new();
         let cur_cap = dev.event_lock.lock().handles.capacity();
         new_vec
-            .try_reserve(cur_cap.saturating_mul(2).max(8))
+            .ktry_reserve(cur_cap.saturating_mul(2).max(8))
             .map_err(|_| KernelError::OutOfMemory)?;
         let old_vec = {
             let mut st = dev.event_lock.lock();
@@ -709,7 +707,7 @@ fn format_modalias(id: &InputId, caps: &InputCaps) -> String {
 }
 
 fn push_env(env: &mut Vec<Vec<u8>>, s: String) {
-    if env.try_reserve(1).is_ok() {
+    if env.ktry_reserve(1).is_ok() {
         env.push(s.into_bytes());
     }
 }
@@ -872,9 +870,7 @@ pub fn input_register_device(dev: Arc<InputDev>) -> Result<(), KernelError> {
 
     let sysname = format!("input{}", idx);
     let sysfs_ref: crate::base::core::DevData = try_arc(InputSysfsRef(Arc::downgrade(&dev)))?;
-    reg.devices
-        .try_reserve(1)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    reg.devices.ktry_reserve(1)?;
     let attrs = |d: &Arc<Device>| populate_input_sysfs_attrs(&dev, d);
     let sdev = device_create(DeviceInfo {
         class: Some(input_class().clone()),
@@ -938,9 +934,7 @@ pub fn input_unregister_device(dev: &Arc<InputDev>) {
 /// (Linux `input_register_handler`).
 pub fn input_register_handler(handler: &'static dyn InputHandler) -> Result<(), KernelError> {
     let mut reg = INPUT_MUTEX.lock();
-    reg.handlers
-        .try_reserve(1)
-        .map_err(|_| KernelError::OutOfMemory)?;
+    reg.handlers.ktry_reserve(1)?;
     reg.handlers.push(handler);
     for dev in &reg.devices {
         if handler.match_dev(dev) {

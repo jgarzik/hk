@@ -244,11 +244,10 @@ enum Segment {
 #[cfg(test)]
 impl Drop for Segment {
     fn drop(&mut self) {
-        if let Self::Heap { ptr, len, .. } = *self {
-            let slice = core::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len);
-            // SAFETY: `ptr`/`len` came from `Box::into_raw` in `heap_seg` and are freed once here.
-            unsafe { drop(alloc::boxed::Box::from_raw(slice)) };
-        }
+        let Self::Heap { ptr, len, .. } = *self;
+        let slice = core::ptr::slice_from_raw_parts_mut(ptr.as_ptr(), len);
+        // SAFETY: `ptr`/`len` came from `Box::into_raw` in `heap_seg` and are freed once here.
+        unsafe { drop(alloc::boxed::Box::from_raw(slice)) };
     }
 }
 

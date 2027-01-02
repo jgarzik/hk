@@ -2402,7 +2402,7 @@ unsafe fn destroy_inode(i: *mut Inode) {
         // SAFETY: `i_rcu` is in the inode, whose memory nothing frees
         // before `i_callback` runs; `i_callback` only drops fields fit
         // for any context and frees the block
-        unsafe { crate::sync::rcu::call_rcu(&(*i).i_rcu, i_callback, p) };
+        unsafe { crate::sync::rcu::call_rcu(&raw const (*i).i_rcu, i_callback, p) };
     } else {
         // SAFETY: no reader can stand on it (host tests; early boot,
         // one CPU, no RCU yet)

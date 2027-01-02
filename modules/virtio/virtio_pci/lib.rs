@@ -6,6 +6,14 @@
 //! INTx interrupts, and registers `virtio<N>` devices on `virtio.ko`'s bus.
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(
+    test,
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "module entrypoints are cfg(not(test))"
+    )
+)]
 
 extern crate alloc;
 

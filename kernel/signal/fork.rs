@@ -41,6 +41,20 @@ pub struct ForkDelay {
 }
 
 impl ForkDelay {
+    /// Host-test helper: unlink and collect delayed signals under a caller-held
+    /// `SigGuard` (avoids depending on `current()`).
+    #[cfg(test)]
+    pub(super) fn take_locked(&mut self, g: &SigGuard<'_>) -> SigSet {
+        let Some(grp) = self.group.take() else {
+            return SigSet::EMPTY;
+        };
+        let mut gp = grp.shared(g);
+        let s = self.node.signal.get();
+        // SAFETY: `self.node` was linked on `gp.multiprocess` by `fork_signals_begin`.
+        unsafe { gp.multiprocess.remove(core::ptr::from_ref(&*self.node)) };
+        s
+    }
+
     /// The signals delayed so far, the node off the list (TASKLIST
     /// held for writing: the child's attach)
     fn take(&mut self) -> SigSet {
@@ -359,13 +373,16 @@ pub fn install_fork_signal(
             if delayed.any() {
                 let mut gp = f.signal.shared(&g);
                 gp.pending.signal = gp.pending.signal.union(&delayed);
-                child.set_sigpending(true);
             }
         }
         let c = crate::task::tasklist::task_ref(child);
         f.signal.threads.access_mut(table, &mut g).push_back(c);
         // Its own state, set up unseen, is the table's from now on
         child.sig.set_owner(&mut g, &f.sighand);
+        if !f.share_signal && delayed.any() {
+            let s = sig_of(child, &g);
+            super::recalc_sigpending_tsk(&g, child, &s);
+        }
         // CLONE_THREAD: inherit parent's seccomp mode/filter/no_new_privs
         // under the shared siglock as the child joins `signal.threads`,
         // serializing with any concurrent TSYNC (Linux copy_seccomp).

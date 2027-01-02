@@ -631,6 +631,11 @@ impl GlobalTaskTable {
         if let Some(i) = t.inner().access_mut(self).as_mut() {
             i.user_ns = None;
         }
+        // Snapshot atomic rusage counters before taking `siglock` without
+        // touching `alloc_lock` (`get_task_mm`): `doc/LOCKING.md` orders
+        // `alloc_lock -> siglock`, and `exit_mm` already folded `hiwater_rss`
+        // into `signal.maxrss`.
+        let rusage = crate::task::rusage::task_rusage_counters_no_mm(&t);
         // Off its group's thread list, its CPU time given to the group,
         // and its handlers gone, under its table's siglock (Linux
         // __exit_signal from release_task): a zombie keeps them until
@@ -641,6 +646,7 @@ impl GlobalTaskTable {
             self.unlink_thread(&t, &mut g);
             if let Some(s) = t.signal() {
                 s.add_dead_times(self, crate::task::sched::cputime::task_cputime(&t));
+                s.add_dead_rusage(self, rusage);
             }
             h.leave(&t, None, self, &g);
         }

@@ -1,6 +1,7 @@
 //! Resource usage, system info, and process CPU-time syscalls (`sysinfo`,
 //! `times`, `getrusage`)
 
+use crate::signal::RusageCounters;
 use crate::task::current::{current, current_pid};
 use crate::task::sched::{cputime, get_ticks};
 use crate::task::tasklist::task_count;
@@ -10,9 +11,64 @@ use crate::time::uapi::LinuxTimeval;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
 use crate::util::pod::FromBytes;
+use core::sync::atomic::Ordering;
 
-/// User and system time, ns
-pub type Times = (u64, u64);
+/// Snapshot of a single task's lock-free atomic rusage counters (faults,
+/// block I/O, context switches) with `maxrss = 0`.
+///
+/// Safe when `t`'s `Mm` is already torn down or when `alloc_lock` must not be
+/// taken (for example, around `siglock` in `tasklist::unhash`).
+pub fn task_rusage_counters_no_mm(t: &Task) -> RusageCounters {
+    RusageCounters {
+        min_flt: t.min_flt.load(Ordering::Relaxed),
+        maj_flt: t.maj_flt.load(Ordering::Relaxed),
+        inblock: t.inblock.load(Ordering::Relaxed),
+        oublock: t.oublock.load(Ordering::Relaxed),
+        nvcsw: t.nvcsw.load(Ordering::Relaxed),
+        nivcsw: t.nivcsw.load(Ordering::Relaxed),
+        maxrss: 0,
+    }
+}
+
+/// Snapshot of a single task's non-time rusage counters (faults, block I/O,
+/// context switches, and its `Mm`'s peak RSS if still attached).
+pub fn task_rusage_counters(t: &Task) -> RusageCounters {
+    let mut c = task_rusage_counters_no_mm(t);
+    c.maxrss = crate::mm::get_task_mm(t).map_or(0, |m| m.hiwater_rss());
+    c
+}
+
+/// Convert raw CPU times (ns) and [`RusageCounters`] into a Linux `Rusage`
+/// (`ru_maxrss` is reported in KiB, matching Linux `maxrss << (PAGE_SHIFT - 10)`).
+pub fn rusage_from((utime_ns, stime_ns): (u64, u64), c: RusageCounters) -> Rusage {
+    const KB_PER_PAGE: u64 = crate::mm::PAGE_SIZE / 1024;
+    Rusage {
+        ru_utime: LinuxTimeval::from_ns(utime_ns),
+        ru_stime: LinuxTimeval::from_ns(stime_ns),
+        ru_maxrss: c.maxrss.saturating_mul(KB_PER_PAGE) as i64,
+        ru_minflt: c.min_flt as i64,
+        ru_majflt: c.maj_flt as i64,
+        ru_inblock: c.inblock as i64,
+        ru_oublock: c.oublock as i64,
+        ru_nvcsw: c.nvcsw as i64,
+        ru_nivcsw: c.nivcsw as i64,
+        ..Rusage::default()
+    }
+}
+
+/// Aggregate non-time rusage counters for process `pid` (dead threads + all
+/// live threads + peak RSS), `TASKLIST` held.
+pub fn group_rusage_counters(
+    table: &GlobalTaskTable,
+    pid: Pid,
+    sig: Option<&crate::signal::SignalStruct>,
+) -> RusageCounters {
+    let mut c = sig.map_or_default(|s| s.dead_rusage(table));
+    for t in table.threads(pid) {
+        c.accumulate(task_rusage_counters(t.task));
+    }
+    c
+}
 
 /// Task `t`'s (utime_ns, stime_ns), adjusted (Linux
 /// task_cputime_adjusted); (0, 0) once it is reaped
@@ -31,14 +87,22 @@ fn get_process_times(pid: Pid) -> (u64, u64) {
     cputime::thread_group_cputime_adjusted(&table, pid)
 }
 
-/// Process `pid`'s user and system time with its reaped children's,
-/// TASKLIST held (Linux getrusage(p, RUSAGE_BOTH): a wait's rusage for a
-/// stopped, continued or ptrace-stopped child, wait_task_stopped and
-/// wait_task_continued)
-pub fn rusage_both(table: &GlobalTaskTable, pid: Pid) -> Times {
+/// Process `pid`'s times and counters with its reaped children's, `TASKLIST`
+/// held (Linux `getrusage(p, RUSAGE_BOTH)` for `wait4` / `waitid`).
+pub fn rusage_both_raw(table: &GlobalTaskTable, pid: Pid) -> ((u64, u64), RusageCounters) {
     let ((u, s), sig) = cputime::group_adjusted(table, pid);
-    let (cu, cs) = sig.map_or((0, 0), |g| g.child_times(table));
-    (u.saturating_add(cu), s.saturating_add(cs))
+    let mut c = group_rusage_counters(table, pid, sig.as_deref());
+    let (cu, cs) = sig.as_ref().map_or((0, 0), |g| g.child_times(table));
+    if let Some(g) = &sig {
+        c.accumulate(g.child_rusage(table));
+    }
+    ((u.saturating_add(cu), s.saturating_add(cs)), c)
+}
+
+/// Process `pid`'s full `Rusage` with its reaped children's, `TASKLIST` held.
+pub fn rusage_both(table: &GlobalTaskTable, pid: Pid) -> Rusage {
+    let (times, counters) = rusage_both_raw(table, pid);
+    rusage_from(times, counters)
 }
 
 /// The calling process's children's CPU time (cutime, cstime)
@@ -135,9 +199,9 @@ pub struct Rusage {
     pub ru_majflt: i64,
     /// Swaps (unused)
     pub ru_nswap: i64,
-    /// Block input operations (0: BUGS.md, getrusage gaps)
+    /// Block input operations (512-byte sectors)
     pub ru_inblock: i64,
-    /// Block output operations (0: BUGS.md, getrusage gaps)
+    /// Block output operations (512-byte sectors)
     pub ru_oublock: i64,
     /// IPC messages sent (unused)
     pub ru_msgsnd: i64,
@@ -219,17 +283,9 @@ pub fn sys_sysinfo(info_ptr: UserPtr<SysInfo>) -> KernelResult<()> {
     Ok(())
 }
 
-/// Write a `struct rusage` holding the given CPU times to user space.
-///
-/// Used by waitid()/wait4() to report a reaped child's resource usage.
-/// Fields other than utime/stime are not tracked and are zeroed.
-pub fn put_rusage_times(usage: UserPtr<Rusage>, utime_ns: u64, stime_ns: u64) -> KernelResult<()> {
-    let r = Rusage {
-        ru_utime: LinuxTimeval::from_ns(utime_ns),
-        ru_stime: LinuxTimeval::from_ns(stime_ns),
-        ..Rusage::default()
-    };
-    Ok(usage.write(&r)?)
+/// Write `r` to user space (used by `wait4` / `waitid`).
+pub fn put_rusage(usage: UserPtr<Rusage>, r: &Rusage) -> KernelResult<()> {
+    Ok(usage.write(r)?)
 }
 
 /// struct tms (Linux include/uapi/linux/times.h), in clock ticks
@@ -271,41 +327,37 @@ pub fn sys_times(buf: UserPtr<Tms>) -> KernelResult<i64> {
 
 /// sys_getrusage - resource usage of the calling thread (RUSAGE_THREAD),
 /// its process (RUSAGE_SELF) or its reaped children (RUSAGE_CHILDREN);
-/// EINVAL for another `who`
-///
-/// Only utime and stime are filled; the other fields are 0 (BUGS.md,
-/// getrusage gaps).
+/// EINVAL for another `who`.
 pub fn sys_getrusage(who: i32, usage_ptr: UserPtr<Rusage>) -> KernelResult<()> {
     use crate::uaccess::put_user;
 
     let usage = match who {
         RUSAGE_THREAD => {
-            // RUSAGE_THREAD: return current thread's stats only
-            let (utime_ns, stime_ns) = get_task_times(&current());
-            Rusage {
-                ru_utime: LinuxTimeval::from_ns(utime_ns),
-                ru_stime: LinuxTimeval::from_ns(stime_ns),
-                ..Rusage::default()
+            let me = current();
+            let times = get_task_times(&me);
+            let mut c = task_rusage_counters(&me);
+            // Linux getrusage(RUSAGE_THREAD) reports the group's peak RSS.
+            if let Some(sig) = me.signal() {
+                c.maxrss = c.maxrss.max(sig.maxrss());
             }
+            rusage_from(times, c)
         }
         RUSAGE_SELF => {
-            // RUSAGE_SELF: return aggregate stats for all threads in process
             let pid = current_pid();
-            let (utime_ns, stime_ns) = get_process_times(pid);
-            Rusage {
-                ru_utime: LinuxTimeval::from_ns(utime_ns),
-                ru_stime: LinuxTimeval::from_ns(stime_ns),
-                ..Rusage::default()
-            }
+            let table = TASKLIST.read();
+            let (times, sig) = cputime::group_adjusted(&table, pid);
+            let c = group_rusage_counters(&table, pid, sig.as_deref());
+            rusage_from(times, c)
         }
         RUSAGE_CHILDREN => {
-            // Reaped children and theirs (Linux signal->cutime/cstime)
-            let (utime_ns, stime_ns) = children_times();
-            Rusage {
-                ru_utime: LinuxTimeval::from_ns(utime_ns),
-                ru_stime: LinuxTimeval::from_ns(stime_ns),
-                ..Rusage::default()
-            }
+            let table = TASKLIST.read();
+            let (times, c) = table
+                .view(&current())
+                .and_then(|t| t.task.signal().cloned())
+                .map_or(((0, 0), RusageCounters::default()), |s| {
+                    (s.child_times(&table), s.child_rusage(&table))
+                });
+            rusage_from(times, c)
         }
         _ => return Err(KernelError::InvalidArgument),
     };

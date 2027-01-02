@@ -11,6 +11,7 @@
 //! above the identity-mapped region. We use ioremap to map tables before
 //! accessing them.
 
+use crate::util::kmem::TryReserveExt;
 pub(super) mod aml;
 mod crs;
 pub(super) mod hw;
@@ -754,7 +755,7 @@ fn copy_aml_body(phys: u64, sig: &[u8; 4]) -> Option<Vec<u8>> {
         // SAFETY: `map_acpi_table` mapped `len` bytes of firmware table memory
         let body = unsafe { core::slice::from_raw_parts(ptr.add(hdr), len - hdr) };
         let mut v = Vec::new();
-        v.try_reserve_exact(body.len()).is_ok().then(|| {
+        v.ktry_reserve_exact(body.len()).is_ok().then(|| {
             v.extend_from_slice(body);
             v
         })

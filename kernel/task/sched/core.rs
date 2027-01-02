@@ -244,7 +244,10 @@ impl CpuRunQueue {
         // SAFETY: the rq owns the `Arc::into_raw` reference `p`; it is on no list
         let t = unsafe { &*p };
         // SAFETY: as above; `p` keeps the scheduler's `Arc::into_raw` provenance
-        unsafe { self.queue().push(p, t.se.class(), t.se.rt_priority(), head) };
+        unsafe {
+            self.queue()
+                .push(p, t.se.eff_class(), t.se.eff_rt_priority(), head)
+        };
     }
 
     /// Put the task switched away from back: an rt task preempted
@@ -254,7 +257,7 @@ impl CpuRunQueue {
         // SAFETY: the rq owns the `Arc::into_raw` reference `p`
         let t = unsafe { &*p };
         let expired = self.take_requeue_tail(t);
-        self.enqueue_at(p, preempted && t.se.class() == Class::Rt && !expired);
+        self.enqueue_at(p, preempted && t.se.eff_class() == Class::Rt && !expired);
     }
 
     /// Whether preempted `p` goes to the tail (its slice ran out),
@@ -267,7 +270,10 @@ impl CpuRunQueue {
     /// stored `Arc::into_raw` pointer
     fn dequeue(&mut self, p: &Task) -> *const Task {
         // SAFETY: queued, so on its class's list of this run queue
-        unsafe { self.queue().remove(p, p.se.class(), p.se.rt_priority()) }
+        unsafe {
+            self.queue()
+                .remove(p, p.se.eff_class(), p.se.eff_rt_priority())
+        }
     }
 
     /// Make `p` runnable (Linux ttwu_do_activate): Running, and queued
@@ -300,12 +306,14 @@ impl CpuRunQueue {
         let Some(curr) = (unsafe { self.curr.as_ref() }) else {
             return;
         };
-        let (pc, cc) = (p.se.class(), curr.se.class());
+        let (pc, cc) = (p.se.eff_class(), curr.se.eff_class());
         // Throttling swaps rt and fair's order
         let throttled = pc.max(cc) == Class::Fair && pc.min(cc) == Class::Rt && self.rt_throttled();
         if self.curr_is_idle()
             || (pc < cc) != throttled
-            || (pc == Class::Rt && cc == Class::Rt && p.se.rt_priority() > curr.se.rt_priority())
+            || (pc == Class::Rt
+                && cc == Class::Rt
+                && p.se.eff_rt_priority() > curr.se.eff_rt_priority())
             || (pc == Class::Fair && cc == Class::Fair && self.fair_wakeup_preempts(p, curr))
         {
             self.resched_curr();
@@ -408,7 +416,7 @@ impl CpuRunQueue {
         }
         let mut e = self.ent(curr);
         let delta = entity::update_se(curr, &mut e, now);
-        let out = match curr.se.class() {
+        let out = match curr.se.eff_class() {
             Class::Fair if delta != 0 => super::fair::update_curr(&curr.se, &mut e, delta),
             Class::Rt if delta != 0 => {
                 self.rt_bw.charge(now, delta);
@@ -439,7 +447,7 @@ impl CpuRunQueue {
     fn curr_fair(&self) -> Option<&Task> {
         // SAFETY: the running task, kept alive by this run queue
         unsafe { self.curr.as_ref() }
-            .filter(|c| !self.curr_is_idle() && c.se.class() == Class::Fair && c.se.on_rq())
+            .filter(|c| !self.curr_is_idle() && c.se.eff_class() == Class::Fair && c.se.on_rq())
     }
 
     /// The fair tasks competing here: the queued ones, plus the running
@@ -479,8 +487,16 @@ impl CpuRunQueue {
     /// Place fair `p`, joining this run queue, by its lag (Linux
     /// place_entity; `initial`: a new task)
     fn place_fair(&mut self, p: &Task, initial: bool) {
-        if p.se.class() == Class::Fair {
-            let (avg, load) = (self.fair_avg(true), self.fair_load(true));
+        self.place_fair_with_curr(p, initial, true);
+    }
+
+    /// Place fair `p` using `fair_avg(with_curr)` / `fair_load(with_curr)`.
+    /// Pass `with_curr = false` when `p` itself is currently running and
+    /// transitioning into the fair class so its stale `vruntime` does not
+    /// skew the average.
+    fn place_fair_with_curr(&mut self, p: &Task, initial: bool, with_curr: bool) {
+        if p.se.eff_class() == Class::Fair {
+            let (avg, load) = (self.fair_avg(with_curr), self.fair_load(with_curr));
             self.with_ent(p, |e| super::fair::place(&p.se, e, avg, load, initial));
         }
     }
@@ -495,7 +511,7 @@ impl CpuRunQueue {
     /// `save_lag` against the average `avg`, measured before `p` left
     /// its list
     fn save_lag_at(&mut self, p: &Task, avg: u64) {
-        if p.se.class() == Class::Fair {
+        if p.se.eff_class() == Class::Fair {
             self.with_ent(p, |e| super::fair::save_lag(&p.se, e, avg));
         }
     }
@@ -1192,22 +1208,19 @@ pub fn sched_cpu_update(cpu: u32) {
     }
 }
 
-/// Linux p->prio: 99 - rt_priority for an rt task, else static_prio
+/// Linux p->prio: effective priority accounting for any PI boost
 /// (lower is more important)
 fn prio(se: &entity::SchedEntity) -> i32 {
-    match se.class() {
-        Class::Rt | Class::Stop => 99 - i32::from(se.rt_priority()),
-        _ => i32::from(se.static_prio()),
-    }
+    i32::from(se.eff_prio())
 }
 
 /// How important `p` is to keep running, for rt placement (Linux
 /// cpupri): idle 0, fair 1, rt 2 + its priority, stop above all
 fn rank(p: &Task) -> u32 {
-    match p.se.class() {
+    match p.se.eff_class() {
         Class::Idle => 0,
         Class::Fair => 1,
-        Class::Rt => 2 + u32::from(p.se.rt_priority()),
+        Class::Rt => 2 + u32::from(p.se.eff_rt_priority()),
         Class::Stop => 200,
     }
 }
@@ -1245,7 +1258,7 @@ fn select_task_rq(p: &Task, why: Placement) -> u32 {
     if allowed.is_empty() {
         return prev;
     }
-    if p.se.class() == Class::Rt && why == Placement::Wake {
+    if p.se.eff_class() == Class::Rt && why == Placement::Wake {
         return select_task_rq_rt(p, &allowed, prev);
     }
     match why {
@@ -1633,7 +1646,7 @@ pub(crate) fn account_tick(from_user: bool) {
     let me = current();
     super::cputime::account_process_tick(&me, from_user);
     if let Some(s) = this_rq() {
-        let ctr = if me.se.class() == Class::Idle {
+        let ctr = if me.se.eff_class() == Class::Idle {
             &s.idle_ticks
         } else if from_user {
             &s.user_ticks
@@ -1657,7 +1670,7 @@ pub fn scheduler_tick() {
     // the CPU's rt runtime (`rt_tick`, `rt_period_tick`)
     let me = current();
     let now = crate::time::monotonic_ns();
-    let resched = match me.se.class() {
+    let resched = match me.se.eff_class() {
         Class::Stop => false,
         // Under the rq lock (Linux scheduler_tick -> task_tick_rt)
         Class::Rt => this_rq().is_some_and(|s| {
@@ -1705,9 +1718,14 @@ pub fn sleep_until(
             set_current_state(SleepState::Running);
             return Ok(());
         }
-        if interruptible && crate::signal::signal_pending_run_work() {
+        if interruptible && crate::signal::signal_pending() {
             set_current_state(SleepState::Running);
-            return Err(deadline - now);
+            if crate::signal::signal_pending_run_work() {
+                return Err(deadline - now);
+            }
+            // Only TIF_NOTIFY_SIGNAL task_work ran; loop back to restore
+            // SleepState::Interruptible and re-check the deadline.
+            continue;
         }
         if this_rq().is_none() || current_tid() == 0 {
             set_current_state(SleepState::Running);
@@ -1833,7 +1851,7 @@ fn yield_cpu(preempted: bool) -> bool {
     me.se.set_state(RUNNING);
     if !rq.curr_is_idle() {
         rq.update_curr(crate::time::monotonic_ns());
-        if me.se.class() == Class::Fair && !preempted {
+        if me.se.eff_class() == Class::Fair && !preempted {
             rq.with_ent(&me, |e| super::fair::yield_task(&me.se, e));
         }
         rq.enqueue_prev(curr, preempted);
@@ -2032,7 +2050,53 @@ pub fn set_task_nice(t: &Task, nice: i32) -> KernelResult<()> {
 /// may preempt; the running one reschedules, so the next pick sees the
 /// change
 fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
-    let _pi = p.pi_lock.lock();
+    let pi_blocked = {
+        let pi = p.pi_lock.lock();
+        let top = pi.top_prio();
+        change_class_locked(p, &pi, |se| {
+            f(se);
+            // Re-clamp active PI boost against the updated `normal_prio` so
+            // lowering priority while holding a contended RtMutex never drops
+            // below its highest-priority waiter.
+            let clamped = if top < se.normal_prio() {
+                top
+            } else {
+                entity::NO_PI_BOOST
+            };
+            se.set_pi_prio(clamped);
+        });
+        pi.is_blocked()
+    };
+    if pi_blocked {
+        crate::sync::rtmutex::rt_mutex_adjust_pi(p);
+    }
+}
+
+/// Apply priority-inheritance boost `new_pi_prio` (or `NO_PI_BOOST` to clear)
+/// to `p` while the caller ALREADY holds `p.pi_lock` (Linux `rt_mutex_setprio`).
+pub fn rt_mutex_setprio_locked(
+    p: &Task,
+    pi: &crate::sync::IrqSpinlockGuard<'_, crate::sync::rtmutex::TaskPiState>,
+    new_pi_prio: u8,
+) {
+    let clamped = if new_pi_prio < p.se.normal_prio() {
+        new_pi_prio
+    } else {
+        entity::NO_PI_BOOST
+    };
+    if p.se.pi_prio() == clamped {
+        return;
+    }
+    change_class_locked(p, pi, |se| se.set_pi_prio(clamped));
+}
+
+/// Common implementation of `change_class` and `rt_mutex_setprio_locked`
+/// with `p.pi_lock` already held (`p.pi_lock -> rq.lock`).
+fn change_class_locked(
+    p: &Task,
+    _pi: &crate::sync::IrqSpinlockGuard<'_, crate::sync::rtmutex::TaskPiState>,
+    f: impl FnOnce(&entity::SchedEntity),
+) {
     if !cpu_has_scheduler(p.cpu()) {
         f(&p.se);
         return;
@@ -2041,22 +2105,29 @@ fn change_class(p: &Task, f: impl FnOnce(&entity::SchedEntity)) {
     let pp = core::ptr::from_ref::<Task>(p);
     let running = core::ptr::eq(rq.curr, pp);
     let queued = p.se.on_rq() && !running && !core::ptr::eq(rq.idle, pp);
-    let (old, old_rt, old_prio) = (p.se.class(), p.se.rt_priority(), prio(&p.se));
+    let (old, old_rt, old_prio) = (p.se.eff_class(), p.se.eff_rt_priority(), prio(&p.se));
+    if running {
+        // Account runtime spent under the previous class/weight before
+        // changing parameters (Linux __sched_setscheduler / set_user_nice).
+        rq.update_curr(crate::time::monotonic_ns());
+    }
     f(&p.se);
-    let new_prio = prio(&p.se);
-    // An rt task whose priority stays keeps its place (sched(7); Linux
+    let (new_class, new_prio) = (p.se.eff_class(), prio(&p.se));
+    // An rt task whose effective priority stays keeps its place (sched(7); Linux
     // set_user_nice leaves an rt task's queue position alone)
-    if old == Class::Rt && p.se.class() == Class::Rt && old_prio == new_prio {
+    if old == Class::Rt && new_class == Class::Rt && old_prio == new_prio {
         return;
     }
     let raw = queued.then(|| {
-        // SAFETY: queued on the list of its old class and priority
+        // SAFETY: queued on the list of its old effective class and priority
         unsafe { rq.queue().remove(p, old, old_rt) }
     });
-    // Into the fair class: placed at the average (Linux switched_to_fair)
-    if old != Class::Fair && p.se.class() == Class::Fair {
+    // Into the fair class: placed at the average (Linux switched_to_fair),
+    // excluding `p` itself when running so its stale vruntime cannot drag
+    // down the average.
+    if old != Class::Fair && new_class == Class::Fair {
         rq.with_ent(p, |e| e.vlag = 0);
-        rq.place_fair(p, false);
+        rq.place_fair_with_curr(p, false, !running);
     }
     if let Some(raw) = raw {
         // Lowered: the head of its new level, else the tail (Linux

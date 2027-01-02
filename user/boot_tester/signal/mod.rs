@@ -22,3 +22,9 @@ pub fn tracing() {
     jobctl::run_tests();
     orphan_pgrp::run_tests();
 }
+
+/// Fast Ring 1 signal & ptrace subset for `hk.r1_test`.
+pub fn r1_tests() {
+    delivery::run_tests();
+    ptrace::r1_tests();
+}

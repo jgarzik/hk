@@ -692,7 +692,7 @@ pub fn sleep_until_woken(
                 let me = crate::task::current::current();
                 if me.has_tif(crate::task::tif::NOTIFY_SIGNAL) && !me.sigpending() {
                     set_current_state(SleepState::Running);
-                    crate::task::task_work::task_work_run();
+                    crate::task::task_work::task_work_run_signal();
                     continue;
                 }
                 if me.sigpending() {

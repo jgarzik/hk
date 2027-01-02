@@ -78,6 +78,61 @@ crate::pod!(UserRegsStruct {
 /// The register block PTRACE_GETREGS / PTRACE_SETREGS copy
 pub type UserRegs = UserRegsStruct;
 
+/// x86-64 `struct user_fpregs_struct` (512-byte FXSAVE image, Linux
+/// `arch/x86/include/uapi/asm/user_64.h`), used by `PTRACE_GETFPREGS` /
+/// `PTRACE_SETFPREGS` and `PTRACE_GETREGSET` / `PTRACE_SETREGSET` (`NT_PRFPREG`).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UserFpRegs {
+    pub data: [u8; super::fpu::FXSAVE_SIZE],
+}
+crate::pod!(UserFpRegs { data });
+
+const _: () = assert!(core::mem::size_of::<UserFpRegs>() == 512);
+
+/// x86-64 supports legacy `PTRACE_GETFPREGS` / `PTRACE_SETFPREGS`.
+pub const SUPPORTS_LEGACY_FPREGS: bool = true;
+
+/// `NT_PRFPREG` regset word size (`sizeof(long)` on x86-64, Linux `REGSET_FP`).
+pub const FPREG_ALIGN: u64 = core::mem::size_of::<u64>() as u64;
+
+/// x86-64 `xfpregs_set` requires the full 512-byte FXSAVE image so `MXCSR` is
+/// always validated.
+pub const FPREG_SET_FULL_ONLY: bool = true;
+
+/// Read the 512-byte FXSAVE legacy FP/SIMD state of stopped tracee `t`.
+pub fn get_fp_regs(t: &Task) -> KernelResult<UserFpRegs> {
+    with_stopped_regs(t, |_| {
+        let mut out = [0u8; super::fpu::FXSAVE_SIZE];
+        // SAFETY: `t` is frozen in ptrace stop off every CPU (`with_stopped_regs`
+        // + `ThreadStruct` invariant).
+        let src = unsafe { &(*t.thread.fpu_ptr()).0 };
+        out.copy_from_slice(&src[..super::fpu::FXSAVE_SIZE]);
+        UserFpRegs { data: out }
+    })
+}
+
+/// Validate and write a 512-byte FXSAVE legacy FP/SIMD state into stopped
+/// tracee `t` (rejecting reserved `MXCSR` bits with `EINVAL`).
+pub fn set_fp_regs(t: &Task, regs: &UserFpRegs) -> KernelResult<()> {
+    with_stopped_regs(t, |_| {
+        // SAFETY: `t` is frozen in ptrace stop off every CPU (`with_stopped_regs`
+        // + `ThreadStruct` invariant).
+        let dst = unsafe { &mut *t.thread.fpu_ptr() };
+        super::fpu::write_legacy_fp(dst, &regs.data)
+    })?
+}
+
+/// Arch-specific `PTRACE_GETREGSET` / `PTRACE_SETREGSET` dispatch (none on x86-64).
+pub fn regset_arch(
+    _t: &Task,
+    _set: bool,
+    _kind: u64,
+    _iov: &mut crate::fs::iov::IoVec,
+) -> KernelResult<Option<()>> {
+    Ok(None)
+}
+
 // Register access functions
 
 /// All general-purpose registers of tracee `t`, from its pt_regs, held
@@ -107,8 +162,8 @@ pub fn get_user_regs(t: &Task) -> KernelResult<UserRegsStruct> {
         ss: tf.ss,
         fs_base: t.thread.fsbase(),
         gs_base: t.thread.gsbase(),
-        ds: 0x2b,
-        es: 0x2b,
+        ds: u64::from(super::cpu::USER_DATA_SELECTOR),
+        es: u64::from(super::cpu::USER_DATA_SELECTOR),
         fs: 0,
         gs: 0,
     })
@@ -162,14 +217,14 @@ fn put_regs(t: &Task, tf: &mut crate::task::ptrace::PtRegs, regs: &UserRegsStruc
 
 /// Sanitize RFLAGS to prevent setting dangerous flags.
 ///
-/// Only allow user-modifiable flags: CF, PF, AF, ZF, SF, OF, DF.
-/// Preserve IF (interrupts must stay enabled).
+/// Allow user/tracer-modifiable flags (Linux `FIX_EFLAGS`): CF, PF, AF, ZF,
+/// SF, TF, DF, OF, RF, AC. Preserve IF (interrupts must stay enabled).
 fn sanitize_rflags(rflags: u64) -> u64 {
-    const USER_FLAGS: u64 = 0x0cd5; // CF, PF, AF, ZF, SF, DF, OF
+    const USER_FLAGS: u64 = 0x5_0dd5; // CF, PF, AF, ZF, SF, TF, DF, OF, RF, AC
     const IF_FLAG: u64 = 0x200; // Interrupt flag (must stay set)
 
-    // Keep only user-modifiable flags, ensure IF is set
-    (rflags & USER_FLAGS) | IF_FLAG | 0x2 // Bit 1 is always set
+    // Keep only user/tracer-modifiable flags, ensure IF and reserved bit 1 are set
+    (rflags & USER_FLAGS) | IF_FLAG | 0x2
 }
 
 // Single-step support
@@ -194,3 +249,22 @@ pub fn disable_single_step(t: &Task) -> KernelResult<()> {
 /// ret_to_user's enable_step_tsk): nothing here, TF lives in RFLAGS
 #[inline]
 pub fn exit_to_user() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_rflags_preserves_tf_rf_ac_and_strips_privileged() {
+        let tf = 0x100;
+        let rf = 0x1_0000;
+        let ac = 0x4_0000;
+        let iopl = 0x3000;
+        let nt = 0x4000;
+        let vm = 0x2_0000;
+        let out = sanitize_rflags(tf | rf | ac | iopl | nt | vm | 0x0cd5);
+        assert_eq!(out & (tf | rf | ac), tf | rf | ac);
+        assert_eq!(out & (iopl | nt | vm), 0);
+        assert_eq!(out & 0x202, 0x202);
+    }
+}

@@ -14,6 +14,7 @@
 //!   kernel by growing it from an untrusted length.
 
 use alloc::collections::VecDeque;
+use alloc::string::String;
 use alloc::vec::Vec;
 
 use crate::util::error::KernelError;
@@ -61,6 +62,10 @@ pub fn try_vec<T: Clone>(n: usize, v: T) -> Result<Vec<T>, KernelError> {
         inject()?;
     }
     let mut x = Vec::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+    )]
     reserved(|| x.try_reserve_exact(n))?;
     x.resize(n, v);
     Ok(x)
@@ -74,6 +79,10 @@ pub fn try_vec_with<T>(n: usize, f: impl FnMut() -> T) -> Result<Vec<T>, KernelE
         inject()?;
     }
     let mut x = Vec::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+    )]
     reserved(|| x.try_reserve_exact(n))?;
     x.resize_with(n, f);
     Ok(x)
@@ -82,11 +91,123 @@ pub fn try_vec_with<T>(n: usize, f: impl FnMut() -> T) -> Result<Vec<T>, KernelE
 /// Room in `v` for `extra` more items (exactly), or ENOMEM if that is
 /// over [`MAX_KMALLOC`] or the heap cannot provide it (`v` unchanged)
 pub fn try_reserve<T>(v: &mut Vec<T>, extra: usize) -> Result<(), KernelError> {
-    fits::<T>(v.len().checked_add(extra).ok_or(KernelError::OutOfMemory)?)?;
-    if extra > 0 && core::mem::size_of::<T>() > 0 {
-        inject()?;
+    v.ktry_reserve_exact(extra)
+}
+
+/// Fallible reservation routed through `kalloc::may_fail` (`pf::KMALLOC_MAYFAIL`),
+/// `MAX_KMALLOC`, and `failslab` fault injection.
+///
+/// Direct `Vec`/`VecDeque`/`String` `.try_reserve*` calls bypass
+/// `pf::KMALLOC_MAYFAIL`, causing the global allocator to wait (`Gfp::NOFAIL`)
+/// instead of returning `ENOMEM`; `kernel/clippy.toml` enforces using this trait.
+pub trait TryReserveExt {
+    /// Reserve room for at least `additional` more elements (amortized growth).
+    fn ktry_reserve(&mut self, additional: usize) -> Result<(), KernelError>;
+
+    /// Reserve room for `additional` more elements (exact).
+    fn ktry_reserve_exact(&mut self, additional: usize) -> Result<(), KernelError>;
+}
+
+impl<T> TryReserveExt for Vec<T> {
+    fn ktry_reserve(&mut self, additional: usize) -> Result<(), KernelError> {
+        fits::<T>(
+            self.len()
+                .checked_add(additional)
+                .ok_or(KernelError::OutOfMemory)?,
+        )?;
+        if core::mem::size_of::<T>() > 0 && self.capacity() - self.len() < additional {
+            inject()?;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+        )]
+        reserved(|| self.try_reserve(additional))
     }
-    reserved(|| v.try_reserve_exact(extra))
+
+    fn ktry_reserve_exact(&mut self, additional: usize) -> Result<(), KernelError> {
+        fits::<T>(
+            self.len()
+                .checked_add(additional)
+                .ok_or(KernelError::OutOfMemory)?,
+        )?;
+        if core::mem::size_of::<T>() > 0 && self.capacity() - self.len() < additional {
+            inject()?;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+        )]
+        reserved(|| self.try_reserve_exact(additional))
+    }
+}
+
+impl<T> TryReserveExt for VecDeque<T> {
+    fn ktry_reserve(&mut self, additional: usize) -> Result<(), KernelError> {
+        fits::<T>(
+            self.len()
+                .checked_add(additional)
+                .ok_or(KernelError::OutOfMemory)?,
+        )?;
+        if core::mem::size_of::<T>() > 0 && self.capacity() - self.len() < additional {
+            inject()?;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+        )]
+        reserved(|| self.try_reserve(additional))
+    }
+
+    fn ktry_reserve_exact(&mut self, additional: usize) -> Result<(), KernelError> {
+        fits::<T>(
+            self.len()
+                .checked_add(additional)
+                .ok_or(KernelError::OutOfMemory)?,
+        )?;
+        if core::mem::size_of::<T>() > 0 && self.capacity() - self.len() < additional {
+            inject()?;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+        )]
+        reserved(|| self.try_reserve_exact(additional))
+    }
+}
+
+impl TryReserveExt for String {
+    fn ktry_reserve(&mut self, additional: usize) -> Result<(), KernelError> {
+        fits::<u8>(
+            self.len()
+                .checked_add(additional)
+                .ok_or(KernelError::OutOfMemory)?,
+        )?;
+        if self.capacity() - self.len() < additional {
+            inject()?;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+        )]
+        reserved(|| self.try_reserve(additional))
+    }
+
+    fn ktry_reserve_exact(&mut self, additional: usize) -> Result<(), KernelError> {
+        fits::<u8>(
+            self.len()
+                .checked_add(additional)
+                .ok_or(KernelError::OutOfMemory)?,
+        )?;
+        if self.capacity() - self.len() < additional {
+            inject()?;
+        }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+        )]
+        reserved(|| self.try_reserve_exact(additional))
+    }
 }
 
 /// A copy of `s`, or ENOMEM. For buffers made from a packet on a
@@ -108,6 +229,10 @@ pub fn spare<T>(cap: usize) -> Result<Vec<T>, KernelError> {
     fits::<T>(n)?;
     inject()?;
     let mut v = Vec::new();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+    )]
     reserved(|| v.try_reserve_exact(n))?;
     Ok(v)
 }
@@ -177,6 +302,10 @@ impl<T> KVec<T> {
         if self.0.capacity() - self.0.len() < n {
             inject()?;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+        )]
         reserved(|| self.0.try_reserve_exact(n))
     }
 
@@ -313,6 +442,10 @@ impl<T> KDeque<T> {
         if len == self.0.capacity() {
             inject()?;
             let max = MAX_KMALLOC / core::mem::size_of::<T>().max(1);
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "kmem wrapper sets pf::KMALLOC_MAYFAIL and checks MAX_KMALLOC"
+            )]
             reserved(|| self.0.try_reserve_exact(grow(len, max) - len))?;
         }
         self.0.push_back(v);
@@ -424,5 +557,44 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(q.pop_front(), Some(10));
         assert_eq!(q.front(), Some(&20));
+    }
+
+    #[test]
+    fn ktry_reserve_enforces_cap_overflow_and_fault_inject() {
+        use crate::mm::alloc::fault_inject::set_fail_nth;
+
+        let mut v: Vec<u8> = Vec::new();
+        assert_eq!(
+            v.ktry_reserve(MAX_KMALLOC + 1),
+            Err(KernelError::OutOfMemory)
+        );
+        assert_eq!(
+            v.ktry_reserve_exact(usize::MAX),
+            Err(KernelError::OutOfMemory)
+        );
+        set_fail_nth(1);
+        assert_eq!(v.ktry_reserve(16), Err(KernelError::OutOfMemory));
+        set_fail_nth(0);
+        v.ktry_reserve_exact(16).unwrap();
+        assert!(v.capacity() >= 16);
+
+        let mut d: VecDeque<u64> = VecDeque::new();
+        assert_eq!(d.ktry_reserve(MAX_KMALLOC), Err(KernelError::OutOfMemory));
+        set_fail_nth(1);
+        assert_eq!(d.ktry_reserve_exact(4), Err(KernelError::OutOfMemory));
+        set_fail_nth(0);
+        d.ktry_reserve(4).unwrap();
+        assert!(d.capacity() >= 4);
+
+        let mut s = String::new();
+        assert_eq!(
+            s.ktry_reserve(MAX_KMALLOC + 1),
+            Err(KernelError::OutOfMemory)
+        );
+        set_fail_nth(1);
+        assert_eq!(s.ktry_reserve_exact(8), Err(KernelError::OutOfMemory));
+        set_fail_nth(0);
+        s.ktry_reserve(8).unwrap();
+        assert!(s.capacity() >= 8);
     }
 }

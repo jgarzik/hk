@@ -14,7 +14,14 @@
 //! - 32-byte directory entries with optional long filename entries
 
 #![cfg_attr(not(test), no_std)]
-#![cfg_attr(test, allow(dead_code))]
+#![cfg_attr(
+    test,
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "module entrypoints are cfg(not(test))"
+    )
+)]
 
 extern crate alloc;
 

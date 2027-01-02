@@ -28,3 +28,10 @@ pub fn workloads() {
     crate::harness::isolated(b"BUSYBOX", busybox::run_tests);
     crate::harness::isolated(b"DYN_EXEC", dyn_exec::run_tests);
 }
+
+/// Fast Ring 1 exec (`RLIMIT_AS`, cred identity) and race subset for `hk.r1_test`.
+pub fn r1_tests() {
+    execve::run_tests();
+    crate::harness::isolated(b"EXEC_IDENTITY", exec_identity::run_tests);
+    crate::harness::isolated(b"EXEC_RACE", exec_race::run_tests);
+}

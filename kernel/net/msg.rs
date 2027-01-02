@@ -7,6 +7,7 @@
 //! length arithmetic on it can overflow. Data is then copied with
 //! uaccess only.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::vec::Vec;
 
 use crate::fs::FileRef;
@@ -490,9 +491,7 @@ impl Cmsg {
 
     /// Reserve room for `n` more deferred installs
     pub fn reserve_fds(&mut self, n: usize) -> Result<(), KernelError> {
-        self.fds
-            .try_reserve(n)
-            .map_err(|_| KernelError::OutOfMemory)
+        self.fds.ktry_reserve(n)
     }
 
     /// Install `file` at `fd` once the control data is copied out

@@ -15,6 +15,7 @@
 //! `Mutex`, never held across `FB_CON.state` or spinlocks) and synchronously
 //! detached in [`DrmRegistration::unregister`] before returning.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -244,7 +245,7 @@ impl DrmConfig {
 fn region_to_sg(region: &SharedRegion) -> Result<Vec<DrmSgEntry>, KernelError> {
     let runs = region.sg_runs()?;
     let mut sg = Vec::new();
-    sg.try_reserve_exact(runs.len())
+    sg.ktry_reserve_exact(runs.len())
         .map_err(|_| KernelError::OutOfMemory)?;
     for (phys_addr, len) in runs {
         sg.push(DrmSgEntry { phys_addr, len });
@@ -547,31 +548,16 @@ impl DrmCore {
 
         let head_count = cfg.heads.len();
         let mut connectors = Vec::new();
-        connectors
-            .try_reserve_exact(head_count)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        connectors.ktry_reserve_exact(head_count)?;
         let mut encoders = Vec::new();
-        encoders
-            .try_reserve_exact(head_count)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        encoders.ktry_reserve_exact(head_count)?;
         let mut crtcs = Vec::new();
-        crtcs
-            .try_reserve_exact(head_count)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        crtcs.ktry_reserve_exact(head_count)?;
 
         let mut resources = DrmModeResources::new();
-        resources
-            .connector_ids
-            .try_reserve_exact(head_count)
-            .map_err(|_| KernelError::OutOfMemory)?;
-        resources
-            .encoder_ids
-            .try_reserve_exact(head_count)
-            .map_err(|_| KernelError::OutOfMemory)?;
-        resources
-            .crtc_ids
-            .try_reserve_exact(head_count)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        resources.connector_ids.ktry_reserve_exact(head_count)?;
+        resources.encoder_ids.ktry_reserve_exact(head_count)?;
+        resources.crtc_ids.ktry_reserve_exact(head_count)?;
         resources.max_width = MAX_DUMB_DIM;
         resources.max_height = MAX_DUMB_DIM;
 
@@ -772,7 +758,7 @@ impl DrmCore {
             .iter()
             .filter(|f| f.owner == file_id)
             .count();
-        if res.fb_ids.try_reserve(count).is_ok() {
+        if res.fb_ids.ktry_reserve(count).is_ok() {
             for f in &st.framebuffers {
                 if f.owner == file_id {
                     res.fb_ids.push(f.fb.id);
@@ -925,9 +911,7 @@ impl DrmCore {
         }
 
         let backing = Arc::clone(&dumb.backing);
-        st.framebuffers
-            .try_reserve(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        st.framebuffers.ktry_reserve(1)?;
         let info = DrmFbInfo {
             width,
             height,
@@ -1025,9 +1009,7 @@ impl DrmCore {
         if st.dumb_buffers.len() >= MAX_DUMB_BUFFERS {
             return Err(KernelError::OutOfMemory);
         }
-        st.dumb_buffers
-            .try_reserve(1)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        st.dumb_buffers.ktry_reserve(1)?;
 
         let mmap_offset = st.next_mmap_offset;
         let next_off = st

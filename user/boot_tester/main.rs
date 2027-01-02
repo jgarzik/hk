@@ -98,6 +98,8 @@ extern "C" fn rust_start() -> ! {
         bench_r0::run();
     } else if cmdline_has(b"hk.r0_test") {
         run_r0_tests();
+    } else if cmdline_has(b"hk.r1_test") {
+        run_r1_tests();
     } else if cmdline_has(b"hk.net_test") {
         hk_syscall::sys_setsid();
         net::run_tests();
@@ -201,6 +203,20 @@ fn run_r0_tests() {
     io::r0_tests();
     process::r0_tests();
     arch::r0_tests();
+}
+
+/// Fast Ring 1 verification subset (`hk.r1_test` on the kernel command line):
+/// exercises signals, ptrace regsets, futexes/PI futexes, scheduler/RCU/rusage,
+/// exec `RLIMIT_AS`, `/proc/<pid>/mem`, and Ring 1 soak suites in seconds for
+/// rapid Ring 1 mutation testing.
+fn run_r1_tests() {
+    hk_syscall::sys_setsid();
+    signal::r1_tests();
+    ipc::r1_tests();
+    process::r1_tests();
+    exec::r1_tests();
+    proc::r1_tests();
+    mm::r1_tests();
 }
 
 /// Ordered subsystem suites. Init-only checks precede stress and driver

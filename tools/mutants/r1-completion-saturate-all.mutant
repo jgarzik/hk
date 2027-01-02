@@ -1,0 +1,8 @@
+# Letting Completion::complete() increment into ALL (u32::MAX) turns a
+# single-waiter completion into a permanent complete_all().
+scenario: host
+filter: sync::completion::tests::complete_saturates_below_all
+fails: complete_saturates_below_all
+file: kernel/sync/completion.rs
+replace:         if *d < ALL - 1 {
+with:         if *d < ALL {

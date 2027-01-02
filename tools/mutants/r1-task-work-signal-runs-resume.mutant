@@ -1,0 +1,8 @@
+# Draining resume callbacks inside task_work_run_signal violates the Linux
+# TWA_SIGNAL vs TWA_RESUME split and runs resume work from signal contexts.
+scenario: host
+filter: task::task_work::tests::signal_run_leaves_resume_work_queued
+fails: signal_run_leaves_resume_work_queued
+file: kernel/task/task_work.rs
+replace:             let cb = q.signal.pop_front();
+with:             let cb = q.signal.pop_front().or_else(|| q.resume.pop_front());

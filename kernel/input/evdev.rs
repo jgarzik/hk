@@ -6,6 +6,7 @@
 //! `EVIOCGMASK`/`EVIOCSMASK` filtering, clock selection (`CLOCK_REALTIME`,
 //! `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME`), exclusive `EVIOCGRAB`, and `EVIOCREVOKE`.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::format;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -351,7 +352,7 @@ impl CharDevice for EvdevSlotCharDevice {
                 g.list.capacity().saturating_mul(2).max(8)
             };
             let mut new_vec = Vec::new();
-            if new_vec.try_reserve(target_cap).is_err() {
+            if new_vec.ktry_reserve(target_cap).is_err() {
                 input_close_device(&handle);
                 return Err(KernelError::OutOfMemory);
             }
@@ -847,9 +848,7 @@ impl InputHandler for EvdevHandler {
         };
         let name = format!("event{}", minor);
         let mut client_vec = Vec::new();
-        client_vec
-            .try_reserve(8)
-            .map_err(|_| KernelError::OutOfMemory)?;
+        client_vec.ktry_reserve(8)?;
 
         let evdev = try_arc(Evdev {
             minor,

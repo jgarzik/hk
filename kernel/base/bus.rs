@@ -3,6 +3,7 @@
 //! matched against the bus's drivers, a registered driver against its
 //! unbound devices (Linux bus_probe_device, driver_attach).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -308,7 +309,7 @@ impl BusType {
     pub(super) fn add_driver(&self, drv: Arc<Driver>) -> Result<(), KernelError> {
         let mut l = self.drivers.lock();
         if !l.iter().any(|d| Arc::ptr_eq(d, &drv)) {
-            l.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+            l.ktry_reserve(1)?;
             l.push(drv);
         }
         Ok(())
@@ -337,7 +338,7 @@ impl BusType {
     pub(super) fn drivers_probing(&self) -> Vec<super::driver::ProbeGuard> {
         let l = self.drivers.lock();
         let mut out = Vec::new();
-        if out.try_reserve_exact(l.len()).is_err() {
+        if out.ktry_reserve_exact(l.len()).is_err() {
             return out;
         }
         for d in l.iter() {

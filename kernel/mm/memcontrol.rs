@@ -719,10 +719,12 @@ impl MemcgOps for KernelMemcgOps {
     #[inline]
     fn reclaim_memcg_pages(&mut self, over: &MemoryState) -> usize {
         let mask = subtree_slot_mask(over);
+        let memcg_pages = (over.current() / crate::mm::PAGE_SIZE) as usize;
         crate::mm::memalloc_scope(crate::task::pf::MEMALLOC, || {
             crate::mm::reclaim::vmscan::try_to_free_memcg_pages(
                 crate::mm::reclaim::vmscan::SWAP_CLUSTER_MAX,
                 &mask,
+                memcg_pages,
             )
         })
     }
@@ -817,11 +819,16 @@ fn try_charge_inner<O: MemcgOps>(
                 over.events_max.fetch_add(1, Ordering::Relaxed);
                 if !ops.in_atomic() && !ops.current_has_flag(crate::task::pf::MEMALLOC) {
                     let freed = ops.reclaim_memcg_pages(&over);
-                    if freed > 0 && try_charge_hierarchy(&state, bytes, Some(kind), false).is_ok() {
-                        ops.stamp_page(phys, kind, slot_id);
-                        return Ok(());
-                    }
-                    if freed == 0 {
+                    if freed > 0 {
+                        // Reclaimed pages uncharge into per-CPU `MEMCG_STOCK` up to
+                        // `CHARGE_BATCH` (32 == SWAP_CLUSTER_MAX); drain stocks so
+                        // `over.current` reflects the freed pages before retrying.
+                        ops.drain_all_stocks();
+                        if try_charge_hierarchy(&state, bytes, Some(kind), false).is_ok() {
+                            ops.stamp_page(phys, kind, slot_id);
+                            return Ok(());
+                        }
+                    } else {
                         last_over = Some(over);
                         break;
                     }
@@ -849,6 +856,7 @@ fn try_charge_inner<O: MemcgOps>(
 
     // Non-fault path (e.g. buffered write): perform at most one OOM kill
     // attempt and one retry without a long sleep loop under VFS locks.
+    // Never set `pf::MEMCG_OOM` here: only page faults consume/clear it.
     if let Some(over) = last_over
         && let Some(outcome) = ops.run_oom(&over, bytes as u64)
         && finish_memcg_oom(ops, &over, outcome, false)
@@ -858,7 +866,6 @@ fn try_charge_inner<O: MemcgOps>(
         ops.stamp_page(phys, kind, slot_id);
         return Ok(());
     }
-    ops.current_set_flag(crate::task::pf::MEMCG_OOM);
     Err(KernelError::OutOfMemory)
 }
 
@@ -911,6 +918,7 @@ fn mem_cgroup_out_of_memory(
     let Ok(held) = oom_lock_killable() else {
         return MemcgOom::Retry;
     };
+    drain_all_stocks(None);
     if over.margin() >= need_bytes {
         return MemcgOom::Retry;
     }
@@ -940,6 +948,7 @@ fn oom_synchronize_with<O: MemcgOps>(ops: &mut O) -> bool {
     let Some(state) = ops.current_memcg() else {
         return true;
     };
+    ops.drain_all_stocks();
     // Find the lowest ancestor at or near its `memory.max`.
     let mut over: Option<Arc<MemoryState>> = None;
     let mut walk: Option<Arc<MemoryState>> = Some(state);
@@ -1378,10 +1387,12 @@ mod tests {
         assert!(try_charge_inner(&mut ops, 0x1000, 2, ChargeKind::Anon, true).is_ok());
         assert_eq!(ops.stamped, alloc::vec![(0x1000, ChargeKind::Anon, 3)]);
 
-        // Reclaim frees 1 page -> charge succeeds and events.max increments.
+        // Reclaim frees 1 page -> stocks drained before retry -> charge succeeds.
         ops.reclaim_free_bytes = PAGE_SIZE as i64;
+        let drains_before = ops.drained;
         assert!(try_charge_inner(&mut ops, 0x2000, 1, ChargeKind::Anon, true).is_ok());
         assert_eq!(ops.reclaim_calls, 1);
+        assert!(ops.drained >= drains_before + 2);
         assert_eq!(cg.events_max.load(Ordering::Relaxed), 1);
         assert_eq!(ops.oom_calls, 0);
 
@@ -1412,7 +1423,7 @@ mod tests {
         assert_eq!(cg.events_oom.load(Ordering::Relaxed), 1);
         assert_eq!(cg.events_oom_kill.load(Ordering::Relaxed), 1);
 
-        // Fatal signal pending aborts post-OOM retry even if memory was freed.
+        // Fatal signal pending aborts post-OOM retry without leaking PF_MEMCG_OOM.
         ops.fatal_signal = true;
         ops.oom_outcome = Some(MemcgOom::Killed);
         ops.oom_free_bytes = PAGE_SIZE as i64;
@@ -1420,7 +1431,7 @@ mod tests {
             try_charge_inner(&mut ops, 0x6000, 1, ChargeKind::Anon, true),
             Err(KernelError::OutOfMemory)
         );
-        assert_ne!(ops.flags & crate::task::pf::MEMCG_OOM, 0);
+        assert_eq!(ops.flags & crate::task::pf::MEMCG_OOM, 0);
     }
 
     #[test]

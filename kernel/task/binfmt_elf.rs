@@ -421,6 +421,7 @@ pub(super) fn check_segments(
     elf: &ElfExecutable,
     base: u64,
     stack_bottom: u64,
+    lazy: bool,
 ) -> KernelResult<()> {
     for seg in &elf.segments {
         let va = seg
@@ -446,12 +447,22 @@ pub(super) fn check_segments(
     {
         return Err(KernelError::InvalidArgument);
     }
-    // Segments are populated at exec: an image larger than free memory
-    // is ENOMEM up front, not after exhausting it
-    let pages: u64 = elf
-        .segments
+    // Eagerly populated pages (all pages when not lazy, or non-file-backed
+    // BSS/edge pages when lazy) must fit in free memory up front so huge
+    // unmapped BSS segments fail with ENOMEM before exhausting frames.
+    let pages: u64 = image_spans(elf, base)
         .iter()
-        .map(|s| (s.mem_size as u64).div_ceil(PAGE_SIZE) + 1)
+        .map(|sp| {
+            let total = (sp.end - sp.start) / PAGE_SIZE;
+            let file_pages = if lazy {
+                span_file(elf, base, sp)
+                    .map(|(a, b, _)| (b - a) / PAGE_SIZE)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            total.saturating_sub(file_pages) + 1
+        })
         .sum();
     if pages > crate::FRAME_ALLOCATOR.free_frames() as u64 {
         return Err(KernelError::OutOfMemory);

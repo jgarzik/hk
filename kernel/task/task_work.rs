@@ -103,13 +103,23 @@ pub enum Twa {
 }
 
 /// A task's queued callbacks (Linux task->task_works)
+///
+/// Split into `signal` (`Twa::Signal`, e.g. io_uring completions/workers) and
+/// `resume` (`Twa::Resume`, e.g. deferred `fput`/`mntput`):
+/// - `task_work_run_signal` drains only `signal` so deferred file releases
+///   never run inside futex/nanosleep sleeps or `do_signal`.
+/// - `exit_signal_task_work` closes `signal` right after `io_uring::task_cancel`
+///   during exit while keeping `resume` open until `exit_task_work`.
 pub struct TaskWorks {
     q: IrqSpinlock<Queue>,
 }
 
 struct Queue {
-    list: List<CbAdapter>,
-    /// Closed at exit (Linux &work_exited)
+    signal: List<CbAdapter>,
+    resume: List<CbAdapter>,
+    /// Signal queue closed after `io_uring::task_cancel(false)` during exit
+    signal_exited: bool,
+    /// Full queue closed at `exit_task_work` (Linux &work_exited)
     exited: bool,
 }
 
@@ -117,7 +127,9 @@ impl TaskWorks {
     pub const fn new() -> Self {
         Self {
             q: IrqSpinlock::new(Queue {
-                list: List::new(),
+                signal: List::new(),
+                resume: List::new(),
+                signal_exited: false,
                 exited: false,
             }),
         }
@@ -153,7 +165,7 @@ unsafe fn add(
 ) -> Result<bool, KernelError> {
     {
         let mut q = task.task_works.q.lock();
-        if q.exited {
+        if q.exited || (notify == Twa::Signal && q.signal_exited) {
             return Err(KernelError::NoProcess);
         }
         // SAFETY: live (the caller); its link is only ever on this
@@ -162,7 +174,12 @@ unsafe fn add(
             return Ok(false);
         }
         // SAFETY: live and unlinked, linked under its lock
-        unsafe { q.list.push_back(cb) };
+        unsafe {
+            match notify {
+                Twa::Signal => q.signal.push_back(cb),
+                Twa::Resume => q.resume.push_back(cb),
+            }
+        }
     }
     match notify {
         Twa::Resume => task.set_tif(tif::NOTIFY_RESUME),
@@ -174,14 +191,42 @@ unsafe fn add(
     Ok(true)
 }
 
-/// Run the current task's queued callbacks, those they queue included
-/// (Linux task_work_run; TIF_NOTIFY_SIGNAL is cleared here, as Linux's
-/// callers do first)
+/// Run only `Twa::Signal` callbacks queued on the current task, leaving
+/// `Twa::Resume` callbacks (deferred `fput`/`mntput`) for the return to user
+/// mode (`entry::exit_to_user_mode`).
+pub fn task_work_run_signal() {
+    let me = current();
+    loop {
+        let cb = {
+            let mut q = me.task_works.q.lock();
+            let cb = q.signal.pop_front();
+            if cb.is_none() {
+                me.clear_tif(tif::NOTIFY_SIGNAL);
+            }
+            cb
+        };
+        let Some(cb) = cb else { break };
+        // SAFETY: just taken off `q.signal`; its queuer's reference is the
+        // function's
+        unsafe { CallbackHead::run(cb) };
+    }
+}
+
+/// Run all queued callbacks (`Twa::Signal` and `Twa::Resume`) on the current
+/// task, those they queue included (Linux task_work_run).
 pub fn task_work_run() {
     let me = current();
-    me.clear_tif(tif::NOTIFY_SIGNAL);
     loop {
-        let cb = me.task_works.q.lock().list.pop_front();
+        let cb = {
+            let mut q = me.task_works.q.lock();
+            let cb = q.signal.pop_front();
+            if cb.is_none() {
+                me.clear_tif(tif::NOTIFY_SIGNAL);
+                q.resume.pop_front()
+            } else {
+                cb
+            }
+        };
         let Some(cb) = cb else { break };
         // SAFETY: just taken off the list; its queuer's reference is the
         // function's
@@ -189,11 +234,26 @@ pub fn task_work_run() {
     }
 }
 
+/// Close the `Twa::Signal` queue right after `io_uring::task_cancel(false)`
+/// and drain any remaining signal callbacks so late `TIF_NOTIFY_SIGNAL`
+/// arrivals cannot interrupt sleeps during the rest of `do_exit`, while
+/// keeping `Twa::Resume` open for `exit_files`/`exit_fs`/`exit_mm`.
+pub fn exit_signal_task_work() {
+    task_work_run_signal();
+    current().task_works.q.lock().signal_exited = true;
+    task_work_run_signal();
+}
+
 /// Close the current task's list and run what is on it (Linux
 /// exit_task_work)
 pub fn exit_task_work() {
     task_work_run();
-    current().task_works.q.lock().exited = true;
+    {
+        let me = current();
+        let mut q = me.task_works.q.lock();
+        q.signal_exited = true;
+        q.exited = true;
+    }
     task_work_run();
 }
 
@@ -251,5 +311,61 @@ impl WorkHead {
         if let Some(w) = h.work.get().and_then(Weak::upgrade) {
             w.run();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    struct CountingCb {
+        cb: CallbackHead,
+        tag: u32,
+        log: &'static AtomicU32,
+    }
+
+    /// # Safety
+    /// `cb` is the embedded `CallbackHead` of a `CountingCb` on the test stack.
+    unsafe fn record(cb: *const CallbackHead) {
+        let off = core::mem::offset_of!(CountingCb, cb);
+        // SAFETY: `cb` is inside `CountingCb` kept alive by the test.
+        let owner = unsafe { CallbackHead::owner::<CountingCb>(cb, off).as_ref() };
+        owner.log.fetch_or(owner.tag, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn signal_run_leaves_resume_work_queued() {
+        static LOG: AtomicU32 = AtomicU32::new(0);
+        LOG.store(0, Ordering::Relaxed);
+
+        let me = current();
+        let sig_cb = CountingCb {
+            cb: CallbackHead::new(record),
+            tag: 1,
+            log: &LOG,
+        };
+        let res_cb = CountingCb {
+            cb: CallbackHead::new(record),
+            tag: 2,
+            log: &LOG,
+        };
+
+        // SAFETY: both callbacks stay alive on the stack until drained below.
+        unsafe {
+            task_work_add(&me, &raw const sig_cb.cb, Twa::Signal).unwrap();
+            task_work_add(&me, &raw const res_cb.cb, Twa::Resume).unwrap();
+        }
+        assert!(me.has_tif(tif::NOTIFY_SIGNAL));
+        assert!(me.has_tif(tif::NOTIFY_RESUME));
+
+        task_work_run_signal();
+        assert_eq!(LOG.load(Ordering::Relaxed), 1);
+        assert!(!me.has_tif(tif::NOTIFY_SIGNAL));
+        assert!(me.has_tif(tif::NOTIFY_RESUME));
+
+        task_work_run();
+        assert_eq!(LOG.load(Ordering::Relaxed), 3);
+        me.clear_tif(tif::NOTIFY_RESUME);
     }
 }

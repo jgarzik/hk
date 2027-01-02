@@ -331,58 +331,106 @@ pub fn isolate(phys: u64) -> bool {
 /// off (Linux SWAP_CLUSTER_MAX_SKIPPED)
 const MAX_SKIPPED: usize = super::vmscan::SWAP_CLUSTER_MAX << 10;
 
+/// Maximum foreign-cgroup pages skipped in a single IRQ-off `LRUVEC.lock`
+/// hold before dropping the lock and re-enabling interrupts.
+const FOREIGN_LOCK_CHUNK: usize = 256;
+
+/// Maximum total foreign-cgroup pages skipped in one `isolate_tail` call.
+const MAX_FOREIGN_PER_CALL: usize = 4096;
+
 /// `Lruvec::isolate_tail` of the machine's lists
 pub fn isolate_tail(
     l: Lru,
     highest: ZoneType,
     nr: usize,
+    cursor: &mut u64,
     out: &mut alloc::vec::Vec<u64>,
     pred: impl FnMut(u64) -> bool,
 ) {
-    LRUVEC.isolate_tail(l, highest, nr, out, pred);
+    LRUVEC.isolate_tail(l, highest, nr, cursor, out, pred);
 }
 
 impl Lruvec {
     /// Up to `nr` pages in zones up to `highest` from the tail of list
-    /// `l`, each with a reference (Linux isolate_lru_folios): pages being
-    /// freed are skipped. Only those matching `pred(phys)` are taken
-    /// (memcg reclaim: other cgroups' pages stay untouched in place); it
-    /// must be lock-free (runs under `lock`).
+    /// `l` (resuming from `*cursor` across batches), each with a reference
+    /// (Linux `isolate_lru_folios`): pages being freed are skipped. Only those
+    /// matching `pred(phys)` are taken (memcg reclaim: other cgroups' pages
+    /// stay untouched in place); `pred` must be lock-free (runs under `lock`).
     ///
-    /// A page of a higher zone moves to the head of the list, so the next
-    /// call starts past it (Linux puts the skipped folios back there).
+    /// Drops `self.lock` (re-enabling IRQs) every [`FOREIGN_LOCK_CHUNK`]
+    /// foreign-cgroup pages skipped so memcg reclaim never stalls interrupts
+    /// on large global page caches, and updates `*cursor` so subsequent
+    /// batches continue where the previous batch stopped.
     fn isolate_tail(
         &self,
         l: Lru,
         highest: ZoneType,
         nr: usize,
+        cursor: &mut u64,
         out: &mut alloc::vec::Vec<u64>,
         mut pred: impl FnMut(u64) -> bool,
     ) {
-        let mut ls = self.lock.lock();
-        // Never grow `out` under the IrqSpinlock: bound by pre-reserved capacity.
-        let limit = nr.min(out.capacity());
-        // Never further than the pages here now: skipped ones move in front
-        let mut skip = self.len(l).min(MAX_SKIPPED);
-        let mut cur = ls.tail[l as usize];
-        let mut scanned = 0;
-        while cur != 0 && out.len() < limit && scanned < 4 * nr {
-            let pfn = cur - 1;
-            cur = page(pfn).as_lru().prev();
-            if ZoneType::of(pfn) > highest {
-                if skip == 0 {
-                    break;
+        let limit = out.len().saturating_add(nr).min(out.capacity());
+        let max_scan = nr.saturating_mul(4);
+        let mut scanned = 0usize;
+        let mut zone_skip = self.len(l).min(MAX_SKIPPED);
+        let mut foreign_rem = self.len(l).min(MAX_FOREIGN_PER_CALL);
+
+        while out.len() < limit && scanned < max_scan {
+            let mut ls = self.lock.lock();
+            let mut cur = if *cursor != 0 {
+                let pfn = *cursor - 1;
+                let pg = page(pfn);
+                if pg.is_on_lru() && list_of(pg) == l {
+                    *cursor
+                } else {
+                    ls.tail[l as usize]
                 }
-                skip -= 1;
-                self.del(&mut ls, pfn);
-                self.add(&mut ls, pfn, l, false);
-                continue;
+            } else {
+                ls.tail[l as usize]
+            };
+
+            let mut chunk_foreign = 0usize;
+            let mut hit_chunk_limit = false;
+            while cur != 0 && out.len() < limit && scanned < max_scan {
+                let pfn = cur - 1;
+                cur = page(pfn).as_lru().prev();
+                if ZoneType::of(pfn) > highest {
+                    if zone_skip == 0 {
+                        break;
+                    }
+                    zone_skip -= 1;
+                    self.del(&mut ls, pfn);
+                    self.add(&mut ls, pfn, l, false);
+                    continue;
+                }
+                let phys = pfn << PAGE_SHIFT;
+                if !pred(phys) {
+                    if foreign_rem == 0 {
+                        break;
+                    }
+                    foreign_rem -= 1;
+                    chunk_foreign += 1;
+                    if chunk_foreign >= FOREIGN_LOCK_CHUNK {
+                        hit_chunk_limit = true;
+                        break;
+                    }
+                    continue;
+                }
+                scanned += 1;
+                if FRAME_ALLOCATOR.incref(phys) {
+                    self.del(&mut ls, pfn);
+                    out.push(phys);
+                }
             }
-            scanned += 1;
-            let phys = pfn << PAGE_SHIFT;
-            if pred(phys) && FRAME_ALLOCATOR.incref(phys) {
-                self.del(&mut ls, pfn);
-                out.push(phys);
+            *cursor = cur;
+            drop(ls);
+
+            if !hit_chunk_limit || cur == 0 || foreign_rem == 0 {
+                break;
+            }
+            if !crate::sync::in_atomic() {
+                crate::task::sched::cond_resched();
             }
         }
     }
@@ -413,10 +461,13 @@ pub fn selftest() -> crate::selftest::TestResult {
     // Filled under the lists' lock: no growing then
     let mut got = alloc::vec::Vec::with_capacity(8);
     let counted = v.len_to(L, ZoneType::Dma32) == want.len() && v.len(L) == pages.len();
-    v.isolate_tail(L, ZoneType::Dma32, 2, &mut got, |_| true);
-    v.isolate_tail(L, ZoneType::Dma32, 8, &mut got, |_| true);
+    let mut cur = 0u64;
+    v.isolate_tail(L, ZoneType::Dma32, 2, &mut cur, &mut got, |_| true);
+    cur = 0;
+    v.isolate_tail(L, ZoneType::Dma32, 8, &mut cur, &mut got, |_| true);
     let low = got == want && v.len_to(L, ZoneType::Dma32) == 0;
-    v.isolate_tail(L, ZoneType::Normal, 8, &mut got, |_| true);
+    cur = 0;
+    v.isolate_tail(L, ZoneType::Normal, 8, &mut cur, &mut got, |_| true);
     let all = got.len() == pages.len() && v.len(L) == 0;
     for &p in &got {
         FRAME_ALLOCATOR.decref(p);

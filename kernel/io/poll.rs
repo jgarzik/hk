@@ -42,6 +42,7 @@
 //! - An object the registration holds
 //!   ([`PollTable::poll_wait_owned`]: signalfd's `SigHand`).
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -422,7 +423,7 @@ impl PollContext {
             waker: None,
             error: None,
         };
-        let _ = c.regs.try_reserve_exact(n);
+        let _ = c.regs.ktry_reserve_exact(n);
         c
     }
 
@@ -441,7 +442,7 @@ impl PollContext {
         if self.error.is_some() {
             return;
         }
-        if self.regs.try_reserve(1).is_err() {
+        if self.regs.ktry_reserve(1).is_err() {
             self.error = Some(KernelError::OutOfMemory);
             return;
         }

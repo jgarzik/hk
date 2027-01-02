@@ -373,9 +373,9 @@ impl WaitQueue {
     /// lives in an object, not in a frame that borrows the queue
     ///
     /// # Safety
-    /// The queue outlives the entry's time on it: the caller holds
-    /// what keeps the queue alive until the entry is unlinked
-    /// (`remove_wait_queue`, a wakeup that removes it, or its drop).
+    /// Both the queue and the pinned `WaitEntry` must stay alive at their
+    /// addresses until the entry is unlinked (via `remove_wait_queue`, a
+    /// wakeup that removes it, or `WaitEntry::drop`).
     pub unsafe fn add_wait_queue_unbound(&self, w: Pin<&WaitEntry<'static>>) {
         let mut list = self.head.lock();
         self.link(&mut list, w, 0);
@@ -621,11 +621,11 @@ impl WaitQueue {
         if cond(ctx) {
             return Ok(timeout.max(1));
         }
-        if signal_pending_state(state) {
-            return Err(signal_err());
-        }
         if timeout == 0 {
             return Ok(0);
+        }
+        if signal_pending_state(state) {
+            return Err(signal_err());
         }
         let w = core::pin::pin!(WaitEntry::new());
         let prepare = |w| {
@@ -914,5 +914,20 @@ mod link_tests {
         assert!(!w.is_queued());
         assert_eq!(q1.wake_all() + q2.wake_all(), 0);
         assert_eq!(n.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn wait_ctx_zero_timeout_returns_zero() {
+        let q = WaitQueue::new();
+        let mut ctx = ();
+        let r = q.wait_ctx(
+            &mut ctx,
+            |_| false,
+            |_, _| panic!("zero timeout must not sleep"),
+            0,
+            crate::task::sched::SleepState::Interruptible,
+            false,
+        );
+        assert_eq!(r, Ok(0));
     }
 }

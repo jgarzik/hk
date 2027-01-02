@@ -30,6 +30,7 @@ pub mod qrwlock;
 pub mod qspinlock;
 mod racy;
 pub mod rcu;
+pub mod rtmutex;
 mod rwsem;
 mod seqlock;
 mod sole;

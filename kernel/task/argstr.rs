@@ -3,6 +3,7 @@
 //! NUL-terminated, back to back in one fallibly grown buffer, so the
 //! kernel memory they take is their own bytes, not an allocation each
 
+use crate::util::kmem::TryReserveExt;
 use crate::util::string::cstr;
 use alloc::vec::Vec;
 
@@ -100,7 +101,7 @@ impl ArgStrings {
 
     fn grow(&mut self, b: &[u8]) -> Result<(), KernelError> {
         self.buf
-            .try_reserve(b.len())
+            .ktry_reserve(b.len())
             .map_err(|_| KernelError::OutOfMemory)?;
         self.buf.extend_from_slice(b);
         Ok(())

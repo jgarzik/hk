@@ -27,6 +27,7 @@
 //!   Disarming unlinks every `PollReg` (synchronizing against any in-flight
 //!   `wake()` under the `WaitQueue` lock) before dropping `Arc<ArmedReq>`.
 
+use crate::util::kmem::TryReserveExt;
 use alloc::boxed::Box;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
@@ -242,7 +243,7 @@ impl PollQueue for UringPollSink<'_> {
         if self.error.is_some() || self.regs.iter().any(|r| r.is_on(wq)) {
             return;
         }
-        if self.regs.try_reserve(1).is_err() {
+        if self.regs.ktry_reserve(1).is_err() {
             self.error = Some(KernelError::OutOfMemory);
             return;
         }
@@ -570,7 +571,7 @@ fn register_poll_target(
     let (ready, sink_err) = match &arm.poll_payload().target {
         PollTarget::Ring { wq, .. } => {
             let mut err = None;
-            if regs.try_reserve(1).is_err() {
+            if regs.ktry_reserve(1).is_err() {
                 err = Some(KernelError::OutOfMemory);
             } else {
                 match PollReg::register_owned(wq, |q| q, consumer, crate::io::poll::POLL_ALL) {

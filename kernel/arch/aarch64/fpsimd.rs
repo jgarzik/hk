@@ -58,8 +58,14 @@ pub struct UserFpsimdState {
     pub fpsr: u32,
     /// Floating-point control register
     pub fpcr: u32,
-    _reserved: [u32; 2],
+    pub _reserved: [u32; 2],
 }
+crate::pod!(UserFpsimdState {
+    vregs,
+    fpsr,
+    fpcr,
+    _reserved
+});
 
 const _: () = assert!(core::mem::size_of::<UserFpsimdState>() == 528);
 const _: () = assert!(core::mem::offset_of!(UserFpsimdState, fpsr) == 512);
@@ -129,7 +135,7 @@ impl ThreadStruct {
     }
 
     /// The saved state's address
-    fn st(&self) -> *mut UserFpsimdState {
+    pub(super) fn st(&self) -> *mut UserFpsimdState {
         self.fpsimd_state.get()
     }
 }
@@ -316,7 +322,7 @@ pub fn exit_to_user_mode_work(work: u32) {
 /// Make every CPU's copy of `t`'s state stale (Linux
 /// fpsimd_flush_task_state): it is loaded from memory on its next return
 /// to user mode. `t` is the running task or one not running.
-fn flush_task_state(t: &Task) {
+pub(super) fn flush_task_state(t: &Task) {
     t.thread.fpsimd_cpu.store(NO_CPU, Ordering::Relaxed);
     // Linux barrier()s: an interrupt-time switch sees `fpsimd_cpu` before
     // the flag, and code after sees the flag set

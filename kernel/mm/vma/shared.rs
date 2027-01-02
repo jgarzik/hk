@@ -12,6 +12,7 @@
 //! rule 8). A [`PgVec`] is several such regions mapped back to back
 //! (AF_PACKET rings).
 
+use crate::util::kmem::TryReserveExt;
 use core::sync::atomic::{AtomicU32, AtomicU64};
 
 use crate::FRAME_ALLOCATOR;
@@ -118,7 +119,7 @@ impl SharedRegion {
                 *last_len = new_len;
                 continue;
             }
-            runs.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+            runs.ktry_reserve(1)?;
             runs.push((pa, page_u32));
         }
         Ok(runs)

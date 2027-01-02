@@ -5,4 +5,10 @@ disallowed-methods = [
     { path = "alloc::boxed::Box::new", reason = "use util::kalloc::try_box (ENOMEM instead of a panic)" },
     { path = "alloc::sync::Arc::new", reason = "use util::kalloc::try_arc (ENOMEM instead of a panic)" },
     { path = "alloc::sync::Arc::new_cyclic", reason = "use util::kalloc::try_arc_cyclic" },
+    { path = "alloc::vec::Vec::try_reserve", reason = "use util::kmem::TryReserveExt::ktry_reserve (sets pf::KMALLOC_MAYFAIL)" },
+    { path = "alloc::vec::Vec::try_reserve_exact", reason = "use util::kmem::TryReserveExt::ktry_reserve_exact (sets pf::KMALLOC_MAYFAIL)" },
+    { path = "alloc::collections::VecDeque::try_reserve", reason = "use util::kmem::TryReserveExt::ktry_reserve (sets pf::KMALLOC_MAYFAIL)" },
+    { path = "alloc::collections::VecDeque::try_reserve_exact", reason = "use util::kmem::TryReserveExt::ktry_reserve_exact (sets pf::KMALLOC_MAYFAIL)" },
+    { path = "alloc::string::String::try_reserve", reason = "use util::kmem::TryReserveExt::ktry_reserve (sets pf::KMALLOC_MAYFAIL)" },
+    { path = "alloc::string::String::try_reserve_exact", reason = "use util::kmem::TryReserveExt::ktry_reserve_exact (sets pf::KMALLOC_MAYFAIL)" },
 ]

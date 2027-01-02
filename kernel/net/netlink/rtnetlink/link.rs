@@ -1,6 +1,7 @@
 //! `RTM_{NEW,DEL,GET,SET}LINK` handlers, link dump cursor, and link
 //! serialization/notification (Linux `net/core/rtnetlink.c`).
 
+use crate::util::kmem::TryReserveExt;
 use crate::util::string::until_nul;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -140,7 +141,7 @@ pub fn register_link_ops(
     if tbl.iter().any(|e| e.kind == kind) {
         return Err(KernelError::AlreadyExists);
     }
-    tbl.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+    tbl.ktry_reserve(1)?;
     tbl.push(DynLinkOps { kind, ops });
     Ok(())
 }
@@ -1080,7 +1081,7 @@ fn nested(mut b: &[u8]) -> Result<Vec<(u16, &[u8])>, KernelError> {
         if len < 4 || len > b.len() {
             return Err(KernelError::InvalidArgument);
         }
-        v.try_reserve(1).map_err(|_| KernelError::OutOfMemory)?;
+        v.ktry_reserve(1)?;
         v.push((ty, &b[4..len]));
         b = &b[align(len).min(b.len())..];
     }

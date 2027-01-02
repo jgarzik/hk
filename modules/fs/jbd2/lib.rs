@@ -8,7 +8,12 @@
 //! ordered below VFS `i_rwsem` and above block-device buffer locks (`doc/LOCKING.md`).
 
 #![cfg_attr(not(test), no_std)]
+#![cfg_attr(
+    test,
+    allow(dead_code, reason = "module entrypoints are cfg(not(test))")
+)]
 
+#[cfg(not(test))]
 extern crate alloc;
 
 mod ondisk;

@@ -13,7 +13,7 @@ use super::cap::{
     capable,
 };
 use super::clone_flags::CLONE_THREAD;
-use super::current::{current, current_pid, with_current_cred};
+use super::current::{current, current_tid, with_current_cred};
 use super::tasklist::TASKLIST;
 use super::ucount::{Ucount, UcountsRef, flag_nproc_exceeded};
 use crate::uaccess::UserPtr;
@@ -879,7 +879,23 @@ fn cap_validate_magic(header: UserPtr<CapUserHeader>) -> KernelResult<(usize, i3
     }
 }
 
-/// sys_capget - get capabilities of a process
+/// Encode `cred`'s capability sets into the two v3 `CapUserData` words.
+fn cap_data_of(cred: &Cred) -> [CapUserData; 2] {
+    [
+        CapUserData {
+            effective: cred.cap_effective.low(),
+            permitted: cred.cap_permitted.low(),
+            inheritable: cred.cap_inheritable.low(),
+        },
+        CapUserData {
+            effective: cred.cap_effective.high(),
+            permitted: cred.cap_permitted.high(),
+            inheritable: cred.cap_inheritable.high(),
+        },
+    ]
+}
+
+/// sys_capget - get capabilities of a process or thread
 pub fn sys_capget(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) -> KernelResult<()> {
     use crate::uaccess::put_user;
 
@@ -893,30 +909,19 @@ pub fn sys_capget(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) ->
         return Ok(());
     }
 
-    let current_pid = super::pid::vnr(current_pid()) as i32;
-
     if pid < 0 {
         return Err(KernelError::InvalidArgument);
     }
-    if pid != 0 && pid != current_pid {
-        // Only the caller's own capabilities can be read (BUGS.md)
-        return Err(KernelError::NoProcess);
-    }
 
-    let kdata = with_current_cred(|cred| {
-        [
-            CapUserData {
-                effective: cred.cap_effective.low(),
-                permitted: cred.cap_permitted.low(),
-                inheritable: cred.cap_inheritable.low(),
-            },
-            CapUserData {
-                effective: cred.cap_effective.high(),
-                permitted: cred.cap_permitted.high(),
-                inheritable: cred.cap_inheritable.high(),
-            },
-        ]
-    });
+    let current_tid = super::pid::vnr(current_tid()) as i32;
+    let kdata = if pid == 0 || pid == current_tid {
+        with_current_cred(cap_data_of)
+    } else {
+        let rcu = crate::sync::rcu::read_lock();
+        let target =
+            crate::task::tasklist::vpid_task(pid as u64, &rcu).ok_or(KernelError::NoProcess)?;
+        cap_data_of(target.cred_rcu(&rcu))
+    };
 
     for (i, item) in kdata.iter().enumerate().take(tocopy) {
         let dst = data.offset(i).ok_or(KernelError::BadAddress)?;
@@ -925,14 +930,14 @@ pub fn sys_capget(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) ->
     Ok(())
 }
 
-/// sys_capset - set capabilities of current process
+/// sys_capset - set capabilities of current thread
 pub fn sys_capset(header: UserPtr<CapUserHeader>, data: UserPtr<CapUserData>) -> KernelResult<()> {
     use crate::uaccess::get_user;
 
     let (tocopy, pid) = cap_validate_magic(header)?;
 
-    let current_pid = super::pid::vnr(current_pid()) as i32;
-    if pid != 0 && pid != current_pid {
+    let current_tid = super::pid::vnr(current_tid()) as i32;
+    if pid != 0 && pid != current_tid {
         return Err(KernelError::NotPermitted);
     }
 
