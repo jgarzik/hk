@@ -105,10 +105,15 @@ impl PidsState {
         }
     }
 
+    /// True for the root cgroup's `PidsState`, which is never charged.
+    pub fn is_root(&self) -> bool {
+        self.parent.is_none()
+    }
+
     /// A fork was refused by this level's limit (Linux pids_event,
     /// default hierarchy without pids_localevents): counted locally
     /// here, and hierarchically here and in every ancestor but the root
-    fn record_max_event(&self) {
+    pub(crate) fn record_max_event(&self) {
         self.events_local_max.fetch_add(1, Ordering::Relaxed);
         let mut p = self;
         while let Some(parent) = p.parent.as_deref() {
@@ -192,11 +197,9 @@ impl CgroupSubsysOps for PidsController {
         }
     }
 
-    fn exit(&self, css: &CgroupSubsysState, _pid: Pid) {
-        if let Some(state) = css.private_as::<PidsState>() {
-            state.uncharge();
-        }
-    }
+    /// Linux pids_release runs at task reap (`cgroup::release_task`), not on
+    /// exit, so zombies remain charged until reaped.
+    fn exit(&self, _css: &CgroupSubsysState, _pid: Pid) {}
 
     fn control_files(&self) -> &'static [ControlFile] {
         &PIDS_FILES
@@ -211,24 +214,28 @@ static PIDS_FILES: [ControlFile; 4] = [
     ControlFile {
         name: "pids.max",
         mode: 0o644,
+        not_on_root: true,
         read: Some(pids_max_read),
         write: Some(pids_max_write),
     },
     ControlFile {
         name: "pids.current",
         mode: 0o444,
+        not_on_root: true,
         read: Some(pids_current_read),
         write: None,
     },
     ControlFile {
         name: "pids.events",
         mode: 0o444,
+        not_on_root: true,
         read: Some(pids_events_read),
         write: None,
     },
     ControlFile {
         name: "pids.events.local",
         mode: 0o444,
+        not_on_root: true,
         read: Some(pids_events_local_read),
         write: None,
     },
@@ -253,7 +260,8 @@ const PIDS_MAX: i64 = 4 * 1024 * 1024 + 1;
 /// Write pids.max
 fn pids_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError> {
     if let Some(state) = css.private_as::<PidsState>() {
-        let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
+        let s = core::str::from_utf8(crate::util::string::until_nul(data))
+            .map_err(|_| KernelError::InvalidArgument)?;
         let trimmed = s.trim();
 
         let max = if trimmed == "max" {

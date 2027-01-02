@@ -211,6 +211,7 @@ struct UnpublishedTask {
     pid: Option<crate::task::pid::NewPid>,
     nproc: Option<NprocCharge>,
     cgroup: Option<crate::cgroup::ForkCg>,
+    into_cgroup: Option<Arc<crate::cgroup::Cgroup>>,
     pidfd: Option<(crate::task::fdtable::UnusedFd, crate::fs::FileRef)>,
     fs: Option<crate::fs::fsstruct::ForkFs>,
     files: Option<Arc<crate::task::fdtable::Files>>,
@@ -229,6 +230,7 @@ impl UnpublishedTask {
             pid: None,
             nproc: None,
             cgroup: None,
+            into_cgroup: None,
             pidfd: None,
             fs: None,
             files: None,
@@ -1110,8 +1112,21 @@ fn copy_fork_resources(guard: &mut UnpublishedTask, config: &CloneConfig) -> Ker
         delay,
     });
     copy_mm(guard.task_mut(), &me, config.flags)?;
+    // Resolve CLONE_INTO_CGROUP before fork_nsproxy so CLONE_NEWCGROUP roots
+    // the new cgroup namespace at the target cgroup (Linux ef2c41cf38a7).
+    let into_cgroup = if config.flags & CLONE_INTO_CGROUP != 0 {
+        Some(crate::cgroup::cgroupfs::cgroup_from_fd(config.cgroup_fd)?)
+    } else {
+        None
+    };
     let child_user_ns = guard.task().cred_arc().user_ns();
-    let child_ns = crate::ns::fork_nsproxy(config.flags, &child_user_ns, guard.fs_ref())?;
+    let child_ns = crate::ns::fork_nsproxy(
+        config.flags,
+        &child_user_ns,
+        guard.fs_ref(),
+        into_cgroup.as_ref(),
+    )?;
+    guard.into_cgroup = into_cgroup;
     if let Some(inner) = guard.task_mut().inner.get_mut() {
         inner.user_ns = Some(crate::ns::NsActive::new_initial(child_user_ns));
     }
@@ -1173,9 +1188,17 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
     use crate::task::clone_flags::*;
     match spec {
         CopySpec::Idle { .. } => Ok(false),
-        CopySpec::Kthread { .. } | CopySpec::Umh { .. } => {
+        CopySpec::Kthread { .. } => {
             let pid = crate::task::pid::alloc_pid(crate::ns::init_pid_ns())?;
             guard.assign_pid(pid, false);
+            Ok(false)
+        }
+        CopySpec::Umh { .. } => {
+            let pid = crate::task::pid::alloc_pid(crate::ns::init_pid_ns())?;
+            guard.assign_pid(pid, false);
+            if let Some(fc) = crate::cgroup::can_fork_root() {
+                guard.set_cgroup(fc);
+            }
             Ok(false)
         }
         CopySpec::InitUser(_) => {
@@ -1187,6 +1210,9 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
                 },
             )?;
             guard.assign_pid(pid, false);
+            if let Some(fc) = crate::cgroup::can_fork_root() {
+                guard.set_cgroup(fc);
+            }
             Ok(true)
         }
         CopySpec::Fork { config, .. } => {
@@ -1204,12 +1230,8 @@ fn assign_pid_and_cgroup(guard: &mut UnpublishedTask, spec: &CopySpec<'_>) -> Ke
                 let (fd, file) = clone_pidfd(thread_pid, is_thread, config.pidfd_ptr)?;
                 guard.set_pidfd(fd, file);
             }
-            let into_cgroup = if config.flags & CLONE_INTO_CGROUP != 0 {
-                Some(crate::cgroup::cgroupfs::cgroup_from_fd(config.cgroup_fd)?)
-            } else {
-                None
-            };
-            if let Some(fc) = crate::cgroup::can_fork(into_cgroup)? {
+            let into_cgroup = guard.into_cgroup.take();
+            if let Some(fc) = crate::cgroup::can_fork(into_cgroup, is_thread)? {
                 guard.set_cgroup(fc);
             }
             Ok(is_init)
@@ -1768,9 +1790,9 @@ pub fn sys_clone3(uargs: UserPtr<CloneArgs>, size: u64) -> KernelResult<i64> {
     // 0..=NSIG: fits the CSIGNAL byte
     let exit_signal = crate::signal::ExitSignal::csignal(args.exit_signal as u8);
 
-    // CLONE_INTO_CGROUP requires cgroup fd and VER2 size
+    // CLONE_INTO_CGROUP requires cgroup fd in 0..=i32::MAX and VER2 size
     let cgroup_fd = if (args.flags & super::clone_flags::CLONE_INTO_CGROUP) != 0 {
-        if size < CLONE_ARGS_SIZE_VER2 as u64 {
+        if size < CLONE_ARGS_SIZE_VER2 as u64 || args.cgroup > i32::MAX as u64 {
             return Err(KernelError::InvalidArgument);
         }
         args.cgroup as i32

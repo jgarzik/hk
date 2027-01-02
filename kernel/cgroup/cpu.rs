@@ -145,18 +145,21 @@ static CPU_FILES: [ControlFile; 3] = [
     ControlFile {
         name: "cpu.max",
         mode: 0o644,
+        not_on_root: true,
         read: Some(cpu_max_read),
         write: Some(cpu_max_write),
     },
     ControlFile {
         name: "cpu.weight",
         mode: 0o644,
+        not_on_root: true,
         read: Some(cpu_weight_read),
         write: Some(cpu_weight_write),
     },
     ControlFile {
         name: "cpu.stat",
         mode: 0o444,
+        not_on_root: false,
         read: Some(cpu_stat_read),
         write: None,
     },

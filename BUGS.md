@@ -101,13 +101,6 @@ infallible, so each one is investigated, not written off.
 
 **Location**: `cgroup/mod.rs`, `cgroup/cgroupfs.rs`
 
-A task in a cgroup without a controller is charged nowhere for non-memory
-controllers; Linux charges the nearest ancestor that has it (the effective
-css; memory uses effective css). The no-internal-processes rule (EBUSY when
-enabling in a cgroup with tasks) is not enforced. A pids charge goes back
-when the task exits; Linux keeps a zombie charged until it is reaped
-(pids_release from release_task).
-
 Memory charging and cgroup OOM enforcement are implemented for user
 pages (`mm/memcontrol.rs` + `mm/vma/fault.rs` + `mm/reclaim/oom_kill.rs`). CPU
 bandwidth, IO limits, and `cgroup.freeze` are stored (and read back)
@@ -115,9 +108,7 @@ without throttling or freezing yet, and `cpu.stat`/`io.stat` report
 zeros. When they are applied, use Linux's shapes: CPU bandwidth under
 the bandwidth lock (`cfs_b->lock`, an `IrqSpinlock`: the period timer),
 the IO token bucket under the queue's lock (`blk-throttle`), and
-freezing under `cgroup_mutex`. `io.max` takes any `MAJ:MIN` a dev_t
-holds (`cgroup/io.rs` `io_max_write`); Linux resolves it to a live whole
-disk first (`blkg_conf_open_bdev`: `ENODEV` otherwise).
+freezing under `cgroup_mutex`.
 
 ## Network stack gaps
 

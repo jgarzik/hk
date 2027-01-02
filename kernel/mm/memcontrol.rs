@@ -606,13 +606,9 @@ pub fn page_matches_slot_mask(phys: u64, mask: &[u64; MEMCG_SLOT_WORDS]) -> bool
 /// in a child cgroup without `+memory` in its parent's `subtree_control`
 /// still charge against their ancestor's `memory.max`.
 #[cfg(not(test))]
-fn effective_memory_state(mut cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
-    loop {
-        if let Some(css) = cg.css(ControllerType::Memory) {
-            return css.private_as::<MemoryState>();
-        }
-        cg = cg.parent()?;
-    }
+fn effective_memory_state(cg: Arc<Cgroup>) -> Option<Arc<MemoryState>> {
+    cg.effective_css(ControllerType::Memory)?
+        .private_as::<MemoryState>()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1030,24 +1026,28 @@ static MEMORY_FILES: [ControlFile; 4] = [
     ControlFile {
         name: "memory.max",
         mode: 0o644,
+        not_on_root: true,
         read: Some(memory_max_read),
         write: Some(memory_max_write),
     },
     ControlFile {
         name: "memory.current",
         mode: 0o444,
+        not_on_root: true,
         read: Some(memory_current_read),
         write: None,
     },
     ControlFile {
         name: "memory.stat",
         mode: 0o444,
+        not_on_root: false,
         read: Some(memory_stat_read),
         write: None,
     },
     ControlFile {
         name: "memory.events",
         mode: 0o444,
+        not_on_root: true,
         read: Some(memory_events_read),
         write: None,
     },
@@ -1068,7 +1068,8 @@ fn memory_max_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), Kern
 /// Write memory.max
 fn memory_max_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError> {
     if let Some(state) = css.private_as::<MemoryState>() {
-        let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
+        let s = core::str::from_utf8(crate::util::string::until_nul(data))
+            .map_err(|_| KernelError::InvalidArgument)?;
         let trimmed = s.trim();
 
         let max = if trimmed == "max" {

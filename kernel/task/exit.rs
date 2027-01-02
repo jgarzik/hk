@@ -625,6 +625,7 @@ impl Unhashed {
     fn finish(self) {
         if let Some((t, pid)) = self.thread {
             crate::fs::filesystems::proc::proc_flush_pid(&t, pid);
+            crate::cgroup::release_task(&t);
             if let Some(s) = t.signal() {
                 wake_exec(s);
             }
@@ -818,6 +819,7 @@ fn release(gone: Option<Reaped>) {
         return;
     };
     crate::fs::filesystems::proc::proc_flush_pid(&t, pid);
+    crate::cgroup::release_task(&t);
     ucounts.dec(crate::task::Ucount::Nproc, 1);
     drop(t);
     if let Some(p) = parent {

@@ -62,6 +62,7 @@ pub static FREEZER_CONTROLLER: FreezerController = FreezerController;
 static FREEZER_FILES: [ControlFile; 1] = [ControlFile {
     name: "cgroup.freeze",
     mode: 0o644,
+    not_on_root: true,
     read: Some(freeze_read),
     write: Some(freeze_write),
 }];
@@ -77,12 +78,13 @@ fn freeze_read(css: &CgroupSubsysState, out: &mut SeqBuf) -> Result<(), KernelEr
 /// Write cgroup.freeze ("0" or "1"); the cgroupfs write holds
 /// CGROUP_MUTEX, as Linux cgroup_freeze_write under cgroup_mutex
 fn freeze_write(css: &CgroupSubsysState, data: &[u8]) -> Result<(), KernelError> {
-    let s = core::str::from_utf8(data).map_err(|_| KernelError::InvalidArgument)?;
-    let freeze = match s.trim() {
-        "0" => false,
-        "1" => true,
-        _ => return Err(KernelError::InvalidArgument),
+    let stripped = crate::util::string::strim(crate::util::string::until_nul(data));
+    let v = crate::util::kstrtox::kstrtoint(stripped, 0)?;
+    let freeze = match v {
+        0 => false,
+        1 => true,
+        _ => return Err(KernelError::Range),
     };
-    css.cgroup().ok_or(KernelError::Io)?.set_frozen(freeze);
+    css.cgroup().ok_or(KernelError::Io)?.set_frozen(freeze)?;
     Ok(())
 }
