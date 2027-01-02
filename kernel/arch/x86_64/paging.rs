@@ -25,7 +25,7 @@ pub const PAGE_CACHE_DISABLE: u64 = 1 << 4;
 const PAGE_ACCESSED: u64 = 1 << 5; // Hardware-set: page was accessed
 const PAGE_DIRTY: u64 = 1 << 6; // Hardware-set: page was written
 pub const PAGE_HUGE: u64 = 1 << 7;
-/// Global page bit (CR4.PGE): survives non-global CR3 switches
+/// Global page bit (CR4.PGE): a kernel mapping, kept across CR3 writes
 pub const PAGE_GLOBAL: u64 = 1 << 8;
 /// COW (Copy-on-Write) flag — available OS bit 9
 pub const PAGE_COW: u64 = 1 << 9;

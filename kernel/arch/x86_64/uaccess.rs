@@ -19,6 +19,7 @@
 //! The "canonical hole" (0x0000_8000_0000_0000 to 0xFFFF_7FFF_FFFF_FFFF) is invalid.
 //! Kernel addresses are in [0xFFFF_8000_0000_0000, 0xFFFF_FFFF_FFFF_FFFF].
 
+use super::cpu::{read_cr4, write_cr4};
 use crate::uaccess::UaccessArch;
 
 /// CR4 bit for SMAP enable
@@ -365,14 +366,9 @@ pub fn enable_smap(bsp: bool) {
         SMAP_ON.enable();
     }
     if SMAP_ON.is_enabled() {
-        let mut cr4: u64;
         // SAFETY: CPUID confirmed SMAP support on the BSP; setting CR4.SMAP
         // enables supervisor-mode access prevention on this CPU.
-        unsafe {
-            ::core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-            cr4 |= CR4_SMAP;
-            ::core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-        }
+        unsafe { write_cr4(read_cr4() | CR4_SMAP) };
     }
 }
 
@@ -382,14 +378,9 @@ pub fn enable_smap(bsp: bool) {
 /// Once enabled, any kernel execution of user pages will cause a page fault.
 pub fn enable_smep() {
     if cpu_has_smep() {
-        let mut cr4: u64;
         // SAFETY: CPUID confirmed SMEP support; setting CR4.SMEP enables
         // supervisor-mode execution prevention on this CPU.
-        unsafe {
-            ::core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-            cr4 |= CR4_SMEP;
-            ::core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-        }
+        unsafe { write_cr4(read_cr4() | CR4_SMEP) };
     }
 }
 

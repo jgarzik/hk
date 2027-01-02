@@ -1,10 +1,13 @@
 //! x86-64 TLB primitives for `mm::pgtable::tlb` (Linux arch/x86/include/asm/tlbflush.h)
 //!
-//! No PCID; permanent kernel image and direct-map mappings use `PAGE_GLOBAL`
-//! (`CR4.PGE` enabled), while all user, vmalloc, ioremap, module, and vmstack
-//! mappings are non-global so a CR3 write flushes every dynamic translation
-//! while keeping permanent kernel TLB entries warm across `switch_mm`. Other
-//! CPUs are reached by IPI (`mm::pgtable::tlb` shootdown).
+//! Every kernel mapping is `PAGE_GLOBAL` (Linux _PAGE_GLOBAL): it stays in
+//! the TLB across a change of address space, INVLPG drops it in all of
+//! them, and a CR3 write does not drop it. No PCID: a CR3 write drops
+//! every user translation. Other CPUs are reached by IPI
+//! (`mm::pgtable::tlb` shootdown).
+
+use super::cpu::{CR4_PGE, cpuid, read_cr4, write_cr4};
+use crate::sync::BootFlag;
 
 /// Per-address-space arch state: none without PCID
 pub struct ArchCtx;
@@ -19,18 +22,19 @@ impl ArchCtx {
 /// tlb_single_page_flush_ceiling)
 pub const FLUSH_CEILING: u64 = 33;
 
-/// Invalidate this CPU's translation of `va` (all levels: INVLPG also
-/// drops the paging-structure caches of the current address space)
+/// Invalidate this CPU's translation of `va`, a kernel (global) one in
+/// every address space (INVLPG also drops the paging-structure caches of
+/// the current address space)
 #[inline]
 pub fn local_flush_one(va: u64) {
     // SAFETY: TLB maintenance only
     unsafe { core::arch::asm!("invlpg [{}]", in(reg) va, options(nostack, preserves_flags)) };
 }
 
-/// Invalidate every non-global translation of this CPU (CR3 reload;
-/// permanent `PAGE_GLOBAL` kernel image and direct-map entries remain warm)
+/// Invalidate this CPU's user translations of the address space loaded
+/// (CR3 reload; Linux native_flush_tlb_local): global ones stay
 #[inline]
-pub fn local_flush_all() {
+pub fn local_flush_user() {
     // SAFETY: reloads the current table
     unsafe {
         core::arch::asm!(
@@ -40,6 +44,55 @@ pub fn local_flush_all() {
             options(nostack, preserves_flags)
         )
     };
+}
+
+/// Invalidate every translation of this CPU, global ones too (Linux
+/// native_flush_tlb_global)
+pub fn local_flush_all() {
+    if INVPCID_ON.is_enabled() {
+        invpcid_all();
+    } else {
+        toggle_pge();
+    }
+}
+
+/// The CPU has INVPCID (probed by [`init`])
+static INVPCID_ON: BootFlag = BootFlag::new();
+
+/// Probe the flush instructions, on the boot CPU, before another starts
+pub fn init() {
+    const INVPCID: u32 = 1 << 10;
+    if cpuid(7, 0).1 & INVPCID != 0 {
+        INVPCID_ON.enable();
+    }
+}
+
+/// INVPCID type 2: everything, with or without CR4.PCIDE
+fn invpcid_all() {
+    const ALL_AND_GLOBAL: u64 = 2;
+    let desc = [0u64; 2];
+    // SAFETY: TLB maintenance only; the CPU has it (the caller's check)
+    unsafe {
+        core::arch::asm!(
+            "invpcid {}, [{}]",
+            in(reg) ALL_AND_GLOBAL,
+            in(reg) &raw const desc,
+            options(readonly, nostack, preserves_flags)
+        )
+    };
+}
+
+/// Any change of CR4.PGE drops everything. Nothing else may change CR4
+/// meanwhile, so interrupts are off.
+fn toggle_pge() {
+    let _irq = crate::sync::local_irq_guard();
+    let cr4 = read_cr4();
+    // SAFETY: global pages off and on again: translations are only
+    // dropped; `cr4` is what the CPU ran with
+    unsafe {
+        write_cr4(cr4 ^ CR4_PGE);
+        write_cr4(cr4);
+    }
 }
 
 /// Hardware-broadcast flush of a user range: x86 has none, the caller
@@ -81,6 +134,11 @@ impl crate::arch::TlbOps for super::X86_64Arch {
     #[inline]
     fn local_flush_one(va: u64) {
         local_flush_one(va);
+    }
+
+    #[inline]
+    fn local_flush_user() {
+        local_flush_user();
     }
 
     #[inline]

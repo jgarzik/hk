@@ -2,7 +2,7 @@
 //! arch/x86/kernel/process_64.c), iopl and ioperm (ioport.c); the arch
 //! thread state hooks
 
-use super::cpu::CR4_TSD;
+use super::cpu::{CR4_TSD, read_cr4, write_cr4};
 use super::percpu::{
     self, ARCH_GET_CPUID, ARCH_GET_FS, ARCH_GET_GS, ARCH_SET_CPUID, ARCH_SET_FS, ARCH_SET_GS,
     read_fs_base, write_fs_base,
@@ -14,18 +14,11 @@ use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 /// Toggle `CR4.TSD` on this CPU to enforce `prctl(PR_SET_TSC, PR_TSC_SIGSEGV)`.
 fn write_cr4_tsd(disable: bool) {
+    let others = read_cr4() & !CR4_TSD;
+    let tsd = if disable { CR4_TSD } else { 0 };
     // SAFETY: updating only `CR4.TSD` (bit 2) toggles Ring 3 access to
     // `rdtsc`/`rdtscp` without affecting kernel execution or paging.
-    unsafe {
-        let mut cr4: u64;
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
-        if disable {
-            cr4 |= CR4_TSD;
-        } else {
-            cr4 &= !CR4_TSD;
-        }
-        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack));
-    }
+    unsafe { write_cr4(others | tsd) };
 }
 
 /// Apply `PR_SET_TSC` mode to the current task and CPU (`CR4.TSD`).

@@ -2853,7 +2853,9 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
   LOCKDEP builds allocate from 31 ASIDs, so the boot tests roll over
   hundreds of times on real switches.
 - `flush_tlb_kernel_range` (vmalloc/vmstack/module unmaps, ioremap):
-  arm64 `tlbi vaae1is` (all CPUs); x86 every active CPU (`on_each_cpu`).
+  arm64 `tlbi vaae1is` (all CPUs); x86 every active CPU (`on_each_cpu`):
+  the kernel half is mapped global, so a switch of address space drops
+  none of it, and a range over `FLUSH_CEILING` flushes global entries too.
   Called under sleeping `LazyVmap.flush` mutexes (`vmalloc:1`/`vmstack:1`/
   `module_mem:1`) or with no lock held (ioremap), never under a spin lock.
 - Who may flush: thread context, never under an IrqSpinlock or a lock
@@ -7548,7 +7550,7 @@ Features present in Linux that differ or remain unimplemented in hk:
 | Threaded IRQs | IRQ handlers in thread context | Not implemented | All IRQs run in interrupt context |
 | lockdep | Runtime deadlock detection | Full lockdep (1.5): transitive BFS cycle detection across spin, `IrqSpinlock`/`IrqRwLock`, and per-task sleeping locks, IRQ-safety and atomic-sleep/alloc checks (`make check LOCKDEP=1`) | Fixed BSS table bounds (classes/edges); no dynamic lock-class freeing on module unload |
 | RCU | Read-Copy-Update (preemptible/tree) | Non-preemptible classic RCU (`sync/rcu.rs`, 1.4.2): `read_lock`, `synchronize`, `call_rcu`, `kfree_rcu`, `put_rcu`, `rcu_barrier` | Non-preemptible kernel makes classic RCU exact; no SRCU or preemptible RCU |
-| Lazy TLB, PCID, global pages | kernel threads keep the last user mm; PCID tags; PGE | Kernel threads load the kernel table; every x86 CR3 write flushes all but the global entries, those of the kernel image and direct map (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
+| Lazy TLB, PCID | kernel threads keep the last user mm; PCID tags | Kernel threads load the kernel table; every x86 CR3 write flushes all but the global entries, the kernel half's (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
 | PTE locks | `spinlock_t` in the page-table page (ptdesc) | Queued spin lock in the table's struct page (lockdep-tracked as one class) | Same |
 
 ### Implications

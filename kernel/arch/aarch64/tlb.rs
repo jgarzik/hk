@@ -310,6 +310,12 @@ impl crate::arch::TlbOps for super::Aarch64Arch {
         local_flush_one(va);
     }
 
+    /// The kernel's go too: a CPU's own flush is rare here
+    #[inline]
+    fn local_flush_user() {
+        local_flush_all();
+    }
+
     #[inline]
     fn local_flush_all() {
         local_flush_all();

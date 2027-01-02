@@ -26,8 +26,8 @@ use crate::mm::pgtable::swapper::{
 use super::X86_64Arch;
 use super::multiboot2::{self, MEMORY_AVAILABLE};
 use super::paging::{
-    KERNEL_MAP, PAGE_GLOBAL, PAGE_HUGE, PAGE_OFFSET, PAGE_WRITABLE, PTE_ADDR_MASK, VMALLOC_START,
-    VMEMMAP_START, VMSTACK_START, phys_to_virt_table,
+    KERNEL_MAP, PAGE_HUGE, PAGE_OFFSET, PAGE_WRITABLE, PTE_ADDR_MASK, VMALLOC_START, VMEMMAP_START,
+    VMSTACK_START, phys_to_virt_table,
 };
 
 /// The first megabyte: BIOS data, EBDA, VGA memory, the AP trampoline
@@ -38,7 +38,6 @@ impl KmapOps for X86_64Arch {
     const PAGE_OFFSET: u64 = PAGE_OFFSET;
     const DIRECT_SPAN: u64 = VMALLOC_START - PAGE_OFFSET;
     const DIRECT_LOW: u64 = LOW_MEM;
-    const PROT_GLOBAL: u64 = PAGE_GLOBAL;
 
     /// CPUID 0x80000001 EDX.Page1GB
     fn gb_pages() -> bool {

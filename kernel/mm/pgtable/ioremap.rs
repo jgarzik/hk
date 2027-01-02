@@ -202,7 +202,8 @@ unsafe fn map_range(va: u64, pa: u64, n: usize, prot: u64) -> Result<(), KernelE
 }
 
 /// Point the ioremap page at `va` to `pa` instead (TLB self-test):
-/// break (clear, flush every CPU), then make
+/// break (clear, flush every CPU), then make. The flushes are of `span`
+/// bytes from `va`.
 ///
 /// # Safety
 ///
@@ -210,14 +211,14 @@ unsafe fn map_range(va: u64, pa: u64, n: usize, prot: u64) -> Result<(), KernelE
 /// permanent window), and `pa` MMIO or a frame the caller owns and
 /// touches through no other mapping.
 #[cfg(feature = "lockdep")]
-pub unsafe fn retarget(va: u64, pa: u64) -> Result<(), KernelError> {
+pub unsafe fn retarget(va: u64, pa: u64, span: u64) -> Result<(), KernelError> {
     // SAFETY: the caller's page (the caller's guarantee)
     unsafe { unmap_page(va) };
-    flush_tlb_kernel_range(va, va + PAGE_SIZE);
+    flush_tlb_kernel_range(va, va + span);
     // SAFETY: the caller's page, unmapped and flushed; `pa` as the
     // caller guarantees
     unsafe { map_page(va, pa, CurrentArch::PROT_DEVICE) }?;
-    flush_tlb_kernel_range(va, va + PAGE_SIZE);
+    flush_tlb_kernel_range(va, va + span);
     Ok(())
 }
 

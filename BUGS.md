@@ -1397,7 +1397,7 @@ Found by reading against Linux; not reproduced unless noted.
 
 **Location**: `arch/x86_64/tlb.rs`, `mm/pgtable/tlb.rs`, `arch/aarch64/`
 
-- x86 has no PCID: every CR3 write drops all non-global translations
+- x86 has no PCID: every CR3 write drops all user translations
   (Linux: PCID-tagged ASIDs per CPU), and no lazy TLB mode for kernel
   threads (Linux switch_mm_irqs_off leaves the old mm loaded).
 - No ranged or broadcast invalidation hardware: arm64 FEAT_TLBIRANGE

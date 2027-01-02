@@ -110,9 +110,30 @@ pub fn init_pat() {
     unsafe { wrmsr(MSR_IA32_PAT, PAT_LINUX_LAYOUT) };
 }
 
-/// CR4.PGE (Page Global Enable): preserves `PAGE_GLOBAL` permanent kernel
-/// mappings (`swapper::map_image`, `map_ram`) across user CR3 switches.
-const CR4_PGE: u64 = 1 << 7;
+/// This CPU's CR4
+pub fn read_cr4() -> u64 {
+    let v: u64;
+    // SAFETY: reading CR4 in ring 0 has no side effects
+    unsafe {
+        core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack, preserves_flags))
+    };
+    v
+}
+
+/// Load this CPU's CR4
+///
+/// # Safety
+///
+/// The CPU has every feature `v` turns on, and the kernel runs as well
+/// without each one it turns off.
+pub unsafe fn write_cr4(v: u64) {
+    // SAFETY: the caller's guarantee
+    unsafe { core::arch::asm!("mov cr4, {}", in(reg) v, options(nostack, preserves_flags)) };
+}
+
+/// CR4.PGE (Page Global Enable): the kernel half's translations
+/// (`PAGE_GLOBAL`) stay in the TLB when the address space changes
+pub const CR4_PGE: u64 = 1 << 7;
 
 /// Enable `CR4.PGE` on the current CPU if supported (`CPUID.01h:EDX[13]`).
 pub fn enable_pge() {
@@ -120,15 +141,9 @@ pub fn enable_pge() {
     if edx & (1 << 13) == 0 {
         return;
     }
-    // SAFETY: CPUID.01h:EDX[13] confirms PGE support; only permanent boot
-    // kernel mappings (`swapper::map_image`, `map_ram`) set `PAGE_GLOBAL`, while
-    // vmalloc/ioremap/user mappings remain non-global and flush on CR3 reload.
-    unsafe {
-        let mut cr4: u64;
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_PGE;
-        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-    }
+    // SAFETY: the CPU has it; only the kernel half, the same in every
+    // address space, is mapped `PAGE_GLOBAL`
+    unsafe { write_cr4(read_cr4() | CR4_PGE) };
 }
 
 /// Take machine checks as exceptions on this CPU (CR4.MCE; Linux
@@ -142,12 +157,7 @@ pub fn enable_mce() {
         return;
     }
     // SAFETY: vector 18 has its handler and stack (the caller's order)
-    unsafe {
-        let mut cr4: u64;
-        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
-        cr4 |= CR4_MCE;
-        core::arch::asm!("mov cr4, {}", in(reg) cr4, options(nostack, preserves_flags));
-    }
+    unsafe { write_cr4(read_cr4() | CR4_MCE) };
 }
 
 /// Enable the NX (No-Execute) bit in page tables

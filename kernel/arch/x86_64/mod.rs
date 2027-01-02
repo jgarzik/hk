@@ -488,6 +488,7 @@ pub fn early_init() {
     // SMEP: prevents kernel from executing user pages
     // SMAP: prevents kernel from accessing user pages without explicit stac/clac
     cpu::enable_pge();
+    tlb::init();
     uaccess::enable_smep();
     uaccess::enable_smap(true);
 

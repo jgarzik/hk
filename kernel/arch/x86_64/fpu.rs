@@ -23,7 +23,7 @@
 
 use crate::sync::BootOnce;
 
-use super::cpu::cpuid;
+use super::cpu::{cpuid, read_cr4};
 
 /// Bytes reserved for one save area (XSAVE x87|SSE|AVX needs 832)
 const FPU_AREA_SIZE: usize = 1024;
@@ -96,16 +96,11 @@ impl FpuArea {
 
 static INIT_AREA: FpuArea = FpuArea::init();
 
-fn read_cr4() -> u64 {
-    let v: u64;
-    // SAFETY: reading CR4 in ring 0 has no side effects.
-    unsafe { core::arch::asm!("mov {}, cr4", out(reg) v, options(nomem, nostack)) };
-    v
-}
-
-fn write_cr4(v: u64) {
-    // SAFETY: caller sets only supported FP/SIMD/XSAVE enable bits in CR4.
-    unsafe { core::arch::asm!("mov cr4, {}", in(reg) v, options(nostack)) };
+/// Load CR4 with the FP/SIMD bits of `v` set
+fn write_fp_cr4(v: u64) {
+    // SAFETY: the callers add only FP/SIMD/XSAVE enable bits the CPU has
+    // (SSE2 is part of x86-64; OSXSAVE by CPUID) to CR4's value
+    unsafe { super::cpu::write_cr4(v) };
 }
 
 fn xsetbv(xcr0: u64) {
@@ -140,7 +135,7 @@ pub fn init_cpu(bsp: bool) {
             if has_avx && supported & XFEATURE_AVX != 0 {
                 xcr0 |= XFEATURE_AVX;
             }
-            write_cr4(cr4 | CR4_OSXSAVE);
+            write_fp_cr4(cr4 | CR4_OSXSAVE);
             xsetbv(xcr0);
             // EBX: size of the standard-format image for the enabled XCR0
             let (_, size, _, _) = cpuid(0xd, 0);
@@ -152,7 +147,7 @@ pub fn init_cpu(bsp: bool) {
                 };
             } else {
                 xsetbv(XFEATURE_X87 | XFEATURE_SSE);
-                write_cr4(cr4);
+                write_fp_cr4(cr4);
             }
         }
         FPU_CFG.set(cfg);
@@ -160,10 +155,10 @@ pub fn init_cpu(bsp: bool) {
     let cfg = FPU_CFG.get_or(DEFAULT_FPU_CFG);
     if cfg.use_xsave {
         cr4 |= CR4_OSXSAVE;
-        write_cr4(cr4);
+        write_fp_cr4(cr4);
         xsetbv(cfg.xcr0);
     } else {
-        write_cr4(cr4);
+        write_fp_cr4(cr4);
     }
     // SAFETY: x87 FPU is enabled above; `fninit` resets x87 control/tag state.
     unsafe { core::arch::asm!("fninit", options(nomem, nostack)) };

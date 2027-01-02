@@ -413,6 +413,11 @@ pub mod tlb {
     }
 
     #[inline]
+    pub fn local_flush_user() {
+        <CurrentArch as TlbOps>::local_flush_user();
+    }
+
+    #[inline]
     pub fn local_flush_all() {
         <CurrentArch as TlbOps>::local_flush_all();
     }
@@ -846,10 +851,14 @@ pub trait TlbOps {
     /// Create an initial per-address-space context.
     fn new_ctx() -> Self::ArchCtx;
 
-    /// Invalidate this CPU's translation of `va`.
+    /// Invalidate this CPU's translation of `va`: a user address in the
+    /// address space loaded, a kernel address in every one.
     fn local_flush_one(va: u64);
 
-    /// Invalidate every translation on this CPU.
+    /// Invalidate this CPU's user translations of the address space loaded.
+    fn local_flush_user();
+
+    /// Invalidate every translation on this CPU, the kernel's too.
     fn local_flush_all();
 
     /// Hardware-broadcast flush of user range `[start, end)` with stride
@@ -1524,9 +1533,6 @@ pub trait KmapOps: IoremapOps {
     /// The direct map has all of physical [0, this), RAM or not (x86:
     /// the first MB, as Linux init_mem_mapping); the image is above it
     const DIRECT_LOW: u64;
-    /// Kept in the TLB when the address space changes, for mappings that
-    /// stay (x86 _PAGE_GLOBAL; arm64 kernel entries are global as such)
-    const PROT_GLOBAL: u64;
     /// The CPU has 1GB pages
     fn gb_pages() -> bool;
     /// A 2MB or 1GB leaf entry mapping `pa` with `prot`

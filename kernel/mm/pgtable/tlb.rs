@@ -229,13 +229,13 @@ pub fn flush_tlb_kernel_range(start: u64, end: u64) {
 
 /// The kernel-range flush on one CPU (interrupts off)
 fn kernel_flush_ipi(&(start, end): &(u64, u64)) {
-    local_flush(start, end, PAGE_SHIFT);
+    local_flush(start, end, PAGE_SHIFT, arch::local_flush_all);
 }
 
-/// Flush [start, end) on this CPU, everything past `FLUSH_CEILING`
-fn local_flush(start: u64, end: u64, shift: u32) {
+/// Flush [start, end) on this CPU, with `all` past `FLUSH_CEILING`
+fn local_flush(start: u64, end: u64, shift: u32, all: fn()) {
     if end == FLUSH_ALL || end.saturating_sub(start) >> shift > arch::FLUSH_CEILING {
-        arch::local_flush_all();
+        all();
         return;
     }
     let mut va = start & !((1u64 << shift) - 1);
@@ -263,10 +263,10 @@ fn flush_func(f: &FlushInfo) {
     }
     let partial = f.end != FLUSH_ALL && f.new_gen == local + 1 && f.new_gen == mm_gen;
     if partial {
-        local_flush(f.start, f.end, f.stride_shift);
+        local_flush(f.start, f.end, f.stride_shift, arch::local_flush_user);
         st.loaded_gen.store(f.new_gen, Ordering::Relaxed);
     } else {
-        arch::local_flush_all();
+        arch::local_flush_user();
         st.loaded_gen.store(mm_gen, Ordering::Relaxed);
     }
     let _ = f.freed_tables; // x86 INVLPG drops the paging-structure caches too
