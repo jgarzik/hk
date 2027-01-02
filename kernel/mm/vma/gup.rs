@@ -348,6 +348,23 @@ pub fn user_page_phys(addr: u64) -> Result<u64, KernelError> {
     }
 }
 
+/// The page at `addr` of `mm` is there for `access` (Linux
+/// follow_page_mask without FOLL_GET): present, and writable for a write,
+/// so a private mapping has its own page. The caller faults it in until
+/// it is: one fault may only get part of the way, or find the entry
+/// changed.
+pub(super) fn mapped_for(mm: &Mm, addr: u64, access: Access) -> bool {
+    let allows = |e| access != Access::Write || paging::pte_write(e);
+    let map = mm.mmap_read();
+    let t = PgTables::new(mm, &map);
+    let pmd = t.pmd(addr).map_or(0, |p| p.settled());
+    if paging::pmd_huge(pmd) {
+        return allows(pmd);
+    }
+    let pte = t.pte(addr).map_or(0, |p| p.get());
+    paging::pte_present(pte) && !paging::pte_protnone(pte) && allows(pte)
+}
+
 /// What pinning one page found
 enum Follow {
     /// Pinned: its frame

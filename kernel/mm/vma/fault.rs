@@ -336,6 +336,14 @@ fn fault(
         return Ok(());
     }
     if paging::pte_present(pte) {
+        // The write first: it leaves the page young too, in one fault
+        // (Linux handle_pte_fault)
+        if access == Access::Write && !paging::pte_write(pte) {
+            return do_wp_page(mm, ptep, pte, addr, &area);
+        }
+        if access == Access::Exec && !paging::pte_exec(pte) {
+            return Err(VmFault::Segv);
+        }
         if !paging::pte_young(pte) {
             // Access Flag fault (an arm64 CPU that does not set the flag
             // itself, AF cleared by LRU aging): restore young bit. No flush: such an entry is never cached
@@ -346,12 +354,6 @@ fn fault(
             }
             drop(l);
             return Ok(());
-        }
-        if access == Access::Write && !paging::pte_write(pte) {
-            return do_wp_page(mm, ptep, pte, addr, &area);
-        }
-        if access == Access::Exec && !paging::pte_exec(pte) {
-            return Err(VmFault::Segv);
         }
         // Spurious: another CPU resolved it, or a stale TLB entry
         fix_spurious_fault(mm, addr);
@@ -400,11 +402,6 @@ fn huge_fault(
     let pmdp = t.pmd(addr)?;
     let pmd = pmdp.get();
     if paging::pmd_huge(pmd) {
-        if !paging::pte_young(pmd) {
-            // Access Flag fault, as for a 4KB page; AF cleared by MADV_COLD
-            pmdp.mkyoung(&crate::mm::pgtable::ptl::pt_lock(mm));
-            return Some(Ok(()));
-        }
         if access == Access::Write && !paging::pte_write(pmd) {
             // Write-protected huge page: split, then fault on the 4KB
             // page; a racing fault may have split (or unmapped) it
@@ -413,6 +410,11 @@ fn huge_fault(
         }
         if access == Access::Exec && !paging::pte_exec(pmd) {
             return Some(Err(VmFault::Segv));
+        }
+        if !paging::pte_young(pmd) {
+            // Access Flag fault, as for a 4KB page; AF cleared by MADV_COLD
+            pmdp.mkyoung(&crate::mm::pgtable::ptl::pt_lock(mm));
+            return Some(Ok(()));
         }
         fix_spurious_fault(mm, addr);
         return Some(Ok(()));

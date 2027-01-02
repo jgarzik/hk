@@ -41,6 +41,10 @@
 //!   mapped with: a page past it (mapping grown by mremap) is SIGBUS
 //! - FORK_PRIVATE_COW: a MAP_PRIVATE page is copy-on-write: neither side
 //!   sees the other's write
+//! - FORK_WRITE_FAULTS: a child's first write to a page the parent wrote
+//!   takes one fault
+//! - FORK_MLOCK_COW: mlock in a child gives it its own pages: writing to
+//!   them then takes no fault
 //! - FORK_MPROTECT_COW: mprotect read-only then read-write after fork does
 //!   not make the shared copy-on-write page writable
 //! - FORK_RDONLY_COW: same for a page that was read-only at fork
@@ -92,6 +96,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use crate::harness::report_code;
 use crate::helpers::{host_mode, print, print_num, println};
 use crate::mm::reclaim::lifetime::meminfo;
+use crate::proc::system::vmstat::minflt;
 use crate::thread::Slot;
 use hk_syscall::Space;
 use hk_syscall::load;
@@ -99,7 +104,7 @@ use hk_syscall::{
     IPC_CREAT, IPC_PRIVATE, IoIn, IoOut, MADV_DONTFORK, MADV_DONTNEED, MADV_REMOVE,
     MADV_WIPEONFORK, MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, MREMAP_MAYMOVE, O_CREAT, O_RDONLY,
     O_RDWR, O_TRUNC, PROT_READ, PROT_WRITE, Remote, Timespec, shm, sys_close, sys_exit, sys_fork,
-    sys_ftruncate, sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv,
+    sys_ftruncate, sys_mlock, sys_nanosleep, sys_open, sys_pipe, sys_pread64, sys_process_vm_readv,
     sys_process_vm_writev, sys_pwrite64, sys_read, sys_sched_yield, sys_setresuid, sys_shmctl,
     sys_shmget, sys_unlink, sys_wait4, sys_write,
 };
@@ -128,6 +133,7 @@ pub fn run_tests() {
     shmem_remove_past_size();
     private_cow();
     mprotect_cow();
+    child_write_faults();
     rdonly_cow();
     cow_race();
     zero_shared_fork();
@@ -548,6 +554,46 @@ fn shmem_dontneed() {
         }
         0
     });
+}
+
+/// A forked child's page faults for writing to `n` pages at `p` that the
+/// parent wrote, having locked them in memory first if `lock`
+fn faults_of_child(vm: &Space, p: u64, n: u64, lock: bool) -> i64 {
+    const LOCK_FAILED: u64 = 255;
+    let pid = sys_fork();
+    if pid == 0 {
+        if lock && sys_mlock(p, n * PAGE) != 0 {
+            sys_exit(LOCK_FAILED);
+        }
+        let before = minflt();
+        for i in 0..n {
+            put(vm, p + i * PAGE, CHILD);
+        }
+        sys_exit((minflt() - before).min(254) as u64);
+    }
+    let mut st = 0i32;
+    sys_wait4(pid, Some(&mut st), 0, None);
+    i64::from(st >> 8)
+}
+
+fn child_write_faults() {
+    const N: u64 = 64;
+    /// Pages of the child's own, its stack and such
+    const OTHER: i64 = 8;
+    let mut vm = Space::new();
+    let p = map(&mut vm, N * PAGE, MAP_PRIVATE);
+    if p == 0 {
+        return report_code(b"FORK_WRITE_FAULTS", -1);
+    }
+    for i in 0..N {
+        put(&vm, p + i * PAGE, PARENT);
+    }
+    let n = faults_of_child(&vm, p, N, false);
+    let one_each = (N as i64..=N as i64 + OTHER).contains(&n);
+    report_code(b"FORK_WRITE_FAULTS", if one_each { 0 } else { n.max(1) });
+    let n = faults_of_child(&vm, p, N, true);
+    report_code(b"FORK_MLOCK_COW", if n <= OTHER { 0 } else { n });
+    vm.munmap(p, N * PAGE);
 }
 
 fn shmem_dontunmap() {
