@@ -65,6 +65,13 @@ class TestSigs(unittest.TestCase):
             nested += die(depth, 0x20 + depth, "namespace", name="n")
         self.assertEqual(self.sig(cu(0) + FUNC + nested + opaque(9) + U8), WANT)
 
+    def test_method_of_the_same_name(self):
+        """A mangled function is exported by its mangled name only."""
+        method = die(1, 0x20, "subprogram", linkage_name="_ZN3foo4hk_fE",
+                     name="hk_f")
+        self.assertEqual(
+            self.sig(cu(0) + method + FUNC + opaque(1) + U8), WANT)
+
     def test_missing_type_is_an_error(self):
         with self.assertRaises(RuntimeError):
             self.sig(cu(0) + FUNC)

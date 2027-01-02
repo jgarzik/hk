@@ -293,8 +293,9 @@ def _exported_sym(die: dict, target_syms: set[str]) -> str | None:
     """The exported function a DW_TAG_subprogram describes, if it does."""
     if die["tag"] != "DW_TAG_subprogram":
         return None
-    names = (die["attrs"].get("DW_AT_linkage_name"), die["attrs"].get("DW_AT_name"))
-    return next((n for n in names if n in target_syms), None)
+    # Its plain name is its symbol only if it has no mangled one
+    sym = die["attrs"].get("DW_AT_linkage_name") or die["attrs"].get("DW_AT_name")
+    return sym if sym in target_syms else None
 
 
 def read_dies(dump, target_syms: set[str]) -> tuple[dict[int, dict], dict[str, dict]]:
