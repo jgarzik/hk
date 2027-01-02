@@ -7,6 +7,8 @@
 //!   the file's end stops at the first page that cannot be faulted in
 //!   (SIGBUS): ENOMEM. MAP_POPULATE of the same mapping still succeeds
 //!   (mmap ignores populate errors).
+//! - MLOCK_MIXED_SIZES: mlock of a mapping with a 2MB page between 4KB
+//!   ones (where MADV_HUGEPAGE gives one) leaves no page to fault in
 //! - MLOCK_KILLABLE: SIGKILL ends a process in the middle of mlock of a
 //!   large range: it dies long before the mlock would have finished
 //!   (timed against a full mlock of the same size; skipped when that
@@ -22,6 +24,7 @@ use crate::harness::verdict;
 use crate::helpers::{print, print_num, println, skip};
 use crate::mm::reclaim::lifetime::meminfo;
 use crate::net::sk::now_ms;
+use crate::proc::system::vmstat::minflt;
 use hk_syscall::Space;
 use hk_syscall::{
     MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED, O_CREAT, O_RDWR, PROT_READ, PROT_WRITE, Timespec,
@@ -37,6 +40,7 @@ const SIGKILL: u32 = 9;
 
 pub fn run_tests() {
     beyond_eof();
+    mixed_sizes();
     killable();
     resched();
 }
@@ -67,6 +71,33 @@ fn beyond_eof() {
         lock == ENOMEM && q >= 0,
         if lock != ENOMEM { lock } else { 1000 + q },
     );
+}
+
+/// A 2MB page's worth with a few pages on either side, in one mapping
+fn mixed_sizes() {
+    const HUGE: u64 = 2 << 20;
+    const MADV_HUGEPAGE: i32 = 14;
+    const SIDE: u64 = 4 * PAGE;
+    let name = b"MLOCK_MIXED_SIZES";
+    let mut vm = Space::new();
+    let rw = PROT_READ | PROT_WRITE;
+    let raw = vm.mmap(0, 3 * HUGE, rw, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if raw < 0 {
+        return verdict(name, false, raw);
+    }
+    vm.madvise(raw as u64, 3 * HUGE, MADV_HUGEPAGE);
+    let at = (raw as u64 + SIDE).next_multiple_of(HUGE) - SIDE;
+    let len = SIDE + HUGE + SIDE;
+    let r = sys_mlock(at, len);
+    let before = minflt();
+    for a in (at..at + len).step_by(PAGE as usize) {
+        vm.put::<u64>(a, a);
+    }
+    let faults = minflt() - before;
+    vm.munmap(raw as u64, 3 * HUGE);
+    // No fault but for other pages, this process's stack and such
+    let ok = r == 0 && before >= 0 && (0..SIDE as i64 / PAGE as i64).contains(&faults);
+    verdict(name, ok, if r < 0 { r } else { faults });
 }
 
 /// Child: map and mlock `len` bytes; reports the ms it took on `fd`

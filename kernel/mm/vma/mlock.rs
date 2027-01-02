@@ -50,7 +50,7 @@ pub(super) fn populate_range(start: u64, len: u64, ignore_errors: bool) -> Resul
         let from = addr.max(vs);
         let to = ve.min(end);
         if let Some(a) = access
-            && let Err(e) = populate_pages(&mm, from, to, a)
+            && let Err(e) = super::gup::populate(&mm, from, to, a)
             && (!ignore_errors || e == KernelError::Interrupted)
         {
             return Err(e);
@@ -83,37 +83,6 @@ fn populate_vma(
         Some(Access::Read)
     };
     Some((vs, ve, access))
-}
-
-/// Fault in the pages of [from, to) of one VMA that are not there yet for
-/// `access`, stopping at the first page that fails or at a pending
-/// SIGKILL, and giving up the CPU between pages when the slice is used up
-/// (Linux __get_user_pages: fatal_signal_pending, then cond_resched, for
-/// every page). No lock is held between pages.
-fn populate_pages(
-    mm: &crate::mm::Mm,
-    from: u64,
-    to: u64,
-    access: super::fault::Access,
-) -> Result<(), KernelError> {
-    use super::fault::{VmFault, handle_mm_fault};
-    for a in (from..to).step_by(PAGE_SIZE as usize) {
-        loop {
-            if crate::signal::fatal_signal_pending() {
-                return Err(KernelError::Interrupted);
-            }
-            crate::task::sched::cond_resched();
-            if super::gup::mapped_for(mm, a, access) {
-                break;
-            }
-            match handle_mm_fault(mm, a, access) {
-                Ok(()) => {}
-                Err(VmFault::Oom) => return Err(KernelError::OutOfMemory),
-                Err(_) => return Err(KernelError::BadAddress),
-            }
-        }
-    }
-    Ok(())
 }
 
 /// mlock syscall: lock the pages of [addr, addr + len) in memory. Sets
