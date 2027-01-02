@@ -871,6 +871,21 @@ fn read_tty_exact(tfd: i64, tag: &'static [u8], expected: &[u8]) -> R {
     )
 }
 
+/// Nothing to read comes for a while; else its first byte
+fn read_nothing(tfd: i64, tag: &'static [u8]) -> R {
+    let mut pfd = PollFd {
+        fd: tfd as i32,
+        events: POLLIN,
+        revents: 0,
+    };
+    let pr = sys_poll(core::slice::from_mut(&mut pfd), 30);
+    let mut got = [0u8; 1];
+    if pr > 0 {
+        sys_read(tfd as u64, &mut got);
+    }
+    check(tag, pr == 0, i64::from(got[0]))
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct VtStat {
@@ -1241,6 +1256,15 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
         )?;
         press_key(ufd, KEY_A)?;
         read_tty_exact(tfd, b"kbd_raw_a", &[KEY_A as u8, (KEY_A as u8) | 0x80])?;
+        // A keyboard answers the commands that set its LEDs: no key
+        for leds in [7, 0, 0xff] {
+            check(
+                b"kbd_raw_setled",
+                sys_ioctl(tfd as i32, KDSETLED, leds) == 0,
+                0,
+            )?;
+            read_nothing(tfd, b"kbd_raw_leds_silent")?;
+        }
 
         check(
             b"kbd_mode_off",
@@ -1248,13 +1272,7 @@ fn test_kbd() -> Result<Option<&'static [u8]>, (&'static [u8], i64)> {
             0,
         )?;
         press_key(ufd, KEY_A)?;
-        let mut pfd = PollFd {
-            fd: tfd as i32,
-            events: POLLIN,
-            revents: 0,
-        };
-        let pr = sys_poll(core::slice::from_mut(&mut pfd), 30);
-        check(b"kbd_off_silent", pr == 0, pr)?;
+        read_nothing(tfd, b"kbd_off_silent")?;
 
         check(
             b"kbd_mode_uni",

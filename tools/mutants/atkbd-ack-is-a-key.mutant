@@ -1,0 +1,7 @@
+# The keyboard's answer to a command goes on to the readers as a key.
+scenario: x86_64
+fails: KBD
+file: modules/input/atkbd/lib.rs
+replace:         self.awaited = false;
+occurrence: 2
+with:         self.awaited = false; return true;

@@ -1645,16 +1645,6 @@ Tag = roadmap phase (doc/ROADMAP.md).
   its DAD work has started or after it has ended
   (`addrconf_dad_failure` looks at the state). To tell: print how long
   after the address was added the claim went out.
-- **A PS/2 keyboard's ACK reaches readers as a key** (`KBD:FAIL
-  kbd_raw_a`, now and then, on x86): `write_leds`
-  (`modules/input/atkbd/lib.rs`) sends the command and the LED byte
-  without waiting for the keyboard's ACK to either, and the IRQ handler
-  reports every byte as `MSC_RAW`. So a `K_RAW` reader gets a 0xFA
-  between two scancodes when the LEDs are set meanwhile. A NAK is not
-  answered by sending again either. Linux libps2 (`ps2_command`,
-  `ps2_handle_ack`) waits for each ACK, takes it out of the stream and
-  sends again after a NAK. To reproduce: set the LEDs (`KDSETLED`) in a
-  loop while a `K_RAW` reader gets keys.
 - **MEM_SLAB_TIME_WAIT just over its limit** (LOCKDEP x86, now and then,
   on a busy host): Slab grew 1004 kB for the second 1000 entries, where
   1 KB each is allowed and LOCKDEP boots otherwise show about 850.
