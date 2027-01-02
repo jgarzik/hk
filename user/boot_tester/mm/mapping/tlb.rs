@@ -5,19 +5,25 @@
 //! runs as written (instruction caches synced, arm64). Each case runs
 //! in a child whose fate is checked.
 
+use crate::arch::fpu::{cpus, pin};
 use crate::harness::fail_num;
+use crate::helpers::sleep_ms;
 use crate::helpers::{print, println};
+use crate::thread::Thread;
 use core::ffi::CStr;
+use core::sync::atomic::{AtomicU64, Ordering};
 use hk_syscall::Space;
 use hk_syscall::load;
 use hk_syscall::{
-    MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_EXEC, PROT_READ, PROT_WRITE,
-    sys_close, sys_exit, sys_fork, sys_open, sys_unlink, sys_wait4, sys_write,
+    MADV_DONTNEED, MAP_ANONYMOUS, MAP_PRIVATE, O_CREAT, O_RDWR, O_TRUNC, PROT_EXEC, PROT_READ,
+    PROT_WRITE, sys_close, sys_exit, sys_fork, sys_kill, sys_open, sys_pipe2, sys_read,
+    sys_sched_yield, sys_unlink, sys_wait4, sys_write,
 };
 
 use crate::helpers::PAGE;
 const RW: u32 = PROT_READ | PROT_WRITE;
 const SIGSEGV: i64 = 11;
+const SIGKILL: u32 = 9;
 
 /// `return 42` (x86-64: mov eax, 42; ret)
 #[cfg(target_arch = "x86_64")]
@@ -31,6 +37,8 @@ pub fn run_tests() {
     expect(b"TLB_MUNMAP_LARGE_SEGV", munmap_large, SIGSEGV);
     expect(b"TLB_MPROTECT_RO_SEGV", mprotect_ro_write, SIGSEGV);
     expect(b"TLB_COW_CHURN", cow_churn, 0);
+    expect(b"TLB_REPLACED_WHILE_IDLE", || replaced_while_away(false), 0);
+    expect(b"TLB_REPLACED_WHILE_BUSY", || replaced_while_away(true), 0);
     expect(b"TLB_EXEC_MPROTECT", exec_mprotect, 42);
     expect(b"TLB_EXEC_FILE", exec_file, 42);
     expect(b"TLB_EXEC_COW", exec_cow, 42);
@@ -176,6 +184,85 @@ unsafe fn call(a: u64) -> i64 {
     // SAFETY: the caller's contract; a page that is not executable faults
     let f: extern "C" fn() -> i32 = unsafe { core::mem::transmute(p) };
     i64::from(f())
+}
+
+/// The reader thread's page and pipe ends
+static PAGE_READ: AtomicU64 = AtomicU64::new(0);
+static ASK: AtomicU64 = AtomicU64::new(0);
+static ANSWER: AtomicU64 = AtomicU64::new(0);
+
+/// Answer each byte of `ASK` with the word at `PAGE_READ`; exit at its end
+extern "C" fn page_reader(cpu: u64) -> ! {
+    pin(cpu);
+    let mut c = [0u8; 1];
+    while sys_read(ASK.load(Ordering::Relaxed), &mut c) == 1 {
+        let v = load(PAGE_READ.load(Ordering::Relaxed));
+        sys_write(ANSWER.load(Ordering::Relaxed), &v.to_ne_bytes());
+    }
+    sys_exit(0)
+}
+
+/// A process that keeps `cpu` busy until it is killed
+fn rival(cpu: u64) -> i64 {
+    let pid = sys_fork();
+    if pid == 0 {
+        pin(cpu);
+        loop {
+            sys_sched_yield();
+        }
+    }
+    pid
+}
+
+/// A page that a thread on another CPU read gets another frame while that
+/// thread sleeps, and its CPU idles or runs another process (`busy`): a
+/// flush need not reach the CPU then, but the thread must see the new one
+/// when it runs again
+fn replaced_while_away(busy: bool) -> i64 {
+    static READER: Thread = Thread::new();
+    let all = cpus();
+    let (here, there) = (all.isolate_lowest_one(), all.isolate_highest_one());
+    if here == there {
+        return 0;
+    }
+    pin(here);
+    let other = if busy { rival(there) } else { 0 };
+    let mut vm = Space::new();
+    let p = map(&mut vm, 2 * PAGE, RW);
+    let (mut ask, mut answer) = ([0i32; 2], [0i32; 2]);
+    sys_pipe2(&mut ask, 0);
+    sys_pipe2(&mut answer, 0);
+    PAGE_READ.store(p, Ordering::Relaxed);
+    ASK.store(ask[0] as u64, Ordering::Relaxed);
+    ANSWER.store(answer[1] as u64, Ordering::Relaxed);
+    if READER.start(page_reader, there) <= 0 {
+        return 1;
+    }
+    let read_there = || {
+        let mut v = [0u8; 8];
+        sys_write(ask[1] as u64, b"?");
+        sys_read(answer[0] as u64, &mut v);
+        u64::from_ne_bytes(v)
+    };
+    let mut stale = 0;
+    for i in 1..=100 {
+        put(&vm, p, 2 * i);
+        stale += i64::from(read_there() != 2 * i);
+        sleep_ms(1);
+        // The frame goes to the second page, and the first gets another
+        vm.madvise(p + PAGE, PAGE, MADV_DONTNEED);
+        vm.madvise(p, PAGE, MADV_DONTNEED);
+        put(&vm, p + PAGE, 0);
+        put(&vm, p, 2 * i + 1);
+        stale += i64::from(read_there() != 2 * i + 1);
+    }
+    // The reader ends
+    sys_close(ask[1] as u64);
+    if busy {
+        sys_kill(other, SIGKILL);
+        sys_wait4(other, None, 0, None);
+    }
+    stale.min(100)
 }
 
 fn copy_code(vm: &Space, a: u64) {

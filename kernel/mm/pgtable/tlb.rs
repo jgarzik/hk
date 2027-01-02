@@ -7,37 +7,40 @@
 //! (arm64 `TLBI ...IS`) the arch does it all; otherwise (x86) a flush
 //! reaches the CPUs that have the address space loaded:
 //!
-//! - Each [`Mm`] has an [`MmContext`]: `cpumask`, the CPUs it is loaded
-//!   on, and `tlb_gen`, bumped by every flush of it.
+//! - Each [`Mm`] has an [`MmContext`]: `ctx_id`, never used again;
+//!   `cpumask`, the CPUs that loaded it (and may have left it); and
+//!   `tlb_gen`, bumped by every flush of it.
 //! - Each CPU has a [`TlbState`]: the mm it has loaded (`loaded_mm`;
-//!   [`SWITCHING`] while [`switch_mm`] changes it) and the `tlb_gen` its
-//!   TLB is known to reflect (`loaded_gen`).
+//!   [`SWITCHING`] while [`switch_mm`] changes it) and, for that one and
+//!   the ones before it whose translations it still has, a slot with the
+//!   `ctx_id` and the `tlb_gen` those translations are known to reflect.
 //! - A flush bumps `tlb_gen` (a full barrier: the PTE changes before it
 //!   are visible to any CPU that then reads the new generation) and
 //!   brings this CPU up to date if it has the mm loaded ([`flush_func`]).
+//! - The other CPUs that have it loaded get the flush by IPI
+//!   (`smp_call_function_many`, waiting): their handler does the same. A
+//!   CPU that left the mm is not interrupted: its slot stays behind.
 //! - [`switch_mm`] follows Linux switch_mm_irqs_off: `loaded_mm` =
 //!   SWITCHING, this CPU's cpumask bit set, a full barrier, `tlb_gen`
-//!   read, then the table loaded (x86: the CR3 write flushes all) and
-//!   `loaded_mm`/`loaded_gen` set. A flusher that misses the bit made
-//!   its PTE change before the barrier, so the walk after the load sees
-//!   it; one that sees the bit reaches this CPU.
-//!
-//! - The other CPUs of the cpumask get the flush by IPI
-//!   (`smp_call_function_many`, waiting): their handler does the same.
+//!   read, then the table loaded in the mm's slot, flushing it if it is
+//!   behind, and `loaded_mm` set. A flusher that finds another mm loaded
+//!   made its PTE change before the barrier, so this CPU sees the new
+//!   generation; else it finds SWITCHING or the mm, and interrupts it.
 //!
 //! A page fault that installs an entry, or adds rights to one, flushes no
 //! other CPU ([`fix_spurious_fault`]): at worst that one faults too.
 //!
-//! Generations order flushes: a CPU whose `loaded_gen` already covers
-//! a flush skips it; one more than one generation behind flushes all.
+//! Generations order flushes: a CPU whose slot already covers a flush
+//! skips it; one more than one generation behind flushes all.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering, fence};
 
-use crate::arch::CurrentArch;
+use crate::arch::{CurrentArch, TlbSlot};
 use crate::cpu::this_id;
 use crate::mm::{Mm, PAGE_SHIFT, page_align_down};
 use crate::sync::local_irq_guard;
-use crate::util::cpumask::CpuMask;
+use crate::task::sched::get_ticks;
+use crate::util::cpumask::{CpuMask, CpuSet};
 
 use crate::arch::tlb as arch;
 pub use crate::arch::tlb::ArchCtx;
@@ -51,13 +54,31 @@ const FLUSH_ALL: u64 = u64::MAX;
 /// address: those are aligned)
 const SWITCHING: usize = 1;
 
+/// The `ctx_id` of a slot with no address space's translations
+const NO_CTX: u64 = 0;
+/// The kernel's table's `ctx_id`. Its generation is always 0: it has no
+/// user translations to flush.
+const KERNEL_CTX: u64 = 1;
+/// The last `ctx_id` given out (Linux last_mm_ctx_id). For all CPUs, as an
+/// id names an address space on each; changed when one is made only.
+static LAST_CTX_ID: AtomicU64 = AtomicU64::new(KERNEL_CTX);
+
+/// Ticks between two trims of a cpumask: a second
+const TRIM_TICKS: u64 = 1000 / crate::task::sched::TICK_MS;
+
 /// TLB state of an address space (Linux mm_context_t)
 pub struct MmContext {
-    /// CPUs that have it loaded (x86 without PCID: a CPU that switched
-    /// away holds none of its entries, its bit is cleared)
-    pub cpumask: CpuMask,
+    /// Names it in the CPUs' slots; no later one gets the same
+    ctx_id: u64,
+    /// CPUs that loaded it. One that left it stays until a flush reaches
+    /// it ([`flush_func`]): a switch changes this shared mask only when it
+    /// must.
+    cpumask: CpuMask,
     /// Bumped by every flush (Linux context.tlb_gen)
-    pub tlb_gen: AtomicU64,
+    tlb_gen: AtomicU64,
+    /// When the next flush interrupts the CPUs that left it too, to take
+    /// them off `cpumask`, in ticks (Linux next_trim_cpumask)
+    next_trim: AtomicU64,
     /// Changes under way whose flush is still to come ([`FlushPending`];
     /// Linux mm->tlb_flush_pending)
     flush_pending: AtomicU32,
@@ -68,11 +89,24 @@ pub struct MmContext {
 impl MmContext {
     pub fn new() -> Self {
         Self {
+            ctx_id: LAST_CTX_ID.fetch_add(1, Ordering::Relaxed) + 1,
             cpumask: CpuMask::new(),
             tlb_gen: AtomicU64::new(0),
+            next_trim: AtomicU64::new(get_ticks() + TRIM_TICKS),
             flush_pending: AtomicU32::new(0),
             arch: arch::new_ctx(),
         }
+    }
+
+    /// Once a second a flush is for every CPU of the mask (Linux
+    /// should_trim_cpumask)
+    fn should_trim(&self) -> bool {
+        let now = get_ticks();
+        let due = now > self.next_trim.load(Ordering::Relaxed);
+        if due {
+            self.next_trim.store(now + TRIM_TICKS, Ordering::Relaxed);
+        }
+        due
     }
 }
 
@@ -114,36 +148,83 @@ pub fn flush_pending(mm: &Mm) -> bool {
     mm.context().flush_pending.load(Ordering::Acquire) != 0
 }
 
+/// The translations a CPU has of one address space (Linux tlb_context)
+struct Slot {
+    /// Whose, or [`NO_CTX`]
+    ctx_id: AtomicU64,
+    /// The `tlb_gen` they reflect
+    tlb_gen: AtomicU64,
+}
+
+impl Slot {
+    const fn new(ctx_id: u64) -> Self {
+        Self {
+            ctx_id: AtomicU64::new(ctx_id),
+            tlb_gen: AtomicU64::new(0),
+        }
+    }
+}
+
 /// One CPU's TLB state (Linux cpu_tlbstate). Written by its own CPU
 /// only, with interrupts disabled (the flush IPI handler runs there
-/// too); atomics so that no `unsafe` is needed, Relaxed since no other
-/// CPU reads them.
-struct TlbState {
+/// too); atomics so that no `unsafe` is needed. Others read `loaded_mm`.
+struct TlbState<const N: usize> {
     /// The `Mm` loaded (its address), 0 for the kernel's table, or
     /// [`SWITCHING`]. The loaded `Mm` stays alive until this CPU
     /// switches away: its task (or an exited task's `DeadTask`) holds a
     /// reference until then.
     loaded_mm: AtomicUsize,
-    /// The `tlb_gen` of `loaded_mm` this CPU's TLB reflects
-    loaded_gen: AtomicU64,
+    /// The slot of the address space loaded
+    loaded_slot: AtomicUsize,
+    /// The slot to take next for one that has none
+    next_slot: AtomicUsize,
+    slots: [Slot; N],
+}
+
+impl<const N: usize> TlbState<N> {
+    /// A CPU as it starts: on the kernel's table, in slot 0
+    const fn new() -> Self {
+        let mut slots = [const { Slot::new(NO_CTX) }; N];
+        slots[0] = Slot::new(KERNEL_CTX);
+        Self {
+            loaded_mm: AtomicUsize::new(0),
+            loaded_slot: AtomicUsize::new(0),
+            next_slot: AtomicUsize::new(1),
+            slots,
+        }
+    }
+
+    /// The slot for the address space `ctx_id`, whose generation is
+    /// `tlb_gen`: its own, flushed if it is behind, or else the next in
+    /// turn (Linux choose_new_asid)
+    fn choose_slot(&self, ctx_id: u64, tlb_gen: u64) -> TlbSlot {
+        let has = |s: &Slot| s.ctx_id.load(Ordering::Relaxed) == ctx_id;
+        if let Some(index) = self.slots.iter().position(has) {
+            let behind = self.slots[index].tlb_gen.load(Ordering::Relaxed) < tlb_gen;
+            return TlbSlot {
+                index,
+                flush: behind,
+            };
+        }
+        let index = self.next_slot.load(Ordering::Relaxed) % N;
+        self.next_slot.store(index + 1, Ordering::Relaxed);
+        TlbSlot { index, flush: true }
+    }
 }
 
 crate::percpu! {
-    /// Per-CPU TLB state: each CPU's own, no cross-CPU traffic
-    static TLB_STATE: TlbState = TlbState {
-    loaded_mm: AtomicUsize::new(0),
-    loaded_gen: AtomicU64::new(0),
-};
+    /// Per-CPU TLB state: a flusher reads which mm the CPUs of its mask
+    /// have loaded, no more
+    static TLB_STATE: TlbState<{ arch::NR_SLOTS }> = TlbState::new();
 }
 
-fn this_state() -> &'static TlbState {
+fn this_state() -> &'static TlbState<{ arch::NR_SLOTS }> {
     TLB_STATE.this()
 }
 
 /// A flush request (Linux flush_tlb_info)
-struct FlushInfo {
-    /// The address space (compared with `loaded_mm`)
-    mm: usize,
+struct FlushInfo<'a> {
+    mm: &'a Mm,
     start: u64,
     end: u64,
     stride_shift: u32,
@@ -152,9 +233,14 @@ struct FlushInfo {
     new_gen: u64,
 }
 
+/// What `TlbState::loaded_mm` has for `mm`
+fn mm_word(mm: &Mm) -> usize {
+    core::ptr::from_ref(mm).addr()
+}
+
 /// Flush [start, end) of `mm` (one entry per `1 << stride_shift`
 /// bytes; `freed_tables`: page tables of the range were freed, so the
-/// paging-structure caches must go too) on every CPU that may cache it
+/// paging-structure caches must go too) on every CPU that may use it
 /// (Linux flush_tlb_mm_range). Thread context; interrupts may be off
 /// (a syscall), never under an IrqSpinlock.
 pub fn flush_tlb_mm_range(mm: &Mm, start: u64, end: u64, stride_shift: u32, freed_tables: bool) {
@@ -163,30 +249,49 @@ pub fn flush_tlb_mm_range(mm: &Mm, start: u64, end: u64, stride_shift: u32, free
         return;
     }
     // Full barrier: the PTE changes are visible before the generation,
-    // and before the cpumask is read
+    // and before the cpumask and the CPUs' `loaded_mm` are read
     let new_gen = ctx.tlb_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    fence(Ordering::SeqCst);
     let info = FlushInfo {
-        mm: core::ptr::from_ref::<Mm>(mm) as usize,
+        mm,
         start,
         end,
         stride_shift,
         freed_tables,
         new_gen,
     };
-    let cpu = this_id();
     {
         let _irq = local_irq_guard();
-        if ctx.cpumask.test(cpu) {
+        if this_state().loaded_mm.load(Ordering::Relaxed) == mm_word(mm) {
             flush_func(&info);
         }
     }
-    // The other CPUs that have it loaded (Linux native_flush_tlb_multi);
-    // `info` stays alive: the call waits for all of them
-    let mut others = ctx.cpumask.snapshot();
-    others.clear(cpu);
+    // Waits for all of them, so `info` stays
+    let others = cpus_to_flush(&info, this_id());
     if !others.is_empty() {
         crate::smp::smp_call_many_ref(&others, flush_func, &info);
     }
+}
+
+/// The CPUs but `me` to interrupt for `f` (Linux native_flush_tlb_multi):
+/// those that have the mm loaded or are switching, maybe to it. All that
+/// ever loaded it if page tables were freed, and now and then to trim the
+/// mask.
+fn cpus_to_flush(f: &FlushInfo<'_>, me: u32) -> CpuSet {
+    let ctx = f.mm.context();
+    let mut cpus = ctx.cpumask.snapshot();
+    cpus.clear(me);
+    if cpus.is_empty() || f.freed_tables || ctx.should_trim() {
+        return cpus;
+    }
+    let mut using = CpuSet::new();
+    for cpu in cpus.iter() {
+        let loaded = TLB_STATE.get(cpu).loaded_mm.load(Ordering::Relaxed);
+        if loaded == SWITCHING || loaded == mm_word(f.mm) {
+            using.set(cpu);
+        }
+    }
+    using
 }
 
 /// Flush the page at `va` of `mm`
@@ -246,30 +351,31 @@ fn local_flush(start: u64, end: u64, shift: u32, all: fn()) {
 }
 
 /// Bring this CPU's TLB up to date for `f` (Linux flush_tlb_func), with
-/// interrupts disabled: nothing if the mm is not loaded here (it is
-/// flushed at its next load) or this CPU already reflects `f.new_gen`;
-/// a ranged flush if `f` is the only generation it misses, else all.
-fn flush_func(f: &FlushInfo) {
+/// interrupts disabled: nothing if the mm is not loaded here (its slot is
+/// flushed at its next load; until then the CPU is off its mask) or this
+/// CPU already reflects `f.new_gen`; a ranged flush if `f` is the only
+/// generation it misses, else all.
+fn flush_func(f: &FlushInfo<'_>) {
     let st = this_state();
-    if st.loaded_mm.load(Ordering::Relaxed) != f.mm {
+    let ctx = f.mm.context();
+    if st.loaded_mm.load(Ordering::Relaxed) != mm_word(f.mm) {
+        ctx.cpumask.clear(this_id());
         return;
     }
-    // SAFETY: `f.mm` is loaded here, so alive (see TlbState::loaded_mm)
-    let ctx = unsafe { &*crate::util::addr::word::<Mm>(f.mm as u64).cast_const() }.context();
+    let slot = &st.slots[st.loaded_slot.load(Ordering::Relaxed)];
+    let local = slot.tlb_gen.load(Ordering::Relaxed);
+    if f.new_gen <= local {
+        return;
+    }
     let mm_gen = ctx.tlb_gen.load(Ordering::Acquire);
-    let local = st.loaded_gen.load(Ordering::Relaxed);
-    if local >= mm_gen || f.new_gen <= local {
-        return;
-    }
     let partial = f.end != FLUSH_ALL && f.new_gen == local + 1 && f.new_gen == mm_gen;
     if partial {
+        // INVLPG drops the paging-structure caches too (freed_tables)
         local_flush(f.start, f.end, f.stride_shift, arch::local_flush_user);
-        st.loaded_gen.store(f.new_gen, Ordering::Relaxed);
     } else {
         arch::local_flush_user();
-        st.loaded_gen.store(mm_gen, Ordering::Relaxed);
     }
-    let _ = f.freed_tables; // x86 INVLPG drops the paging-structure caches too
+    slot.tlb_gen.store(mm_gen, Ordering::Relaxed);
 }
 
 /// This CPU starts taking flush IPIs (`smp::set_active`): drop what it
@@ -291,7 +397,7 @@ pub fn switch_mm(next: Option<&Mm>) {
 fn switch_mm_irqs_off(next: Option<&Mm>) {
     let cpu = this_id();
     let st = this_state();
-    let next_ptr = next.map_or(0, |m| core::ptr::from_ref::<Mm>(m) as usize);
+    let next_ptr = next.map_or(0, mm_word);
     let prev = st.loaded_mm.load(Ordering::Relaxed);
     if prev == next_ptr {
         // Same address space (threads of one process, or kernel threads):
@@ -299,27 +405,38 @@ fn switch_mm_irqs_off(next: Option<&Mm>) {
         return;
     }
     st.loaded_mm.store(SWITCHING, Ordering::Relaxed);
-    if prev > SWITCHING {
-        // SAFETY: the previous mm is still loaded here, so alive
-        unsafe { &*crate::util::addr::word::<Mm>(prev as u64).cast_const() }
-            .context()
-            .cpumask
-            .clear(cpu);
-    }
-    let (root, cur_gen) = match next {
+    let (root, ctx_id) = match next {
         Some(mm) => {
-            mm.context().cpumask.set(cpu);
-            // Pairs with the flusher's tlb_gen increment: either it
-            // sees our bit, or we see its PTE changes after the load
-            fence(Ordering::SeqCst);
-            (mm.pgd(), mm.context().tlb_gen.load(Ordering::Acquire))
+            let ctx = mm.context();
+            if !ctx.cpumask.test(cpu) {
+                ctx.cpumask.set(cpu);
+            }
+            (mm.pgd(), ctx.ctx_id)
         }
-        None => (kernel_root(), 0),
+        None => (kernel_root(), KERNEL_CTX),
     };
+    // Pairs with the flusher's: either it sees SWITCHING (and our bit),
+    // or we see its generation
+    fence(Ordering::SeqCst);
+    let tlb_gen = next.map_or(0, |mm| mm.context().tlb_gen.load(Ordering::Acquire));
+    let new = if arch::keeps_slots() {
+        st.choose_slot(ctx_id, tlb_gen)
+    } else {
+        TlbSlot {
+            index: 0,
+            flush: true,
+        }
+    };
+    if new.flush {
+        let slot = &st.slots[new.index];
+        slot.ctx_id.store(ctx_id, Ordering::Relaxed);
+        slot.tlb_gen.store(tlb_gen, Ordering::Relaxed);
+    }
     // SAFETY: `next`'s table (its mm is pinned by the caller until the
-    // next switch away) or the kernel's, which lives forever
-    unsafe { arch::load_mm(root, next.map(|m| &m.context().arch)) };
-    st.loaded_gen.store(cur_gen, Ordering::Relaxed);
+    // next switch away) or the kernel's, which lives forever. A slot not
+    // flushed has this address space's translations, as of `tlb_gen`.
+    unsafe { arch::load_mm(root, next.map(|m| &m.context().arch), new) };
+    st.loaded_slot.store(new.index, Ordering::Relaxed);
     st.loaded_mm.store(next_ptr, Ordering::Relaxed);
 }
 
@@ -327,4 +444,53 @@ fn switch_mm_irqs_off(next: Option<&Mm>) {
 fn kernel_root() -> u64 {
     use crate::arch::SchedArch;
     <CurrentArch as SchedArch>::SchedPageTable::kernel_root()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Load `ctx_id` at `tlb_gen` in the slot chosen, as a switch does
+    fn load<const N: usize>(st: &TlbState<N>, ctx_id: u64, tlb_gen: u64) -> TlbSlot {
+        let new = st.choose_slot(ctx_id, tlb_gen);
+        st.slots[new.index].ctx_id.store(ctx_id, Ordering::Relaxed);
+        st.slots[new.index]
+            .tlb_gen
+            .store(tlb_gen, Ordering::Relaxed);
+        new
+    }
+
+    #[test]
+    fn slot_kept_until_a_flush_it_missed() {
+        let st = TlbState::<6>::new();
+        let first = load(&st, 2, 5);
+        assert!(first.flush);
+        load(&st, 3, 0);
+        // Back, with no flush meanwhile
+        let index = first.index;
+        assert_eq!(
+            load(&st, 2, 5),
+            TlbSlot {
+                index,
+                flush: false
+            }
+        );
+        // Back, after one
+        load(&st, 3, 0);
+        assert_eq!(load(&st, 2, 6), TlbSlot { index, flush: true });
+        // The kernel's table is never behind
+        assert!(!load(&st, KERNEL_CTX, 0).flush);
+    }
+
+    #[test]
+    fn slots_are_reused_in_turn() {
+        let st = TlbState::<6>::new();
+        for id in 2..14 {
+            let new = load(&st, id, 0);
+            assert_eq!(new.index as u64, (id - 1) % 6);
+            assert!(new.flush);
+        }
+        // Long gone
+        assert!(load(&st, 2, 0).flush);
+    }
 }

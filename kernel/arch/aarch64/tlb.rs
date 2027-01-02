@@ -347,8 +347,16 @@ impl crate::arch::TlbOps for super::Aarch64Arch {
         flush_kernel_range(start, end)
     }
 
+    /// The ASID allocator (`asid.rs`) does it, for all CPUs at once
+    const NR_SLOTS: usize = 1;
+
     #[inline]
-    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>) {
+    fn keeps_slots() -> bool {
+        false
+    }
+
+    #[inline]
+    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>, _slot: crate::arch::TlbSlot) {
         // SAFETY: forwarded from caller.
         unsafe { load_mm(root, ctx) };
     }

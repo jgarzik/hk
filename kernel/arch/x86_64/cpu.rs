@@ -110,6 +110,16 @@ pub fn init_pat() {
     unsafe { wrmsr(MSR_IA32_PAT, PAT_LINUX_LAYOUT) };
 }
 
+/// The revision of this (Intel) CPU's microcode (Linux
+/// intel_get_microcode_revision)
+pub fn microcode_rev() -> u32 {
+    const MSR_IA32_UCODE_REV: u32 = 0x8b;
+    // SAFETY: clears the register that the CPUID next fills (SDM 11.11.7.1)
+    unsafe { wrmsr(MSR_IA32_UCODE_REV, 0) };
+    cpuid(1, 0);
+    (rdmsr(MSR_IA32_UCODE_REV) >> 32) as u32
+}
+
 /// This CPU's CR4
 pub fn read_cr4() -> u64 {
     let v: u64;

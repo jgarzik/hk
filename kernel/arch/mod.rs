@@ -402,6 +402,13 @@ pub mod tlb {
 
     pub const FLUSH_CEILING: u64 = <CurrentArch as TlbOps>::FLUSH_CEILING;
 
+    pub const NR_SLOTS: usize = <CurrentArch as TlbOps>::NR_SLOTS;
+
+    #[inline]
+    pub fn keeps_slots() -> bool {
+        <CurrentArch as TlbOps>::keeps_slots()
+    }
+
     #[inline]
     pub fn new_ctx() -> ArchCtx {
         <CurrentArch as TlbOps>::new_ctx()
@@ -451,9 +458,9 @@ pub mod tlb {
     /// # Safety
     /// See [`TlbOps::load_mm`].
     #[inline]
-    pub unsafe fn load_mm(root: u64, ctx: Option<&ArchCtx>) {
+    pub unsafe fn load_mm(root: u64, ctx: Option<&ArchCtx>, slot: super::TlbSlot) {
         // SAFETY: forwarded from caller.
-        unsafe { <CurrentArch as TlbOps>::load_mm(root, ctx) };
+        unsafe { <CurrentArch as TlbOps>::load_mm(root, ctx, slot) };
     }
 }
 
@@ -840,6 +847,16 @@ pub trait UserPteOps: Sized {
     }
 }
 
+/// Where a CPU keeps the translations of an address space it loads (Linux
+/// struct new_asid)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlbSlot {
+    /// Which of the CPU's slots, below [`TlbOps::NR_SLOTS`]
+    pub index: usize,
+    /// Drop what the slot has first
+    pub flush: bool,
+}
+
 /// TLB maintenance and address-space loading primitives behind `mm::pgtable::tlb`.
 pub trait TlbOps {
     /// Per-address-space architecture TLB context (x86-64: ZST; aarch64: ASID).
@@ -888,12 +905,22 @@ pub trait TlbOps {
     /// if handled in hardware, `false` if IPI shootdown is required.
     fn flush_kernel_range(start: u64, end: u64) -> bool;
 
-    /// Load top-level table `root` (and optional `ctx`) on this CPU with
-    /// interrupts disabled.
+    /// Slots for the translations of the address spaces a CPU ran last
+    /// (Linux TLB_NR_DYN_ASIDS); 1 where the arch tags them itself (arm64)
+    const NR_SLOTS: usize;
+
+    /// This machine's CPUs keep the translations of slots not loaded (x86
+    /// PCID)
+    fn keeps_slots() -> bool;
+
+    /// Load top-level table `root` (and optional `ctx`) on this CPU, in
+    /// `slot`, with interrupts disabled.
     ///
     /// # Safety
     /// `root` is a live top-level table that remains alive while loaded.
-    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>);
+    /// Unless `slot.flush`, the translations the slot has are of this
+    /// address space, and none is stale.
+    unsafe fn load_mm(root: u64, ctx: Option<&Self::ArchCtx>, slot: TlbSlot);
 }
 
 /// A user mapping met while tearing down an address space

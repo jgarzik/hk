@@ -3,7 +3,7 @@
 //! Identification and flags come from CPUID on the reading CPU: the same
 //! on every CPU of the machines hk runs on. A flag shows only if programs
 //! can use it: not the AVX family without the AVX state in XCR0, and not
-//! features this kernel leaves off (AVX-512, PCID, FSGSBASE, PKU, UMIP,
+//! features this kernel leaves off (AVX-512, FSGSBASE, PKU, UMIP,
 //! VMX).
 
 use crate::util::string::until_nul;
@@ -30,7 +30,7 @@ const FLAGS: [(u32, u32, Reg, &str); 8] = [
         1,
         0,
         Reg::Edx,
-        "fpu vme de pse tsc msr pae mce cx8 apic - sep mtrr - mca cmov pat pse36 pn clflush - \
+        "fpu vme de pse tsc msr pae mce cx8 apic - sep mtrr pge mca cmov pat pse36 pn clflush - \
          dts acpi mmx fxsr sse sse2 ss ht tm - pbe",
     ),
     (
@@ -44,7 +44,7 @@ const FLAGS: [(u32, u32, Reg, &str); 8] = [
         1,
         0,
         Reg::Ecx,
-        "pni pclmulqdq dtes64 monitor ds_cpl - - est tm2 ssse3 cid sdbg fma cx16 xtpr pdcm - - \
+        "pni pclmulqdq dtes64 monitor ds_cpl - - est tm2 ssse3 cid sdbg fma cx16 xtpr pdcm - pcid \
          dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave - avx f16c rdrand \
          hypervisor",
     ),
@@ -59,7 +59,7 @@ const FLAGS: [(u32, u32, Reg, &str); 8] = [
         7,
         0,
         Reg::Ebx,
-        "- tsc_adjust - bmi1 hle avx2 - smep bmi2 erms - rtm - - - - - - rdseed adx smap - - \
+        "- tsc_adjust - bmi1 hle avx2 - smep bmi2 erms invpcid rtm - - - - - - rdseed adx smap - - \
          clflushopt clwb - - - - sha_ni",
     ),
     (0xd, 1, Reg::Eax, "xsaveopt xsavec xgetbv1"),
@@ -91,6 +91,7 @@ fn push_flags(out: &mut String, names: &str, bits: u32, xfeatures: u64) {
     for (i, name) in names.split_ascii_whitespace().enumerate() {
         let on = bits & (1 << i) != 0
             && name != "-"
+            && (name != "pcid" || super::tlb::pcid_on())
             && (fpu::has_avx(xfeatures) || !NEEDS_AVX.contains(&name))
             && (xfeatures != 0 || !name.starts_with("xsave") && name != "xgetbv1");
         if on {
@@ -101,7 +102,7 @@ fn push_flags(out: &mut String, names: &str, bits: u32, xfeatures: u64) {
 
 /// Family, model and stepping of CPUID.1:EAX (Linux x86_family,
 /// x86_model, x86_stepping)
-fn signature(eax: u32) -> (u32, u32, u32) {
+pub(super) fn signature(eax: u32) -> (u32, u32, u32) {
     let mut family = (eax >> 8) & 0xf;
     if family == 0xf {
         family += (eax >> 20) & 0xff;

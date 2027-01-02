@@ -2771,39 +2771,44 @@ pub struct Zone {
 
 No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
 
-- `Mm.ctx` (`MmContext`): `cpumask` (atomic bit per CPU that has the
-  address space loaded), `tlb_gen` (AtomicU64, bumped by every flush,
-  SeqCst: a full barrier after the PTE stores), `ctx_id` and the arch
-  part (arm64 ASID). Shared by every CPU: the cpumask and generation
-  must be seen by all flushers, as in Linux.
+- `Mm.ctx` (`MmContext`): `ctx_id` (a number no other address space
+  gets, from the global `LAST_CTX_ID`), `cpumask` (atomic bit per CPU
+  that loaded the address space and may have left it), `tlb_gen`
+  (AtomicU64, bumped by every flush, SeqCst: a full barrier after the PTE
+  stores), `next_trim` and the arch part (arm64 ASID). Shared by every
+  CPU: the cpumask and generation must be seen by all flushers, as in
+  Linux.
 - `TLB_STATE[cpu]` (`TlbState`, per CPU): `loaded_mm` (the `Mm` loaded,
-  0 for the kernel table, `SWITCHING` during a switch) and `loaded_gen`.
-  Written only by its own CPU with interrupts disabled (a switch, a
-  local flush, the flush IPI handler); never read by another CPU.
+  0 for the kernel table, `SWITCHING` during a switch) and `slots`: the
+  `ctx_id` and generation of the address spaces whose translations the
+  CPU has, the one loaded and, with PCID (x86), those before it. Written
+  only by its own CPU with interrupts disabled (a switch, a local flush,
+  the flush IPI handler); a flusher reads `loaded_mm`.
 - `switch_mm` (scheduler, before the register switch, rq lock held:
   interrupts off; exec; init's first entry) follows Linux
-  switch_mm_irqs_off: `loaded_mm` = SWITCHING, the previous address
-  space's cpumask bit cleared (x86 without PCID: the CR3 write drops
-  all its entries), this CPU's bit set in the next one's, a full
-  barrier, `tlb_gen` read, the table loaded (x86 CR3; arm64 TTBR0),
-  then `loaded_mm`/`loaded_gen` set. A flusher that misses the bit made
-  its PTE change before its barrier, so the walk after the load sees
-  it. The loaded `Mm` stays alive until its CPU switched away: its task
-  (or an exited task's `DeadTask`, scheduler rule 8) holds an mm_count
-  reference until then, so a raw `loaded_mm` is safe to dereference
-  there.
+  switch_mm_irqs_off: `loaded_mm` = SWITCHING, this CPU's bit set in the
+  next address space's cpumask, a full barrier, `tlb_gen` read, the table
+  loaded (x86 CR3; arm64 TTBR0), then `loaded_mm` set. The load flushes
+  the slot if it is behind `tlb_gen`, or was another address space's
+  (`choose_slot`, Linux choose_new_asid). A flusher that sees neither
+  SWITCHING nor the address space here made its PTE change before its
+  barrier, so the switch sees the new generation. The loaded `Mm` stays
+  alive until its CPU switched away: its task (or an exited task's
+  `DeadTask`, scheduler rule 8) holds an mm_count reference until then.
 - A flush (`flush_tlb_mm_range`, `flush_tlb_page`, `flush_tlb_mm`)
   bumps `tlb_gen` and, with interrupts disabled, brings this CPU up to
   date if it has the address space loaded (`flush_func`: nothing if its
-  `loaded_gen` already covers the flush, a ranged flush if it misses
+  slot already covers the flush, a ranged flush if it misses
   just this one, else all; ranges over `FLUSH_CEILING` pages flush
   all). arm64 emits `dsb ish` before reading `ctx.asid()` and broadcasts
   instead (`tlbi vale1is` / `vae1is` when page tables were freed,
   `aside1is` past the ceiling; the DSB ISH waits for every CPU). On x86
-  the other CPUs of the cpumask are then sent the flush and waited for
-  (`smp_call_function_many`, Cross-CPU Calls: the wait answers this
-  CPU's own queue, so it may run with interrupts off), their handler
-  doing the same `flush_func`.
+  the other CPUs of the cpumask that have it loaded (or are SWITCHING) are
+  then sent the flush and waited for (`smp_call_function_many`, Cross-CPU
+  Calls: the wait answers this CPU's own queue, so it may run with
+  interrupts off), their handler doing the same `flush_func`. All of the
+  cpumask are if page tables were freed, and once a second
+  (`next_trim`): one that left the address space then clears its bit.
 - A page fault flushes other CPUs only for an entry that lost a right or
   maps another page (`fault.rs` `replace_pte`: cleared, flushed, then
   written). An entry that was not valid is cached by no CPU, so
@@ -2855,7 +2860,8 @@ No lock: the state is atomics and per-CPU data (Linux arch/x86/mm/tlb.c).
 - `flush_tlb_kernel_range` (vmalloc/vmstack/module unmaps, ioremap):
   arm64 `tlbi vaae1is` (all CPUs); x86 every active CPU (`on_each_cpu`):
   the kernel half is mapped global, so a switch of address space drops
-  none of it, and a range over `FLUSH_CEILING` flushes global entries too.
+  none of it, INVLPG drops it under every PCID, and a range over
+  `FLUSH_CEILING` flushes global entries too.
   Called under sleeping `LazyVmap.flush` mutexes (`vmalloc:1`/`vmstack:1`/
   `module_mem:1`) or with no lock held (ioremap), never under a spin lock.
 - Who may flush: thread context, never under an IrqSpinlock or a lock
@@ -7550,7 +7556,7 @@ Features present in Linux that differ or remain unimplemented in hk:
 | Threaded IRQs | IRQ handlers in thread context | Not implemented | All IRQs run in interrupt context |
 | lockdep | Runtime deadlock detection | Full lockdep (1.5): transitive BFS cycle detection across spin, `IrqSpinlock`/`IrqRwLock`, and per-task sleeping locks, IRQ-safety and atomic-sleep/alloc checks (`make check LOCKDEP=1`) | Fixed BSS table bounds (classes/edges); no dynamic lock-class freeing on module unload |
 | RCU | Read-Copy-Update (preemptible/tree) | Non-preemptible classic RCU (`sync/rcu.rs`, 1.4.2): `read_lock`, `synchronize`, `call_rcu`, `kfree_rcu`, `put_rcu`, `rcu_barrier` | Non-preemptible kernel makes classic RCU exact; no SRCU or preemptible RCU |
-| Lazy TLB, PCID | kernel threads keep the last user mm; PCID tags | Kernel threads load the kernel table; every x86 CR3 write flushes all but the global entries, the kernel half's (arm64 uses ASIDs) | More TLB flushes on x86 context switches |
+| Lazy TLB | kernel threads keep the last user mm | Kernel threads load the kernel table | More TLB flushes on x86 context switches |
 | PTE locks | `spinlock_t` in the page-table page (ptdesc) | Queued spin lock in the table's struct page (lockdep-tracked as one class) | Same |
 
 ### Implications

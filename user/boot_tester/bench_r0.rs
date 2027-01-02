@@ -6,13 +6,15 @@
 
 use core::hint::black_box;
 
+use hk_syscall::Space;
 use hk_syscall::{
     CLOCK_MONOTONIC, MAP_ANONYMOUS, MAP_PRIVATE, PROT_READ, PROT_WRITE, Timespec,
     sys_clock_gettime, sys_close, sys_exit, sys_fork, sys_getpid, sys_mmap, sys_munmap, sys_pipe,
     sys_read, sys_wait4, sys_write,
 };
 
-use crate::helpers::{print, print_num, println};
+use crate::arch::fpu::{cpus, pin};
+use crate::helpers::{PAGE, print, print_num, println};
 
 const SAMPLES: usize = 31;
 
@@ -159,7 +161,34 @@ fn bench_page_fault_anon() {
     });
 }
 
-fn bench_ctx_switch_pipe() {
+/// A word of each of `pages` pages read in turn
+fn read_pages(vm: &Space, base: u64, pages: u64) {
+    for i in 0..pages {
+        black_box(vm.get::<u64>(base + i * PAGE));
+    }
+}
+
+/// A byte sent to another process and back. With `pages`, both stay on one
+/// CPU, and each reads that many pages of its own whenever it runs: what
+/// its TLB entries are worth after the other has run.
+fn bench_ctx_switch(name: &[u8], pages: u64) {
+    let mut vm = Space::new();
+    let all = cpus();
+    let mut base = 0;
+    if pages > 0 {
+        pin(all.isolate_lowest_one());
+        let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+        let rw = PROT_READ | PROT_WRITE;
+        base = vm.mmap(0, pages * PAGE, rw, flags, -1, 0) as u64;
+        for i in 0..pages {
+            vm.put::<u64>(base + i * PAGE, i);
+        }
+    }
+    ping_pong(name, || read_pages(&vm, base, pages));
+    pin(all);
+}
+
+fn ping_pong(name: &[u8], turn: impl Fn()) {
     let mut p2c = [0i32; 2];
     let mut c2p = [0i32; 2];
     if sys_pipe(&mut p2c) != 0 || sys_pipe(&mut c2p) != 0 {
@@ -171,6 +200,7 @@ fn bench_ctx_switch_pipe() {
         sys_close(c2p[0] as u64);
         let mut b = [0u8; 1];
         while sys_read(p2c[0] as u64, &mut b) == 1 {
+            turn();
             if sys_write(c2p[1] as u64, &b) != 1 {
                 break;
             }
@@ -184,9 +214,10 @@ fn bench_ctx_switch_pipe() {
     sys_close(c2p[1] as u64);
     let mut b = [1u8; 1];
     // 2 context switches per ping-pong round-trip (parent -> child -> parent).
-    measure(b"r0.ctx_switch_pipe", 16, 2, || {
+    measure(name, 16, 2, || {
         black_box(sys_write(p2c[1] as u64, &b));
         black_box(sys_read(c2p[0] as u64, &mut b));
+        turn();
     });
     sys_close(p2c[1] as u64);
     sys_close(c2p[0] as u64);
@@ -202,6 +233,7 @@ pub fn run() {
     bench_uaccess_pipe(b"r0.uaccess_pipe_8b", 128, 8);
     bench_uaccess_pipe(b"r0.uaccess_pipe_4k", 64, 4096);
     bench_page_fault_anon();
-    bench_ctx_switch_pipe();
+    bench_ctx_switch(b"r0.ctx_switch_pipe", 0);
+    bench_ctx_switch(b"r0.ctx_switch_64_pages", 64);
     println(b"BENCH_R0_COMPLETE");
 }
