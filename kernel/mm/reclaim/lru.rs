@@ -361,26 +361,37 @@ impl Lruvec {
     ) {
         let mut ls = self.lock.lock();
         // Never grow `out` under the IrqSpinlock: bound by pre-reserved capacity.
-        let limit = nr.min(out.capacity());
-        // Never further than the pages here now: skipped ones move in front
-        let mut skip = self.len(l).min(MAX_SKIPPED);
+        let limit = out.len().saturating_add(nr).min(out.capacity());
+        // Bound higher-zone rotations by current list length (capped at MAX_SKIPPED).
+        let mut zone_skip = self.len(l).min(MAX_SKIPPED);
+        // Memcg reclaim shares the global LRU; scan past foreign-cgroup pages
+        // without counting them against `4 * nr` or disturbing global LRU order.
+        let mut foreign_skip = self.len(l).min(65_536);
         let mut cur = ls.tail[l as usize];
-        let mut scanned = 0;
-        while cur != 0 && out.len() < limit && scanned < 4 * nr {
+        let mut scanned = 0usize;
+        let max_scan = nr.saturating_mul(4);
+        while cur != 0 && out.len() < limit && scanned < max_scan {
             let pfn = cur - 1;
             cur = page(pfn).as_lru().prev();
             if ZoneType::of(pfn) > highest {
-                if skip == 0 {
+                if zone_skip == 0 {
                     break;
                 }
-                skip -= 1;
+                zone_skip -= 1;
                 self.del(&mut ls, pfn);
                 self.add(&mut ls, pfn, l, false);
                 continue;
             }
-            scanned += 1;
             let phys = pfn << PAGE_SHIFT;
-            if pred(phys) && FRAME_ALLOCATOR.incref(phys) {
+            if !pred(phys) {
+                if foreign_skip == 0 {
+                    break;
+                }
+                foreign_skip -= 1;
+                continue;
+            }
+            scanned += 1;
+            if FRAME_ALLOCATOR.incref(phys) {
                 self.del(&mut ls, pfn);
                 out.push(phys);
             }

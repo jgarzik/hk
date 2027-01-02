@@ -449,7 +449,15 @@ fn remove(vma: &Vma, start: u64, end: u64, punch: &mut Vec<Punch>) -> Result<(),
     if !vma.shared_maywrite() || vma.shm().is_some_and(|a| a.rdonly()) {
         return Err(KernelError::PermissionDenied);
     }
-    punch.push((f.clone(), vma.offset() + start - vma.start(), end - start));
+    let off = vma
+        .offset()
+        .checked_add(start - vma.start())
+        .ok_or(KernelError::InvalidArgument)?;
+    let len = end - start;
+    if off > i64::MAX as u64 || len > i64::MAX as u64 {
+        return Err(KernelError::InvalidArgument);
+    }
+    punch.push((f.clone(), off, len));
     Ok(())
 }
 

@@ -700,7 +700,7 @@ impl Zone {
         let rc = self.page(pfn).as_buddy().refcount_atomic();
         let mut c = rc.load(Ordering::Relaxed);
         loop {
-            if c == 0 || c >= u32::MAX / 2 {
+            if c == 0 || c >= u32::MAX / 2 || n > u32::MAX / 2 {
                 return false;
             }
             match rc.compare_exchange_weak(c, c + n, Ordering::AcqRel, Ordering::Relaxed) {

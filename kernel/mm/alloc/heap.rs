@@ -121,10 +121,12 @@ const HDR: usize = core::mem::size_of::<Block>();
 /// The back pointer to its block below every allocation
 const BACK: usize = core::mem::size_of::<*mut Block>();
 
-/// `n` rounded up to `a`, a power of two (a mask, not `next_multiple_of`:
-/// `a` is a run-time alignment on the allocation path)
-const fn round_up(n: usize, a: usize) -> usize {
-    (n + a - 1) & !(a - 1)
+/// `n` rounded up to `a`, a power of two, returning `None` on overflow.
+const fn checked_round_up(n: usize, a: usize) -> Option<usize> {
+    match n.checked_add(a - 1) {
+        Some(v) => Some(v & !(a - 1)),
+        None => None,
+    }
 }
 
 // SAFETY: `HeapAllocator` serializes all free-list accesses with an
@@ -148,8 +150,18 @@ unsafe impl GlobalAlloc for HeapAllocator {
             unsafe {
                 let start = block.addr();
                 let bsize = (*block).size;
-                let aligned = round_up(start + HDR + BACK, align);
-                let used = round_up(aligned - start + size, GRAIN);
+                let Some(aligned) = start
+                    .checked_add(HDR + BACK)
+                    .and_then(|v| checked_round_up(v, align))
+                else {
+                    return core::ptr::null_mut();
+                };
+                let Some(used) = (aligned - start)
+                    .checked_add(size)
+                    .and_then(|v| checked_round_up(v, GRAIN))
+                else {
+                    return core::ptr::null_mut();
+                };
                 if bsize >= used {
                     let next = (*block).next;
                     let link = if bsize - used >= HDR + MIN_BLOCK_SIZE {

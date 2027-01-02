@@ -289,13 +289,20 @@ fn reclaim_writepage(inode: &Inode, lock: &FolioLock<'_>, index: u64) -> Result<
     }
     // `try_to_unmap_file()` already unmapped every PTE under the page lock,
     // so no blocking `mkclean()` (`i_mmap.read()`) is needed here.
-    let write_res = if filemap::test_clear_dirty(pg) {
-        m.aops().writepage(inode, lock, index)
+    let was_dirty = filemap::test_clear_dirty(pg);
+    let write_res = if was_dirty {
+        filemap::set_writeback(phys, true);
+        let r = m.aops().writepage(inode, lock, index);
+        filemap::set_writeback(phys, false);
+        r
     } else {
         Ok(())
     };
     m.i_pages.lock().clear_mark(index, MARK_WRITEBACK);
     if let Err(e) = write_res {
+        // Restore dirty state so a transient writepage error cannot silently
+        // discard dirty file data on the next reclaim pass.
+        filemap::dirty_page(m, phys);
         filemap::mapping_set_error(inode, e);
         return Err(e);
     }
@@ -1057,7 +1064,10 @@ static KSWAPD_STARTED: AtomicBool = AtomicBool::new(false);
 /// `ZoneType` + 1; 0: nobody asked since it last looked (Linux
 /// `pgdat->kswapd_highest_zoneidx`). A lone word: wakers raise it, `kswapd0`
 /// takes it with a swap and sleeps only while it is 0.
-static KSWAPD_HIGHEST: AtomicU32 = AtomicU32::new(0);
+/// Bitmask of zones requested for `kswapd0` balancing (bit `ZoneType as u32`),
+/// so a pending `ZoneType::Normal` wakeup never swallows a `ZoneType::Dma32`
+/// wakeup on >4 GiB machines.
+static KSWAPD_ZONES: AtomicU32 = AtomicU32::new(0);
 /// Consecutive no-progress runs (Linux `pgdat->kswapd_failures`). Once this
 /// reaches `MAX_RECLAIM_RETRIES`, `wakeup_kswapd()` stops waking `kswapd0`
 /// until page frees or direct reclaim make progress.
@@ -1086,9 +1096,10 @@ pub fn wakeup_kswapd(highest: ZoneType) {
     {
         return;
     }
-    // Whoever raises it from 0 wakes kswapd0, which rechecks it once
-    // queued on KSWAPD_WAIT: no request is lost
-    if KSWAPD_HIGHEST.fetch_max(highest as u32 + 1, Ordering::SeqCst) == 0 {
+    // Whoever raises the mask from 0 wakes kswapd0, which rechecks it once
+    // queued on KSWAPD_WAIT: no zone request is lost
+    let bit = 1u32 << (highest as u32);
+    if KSWAPD_ZONES.fetch_or(bit, Ordering::SeqCst) == 0 {
         KSWAPD_WAIT.wake_one();
     }
 }
@@ -1119,21 +1130,27 @@ fn kswapd_main() {
     let cur = crate::task::current::current();
     cur.set_flag(crate::task::pf::MEMALLOC | crate::task::pf::KSWAPD);
 
-    let mut highest = ZoneType::Normal;
+    let mut mask = 1u32 << (ZoneType::Normal as u32);
     loop {
+        // Balance every requested zone independently (Dma32 before Normal so a
+        // full Normal zone above Wmark::High cannot mask DMA32 starvation).
+        let mut ok = true;
+        if mask & (1u32 << (ZoneType::Dma32 as u32)) != 0 {
+            ok &= balance_pgdat(ZoneType::Dma32);
+        }
+        if mask & (1u32 << (ZoneType::Normal as u32)) != 0 {
+            ok &= balance_pgdat(ZoneType::Normal);
+        }
         // After a run without progress too: the next request tries again,
         // MAX_RECLAIM_RETRIES times at most, so kswapd0 does not burn CPU
         // when all memory is pinned/unevictable with no swap.
-        if balance_pgdat(highest) {
+        if ok {
             KSWAPD_FAILURES.store(0, Ordering::Relaxed);
         } else {
             KSWAPD_FAILURES.fetch_add(1, Ordering::Relaxed);
         }
-        KSWAPD_WAIT.wait_event(|| KSWAPD_HIGHEST.load(Ordering::SeqCst) != 0);
-        highest = match KSWAPD_HIGHEST.swap(0, Ordering::SeqCst) {
-            1 => ZoneType::Dma32,
-            _ => ZoneType::Normal,
-        };
+        KSWAPD_WAIT.wait_event(|| KSWAPD_ZONES.load(Ordering::SeqCst) != 0);
+        mask = KSWAPD_ZONES.swap(0, Ordering::SeqCst);
     }
 }
 
