@@ -568,7 +568,7 @@ mod imp {
             check_cpu: bool,
         ) {
             let mut rec: Option<Loc> = None;
-            let mut bad: Option<(HeldLock, CyclePath)> = None;
+            let mut bad: Option<HeldLock> = None;
             {
                 let mut g = GRAPH.lock();
                 if check_cpu {
@@ -610,8 +610,8 @@ mod imp {
             if let Some(held_at) = rec {
                 report_recursion(c, class, subclass, at, held_at);
             }
-            if let Some((h, path)) = bad {
-                report_cycle(c, h, path, class, subclass, at);
+            if let Some(h) = bad {
+                report_cycle(c, h, class, subclass, at);
             }
         }
 
@@ -623,7 +623,7 @@ mod imp {
             class: Class,
             subclass: u8,
             at: Loc,
-            bad: &mut Option<(HeldLock, CyclePath)>,
+            bad: &mut Option<HeldLock>,
         ) {
             let Some(u) = g.intern(h.class, h.subclass) else {
                 return;
@@ -638,7 +638,7 @@ mod imp {
                     let rk = mix_tag(a_key.rotate_left(1) ^ b_key, TAG_ORDER);
                     if g.first(rk) {
                         g.save_cycle(v, u);
-                        *bad = Some((h, g.last_cycle));
+                        *bad = Some(h);
                     }
                 }
             } else {
@@ -942,7 +942,8 @@ mod imp {
 
     #[cold]
     #[inline(never)]
-    fn report_cycle(c: &Cpu, h: HeldLock, path: CyclePath, class: Class, subclass: u8, at: Loc) {
+    fn report_cycle(c: &Cpu, h: HeldLock, class: Class, subclass: u8, at: Loc) {
+        let path = GRAPH.lock().last_cycle;
         report(c, || {
             crate::printkln!(
                 "LOCKDEP:FAIL lock order cycle: {}{} (taken at {}) held while taking {}{} at {}:",

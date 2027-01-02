@@ -546,15 +546,17 @@ fn object_key(
 ) -> Option<FutexKey> {
     let inode = vma.file()?.mapping_inode()?;
     if !vma.is_shared() {
+        if !inode.i_op().maps_cache() {
+            return None;
+        }
         let tables = crate::mm::pgtable::PgTables::new(mm, map);
-        if let Some(ptep) = tables.pte(uaddr) {
-            let l = ptep.lock();
-            let pte = l.get(uaddr);
+        let pte = tables.pte(uaddr).map(|ptep| ptep.lock().get(uaddr));
+        if let Some(pte) = pte {
             if crate::arch::paging::pte_present(pte) {
-                let pa = crate::mm::PhysAddr::new(crate::arch::paging::pte_addr(pte));
-                let is_anon = crate::mm::alloc::sparse::phys_to_page(pa)
-                    .is_some_and(crate::mm::alloc::page::Page::is_anon);
-                if is_anon {
+                let pa = crate::arch::paging::pte_addr(pte);
+                let page_off = vma.offset() + (crate::mm::page_align_down(uaddr) - vma.start());
+                let page_index = page_off / crate::mm::PAGE_SIZE;
+                if !crate::mm::cache::filemap::is_cached_frame(inode.i_mapping(), page_index, pa) {
                     return None;
                 }
             } else if pte != 0 {

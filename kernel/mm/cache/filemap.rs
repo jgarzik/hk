@@ -636,6 +636,15 @@ pub(super) fn lookup_entry(m: &AddressSpace, index: u64) -> Lookup {
     }
 }
 
+/// Return true if `phys` is currently the resident page-cache frame at
+/// `index` in `m` (non-sleeping check under `i_pages`, without taking a
+/// page reference). Used by `MAP_PRIVATE` file futex keying to distinguish
+/// an un-CoW'd page-cache mapping from a CoW'd anonymous copy.
+pub fn is_cached_frame(m: &AddressSpace, index: u64, phys: u64) -> bool {
+    let v = m.i_pages.lock().load(index);
+    v != 0 && !xa_is_swap(v) && v == phys
+}
+
 /// The page of `index` is in core (Linux mincore_page): in the page
 /// cache and uptodate, so that mapping and reading it needs no page-in.
 /// A tmpfs page that was swapped out is, if its page is still in the
