@@ -15,22 +15,13 @@ use super::key::Key;
 pub const USER_MAX_PAYLOAD: usize = 32767;
 
 /// Format `"type;uid;gid;perm;description"` fallibly, translating UID/GID
-/// through the caller's user namespace and rendering `u32::MAX` (`INVALID_GID`
-/// / `INVALID_UID`) as `-1` to match Linux `user_describe` / `keyring_describe`.
+/// through the caller's user namespace via `from_kuid_munged` /
+/// `from_kgid_munged` (matching Linux `keyctl_describe_key`, which formats
+/// `INVALID_GID` as `overflowgid` `65534`).
 fn format_describe(type_name: &str, key: &Key) -> Result<String, KernelError> {
     let ns = crate::ns::current_user_ns();
-    let raw_uid = key.uid();
-    let raw_gid = key.gid();
-    let uid: i64 = if raw_uid == u32::MAX {
-        -1
-    } else {
-        i64::from(ns.from_kuid_munged(raw_uid))
-    };
-    let gid: i64 = if raw_gid == u32::MAX {
-        -1
-    } else {
-        i64::from(ns.from_kgid_munged(raw_gid))
-    };
+    let uid = ns.from_kuid_munged(key.uid()) as i32;
+    let gid = ns.from_kgid_munged(key.gid()) as i32;
     let perm = key.perm();
     let cap = type_name
         .len()

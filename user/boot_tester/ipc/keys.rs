@@ -1224,10 +1224,15 @@ fn key_harden() {
     };
     t.eq(b"null payload plen=1", null_pay, EFAULT);
 
-    // 4. KEYCTL_DESCRIBE on _uid keyring formats INVALID_GID as "-1".
+    // 4. KEYCTL_DESCRIBE on _uid keyring formats INVALID_GID via
+    // from_kgid_munged as overflowgid (65534), matching Linux.
     let uk = sys_keyctl(KEYCTL_GET_KEYRING_ID, USER, 0, 0, 0);
     t.ok(b"user keyring", uk > 0, uk);
-    t.ok(b"uid kr gid -1", describe_has(uk as u64, b";4247;-1;"), 0);
+    t.ok(
+        b"uid kr gid 65534",
+        describe_has(uk as u64, b";4247;65534;"),
+        0,
+    );
 
     // 5. Special keyring KEYCTL_READ with perm == 0 must fail with EACCES.
     let tk = sys_keyctl(
