@@ -2303,15 +2303,16 @@ pub struct Zone {
   file system (vfs_fallocate) after the mm lock is dropped.
 - A SysV shm attachment (`ipc::shm::ShmAttach`, in its VMA) is cloned
   and dropped with the VMA, possibly under the mm lock: it counts
-  shm_nattch under the segment's `KernIpcPerm.lock` (a spin leaf).
-  shmat counts only a segment not marked deleted, and stamps the attach
-  (`ShmAttach::open`: its `open` flag, written once with the mm lock
-  held for writing before the VMA is in the map, read by the drop
-  alone) only when the VMA is made; IPC_RMID of an
-  attached segment sets SHM_DEST under that lock, and the detach that
-  takes shm_nattch to 0 on a SHM_DEST segment marks it deleted there;
-  either then takes it out of the table (`IpcIds.inner`, after the
-  perm lock is released) and destroys it, exactly once.
+  `shm_nattch` under `ShmidKernel.state -> KernIpcPerm.lock` (both spin
+  leaves). `shmat` counts only a segment not marked deleted, and stamps the
+  attach (`ShmAttach::open`: its `open` flag, written once with the mm lock
+  held for writing before the VMA is in the map, read by the drop alone)
+  only when the VMA is made; `IPC_RMID` of an attached segment sets
+  `SHM_DEST` under `state -> perm.lock` (and `SHM_LOCK`/`SHM_UNLOCK`
+  toggle `SHM_LOCKED` under the same order), and the detach that takes
+  `shm_nattch` to 0 on a `SHM_DEST` segment marks it deleted there; either
+  then takes it out of the table (`IpcIds.inner`, after releasing both
+  locks) and destroys it, exactly once.
 - A driver mapping's hold (`mm::vma::VmHold`, Linux vm_ops open/close,
   from the `MmapSpec.hold` of `FileOps::mmap`, which do_mmap calls with the mm lock held
   for writing before linking the VMA: mm lock -> the driver's lock, as

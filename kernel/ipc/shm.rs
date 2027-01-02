@@ -14,10 +14,11 @@
 //! (Linux do_shm_rmid, shm_close). The pages go with the file, when the
 //! segment and its last VMA are gone.
 //!
-//! Locking: attach, detach and IPC_RMID decide under the segment's
-//! `KernIpcPerm.lock` (spin leaf: nattch with SHM_DEST, and the deleted
-//! mark), then remove it from the table (`IpcIds.inner`) after releasing
-//! it; a detach may run under the mm lock (both are leaves below it).
+//! Locking: attach, detach, `SHM_LOCK`/`SHM_UNLOCK`, and `IPC_RMID` decide
+//! under `ShmidKernel.state -> KernIpcPerm.lock` (both spin leaves: `nattch`
+//! with `SHM_DEST`, `SHM_LOCKED`, and the `deleted` mark), then remove the
+//! segment from `IpcIds.inner` after releasing both; a detach may run under
+//! the mm lock (both are leaves below it).
 
 use crate::fs::seq_file::SeqBuf;
 use crate::sync::Spinlock;
@@ -32,10 +33,11 @@ use crate::ipc::util::{
 use crate::ipc::{
     IPC_64, IPC_INFO, IPC_RMID, IPC_SET, IPC_STAT, IpcNamespace, Shmid64Ds, current_ipc_ns,
 };
+use crate::mm::cache::filemap::AsFlags;
 use crate::mm::{PAGE_SIZE, offset_in_page, page_align_down};
 use crate::mm::{Prot, VmFlags, Vma};
 use crate::task::pid::{Pid, current_tgid_pid};
-use crate::task::{Cred, Gid, Uid};
+use crate::task::{Cred, Gid, Ucount, UcountsRef, Uid, rlimit};
 use crate::time::realtime_secs;
 use crate::uaccess::UserPtr;
 use crate::util::error::{KernelError, KernelResult};
@@ -61,6 +63,19 @@ const SHM_INFO: i32 = 14;
 const SHM_STAT_ANY: i32 = 15;
 /// Removed, destroyed at its last detach (mode bit)
 const SHM_DEST: u16 = 0o1000;
+/// Segment locked in memory via `SHM_LOCK` (mode bit)
+const SHM_LOCKED: u16 = 0o2000;
+
+/// Stack-format `"SYSV{:08x}"` without heap allocation.
+fn format_sysv_name(key: u32) -> [u8; 12] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 12];
+    buf[..4].copy_from_slice(b"SYSV");
+    for i in 0..8 {
+        buf[4 + i] = HEX[((key >> (28 - i * 4)) & 0xf) as usize];
+    }
+    buf
+}
 
 /// Minimum segment size
 const SHMMIN: usize = 1;
@@ -78,6 +93,8 @@ pub struct ShmState {
     pub dtim: i64,
     /// Last operation thread-group `Pid` (Linux `shm_lprid`: `struct pid *`)
     pub lpid: Option<Arc<Pid>>,
+    /// `RLIMIT_MEMLOCK` charge held while `SHM_LOCKED` is set (`ucounts`, pages)
+    mlock: Option<(UcountsRef, u64)>,
     /// Destroyed (namespace totals given back): at most once
     destroyed: bool,
 }
@@ -111,10 +128,9 @@ impl ShmidKernel {
         cred: &Cred,
     ) -> KernelResult<Arc<Self>> {
         let pid = current_tgid_pid();
-        let file = crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(
-            alloc::format!("SYSV{:08x}", key as u32).as_bytes(),
-            size as u64,
-        )?;
+        let name = format_sysv_name(key as u32);
+        let file =
+            crate::fs::filesystems::ramfs::tmpfs::shmem_kernel_file_setup(&name, size as u64)?;
         let inode = file.get_inode().ok_or(KernelError::Io)?;
 
         try_arc(Self {
@@ -127,6 +143,7 @@ impl ShmidKernel {
                 dtim: 0,
                 // No attach or detach yet (Linux newseg: shm_lprid NULL)
                 lpid: None,
+                mlock: None,
                 destroyed: false,
             }),
             file,
@@ -161,16 +178,33 @@ impl IpcObject for ShmidKernel {
     /// Linux shm_destroy: once removed (IPC_RMID) and detached. The
     /// pages go with the last reference to the segment's file.
     fn destroy(&self) {
-        {
+        let mlock = {
             let mut st = self.state.lock();
             if st.destroyed {
                 return;
             }
             st.destroyed = true;
+            st.mlock.take()
+        };
+        if let Some((ucounts, pages)) = mlock {
+            self.inode.i_mapping().clear_flags(AsFlags::UNEVICTABLE);
+            if pages != 0 {
+                ucounts.dec(Ucount::LockedVm, pages);
+            }
         }
         let pages = (self.segsz as u64).div_ceil(PAGE_SIZE);
         if let Some(ns) = self.ns.upgrade() {
             ns.shm_tot.fetch_sub(pages, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for ShmidKernel {
+    fn drop(&mut self) {
+        if let Some((ucounts, pages)) = self.state.get_mut().mlock.take()
+            && pages != 0
+        {
+            ucounts.dec(Ucount::LockedVm, pages);
         }
     }
 }
@@ -310,17 +344,17 @@ impl Drop for ShmAttach {
 pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
     let ns = current_ipc_ns();
 
-    // Validate size
-    if size < SHMMIN || size > ns.shm_ctlmax {
-        return Err(KernelError::InvalidArgument);
-    }
-
     let ns_clone = ns.clone();
     let ns_added = ns.clone();
-    let pages = (size as u64).div_ceil(PAGE_SIZE);
     let ops = IpcOps {
-        // Linux newseg: ENOSPC past SHMALL
+        // Linux newseg: size bounds checked only when creating a new segment
+        // (so `shmget(existing_key, 0, 0)` attaches an existing segment and a
+        // missing key with `size == 0` returns ENOENT, not EINVAL).
         new: move |k, mode, cred| {
+            if size < SHMMIN || size > ns_clone.shm_ctlmax {
+                return Err(KernelError::InvalidArgument);
+            }
+            let pages = (size as u64).div_ceil(PAGE_SIZE);
             // Linux newseg: whole pages that cannot hold `size` (the
             // page-rounded size wraps), or past SHMALL, are ENOSPC
             if pages.checked_mul(PAGE_SIZE).is_none() {
@@ -347,7 +381,8 @@ pub fn sys_shmget(key: i32, size: usize, shmflg: i32) -> KernelResult<i32> {
             }
             Ok(())
         },
-        added: move |_: &ShmidKernel| {
+        added: move |shm: &ShmidKernel| {
+            let pages = (shm.segsz as u64).div_ceil(PAGE_SIZE);
             ns_added.shm_tot.fetch_add(pages, Ordering::Relaxed);
         },
     };
@@ -375,10 +410,26 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
     let size = (shm_kernel.segsz as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
     let file = shm_kernel.file.clone();
 
-    // SHM_REMAP needs an address (Linux do_shmat)
-    if shmaddr == 0 && shmflg & SHM_REMAP != 0 {
+    // Normalize `shmaddr` (Linux do_shmat): `SHM_RND` rounding `0 < shmaddr <
+    // PAGE_SIZE` down to `0` fails `EINVAL` with `SHM_REMAP`, and otherwise
+    // falls back to kernel address selection.
+    let effective_addr = if shmaddr == 0 {
+        if shmflg & SHM_REMAP != 0 {
+            return Err(einval);
+        }
+        0
+    } else if shmflg & SHM_RND != 0 {
+        let aligned = page_align_down(shmaddr);
+        if aligned == 0 && shmflg & SHM_REMAP != 0 {
+            return Err(einval);
+        }
+        aligned
+    } else if offset_in_page(shmaddr) != 0 {
         return Err(einval);
-    }
+    } else {
+        shmaddr
+    };
+
     let mm = crate::task::current::current()
         .mm()
         .ok_or(KernelError::OutOfMemory)?;
@@ -388,7 +439,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         .map_err(|_| KernelError::Interrupted)?;
     // SHM_REMAP over something mapped
     let mut remap = false;
-    let (addr, attach) = if shmaddr == 0 {
+    let (addr, attach) = if effective_addr == 0 {
         // RLIMIT_AS, as for any mapping (Linux may_expand_vm)
         if !mm_guard.may_expand(size, 0) {
             return Err(KernelError::OutOfMemory);
@@ -399,13 +450,7 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         let att = ShmAttach::attach_live(shm_obj, shmflg & SHM_RDONLY != 0).ok_or(einval)?;
         (free, att)
     } else {
-        let aligned = if shmflg & SHM_RND != 0 {
-            page_align_down(shmaddr)
-        } else if offset_in_page(shmaddr) != 0 {
-            return Err(einval);
-        } else {
-            shmaddr
-        };
+        let aligned = effective_addr;
         // A user address range (Linux do_shmat / do_mmap MAP_FIXED):
         // EINVAL if it wraps, EPERM below mmap_min_addr, ENOMEM past
         // TASK_SIZE
@@ -429,13 +474,13 @@ pub fn sys_shmat(shmid: i32, shmaddr: u64, shmflg: i32) -> KernelResult<u64> {
         remap = old != 0;
         (aligned, att)
     };
-    let prot = if shmflg & SHM_RDONLY != 0 {
-        Prot::READ
+    let (prot, vm_flags) = if shmflg & SHM_RDONLY != 0 {
+        (Prot::READ, VmFlags::SHARED | VmFlags::NOMAYWRITE)
     } else {
-        Prot::READ | Prot::WRITE
+        (Prot::READ | Prot::WRITE, VmFlags::SHARED)
     };
     // A mapping of the segment's file (Linux shm_mmap)
-    let vma = Vma::new_file(addr, addr + size, prot, VmFlags::SHARED, file, 0).with_shm(attach);
+    let vma = Vma::new_file(addr, addr + size, prot, vm_flags, file, 0).with_shm(attach);
     let vma = mm_guard.insert_prepare(vma)?;
     if remap {
         // SHM_REMAP: unmap what was there (dropped after unlocking),
@@ -468,12 +513,22 @@ pub fn sys_shmdt(shmaddr: u64) -> KernelResult<()> {
         let mut cur = map.cursor_exact(shmaddr);
         let first = cur.get().ok_or(einval)?;
         let att = first.shm().ok_or(einval)?;
+        // Linux ksys_shmdt: attachment must begin at offset 0 of the segment.
+        if first.offset() != 0 {
+            return Err(einval);
+        }
         let limit = shmaddr + (att.shm().segsz as u64).div_ceil(PAGE_SIZE) * PAGE_SIZE;
-        // The contiguous VMAs of this attachment
+        // The contiguous VMAs of this attachment (verify file_offset matches
+        // `v.start() - shmaddr` so an adjacent separate attachment of the same
+        // segment is never unmapped).
         let mut end = first.end();
         while end < limit {
             match cur.move_next() {
-                Some(v) if v.start() == end && v.shm().is_some_and(|b| b.same(att)) => {
+                Some(v)
+                    if v.start() == end
+                        && v.offset() == v.start() - shmaddr
+                        && v.shm().is_some_and(|b| b.same(att)) =>
+                {
                     end = v.end();
                 }
                 _ => break,
@@ -599,20 +654,71 @@ fn shmctl_in(
         }
 
         SHM_LOCK | SHM_UNLOCK => {
-            // Without CAP_IPC_LOCK only the owner or creator (Linux
-            // shmctl_do_lock); nothing to lock (pages are never swapped)
-            let _shm = ns.shm_ids().obtain_check(shmid, |perm| {
+            let cap_lock = crate::fs::dac::capable(cred, crate::task::CAP_IPC_LOCK);
+            let shm = ns.shm_ids().obtain_check(shmid, |perm| {
+                if cap_lock {
+                    return Ok(());
+                }
                 let uid = cred.euid.raw();
                 let owner = perm.lock.lock().uid;
-                if crate::fs::dac::capable(cred, crate::task::CAP_IPC_LOCK)
-                    || uid == owner
-                    || uid == perm.cuid
-                {
-                    Ok(())
-                } else {
-                    Err(KernelError::NotPermitted)
+                if uid != owner && uid != perm.cuid {
+                    return Err(KernelError::NotPermitted);
                 }
+                if cmd_only == SHM_LOCK && rlimit::rlimit(rlimit::RLIMIT_MEMLOCK) == 0 {
+                    return Err(KernelError::NotPermitted);
+                }
+                Ok(())
             })?;
+            if cmd_only == SHM_LOCK {
+                let pages = (shm.segsz as u64).div_ceil(PAGE_SIZE);
+                let ucounts = cred.ucounts.clone();
+                let charged = if cap_lock {
+                    0
+                } else {
+                    let lim_bytes = rlimit::rlimit(rlimit::RLIMIT_MEMLOCK);
+                    let lim_pages = if lim_bytes == rlimit::RLIM_INFINITY {
+                        u64::MAX
+                    } else {
+                        lim_bytes / PAGE_SIZE
+                    };
+                    if !ucounts.inc_max(Ucount::LockedVm, pages, lim_pages) {
+                        return Err(KernelError::OutOfMemory);
+                    }
+                    pages
+                };
+                let mut refund = false;
+                {
+                    let mut st = shm.state.lock();
+                    let mut p = shm.perm().lock.lock();
+                    if p.deleted || p.mode & SHM_LOCKED != 0 {
+                        refund = true;
+                    } else {
+                        p.mode |= SHM_LOCKED;
+                        st.mlock = Some((ucounts.clone(), charged));
+                        shm.inode.i_mapping().set_flags(AsFlags::UNEVICTABLE);
+                    }
+                }
+                if refund && charged != 0 {
+                    ucounts.dec(Ucount::LockedVm, charged);
+                }
+            } else {
+                let released = {
+                    let mut st = shm.state.lock();
+                    let mut p = shm.perm().lock.lock();
+                    if p.mode & SHM_LOCKED != 0 {
+                        p.mode &= !SHM_LOCKED;
+                        shm.inode.i_mapping().clear_flags(AsFlags::UNEVICTABLE);
+                        st.mlock.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some((ucounts, pages)) = released
+                    && pages != 0
+                {
+                    ucounts.dec(Ucount::LockedVm, pages);
+                }
+            }
             Ok(0)
         }
 
@@ -710,7 +816,7 @@ fn proc_sysvipc_shm(m: &mut SeqBuf) -> Result<(), KernelError> {
         "       key      shmid perms                  size  cpid  lpid nattch   uid   gid  cuid  cgid      atime      dtime      ctime                   rss                  swap\n",
     );
     // The segments taken in one walk of the table, printed after it
-    for (s, id) in ids.snapshot().unwrap_or_default() {
+    for (idx, (s, id)) in ids.snapshot()?.into_iter().enumerate() {
         let p = s.perm();
         let (uid, gid, mode, lpid, nattch, atim, dtim, ctim) = {
             let st = s.state.lock();
@@ -747,6 +853,21 @@ fn proc_sysvipc_shm(m: &mut SeqBuf) -> Result<(), KernelError> {
             rss(&s) * PAGE_SIZE,
             swp(&s) * PAGE_SIZE
         );
+        if (idx + 1) & 0x3f == 0 {
+            crate::task::sched::cond_resched();
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_sysv_name_matches_linux() {
+        assert_eq!(&format_sysv_name(0), b"SYSV00000000");
+        assert_eq!(&format_sysv_name(0x1234_abcd), b"SYSV1234abcd");
+        assert_eq!(&format_sysv_name(u32::MAX), b"SYSVffffffff");
+    }
 }

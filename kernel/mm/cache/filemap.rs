@@ -344,6 +344,10 @@ impl AddressSpace {
         self.flags.fetch_or(f.bits(), Ordering::Relaxed);
     }
 
+    pub fn clear_flags(&self, f: AsFlags) {
+        self.flags.fetch_and(!f.bits(), Ordering::Relaxed);
+    }
+
     /// Any of `f` is set
     pub fn has_flag(&self, f: AsFlags) -> bool {
         AsFlags::from_bits_truncate(self.flags.load(Ordering::Relaxed)).intersects(f)

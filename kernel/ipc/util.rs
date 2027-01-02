@@ -127,12 +127,6 @@ impl KernIpcPerm {
         self.key.load(Ordering::Relaxed)
     }
 
-    /// Mark as deleted (acquires `self.lock`; callers already holding
-    /// `self.lock` must set `p.deleted = true` directly).
-    fn mark_deleted(&self) {
-        self.lock.lock().deleted = true;
-    }
-
     /// Check if deleted (acquires `self.lock`; callers already holding
     /// `self.lock` must read `p.deleted` directly).
     pub fn is_deleted(&self) -> bool {
@@ -429,8 +423,9 @@ impl<T: IpcObject> IpcIds<T> {
         Some(obj)
     }
 
-    /// Take index `id`'s entry and key off the table (optionally requiring
-    /// `Arc::ptr_eq` against `expected` inside the same write lock hold).
+    /// Take index `id`'s entry and key off the table (verifying composite `id`
+    /// and optionally `Arc::ptr_eq` against `expected` inside the same write
+    /// lock hold).
     fn unlink_if(&self, id: i32, expected: Option<&Arc<T>>) -> Option<IdsRemoved<T>> {
         if id < 0 {
             return None;
@@ -443,8 +438,14 @@ impl<T: IpcObject> IpcIds<T> {
         {
             return None;
         }
+        {
+            let mut p = obj.perm().lock.lock();
+            if p.id != id {
+                return None;
+            }
+            p.deleted = true;
+        }
         let key = obj.perm().key();
-        obj.perm().mark_deleted();
         let key = (key != IPC_PRIVATE)
             .then(|| inner.key_map.remove_node(&key))
             .flatten();
@@ -937,5 +938,11 @@ mod tests {
                 .1,
             full_id
         );
+
+        // Removing with a stale sequence number at the same slot index must fail.
+        let wrong_seq = full_id ^ (1 << IPCMNI_SEQ_SHIFT);
+        assert!(ids.remove(wrong_seq).is_none());
+        assert!(ids.find_by_id(full_id).is_some());
+        assert!(ids.remove(full_id).is_some());
     }
 }

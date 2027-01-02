@@ -10,11 +10,10 @@ use crate::util::kalloc::try_arc;
 use crate::util::kmem::TryReserveExt;
 use crate::util::list::{ArcList, Link, List};
 use alloc::sync::{Arc, Weak};
-use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::marker::PhantomPinned;
-use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering, fence};
 
 use crate::ipc::util::{
     IPC_PERM_READ, IPC_PERM_WRITE, IpcObject, IpcOps, KernIpcPerm, StatKind, ipc_checkperm, ipcget,
@@ -706,12 +705,14 @@ impl SemArray {
         ns: Arc<IpcNamespace>,
         cred: &Cred,
     ) -> KernelResult<Arc<Self>> {
-        let sems = (0..nsems)
-            .map(|_| SemSlot {
+        let mut sems = Vec::new();
+        sems.ktry_reserve_exact(nsems as usize)?;
+        for _ in 0..nsems {
+            sems.push(SemSlot {
                 lock: Spinlock::new(()),
                 data: UnsafeCell::new(PerSem::new()),
-            })
-            .collect();
+            });
+        }
         try_arc(Self {
             perm: KernIpcPerm::new(key, mode, cred),
             nsems,
@@ -734,6 +735,10 @@ impl SemArray {
         if self.use_global_lock.load(Ordering::Relaxed) == 0 {
             self.use_global_lock
                 .store(USE_GLOBAL_LOCK_HYSTERESIS, Ordering::SeqCst);
+            // Dekker barrier (Linux complexmode_enter smp_mb): ensure
+            // `use_global_lock != 0` is visible before observing any
+            // `sems[i].lock` on weakly ordered architectures (AArch64).
+            fence(Ordering::SeqCst);
             // Wait out every single-semaphore holder
             for s in &self.sems {
                 drop(s.lock.lock());
@@ -754,6 +759,10 @@ impl SemArray {
         let n = sops[0].sem_num as usize;
         if self.use_global_lock.load(Ordering::Acquire) == 0 {
             let g = self.sems[n].lock.lock();
+            // Dekker barrier (Linux sem_lock smp_mb__after_spinlock): ensure
+            // the store acquiring `sems[n].lock` is globally visible before
+            // re-reading `use_global_lock` on AArch64.
+            fence(Ordering::SeqCst);
             // Pairs with the release that leaves complex mode
             if self.use_global_lock.load(Ordering::Acquire) == 0 {
                 return SemLock::One {
@@ -861,6 +870,7 @@ impl IpcObject for SemArray {
             if !more {
                 break;
             }
+            crate::task::sched::cond_resched();
         }
         drop(dead);
         wq.wake();
@@ -938,7 +948,7 @@ pub fn sys_semtimedop(
     if nsops == 0 {
         return Err(einval);
     }
-    let mut sops = vec![Sembuf::default(); nsops];
+    let mut sops = crate::util::kmem::try_vec(nsops, Sembuf::default())?;
     // At most SEMOPM operations: the size cannot overflow
     let mut r = UserSlice::new(sops_ptr.addr(), nsops * core::mem::size_of::<Sembuf>()).reader();
     for sop in sops.iter_mut() {
@@ -1224,7 +1234,14 @@ fn semctl_setval(
     s.val = val;
     s.set_pid(pid.as_ref());
     sem.perm().touch_ctime();
-    sem.unlock_and_wake(l, None);
+    // Target only semaphore `idx` (and `Pending::Array`) rather than scanning
+    // all `0..nsems` under `SemArray.global` (Linux semctl_setval).
+    let sop = [Sembuf {
+        sem_num: idx as u16,
+        sem_op: 1,
+        sem_flg: 0,
+    }];
+    sem.unlock_and_wake(l, Some(&sop));
     Ok(0)
 }
 
@@ -1464,18 +1481,15 @@ pub fn exit_sem(t: &Task) {
             drop(un);
             continue;
         };
-        // Removed (IPC_RMID): avoid hammering `sma.lock_all()` while
-        // `destroy()` is acquiring it to unlink `un` from `ulp.list_proc`.
-        if sma.perm().is_deleted() {
-            crate::task::sched::yield_now();
-            continue;
-        }
-        let Ok(mut l) = sma.lock_valid() else {
-            crate::task::sched::yield_now();
-            continue;
-        };
+        // Acquire `sma.lock_all()` directly (never busy-spinning on
+        // `is_deleted()`): if `IPC_RMID` is racing, we unlink `un` cleanly
+        // under `sma.global -> ulp.list_proc` and skip applying adjustments.
+        let mut l = sma.lock_all();
         let mut lp = ulp.list_proc.lock();
         let Some(un) = lp.remove_first(|u| u.is(semid, &sma)) else {
+            drop(lp);
+            drop(l);
+            crate::task::sched::cond_resched();
             continue;
         };
         drop(lp);
@@ -1483,17 +1497,22 @@ pub fn exit_sem(t: &Task) {
         // SAFETY: on `list_id` while it was on the undo list (both
         // change together, under both locks)
         let id_ref = unsafe { g.list_id.remove(&un) };
-        for i in 0..sma.nsems as usize {
-            let a = *l.adj(&un, i);
-            if a != 0 {
-                let s = l.sem(i);
-                s.val = (s.val + i32::from(a)).clamp(0, SEMVMX);
-                s.set_pid(pid.as_ref());
+        if !sma.perm().is_deleted() {
+            for i in 0..sma.nsems as usize {
+                let a = *l.adj(&un, i);
+                if a != 0 {
+                    let s = l.sem(i);
+                    s.val = (s.val + i32::from(a)).clamp(0, SEMVMX);
+                    s.set_pid(pid.as_ref());
+                }
             }
+            sma.unlock_and_wake(l, None);
+        } else {
+            drop(l);
         }
-        sma.unlock_and_wake(l, None);
         drop(id_ref);
         drop(un);
+        crate::task::sched::cond_resched();
     }
 }
 
@@ -1506,12 +1525,14 @@ mod tests {
     use crate::util::pod::IntoBytes;
 
     fn make_sem(ns: &Arc<IpcNamespace>, nsems: u32, mode: u16, cred: &Cred) -> Arc<SemArray> {
-        let sems = (0..nsems)
-            .map(|_| SemSlot {
+        let mut sems = Vec::new();
+        sems.ktry_reserve_exact(nsems as usize).expect("reserve");
+        for _ in 0..nsems {
+            sems.push(SemSlot {
                 lock: Spinlock::new(()),
                 data: UnsafeCell::new(PerSem::new()),
-            })
-            .collect();
+            });
+        }
         Arc::new(SemArray {
             perm: KernIpcPerm::new(IPC_PRIVATE, mode, cred),
             nsems,
